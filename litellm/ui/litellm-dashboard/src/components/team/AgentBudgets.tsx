@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot } from "lucide-react";
 import { useState, type KeyboardEvent } from "react";
+import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,6 +29,20 @@ const parseAmount = (draft: string | undefined, saved: number | null) => {
   if (text === "") return null;
   return /^(?:\d+\.?\d*|\.\d+)$/.test(text) ? Number(text) : NaN;
 };
+const isInvalidLimit = (amount: number | null) => amount !== null && (!Number.isFinite(amount) || amount < 0);
+
+function emptyAgentBudget(agentId: string, agentName: string): AgentBudget {
+  return {
+    agent_id: agentId,
+    agent_name: agentName,
+    spend: 0,
+    max_budget: null,
+    default_member_max_budget: null,
+    limit_source: null,
+    budget_duration: null,
+    budget_reset_at: null,
+  };
+}
 
 function AgentBudgetEditor({
   budget,
@@ -44,6 +59,7 @@ function AgentBudgetEditor({
   onSave: (limit: number | null, memberDefault?: number | null, duration?: AgentBudgetDuration | null) => void;
   onCancel: () => void;
 }) {
+  const { t } = useTranslation();
   const savedLimit = budget.limit_source === "team_default" ? null : budget.max_budget;
   const savedDefaultLimit = budget.default_member_max_budget ?? null;
   const savedDuration = budget.budget_duration ?? "";
@@ -57,8 +73,8 @@ function AgentBudgetEditor({
   const defaultLimit = parseAmount(defaultDraft, savedDefaultLimit);
   const defaultChanged = isTeam && defaultLimit !== savedDefaultLimit;
   const changed = limit !== savedLimit || defaultChanged || duration !== savedDuration;
-  const invalidLimit = (amount: number | null) => amount !== null && (!Number.isFinite(amount) || amount < 0);
-  const canSave = changed && !saving && !invalidLimit(limit) && (!isTeam || !invalidLimit(defaultLimit));
+  const limitsValid = !isInvalidLimit(limit) && (!isTeam || !isInvalidLimit(defaultLimit));
+  const canSave = changed && !saving && limitsValid;
 
   const submit = () => {
     if (!canSave) return;
@@ -70,14 +86,17 @@ function AgentBudgetEditor({
     submit();
   };
 
+  const hasTeamDefault = !isTeam && budget.default_member_max_budget != null;
+  const limitPlaceholder = hasTeamDefault ? t("teams.agentBudgets.teamDefault") : t("teams.agentBudgets.unlimited");
+
   return (
     <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md bg-muted/50 p-2">
       <label className="flex items-center gap-2 text-sm">
-        Limit ($)
+        {t("teams.agentBudgets.limit")}
         <Input
           className="w-28"
-          aria-label={`Limit for ${label}`}
-          placeholder={!isTeam && budget.default_member_max_budget != null ? "Team default" : "Unlimited"}
+          aria-label={t("teams.agentBudgets.limitFor", { agent: label })}
+          placeholder={limitPlaceholder}
           type="text"
           inputMode="decimal"
           value={value}
@@ -87,14 +106,14 @@ function AgentBudgetEditor({
         />
       </label>
       <label className="flex items-center gap-2 text-sm">
-        Reset
+        {t("teams.agentBudgets.reset")}
         <select
           className="h-8 rounded border bg-background px-2"
           value={duration}
           disabled={saving}
           onChange={(event) => setDurationDraft(budgetDurations.find((option) => option === event.target.value) ?? "")}
         >
-          <option value="">Lifetime</option>
+          <option value="">{t("teams.agentBudgets.lifetime")}</option>
           {budgetDurations.map((option) => (
             <option value={option} key={option}>
               {option}
@@ -104,11 +123,11 @@ function AgentBudgetEditor({
       </label>
       {isTeam && (
         <label className="flex items-center gap-2 text-sm">
-          Default member limit ($)
+          {t("teams.agentBudgets.defaultMemberLimit")}
           <Input
             className="w-28"
-            aria-label={`Default member limit for ${label}`}
-            placeholder="Unlimited"
+            aria-label={t("teams.agentBudgets.defaultMemberLimitFor", { agent: label })}
+            placeholder={t("teams.agentBudgets.unlimited")}
             type="text"
             inputMode="decimal"
             value={defaultValue}
@@ -118,17 +137,24 @@ function AgentBudgetEditor({
           />
         </label>
       )}
-      <Button size="sm" type="button" disabled={!canSave} onClick={submit} aria-label={`Save limit for ${label}`}>
-        Save
+      <Button
+        size="sm"
+        type="button"
+        disabled={!canSave}
+        onClick={submit}
+        aria-label={t("teams.agentBudgets.saveFor", { agent: label })}
+      >
+        {t("teams.agentBudgets.save")}
       </Button>
       <Button size="sm" type="button" variant="ghost" disabled={saving} onClick={onCancel}>
-        Cancel
+        {t("teams.agentBudgets.cancel")}
       </Button>
     </div>
   );
 }
 
 export function AgentBudgets({ teamId, userId }: { teamId: string; userId?: string }) {
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<string>();
   const isTeam = userId === undefined;
@@ -170,13 +196,13 @@ export function AgentBudgets({ teamId, userId }: { teamId: string; userId?: stri
       if (data) {
         queryClient.setQueryData(queryKey, data);
         setEditing(undefined);
-        toast.success("Agent budget updated");
+        toast.success(t("teams.agentBudgets.saved"));
       } else {
-        toast.error("Failed to update agent budget");
+        toast.error(t("teams.agentBudgets.saveError"));
       }
     },
     onError: () => {
-      toast.error("Failed to update agent budget");
+      toast.error(t("teams.agentBudgets.saveError"));
     },
   });
 
@@ -186,16 +212,7 @@ export function AgentBudgets({ teamId, userId }: { teamId: string; userId?: stri
   }
   for (const agent of registeredAgents.data ?? []) {
     if (!byAgentId.has(agent.agent_id)) {
-      byAgentId.set(agent.agent_id, {
-        agent_id: agent.agent_id,
-        agent_name: agent.agent_name,
-        spend: 0,
-        max_budget: null,
-        default_member_max_budget: null,
-        limit_source: null,
-        budget_duration: null,
-        budget_reset_at: null,
-      });
+      byAgentId.set(agent.agent_id, emptyAgentBudget(agent.agent_id, agent.agent_name));
     }
   }
   const rows = Array.from(byAgentId.values()).sort((a, b) => b.spend - a.spend || a.agent_id.localeCompare(b.agent_id));
@@ -206,7 +223,7 @@ export function AgentBudgets({ teamId, userId }: { teamId: string; userId?: stri
     <div className="space-y-2 rounded-lg border p-3">
       <div className="flex items-center gap-2 text-sm font-medium">
         <Bot className="size-4 text-muted-foreground" />
-        <span>{isTeam ? "Per-Agent Limits" : "Per-Agent Member Limits"}</span>
+        <span>{isTeam ? t("teams.agentBudgets.teamTitle") : t("teams.agentBudgets.memberTitle")}</span>
       </div>
       <div className="divide-y">
         {rows.map((budget) => {
@@ -218,17 +235,22 @@ export function AgentBudgets({ teamId, userId }: { teamId: string; userId?: stri
               <div className="flex items-center justify-between gap-2 text-sm">
                 <div className="flex items-center gap-2">
                   <span className="font-medium">{label}</span>
-                  {budget.limit_source === "team_default" && <Badge variant="secondary">Team default</Badge>}
-                  {atLimit && <Badge variant="destructive">At limit</Badge>}
+                  {budget.limit_source === "team_default" && (
+                    <Badge variant="secondary">{t("teams.agentBudgets.teamDefault")}</Badge>
+                  )}
+                  {atLimit && <Badge variant="destructive">{t("teams.agentBudgets.atLimit")}</Badge>}
                 </div>
                 <div className="flex items-center gap-3 tabular-nums">
                   <span>
-                    {money(budget.spend)} / {budget.max_budget != null ? money(budget.max_budget) : "Unlimited"}
+                    {money(budget.spend)} /{" "}
+                    {budget.max_budget != null ? money(budget.max_budget) : t("teams.agentBudgets.unlimited")}
                     {budget.budget_duration ? ` (${budget.budget_duration})` : ""}
                   </span>
                   {isTeam && budget.default_member_max_budget != null && (
                     <span className="text-xs text-muted-foreground">
-                      Member default: {money(budget.default_member_max_budget)}
+                      {t("teams.agentBudgets.memberDefaultSummary", {
+                        limit: money(budget.default_member_max_budget),
+                      })}
                     </span>
                   )}
                   <Button
@@ -237,7 +259,7 @@ export function AgentBudgets({ teamId, userId }: { teamId: string; userId?: stri
                     type="button"
                     onClick={() => setEditing(isEditing ? undefined : budget.agent_id)}
                   >
-                    {isEditing ? "Close" : "Edit"}
+                    {isEditing ? t("teams.agentBudgets.close") : t("teams.agentBudgets.edit")}
                   </Button>
                 </div>
               </div>

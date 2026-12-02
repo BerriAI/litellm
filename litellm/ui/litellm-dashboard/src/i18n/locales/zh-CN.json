@@ -17630,6 +17630,27 @@
       "loadError": "无法加载 AI 工具预算。",
       "loading": "正在加载 AI 工具预算…"
     },
+    "agentBudgets": {
+      "teamTitle": "各 Agent 限额",
+      "memberTitle": "成员各 Agent 限额",
+      "limit": "限额 ($)",
+      "limitFor": "{{agent}} 的限额",
+      "reset": "重置周期",
+      "lifetime": "永久",
+      "defaultMemberLimit": "成员默认限额 ($)",
+      "defaultMemberLimitFor": "{{agent}} 的成员默认限额",
+      "memberDefaultSummary": "成员默认: {{limit}}",
+      "teamDefault": "团队默认值",
+      "unlimited": "无限额",
+      "atLimit": "已达限额",
+      "edit": "编辑",
+      "close": "关闭",
+      "save": "保存",
+      "saveFor": "保存 {{agent}} 的限额",
+      "cancel": "取消",
+      "saved": "已更新 Agent 预算",
+      "saveError": "更新 Agent 预算失败"
+    },
     "memberTab": {
       "budgetSource": {
         "teamDefault": "团队默认值",

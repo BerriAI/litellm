@@ -174,7 +174,7 @@ class AgentBudgetStore:
             "litellm_teammembership",
         )
 
-    async def _agent_names(self, agent_ids: set[str]) -> dict[str, str]:
+    async def _agent_names(self, agent_ids: frozenset[str]) -> Mapping[str, str]:
         if not agent_ids:
             return {}
         rows: Final = await self._db.litellm_agentstable.find_many(where={"agent_id": {"in": sorted(agent_ids)}})
@@ -191,7 +191,7 @@ class AgentBudgetStore:
         rows: Final = await self._db.litellm_teamagentspend.find_many(
             where={"team_id": team_id}, order={"agent_id": "asc"}
         )
-        names: Final = await self._agent_names({row.agent_id for row in rows})
+        names: Final = await self._agent_names(frozenset(row.agent_id for row in rows))
         return tuple(
             AgentBudgetRow.model_validate(row, from_attributes=True)
             .for_period(now)
@@ -216,7 +216,7 @@ class AgentBudgetStore:
         )
         default_limits: Final = {row.agent_id: row.default_member_max_budget for row in defaults}
         all_ids: Final = default_limits.keys() | member_budgets.keys()
-        names: Final = await self._agent_names(set(all_ids))
+        names: Final = await self._agent_names(frozenset(all_ids))
         return tuple(
             _member_budget(
                 member_budgets.get(agent_id) or AgentBudget(agent_id=agent_id, spend=0, max_budget=None),
@@ -230,7 +230,7 @@ class AgentBudgetStore:
         rows: Final = await self._db.litellm_useragentspend.find_many(
             where={"user_id": user_id}, order={"agent_id": "asc"}
         )
-        names: Final = await self._agent_names({row.agent_id for row in rows})
+        names: Final = await self._agent_names(frozenset(row.agent_id for row in rows))
         return tuple(
             AgentBudgetRow.model_validate(row, from_attributes=True)
             .for_period(now)
@@ -498,11 +498,15 @@ class AgentBudgetStore:
                 return
             row: Final = AgentBudgetRow.model_validate(existing, from_attributes=True)
             budget: Final = row.for_period(now)
-            update_data: dict[str, object] = {"spend": {"increment": spend}}
-            if budget.budget_duration is not None and budget.budget_reset_at is not None:
-                same_window: Final = row.window_end == budget.budget_reset_at
-                update_data["window_spend"] = {"increment": spend} if same_window else spend
-                update_data["window_end"] = budget.budget_reset_at
+            update_data: Final[Mapping[str, object]] = (
+                {
+                    "spend": {"increment": spend},
+                    "window_spend": {"increment": spend} if row.window_end == budget.budget_reset_at else spend,
+                    "window_end": budget.budget_reset_at,
+                }
+                if budget.budget_duration is not None and budget.budget_reset_at is not None
+                else {"spend": {"increment": spend}}
+            )
             await self._db.litellm_teamagentspend.update(
                 where={"team_id_agent_id": {"team_id": team_id, "agent_id": agent_id}},
                 data=update_data,
@@ -540,11 +544,15 @@ class AgentBudgetStore:
                 return
             row: Final = AgentBudgetRow.model_validate(existing, from_attributes=True)
             budget: Final = row.for_period(now)
-            update_data: dict[str, object] = {"spend": {"increment": spend}}
-            if budget.budget_duration is not None and budget.budget_reset_at is not None:
-                same_window: Final = row.window_end == budget.budget_reset_at
-                update_data["window_spend"] = {"increment": spend} if same_window else spend
-                update_data["window_end"] = budget.budget_reset_at
+            update_data: Final[Mapping[str, object]] = (
+                {
+                    "spend": {"increment": spend},
+                    "window_spend": {"increment": spend} if row.window_end == budget.budget_reset_at else spend,
+                    "window_end": budget.budget_reset_at,
+                }
+                if budget.budget_duration is not None and budget.budget_reset_at is not None
+                else {"spend": {"increment": spend}}
+            )
             await self._db.litellm_teammemberagentspend.update(
                 where={"team_id_user_id_agent_id": {"team_id": team_id, "user_id": user_id, "agent_id": agent_id}},
                 data=update_data,
@@ -584,11 +592,15 @@ class AgentBudgetStore:
                 return
             row: Final = AgentBudgetRow.model_validate(existing, from_attributes=True)
             budget: Final = row.for_period(now)
-            update_data: dict[str, object] = {"spend": {"increment": spend}}
-            if budget.budget_duration is not None and budget.budget_reset_at is not None:
-                same_window: Final = row.window_end == budget.budget_reset_at
-                update_data["window_spend"] = {"increment": spend} if same_window else spend
-                update_data["window_end"] = budget.budget_reset_at
+            update_data: Final[Mapping[str, object]] = (
+                {
+                    "spend": {"increment": spend},
+                    "window_spend": {"increment": spend} if row.window_end == budget.budget_reset_at else spend,
+                    "window_end": budget.budget_reset_at,
+                }
+                if budget.budget_duration is not None and budget.budget_reset_at is not None
+                else {"spend": {"increment": spend}}
+            )
             await self._db.litellm_useragentspend.update(
                 where={"user_id_agent_id": {"user_id": user_id, "agent_id": agent_id}},
                 data=update_data,

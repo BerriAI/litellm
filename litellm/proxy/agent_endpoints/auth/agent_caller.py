@@ -111,17 +111,20 @@ async def resolve_caller_user_attribution(user_api_key_auth: UserAPIKeyAuth) -> 
             detail=f"Agent caller user '{caller.user_id}' not found",
         )
     user_teams: Final = frozenset(user_object.teams or ())
-    if caller.team_id is not None:
-        if caller.team_id not in user_teams:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Agent caller user '{caller.user_id}' is not a member of team '{caller.team_id}'",
-            )
-        resolved_team_id: str | None = caller.team_id
-    elif user_api_key_auth.team_id is not None and user_api_key_auth.team_id in user_teams:
-        resolved_team_id = user_api_key_auth.team_id
-    else:
-        resolved_team_id = None
+    if caller.team_id is not None and caller.team_id not in user_teams:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Agent caller user '{caller.user_id}' is not a member of team '{caller.team_id}'",
+        )
+    resolved_team_id: Final[str | None] = (
+        caller.team_id
+        if caller.team_id is not None
+        else (
+            user_api_key_auth.team_id
+            if user_api_key_auth.team_id is not None and user_api_key_auth.team_id in user_teams
+            else None
+        )
+    )
     return user_api_key_auth.model_copy(
         update=MappingProxyType(
             {

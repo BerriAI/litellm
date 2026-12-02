@@ -17715,6 +17715,27 @@
       "loadError": "Could not load AI tool budgets.",
       "loading": "Loading AI tool budgets…"
     },
+    "agentBudgets": {
+      "teamTitle": "Per-Agent Limits",
+      "memberTitle": "Per-Agent Member Limits",
+      "limit": "Limit ($)",
+      "limitFor": "Limit for {{agent}}",
+      "reset": "Reset",
+      "lifetime": "Lifetime",
+      "defaultMemberLimit": "Default member limit ($)",
+      "defaultMemberLimitFor": "Default member limit for {{agent}}",
+      "memberDefaultSummary": "Member default: {{limit}}",
+      "teamDefault": "Team default",
+      "unlimited": "Unlimited",
+      "atLimit": "At limit",
+      "edit": "Edit",
+      "close": "Close",
+      "save": "Save",
+      "saveFor": "Save limit for {{agent}}",
+      "cancel": "Cancel",
+      "saved": "Agent budget updated",
+      "saveError": "Failed to update agent budget"
+    },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",
       "budgetSource": {

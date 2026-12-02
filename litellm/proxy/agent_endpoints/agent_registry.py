@@ -56,8 +56,8 @@ class AgentRecordDump(TypedDict):
     access_group_ids: ReadOnly[Sequence[str] | None]
     object_permission: dict[str, object] | None
     spend: float
-    max_budget: float | None
-    budget_duration: str | None
+    max_budget: ReadOnly[float | None]
+    budget_duration: ReadOnly[str | None]
     tpm_limit: int | None
     rpm_limit: int | None
     session_tpm_limit: int | None

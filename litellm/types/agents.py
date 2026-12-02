@@ -264,8 +264,8 @@ class AgentConfig(TypedDict, total=False):
     rpm_limit: int | None
     session_tpm_limit: int | None
     session_rpm_limit: int | None
-    max_budget: float | None
-    budget_duration: str | None
+    max_budget: ReadOnly[float | None]
+    budget_duration: ReadOnly[str | None]
     static_headers: dict[str, str] | None
     extra_headers: list[str] | None
     access_group_ids: ReadOnly[Sequence[str] | None]
@@ -284,8 +284,8 @@ class PatchAgentRequest(TypedDict, total=False):
     rpm_limit: int | None
     session_tpm_limit: int | None
     session_rpm_limit: int | None
-    max_budget: float | None
-    budget_duration: str | None
+    max_budget: ReadOnly[float | None]
+    budget_duration: ReadOnly[str | None]
     static_headers: dict[str, str] | None
     extra_headers: list[str] | None
     access_group_ids: ReadOnly[Sequence[str] | None]

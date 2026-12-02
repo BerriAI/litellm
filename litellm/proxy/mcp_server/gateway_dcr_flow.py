@@ -1887,11 +1887,19 @@ class _GrantIssuer:
         )
         if refused is not None:
             return refused
-        minted: Final = await self._mint_proxy_credential(
-            identity.user_id,
-            identity.team_id,
-            allowed_routes=identity.allowed_routes,
-            agent_id=identity.agent_id,
+        minted: Final = (
+            await self._mint_proxy_credential(
+                identity.user_id,
+                identity.team_id,
+                allowed_routes=identity.allowed_routes,
+                agent_id=identity.agent_id,
+            )
+            if identity.agent_id is not None
+            else await self._mint_proxy_credential(
+                identity.user_id,
+                identity.team_id,
+                allowed_routes=identity.allowed_routes,
+            )
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
