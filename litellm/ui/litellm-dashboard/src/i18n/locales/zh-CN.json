@@ -778,6 +778,7 @@
       "governance": {
         "tracing": {
           "title": "链路追踪",
+          "requiresOutbound": "请启用“要求此智能体发起的调用携带 {{header}}”，以配置预算和速率限制。",
           "inbound": {
             "label": "要求对此智能体的调用携带 {{header}}",
             "description": "仅接受携带 trace-id 的智能体调用（例如用作子智能体时）。"
@@ -788,10 +789,8 @@
           }
         },
         "budgets": {
-          "title": "预算和速率限制",
-          "requiresOutbound": "请在“追踪”中启用“要求此智能体发起的调用携带 {{header}}”，以配置预算和速率限制。",
+          "title": "预算",
           "session": {
-            "title": "会话预算",
             "maxIterations": {
               "label": "最大迭代次数",
               "placeholder": "例如 25",
@@ -805,6 +804,7 @@
           }
         },
         "rateLimits": {
+          "title": "速率限制",
           "agent": {
             "title": "智能体速率限制",
             "description": "对调用此智能体的所有调用方生效的全局速率限制。",

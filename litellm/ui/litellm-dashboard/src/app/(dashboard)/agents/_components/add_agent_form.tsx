@@ -535,23 +535,22 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
               }}
             />
           </div>
+
+          {!requireTraceIdOutbound && (
+            <div className="rounded-lg border border-warning/20 bg-warning/10 p-3 text-sm text-warning">
+              {t("agents.addForm.governance.tracing.requiresOutbound", { header: "x-litellm-trace-id" })}
+            </div>
+          )}
         </div>
       </div>
 
       <Separator />
 
-      <div>
-        <h4 className="mb-3 text-sm font-medium text-foreground">{t("agents.addForm.governance.budgets.title")}</h4>
+      <section aria-labelledby="agent-governance-budgets">
+        <h4 id="agent-governance-budgets" className="mb-3 text-sm font-medium text-foreground">
+          {t("agents.addForm.governance.budgets.title")}
+        </h4>
         <div className="space-y-4">
-          {!requireTraceIdOutbound && (
-            <div className="rounded-lg border border-warning/20 bg-warning/10 p-3 text-sm text-warning">
-              {t("agents.addForm.governance.budgets.requiresOutbound", { header: "x-litellm-trace-id" })}
-            </div>
-          )}
-
-          <div className="text-sm font-medium text-foreground">
-            {t("agents.addForm.governance.budgets.session.title")}
-          </div>
           <div className="grid grid-cols-2 gap-4">
             <Field className="gap-1">
               <FieldLabel htmlFor="agent-max-iterations">
@@ -596,9 +595,16 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
               </p>
             </Field>
           </div>
+        </div>
+      </section>
 
-          <Separator className="my-2" />
+      <Separator />
 
+      <section aria-labelledby="agent-governance-rate-limits">
+        <h4 id="agent-governance-rate-limits" className="mb-3 text-sm font-medium text-foreground">
+          {t("agents.addForm.governance.rateLimits.title")}
+        </h4>
+        <div className="space-y-4">
           <div className="text-sm font-medium text-foreground">
             {t("agents.addForm.governance.rateLimits.agent.title")}
           </div>
@@ -635,7 +641,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
             )}
           </div>
         </div>
-      </div>
+      </section>
 
       <Separator />
 

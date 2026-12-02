@@ -387,9 +387,16 @@ describe("AddAgentForm submit payload", () => {
     await user.click(screen.getByText(/Configure which models, agents, and MCP tools/));
     await user.click(screen.getByRole("button", { name: /^Next/ }));
 
+    const budgets = await screen.findByRole("region", { name: "Budgets" });
+    const rateLimits = screen.getByRole("region", { name: "Rate Limits" });
+    expect(within(budgets).getByLabelText("Max Budget Per Session ($)")).toBeDisabled();
+    expect(within(budgets).queryByLabelText("TPM Limit")).not.toBeInTheDocument();
+    expect(within(rateLimits).queryByLabelText("Max Iterations")).not.toBeInTheDocument();
+
     await user.click((await screen.findAllByRole("switch"))[1]);
-    await user.type(screen.getByLabelText("TPM Limit"), "1000");
-    await user.type(screen.getByLabelText("Session RPM Limit"), "20");
+    expect(within(budgets).getByLabelText("Max Budget Per Session ($)")).toBeEnabled();
+    await user.type(within(rateLimits).getByLabelText("TPM Limit"), "1000");
+    await user.type(within(rateLimits).getByLabelText("Session RPM Limit"), "20");
     await user.click(screen.getByRole("button", { name: /^Next/ }));
 
     await user.click(await screen.findByRole("button", { name: /Create Agent/ }));

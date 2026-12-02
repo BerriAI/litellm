@@ -778,6 +778,7 @@
       "governance": {
         "tracing": {
           "title": "Tracing",
+          "requiresOutbound": "Enable \"Require {{header}} on calls BY this agent\" to configure budgets and rate limits.",
           "inbound": {
             "label": "Require {{header}} on calls TO this agent",
             "description": "Only accept this agent being invoked with a trace-id (e.g. when used as a sub-agent)."
@@ -788,10 +789,8 @@
           }
         },
         "budgets": {
-          "title": "Budgets & Rate Limits",
-          "requiresOutbound": "Enable \"Require {{header}} on calls BY this agent\" in Tracing to configure budgets and rate limits.",
+          "title": "Budgets",
           "session": {
-            "title": "Session Budgets",
             "maxIterations": {
               "label": "Max Iterations",
               "placeholder": "e.g. 25",
@@ -805,6 +804,7 @@
           }
         },
         "rateLimits": {
+          "title": "Rate Limits",
           "agent": {
             "title": "Agent Rate Limits",
             "description": "Global rate limits applied across all callers of this agent.",
