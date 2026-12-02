@@ -2155,3 +2155,140 @@ async fn guardrails_of_the_principals_scopes_are_known_before_the_model_is() {
     })
     .await;
 }
+
+/// What one refused call leaves of its body in the request log under a policy that keeps every
+/// body: the real pipeline over the rig, the request log context of the edge around it.
+async fn body_kept_for_a_refused_call(rig: &Rig) -> Option<String> {
+    #[derive(Default)]
+    struct BodyLog(
+        Mutex<
+            Vec<(
+                litellm_domain::request_log::RequestLogRecord,
+                Option<litellm_ports::request_log::BodyPayload>,
+            )>,
+        >,
+    );
+    impl litellm_ports::request_log::RequestLogSink for BodyLog {
+        fn try_record(
+            &self,
+            record: litellm_domain::request_log::RequestLogRecord,
+            body: Option<litellm_ports::request_log::BodyPayload>,
+        ) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((record, body));
+        }
+    }
+    let log = Arc::new(BodyLog::default());
+    let cache = litellm_app::request_log::PolicyCache::new();
+    cache.apply(litellm_ports::request_log::PolicyRows {
+        platform: Some(litellm_domain::request_log::RetentionPolicy {
+            body_mode: litellm_domain::admin::settings::BodyMode::All,
+            ..Default::default()
+        }),
+        orgs: Vec::new(),
+        teams: Vec::new(),
+    });
+    let hook = litellm_app::request_log::RequestLogHook::new(
+        log.clone(),
+        Arc::new(cache),
+        litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+        litellm_domain::request_log::AuthFailureDetailLimiter::new(50, 20),
+        Arc::new(OsRandom),
+        Arc::new(litellm_app::SystemClock),
+        uuid::Uuid::nil(),
+    );
+    let ctx = hook.begin(
+        std::net::IpAddr::from([10, 1, 1, 1]),
+        Some("suite"),
+        litellm_domain::request_log::Surface::Inference,
+        litellm_domain::request_log::RouteFamily::new("chat").unwrap(),
+    );
+    ctx.set_principal(rig.stack.principal().await.as_ref());
+    let refused = ctx
+        .scope(rig.call(body("no-such-model", "RAWSECRET-4711", None), &[]))
+        .await;
+    assert!(matches!(refused, Err(AppError::ModelNotFound)));
+    ctx.finish(litellm_app::request_log::ResponseEnd {
+        request_id: Some(litellm_domain::ids::RequestId::from_ulid(Ulid::new())),
+        http_status: 404,
+        ended_at: Timestamp::now(),
+        cancelled_by_client: false,
+        ttft_ms: None,
+    });
+    let records = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+    records[0]
+        .1
+        .as_ref()
+        .map(|payload| String::from_utf8(payload.request.clone()).unwrap())
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_refusal_before_the_guardrails_are_bound_keeps_no_body_that_a_guardrail_of_the_key_may_mask() {
+    bounded(async {
+        let mut rig = Rig::open("binder_body_masked", Setup::default()).await;
+        let name = "mask-on-key";
+        let registry = StaticGuardrailRegistry::new()
+            .register(
+                &[name],
+                Arc::new(RouteDriver {
+                    name,
+                    target: ModelGroupId::new(Ulid::new()),
+                    marker: None,
+                    calls: Arc::new(AtomicU64::new(0)),
+                }),
+            )
+            .unwrap();
+        let id = GuardrailFixture::instance(
+            rig.pg(),
+            &InstanceSpec {
+                name: name.to_owned(),
+                driver: name.to_owned(),
+                owner_org: Some(rig.stack.fx.org),
+                group_name: None,
+                default_on: false,
+                enforced: false,
+                priority: 0,
+                weight: 1,
+                status: "active".to_owned(),
+                modes: vec!["pre_call".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::mount(rig.pg(), "key", rig.stack.key.key.ulid(), id)
+            .await
+            .unwrap();
+        publish_all(&mut rig).await;
+        wire(&rig, registry, Arc::new(NoModelCalls));
+        assert_eq!(
+            body_kept_for_a_refused_call(&rig).await,
+            None,
+            "the key's guardrail could have masked it, and nothing had resolved it yet"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_refusal_for_a_principal_without_guardrails_keeps_its_body() {
+    bounded(async {
+        let mut rig = Rig::open("binder_body_free", Setup::default()).await;
+        publish_all(&mut rig).await;
+        wire(
+            &rig,
+            StaticGuardrailRegistry::new(),
+            Arc::new(NoModelCalls),
+        );
+        let kept = body_kept_for_a_refused_call(&rig)
+            .await
+            .expect("no guardrail applies, so the body is kept");
+        assert!(kept.contains("RAWSECRET-4711"), "{kept}");
+        rig.close().await;
+    })
+    .await;
+}

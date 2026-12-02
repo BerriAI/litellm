@@ -2614,3 +2614,31 @@ async fn a_run_whose_recorded_price_version_cannot_be_loaded_refuses_the_next_ph
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_finished_run_whose_recorded_price_version_cannot_be_loaded_settles_nothing_and_stays_open()
+{
+    bounded(async {
+        let r = runs_world("settle_version_lost", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let eval = r.eval(&owner).await;
+        let made = r.eval_run(&owner, &eval, inline_source(1)).await.unwrap();
+        // The recorded version is gone: the current prices are never a way out of settling.
+        r.book.broken.store(true, Ordering::SeqCst);
+        locked(&r.stub.eval_polls).push_back(eval_run("completed", Some((1000, 500))));
+        r.drive(&made.id).await;
+        assert_eq!(
+            r.settled(&made.id).await,
+            None,
+            "nothing is settled under a version other than the recorded one"
+        );
+        assert_ne!(
+            r.row(&made.id).await.state,
+            AsyncJobState::Finished,
+            "the job stays open for a retry"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
