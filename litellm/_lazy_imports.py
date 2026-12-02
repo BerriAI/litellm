@@ -135,6 +135,8 @@ _LITELLM_FACTORIES: Final[Mapping[str, Callable[[], object]]] = MappingProxyType
         "anthropic": _submodule("litellm.anthropic_interface"),
         "anthropic_interface": _submodule("litellm.anthropic_interface"),
         "messages": _submodule("litellm.messages"),
+        # Importing `litellm.router` used to set these submodules as attributes of `litellm` as a side effect, so
+        # they stay reachable as `litellm.router_utils` etc. after a bare `import litellm`
         "router": _submodule("litellm.router"),
         "router_api": _submodule("litellm.router_api"),
         "router_config": _submodule("litellm.router_config"),
