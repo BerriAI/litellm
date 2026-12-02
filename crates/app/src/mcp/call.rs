@@ -536,6 +536,7 @@ where
     ids: Arc<dyn IdGen>,
     tool_ids: Cache<(McpServerId, String), McpToolId>,
     metrics: Arc<dyn McpMetrics>,
+    hosts: Option<Arc<dyn super::features::ServerRequestHosts>>,
 }
 
 impl<K, C, H, R, B, L, E, Ck, G, U> std::fmt::Debug
@@ -588,6 +589,7 @@ where
             ids,
             tool_ids: Cache::new(TOOL_ID_CAPACITY),
             metrics: Arc::new(NoopMcpMetrics),
+            hosts: None,
         }
     }
 
@@ -595,6 +597,16 @@ where
     /// them).
     pub fn with_metrics(mut self, metrics: Arc<dyn McpMetrics>) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// Lets servers that may ask for sampling or elicitation do so: such a server gets a connection
+    /// of its own for each call, answered by a handler built by `hosts` for that call.
+    pub fn with_server_requests(
+        mut self,
+        hosts: Arc<dyn super::features::ServerRequestHosts>,
+    ) -> Self {
+        self.hosts = Some(hosts);
         self
     }
 
@@ -860,6 +872,38 @@ where
         }
     }
 
+    /// The handler of a call whose server may ask for sampling or elicitation, with the ledger
+    /// request id of the call, or `None` for a server that asks nothing (it keeps the pool).
+    fn server_requests(
+        &self,
+        p: &McpPrincipal,
+        target: &Target,
+        cancel: &CancellationToken,
+    ) -> Option<litellm_ports::mcp::ServerRequests> {
+        let row = &target.resolved.row;
+        let features = &row.features;
+        if !(features.allow_sampling || features.allow_elicitation) {
+            return None;
+        }
+        let hosts = self.hosts.as_ref()?;
+        let handler = hosts.handler(super::features::UpstreamCall {
+            principal: p.clone(),
+            features: features.clone(),
+            parent: target.key.request_id,
+            cancel: cancel.clone(),
+            deadline: std::time::Instant::now() + row.timeout,
+        });
+        Some(litellm_ports::mcp::ServerRequests {
+            ledger_request: target.key.request_id,
+            capabilities: litellm_ports::mcp::ServerRequestCaps {
+                sampling: features.allow_sampling,
+                elicitation: features.allow_elicitation,
+                roots: false,
+            },
+            handler,
+        })
+    }
+
     /// One attempt to open the upstream connection, bounded by the call's deadline and its
     /// cancellation.
     async fn connect(
@@ -946,13 +990,15 @@ where
         );
         let deadline = Instant::now() + row.timeout;
         let upstream_cancel = cancel.child_token();
-        let ctx = CallContext {
+        let mut ctx = CallContext {
             request_id: self.ids.ulid().to_string(),
             principal_ref: None,
             deadline: row.timeout,
             cancel: upstream_cancel.clone(),
             caller: p.caller_scope(),
+            server_requests: None,
         };
+        ctx.server_requests = self.server_requests(p, target, &upstream_cancel);
         let mut connected = self
             .connect(row, &access, &ctx, deadline, &cancel, trace)
             .await;

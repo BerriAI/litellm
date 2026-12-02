@@ -799,6 +799,7 @@ where
             deadline: row.timeout,
             cancel: cancel.clone(),
             caller,
+            server_requests: None,
         };
         let work = async {
             let client = self

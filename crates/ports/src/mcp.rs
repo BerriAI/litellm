@@ -382,6 +382,61 @@ pub struct CallContext {
     pub cancel: CancellationToken,
     /// Who the call is made for, which the launch of a stdio server depends on.
     pub caller: CallerScope,
+    /// Set for a call of a server that may ask the gateway for sampling or elicitation: the
+    /// connection then belongs to this one call (it is never pooled), so every request the server
+    /// makes is answered for this call and no other.
+    pub server_requests: Option<ServerRequests>,
+}
+
+/// What an upstream server may ask of the call it is working for (design §8.10.10).
+#[derive(Debug, Clone)]
+pub struct ServerRequests {
+    /// The ledger request id of the tool call, the one the usage of a sampling request is booked
+    /// under as its parent. It is not `CallContext::request_id`.
+    pub ledger_request: litellm_domain::ids::RequestId,
+    pub capabilities: ServerRequestCaps,
+    pub handler: Arc<dyn ServerRequestHandler>,
+}
+
+/// The client capabilities the connection declares to the upstream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerRequestCaps {
+    pub sampling: bool,
+    pub elicitation: bool,
+    pub roots: bool,
+}
+
+/// A refusal the gateway answers an upstream request with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRequestError {
+    pub code: i64,
+    pub message: String,
+}
+
+/// The notifications of an upstream that the gateway passes on while a call runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamNotice {
+    Progress,
+    Message,
+    ToolsListChanged,
+    PromptsListChanged,
+    ResourcesListChanged,
+    ResourceUpdated,
+}
+
+/// The answers to the requests an upstream makes during one call. Parameters and results are the
+/// MCP JSON as it came, so the gateway never reshapes what it does not decide.
+pub trait ServerRequestHandler: Send + Sync + fmt::Debug {
+    fn create_message<'a>(
+        &'a self,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, ServerRequestError>>;
+
+    fn elicit<'a>(&'a self, params: Value) -> BoxFuture<'a, Result<Value, ServerRequestError>>;
+
+    fn list_roots<'a>(&'a self) -> BoxFuture<'a, Result<Value, ServerRequestError>>;
+
+    fn notice<'a>(&'a self, kind: UpstreamNotice, params: Value) -> BoxFuture<'a, ()>;
 }
 
 /// Who a call is made for, as far as the launch of a stdio server depends on it: the organization
