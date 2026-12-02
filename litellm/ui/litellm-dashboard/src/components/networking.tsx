@@ -109,7 +109,6 @@ import type { ObjectPermission } from "./object_permission_types";
 import type { components } from "@/lib/http/schema";
 import type { DecisionTestBody } from "@/app/(dashboard)/guardrails/_components/decision_model/decisionModelQuestion";
 import { fetchClient } from "@/lib/http/api";
-import { ApiError } from "@/lib/http/client";
 import { toAgent, toAgentCard, type Agent, type AgentsResponse } from "./agents/types";
 import { jsonFields } from "./common_components/check_openapi_schema";
 import type {
@@ -2008,7 +2007,7 @@ export const uiSpendLogsCall = async ({
       const errorData = await response.json();
       const errorMessage = deriveErrorMessage(errorData);
       handleError(errorMessage);
-      throw new ApiError(errorMessage, response.status, errorData);
+      throw new Error(errorMessage);
     }
 
     const data = await response.json();
