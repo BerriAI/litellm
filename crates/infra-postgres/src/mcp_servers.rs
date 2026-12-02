@@ -445,6 +445,64 @@ async fn link_oauth_client(
 }
 
 impl ServerOpsRepo for PgMcpServerRepo {
+    async fn has_oauth_client(&self, server: McpServerId) -> Result<bool, ServerRepoError> {
+        sqlx::query_scalar!(
+            r#"SELECT oauth_client_id IS NOT NULL AS "held!"
+                 FROM mcp_servers WHERE id = $1 AND deleted_at IS NULL"#,
+            to_uuid(server.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?
+        .ok_or(ServerRepoError::NotFound)
+    }
+
+    async fn set_oauth_client(
+        &self,
+        entry: &AuditEntry,
+        server: McpServerId,
+        client: &PromotedOAuthClient,
+    ) -> Result<(), ServerRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let owner = owner_of(&mut tx, server)
+            .await?
+            .ok_or(ServerRepoError::NotFound)?;
+        let held = sqlx::query_scalar!(
+            r#"SELECT oauth_client_id IS NOT NULL AS "held!"
+                 FROM mcp_servers WHERE id = $1 AND deleted_at IS NULL FOR UPDATE"#,
+            to_uuid(server.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(ServerRepoError::NotFound)?;
+        if held {
+            return Err(ServerRepoError::OauthClientExists);
+        }
+        link_oauth_client(&mut tx, server, client).await?;
+        sqlx::query!(
+            "UPDATE mcp_servers SET config_version = config_version + 1, updated_at = now()
+              WHERE id = $1",
+            to_uuid(server.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        revision::bump(&mut tx, &scope_of(owner))
+            .await
+            .map_err(db)?;
+        audit(
+            &mut tx,
+            entry,
+            "mcp_server.oauth_client_register",
+            server,
+            owner,
+            json!({"oauth_client_stored_secret": client.credential.is_some()}),
+        )
+        .await?;
+        tx.commit().await.map_err(db)
+    }
+
     async fn create_many(
         &self,
         entries: &[ImportEntry],

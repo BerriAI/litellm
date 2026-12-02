@@ -109,6 +109,11 @@ impl From<ServerAdminError> for AdminError {
                 "too_large",
                 "the request carries more servers than allowed",
             ),
+            ServerAdminError::OauthClientExists => AdminError::new(
+                StatusCode::CONFLICT,
+                "oauth_client_exists",
+                "the server already has an upstream OAuth client",
+            ),
             ServerAdminError::DraftClientUnusable => AdminError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "draft_client_unusable",

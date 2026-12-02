@@ -176,6 +176,23 @@ pub trait ServerOpsRepo: Send + Sync {
         pinned_by: UserId,
     ) -> impl Future<Output = Result<(), ServerRepoError>> + Send;
 
+    /// Whether the live server already has an upstream OAuth client.
+    fn has_oauth_client(
+        &self,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<bool, ServerRepoError>> + Send;
+
+    /// Records the OAuth client a registration obtained for a saved server and makes it the
+    /// server's client, the way a promoted draft's client is: the client row, the credential row
+    /// of a confidential client's secret and their audit rows in one transaction.
+    /// `OauthClientExists` when the server has a client already; `NotFound` when it is gone.
+    fn set_oauth_client(
+        &self,
+        audit: &AuditEntry,
+        server: McpServerId,
+        client: &PromotedOAuthClient,
+    ) -> impl Future<Output = Result<(), ServerRepoError>> + Send;
+
     /// Sets `public_listing` when the stored version is `expected_version`.
     fn set_public_listing(
         &self,

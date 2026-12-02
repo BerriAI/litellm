@@ -45,6 +45,8 @@ pub enum ServerAdminError {
     NotTestable,
     #[error("the server has no credential the administrator can use")]
     PinRequiresCredential,
+    #[error("the server already has an upstream OAuth client")]
+    OauthClientExists,
     #[error("the request is too large")]
     TooLarge,
     /// The client secret a draft registered cannot be stored as a credential of the saved server;
@@ -64,6 +66,7 @@ impl From<ServerRepoError> for ServerAdminError {
             ServerRepoError::NameTaken => ServerAdminError::NameTaken,
             ServerRepoError::PrefixTaken => ServerAdminError::PrefixTaken,
             ServerRepoError::VersionConflict => ServerAdminError::VersionConflict,
+            ServerRepoError::OauthClientExists => ServerAdminError::OauthClientExists,
             ServerRepoError::NotReviewable => ServerAdminError::NotReviewable,
             ServerRepoError::IdempotencyMismatch => ServerAdminError::IdempotencyMismatch,
             ServerRepoError::Db(detail) => {

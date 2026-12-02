@@ -30,7 +30,7 @@ use litellm_app::mcp::server_ops::{
     ProbeFailure, ProbeLimits, ProbeTarget, ServerOps, ServerOpsConfig, ServerOpsFlows,
     ServerProbe,
 };
-use litellm_app::mcp::servers::ServerService;
+use litellm_app::mcp::servers::{ServerAdminError, ServerService};
 use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::credential::CredentialKind;
@@ -1072,6 +1072,202 @@ async fn a_client_secret_that_is_a_secret_reference_is_refused_and_the_draft_is_
     .await
     .unwrap();
     assert_eq!(written, 0, "a refused secret writes nothing");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_servers_client_needs_write_on_the_owner_and_is_stored_once_with_its_secret() {
+    let w = world("http_mcp_ops_saved_client").await;
+    let org = w.org_a;
+    let admin = w.org_admin(org);
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &admin,
+            Some(server(
+                "saved_oauth",
+                Some(org),
+                "https://mcp.example.org/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let id: McpServerId = reply["id"].as_str().unwrap().parse().unwrap();
+    let owner = w.actor(Role::OrgAdmin, RoleScope::Org(org), w.admin);
+    let stranger = w.actor(Role::OrgAdmin, RoleScope::Org(w.org_b), w.other);
+    let member = w.actor(Role::Member, RoleScope::Org(org), w.other);
+    let platform_only = w.actor(Role::OrgAdmin, RoleScope::Org(org), w.other);
+    let platform = w
+        .add_server("platform_oauth", json!({"kind": "none"}))
+        .await
+        .parse::<McpServerId>()
+        .unwrap();
+
+    // Another organization's administrator does not see the server, a member may not write it,
+    // and an organization administrator may not write a platform server.
+    assert_eq!(
+        w.ops.oauth_client_target(&stranger, id).await.err(),
+        Some(ServerAdminError::NotFound)
+    );
+    assert!(matches!(
+        w.ops.oauth_client_target(&member, id).await.err(),
+        Some(ServerAdminError::Forbidden | ServerAdminError::NotFound)
+    ));
+    assert!(matches!(
+        w.ops
+            .oauth_client_target(&platform_only, platform)
+            .await
+            .err(),
+        Some(ServerAdminError::Forbidden | ServerAdminError::NotFound)
+    ));
+    assert!(
+        w.ops
+            .register_oauth_client(&member, id, confidential_client(CLIENT_SECRET, None))
+            .await
+            .is_err()
+    );
+    let nothing = sqlx::query_scalar!(
+        r#"SELECT (SELECT count(*) FROM credentials) + (SELECT count(*) FROM mcp_oauth_clients) AS "n!""#
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(nothing, 0, "a refused caller stores nothing");
+
+    // The owner's administrator registers; the secret lands in a credential of the owner.
+    let def = w.ops.oauth_client_target(&owner, id).await.unwrap();
+    assert_eq!(def.name, "saved_oauth");
+    w.ops
+        .register_oauth_client(&owner, id, confidential_client(CLIENT_SECRET, None))
+        .await
+        .unwrap();
+    let stored = sqlx::query!(
+        r#"SELECT c.token_endpoint_auth_method AS "method!", k.owner_org,
+                  (s.oauth_client_id = c.id) AS "linked!"
+             FROM mcp_oauth_clients c
+             JOIN mcp_servers s ON s.id = c.server_id
+             JOIN credentials k ON k.id = c.credential_id
+            WHERE c.server_id = $1"#,
+        litellm_infra_postgres::ids::to_uuid(id.ulid())
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(stored.linked);
+    assert_eq!(stored.method, "client_secret_basic");
+    assert_eq!(
+        stored.owner_org,
+        Some(litellm_infra_postgres::ids::to_uuid(org.ulid()))
+    );
+    let audited = sqlx::query_scalar!(
+        "SELECT action FROM audit_log WHERE action IN ('mcp_server.oauth_client_register', 'credential.create') ORDER BY id"
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        ["credential.create", "mcp_server.oauth_client_register"]
+    );
+    let leaked = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM (
+               SELECT c::text AS t FROM mcp_oauth_clients c
+               UNION ALL SELECT a::text FROM audit_log a
+           ) held WHERE t LIKE '%' || $1 || '%'"#,
+        CLIENT_SECRET
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0);
+
+    // A server has one client: asking again changes nothing.
+    assert_eq!(
+        w.ops.oauth_client_target(&owner, id).await.err(),
+        Some(ServerAdminError::OauthClientExists)
+    );
+    assert_eq!(
+        w.ops
+            .register_oauth_client(&owner, id, confidential_client("another-secret-9", None))
+            .await
+            .err(),
+        Some(ServerAdminError::OauthClientExists)
+    );
+    let credentials = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM credentials"#)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(credentials, 1);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_credential_is_refused_when_the_key_that_sealed_it_is_no_longer_active() {
+    let w = world("http_mcp_ops_stale_kek").await;
+    let org = w.org_a;
+    let body = server("stale_kek", Some(org), "https://mcp.example.org/mcp");
+    // A rotation that activates another key after a credential was sealed must refuse the write of
+    // that record: the repository is handed a record sealed under the key that is now retired.
+    let sealed_under_old = w
+        .sealing
+        .prepare_new(
+            litellm_ports::config::ConfigScope::Org(org),
+            None,
+            "stale-client",
+            CredentialKind::OauthClientCredentials,
+            br#"{"token_endpoint":"https://issuer.example.org/token","client_id":"c","client_secret":"s"}"#,
+            None,
+            Vec::new(),
+            &kek(),
+        )
+        .unwrap();
+    sqlx::query!("UPDATE kek_state SET active_kek_id = 'kek-2' WHERE id = 1")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let server_id = McpServerId::new(Ulid::new());
+    let created = litellm_ports::mcp::McpServerRepo::create(
+        &PgMcpServerRepo::new(&w.pools),
+        &litellm_ports::tenancy::AuditEntry {
+            id: litellm_domain::ids::EventId::new(Ulid::new()),
+            actor_kind: litellm_ports::tenancy::AuditActorKind::System,
+            actor_id: "suite".to_owned(),
+        },
+        server_id,
+        &parse_def(&body),
+        w.admin,
+        Some(&litellm_ports::mcp_server_ops::PromotedOAuthClient {
+            issuer: "https://issuer.example.org".to_owned(),
+            client_id: "c".to_owned(),
+            redirect_uris: Vec::new(),
+            expires_at: None,
+            credential: Some(litellm_ports::mcp_server_ops::PromotedCredential {
+                credential: sealed_under_old,
+                audit: litellm_ports::tenancy::AuditEntry {
+                    id: litellm_domain::ids::EventId::new(Ulid::new()),
+                    actor_kind: litellm_ports::tenancy::AuditActorKind::System,
+                    actor_id: "suite".to_owned(),
+                },
+            }),
+            auth_method: litellm_domain::mcp::auth::ClientAuthMethod::ClientSecretBasic,
+        }),
+        None,
+    )
+    .await;
+    assert!(
+        created.is_err(),
+        "a record sealed under a retired key is refused"
+    );
+    let written = sqlx::query_scalar!(
+        r#"SELECT (SELECT count(*) FROM credentials) + (SELECT count(*) FROM mcp_oauth_clients)
+                + (SELECT count(*) FROM mcp_servers WHERE id = $1) AS "n!""#,
+        litellm_infra_postgres::ids::to_uuid(server_id.ulid())
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(written, 0, "the server row rolls back with the credential");
     w.close().await;
 }
 
