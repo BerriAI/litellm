@@ -2359,6 +2359,22 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         return {"includeThoughts": VertexGeminiConfig._include_thoughts(thinking_config.get("includeThoughts"))}
 
+    def _forwards_penalty(
+        self, param: str, *, nonzero: bool, model: str, drop_params: bool, allowed_openai_params: Sequence[str]
+    ) -> bool:
+        return self._supports_penalty_parameters(model)
+
+    def _served_thinking_config(
+        self,
+        thinking_config: GeminiThinkingConfig,
+        *,
+        param: str,
+        model: str,
+        drop_params: bool,
+        allowed_openai_params: Sequence[str],
+    ) -> GeminiThinkingConfig:
+        return thinking_config
+
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
         return "drops"
 
@@ -2517,12 +2533,15 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     allow_integer_enums=allow_integer_enums,
                     pin_consts=pins_fit,
                 )
-            elif param == "frequency_penalty":
-                if self._supports_penalty_parameters(model):
-                    optional_params["frequency_penalty"] = value
-            elif param == "presence_penalty":
-                if self._supports_penalty_parameters(model):
-                    optional_params["presence_penalty"] = value
+            elif param in ("frequency_penalty", "presence_penalty"):
+                if self._forwards_penalty(
+                    param,
+                    nonzero=value not in (None, 0),
+                    model=model,
+                    drop_params=drop_params,
+                    allowed_openai_params=allowed_openai_params,
+                ):
+                    optional_params[param] = value
             elif param == "logprobs":
                 optional_params["responseLogprobs"] = value
             elif param == "top_logprobs":
@@ -2576,10 +2595,16 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         param_name="reasoning_effort",
                         param_description="thinking_budget",
                     )
-                    optional_params["thinkingConfig"] = self._without_undeclared_thinking_level(
-                        VertexGeminiConfig._map_reasoning_effort(
-                            effort=effort_value, model=model, reasoning_effort=value
+                    optional_params["thinkingConfig"] = self._served_thinking_config(
+                        self._without_undeclared_thinking_level(
+                            VertexGeminiConfig._map_reasoning_effort(
+                                effort=effort_value, model=model, reasoning_effort=value
+                            ),
+                            model=model,
+                            drop_params=drop_params,
+                            allowed_openai_params=allowed_openai_params,
                         ),
+                        param=param,
                         model=model,
                         drop_params=drop_params,
                         allowed_openai_params=allowed_openai_params,
@@ -2591,9 +2616,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     param_name="thinking",
                     param_description="thinking_budget",
                 )
-                optional_params["thinkingConfig"] = VertexGeminiConfig._map_thinking_param(
-                    cast(AnthropicThinkingParam, value),
+                optional_params["thinkingConfig"] = self._served_thinking_config(
+                    VertexGeminiConfig._map_thinking_param(cast(AnthropicThinkingParam, value), model=model),
+                    param=param,
                     model=model,
+                    drop_params=drop_params,
+                    allowed_openai_params=allowed_openai_params,
                 )
             elif param == "modalities" and isinstance(value, list):
                 response_modalities = self.map_response_modalities(value)

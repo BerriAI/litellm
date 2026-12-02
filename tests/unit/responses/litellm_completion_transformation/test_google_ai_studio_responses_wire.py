@@ -16,7 +16,7 @@ from tests.unit.proxy.conftest import httpx_transport
 pytestmark: Final = pytest.mark.usefixtures(httpx_transport.__name__)
 _GEMINI_URL: Final = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-2.5-flash:(?:generateContent|streamGenerateContent).*"
+    "gemini-2.5-flash(?:-lite)?:(?:generateContent|streamGenerateContent).*"
 )
 _GEMINI_3_8_MODEL: Final = "gemini/gemini-3.8-flash"
 _GEMINI_3_8_URL: Final = r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-3\.8-flash:generateContent.*"
@@ -103,7 +103,7 @@ async def test_empty_responses_tool_output_reaches_gemini_without_json_text(
             return_value=httpx.Response(status_code=200, json=_function_call_response("signature"))
         )
         response: Final = await litellm.aresponses(
-            model="gemini/gemini-2.5-flash",
+            model="gemini/gemini-2.5-flash-lite",
             api_key="test-key",
             input=[
                 {"role": "user", "content": "Check the weather"},

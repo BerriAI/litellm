@@ -3737,7 +3737,7 @@ def test_responses_api_parallel_identical_calls_reach_gemini_2_as_separate_funct
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(input_items, {})
 
     parts: Final = _parts_of(
-        gemini_convert_messages_with_history(messages, model="gemini-2.5-flash", custom_llm_provider="gemini")
+        gemini_convert_messages_with_history(messages, model="gemini-2.5-flash-lite", custom_llm_provider="gemini")
     )
 
     assert _function_call_parts(parts) == [

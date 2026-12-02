@@ -232,7 +232,7 @@ def _weather_tool_result_messages(text: JsonValue) -> list[dict[str, object]]:
     ]
 
 
-_COUNT_TOKENS_URL: Final = "https://count-tokens.test/v1beta/models/gemini-2.5-flash:countTokens"
+_COUNT_TOKENS_URL: Final = "https://count-tokens.test/v1beta/models/gemini-2.5-flash-lite:countTokens"
 
 
 @pytest.mark.asyncio
@@ -243,11 +243,11 @@ async def test_google_ai_studio_count_tokens_rejects_a_non_string_tool_result_te
     count_route: Final = respx_mock.post(_COUNT_TOKENS_URL).respond(200, json={"totalTokens": 11})
 
     result: Final = await GoogleAIStudioTokenCounter().count_tokens(
-        model_to_use="gemini-2.5-flash",
+        model_to_use="gemini-2.5-flash-lite",
         messages=_weather_tool_result_messages(text),
         contents=None,
         deployment={"litellm_params": {"api_key": "test-key", "api_base": "https://count-tokens.test"}},
-        request_model="gemini/gemini-2.5-flash",
+        request_model="gemini/gemini-2.5-flash-lite",
         messages_format="anthropic",
     )
 
@@ -266,11 +266,11 @@ async def test_google_ai_studio_count_tokens_rejects_a_non_string_user_text_with
     count_route: Final = respx_mock.post(_COUNT_TOKENS_URL).respond(200, json={"totalTokens": 11})
 
     result: Final = await GoogleAIStudioTokenCounter().count_tokens(
-        model_to_use="gemini-2.5-flash",
+        model_to_use="gemini-2.5-flash-lite",
         messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "text", "text": text}]}],
         contents=None,
         deployment={"litellm_params": {"api_key": "test-key", "api_base": "https://count-tokens.test"}},
-        request_model="gemini/gemini-2.5-flash",
+        request_model="gemini/gemini-2.5-flash-lite",
         messages_format="anthropic",
     )
 
@@ -288,13 +288,13 @@ async def test_google_ai_studio_count_tokens_leaves_out_a_numeric_tool_result_te
     count_route: Final = respx_mock.post(_COUNT_TOKENS_URL).respond(200, json={"totalTokens": 11})
 
     result: Final = await GoogleAIStudioTokenCounter().count_tokens(
-        model_to_use="gemini-2.5-flash",
+        model_to_use="gemini-2.5-flash-lite",
         messages=_weather_tool_result_messages(5),
         contents=None,
         deployment={
             "litellm_params": {"api_key": "test-key", "api_base": "https://count-tokens.test", "drop_params": True}
         },
-        request_model="gemini/gemini-2.5-flash",
+        request_model="gemini/gemini-2.5-flash-lite",
         messages_format="anthropic",
     )
 
