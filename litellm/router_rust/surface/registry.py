@@ -62,11 +62,11 @@ from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.cost_calculator import (
+    base_model_declares_rates,
     base_model_for_pricing,
     bedrock_profile_pricing,
-    bedrock_registration_has_prices,
+    cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
-    unpriced_bedrock_arn,
 )
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -478,20 +478,22 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     if not is_bedrock_application_inference_profile_arn(model):
         return None
     params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
-    if not _bedrock_profile(params, model) or not unpriced_bedrock_arn(cost_map_backend_model(deployment)):
+    if not _bedrock_profile(params, model) or base_model_declares_rates(cost_map_backend_model(deployment), "bedrock"):
         return None
     custom_pricing: Final = {
         field: value
         for field in CustomPricingLiteLLMParams.model_fields
         if (value := params.get(field, deployment.model_info.get(field))) is not None
     }
-    if bedrock_registration_has_prices(custom_pricing):
+    if cost_map_entry_prices_anything(custom_pricing):
         return None
+    model_name: Final = deployment.model_info.team_public_model_name or deployment.model_name
     warning: Final = (
-        f"Deployment '{deployment.model_name}' calls the Bedrock application inference profile '{model}' with no "
-        "model_info.base_model. The profile ARN does not name a model, so litellm cannot price these calls and "
-        "records $0 spend for them. Set model_info.base_model to the id the profile was copied from, such as "
-        "us.<model id> for a copy of a cross-region inference profile, to track their cost."
+        f"Deployment '{model_name}' calls the Bedrock application inference profile '{model}' with no "
+        "model_info.base_model that litellm can price. The profile ARN does not name a model, so litellm records $0 "
+        "spend for these calls. Set model_info.base_model to the cost map id of the model the profile was copied "
+        "from, such as us.<model id> for a copy of a cross-region inference profile, to track their cost. "
+        "base_model also decides which request params litellm sends for that model."
     )
     verbose_router_logger.warning(warning)
     return warning

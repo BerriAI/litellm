@@ -1000,12 +1000,12 @@ def _is_rate_field(field: str) -> bool:
     return field in _NON_TOKEN_RATE_FIELDS or ("cost_per" in field and "token" in field)
 
 
-def _cost_map_entry_prices_anything(entry: Mapping[str, object]) -> bool:
+def cost_map_entry_prices_anything(entry: Mapping[str, object]) -> bool:
     return any(value is not None and _is_rate_field(field) for field, value in entry.items())
 
 
-def bedrock_registration_has_prices(entry: Mapping[str, object]) -> bool:
-    return _cost_map_entry_prices_anything(entry) or any(
+def _bedrock_registration_has_prices(entry: Mapping[str, object]) -> bool:
+    return cost_map_entry_prices_anything(entry) or any(
         value is not None and field.startswith("cache_") and is_server_derived_pricing_key(field)
         for field, value in entry.items()
     )
@@ -1018,7 +1018,7 @@ def _bedrock_cost_registration(model: str | None) -> tuple[str, Mapping[str, obj
         (
             (key, entry)
             for key, entry in runtime_model_cost_registrations(model, "bedrock")
-            if bedrock_registration_has_prices(entry)
+            if _bedrock_registration_has_prices(entry)
         ),
         None,
     )
@@ -1059,7 +1059,7 @@ def _served_model_rates(model: str, profile_key: str) -> Mapping[str, object]:
 
 def cost_map_key_prices_anything(key: str) -> bool:
     entry: Final = _raw_cost_map_entry(key)
-    return entry is not None and _cost_map_entry_prices_anything(entry)
+    return entry is not None and cost_map_entry_prices_anything(entry)
 
 
 def _declared_pricing_fields(entry: Mapping[str, object]) -> Mapping[str, object]:
@@ -1100,6 +1100,12 @@ def _base_model_pricing_provider(base_model: str, custom_llm_provider: str | Non
     if own_model_info is None or not _declares_rates(own_model_info):
         return None
     return own_model_info["litellm_provider"]
+
+
+def base_model_declares_rates(base_model: str, custom_llm_provider: str | None) -> bool:
+    return _declares_rates(_cost_map_model_info(base_model, custom_llm_provider)) or (
+        _base_model_pricing_provider(base_model, custom_llm_provider) is not None
+    )
 
 
 def _routed_model_pricing_provider(
@@ -1177,7 +1183,7 @@ def select_model_name_for_cost_calc(
     if custom_pricing is True:
         if router_model_id is not None and router_model_id in litellm.model_cost:
             entry: Final = litellm.model_cost[router_model_id]
-            if _cost_map_entry_prices_anything(entry):
+            if cost_map_entry_prices_anything(entry):
                 return_model = router_model_id
             else:
                 return_model = model
@@ -1233,7 +1239,7 @@ def declared_cost_map_pricing(key: str, model: str, custom_llm_provider: str | N
 
 def _resolves_to_rates(model: str, custom_llm_provider: str | None) -> bool:
     key: Final = cached_cost_map_key(model, custom_llm_provider)
-    return key is not None and _cost_map_entry_prices_anything(
+    return key is not None and cost_map_entry_prices_anything(
         declared_cost_map_pricing(key, model, custom_llm_provider)
     )
 
@@ -3164,7 +3170,7 @@ def _is_unpriced_generalized_candidate(candidate: _CostCandidate) -> bool:
     if model is None:
         return False
     rule_info: Final = unmapped_model_generalization(model, pricing_provider)
-    return rule_info is not None and not _cost_map_entry_prices_anything(rule_info)
+    return rule_info is not None and not cost_map_entry_prices_anything(rule_info)
 
 
 def _ai21_catalog_candidates(
@@ -3194,7 +3200,7 @@ def _resolves_to_numeric_rates(model: str, custom_llm_provider: str) -> bool:
     scalar_rates: Final = tuple(
         value for field, value in entry.items() if field != "tiered_pricing" and _is_rate_field(field)
     )
-    return _cost_map_entry_prices_anything(entry) and all(
+    return cost_map_entry_prices_anything(entry) and all(
         value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)) for value in scalar_rates
     )
 
@@ -3463,7 +3469,7 @@ def _has_registered_rerank_price(call_type: str | None, model: str | None, custo
     if call_type not in _RERANK_CALL_TYPES or model is None or custom_llm_provider is None:
         return False
     return any(
-        _cost_map_entry_prices_anything(entry)
+        cost_map_entry_prices_anything(entry)
         for _, entry in provider_matched_runtime_model_cost_registrations(model, custom_llm_provider)
     )
 
@@ -4432,7 +4438,7 @@ def _cost_map_entry_declares_pricing(model_name: str, custom_llm_provider: str) 
         litellm.model_cost.get(model_name),
         litellm.model_cost.get(f"{custom_llm_provider}/{model_name}"),
     )
-    return any(entry is not None and _cost_map_entry_prices_anything(entry) for entry in entries)
+    return any(entry is not None and cost_map_entry_prices_anything(entry) for entry in entries)
 
 
 def _first_priced_realtime_token_costs(

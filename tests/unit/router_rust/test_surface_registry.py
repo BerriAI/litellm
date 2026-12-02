@@ -34,8 +34,22 @@ def _profile_deployment(
 
 @pytest.mark.parametrize(
     "model_info",
-    [None, {"regional_processing_uplift_multiplier_us": 1.1}, {"output_vector_size": 1024}],
-    ids=["no-pricing", "uplift-multiplier-only", "output-vector-size-only"],
+    [
+        None,
+        {"regional_processing_uplift_multiplier_us": 1.1},
+        {"output_vector_size": 1024},
+        {"cache_read_input_token_cost": 0.0000001},
+        {"base_model": "anthropic.claude-haiku-5-5-typo"},
+        {"base_model": PROFILE_ARN},
+    ],
+    ids=[
+        "no-pricing",
+        "uplift-multiplier-only",
+        "output-vector-size-only",
+        "cache-read-price-only",
+        "base_model-the-cost-map-lacks",
+        "base_model-is-the-profile-arn",
+    ],
 )
 def test_loading_an_application_profile_arn_without_base_model_warns_once(
     model_info: dict[str, object] | None, caplog: pytest.LogCaptureFixture
@@ -57,6 +71,7 @@ def test_loading_an_application_profile_arn_without_base_model_warns_once(
     ("litellm_params", "model_info"),
     [
         ({"model": f"bedrock/converse/{PROFILE_ARN}"}, {"base_model": "anthropic.claude-haiku-5-5"}),
+        ({"model": f"bedrock/converse/{PROFILE_ARN}"}, {"base_model": "us.anthropic.claude-haiku-5-5"}),
         ({"model": f"bedrock/converse/{PROFILE_ARN}", "base_model": "anthropic.claude-haiku-5-5"}, None),
         (
             {
@@ -73,6 +88,7 @@ def test_loading_an_application_profile_arn_without_base_model_warns_once(
     ],
     ids=[
         "model_info-base_model",
+        "model_info-cross-region-base_model",
         "litellm_params-base_model",
         "litellm_params-custom-pricing",
         "model_info-custom-pricing",
@@ -112,6 +128,36 @@ def test_an_application_profile_arn_priced_through_register_model_loads_without_
 
     assert _unpriced_warnings(caplog) == []
     assert litellm.cost_per_token(model=model, prompt_tokens=1000, completion_tokens=1000) == (0.001, 0.005)
+
+
+def test_an_application_profile_arn_registered_with_only_a_multiplier_still_warns(caplog: pytest.LogCaptureFixture):
+    model: Final = f"bedrock/converse/{PROFILE_ARN}"
+    litellm.register_model(
+        {model: {"regional_processing_uplift_multiplier_us": 1.1, "litellm_provider": "bedrock", "mode": "chat"}}
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(model_list=[_profile_deployment("claude-arn-multiplier-only", {"model": model})])
+
+    assert len(_unpriced_warnings(caplog)) == 1
+    assert litellm.cost_per_token(model=model, prompt_tokens=1000, completion_tokens=1000) == (0.0, 0.0)
+
+
+def test_the_warning_names_a_team_model_by_the_name_the_admin_gave_it(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(
+            model_list=[
+                _profile_deployment(
+                    "model_name_team-1_0b9f2c4e",
+                    {"model": f"bedrock/converse/{PROFILE_ARN}"},
+                    {"team_id": "team-1", "team_public_model_name": "claude-team"},
+                )
+            ]
+        )
+
+    warnings: Final = _unpriced_warnings(caplog)
+    assert len(warnings) == 1
+    assert "'claude-team'" in warnings[0]
 
 
 def test_an_application_profile_arn_deployment_skipped_for_this_environment_does_not_warn(
