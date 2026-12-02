@@ -2,7 +2,10 @@
 //! predictor, calibration, the Fuse solver forecast and operator dimensions. No I/O: the
 //! classifier calls that may follow live in the application layer.
 
+pub mod breaker;
 pub mod calibration;
+pub mod capability;
+pub mod classify;
 pub mod compaction;
 pub mod custom_dims;
 pub mod fuse;
