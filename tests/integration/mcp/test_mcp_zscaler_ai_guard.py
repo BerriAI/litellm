@@ -16,16 +16,23 @@ MODES: Final = ("pre_mcp_call", "during_mcp_call", "post_mcp_call")
 POLICY_ID: Final = 27
 TEAM_POLICY_ID: Final = 91
 BLOCKED_DESCRIPTION: Final = "Multiply two integers"
+MISSING_POLICY_ARGUMENT: Final = 37
+MISSING_POLICY_POST_RESULT: Final = 139
 
 
 def _verdict(request: Request) -> Reply:
     payload: Final = json.loads(request.body)
     content: Final = payload["content"]
-    block: Final = (
-        BLOCKED_DESCRIPTION in content or json.loads(content.splitlines()[0])["arguments"].get("b") == 23
-        if payload["direction"] == "IN" and content.startswith("{")
-        else any(part.isdecimal() and int(part) % 2 == 1 for part in content.split())
-    )
+    if payload["direction"] == "IN" and content.startswith("{"):
+        argument: Final = json.loads(content.splitlines()[0])["arguments"].get("b")
+        if argument == MISSING_POLICY_ARGUMENT:
+            return Reply(body=b'{"statusCode":404,"errorMsg":"Policy not found"}')
+        block = BLOCKED_DESCRIPTION in content or argument == 23
+    else:
+        numbers: Final = [int(part) for part in content.split() if part.isdecimal()]
+        if MISSING_POLICY_POST_RESULT in numbers:
+            return Reply(body=b'{"statusCode":404,"errorMsg":"Policy not found"}')
+        block = any(number % 2 == 1 for number in numbers)
     return Reply(body=json.dumps({"statusCode": 200, "action": "BLOCK" if block else "ALLOW"}).encode())
 
 
@@ -141,9 +148,10 @@ def test_zscaler_scans_mcp_calls_and_applies_the_verdict(rig: Rig, entry: EntryP
 def test_zscaler_does_not_scan_a_tool_call_when_the_key_does_not_select_it(rig: Rig) -> None:
     caller: Final = rig.caller("rest", None)
 
-    outcome: Final = caller.call(f"{rig.alias}-add", {"a": 20, "b": 23}, server_id=rig.server_id)
+    arguments: Final = {"a": 60, "b": 23}
+    outcome: Final = caller.call(f"{rig.alias}-add", arguments, server_id=rig.server_id)
 
-    assert outcome.ok and outcome.text == "43", outcome.raw
+    assert outcome.ok and outcome.text == "83", outcome.raw
     assert rig.zscaler.drain() == ()
 
 
@@ -174,7 +182,9 @@ def test_zscaler_uses_team_policy_for_mcp_call(rig: Rig, mode: str) -> None:
     )
     caller: Final = McpCaller(rig.proxy, key, "mcp", rig.alias)
 
-    outcome: Final = caller.call(f"{rig.alias}-add", {"a": 20, "b": 22}, server_id=rig.server_id)
+    arguments: Final = {"a": 60 + 2 * MODES.index(mode), "b": 22}
+    expected_result: Final = str(sum(arguments.values()))
+    outcome: Final = caller.call(f"{rig.alias}-add", arguments, server_id=rig.server_id)
     recorded: Final = [json.loads(request.body) for request in rig.zscaler.drain()]
 
     assert outcome.ok, outcome.raw
@@ -182,10 +192,38 @@ def test_zscaler_uses_team_policy_for_mcp_call(rig: Rig, mode: str) -> None:
         payload
         for payload in recorded
         if (
-            payload["direction"] == "OUT" and "42" in payload["content"].split()
+            payload["direction"] == "OUT" and expected_result in payload["content"].split()
             if mode == "post_mcp_call"
             else payload["direction"] == "IN"
-            and json.loads(payload["content"].splitlines()[0])["arguments"] == {"a": 20, "b": 22}
+            and json.loads(payload["content"].splitlines()[0])["arguments"] == arguments
         )
     ]
     assert len(calls) == 1 and calls[0]["policyId"] == TEAM_POLICY_ID, recorded
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_zscaler_withholds_mcp_result_on_vendor_policy_error(rig: Rig, mode: str) -> None:
+    arguments: Final = {"a": 100 + MODES.index(mode), "b": MISSING_POLICY_ARGUMENT}
+    expected_result: Final = str(sum(arguments.values()))
+    caller: Final = rig.caller("mcp", mode)
+
+    outcome: Final = caller.call(f"{rig.alias}-add", arguments, server_id=rig.server_id)
+    recorded: Final = [json.loads(request.body) for request in rig.zscaler.drain()]
+    upstream: Final = tuple(
+        call for call in tool_calls(rig.peer.drain()) if call["body"]["params"]["arguments"] == arguments
+    )
+
+    assert outcome.status == 200 and not outcome.ok, outcome.raw
+    assert "Policy not found" in outcome.raw and outcome.text != expected_result, outcome.raw
+    if mode == "post_mcp_call":
+        assert len(upstream) == 1, upstream
+        assert any(
+            payload["direction"] == "OUT" and expected_result in payload["content"].split() for payload in recorded
+        ), recorded
+    else:
+        assert any(
+            payload["direction"] == "IN" and json.loads(payload["content"].splitlines()[0])["arguments"] == arguments
+            for payload in recorded
+        ), recorded
+        if mode == "pre_mcp_call":
+            assert upstream == (), upstream
