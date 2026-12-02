@@ -1168,6 +1168,9 @@ export interface UserInfoV2Response {
   user_role: string | null;
   spend: number;
   max_budget: number | null;
+  rollover_max_budget?: number | null;
+  rollover_credit?: number | null;
+  effective_max_budget?: number | null;
   tpm_limit?: number | null;
   rpm_limit?: number | null;
   models: string[];
@@ -1856,7 +1859,7 @@ export const deleteAllowedIP = async (accessToken: string, ip: string) => {
 
 export const updateUsefulLinksCall = async (
   accessToken: string,
-  useful_links: Record<string, string | { url: string; index: number }>,
+  useful_links: Record<string, string | { url: unknown; index: number }>,
 ) => {
   try {
     return await apiClient.post(`/model_hub/update_useful_links`, {
@@ -1901,7 +1904,7 @@ export const modelAvailableCall = async (
 
 export const userFilterUICall = async (accessToken: string, params: URLSearchParams) => {
   try {
-    return await apiClient.get(`/user/filter/ui`, {
+    return await apiClient.get<components["schemas"]["LiteLLM_UserTableFiltered"][]>(`/user/filter/ui`, {
       accessToken,
       query: {
         user_email: params.get("user_email") || undefined,
@@ -1932,6 +1935,7 @@ interface UiSpendLogsParams {
   span_type?: string;
   /** Filter by model name (e.g. "gpt-4") */
   model?: string;
+  model_group?: string;
   /** Filter by model ID (litellm model deployment id) */
   model_id?: string;
   key_alias?: string;
@@ -1954,6 +1958,7 @@ interface UiSpendLogsCallOptions {
   page?: number;
   page_size?: number;
   params?: UiSpendLogsParams;
+  signal?: AbortSignal;
 }
 
 export const uiSpendLogsCall = async ({
@@ -1963,6 +1968,7 @@ export const uiSpendLogsCall = async ({
   page = 1,
   page_size = 50,
   params = {},
+  signal,
 }: UiSpendLogsCallOptions) => {
   try {
     // Construct base URL
@@ -1997,6 +2003,7 @@ export const uiSpendLogsCall = async ({
         [globalLitellmHeaderName]: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
       },
+      signal,
     });
 
     if (!response.ok) {

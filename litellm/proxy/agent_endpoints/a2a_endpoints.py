@@ -132,6 +132,11 @@ def _httpx_url(url: object) -> str | httpx.URL:
     return httpx.URL(url)  # pyright: ignore[reportArgumentType]  # httpx.URL raises its own TypeError
 
 
+def _post_url(url: object) -> str:
+    target: Final = _httpx_url(url)
+    return target if isinstance(target, str) else str(target)
+
+
 def _sse_event(payload: object) -> str:
     """Frame a JSON-RPC object as a single A2A SSE event (``data: <json>\\n\\n``)."""
     return f"data: {json.dumps(payload)}\n\n"
@@ -386,7 +391,7 @@ def _jsonrpc_body(response: _JsonRpcResponse) -> dict[str, object]:
 
 
 async def _forward_jsonrpc(
-    agent_url: str,
+    agent_url: object,
     body: dict[str, object],
     extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
@@ -398,7 +403,7 @@ async def _forward_jsonrpc(
         llm_provider=httpxSpecialProvider.A2A,
         params={"timeout": 60.0},
     )
-    resp: Final = await handler.post(agent_url, json=body, headers=headers)
+    resp: Final = await handler.post(_post_url(agent_url), json=body, headers=headers)
     try:
         result: Final = _jsonrpc_body(resp)
     except Exception:
@@ -854,7 +859,7 @@ async def invoke_agent_a2a(
             # downstream via ``get_forward_metadata``. Stripping it here would
             # collide with litellm's spend-tracking ``metadata`` kwarg and
             # silently drop the caller's A2A request-level metadata.
-            params_to_remove: Final = []
+            params_to_remove: Final[list[str]] = []
             for key, value in params.items():
                 if key in all_litellm_params and key not in {"id", "metadata"}:
                     params_to_remove.append(key)
@@ -1027,7 +1032,7 @@ async def invoke_agent_a2a(
         if _agent_guardrails:
             if not isinstance(_agent_guardrails, list):
                 _agent_guardrails = [_agent_guardrails]
-            _existing_guardrails: list = data.get("guardrails") or []
+            _existing_guardrails: list[object] = data.get("guardrails") or []
             if not isinstance(_existing_guardrails, list):
                 _existing_guardrails = [_existing_guardrails]
             data["guardrails"] = _existing_guardrails + [g for g in _agent_guardrails if g not in _existing_guardrails]
@@ -1123,7 +1128,8 @@ async def invoke_agent_a2a(
             "tasks/pushNotificationConfig/delete",
             "agent/getAuthenticatedExtendedCard",
         }:
-            if not agent_url:
+            task_url: Final[object] = agent_url
+            if not task_url:
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
             if is_str_keyed_dict(params):
                 params = normalize_request_params(params, served_version, method=method)
@@ -1154,7 +1160,7 @@ async def invoke_agent_a2a(
                 "method": method,
                 "params": params,
             }
-            result = await _forward_jsonrpc(agent_url, forward_body, extra_headers=agent_extra_headers)
+            result = await _forward_jsonrpc(task_url, forward_body, extra_headers=agent_extra_headers)
             if method == "agent/getAuthenticatedExtendedCard":
                 card: Final = result.get("result")
                 if isinstance(card, dict):

@@ -49,7 +49,7 @@ from litellm.redis.stores.spend_counters import user_window_counter
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
@@ -898,7 +898,7 @@ async def test_increment_spend_counters_pipeline_failure_invalidates_all_counter
     instead of trusting a value the write may have partially applied."""
     spend = _warm_counters_behind_a_failing_pipeline(monkeypatch, failure="transport")
 
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await _increment_every_spend_counter()
 
     _assert_every_pending_counter_invalidated(spend)
@@ -1225,7 +1225,7 @@ async def test_apply_spend_counter_increments_redis_timeout_invalidates_and_retu
 async def test_apply_spend_counter_increments_other_redis_error_invalidates_and_raises(monkeypatch):
     spend = _spend_counters(monkeypatch, memory={"spend:key:k": 1.0, "spend:team:t": 1.0}, fail_pipelines=True)
 
-    with pytest.raises(NativeRedisStoreError, match="transport"):
+    with pytest.raises(RedisStoreError, match="transport"):
         await ps._apply_spend_counter_increments(_two_pending_increments())
 
     assert spend.memory == {}
@@ -1274,8 +1274,139 @@ async def test_ensure_spend_counter_initialized_cold_seeds_from_source_cache(
     )
 
     assert fake_user_cache.async_get_cache.called is True
-    assert spend.commands == ["GET spend:user:u", "INCRBYFLOAT spend:user:u 7.0"]
+    assert spend.commands == ["GET spend:user:u", "SETMAX spend:user:u 7.0", "INCRBYFLOAT spend:user:u 0.0"]
     assert spend.redis == {"spend:user:u": 7.0}
+
+
+class _SharedAuthRoundTrip(FakeAuthCache):
+    """The shared auth cache's Redis with a ``GET`` whose reply takes a round trip; ``in_flight`` runs before it lands."""
+
+    def __init__(self, redis: dict[str, object], in_flight: Callable[[], Awaitable[object]] | None = None) -> None:
+        super().__init__(redis=redis)
+        self._in_flight: Final = in_flight
+
+    async def get(self, key: str, request: object) -> object:
+        await (asyncio.sleep(0) if self._in_flight is None else self._in_flight())
+        return await super().get(key, request)
+
+
+def _cache_end_user_spend(
+    monkeypatch: pytest.MonkeyPatch,
+    end_user_id: str,
+    spend: float,
+    in_flight: Callable[[], Awaitable[object]] | None = None,
+) -> None:
+    cache, _ = shared_cache(_SharedAuthRoundTrip({f"end_user_id:{end_user_id}": {"spend": spend}}, in_flight))
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redis", [{}, None], ids=["redis", "memory_only"])
+async def test_ensure_spend_counter_initialized_overlapping_cold_seeds_hold_the_cached_spend_once(
+    monkeypatch: pytest.MonkeyPatch, redis: dict[str, float] | None
+) -> None:
+    spend: Final = _spend_counters(monkeypatch, redis=redis)
+    end_user_id: Final = f"overlapping-{'memory' if redis is None else 'redis'}"
+    # The ledger twin runs this test again on its own event loop, and a reseed lock belongs to the loop that made it.
+    monkeypatch.setattr(ps.SpendCounterReseed, "_locks", type(ps.SpendCounterReseed._locks)())
+    _cache_end_user_spend(monkeypatch, end_user_id, 6.0)
+    monkeypatch.setattr(ps, "prisma_client", _make_prisma_with_end_user_row(spend=5.5))
+
+    await asyncio.gather(
+        *(
+            ps._ensure_spend_counter_initialized(
+                counter_key=f"spend:end_user:{end_user_id}", source_cache_key=AuthObject.end_user(end_user_id)
+            )
+            for _ in range(5)
+        )
+    )
+
+    assert (spend.memory if redis is None else spend.redis) == {f"spend:end_user:{end_user_id}": 6.0}
+
+
+@pytest.mark.asyncio
+async def test_ensure_spend_counter_initialized_cold_seed_keeps_the_cached_spend_when_a_charge_landed_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spend: Final = _spend_counters(monkeypatch)
+
+    async def _charge_lands() -> None:
+        await ps._increment_spend_counter_cache(counter_key="spend:end_user:charged-first", increment=0.25)
+
+    _cache_end_user_spend(monkeypatch, "charged-first", 6.0, in_flight=_charge_lands)
+    monkeypatch.setattr(ps, "prisma_client", None)
+
+    await ps._ensure_spend_counter_initialized(
+        counter_key="spend:end_user:charged-first", source_cache_key=AuthObject.end_user("charged-first")
+    )
+
+    assert spend.redis == {"spend:end_user:charged-first": 6.0}
+
+
+@pytest.mark.asyncio
+async def test_ensure_spend_counter_initialized_cold_seed_raises_when_redis_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spend: Final = _spend_counters(monkeypatch, fail=True)
+    _cache_end_user_spend(monkeypatch, "redis-down", 6.0)
+    monkeypatch.setattr(ps, "prisma_client", None)
+
+    with pytest.raises(RedisStoreError, match="transport"):
+        await ps._ensure_spend_counter_initialized(
+            counter_key="spend:end_user:redis-down", source_cache_key=AuthObject.end_user("redis-down")
+        )
+
+    assert spend.redis == {}
+    assert spend.memory == {}
+
+
+@pytest.mark.asyncio
+async def test_ensure_spend_counter_initialized_cold_seed_increments_when_redis_refuses_the_script(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spend: Final = _spend_counters(monkeypatch, failing=frozenset({"set_max"}), failure="rejected")
+    _cache_end_user_spend(monkeypatch, "no-lua", 6.0)
+    monkeypatch.setattr(ps, "prisma_client", None)
+
+    await ps._ensure_spend_counter_initialized(
+        counter_key="spend:end_user:no-lua", source_cache_key=AuthObject.end_user("no-lua")
+    )
+
+    assert spend.redis == {"spend:end_user:no-lua": 6.0}
+
+
+@pytest.mark.asyncio
+async def test_ensure_spend_counter_initialized_cold_seed_does_not_increment_when_the_script_may_have_applied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spend: Final = _spend_counters(monkeypatch, failing=frozenset({"set_max"}), failure="timeout")
+    _cache_end_user_spend(monkeypatch, "slow-redis", 6.0)
+    monkeypatch.setattr(ps, "prisma_client", None)
+
+    with pytest.raises(RedisStoreError, match="timeout"):
+        await ps._ensure_spend_counter_initialized(
+            counter_key="spend:end_user:slow-redis", source_cache_key=AuthObject.end_user("slow-redis")
+        )
+
+    assert spend.redis == {}
+
+
+@pytest.mark.asyncio
+async def test_get_current_spend_cold_end_user_counter_keeps_the_cached_spend_over_a_lagging_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spend: Final = _spend_counters(monkeypatch)
+    monkeypatch.setattr(ps, "prisma_client", _make_prisma_with_end_user_row(spend=9.5))
+
+    result: Final = await ps.get_current_spend(
+        counter_key="spend:end_user:customer-42",
+        fallback_spend=10.2,
+        max_budget=10.0,
+        fallback_authoritative=True,
+    )
+
+    assert result == 10.2
+    assert spend.redis == {}
 
 
 # ---------------------------------------------------------------------------
@@ -1421,7 +1552,7 @@ async def test_increment_spend_counter_cache_redis_error_raises_and_invalidates(
 ):
     spend = _spend_counters(monkeypatch, memory={"spend:key:k": 3.0}, fail=True)
 
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await ps._increment_spend_counter_cache(counter_key="spend:key:k", increment=1.0)
 
     assert spend.memory == {}
@@ -1461,7 +1592,7 @@ async def test_invalidate_spend_counter_swallows_redis_failure_no_raise(monkeypa
 async def test_update_cache_user_cache_failure_invalid_state_is_swallowed(monkeypatch):
     """An inner _update_user_cache raising must not propagate — update_cache
     catches and logs, the public coroutine still completes normally."""
-    cache, _ = shared_cache(FakeAuthCache(fail=NativeRedisStoreError("transport", "cache down")))
+    cache, _ = shared_cache(FakeAuthCache(fail=RedisStoreError("transport", "cache down")))
     monkeypatch.setattr(litellm, "max_budget", 100.0)
 
     result = await ps.update_cache(

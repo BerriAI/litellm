@@ -1,4 +1,6 @@
 "use client";
+import { LensCreateField } from "@/components/lens/LensControls";
+import { readLensPolicy, readLensPolicyJson, type LensPolicy } from "@/components/lens/lensPolicy";
 import { useTerminology } from "@/contexts/TerminologyContext";
 import { keyKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
@@ -8,7 +10,6 @@ import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings"
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useCan from "@/app/(dashboard)/hooks/useCan";
 import { parseTeamAdminEditableFields } from "@/components/team/teamAdminEditAccess";
-import { formatNumberWithCommas } from "@/utils/dataUtils";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ParseKeys } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
@@ -28,13 +29,14 @@ import { SearchSelect, type SearchSelectOption } from "@/components/shared/Searc
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
 import { ChevronDown, Info } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { type Control, useForm, useWatch, type UseFormSetValue } from "react-hook-form";
+import { type Control, useWatch, type UseFormSetValue } from "react-hook-form";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { isProxyAdminRole, rolesWithWriteAccess } from "../../utils/roles";
 import AgentSelector from "../agent_management/AgentSelector";
 import SkillSelector from "../skills/SkillSelector";
 import AccessGroupSelector from "../common_components/AccessGroupSelector";
 import BudgetDurationDropdown from "../common_components/budget_duration_dropdown";
-import SchemaFormFields from "../common_components/check_openapi_schema";
+import SchemaFormFields, { type OpenAPIFieldValidation } from "../common_components/check_openapi_schema";
 import KeyLifecycleSettings from "../common_components/KeyLifecycleSettings";
 import ModelAliasManager from "../common_components/ModelAliasManager";
 import { StorePromptsMetadataToggle } from "../common_components/StorePromptsToggle";
@@ -99,10 +101,13 @@ import {
   anotherUserScope,
   effectiveKeyOwner,
   isTeamMemberOwner,
+  keyOwnerOption,
   teamMemberOwnerOptions,
   teamMemberOwnerPlaceholder,
 } from "./createKeyOwnerAccess";
 import { buildKeyCreatePayload, type KeyCreateInput } from "./createKeyPayload";
+import { keyCreateDefaults } from "./key-create-form/mapper";
+import { createKeySchema } from "./key-create-form/schema";
 import { simplifyKeyGenerateError } from "./utils";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
@@ -150,17 +155,6 @@ const MountedBudgetAlertEmailsEditor = (props: {
   return <BudgetAlertEmailsEditor {...props} name={KEY_MAX_BUDGET_ALERT_EMAILS_KEY} />;
 };
 
-const isBlank = (value: unknown): boolean => value === undefined || value === null || value === "";
-
-const requiredRule = (required: boolean, message: string) => ({
-  validate: (value: unknown) => (required && isBlank(value) ? message : true),
-});
-
-const ceilingRule = (ceiling: number | null | undefined, message: (limit: number) => string) => ({
-  validate: (value: unknown) =>
-    value && ceiling !== null && ceiling !== undefined && (value as number) > ceiling ? message(ceiling) : true,
-});
-
 interface McpToolPermissionsFieldProps {
   readonly accessToken: string;
   readonly control: Control<MountedFormValues>;
@@ -205,12 +199,6 @@ interface CreateKeyProps {
   addKey: (data: any) => void;
   autoOpenCreate?: boolean;
   prefillData?: CreateKeyPrefillData;
-}
-
-interface User {
-  user_id: string;
-  user_email: string | null;
-  role?: string;
 }
 
 export const fetchTeamModels = async (
@@ -284,32 +272,37 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   const tagOptions = tagsData ? Object.values(tagsData).map((tag) => ({ value: tag.name, label: tag.name })) : [];
   const queryClient = useQueryClient();
   const initialTeam = team && canCreateKeyInTeam(team, { userRole, userId: userID }) ? team : null;
-  const [formDefaults] = useState<MountedFormValues>(() => ({
-    team_id: initialTeam?.team_id ?? null,
-    key_type: "llm_api",
-    tpm_limit_type: null,
-    rpm_limit_type: null,
-    mcp_tool_permissions: {},
-    duration: "",
-  }));
-  const form = useForm<MountedFormValues>({
+  const [formDefaults] = useState(() => keyCreateDefaults(initialTeam?.team_id ?? null));
+  const [requestedKeyOwner, setKeyOwner] = useState("you");
+  const teamAdminEditableFields = parseTeamAdminEditableFields(uiSettingsData?.values);
+  const keyOwnerViewer = { userRole, userId: userID, teamAdminEditableFields, teams };
+  const ownerScope = anotherUserScope(keyOwnerViewer);
+  const keyOwner = effectiveKeyOwner(requestedKeyOwner, ownerScope);
+  const ownerLimitedToTeamMembers = keyOwner === "another_user" && ownerScope === "team_members";
+  const ownerRequiresTeam = keyOwner === "service_account" || ownerLimitedToTeamMembers;
+  const registry = useMountRegistry();
+  const [advancedFields, setAdvancedFields] = useState<readonly OpenAPIFieldValidation[]>([]);
+  const schema = useMemo(() => {
+    const validationContext = { keyOwner, ownerRequiresTeam, ownerLimitedToTeamMembers, team, advancedFields };
+    return createKeySchema(registry, validationContext, t);
+  }, [registry, keyOwner, ownerRequiresTeam, ownerLimitedToTeamMembers, team, advancedFields, t]);
+  const form = useZodForm(schema, {
     mode: "onChange",
     shouldUnregister: false,
     defaultValues: formDefaults,
   });
-  const registry = useMountRegistry();
   const mountedForm = useMemo(() => ({ control: form.control, registry }), [form.control, registry]);
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [apiKey, setApiKey] = useState(null);
   const [userModels, setUserModels] = useState<string[]>([]);
   const [modelsToPick, setModelsToPick] = useState<string[]>([]);
-  const [requestedKeyOwner, setKeyOwner] = useState("you");
   const [hasPrefilled, setHasPrefilled] = useState(false);
   const [pendingPrefillModels, setPendingPrefillModels] = useState<string[] | null>(null);
   const [guardrailsList, setGuardrailsList] = useState<string[]>([]);
   const [policiesList, setPoliciesList] = useState<string[]>([]);
   const [promptsList, setPromptsList] = useState<string[]>([]);
   const [loggingSettings, setLoggingSettings] = useState<any[]>([]);
+  const [lensPolicy, setLensPolicy] = useState<LensPolicy>(null);
   const [selectedCreateKeyTeam, setSelectedCreateKeyTeam] = useState<Team | null>(initialTeam);
   const [selectedOrganizationId, setSelectedOrganizationId] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
@@ -334,11 +327,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   const [agentsList, setAgentsList] = useState<{ agent_id: string; agent_name: string }[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const selectedModels: string[] = (useWatch({ control: form.control, name: "models" }) as string[] | undefined) ?? [];
-  const teamAdminEditableFields = parseTeamAdminEditableFields(uiSettingsData?.values);
-  const keyOwnerViewer = { userRole, userId: userID, teamAdminEditableFields, teams };
-  const ownerScope = anotherUserScope(keyOwnerViewer);
-  const keyOwner = effectiveKeyOwner(requestedKeyOwner, ownerScope);
-  const ownerLimitedToTeamMembers = keyOwner === "another_user" && ownerScope === "team_members";
   const canCreateInAnyTeam = isProxyAdminRole(userRole ?? "") && !ownerLimitedToTeamMembers;
   const filterTeam = useCallback(
     (candidate: Team, owner: string = keyOwner) =>
@@ -364,12 +352,12 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     form.setValue("allowed_mcp_servers_and_groups", { servers: [], accessGroups: [] });
     form.setValue("mcp_tool_permissions", {});
   }, [createKeyOwner, form]);
-  const ownerRequiresTeam = keyOwner === "service_account" || ownerLimitedToTeamMembers;
   const handleCancel = () => {
     setIsModalVisible(false);
     setApiKey(null);
     setSelectedCreateKeyTeam(null);
     form.reset(formDefaults);
+    setLensPolicy(null);
     setLoggingSettings([]);
     setDisabledCallbacks([]);
     setKeyType("llm_api");
@@ -464,6 +452,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   useEffect(() => {
     if (autoOpenCreate && !hasPrefilled && teams && userRole && rolesWithWriteAccess.includes(userRole)) {
       // Open the modal
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- Apply URL prefills when authorization and teams load.
       setIsModalVisible(true);
       setHasPrefilled(true);
 
@@ -510,6 +499,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     try {
       const input: KeyCreateInput = {
         formValues,
+        lensPolicy,
         existingKeys: data,
         keyOwner,
         userID,
@@ -557,6 +547,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       setApiKey(response["key"]);
       toast.success(t("createKey.toasts.created"));
       form.reset(formDefaults);
+      setLensPolicy(null);
       setBudgetLimits([]);
       setTagRateLimits([]);
       setBudgetFallbacks({});
@@ -593,6 +584,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       // When a project is selected, use the project's models
       const project = projects?.find((p) => p.project_id === selectedProjectId);
       const projectModels = project?.models ?? [];
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- Sync project model options when the project query resolves.
       setModelsToPick(projectModels);
       form.setValue("models", []);
       return;
@@ -628,6 +620,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     if (validModels.length > 0) {
       form.setValue("models", validModels);
     }
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- Consume pending prefills after model options load.
     setPendingPrefillModels(null);
   }, [pendingPrefillModels, modelsToPick, form]);
 
@@ -636,6 +629,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     if (!selectedProjectId || !teams || !eligibleProjects) return;
     const project = eligibleProjects.find((p) => p.project_id === selectedProjectId);
     if (!project) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- Clear stale selections after available projects change.
       setSelectedProjectId(null);
       form.setValue("project_id", null);
       return;
@@ -684,13 +678,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       const response = await userFilterUICall(accessToken, params);
       if (!isLatestSearch()) return;
 
-      const data: User[] = response;
-      const options: SearchSelectOption[] = data.map((user) => ({
-        label: user.user_email ? `${user.user_email} (${user.user_id})` : user.user_id,
-        value: user.user_id,
-      }));
-
-      setUserOptions(options);
+      setUserOptions(response.map(keyOwnerOption));
     } catch (error) {
       console.error("Error fetching users:", error);
       if (isLatestSearch()) toast.fromError(t("createKey.toasts.userSearchFailed"));
@@ -792,7 +780,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       name="user_id"
       className="mt-4"
       required
-      rules={requiredRule(keyOwner === "another_user", t("createKey.userId.required"))}
     >
       {(control) =>
         ownerLimitedToTeamMembers ? (
@@ -847,6 +834,11 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
           </DialogHeader>
           <MountedFormProvider value={mountedForm}>
             <form onSubmit={handleSubmit}>
+              <LensCreateField
+                policy={lensPolicy ?? readLensPolicyJson(form.watch("metadata"))}
+                teamPolicy={readLensPolicy(selectedCreateKeyTeam?.metadata)}
+                onChange={setLensPolicy}
+              />
               {/* Section 1: Key Ownership */}
               <div className="mb-8">
                 <h3 className="text-lg font-medium text-foreground mb-4">{t("createKey.sections.ownership")}</h3>
@@ -942,12 +934,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                   name="team_id"
                   className="mt-4"
                   required={ownerRequiresTeam}
-                  rules={requiredRule(
-                    ownerRequiresTeam,
-                    ownerLimitedToTeamMembers
-                      ? t("createKey.team.requiredMemberTeam")
-                      : t("createKey.team.requiredServiceAccount"),
-                  )}
                   help={teamFieldHelp}
                 >
                   {(control) => (
@@ -1018,15 +1004,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                     }
                     name="key_alias"
                     required
-                    rules={requiredRule(
-                      true,
-                      t("createKey.keyName.required", {
-                        name:
-                          keyOwner === "you"
-                            ? t("createKey.keyName.requiredNames.keyName")
-                            : t("createKey.keyName.requiredNames.serviceAccountId"),
-                      }),
-                    )}
                     help={t("createKey.keyName.help")}
                   >
                     {(control) => <Input {...control} value={(control.value as string | undefined) ?? ""} />}
@@ -1140,9 +1117,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                               ? team?.max_budget
                               : t("createKey.limits.unlimited"),
                         })}
-                        rules={ceilingRule(team?.max_budget, (limit) =>
-                          t("createKey.maxBudget.ceiling", { limit: formatNumberWithCommas(limit, 4) }),
-                        )}
                       >
                         {(control) => (
                           <NumericalInput
@@ -1285,7 +1259,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                               ? team?.tpm_limit
                               : t("createKey.limits.unlimited"),
                         })}
-                        rules={ceilingRule(team?.tpm_limit, (limit) => t("createKey.tpm.ceiling", { limit }))}
                       >
                         {(control) => (
                           <NumericalInput
@@ -1328,7 +1301,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                               ? team?.rpm_limit
                               : t("createKey.limits.unlimited"),
                         })}
-                        rules={ceilingRule(team?.rpm_limit, (limit) => t("createKey.rpm.ceiling", { limit }))}
                       >
                         {(control) => (
                           <NumericalInput
@@ -1371,7 +1343,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                               ? team?.tpd_limit
                               : t("createKey.limits.unlimited"),
                         })}
-                        rules={ceilingRule(team?.tpd_limit, (limit) => t("createKey.tpd.ceiling", { limit }))}
                       >
                         {(control) => (
                           <NumericalInput
@@ -1986,6 +1957,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                           <SchemaFormFields
                             schemaComponent="GenerateKeyRequest"
                             setValue={form.setValue}
+                            onValidationFields={setAdvancedFields}
                             excludedFields={
                               disableCustomApiKeys
                                 ? GENERATE_KEY_EXCLUDED_FIELDS_WITH_KEY
