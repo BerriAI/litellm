@@ -11501,7 +11501,7 @@ class TestStreamingClientDisconnectBilling:
             logging_obj=logging_obj,
             stream_options=None,
         )
-        routed: Final = await open_attempt_stream(stream_attempt, provider_stream)
+        routed: Final = await open_attempt_stream(stream_attempt, provider_stream, None)
         assert isinstance(routed, CustomStreamWrapper)
         return routed
 
@@ -11888,7 +11888,7 @@ class TestStreamingClientDisconnectBilling:
             logging_obj=logging_obj,
             stream_options=None,
         )
-        routed: Final = await open_attempt_stream(stream_attempt, provider_stream)
+        routed: Final = await open_attempt_stream(stream_attempt, provider_stream, None)
         assert isinstance(routed, CustomStreamWrapper)
         delivered: Final = await routed.__aiter__().__anext__()
         assert delivered.choices[0].finish_reason is None

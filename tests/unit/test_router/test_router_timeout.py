@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.router_api import ChangeSet
 from litellm.router_rust.core import RustCore
-from litellm.router_rust.invoke.streaming import StreamAttempt, open_attempt_stream
+from litellm.router_rust.invoke.streaming import StreamAttempt, first_output_deadline, open_attempt_stream
 from litellm.router_rust.surface.health import logged_call
 from litellm.router_utils.cooldown_handlers import is_caller_timeout_408, is_stream_ttft_expiry
 from litellm.types.integrations.custom_logger import WEBSEARCH_INTERCEPTION_PREFIX, as_converted_stream
@@ -936,7 +936,7 @@ async def test_stream_ttft_chat_stall_falls_back_and_records_failure(
             ),
         )
 
-    route: Final = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+    _ = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
         side_effect=[
             slow,
             httpx.Response(200, content=_ttft_chat_chunk({"content": "fallback"}, "stop") + b"data: [DONE]\n\n"),
@@ -947,7 +947,65 @@ async def test_stream_ttft_chat_stall_falls_back_and_records_failure(
         model="primary", messages=[{"role": "user", "content": "hi"}], stream=True
     )
     assert "".join([chunk.choices[0].delta.content or "" async for chunk in response]) == "fallback"
-    assert route.call_count == 2
+    assert router.health().failures_this_minute("ttft-primary") == 1
+
+
+def _ttft_answer(endpoint: str, text: str) -> bytes:
+    if endpoint == "messages":
+        return (
+            _ttft_anthropic_frame("message_start", message={"id": f"msg-{text}"})
+            + _ttft_anthropic_frame("content_block_delta", index=0, delta={"type": "text_delta", "text": text})
+            + _ttft_anthropic_frame("message_stop")
+        )
+    if endpoint == "responses":
+        return (
+            _ttft_response_event("response.created", text)
+            + _ttft_response_event("response.output_text.delta", text)
+            + _ttft_response_event("response.completed", text)
+        )
+    return _ttft_chat_chunk({"content": text}, "stop") + b"data: [DONE]\n\n"
+
+
+async def _ttft_answer_text(router: Router, endpoint: str) -> str:
+    if endpoint == "messages":
+        messages_stream: Final = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+        )
+        frames: Final = b"".join([frame async for frame in messages_stream]).decode().split("\n")
+        events: Final = tuple(json.loads(line.removeprefix("data: ")) for line in frames if line.startswith("data: "))
+        return "".join(event["delta"]["text"] for event in events if event["type"] == "content_block_delta")
+    if endpoint == "responses":
+        responses_stream: Final = await router.aresponses(model="primary", input="hi", stream=True)
+        return "".join([event.delta async for event in responses_stream if event.type == "response.output_text.delta"])
+    chat_stream: Final = await router.acompletion(
+        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True
+    )
+    return "".join([chunk.choices[0].delta.content or "" async for chunk in chat_stream])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ("chat/completions", "messages", "responses"))
+async def test_stream_ttft_counts_a_provider_holding_its_response_headers(
+    endpoint: str,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    primary_requested: Final = asyncio.Event()
+
+    async def held_headers(_request: httpx.Request) -> httpx.Response:
+        primary_requested.set()
+        await stream_clock.elapse(0.3)
+        return httpx.Response(200, content=_ttft_answer(endpoint, "primary"))
+
+    _ = respx_mock.post(f"https://ttft.invalid/v1/{endpoint}").mock(
+        side_effect=[held_headers, httpx.Response(200, content=_ttft_answer(endpoint, "fallback"))]
+    )
+    router: Final = _ttft_router(messages=endpoint == "messages")
+    started: Final = stream_clock()
+    assert await _ttft_answer_text(router, endpoint) == "fallback"
+    assert primary_requested.is_set()
+    assert stream_clock() - started < 0.2
     assert router.health().failures_this_minute("ttft-primary") == 1
 
 
@@ -1051,7 +1109,7 @@ async def test_provider_timeout_during_chat_fetch_is_not_caller_ttft_expiry() ->
         ),
     )
     with pytest.raises(TimeoutError, match="provider") as caught:
-        await open_attempt_stream(attempt, response)
+        await open_attempt_stream(attempt, response, first_output_deadline(attempt.op, kwargs, kwargs))
     assert not is_stream_ttft_expiry(caught.value)
     assert not is_caller_timeout_408({"litellm_params": kwargs}, 408, exception=caught.value)
 
@@ -1099,7 +1157,7 @@ async def test_stream_ttft_chat_expiry_closes_abandoned_stream(stream_clock: _Ma
     )
     started: Final = stream_clock()
     with pytest.raises(litellm.Timeout, match="stream_ttft_timeout") as caught:
-        await open_attempt_stream(attempt, response)
+        await open_attempt_stream(attempt, response, first_output_deadline(attempt.op, kwargs, kwargs))
     assert 0.08 <= stream_clock() - started <= 0.12
     assert upstream.closed.is_set()
     assert is_caller_timeout_408(

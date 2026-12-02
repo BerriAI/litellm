@@ -2515,25 +2515,78 @@ def _reported_speech_stream(attempt: StreamAttempt, response: object) -> object:
 # --- the attempt hook ---------------------------------------------------------------------------
 
 
-async def open_attempt_stream(attempt: StreamAttempt, response: object) -> object:
-    """What an attempt returns once its stream is wrapped: a chat stream's first chunk is read here, so
-    a stream that fails before any token raises inside the attempt."""
-    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
-    from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
+@dataclasses.dataclass(frozen=True, slots=True)
+class FirstOutputDeadline:
+    seconds: float
+    at: float
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FirstOutputMissed:
+    deadline: FirstOutputDeadline
+
+
+def _streams_model_output(op: str, request: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
+    if not kwargs.get("stream"):
+        return False
+    if op == "aresponses":
+        return bool(request.get("stream")) and request.get("background") is not True
+    return op in ("acompletion", "aanthropic_messages", "anthropic_messages")
+
+
+def first_output_deadline(
+    op: str, request: Mapping[str, object], kwargs: Mapping[str, object]
+) -> FirstOutputDeadline | None:
+    """``stream_ttft_timeout`` counted from now, when a streamed attempt's provider call starts."""
     from litellm.router_rust.invoke.shaping import stream_ttft_timeout
 
-    seconds: Final = stream_ttft_timeout(attempt.kwargs, {})
-    deadline: Final = anyio.current_time() + seconds if seconds is not None else None
+    seconds: Final = stream_ttft_timeout(kwargs, {})
+    if seconds is None or not _streams_model_output(op, request, kwargs):
+        return None
+    return FirstOutputDeadline(seconds=seconds, at=anyio.current_time() + seconds)
+
+
+async def answered_before(
+    pending: Awaitable[_ItemT], deadline: FirstOutputDeadline | None
+) -> "_ItemT | FirstOutputMissed":
+    """The provider call's answer, or ``FirstOutputMissed`` when it has not answered by ``deadline``: a
+    provider that holds its response headers until output is ready stalls here, before any stream exists."""
+    if deadline is None:
+        return await pending
+    with anyio.CancelScope(deadline=deadline.at):
+        return await pending
+    return FirstOutputMissed(deadline)
+
+
+def _first_output_expired(attempt: StreamAttempt, seconds: float | None) -> MidStreamFallbackError:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    model: Final = str(attempt.kwargs.get("model", attempt.group))
+    provider: Final = str(attempt.kwargs.get("custom_llm_provider") or inferred_provider(model) or "")
+    timeout: Final = litellm_exceptions.Timeout(
+        message=f"No model output within stream_ttft_timeout={seconds}s", model=model, llm_provider=provider
+    )
+    timeout.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # router-owned expiry marker
+    timeout.stream_ttft_client_side = attempt.kwargs.get("client_side_stream_ttft_timeout") is True  # pyright: ignore[reportAttributeAccessIssue]  # who chose the deadline that fired
+    return _stream_pre_content_error(timeout, model, provider)
+
+
+def first_output_expiry(attempt: StreamAttempt, missed: FirstOutputMissed) -> Exception:
+    return _mid_stream_retry_trigger(_first_output_expired(attempt, missed.deadline.seconds))
+
+
+async def open_attempt_stream(
+    attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
+) -> object:
+    """What an attempt returns once its stream is wrapped: a chat stream's first chunk is read here, so
+    a stream that fails before any token raises inside the attempt."""
+    from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
+
+    deadline: Final = first_output.at if first_output is not None else None
+    seconds: Final = first_output.seconds if first_output is not None else None
 
     def expired() -> MidStreamFallbackError:
-        model: Final = str(attempt.kwargs.get("model", attempt.group))
-        provider: Final = str(attempt.kwargs.get("custom_llm_provider") or inferred_provider(model) or "")
-        timeout: Final = litellm_exceptions.Timeout(
-            message=f"No model output within stream_ttft_timeout={seconds}s", model=model, llm_provider=provider
-        )
-        timeout.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # router-owned expiry marker
-        timeout.stream_ttft_client_side = attempt.kwargs.get("client_side_stream_ttft_timeout") is True  # pyright: ignore[reportAttributeAccessIssue]  # who chose the deadline that fired
-        return _stream_pre_content_error(timeout, model, provider)
+        return _first_output_expired(attempt, seconds)
 
     if attempt.op == "acompletion" and isinstance(response, CustomStreamWrapper):
         needs_fetch: Final = response.completion_stream is None and response.make_call is not None  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
@@ -2576,9 +2629,7 @@ async def open_attempt_stream(attempt: StreamAttempt, response: object) -> objec
         # deployment's own `stream` setting forced.
         if not attempt.request.get("stream"):
             return response
-        return wrap_responses_stream(
-            attempt, response, None if attempt.request.get("background") is True else deadline, expired
-        )
+        return wrap_responses_stream(attempt, response, deadline, expired)
     if attempt.op in ("aanthropic_messages", "anthropic_messages") and hasattr(response, "__aiter__"):
         return wrap_anthropic_stream(
             attempt,
@@ -2632,7 +2683,12 @@ __all__ = [
     "MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS",
     "FallbackAwareAnthropicMessagesStream",
     "FallbackAwareStreamWrapper",
+    "FirstOutputDeadline",
+    "FirstOutputMissed",
     "StreamAttempt",
+    "answered_before",
+    "first_output_deadline",
+    "first_output_expiry",
     "open_attempt_stream",
     "open_attempt_stream_sync",
     "provider_error",
