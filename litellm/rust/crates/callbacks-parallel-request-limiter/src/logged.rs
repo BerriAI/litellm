@@ -253,7 +253,7 @@ pub fn aggregate_only(usage: Option<&UsageObject>) -> i64 {
 /// cache reads still inside the prompt, or None when it reports neither prompt nor completion.
 /// A dict in Anthropic's own shape reports `input_tokens` without its cache reads and cache
 /// writes, so its prompt is the sum of the three.
-pub fn reconciled(usage: Option<&UsageObject>) -> Option<Usage> {
+pub fn resolve_reconciled_usage(usage: Option<&UsageObject>) -> Option<Usage> {
     let (prompt_tokens, completion_tokens, cached_tokens) = match usage? {
         UsageObject::Chat { members } => (
             count(members.get("prompt_tokens")),
@@ -362,13 +362,13 @@ impl LoggedObject {
     }
 
     /// `resolve_reconciled_usage` of the response.
-    fn reconciled(&self) -> Option<Usage> {
+    fn resolve_reconciled_usage(&self) -> Option<Usage> {
         if let Self::Rerank { meta: Some(meta) } = self
             && let Some(usage) = rerank_usage(meta)
         {
             return Some(usage);
         }
-        reconciled(self.usage())
+        resolve_reconciled_usage(self.usage())
     }
 }
 
@@ -455,7 +455,7 @@ impl LoggedCall {
                 PostCallFailureFacts {
                     tpm_actual: charged_tokens(Some(usage), kind),
                     cached_tokens_left_out: cached_tokens_left_out(Some(usage), kind),
-                    partial_usage: reconciled(Some(usage)),
+                    partial_usage: resolve_reconciled_usage(Some(usage)),
                 }
             }
             _ => PostCallFailureFacts::default(),
@@ -464,7 +464,7 @@ impl LoggedCall {
 
     pub fn billed_with_usage(&self) -> bool {
         self.provider_billed
-            && reconciled(self.combined_usage())
+            && resolve_reconciled_usage(self.combined_usage())
                 .is_some_and(|usage| usage.prompt_tokens > 0 || usage.completion_tokens > 0)
     }
 
@@ -500,12 +500,12 @@ impl LoggedCall {
             && reported_tokens(usage, TokenRateLimitType::Total) == 0
             && reported_tokens(usage, TokenRateLimitType::Input) == 0;
         let settled = match usage {
-            Some(usage) => reconciled(source(usage)),
-            None => self.response.reconciled(),
+            Some(usage) => resolve_reconciled_usage(source(usage)),
+            None => self.response.resolve_reconciled_usage(),
         };
         let socket = self.socket();
         let ptu_usage = if usage.is_none() || socket {
-            self.response.reconciled()
+            self.response.resolve_reconciled_usage()
         } else {
             settled
         };
@@ -550,8 +550,8 @@ impl LoggedCall {
             policy: resolved.policy,
             usage: settled,
             io_usage: IoUsage {
-                response: self.response.reconciled(),
-                combined: self.combined.reconciled(),
+                response: self.response.resolve_reconciled_usage(),
+                combined: self.combined.resolve_reconciled_usage(),
                 aggregate_total: match aggregate_only(self.response.usage()) {
                     0 => aggregate_only(self.combined.usage()),
                     total => total,
@@ -648,7 +648,7 @@ mod tests {
             },
         };
         assert_eq!(
-            response.reconciled(),
+            response.resolve_reconciled_usage(),
             Some(Usage {
                 prompt_tokens: 9,
                 completion_tokens: 4,
@@ -684,7 +684,7 @@ mod tests {
         #[case] usage: Value,
         #[case] expected: (i64, i64, i64, i64),
     ) {
-        let resolved = reconciled(Some(&UsageObject::Mapping {
+        let resolved = resolve_reconciled_usage(Some(&UsageObject::Mapping {
             members: members(usage),
             nested: None,
         }));
@@ -705,7 +705,7 @@ mod tests {
             meta: Some(members(json!({"billed_units": {"total_tokens": 11}}))),
         };
         assert_eq!(
-            response.reconciled(),
+            response.resolve_reconciled_usage(),
             Some(Usage {
                 prompt_tokens: 11,
                 completion_tokens: 0,

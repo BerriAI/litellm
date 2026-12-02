@@ -38,6 +38,21 @@ def test_fine_tuning_entry_points_load_their_module_on_first_access():
     assert result.stdout.splitlines()[-1] == "False True"
 
 
+def test_anthropic_messages_entry_points_load_their_modules_on_first_access():
+    result: Final = run_child_interpreter(
+        "import sys, litellm\n"
+        "lazy = ('litellm.messages.dispatch', 'litellm.anthropic_interface')\n"
+        "loaded_at_import = [name for name in lazy if name in sys.modules]\n"
+        "from litellm import anthropic, anthropic_messages\n"
+        "print(loaded_at_import, [name for name in lazy if name not in sys.modules])\n",
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "[] []"
+
+
 def test_oci_chat_config_loads_its_module_on_first_access():
     result: Final = run_child_interpreter(
         "import sys, litellm\n"

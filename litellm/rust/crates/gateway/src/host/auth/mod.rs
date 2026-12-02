@@ -1,5 +1,5 @@
 //! The gateway's answers to `gateway-auth-core`'s host steps on the key path, so it authenticates
-//! a virtual key with no Python behind it, the native counterpart of python-bridge's
+//! a virtual key with no Python behind it, the Rust counterpart of python-bridge's
 //! `PythonAuthHost`. A key's row, its team's and its project's are read and shaped by
 //! `auth-store`, as the Python proxy's are, and `store.rs` puts the auth cache in front of them, as `UserApiKeyCache` sits in
 //! front of Python's: this process's memory, and the Redis shared with the Python pods when
@@ -49,28 +49,28 @@ use litellm_router_core::{Router, resolve};
 use serde_json::Value;
 
 pub(crate) use affiliation::{
-    unserved, unserved_membership, unserved_org, unserved_project, unserved_user,
+    unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user,
 };
-pub(crate) use end_user::{end_user, unserved as unserved_end_user};
+pub(crate) use end_user::{find_end_user, unserved_end_user};
 pub use jwt_io::{JwtIo, client_config as jwt_client_config};
 pub use key::Key;
 pub(crate) use models::{allowed_models, layers};
 use sign_in::Owed;
 pub use sign_in::UserRow;
-pub(crate) use sign_in::owed;
+pub(crate) use sign_in::caller_owed_sign_in;
 pub use store::AuthStore;
 use store::Found;
 
-/// The rows the native host hands the core: a key's, and a core record for each thing a caller
+/// The rows the Rust host hands the core: a key's, and a core record for each thing a caller
 /// belongs to. The host reads a key's team, owner, membership, organization and project, and a JWT's
 /// team, user and membership. The model can choose the JWT's team. A JWT's team or user can be
 /// served, while keys with these associations go to Python. The other record reads decline.
 /// A row this host cannot read is `Infallible`. An end user's record names only the end user
-/// when its row holds nothing the native app applies.
+/// when its row holds nothing the Rust app applies.
 #[derive(Clone, Debug, PartialEq)]
-pub struct NativeRows;
+pub struct RustRows;
 
-impl Rows for NativeRows {
+impl Rows for RustRows {
     type Key = Key;
     type User = UserRow;
     type Team = TeamRecord;
@@ -82,7 +82,7 @@ impl Rows for NativeRows {
     type Agent = Infallible;
 }
 
-pub struct NativeAuthHost {
+pub struct RustAuthHost {
     /// Where a virtual key is read from. `None` without a database, where the master key is the
     /// only caller.
     store: Option<Arc<AuthStore>>,
@@ -95,7 +95,7 @@ pub struct NativeAuthHost {
     /// HTTP and document-cache IO for JWT verification (JWKS, OIDC discovery). `None` on a host
     /// that authenticates no request, as the credential store is.
     jwt_io: Option<Arc<JwtIo>>,
-    /// The router the native app serves through, which says what a model's name resolves to when
+    /// The router the Rust app serves through, which says what a model's name resolves to when
     /// a team's model list is judged. `None` on a host built with no router.
     router: Option<Router>,
     /// `LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER`, which lets a sign-in's email find a user another
@@ -103,7 +103,7 @@ pub struct NativeAuthHost {
     links_any_user: bool,
 }
 
-impl NativeAuthHost {
+impl RustAuthHost {
     /// The host the request body check reads stored credentials through, which reads no key.
     pub(crate) fn credential_store() -> Self {
         Self {
@@ -118,13 +118,13 @@ impl NativeAuthHost {
 
     /// The store, or `step` declined without a database to read.
     fn store(&self, step: &'static str) -> Result<&AuthStore, Error> {
-        self.store.as_deref().map_or_else(|| declined(step), Ok)
+        self.store.as_deref().map_or_else(|| decline(step), Ok)
     }
 
     fn jwt_io(&self, step: &'static str) -> Result<&JwtIo, Error> {
         match &self.jwt_io {
             Some(io) => Ok(io),
-            None => declined(step),
+            None => decline(step),
         }
     }
 }
@@ -140,7 +140,7 @@ fn is_entra_agent_candidate(claims: &Value) -> bool {
 
 /// Whether Python resolves `model` differently for `team_id` than for no team: a deployment the
 /// team owns, which it reaches by its internal name or which gives the model other access groups.
-/// These deployments still go to Python even when the native router knows the selected team.
+/// These deployments still go to Python even when the Rust router knows the selected team.
 pub(crate) fn resolved_by_team(router: &Router, team_id: &str, model: &str) -> bool {
     let registry = router.registry();
     model.starts_with(&format!("model_name_{team_id}_"))
@@ -149,12 +149,12 @@ pub(crate) fn resolved_by_team(router: &Router, team_id: &str, model: &str) -> b
 }
 
 /// The request needs `step`, which this host does not answer yet.
-fn declined<T>(step: &'static str) -> Result<T, Error> {
+fn decline<T>(step: &'static str) -> Result<T, Error> {
     tracing::debug!(
         step,
-        "the native auth host does not serve what this request needs"
+        "the Rust auth host does not serve what this request needs"
     );
-    Err(Error::HostDeclined)
+    Err(Error::NeedsPython)
 }
 
 /// A read the database failed is declined, so the request goes to Python.
@@ -166,16 +166,16 @@ fn unless_failed<T>(
         tracing::warn!(
             error = %litellm_error::Report::new(&error),
             step,
-            "the native auth host could not read what this request needs"
+            "the Rust auth host could not read what this request needs"
         );
-        declined(step)
+        decline(step)
     })
 }
 
-fn keyed(key: &KeyEntry) -> Result<Option<Keyed<Key>>, Error> {
+fn read_key_or_decline(key: &KeyEntry) -> Result<Option<Keyed<Key>>, Error> {
     match key::read(key) {
         Ok(key) => Ok(Some(key)),
-        Err(field) => declined(field),
+        Err(field) => decline(field),
     }
 }
 
@@ -235,7 +235,7 @@ pub fn auth(
     config: &Config,
     store: Option<Arc<AuthStore>>,
     budgets_checked: bool,
-) -> Auth<NativeRows> {
+) -> Auth<RustRows> {
     auth_over(
         config,
         store,
@@ -248,7 +248,7 @@ pub fn auth(
 }
 
 /// Like [`auth`], with the JWT verification IO, license entitlement, and environment lookup from
-/// `AppState`, and the router the native app built from `config`.
+/// `AppState`, and the router the Rust app built from `config`.
 pub fn auth_over(
     config: &Config,
     store: Option<Arc<AuthStore>>,
@@ -257,9 +257,9 @@ pub fn auth_over(
     premium: bool,
     environment: &dyn Lookup,
     router: Option<Router>,
-) -> Auth<NativeRows> {
+) -> Auth<RustRows> {
     let settings = settings(config, store.is_some(), premium, environment);
-    let host = NativeAuthHost {
+    let host = RustAuthHost {
         store,
         master: master_key(config).map(|key| Token::new(key.clone()).hash()),
         own_budget: budgets_checked && config.general_settings.disable_budget_reservation,
@@ -275,12 +275,12 @@ struct NoOperatorCode;
 
 impl OperatorHooks for NoOperatorCode {
     async fn custom_validate(&self, _: &Value) -> Result<bool, Error> {
-        declined("custom_validate")
+        decline("custom_validate")
     }
 }
 
-impl AuthHost for NativeAuthHost {
-    type Rows = NativeRows;
+impl AuthHost for RustAuthHost {
+    type Rows = RustRows;
 
     async fn cached_key(&self, hash: &KeyHash) -> Result<Option<Keyed<Key>>, Error> {
         if self.master.as_ref() == Some(hash) {
@@ -289,8 +289,8 @@ impl AuthHost for NativeAuthHost {
         let Some(store) = &self.store else {
             return Ok(None);
         };
-        match Box::pin(store.cached(hash)).await {
-            Some(key) => keyed(&key),
+        match Box::pin(store.find_cached_key(hash)).await {
+            Some(key) => read_key_or_decline(&key),
             None => Ok(None),
         }
     }
@@ -300,7 +300,7 @@ impl AuthHost for NativeAuthHost {
     async fn db_key(&self, hash: &KeyHash, _: &EndUserRecord) -> Result<Option<Keyed<Key>>, Error> {
         let store = self.store("db_key")?;
         match Box::pin(store.loaded(hash)).await {
-            Ok(Some(key)) => keyed(&key),
+            Ok(Some(key)) => read_key_or_decline(&key),
             Ok(None) => Ok(None),
             Err(error) => {
                 tracing::warn!(
@@ -314,7 +314,7 @@ impl AuthHost for NativeAuthHost {
 
     async fn key_by_hash(&self, hash: &KeyHash) -> Result<Option<MappedKey<Key>>, Error> {
         let store = self.store("key_by_hash")?;
-        let cached = match Box::pin(store.cached(hash)).await {
+        let cached = match Box::pin(store.find_cached_key(hash)).await {
             Some(key) => Some(key),
             None => match Box::pin(store.loaded(hash)).await {
                 Ok(key) => key,
@@ -328,9 +328,9 @@ impl AuthHost for NativeAuthHost {
             },
         };
         let Some(cached) = cached else {
-            return declined("key_by_hash");
+            return decline("key_by_hash");
         };
-        Ok(keyed(&cached)?.map(|key| MappedKey {
+        Ok(read_key_or_decline(&cached)?.map(|key| MappedKey {
             key,
             user_email: None,
         }))
@@ -355,11 +355,11 @@ impl AuthHost for NativeAuthHost {
     }
 
     async fn reusable_key_hash(&self, _: &str, _: Option<&str>) -> Result<Option<KeyHash>, Error> {
-        declined("reusable_key_hash")
+        decline("reusable_key_hash")
     }
 
     async fn ui_key(&self, _: &Token) -> Result<Option<Keyed<Key>>, Error> {
-        declined("ui_key")
+        decline("ui_key")
     }
 
     /// The gateway keeps no key in memory, so it holds none to evict.
@@ -371,13 +371,13 @@ impl AuthHost for NativeAuthHost {
         self.jwt_io("fetch_json")?
             .fetch_json(url)
             .await
-            .or_else(|jwt_io::Unusable| declined("fetch_json"))
+            .or_else(|jwt_io::Unusable| decline("fetch_json"))
     }
 
     /// The core reads UserInfo only for a token that is no JWT, and `plan` sends such a token down
     /// the key path, so no request this host authenticates asks.
     async fn fetch_userinfo(&self, _: &str, _: &Token) -> Result<Option<Value>, Error> {
-        declined("fetch_userinfo")
+        decline("fetch_userinfo")
     }
 
     async fn cached_document(&self, key: &str) -> Result<Option<Value>, Error> {
@@ -412,37 +412,40 @@ impl AuthHost for NativeAuthHost {
 
     /// The core forgets a mapping only before it registers one, a write this host declines.
     async fn forget_key_mapping(&self, _: MappedClaim<'_>) -> Result<(), Error> {
-        declined("forget_key_mapping")
+        decline("forget_key_mapping")
     }
 
     fn operator_hooks(&self) -> Option<&impl OperatorHooks> {
         None::<&NoOperatorCode>
     }
 
-    async fn managed_agent(
+    async fn resolve_managed_agent(
         &self,
         claims: &Value,
     ) -> Result<Option<ManagedAgent<Infallible>>, Error> {
         if !is_entra_agent_candidate(claims) {
             return Ok(None);
         }
-        declined("managed_agent")
+        decline("managed_agent")
     }
 
-    async fn registered_agent(&self, _: &str) -> Result<Option<RegisteredAgent>, Error> {
-        declined("registered_agent")
+    async fn find_registered_agent(&self, _: &str) -> Result<Option<RegisteredAgent>, Error> {
+        decline("registered_agent")
     }
 
-    async fn delegated_agent_team(&self, _: &DelegatedTeam<'_>) -> Result<Option<String>, Error> {
-        declined("delegated_agent_team")
+    async fn find_delegated_agent_team(
+        &self,
+        _: &DelegatedTeam<'_>,
+    ) -> Result<Option<String>, Error> {
+        decline("delegated_agent_team")
     }
 
     /// A user id with no row is no owner, like the key path's `get_user_object`, which swallows
     /// `UserNotFoundError`.
-    async fn key_owner(&self, user_id: &str) -> Result<Option<Owner<UserRow>>, Error> {
+    async fn find_key_owner(&self, user_id: &str) -> Result<Option<Owner<UserRow>>, Error> {
         let read = self
             .store("key_owner")?
-            .found(&SignIn::by_id(user_id))
+            .find_sign_in_user(&SignIn::by_id(user_id))
             .await;
         let user = match unless_failed(read, "key_owner")? {
             Found::Settled(user) | Found::Owing(user) => user,
@@ -456,17 +459,17 @@ impl AuthHost for NativeAuthHost {
                     row: user.row,
                 })
             })
-            .or_else(declined)
+            .or_else(decline)
     }
 
     /// `get_user_object`, read only: the user a sign-in resolves to, or under `upsert` the one it
     /// would create. Nothing is written here. A sign-in that links, fills an email or creates
     /// the user is owed on the row it hands back, and `admit` makes it once the request is
-    /// served natively, so a row that holds what the native app does not honor declines with
+    /// served in Rust, so a row that holds what the Rust app does not honor declines with
     /// nothing written.
-    async fn user(&self, lookup: &UserLookup<'_>) -> Result<UserRead<UserRow>, Error> {
+    async fn find_user(&self, lookup: &UserLookup<'_>) -> Result<UserRead<UserRow>, Error> {
         let Some(store) = &self.store else {
-            return declined("user");
+            return decline("user");
         };
         let sign_in = SignIn {
             user_id: lookup.user_id.to_owned(),
@@ -475,11 +478,11 @@ impl AuthHost for NativeAuthHost {
             email_verified: lookup.email_verified.and_then(email_verified),
             links_any_user: self.links_any_user,
         };
-        let read = store.found(&sign_in).await;
+        let read = store.find_sign_in_user(&sign_in).await;
         let (user, owes) = match unless_failed(read, "user")? {
-            Found::Settled(user) => (affiliation::user(&user).or_else(declined)?, false),
-            Found::Owing(user) => (affiliation::user(&user).or_else(declined)?, true),
-            Found::Absent if lookup.upsert => (sign_in::created(&sign_in), true),
+            Found::Settled(user) => (affiliation::user(&user).or_else(decline)?, false),
+            Found::Owing(user) => (affiliation::user(&user).or_else(decline)?, true),
+            Found::Absent if lookup.upsert => (sign_in::user_to_create(&sign_in), true),
             Found::Absent => return Ok(UserRead::Absent),
         };
         let owed = owes.then(|| Owed::new(store.clone(), sign_in, lookup.upsert, &user.user_id));
@@ -492,8 +495,8 @@ impl AuthHost for NativeAuthHost {
         &self,
         lookup: &UserLookup<'_>,
         team_id: Option<&str>,
-    ) -> Result<IdentityRead<NativeRows>, Error> {
-        let UserRead::Found(user) = self.user(lookup).await? else {
+    ) -> Result<IdentityRead<RustRows>, Error> {
+        let UserRead::Found(user) = self.find_user(lookup).await? else {
             return Ok(IdentityRead {
                 user: UserRead::Absent,
                 membership: None,
@@ -513,7 +516,7 @@ impl AuthHost for NativeAuthHost {
     }
 
     /// The core asks for the cached team only to bring a key's own copy of the team's values up
-    /// to date. This host reads none of that copy, since [`Self::key_team`] reads the team's row,
+    /// to date. This host reads none of that copy, since [`Self::find_key_team`] reads the team's row,
     /// so it has nothing to refresh a key from.
     async fn cached_team(&self, _: &str) -> Result<Option<Refreshed<TeamRecord>>, Error> {
         Ok(None)
@@ -521,8 +524,8 @@ impl AuthHost for NativeAuthHost {
 
     /// A team with no row declines, since the key is then judged by its own copy of the team's
     /// values, which this host does not read.
-    async fn key_team(&self, team_id: &str) -> Result<Option<KeyTeam<TeamRecord>>, Error> {
-        let read = self.store("key_team")?.team(team_id).await;
+    async fn find_key_team(&self, team_id: &str) -> Result<Option<KeyTeam<TeamRecord>>, Error> {
+        let read = self.store("key_team")?.find_team(team_id).await;
         match unless_failed(read, "key_team")? {
             Some(team) => affiliation::team(&team)
                 .map(|team| {
@@ -531,33 +534,33 @@ impl AuthHost for NativeAuthHost {
                         row: team.row,
                     })
                 })
-                .or_else(declined),
-            None => declined("team_id"),
+                .or_else(decline),
+            None => decline("team_id"),
         }
     }
 
     /// This host creates no team, so a missing team the request would create declines.
     async fn team(&self, team_id: &str, upsert: bool) -> Result<TeamRead<TeamRecord>, Error> {
-        let read = self.store("team")?.team(team_id).await;
+        let read = self.store("team")?.find_team(team_id).await;
         match unless_failed(read, "team")? {
             Some(team) => affiliation::team(&team)
                 .map(TeamRead::Found)
-                .or_else(declined),
-            None if upsert => declined("team_id_upsert"),
+                .or_else(decline),
+            None if upsert => decline("team_id_upsert"),
             None => Ok(TeamRead::Absent),
         }
     }
 
-    async fn granting_team(&self, _: &str) -> Result<TeamRead<TeamRecord>, Error> {
-        declined("granting_team")
+    async fn find_granting_team(&self, _: &str) -> Result<TeamRead<TeamRecord>, Error> {
+        decline("granting_team")
     }
 
-    async fn team_by_alias(&self, alias: &str) -> Result<AliasRead<TeamRecord>, Error> {
-        let read = self.store("team_by_alias")?.team_by_alias(alias).await;
+    async fn find_team_by_alias(&self, alias: &str) -> Result<AliasRead<TeamRecord>, Error> {
+        let read = self.store("team_by_alias")?.find_team_by_alias(alias).await;
         match unless_failed(read, "team_by_alias")? {
             AliasMatch::Found(team) => affiliation::team(&team)
                 .map(AliasRead::Found)
-                .or_else(declined),
+                .or_else(decline),
             AliasMatch::Absent => Ok(AliasRead::Absent),
             AliasMatch::Ambiguous => Ok(AliasRead::Ambiguous),
         }
@@ -570,58 +573,62 @@ impl AuthHost for NativeAuthHost {
         read: AffiliationRead,
     ) -> Result<Option<MembershipRecord>, Error> {
         let store = self.store("load_team_membership")?;
-        let membership = store.team_membership(user_id, team_id).await;
+        let membership = store.find_team_membership(user_id, team_id).await;
         match unless_failed(membership, "load_team_membership")? {
             Some(membership) => affiliation::membership(&membership, read)
                 .map(Some)
-                .or_else(declined),
+                .or_else(decline),
             None => Ok(None),
         }
     }
 
-    async fn org(&self, id: &str, read: AffiliationRead) -> Result<Option<Org<OrgRecord>>, Error> {
+    async fn find_org(
+        &self,
+        id: &str,
+        read: AffiliationRead,
+    ) -> Result<Option<Org<OrgRecord>>, Error> {
         if read == AffiliationRead::Jwt {
-            return declined("org");
+            return decline("org");
         }
-        let read = Box::pin(self.store("org")?.org(id)).await;
+        let read = Box::pin(self.store("org")?.find_org(id)).await;
         unless_failed(read, "org")?
-            .map(|row| affiliation::org(&row).or_else(declined))
+            .map(|row| affiliation::org(&row).or_else(decline))
             .transpose()
     }
 
-    async fn org_by_alias(&self, _: &str) -> Result<Option<Org<OrgRecord>>, Error> {
-        declined("org_by_alias")
+    async fn find_org_by_alias(&self, _: &str) -> Result<Option<Org<OrgRecord>>, Error> {
+        decline("org_by_alias")
     }
 
-    async fn jwt_end_user(&self, _: &str) -> Result<EndUserRecord, Error> {
-        declined("jwt_end_user")
+    async fn find_jwt_end_user(&self, _: &str) -> Result<EndUserRecord, Error> {
+        decline("jwt_end_user")
     }
 
     /// A request that names no end user reads none. The gateway reads the body after it
     /// authenticates, so it hands the core no end user, and `admit` reads the one a body names
-    /// through [`end_user`] once the body is read.
-    async fn end_user(&self, end_user_id: Option<&str>) -> Result<EndUserRecord, Error> {
+    /// through [`find_end_user`] once the body is read.
+    async fn find_end_user(&self, end_user_id: Option<&str>) -> Result<EndUserRecord, Error> {
         match end_user_id {
             None => Ok(EndUserRecord::default()),
-            Some(_) => declined("end_user"),
+            Some(_) => decline("end_user"),
         }
     }
 
     async fn validated_end_user_id(&self, _: &str) -> Result<Option<String>, Error> {
-        declined("validated_end_user_id")
+        decline("validated_end_user_id")
     }
 
-    async fn object_permission(&self, _: &str) -> Result<Option<Infallible>, Error> {
-        declined("object_permission")
+    async fn find_object_permission(&self, _: &str) -> Result<Option<Infallible>, Error> {
+        decline("object_permission")
     }
 
     /// A project with no row declines, since a key can name one only once its row is deleted,
     /// which this host does not judge the key after.
-    async fn project(&self, project_id: &str) -> Result<Option<ProjectRecord>, Error> {
-        let read = self.store("project")?.project(project_id).await;
+    async fn find_project(&self, project_id: &str) -> Result<Option<ProjectRecord>, Error> {
+        let read = self.store("project")?.find_project(project_id).await;
         match unless_failed(read, "project")? {
-            Some(project) => affiliation::project(&project).map(Some).or_else(declined),
-            None => declined("project_id"),
+            Some(project) => affiliation::project(&project).map(Some).or_else(decline),
+            None => decline("project_id"),
         }
     }
 
@@ -635,7 +642,7 @@ impl AuthHost for NativeAuthHost {
     }
 
     async fn set_user_role(&self, _: &UserRow, _: LitellmRole) -> Result<UserRow, Error> {
-        declined("set_user_role")
+        decline("set_user_role")
     }
 
     async fn patch_team_membership(
@@ -644,12 +651,12 @@ impl AuthHost for NativeAuthHost {
         _: &[String],
         _: &[String],
     ) -> Result<UserRow, Error> {
-        declined("patch_team_membership")
+        decline("patch_team_membership")
     }
 
     async fn normalize_model(&self, key: &Key) -> Result<(), Error> {
         match key.aliased {
-            true => declined("aliases"),
+            true => decline("aliases"),
             false => Ok(()),
         }
     }
@@ -660,7 +667,7 @@ impl AuthHost for NativeAuthHost {
         Ok(key)
     }
 
-    /// No request is free here, so [`Self::key_budgets`] is asked for every key.
+    /// No request is free here, so [`Self::check_key_budgets`] is asked for every key.
     async fn key_skips_budget_checks(&self, _: &Key) -> Result<bool, Error> {
         Ok(false)
     }
@@ -668,16 +675,16 @@ impl AuthHost for NativeAuthHost {
     /// `can_team_access_model`, by the rule a caller's own model lists are judged by after
     /// authentication. A team with model aliases or access group ids was declined when it was
     /// read, so its `models` is all Python reads of it here.
-    async fn team_model_access(
+    async fn check_team_model_access(
         &self,
         team: &TeamRecord,
         model: &str,
     ) -> Result<ModelAccess, Error> {
         let Some(router) = &self.router else {
-            return declined("team_model_access");
+            return decline("team_model_access");
         };
         if resolved_by_team(router, &team.team_id, model) {
-            return declined("team_owned_deployment");
+            return decline("team_owned_deployment");
         }
         let team_layer = [Layer::Team(ModelList::read(&team.models))];
         let access = routing::reaches(router, team_layer, model, Some(&team.team_id));
@@ -687,7 +694,7 @@ impl AuthHost for NativeAuthHost {
         })
     }
 
-    async fn team_member_budget(&self, _: &Key, _: Option<&UserRow>) -> Result<(), Error> {
+    async fn check_team_member_budget(&self, _: &Key, _: Option<&UserRow>) -> Result<(), Error> {
         Ok(())
     }
 
@@ -695,19 +702,24 @@ impl AuthHost for NativeAuthHost {
     /// check is registered and the budget reservation is disabled.
     // TODO(#54354): serve it with the reservation on too once the gateway reserves against a budget
     // before the call, as Python does with it on
-    async fn key_budgets(&self, key: &Key, _: Option<&UserRow>, _: bool) -> Result<(), Error> {
+    async fn check_key_budgets(
+        &self,
+        key: &Key,
+        _: Option<&UserRow>,
+        _: bool,
+    ) -> Result<(), Error> {
         match key
             .budget
             .or(key.checked_budget.filter(|_| !self.own_budget))
         {
-            Some(column) => declined(column),
+            Some(column) => decline(column),
             None => Ok(()),
         }
     }
 
     /// A user this host found holds no per-model budget, since `affiliation::user` declines a row
     /// with a `model_max_budget`, and Python's check reads nothing else.
-    async fn jwt_user_model_budget(
+    async fn check_jwt_user_model_budget(
         &self,
         _: &UserRow,
         _: &str,
@@ -716,7 +728,7 @@ impl AuthHost for NativeAuthHost {
         Ok(())
     }
 
-    async fn proxy_budget_alert(&self, _: &Key) -> Result<(), Error> {
+    async fn send_proxy_budget_alert(&self, _: &Key) -> Result<(), Error> {
         Ok(())
     }
 
@@ -728,21 +740,21 @@ impl AuthHost for NativeAuthHost {
     }
 
     async fn add_team_member(&self, _: &str, _: &str) -> Result<(), Error> {
-        declined("add_team_member")
+        decline("add_team_member")
     }
 
     async fn create_key_mapping(&self, _: &KeyMappingRow<'_>) -> Result<KeyMappingWrite, Error> {
-        declined("create_key_mapping")
+        decline("create_key_mapping")
     }
 
     async fn with_team(&self, _: &Key, _: &TeamRecord) -> Result<Key, Error> {
-        declined("with_team")
+        decline("with_team")
     }
 
-    // TODO: declined until the gateway reads the credentials table, which the native request body
+    // TODO: declined until the gateway reads the credentials table, which the Rust request body
     // check needs once a gateway route runs it
-    async fn credential(&self, _: &str) -> Result<Option<Params>, Error> {
-        declined("credential")
+    async fn find_credential(&self, _: &str) -> Result<Option<Params>, Error> {
+        decline("credential")
     }
 }
 
@@ -837,7 +849,7 @@ mod tests {
         config: &Config,
         keys: Option<Database>,
         header: (&str, &str),
-    ) -> Result<Authenticated<NativeRows>, Rejected> {
+    ) -> Result<Authenticated<RustRows>, Rejected> {
         auth(config, keys.map(memory_only), true)
             .authenticate_parts(&parts(header), Model::Unread)
             .await
@@ -845,9 +857,9 @@ mod tests {
 
     /// What `token` gets as a bearer from `auth`.
     async fn bearing(
-        auth: &Auth<NativeRows>,
+        auth: &Auth<RustRows>,
         token: &str,
-    ) -> Result<Authenticated<NativeRows>, Rejected> {
+    ) -> Result<Authenticated<RustRows>, Rejected> {
         let bearer = format!("Bearer {token}");
         auth.authenticate_parts(&parts(("authorization", &bearer)), Model::Unread)
             .await
@@ -857,7 +869,7 @@ mod tests {
     async fn presenting(
         database: Database,
         token: &str,
-    ) -> Result<Authenticated<NativeRows>, Rejected> {
+    ) -> Result<Authenticated<RustRows>, Rejected> {
         bearing(
             &auth(&with_master_key(), Some(memory_only(database)), true),
             token,
@@ -875,7 +887,7 @@ mod tests {
 
     /// What [`VIRTUAL_KEY`] gets from a gateway with no coordination Redis, with `columns` set on
     /// it.
-    async fn authenticate_holding(columns: Columns) -> Result<Authenticated<NativeRows>, Rejected> {
+    async fn authenticate_holding(columns: Columns) -> Result<Authenticated<RustRows>, Rejected> {
         let held = holding(columns).await;
         presenting(held.database(), VIRTUAL_KEY).await
     }
@@ -1026,7 +1038,7 @@ mod tests {
     )]
     #[case::empty_json_columns(json!({"budget_limits": null, "aliases": {}, "metadata": {}}), None, &[])]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_key_that_holds_only_what_the_native_app_honors_is_a_caller_named_by_its_stored_hash(
+    async fn a_key_that_holds_only_what_the_rust_app_honors_is_a_caller_named_by_its_stored_hash(
         #[case] columns: Columns,
         #[case] expires: Option<&str>,
         #[case] models: &[&str],
@@ -1082,11 +1094,11 @@ mod tests {
     #[case::access_group_ids(json!({"access_group_ids": ["group"]}))]
     #[case::object_permission_id(json!({"object_permission_id": "permission"}))]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_key_that_holds_anything_else_is_not_native(#[case] columns: Columns) {
+    async fn a_key_that_holds_anything_else_needs_python(#[case] columns: Columns) {
         let refused = authenticate_holding(columns).await;
 
         assert!(
-            matches!(refused, Err(Rejected::NotNative)),
+            matches!(refused, Err(Rejected::NeedsPython)),
             "{:?}",
             refused.err()
         );
@@ -1136,7 +1148,7 @@ mod tests {
                     panic!("the key authenticated as something else")
                 }
             },
-            Err(Rejected::NotNative) => None,
+            Err(Rejected::NeedsPython) => None,
             Err(other) => panic!("{other:?}"),
         };
         assert_eq!(
@@ -1146,7 +1158,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_keys_own_budget_is_not_native_while_no_check_reads_its_spend() {
+    async fn a_keys_own_budget_needs_python_while_no_check_reads_its_spend() {
         let held = holding(json!({"max_budget": 5.0})).await;
         let config = config(&format!(
             "  master_key: {MASTER_KEY}\n  disable_budget_reservation: true\n"
@@ -1159,7 +1171,7 @@ mod tests {
         .await;
 
         assert!(
-            matches!(refused, Err(Rejected::NotNative)),
+            matches!(refused, Err(Rejected::NeedsPython)),
             "{:?}",
             refused.err()
         );
@@ -1180,7 +1192,7 @@ mod tests {
                 .affiliation
                 .org
                 .as_ref()
-                .and_then(Named::stored)
+                .and_then(Named::as_stored)
                 .map(|record| (
                     record.organization_id.as_str(),
                     record.organization_alias.as_deref()
@@ -1275,7 +1287,7 @@ mod tests {
     #[case::a_model_pattern(json!({"models": ["claude", "anthropic/*"]}))]
     #[case::the_team_models(json!({"models": ["all-team-models"]}))]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_key_whose_team_holds_what_no_record_field_has_a_type_for_is_not_native(
+    async fn a_key_whose_team_holds_what_no_record_field_has_a_type_for_needs_python(
         #[case] team: Columns,
     ) {
         let held = in_team(json!({}), team).await;
@@ -1283,7 +1295,7 @@ mod tests {
         let refused = presenting(held.database(), VIRTUAL_KEY).await;
 
         assert!(
-            matches!(refused, Err(Rejected::NotNative)),
+            matches!(refused, Err(Rejected::NeedsPython)),
             "{:?}",
             refused.err()
         );
@@ -1324,7 +1336,7 @@ mod tests {
         let Some(Team::Row(team)) = caller.affiliation.holder.team() else {
             panic!("the key holds no team row");
         };
-        assert_eq!(unserved(team), Some(column));
+        assert_eq!(unserved_team(team), Some(column));
     }
 
     /// The database holding [`VIRTUAL_KEY`], owned by a user whose row has `owner` set on it.
@@ -1482,7 +1494,7 @@ mod tests {
     #[case::model_tpm_limit(json!({"model_tpm_limit": {"claude": 1}}))]
     #[case::object_permission_id(json!({"object_permission_id": "permission"}))]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_key_whose_project_holds_what_no_record_field_has_a_type_for_is_not_native(
+    async fn a_key_whose_project_holds_what_no_record_field_has_a_type_for_needs_python(
         #[case] project: Columns,
     ) {
         let held = in_project(project).await;
@@ -1490,7 +1502,7 @@ mod tests {
         let refused = presenting(held.database(), VIRTUAL_KEY).await;
 
         assert!(
-            matches!(refused, Err(Rejected::NotNative)),
+            matches!(refused, Err(Rejected::NeedsPython)),
             "{:?}",
             refused.err()
         );
@@ -1508,7 +1520,7 @@ mod tests {
             let caller = bearing(&gateway, VIRTUAL_KEY).await.unwrap();
             let project = caller.affiliation.project.as_ref();
             project
-                .and_then(Named::stored)
+                .and_then(Named::as_stored)
                 .map(|project| project.blocked)
         };
 
@@ -1639,7 +1651,7 @@ mod tests {
     }
 
     /// One gateway pod as `AppState` builds its auth for `config`, over the database `held`.
-    async fn pod_for(config: &Config, held: &Held) -> Auth<NativeRows> {
+    async fn pod_for(config: &Config, held: &Held) -> Auth<RustRows> {
         let resources = crate::Resources::build(config).unwrap();
         let clients = crate::redis::connect(config, &resources).await.unwrap();
         let cache = crate::state::auth_cache(config, &clients, litellm_redis_store::system_clock());
@@ -1654,7 +1666,7 @@ mod tests {
 
     /// One gateway pod as `AppState` builds its auth with `enable_redis_auth_cache` on: its own
     /// memory in front of `redis`, over the database `held`.
-    async fn pod(redis: &RedisServer, held: &Held) -> Auth<NativeRows> {
+    async fn pod(redis: &RedisServer, held: &Held) -> Auth<RustRows> {
         pod_for(&sharing(redis), held).await
     }
 
@@ -1809,7 +1821,7 @@ mod tests {
         general_settings: &str,
         held: &Held,
         now: litellm_redis_store::Clock,
-    ) -> Auth<NativeRows> {
+    ) -> Auth<RustRows> {
         let config = config(&format!("  master_key: {MASTER_KEY}\n{general_settings}"));
         let cache = crate::state::auth_cache(&config, &crate::RedisClients::default(), now);
         auth(
@@ -1904,7 +1916,7 @@ mod tests {
         jwks_url: &str,
         jwtauth: &str,
         store: Option<Arc<AuthStore>>,
-    ) -> Auth<NativeRows> {
+    ) -> Auth<RustRows> {
         let config = config(&format!(
             "  master_key: sk-master\n  enable_jwt_auth: true\n  litellm_jwtauth:\n{jwtauth}"
         ));
@@ -1925,7 +1937,7 @@ mod tests {
 
     /// A gateway that verifies a JWT as [`verifying_with`] does, reads no key and lets a proxy
     /// admin call the inference route.
-    fn verifying(jwks_url: &str) -> Auth<NativeRows> {
+    fn verifying(jwks_url: &str) -> Auth<RustRows> {
         verifying_with(jwks_url, "    admin_allowed_routes: [/v1/messages]\n", None)
     }
 
@@ -2016,7 +2028,7 @@ mod tests {
     /// A gateway that maps a JWT's `client_id` claim to a virtual key read through `store`, with
     /// `jwtauth` beside that setting. One provider signs for every issuer, and a JWT whose `iss`
     /// is [`IDP_A`] or [`IDP_B`] is that issuer's.
-    async fn mapping_through(store: Arc<AuthStore>, jwtauth: &str) -> Auth<NativeRows> {
+    async fn mapping_through(store: Arc<AuthStore>, jwtauth: &str) -> Auth<RustRows> {
         let jwks = jwt::serve_jwks().await;
         let issuers = [IDP_A, IDP_B]
             .map(|issuer| {
@@ -2033,14 +2045,14 @@ mod tests {
 
     /// What a JWT carrying `claims` gets from `gateway`.
     async fn presenting_jwt(
-        gateway: &Auth<NativeRows>,
+        gateway: &Auth<RustRows>,
         claims: Value,
-    ) -> Result<Authenticated<NativeRows>, Rejected> {
+    ) -> Result<Authenticated<RustRows>, Rejected> {
         bearing(gateway, &jwt::issue(claims.as_object().unwrap(), 3600)).await
     }
 
     /// Whether `caller` is [`VIRTUAL_KEY`], reached through a JWT mapped to it.
-    fn is_the_mapped_key(caller: &Authenticated<NativeRows>) -> bool {
+    fn is_the_mapped_key(caller: &Authenticated<RustRows>) -> bool {
         let through_a_jwt = matches!(
             &caller.credential,
             Credential::Key {
@@ -2136,7 +2148,7 @@ mod tests {
         let authenticated = presenting_jwt(&gateway, json!({"client_id": "svc-a"})).await;
 
         assert!(
-            matches!(authenticated, Err(Rejected::NotNative)),
+            matches!(authenticated, Err(Rejected::NeedsPython)),
             "{:?}",
             authenticated.map(|caller| caller.credential.clone())
         );
@@ -2238,7 +2250,7 @@ general_settings:
             Some(Arc::new(JwtIo::new(litellm_http::Client::for_test()))),
             true,
             &environment,
-            Some(crate::boot::unhosted(&config)),
+            Some(crate::boot::router_without_host(&config)),
         );
         let listed: Vec<&String> = teams.keys().collect();
         let token = jwt::issue(json!({"groups": listed}).as_object().unwrap(), 3600);
@@ -2327,14 +2339,14 @@ router_settings:",
     #[case::by_its_internal_name("model_name_team-a_1234")]
     #[case::by_the_name_only_that_team_calls_it("shared")]
     #[tokio::test]
-    async fn a_model_python_resolves_by_the_team_that_owns_it_is_not_native(
+    async fn a_model_python_resolves_by_the_team_that_owns_it_needs_python(
         #[case] model: &'static str,
     ) {
         let config = with_a_deployment_team_a_owns();
 
         let team = team_chosen_for(&config, json!({"team-a": ["fast"]}), model).await;
 
-        assert!(matches!(team, Err(Rejected::NotNative)), "{team:?}");
+        assert!(matches!(team, Err(Rejected::NeedsPython)), "{team:?}");
     }
 
     #[rstest]
@@ -2344,16 +2356,16 @@ router_settings:",
         held.insert_named("LiteLLM_TeamTable", &json!({"team_id": "team"}))
             .await;
         let host = affiliated(&keys::memory_cache(), &held);
-        let team = host.team("team", false).await.unwrap().found().unwrap();
+        let team = host.team("team", false).await.unwrap().into_team().unwrap();
 
-        let access = host.team_model_access(&team.row, "claude").await;
+        let access = host.check_team_model_access(&team.row, "claude").await;
 
-        assert_eq!(access, Err(Error::HostDeclined));
+        assert_eq!(access, Err(Error::NeedsPython));
     }
 
     /// A host that reads a JWT's team, membership and user from `held` behind `cache`.
-    fn affiliated(cache: &Arc<AuthCache>, held: &Held) -> NativeAuthHost {
-        NativeAuthHost {
+    fn affiliated(cache: &Arc<AuthCache>, held: &Held) -> RustAuthHost {
+        RustAuthHost {
             store: Some(Arc::new(AuthStore::new(cache.clone(), held.database()))),
             master: None,
             own_budget: false,
@@ -2408,12 +2420,15 @@ router_settings:",
 
     /// The user `host` finds for `lookup`, with the sign-in its row owes made when `settle`.
     async fn signing_in(
-        host: &NativeAuthHost,
+        host: &RustAuthHost,
         lookup: &UserLookup<'_>,
         settle: bool,
     ) -> Result<Option<User<UserRow>>, Error> {
-        let found = host.user(lookup).await?.found();
-        if let (true, Some(owed)) = (settle, found.as_ref().and_then(|user| user.row.owed())) {
+        let found = host.find_user(lookup).await?.into_user();
+        if let (true, Some(owed)) = (
+            settle,
+            found.as_ref().and_then(|user| user.row.owed_sign_in()),
+        ) {
             assert!(owed.settle().await, "the sign-in was not made");
         }
         Ok(found)
@@ -2490,10 +2505,10 @@ router_settings:",
         Some(ids("other", None, Some(EMAIL))),
         None
     )]
-    #[case::a_user_with_other_metadata_is_not_native_and_is_left_unlinked(
+    #[case::a_user_with_other_metadata_needs_python_and_is_left_unlinked(
         Some(json!({"user_id": "user-1", "metadata": {"department": "eng"}})),
         looking_up(Some("user-1"), None),
-        Err(Error::HostDeclined),
+        Err(Error::NeedsPython),
         Some(ids("user-1", None, None)),
         None
     )]
@@ -2522,7 +2537,8 @@ router_settings:",
         let untouched = held.users().await == seeded;
         let settled = signing_in(&host, &lookup, true).await;
 
-        let read = read.map(|user| user.map(|user| (user.user_id, user.row.owed().is_some())));
+        let read =
+            read.map(|user| user.map(|user| (user.user_id, user.row.owed_sign_in().is_some())));
         assert_eq!(
             (
                 read,
@@ -2582,7 +2598,7 @@ router_settings:",
         let lookup = looking_up(Some("user-1"), Some(EMAIL));
         let owes = async || {
             let read = signing_in(&host, &lookup, true).await;
-            read.map(|user| user.is_some_and(|user| user.row.owed().is_some()))
+            read.map(|user| user.is_some_and(|user| user.row.owed_sign_in().is_some()))
         };
 
         let refused = owes().await;
@@ -2615,14 +2631,16 @@ router_settings:",
             &json!({"user_id": "other", "sso_user_id": "another-sign-in", "user_email": EMAIL}),
         )
         .await;
-        let host = NativeAuthHost {
+        let host = RustAuthHost {
             links_any_user,
             ..affiliated(&keys::memory_cache(), &held)
         };
 
-        let read = host.user(&looking_up(Some("user-1"), Some(EMAIL))).await;
+        let read = host
+            .find_user(&looking_up(Some("user-1"), Some(EMAIL)))
+            .await;
 
-        assert_eq!(read.map(|read| read.found().is_some()), found);
+        assert_eq!(read.map(|read| read.into_user().is_some()), found);
     }
 
     #[rstest]
@@ -2695,7 +2713,7 @@ router_settings:",
         Some(json!({"metadata": {"department": "eng"}})),
         looking_up(Some("user-1"), None),
         Some("team"),
-        Err(Error::HostDeclined),
+        Err(Error::NeedsPython),
         false
     )]
     #[case::no_user(None, looking_up(None, None), Some("team"), Ok((false, false)), false)]
@@ -2734,7 +2752,7 @@ router_settings:",
         let cached = cache.get(None, &membership_object()).await.unwrap();
         assert_eq!(
             (
-                read.map(|read| (read.user.found().is_some(), read.membership.is_some())),
+                read.map(|read| (read.user.into_user().is_some(), read.membership.is_some())),
                 cached.is_some()
             ),
             (expected_read, membership_read)
@@ -2816,14 +2834,14 @@ router_settings:",
     }
 
     /// Whether `host` found the row `read` names.
-    async fn found(host: &NativeAuthHost, read: Read) -> Result<bool, Error> {
+    async fn found(host: &RustAuthHost, read: Read) -> Result<bool, Error> {
         match read {
             Read::Team => host
                 .team("team", false)
                 .await
-                .map(|read| read.found().is_some()),
+                .map(|read| read.into_team().is_some()),
             Read::TeamByAlias => host
-                .team_by_alias("alpha")
+                .find_team_by_alias("alpha")
                 .await
                 .map(|read| matches!(read, AliasRead::Found(_))),
             Read::Membership => host
@@ -2831,9 +2849,9 @@ router_settings:",
                 .await
                 .map(|membership| membership.is_some()),
             Read::User => host
-                .user(&looking_up(Some("user-1"), None))
+                .find_user(&looking_up(Some("user-1"), None))
                 .await
-                .map(|read| read.found().is_some()),
+                .map(|read| read.into_user().is_some()),
         }
     }
 

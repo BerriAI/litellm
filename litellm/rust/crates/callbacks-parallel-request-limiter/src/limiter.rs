@@ -343,7 +343,7 @@ fn non_empty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn failed(hook: Hook, what: &str, error: impl std::fmt::Display) -> CallbackError {
+fn decode_error(hook: Hook, what: &str, error: impl std::fmt::Display) -> CallbackError {
     CallbackError::Failed(format!("the {hook:?} {what} do not decode: {error}"))
 }
 
@@ -354,7 +354,7 @@ fn record_members<T: Serialize>(record: Option<T>) -> Result<Map<String, Value>,
             .map(|(name, member)| (name, crate::python::scalar_member(member)))
             .collect()),
         Ok(_) => Ok(Map::new()),
-        Err(error) => Err(failed(Hook::PreCall, "key records", error)),
+        Err(error) => Err(decode_error(Hook::PreCall, "key records", error)),
     }
 }
 
@@ -363,7 +363,7 @@ fn scalar_value(scalar: Option<&Scalar>) -> Result<Value, CallbackError> {
         .map(serde_json::to_value)
         .transpose()
         .map(|value| value.map_or(Value::Null, crate::python::scalar_member))
-        .map_err(|error| failed(Hook::PreCall, "key records", error))
+        .map_err(|error| decode_error(Hook::PreCall, "key records", error))
 }
 
 pub(crate) fn agent_policy(
@@ -416,7 +416,7 @@ pub(crate) fn customer_scopes(
     )
 }
 
-fn raised(error_type: Option<String>, error_text: Option<String>) -> Option<(String, String)> {
+fn error_pair(error_type: Option<String>, error_text: Option<String>) -> Option<(String, String)> {
     error_type.map(|error_type| (error_type, error_text.unwrap_or_default()))
 }
 
@@ -434,12 +434,12 @@ pub(crate) fn request_facts(
             .map(Value::String)
             .collect(),
         resolved_agent_id: scalar_value(request.resolved_agent_id.as_ref())?,
-        resolved_agent_error: raised(
+        resolved_agent_error: error_pair(
             request.resolved_agent_id_error_type,
             request.resolved_agent_id_error_text,
         ),
         session_id: request.session_id,
-        session_error: raised(request.session_id_error_type, request.session_id_error_text),
+        session_error: error_pair(request.session_id_error_type, request.session_id_error_text),
     })
 }
 
@@ -466,7 +466,7 @@ pub fn prior_response(input: &HookInput) -> Result<Option<PriorResponse>, Callba
     }
     serde_json::from_value(Value::Object(statuses))
         .map(Some)
-        .map_err(|error| failed(input.hook, "rate limit statuses", error))
+        .map_err(|error| decode_error(input.hook, "rate limit statuses", error))
 }
 
 fn cap_decision(input: &HookInput, call: &CallFacts) -> Result<CapDecision, CallbackError> {
@@ -542,7 +542,7 @@ pub fn manifest() -> Manifest {
     Manifest {
         selection: Selection {
             activation: Activation::Required,
-            ..Selection::named(NAME)
+            ..Selection::with_name(NAME)
         },
         subscriptions: vec![
             Subscription {
@@ -803,11 +803,13 @@ impl ParallelRequestLimiter {
         if self.reserves_tokens(facts) {
             let estimated = self.reservation_amount(facts);
             let needed = match (&facts.ptu_ceiling, facts.ptu_exact) {
-                (Some(ceiling), Some((input, output))) => Some(ceiling.needed(input, output)),
+                (Some(ceiling), Some((input, output))) => {
+                    Some(ceiling.needed_tokens(input, output))
+                }
                 _ => None,
             };
             let ptu_estimated = match (&facts.ptu_ceiling, facts.ptu_estimate, needed) {
-                (Some(_), _, Some(needed)) => crate::ptu::saturated(needed),
+                (Some(_), _, Some(needed)) => crate::ptu::saturate_to_i64(needed),
                 (Some(ceiling), Some(estimate), None) => {
                     ceiling.estimate(estimate.input_tokens, estimate.output_tokens)
                 }
@@ -2052,7 +2054,7 @@ impl ParallelRequestLimiter {
                             Some((exception, raised)) => {
                                 Ok(Err(refusal::python_error(exception, raised)))
                             }
-                            None => Err(failed(input.hook, "descriptors", message)),
+                            None => Err(decode_error(input.hook, "descriptors", message)),
                         };
                     }
                 };
@@ -2232,7 +2234,7 @@ pub(crate) fn python_int_error(message: &str) -> Option<(&'static str, &str)> {
 }
 
 fn port_inputs<T: DeserializeOwned>(hook: Hook, inputs: Value) -> Result<T, CallbackError> {
-    serde_json::from_value(inputs).map_err(|error| failed(hook, "port inputs", error))
+    serde_json::from_value(inputs).map_err(|error| decode_error(hook, "port inputs", error))
 }
 
 fn token_count(count: Option<&Scalar>) -> i64 {

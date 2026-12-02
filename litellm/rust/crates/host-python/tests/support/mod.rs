@@ -149,8 +149,8 @@ impl Log {
 pub enum OpScript {
     Respond,
     RaisePython,
-    RejectNatively,
-    RejectRequestNatively,
+    RejectInRust,
+    RejectRequestInRust,
     RaiseRequestPython,
     CancelRequest,
     AwaitResponse,
@@ -198,8 +198,8 @@ impl SyntheticBinding {
             OpScript::RaisePython | OpScript::RaiseRequestPython => {
                 Err(PyValueError::new_err("op failed").into())
             }
-            OpScript::RejectNatively | OpScript::RejectRequestNatively => {
-                Err(InvokeError::Native(Error("op rejected".into())))
+            OpScript::RejectInRust | OpScript::RejectRequestInRust => {
+                Err(InvokeError::Rust(Error("op rejected".into())))
             }
             OpScript::CancelRequest => Err(CancelledError::new_err(()).into()),
         }
@@ -218,7 +218,7 @@ impl PythonBinding for SyntheticBinding {
     ) -> Result<String, InvokeError<Error>> {
         self.log.push("project");
         match self.op {
-            OpScript::RejectRequestNatively
+            OpScript::RejectRequestInRust
             | OpScript::RaiseRequestPython
             | OpScript::CancelRequest => self.respond(String::new),
             _ => Ok(format!("project:{}", arguments.len())),
