@@ -899,7 +899,16 @@ async fn put_status_walks_draft_to_published_to_production_for_a_writer_only() {
             .json(&json!({ "status": "published" }))
             .send(&member)
             .await;
-        assert_eq!(by_member.status(), StatusCode::FORBIDDEN);
+        // A member holds no read of policies, so the policy is hidden from it (visible, then
+        // writable, design D3): either refusal, and the policy stays as it was (checked below).
+        assert!(
+            matches!(
+                by_member.status(),
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ),
+            "{}",
+            by_member.status()
+        );
         let by_other_org = Req::new(Method::PUT, &format!("/admin/v1/policies/{id}/status"))
             .header("if-match", "1")
             .json(&json!({ "status": "published" }))
