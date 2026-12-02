@@ -6343,31 +6343,47 @@ _AZURE_GPT_6_SOL_TOOL_CALL_REQUEST_WITHOUT_EFFORT: Final[dict[str, JsonValue]] =
     **{key: value for key, value in AZURE_GPT_6_SOL_TOOL_CALL.request.items() if key != "reasoning_effort"},
     "allowed_openai_params": ["tool_choice"],
 }
-AZURE_GPT_6_2_SOL_TOOL_CALL: Final = AZURE_GPT_6_SOL_TOOL_CALL.model_copy(
-    update={
-        "name": "azure-gpt-6.2-sol-tool_call",
-        "model": "azure/gpt-6.2-sol",
-        "request": _AZURE_GPT_6_SOL_TOOL_CALL_REQUEST_WITHOUT_EFFORT,
-        "response": _response_for_model(
-            cast(JsonResponse, AZURE_GPT_6_SOL_TOOL_CALL.response), "gpt-6.2-sol-2026-11-17"
-        ),
-        "expected": ExactExpected(
-            spend=0.01053, input_cost=0.004968, output_cost=0.005562, prompt_tokens=1840, completion_tokens=412
-        ),
-    }
+_AZURE_GPT_6_RESPONSES_FUNCTION_CALL: Final[dict[str, JsonValue]] = {
+    "type": "function_call",
+    "id": "fc_$REQUEST_ID",
+    "call_id": "call_$REQUEST_ID",
+    "name": "get_weather",
+    "arguments": '{"city":"Berlin","days":7,"units":"metric"}',
+    "status": "completed",
+}
+
+
+def _azure_gpt_6_tool_call_served_by_responses_api(
+    responses_json: CostTrackingTestCase, name: str, model: str, expected: ExactExpected
+) -> CostTrackingTestCase:
+    return AZURE_GPT_6_SOL_TOOL_CALL.model_copy(
+        update={
+            "name": name,
+            "model": model,
+            "request": _AZURE_GPT_6_SOL_TOOL_CALL_REQUEST_WITHOUT_EFFORT,
+            "response": JsonResponse(
+                content_type="application/json",
+                body={
+                    **cast(JsonResponse, responses_json.response).body,
+                    "output": [_AZURE_GPT_6_RESPONSES_FUNCTION_CALL],
+                },
+            ),
+            "expected": expected,
+        }
+    )
+
+
+AZURE_GPT_6_2_SOL_TOOL_CALL: Final = _azure_gpt_6_tool_call_served_by_responses_api(
+    AZURE_GPT_6_2_SOL_RESPONSES_JSON,
+    "azure-gpt-6.2-sol-tool_call",
+    "azure/gpt-6.2-sol",
+    AZURE_GPT_6_2_SOL_RESPONSES_JSON.expected,
 )
-AZURE_GPT_6_1_TERRA_TOOL_CALL: Final = AZURE_GPT_6_SOL_TOOL_CALL.model_copy(
-    update={
-        "name": "azure-gpt-6.1-terra-tool_call",
-        "model": "azure/gpt-6.1-terra",
-        "request": _AZURE_GPT_6_SOL_TOOL_CALL_REQUEST_WITHOUT_EFFORT,
-        "response": _response_for_model(
-            cast(JsonResponse, AZURE_GPT_6_SOL_TOOL_CALL.response), "gpt-6.1-terra-2026-10-26"
-        ),
-        "expected": ExactExpected(
-            spend=0.00741, input_cost=0.003496, output_cost=0.003914, prompt_tokens=1840, completion_tokens=412
-        ),
-    }
+AZURE_GPT_6_1_TERRA_TOOL_CALL: Final = _azure_gpt_6_tool_call_served_by_responses_api(
+    AZURE_GPT_6_1_TERRA_RESPONSES_JSON,
+    "azure-gpt-6.1-terra-tool_call",
+    "azure/gpt-6.1-terra",
+    AZURE_GPT_6_1_TERRA_RESPONSES_JSON.expected,
 )
 
 CASES: Final[tuple[CostTrackingTestCase, ...]] = (
