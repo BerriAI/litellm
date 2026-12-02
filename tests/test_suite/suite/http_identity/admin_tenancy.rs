@@ -806,7 +806,8 @@ async fn teams_list_filters_by_organization_inside_the_callers_visible_scope() {
     // The platform administrator narrows to either organization.
     let root = platform(&rig).await;
     let (_, narrowed) = fetch(&rig, &root, &format!("/admin/v1/teams?org_id={other}")).await;
-    assert_eq!(team_names(&narrowed), ["foreign-team"]);
+    // Every organization is created with its `org-system` team (design §6.1, D30).
+    assert_eq!(team_names(&narrowed), ["foreign-team", "org-system"]);
     let (_, own_only) = fetch(&rig, &root, &format!("/admin/v1/teams?org_id={own}")).await;
     assert!(!team_names(&own_only).contains(&"foreign-team".to_owned()));
     // An organization id that is not one is a request error, not an empty page.

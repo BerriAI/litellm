@@ -542,6 +542,7 @@ impl<
         ctx: &RequestContext,
     ) -> Result<Actor, AuthError> {
         let caller = self.admin_caller(creds, ctx).await?;
+        gateway_token_scope_gate(&caller.actor.subject.caller, &ctx.method)?;
         self.admit(
             ctx,
             caller.org,
@@ -682,6 +683,26 @@ fn holds_admin_scope(caller: &Caller) -> bool {
         }
         Caller::Session { .. } => false,
     }
+}
+
+/// A gateway access token passes the scope gate before its user's roles are asked (design §8.21.8):
+/// a read (`GET`, `HEAD`, `OPTIONS`) needs `admin:read`, so a token that carries only `admin:write`
+/// reads no management data. Writes are judged per action by `authorize` (`admin:write`).
+fn gateway_token_scope_gate(caller: &Caller, method: &str) -> Result<(), AuthError> {
+    let Caller::External {
+        method: AuthMethod::GatewayOAuth { grant },
+        scopes,
+        ..
+    } = caller
+    else {
+        return Ok(());
+    };
+    let read = matches!(method, "GET" | "HEAD" | "OPTIONS");
+    if read && !scopes.contains(&KeyScope::AdminRead) {
+        tracing::info!(event = "admin_token_refused", reason = "no_admin_read_scope", %grant);
+        return Err(AuthError::Forbidden);
+    }
+    Ok(())
 }
 
 /// What the webhook decided, kept per credential digest.

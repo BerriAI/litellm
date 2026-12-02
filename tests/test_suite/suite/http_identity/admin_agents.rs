@@ -529,7 +529,8 @@ async fn make_public_needs_if_match_delete_answers_no_content_and_refusals_keep_
             .send(&app)
             .await;
         assert_eq!(discovered.status(), StatusCode::OK);
-        assert_eq!(body_json(discovered).await["name"], "remote");
+        // The reply is `{url, agent_card}` (the published admin document).
+        assert_eq!(body_json(discovered).await["agent_card"]["name"], "remote");
         let unknown = Req::post("/admin/v1/agents/discover")
             .json(&json!({"url": "https://agent.example.com/", "surprise": 1}))
             .send(&app)

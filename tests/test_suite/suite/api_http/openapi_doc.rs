@@ -436,6 +436,36 @@ const FREE_FORM_BODIES: &[(&str, &str, &str)] = &[
         "/admin/v1/organizations/{id}/mcp-settings/{section}",
         "an organization's override of the section, whose members depend on the section",
     ),
+    (
+        "patch",
+        "/plugin-proxy/{plugin}",
+        "the body is the plugin's own request, forwarded to it unread",
+    ),
+    (
+        "patch",
+        "/plugin-proxy/{plugin}/{path}",
+        "the body is the plugin's own request, forwarded to it unread",
+    ),
+    (
+        "post",
+        "/plugin-proxy/{plugin}",
+        "the body is the plugin's own request, forwarded to it unread",
+    ),
+    (
+        "post",
+        "/plugin-proxy/{plugin}/{path}",
+        "the body is the plugin's own request, forwarded to it unread",
+    ),
+    (
+        "put",
+        "/plugin-proxy/{plugin}",
+        "the body is the plugin's own request, forwarded to it unread",
+    ),
+    (
+        "put",
+        "/plugin-proxy/{plugin}/{path}",
+        "the body is the plugin's own request, forwarded to it unread",
+    ),
 ];
 
 /// Path prefixes whose annotated operations still document their reply as a generic object (they

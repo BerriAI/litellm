@@ -54,9 +54,11 @@ async fn finops_export_init_stores_the_kind_and_only_platform_admin_creates_glob
         let site = Site::open("itg_finops_init").await;
         for (kind, extra) in KINDS {
             let (status, body) = init_global(&site, ORG_A, kind, config(&site, extra)).await;
+            // Visible, then writable: the global scope is not visible to an organization's
+            // administrator, so the refusal is the one a missing scope gets (design D3).
             assert_eq!(
                 status,
-                StatusCode::FORBIDDEN,
+                StatusCode::NOT_FOUND,
                 "{kind}: an org admin may not create a global destination: {body}"
             );
             let (status, body) = init_global(&site, PLATFORM, kind, config(&site, extra)).await;

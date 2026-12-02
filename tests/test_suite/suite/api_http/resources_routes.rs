@@ -285,7 +285,8 @@ async fn collection_routes_authenticate_first_list_what_the_caller_owns_and_refu
                 ),
                 (
                     format!("{prefix}/evals/{eval}/runs"),
-                    json!({"name": "run"}),
+                    // `data_source` is required: the body is read before the eval is looked up.
+                    json!({"name": "run", "data_source": {"type": "jsonl"}}),
                 ),
                 (format!("{prefix}/evals/{eval}"), json!({"name": "renamed"})),
                 (

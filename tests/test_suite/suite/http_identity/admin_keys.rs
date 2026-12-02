@@ -593,7 +593,9 @@ async fn allowed_agents_are_written_read_back_cleared_and_refuse_another_organiz
     let refused = patch("\"1\"", json!({"allowed_agents": [foreign]}))
         .send(&rig.app)
         .await;
-    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    // A well-formed id of an agent the key may not reach is a validation failure (422); only an
+    // unparseable id is a bad request.
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let malformed = patch("\"1\"", json!({"allowed_agents": ["not-an-agent"]}))
         .send(&rig.app)
         .await;

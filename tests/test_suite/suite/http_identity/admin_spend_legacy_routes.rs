@@ -223,15 +223,24 @@ async fn legacy_provider_and_model_reports_are_the_provider_and_resource_groupin
 }
 
 #[tokio::test]
-async fn legacy_agent_reports_are_refused_until_an_agent_rollup_exists() {
+async fn legacy_agent_reports_find_no_unknown_agent_and_refuse_a_grouping_the_scope_lacks() {
     let rig = AdminRig::new("spend_legacy_agent").await;
     rig.bootstrap().await;
     let admin = rig.admin_browser().await;
-    // `GET /agent/daily/activity` and `/aggregated`: agent spend is not part of the rollups.
+    // `GET /agent/daily/activity` and `/aggregated`: the agent rollup is read as the agent's owner's,
+    // and an id that names no agent is not found.
     let (status, body) = read(
         &rig,
         &admin,
         &uri("agent", &rig.base.team.to_string(), "&group_by=resource"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(code(&body), "not_found");
+    let (status, body) = read(
+        &rig,
+        &admin,
+        &uri("agent", &rig.base.team.to_string(), "&group_by=user"),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");

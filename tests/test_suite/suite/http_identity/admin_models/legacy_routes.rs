@@ -250,8 +250,17 @@ async fn organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licens
                 "{setup:?} {method} {suffix}"
             );
         }
-        // POST /model_group/make_public: the platform publishes the group; a member cannot.
-        let group_uri = format!("/admin/v1/model-groups/{group_id}/visibility");
+        // POST /model_group/make_public: only a gateway-wide group can be public (design §8.23.17),
+        // so the platform publishes a global group; a member cannot.
+        let global = post(
+            &rig,
+            &c.platform,
+            "/admin/v1/model-groups",
+            &group_body(None, "hub-visible"),
+        )
+        .await;
+        assert_eq!(global.status, StatusCode::CREATED, "{setup:?}");
+        let group_uri = format!("/admin/v1/model-groups/{}/visibility", id(&global));
         let denied = call(
             &rig,
             &c.member,
@@ -650,6 +659,17 @@ async fn fallback_chains_are_set_read_cleared_and_bounded() {
             );
         }
         // GET /router/settings: the platform reads the defaults; an organization does not.
+        // A setting never written is a 404 (design §8.11 settings), so the platform writes first.
+        let written = call(
+            &rig,
+            &c.platform,
+            Method::PUT,
+            "/admin/v1/routing-defaults",
+            Some(&json!({})),
+            None,
+        )
+        .await;
+        assert_eq!(written.status, StatusCode::OK, "{setup:?}");
         let defaults = get(&rig, &c.platform, "/admin/v1/routing-defaults").await;
         assert_eq!(defaults.status, StatusCode::OK, "{setup:?}");
         assert_eq!(defaults.body["namespace"], "routing-defaults");
