@@ -340,8 +340,7 @@ describe("AutoRoutersPanel", () => {
       await user.click(await vi.waitFor(() => screen.getByRole("button", { name: "Submit auto router" })));
     };
 
-    const refetchFromStaleWorker = () =>
-      act(() => testQueryClient.invalidateQueries({ queryKey: ["models", "list"] }));
+    const refetchFromStaleWorker = () => act(() => testQueryClient.invalidateQueries({ queryKey: ["models", "list"] }));
 
     const rowsNamed = (name: string) => screen.queryAllByRole("button", { name });
 

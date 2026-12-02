@@ -1377,16 +1377,25 @@ describe("useAutoRouterModelGroups", () => {
     await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
     act(() => result.current.cache.confirmCreated(created));
 
-    const cancelledRead = Promise.withResolvers<PaginatedModelInfoResponse>();
-    vi.mocked(modelInfoCall).mockReturnValueOnce(cancelledRead.promise);
-    act(() => void queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
+    const [listQuery] = queryClient.getQueryCache().findAll({ queryKey: ["models", "list"] });
+    const readList = listQuery.options.queryFn;
+    if (typeof readList !== "function") throw new Error("the auto-router list query has no queryFn");
+    const olderResponse = Promise.withResolvers<PaginatedModelInfoResponse>();
+    vi.mocked(modelInfoCall).mockReturnValueOnce(olderResponse.promise);
+    const cancellation = new AbortController();
+    const olderRead = readList({
+      client: queryClient,
+      queryKey: listQuery.queryKey,
+      signal: cancellation.signal,
+      meta: undefined,
+    });
+
     vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([renamed]));
     await act(() => queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
+    cancellation.abort();
+    olderResponse.resolve(deploymentsPage([created]));
+    await olderRead;
 
-    await act(async () => {
-      cancelledRead.resolve(deploymentsPage([created]));
-      await new Promise((drained) => setImmediate(drained));
-    });
     vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([]));
     await act(() => queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
 
