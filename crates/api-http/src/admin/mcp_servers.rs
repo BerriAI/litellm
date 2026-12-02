@@ -109,6 +109,11 @@ impl From<ServerAdminError> for AdminError {
                 "too_large",
                 "the request carries more servers than allowed",
             ),
+            ServerAdminError::DraftClientUnusable => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "draft_client_unusable",
+                "the client registered for this draft cannot be saved; register it again",
+            ),
             ServerAdminError::ProbeFailed(class) => AdminError::new(
                 StatusCode::BAD_GATEWAY,
                 "upstream_check_failed",

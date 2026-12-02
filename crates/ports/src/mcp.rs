@@ -1423,7 +1423,7 @@ pub trait McpServerRepo: Send + Sync {
         id: McpServerId,
         def: &McpServerDef,
         created_by: UserId,
-        client: Option<&crate::mcp_server_ops::DraftOAuthClient>,
+        client: Option<&crate::mcp_server_ops::PromotedOAuthClient>,
         idempotency: Option<&crate::idempotency::IdempotencyKey>,
     ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
 

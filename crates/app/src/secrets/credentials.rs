@@ -86,9 +86,10 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
         Ok(new.id)
     }
 
-    /// Validates and seals a credential for storage; nothing is written.
+    /// Validates and seals a credential for storage; nothing is written. A caller that stores the
+    /// row inside a transaction of its own (a promoted OAuth client) writes the returned record.
     #[allow(clippy::too_many_arguments)] // the same inputs as `create` plus the provider binding
-    fn prepare_new(
+    pub fn prepare_new(
         &self,
         scope: ConfigScope,
         owner_user: Option<UserId>,

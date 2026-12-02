@@ -17,13 +17,16 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::authz::{Action, AdminResource};
+use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, ServerInvalid, UpstreamTransport};
 use litellm_domain::mcp::variable::VarScope;
+use litellm_domain::secret_ref::SCHEME;
 use litellm_ports::clock::IdGen;
-use litellm_ports::config::McpServerRow;
+use litellm_ports::config::{ConfigScope, McpServerRow};
+use litellm_ports::credentials::{CredentialRepo, NewCredential};
 use litellm_ports::mcp::{
     CallContext, CallerScope, ConnectError, CredentialSource, McpServerRepo, NewUserCredential,
     OutboundHeaders, ResolvedCredential, UpstreamConnector, UpstreamCredentialStore, UpstreamError,
@@ -31,21 +34,24 @@ use litellm_ports::mcp::{
 };
 pub use litellm_ports::mcp_server_ops::DRAFT_TTL;
 use litellm_ports::mcp_server_ops::{
-    DraftOAuthClient, DraftStore, HealthErrorClass, HealthStatus, ImportEntry, ServerOpsRepo,
+    DraftClientSecret, DraftOAuthClient, DraftStore, HealthErrorClass, HealthStatus, ImportEntry,
+    PromotedCredential, PromotedOAuthClient, ServerOpsRepo,
 };
 use litellm_ports::sandbox::SandboxRunner;
-use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
+use litellm_ports::secrets::{Envelope, KekStore, SubkeyPurpose, SubkeySource};
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use super::servers::{
     IdempotencyRequest, ServerAdminError, check, idempotency_key, validate, visible,
 };
 use crate::admin::tenancy::audit_entry;
 use crate::platform::{acting_user, allowed};
+use crate::secrets::CredentialService;
 
 const DRAFT_AAD: &[u8] = b"litellm-mcp-draft-v1";
 const NONCE_LEN: usize = 12;
@@ -300,7 +306,8 @@ pub struct DraftOAuthToken {
     pub subject: Option<String>,
 }
 
-/// Where the token of a draft goes when the draft is saved.
+/// Where what a draft obtained goes when the draft is saved: the token to the per-user credential
+/// store, the secret of a confidential client to a credential row of the saved server.
 pub trait DraftTokens: Send + Sync {
     fn migrate<'a>(
         &'a self,
@@ -310,12 +317,102 @@ pub trait DraftTokens: Send + Sync {
         token: &'a DraftOAuthToken,
         audit: &'a AuditEntry,
     ) -> BoxFuture<'a, Result<(), ServerAdminError>>;
+
+    /// The sealed credential row that holds `secret`, the client secret of `client_id`, for a
+    /// server of `scope`. Nothing is written: the repository stores the row in the transaction
+    /// that creates the server.
+    fn seal_client_secret<'a>(
+        &'a self,
+        scope: ConfigScope,
+        server: McpServerId,
+        client_id: &'a str,
+        secret: &'a DraftClientSecret,
+    ) -> BoxFuture<'a, Result<NewCredential, ServerAdminError>>;
 }
 
-/// [`DraftTokens`] over the per-user upstream credential store.
-pub struct CredentialDraftTokens<S>(pub S);
+/// The payload of an `oauth_client_credentials` credential, borrowed so that the only copy of the
+/// secret that outlives the call is the zeroized serialization.
+#[derive(Serialize)]
+struct ClientCredentialsPayload<'a> {
+    token_endpoint: &'a str,
+    client_id: &'a str,
+    client_secret: &'a str,
+}
 
-impl<S: UpstreamCredentialStore> DraftTokens for CredentialDraftTokens<S> {
+/// [`DraftTokens`] over the per-user upstream credential store and the credential service.
+pub struct CredentialDraftTokens<S, R: CredentialRepo, E: Envelope, K> {
+    store: S,
+    sealing: Arc<CredentialService<R, E>>,
+    kek: K,
+}
+
+impl<S, R: CredentialRepo, E: Envelope, K> CredentialDraftTokens<S, R, E, K> {
+    pub fn new(store: S, sealing: Arc<CredentialService<R, E>>, kek: K) -> Self {
+        CredentialDraftTokens {
+            store,
+            sealing,
+            kek,
+        }
+    }
+}
+
+impl<S, R, E, K> DraftTokens for CredentialDraftTokens<S, R, E, K>
+where
+    S: UpstreamCredentialStore,
+    R: CredentialRepo,
+    E: Envelope,
+    K: KekStore,
+{
+    fn seal_client_secret<'a>(
+        &'a self,
+        scope: ConfigScope,
+        server: McpServerId,
+        client_id: &'a str,
+        secret: &'a DraftClientSecret,
+    ) -> BoxFuture<'a, Result<NewCredential, ServerAdminError>> {
+        Box::pin(async move {
+            // A value that parses as a `secret://` reference would be resolved from the secret
+            // backends when the client authenticates, so an authorization server could name a
+            // platform secret as its own client secret: never stored.
+            if secret.secret.expose().starts_with(SCHEME) {
+                tracing::warn!(event = "mcp_draft_client_secret_refused", server = %server);
+                return Err(ServerAdminError::DraftClientUnusable);
+            }
+            let payload = Zeroizing::new(
+                serde_json::to_vec(&ClientCredentialsPayload {
+                    token_endpoint: secret.token_endpoint.as_str(),
+                    client_id,
+                    client_secret: secret.secret.expose(),
+                })
+                .map_err(|_| ServerAdminError::Unavailable)?,
+            );
+            let active = self
+                .kek
+                .state()
+                .await
+                .map_err(|error| {
+                    tracing::error!(event = "mcp_draft_client_secret_kek_unreadable", %error);
+                    ServerAdminError::Unavailable
+                })?
+                .active;
+            self.sealing
+                .prepare_new(
+                    scope,
+                    None,
+                    &format!("mcp-oauth-client-{server}"),
+                    CredentialKind::OauthClientCredentials,
+                    &payload,
+                    None,
+                    Vec::new(),
+                    &active,
+                )
+                .map_err(|error| {
+                    tracing::warn!(event = "mcp_draft_client_secret_refused", server = %server, %error);
+                    ServerAdminError::DraftClientUnusable
+                })
+        })
+    }
+
     fn migrate<'a>(
         &'a self,
         user: UserId,
@@ -337,7 +434,7 @@ impl<S: UpstreamCredentialStore> DraftTokens for CredentialDraftTokens<S> {
                 subject: token.subject.clone(),
                 binding_proof: None,
             };
-            self.0
+            self.store
                 .put(&credential, audit)
                 .await
                 .map(drop)
@@ -360,11 +457,38 @@ pub struct DraftContents {
 }
 
 #[derive(Serialize, Deserialize)]
+struct StoredClientSecret {
+    secret: String,
+    token_endpoint: String,
+}
+
+#[derive(Serialize, Deserialize)]
 struct StoredClient {
     issuer: String,
     client_id: String,
     redirect_uris: Vec<String>,
     expires_micros: Option<i64>,
+    #[serde(default)]
+    secret: Option<StoredClientSecret>,
+}
+
+impl StoredClient {
+    /// The secret of the client as the repository seals it; `None` for a public client. An
+    /// unreadable stored endpoint makes the secret unusable, never absent.
+    fn client_secret(&self) -> Result<Option<DraftClientSecret>, ServerAdminError> {
+        self.secret
+            .as_ref()
+            .map(|stored| {
+                Ok(DraftClientSecret {
+                    secret: SecretValue::new(stored.secret.clone()),
+                    token_endpoint: stored
+                        .token_endpoint
+                        .parse()
+                        .map_err(|_| ServerAdminError::DraftClientUnusable)?,
+                })
+            })
+            .transpose()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -408,6 +532,7 @@ impl DraftRecord {
                 client_id: client.client_id.clone(),
                 redirect_uris: client.redirect_uris.clone(),
                 expires_at: client.expires_micros.and_then(micros_to_timestamp),
+                client_secret: None,
             }),
             has_oauth_token: self.oauth_token.is_some(),
         })
@@ -693,6 +818,38 @@ where
             .put(id, sealed, DRAFT_TTL)
             .await
             .map_err(|_| ServerAdminError::Unavailable)
+    }
+
+    /// The client of a draft as the saved server gets it: a confidential client's secret becomes
+    /// a sealed credential row of the server's owner scope, stored in the transaction that
+    /// creates the server and audited in it. Nothing is stored here.
+    async fn promote_client(
+        &self,
+        actor: &Actor,
+        server: McpServerId,
+        owner: Option<OrgId>,
+        client: &StoredClient,
+    ) -> Result<PromotedOAuthClient, ServerAdminError> {
+        let credential = match client.client_secret()? {
+            Some(held) => {
+                let scope = owner.map_or(ConfigScope::Global, ConfigScope::Org);
+                Some(PromotedCredential {
+                    credential: self
+                        .tokens
+                        .seal_client_secret(scope, server, &client.client_id, &held)
+                        .await?,
+                    audit: audit_entry(actor, EventId::new(self.ids.ulid())),
+                })
+            }
+            None => None,
+        };
+        Ok(PromotedOAuthClient {
+            issuer: client.issuer.clone(),
+            client_id: client.client_id.clone(),
+            redirect_uris: client.redirect_uris.clone(),
+            expires_at: client.expires_micros.and_then(micros_to_timestamp),
+            credential,
+        })
     }
 
     async fn record_probe_health(
@@ -1028,6 +1185,10 @@ where
                 client_id: client.client_id,
                 redirect_uris: client.redirect_uris,
                 expires_micros: client.expires_at.map(|at| at.as_microsecond()),
+                secret: client.client_secret.map(|held| StoredClientSecret {
+                    secret: held.secret.expose().to_owned(),
+                    token_endpoint: held.token_endpoint.to_string(),
+                }),
             });
         }
         if let Some(token) = token {
@@ -1066,16 +1227,16 @@ where
         let server = McpServerId::new(self.ids.ulid());
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         let key = idempotency_key(actor, idempotency);
+        let promoted = match record.oauth_client.as_ref() {
+            Some(client) => Some(
+                self.promote_client(actor, server, def.owner_org, client)
+                    .await?,
+            ),
+            None => None,
+        };
         let created = self
             .repo
-            .create(
-                &audit,
-                server,
-                &def,
-                user,
-                contents.oauth_client.as_ref(),
-                key.as_ref(),
-            )
+            .create(&audit, server, &def, user, promoted.as_ref(), key.as_ref())
             .await?;
         if let (Some(token), Some(org)) = (record.oauth_token.as_ref(), def.owner_org) {
             let token = DraftOAuthToken {

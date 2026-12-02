@@ -1,21 +1,25 @@
 //! Management of server rows (design §8.10.15, plan P7 Task 30). Each write bumps the revision of
 //! the owner scope and writes its audit entry in the transaction of the write.
 
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{CredentialId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, ProtocolPin};
-use litellm_ports::config::McpServerRow;
+use litellm_ports::config::{ConfigScope, McpServerRow};
+use litellm_ports::credentials::CredentialRepoError;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
 use litellm_ports::mcp_server_ops::{
-    DraftOAuthClient, HealthErrorClass, HealthStatus, ImportEntry, ImportFailure, ServerHealth,
-    ServerOpsRepo,
+    HealthErrorClass, HealthStatus, ImportEntry, ImportFailure, PromotedCredential,
+    PromotedOAuthClient, ServerHealth, ServerOpsRepo,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use url::Url;
 
+use crate::credentials::{
+    audit_credential, insert_row as insert_credential_row, require_active_kek,
+};
 use crate::ids::to_uuid;
 use crate::mcp::{McpRepoError, fetch_scope_servers, fetch_server, insert_row, scope_of};
 use crate::pools::PgPools;
@@ -154,7 +158,7 @@ impl McpServerRepo for PgMcpServerRepo {
         id: McpServerId,
         def: &McpServerDef,
         created_by: UserId,
-        client: Option<&DraftOAuthClient>,
+        client: Option<&PromotedOAuthClient>,
         idempotency: Option<&IdempotencyKey>,
     ) -> Result<McpServerId, ServerRepoError> {
         if let Some(key) = idempotency
@@ -363,22 +367,60 @@ impl McpServerRepo for PgMcpServerRepo {
     }
 }
 
+fn credential_failure(error: CredentialRepoError) -> ServerRepoError {
+    match error {
+        CredentialRepoError::DuplicateName => db("the client credential name is taken"),
+        other => db(other),
+    }
+}
+
+/// Stores the sealed credential row of a promoted client's secret under the active key and
+/// audits it, inside the caller's transaction. The server's own write bumps the revision of the
+/// same scope.
+async fn store_client_credential(
+    tx: &mut PgConnection,
+    promoted: &PromotedCredential,
+) -> Result<CredentialId, ServerRepoError> {
+    let credential = &promoted.credential;
+    require_active_kek(tx, &credential.sealed)
+        .await
+        .map_err(credential_failure)?;
+    insert_credential_row(tx, credential)
+        .await
+        .map_err(credential_failure)?;
+    let org = match credential.scope {
+        ConfigScope::Global => None,
+        ConfigScope::Org(org) => Some(org),
+    };
+    audit_credential(tx, &promoted.audit, "credential.create", credential.id, org)
+        .await
+        .map_err(credential_failure)?;
+    Ok(credential.id)
+}
+
 /// Records the OAuth client a draft obtained and makes it the server's client, inside the
-/// caller's transaction.
+/// caller's transaction. A confidential client's secret is stored as a credential row first and
+/// the client row points at it, so the secret is readable only through the credential store.
 async fn link_oauth_client(
     tx: &mut PgConnection,
     server: McpServerId,
-    client: &DraftOAuthClient,
+    client: &PromotedOAuthClient,
 ) -> Result<(), ServerRepoError> {
     let client_row = to_uuid(ulid::Ulid::new());
     let expires_micros = client.expires_at.map(|at| at.as_microsecond());
+    let credential = match &client.credential {
+        Some(promoted) => Some(to_uuid(store_client_credential(tx, promoted).await?.ulid())),
+        None => None,
+    };
     sqlx::query!(
-        "INSERT INTO mcp_oauth_clients (id, server_id, issuer, client_id, redirect_uris, expires_at)
-         VALUES ($1, $2, $3, $4, $5, to_timestamp($6::bigint::double precision / 1000000.0))",
+        "INSERT INTO mcp_oauth_clients
+           (id, server_id, issuer, client_id, credential_id, redirect_uris, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::bigint::double precision / 1000000.0))",
         client_row,
         to_uuid(server.ulid()),
         client.issuer,
         client.client_id,
+        credential,
         &client.redirect_uris,
         expires_micros
     )

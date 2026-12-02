@@ -159,7 +159,11 @@ fn registration_body(request: &UpstreamRegistration) -> Value {
 
 /// The client of a successful registration reply; a reply without a usable `client_id` is a
 /// protocol fault, whatever its status said.
-fn registered(issuer: Url, reply: &Value) -> Result<UpstreamClient, RelayFault> {
+fn registered(
+    issuer: Url,
+    token_endpoint: Url,
+    reply: &Value,
+) -> Result<UpstreamClient, RelayFault> {
     let unusable =
         || RelayFault::UpstreamFault("the registration reply has no client_id".to_owned());
     let fields = reply.as_object().ok_or_else(unusable)?;
@@ -190,6 +194,7 @@ fn registered(issuer: Url, reply: &Value) -> Result<UpstreamClient, RelayFault> 
         .unwrap_or_default();
     Ok(UpstreamClient {
         issuer,
+        token_endpoint,
         client_id,
         client_secret: secret,
         token_endpoint_auth_method: bounded(fields.get("token_endpoint_auth_method")),
@@ -251,6 +256,7 @@ where
         )
         .await
         .map_err(discovery_fault)?;
+        let token_endpoint = metadata.token_endpoint.clone();
         let endpoint = metadata
             .registration_endpoint
             .ok_or(RelayFault::NoRegistration)?;
@@ -273,7 +279,7 @@ where
         let reply = response.json().ok_or_else(|| {
             RelayFault::UpstreamFault("the registration reply is not JSON".to_owned())
         })?;
-        registered(issuer, &reply)
+        registered(issuer, token_endpoint, &reply)
     }
 
     async fn authorize(

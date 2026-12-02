@@ -80,6 +80,7 @@ use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::end_users::PgEndUserRepo;
+use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::mcp::{McpRepo, McpUsageOutbox};
 use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
 use litellm_infra_postgres::mcp_credentials::{
@@ -974,7 +975,11 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
         probe,
         RedisMcpDrafts::new(redis.clone(), keys.clone()),
         identity.subkeys(),
-        CredentialDraftTokens(PgUpstreamCredentials::new(pools, sealer.clone())),
+        CredentialDraftTokens::new(
+            PgUpstreamCredentials::new(pools, sealer.clone()),
+            Arc::clone(credential_service),
+            PgKekStore::new(pools),
+        ),
         ServerOpsConfig {
             instance: instance.to_string(),
             health_min_interval: HEALTH_MIN_INTERVAL,
