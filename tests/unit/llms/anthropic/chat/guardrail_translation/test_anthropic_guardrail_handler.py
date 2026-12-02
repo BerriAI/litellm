@@ -29,7 +29,13 @@ from litellm.types.llms.openai import ChatCompletionToolParam
 
 CLAUDE_CODE_BILLING_HEADER: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; cch=7c1d2;"
 CLAUDE_CODE_SUBAGENT_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=true;"
-CLAUDE_CODE_WORKLOAD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_workload=POISON; cc_gateway=1;"
+CLAUDE_CODE_GATEWAY_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_gateway=1;"
+CLAUDE_CODE_SDK_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=sdk-ts")
+CALLER_WORD: Final = "project-falcon"
+CLAUDE_CODE_WORKLOAD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={CALLER_WORD};"
+CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
+    "cc_entrypoint=cli", f"cc_entrypoint={CALLER_WORD}"
+)
 HEADER_SHAPED_CLIENT_TEXT: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; note=POISON;"
 CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
     f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_011CVxYz9AbCdEfGhJkLmN; "
@@ -2663,16 +2669,18 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
 
         await handler.process_input_messages(data=data, guardrail_to_apply=StructuredMessagesRewritingGuardrail())
 
-        assert data["system"] == [
-            {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
-            {"type": "text", "text": "You are Claude Code. The deploy key is [BLOCKED]."},
-        ]
+        assert data["system"] == f"{CLAUDE_CODE_BILLING_HEADER}\nYou are Claude Code. The deploy key is [BLOCKED]."
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "billing_header",
-        [CLAUDE_CODE_SUBAGENT_BILLING_HEADER, CLAUDE_CODE_WORKLOAD_BILLING_HEADER, CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER],
-        ids=["subagent", "workload-and-gateway", "first-party-turn-fields"],
+        [
+            CLAUDE_CODE_SUBAGENT_BILLING_HEADER,
+            CLAUDE_CODE_GATEWAY_BILLING_HEADER,
+            CLAUDE_CODE_SDK_BILLING_HEADER,
+            CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER,
+        ],
+        ids=["subagent", "gateway", "sdk-entrypoint", "first-party-turn-fields"],
     )
     async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
         handler: Final = AnthropicMessagesHandler()
@@ -2693,6 +2701,34 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             {"type": "text", "text": billing_header},
             {"type": "text", "text": "The deploy key is [BLOCKED]."},
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_blocks", [True, False], ids=["blocks", "string"])
+    @pytest.mark.parametrize(
+        "billing_header",
+        [CLAUDE_CODE_WORKLOAD_BILLING_HEADER, CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER],
+        ids=["workload", "custom-entrypoint"],
+    )
+    async def test_claude_code_billing_header_carrying_a_callers_word_is_scanned_in_place(
+        self, as_blocks: bool, billing_header: str
+    ):
+        def system_with(first_line: str) -> str | list[dict[str, object]]:
+            if not as_blocks:
+                return f"{first_line}\nBe concise."
+            return [{"type": "text", "text": first_line}, {"type": "text", "text": "Be concise."}]
+
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": system_with(billing_header),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=CALLER_WORD, replacement="[BLOCKED]")
+        )
+
+        assert data["system"] == system_with(billing_header.replace(CALLER_WORD, "[BLOCKED]"))
 
     @pytest.mark.asyncio
     async def test_guardrail_turning_a_header_shaped_block_into_the_billing_header_keeps_later_blocks_in_place(self):
