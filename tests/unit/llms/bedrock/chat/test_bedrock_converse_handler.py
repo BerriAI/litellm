@@ -631,6 +631,7 @@ async def test_a_denied_native_output_stream_is_sent_again_buffered_with_native_
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         thinking={"type": "disabled"},
+        drop_params=True,
         response_format={"type": "json_schema", "json_schema": {"name": "answer", "schema": _ANSWER_SCHEMA}},
     )
 
@@ -675,6 +676,7 @@ async def test_a_denied_native_output_stream_on_the_invoke_route_is_sent_again_b
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         thinking={"type": "disabled"},
+        drop_params=True,
         response_format={"type": "json_schema", "json_schema": {"name": "answer", "schema": _ANSWER_SCHEMA}},
     )
 
@@ -725,6 +727,7 @@ async def test_a_rejected_schema_after_a_denied_invoke_stream_falls_back_to_the_
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         thinking={"type": "disabled"},
+        drop_params=True,
         response_format={"type": "json_schema", "json_schema": {"name": "answer", "schema": _ANSWER_SCHEMA}},
     )
 

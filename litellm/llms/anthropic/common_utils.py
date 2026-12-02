@@ -113,9 +113,9 @@ DROP_FORCED_TOOL_CHOICE_WARNING: Final = (
     "'any'/'tool' with a 400 because thinking is always on and a forced call would skip it."
 )
 DROP_DISABLED_THINKING_WARNING: Final = (
-    "Dropping `thinking={'type': 'disabled'}` for model=%s: thinking is always on for this model and cannot be "
-    "disabled (the alternative is a provider 400). The model will still think adaptively, its response can contain "
-    "thinking blocks, and those thinking tokens are billed as output tokens."
+    "Dropping `thinking={'type': 'disabled'}` for model=%s (drop_params=True): thinking is always on for this model "
+    "and cannot be disabled. The model will still think adaptively, its response can contain thinking blocks, and "
+    "those thinking tokens are billed as output tokens."
 )
 DROP_SERVER_SIDE_FALLBACK_BETA_WARNING: Final = (
     "Dropping the %s beta for model=%s (drop_params=True): neither its model_info nor the model cost map lists "
@@ -1355,23 +1355,42 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return AnthropicModelInfo._supports_model_capability(model, "supports_legacy_thinking", custom_llm_provider)
 
     @staticmethod
-    def maybe_drop_disabled_thinking(
+    def always_on_thinking_off_param(
+        model: str, custom_llm_provider: str, requested: str, drop_params: bool, llm_provider: str
+    ) -> AnthropicThinkingParam | None:
+        if AnthropicModelInfo.supports_model_capability(model, "supports_between_tools_thinking", custom_llm_provider):
+            return AnthropicThinkingParam(type="between_tools")
+        if drop_params or litellm.drop_params:
+            return None
+        raise litellm.exceptions.BadRequestError(
+            message=(
+                f"{model} does not support {requested}. This model cannot disable thinking. "
+                "To drop unsupported params, set `litellm.drop_params = True`, "
+                "or `drop_params: true` under `litellm_settings` in the proxy config."
+            ),
+            model=model,
+            llm_provider=llm_provider,
+        )
+
+    @staticmethod
+    def map_disabled_thinking(
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in _maybe_drop_speed_param
         custom_llm_provider: str,
+        drop_params: bool,
     ) -> None:
-        """Omit ``thinking={'type': 'disabled'}`` for always-on-thinking models
-        (Fable 5 / Mythos 5), which 400 on it; omission is the API-documented
-        remedy and yields the model's default adaptive thinking."""
         thinking: Final = optional_params.get("thinking")
         if not isinstance(thinking, dict) or thinking.get("type") != "disabled":
             return
         if not AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
             return
-        litellm.verbose_logger.warning(
-            DROP_DISABLED_THINKING_WARNING,
-            model,
+        replacement: Final = AnthropicModelInfo.always_on_thinking_off_param(
+            model, custom_llm_provider, "thinking.type=disabled", drop_params, custom_llm_provider
         )
+        if replacement is not None:
+            optional_params["thinking"] = replacement  # rebind-ok: in-place out-param, like the pop below
+            return
+        litellm.verbose_logger.warning(DROP_DISABLED_THINKING_WARNING, model)
         optional_params.pop("thinking", None)
 
     @staticmethod

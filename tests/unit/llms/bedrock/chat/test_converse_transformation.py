@@ -1083,7 +1083,7 @@ def test_application_profile_arn_drops_disabled_thinking_when_base_model_always_
     respx_mock: respx.Router, local_model_cost_map: None
 ) -> None:
     fields: Final = _routed_profile_request_fields(
-        respx_mock, {}, {"base_model": "us.anthropic.claude-fable-5"}, {"type": "disabled"}
+        respx_mock, {"drop_params": True}, {"base_model": "us.anthropic.claude-fable-5"}, {"type": "disabled"}
     )
 
     assert "thinking" not in fields
@@ -5952,6 +5952,7 @@ def _converse_request_for_json_schema(
     stream: bool,
     thinking_params: Mapping[str, object] | None = None,
     model_info: Mapping[str, object] | None = None,
+    drop_params: bool = False,
 ) -> tuple[Mapping[str, object], RequestObject]:
     config = AmazonConverseConfig()
     optional_params = config.map_openai_params(
@@ -5965,7 +5966,7 @@ def _converse_request_for_json_schema(
         model=model,
         messages=[{"role": "user", "content": "Name the capital of France."}],
         optional_params=optional_params,
-        litellm_params={} if model_info is None else {"model_info": model_info},
+        litellm_params={"drop_params": drop_params} if model_info is None else {"model_info": model_info},
         headers={},
     )
     return optional_params, request
@@ -6329,7 +6330,7 @@ def test_native_output_follows_model_cost_map_for_bedrock_profiles(
 def test_model_cost_native_output_defaults_hold_across_thinking_modes(
     model: str, thinking_params: Mapping[str, object] | None, native: bool
 ) -> None:
-    _, request = _converse_request_for_json_schema(model, False, thinking_params)
+    _, request = _converse_request_for_json_schema(model, False, thinking_params, drop_params=True)
 
     if native:
         assert request["outputConfig"]["textFormat"]["type"] == "json_schema"
@@ -9919,31 +9920,38 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
 
 
 @pytest.mark.parametrize(
-    "model, expected_dropped",
+    "model, drop_params, expected",
     [
-        ("anthropic.claude-fable-5", True),
-        ("us.anthropic.claude-fable-5", True),
-        ("us.anthropic.claude-opus-4-8", False),
+        ("anthropic.claude-fable-5", True, None),
+        ("us.anthropic.claude-fable-5", True, None),
+        ("us.anthropic.claude-opus-5-5", True, None),
+        ("us.anthropic.claude-sonnet-5-5", False, {"type": "between_tools"}),
+        ("us.anthropic.claude-opus-4-8", False, {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_omitted_for_always_on_models_converse(local_model_cost_map, model, expected_dropped):
-    """Bedrock Converse: ``thinking={"type": "disabled"}`` is omitted for always-on-thinking
-    models and forwarded verbatim for models that accept it."""
-    config = AmazonConverseConfig()
-
-    result = config._transform_request(
+def test_disabled_thinking_maps_like_reasoning_effort_none_converse(local_model_cost_map, model, drop_params, expected):
+    result = AmazonConverseConfig()._transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         optional_params={"maxTokens": 64, "thinking": {"type": "disabled"}},
-        litellm_params={},
+        litellm_params={"drop_params": drop_params},
         headers={},
     )
 
-    additional = result.get("additionalModelRequestFields", {})
-    if expected_dropped:
-        assert "thinking" not in additional
-    else:
-        assert additional.get("thinking") == {"type": "disabled"}
+    assert result.get("additionalModelRequestFields", {}).get("thinking") == expected
+
+
+def test_disabled_thinking_on_always_thinking_model_requires_drop_params_converse(local_model_cost_map, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError, match=r"does not support thinking\.type=disabled"):
+        AmazonConverseConfig()._transform_request(
+            model="us.anthropic.claude-opus-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={"maxTokens": 64, "thinking": {"type": "disabled"}},
+            litellm_params={},
+            headers={},
+        )
 
 
 @pytest.mark.parametrize(
