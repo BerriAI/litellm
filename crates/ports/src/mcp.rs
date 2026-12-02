@@ -1454,6 +1454,8 @@ pub enum ServerRepoError {
     PrefixTaken,
     #[error("the server changed since it was read")]
     VersionConflict,
+    #[error("the settings are not valid for this server")]
+    InvalidSettings,
     #[error("the server is not waiting for a decision")]
     NotReviewable,
     #[error("the idempotency key was used with a different request")]
@@ -1496,13 +1498,16 @@ pub trait McpServerRepo: Send + Sync {
     ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
 
     /// Writes the mutable part of the definition (alias, short prefix, url, protocol, auth, static
-    /// and forwarded headers, visibility, network exposure) when the stored version is
-    /// `expected`, and raises the version and the config version.
+    /// and forwarded headers, visibility, network exposure) and the settings (features, timeout, rpm,
+    /// concurrency) when the stored version is `expected`, and raises the version and the config
+    /// version. A default sampling model group the server's owner cannot use is
+    /// `InvalidSettings`.
     fn update(
         &self,
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        settings: &crate::config::ServerSettings,
         expected_version: u64,
         updated_by: UserId,
     ) -> impl Future<Output = Result<crate::config::McpServerRow, ServerRepoError>> + Send;

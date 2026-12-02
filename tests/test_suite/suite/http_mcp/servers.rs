@@ -736,3 +736,162 @@ async fn a_team_administrator_submits_through_a_team_of_the_organization_only() 
     let (status, reply) = submit(format!("team-admin:{team_b}"), "by_outsider").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
 }
+
+async fn model_group(w: &World, owner: Option<OrgId>, name: &str) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO model_groups (id, owner_org, name) VALUES ($1, $2, $3)",
+        litellm_infra_postgres::ids::to_uuid(id),
+        owner.map(|org| litellm_infra_postgres::ids::to_uuid(org.ulid())),
+        name
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_settings_are_written_by_an_update_and_the_default_group_must_be_usable_by_the_owner()
+ {
+    let w = world("http_mcp_servers_settings").await;
+    let admin = w.org_admin(w.org_a);
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &admin,
+            &[],
+            Some(server(
+                "tuned",
+                Some(w.org_a),
+                "https://mcp.example.com/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    // Everything is off or at the default until an administrator turns it on.
+    assert_eq!(created["allow_sampling"], false);
+    assert_eq!(created["allow_elicitation"], false);
+    assert_eq!(created["retry_read_only"], false);
+    assert_eq!(created["timeout_ms"], 60_000);
+    assert_eq!(created["rpm"], Value::Null);
+    let id = created["id"].as_str().unwrap().to_owned();
+    let path = format!("/admin/v1/mcp-servers/{id}");
+    let with = |settings: Value| {
+        let mut body = server("tuned", Some(w.org_a), "https://mcp.example.com/mcp");
+        body["settings"] = settings;
+        body
+    };
+    let put = |version: &Value, body: Value| {
+        w.call(
+            "PUT",
+            &path,
+            &admin,
+            &[("if-match", version.as_u64().unwrap().to_string())],
+            Some(body),
+        )
+    };
+
+    let (status, row) = put(
+        &created["version"],
+        with(
+            json!({"allow_sampling": true, "timeout_ms": 5000, "rpm": 10, "retry_read_only": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(
+        (
+            row["allow_sampling"].clone(),
+            row["timeout_ms"].clone(),
+            row["rpm"].clone()
+        ),
+        (json!(true), json!(5000), json!(10))
+    );
+    assert_eq!(row["retry_read_only"], true);
+    // An absent field keeps its value; a null limit removes it.
+    let (status, row) = put(&row["version"], with(json!({"rpm": null}))).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["rpm"], Value::Null);
+    assert_eq!(row["allow_sampling"], true);
+    assert_eq!(row["timeout_ms"], 5000);
+    // An update without settings changes none of them.
+    let (status, row) = put(
+        &row["version"],
+        server("tuned", Some(w.org_a), "https://mcp.example.com/mcp"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["allow_sampling"], true);
+    assert_eq!(row["timeout_ms"], 5000);
+
+    // Values the server could not run with are refused.
+    for bad in [
+        json!({"timeout_ms": 0}),
+        json!({"timeout_ms": 4_000_000_000_u64}),
+        json!({"rpm": 0}),
+        json!({"max_concurrent_requests": 0}),
+    ] {
+        let (status, refused) = put(&row["version"], with(bad.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {refused}");
+    }
+
+    // The default model group has to be one the owner can use.
+    let global = model_group(&w, None, "global-sampler").await;
+    let foreign = model_group(&w, Some(w.org_b), "beta-sampler").await;
+    let own = model_group(&w, Some(w.org_a), "alpha-sampler").await;
+    for unusable in [global, foreign] {
+        let (status, refused) = put(
+            &row["version"],
+            with(json!({"sampling_default_model_group": unusable.to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused["error"]["code"], "invalid_server_settings");
+    }
+    let (status, row) = put(
+        &row["version"],
+        with(json!({"sampling_default_model_group": own.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["sampling_default_model_group"], own.to_string());
+    // A global group becomes usable once it is granted to the organization.
+    sqlx::query!(
+        "INSERT INTO grants (id, model_group_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+        litellm_infra_postgres::ids::to_uuid(Ulid::new()),
+        litellm_infra_postgres::ids::to_uuid(global),
+        litellm_infra_postgres::ids::to_uuid(w.org_a.ulid()),
+        litellm_infra_postgres::ids::to_uuid(w.admin.ulid())
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (status, row) = put(
+        &row["version"],
+        with(json!({"sampling_default_model_group": global.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let (status, row) = put(
+        &row["version"],
+        with(json!({"sampling_default_model_group": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["sampling_default_model_group"], Value::Null);
+
+    // Settings belong to an update: a create that carries them is refused.
+    let (status, _) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &admin,
+            &[],
+            Some(with(json!({"allow_sampling": true}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    w.close().await;
+}

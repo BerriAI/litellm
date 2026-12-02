@@ -4,7 +4,7 @@
 use litellm_domain::ids::{McpServerId, OrgId, UserId};
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, ProtocolPin};
-use litellm_ports::config::McpServerRow;
+use litellm_ports::config::{McpServerRow, ServerSettings};
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
 use litellm_ports::mcp_server_ops::{
@@ -226,10 +226,52 @@ impl McpServerRepo for PgMcpServerRepo {
         entry: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        settings: &ServerSettings,
         expected_version: u64,
         updated_by: UserId,
     ) -> Result<McpServerRow, ServerRepoError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
+        let timeout_ms = i32::try_from(settings.timeout.as_millis())
+            .map_err(|_| ServerRepoError::InvalidSettings)?;
+        let rpm = settings
+            .rpm
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| ServerRepoError::InvalidSettings)?;
+        let max_concurrent = settings
+            .max_concurrent_requests
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| ServerRepoError::InvalidSettings)?;
+        let default_group = settings
+            .features
+            .sampling_default_model_group
+            .map(|group| to_uuid(group.ulid()));
+        if let Some(group) = default_group {
+            // The group must be one the server's owner can use: its own, a global one for a global
+            // server, or a global one granted to the owner organization.
+            let usable = sqlx::query_scalar!(
+                r#"SELECT EXISTS (
+                       SELECT 1 FROM model_groups g, mcp_servers s
+                        WHERE s.id = $1 AND s.deleted_at IS NULL AND g.id = $2
+                          AND g.deleted_at IS NULL
+                          AND (g.owner_org = s.owner_org
+                               OR (g.owner_org IS NULL
+                                   AND (s.owner_org IS NULL
+                                        OR EXISTS (SELECT 1 FROM grants gr
+                                                    WHERE gr.model_group_id = g.id
+                                                      AND gr.org_id = s.owner_org))))
+                   ) AS "usable!""#,
+                to_uuid(id.ulid()),
+                group
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+            if !usable {
+                return Err(ServerRepoError::InvalidSettings);
+            }
+        }
         let auth = serde_json::to_value(&def.auth).map_err(db)?;
         let headers = serde_json::to_value(&def.static_headers).map_err(db)?;
         let protocol = match def.protocol {
@@ -241,7 +283,10 @@ impl McpServerRepo for PgMcpServerRepo {
             "UPDATE mcp_servers
                 SET alias = $3, short_prefix = $4, url = $5, protocol_version = $6, auth = $7,
                     static_headers = $8, forward_headers = $9, visibility = $10,
-                    network_exposure = $11, version = version + 1,
+                    network_exposure = $11, timeout_ms = $13, rpm = $14,
+                    max_concurrent_requests = $15, allow_sampling = $16,
+                    allow_elicitation = $17, sampling_default_model_group_id = $18,
+                    retry_read_only = $19, version = version + 1,
                     config_version = config_version + 1, updated_by_user_id = $12,
                     updated_at = now()
               WHERE id = $1 AND deleted_at IS NULL AND version = $2",
@@ -256,7 +301,14 @@ impl McpServerRepo for PgMcpServerRepo {
             &def.forward_headers,
             def.visibility.name(),
             def.network_exposure.name(),
-            to_uuid(updated_by.ulid())
+            to_uuid(updated_by.ulid()),
+            timeout_ms,
+            rpm,
+            max_concurrent,
+            settings.features.allow_sampling,
+            settings.features.allow_elicitation,
+            default_group,
+            settings.features.retry_read_only
         )
         .execute(&mut *tx)
         .await
