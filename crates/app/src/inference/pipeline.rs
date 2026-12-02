@@ -832,7 +832,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// The `pre_call` plugins. A changed request is taken over (its bound is computed after
     /// this step, which is the recomputation E-T18-1 asks for); a changed model would need a new
     /// authorization and is refused.
-    async fn run_pre_call(
+    pub(super) async fn run_pre_call(
         &self,
         principal: &Principal,
         row: &ModelGroupRow,

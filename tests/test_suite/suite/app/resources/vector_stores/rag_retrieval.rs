@@ -39,7 +39,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::{Vs, locked, vs_world};
+use super::{Vs, locked, vs_world_with_plugins};
 use crate::app::inference::attached::{call, events, ops};
 use crate::app::inference::rig::{Api, STUB, closed_base};
 use crate::infra_postgres::billing::monthly;
@@ -91,7 +91,15 @@ struct Rag {
 /// A world with a chat group, a store of the owner's team holding three chunks, and the
 /// retrieval runtime mounted as the rig's attached runtime over `inner`.
 async fn rag_world(case: &str, inner: Arc<dyn AttachedRuntime>) -> Rag {
-    let mut v = vs_world(case, 2, false).await;
+    rag_world_with(case, inner, Vec::new()).await
+}
+
+async fn rag_world_with(
+    case: &str,
+    inner: Arc<dyn AttachedRuntime>,
+    plugins: Vec<litellm_app::plugins::PluginBinding>,
+) -> Rag {
+    let mut v = vs_world_with_plugins(case, 2, false, plugins).await;
     let group =
         v.w.rig
             .group(
@@ -440,6 +448,217 @@ async fn rerank_failure_degrades_to_the_unranked_top_n_and_the_query_still_answe
             !context.contains("fact three"),
             "the unranked top 2 of the 3 chunks, not all of them: {context}"
         );
+        w.v.close().await;
+    })
+    .await;
+}
+
+/// Stands for a pre-call guardrail plugin: it masks `SECRET-42` in every message and refuses a
+/// request that holds `BLOCKME`. It records the text of each request it is run on.
+struct Screening {
+    saw: Mutex<Vec<String>>,
+}
+
+impl litellm_ports::plugin::Plugin for Screening {
+    fn id(&self) -> &str {
+        "screening"
+    }
+
+    fn hooks(&self) -> litellm_ports::plugin::HookSet {
+        litellm_ports::plugin::HookSet {
+            pre_call: true,
+            ..litellm_ports::plugin::HookSet::default()
+        }
+    }
+
+    fn pre_call<'a>(
+        &'a self,
+        ctx: &'a mut litellm_ports::plugin::CallContextView,
+    ) -> BoxFuture<'a, litellm_ports::plugin::PluginResult> {
+        use litellm_ports::plugin::PluginOutcome;
+        let text = ctx.request.to_string();
+        self.saw
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text.clone());
+        if text.contains("BLOCKME") {
+            return Box::pin(std::future::ready(Ok(PluginOutcome::reject(
+                451,
+                "blocked_by_policy".to_owned(),
+                "no".to_owned(),
+                None,
+            ))));
+        }
+        let mut changed = false;
+        if let Some(Value::Array(messages)) = ctx.request.get_mut("messages") {
+            for message in messages {
+                if let Some(Value::String(content)) = message.get_mut("content")
+                    && content.contains("SECRET-42")
+                {
+                    *content = content.replace("SECRET-42", "[masked]");
+                    changed = true;
+                }
+            }
+        }
+        Box::pin(std::future::ready(Ok(if changed {
+            PluginOutcome::MODIFY
+        } else {
+            PluginOutcome::CONTINUE
+        })))
+    }
+}
+
+fn screening() -> (Arc<Screening>, litellm_app::plugins::PluginBinding) {
+    let plugin = Arc::new(Screening {
+        saw: Mutex::new(Vec::new()),
+    });
+    let binding = litellm_app::plugins::PluginBinding {
+        plugin: Arc::clone(&plugin) as Arc<dyn litellm_ports::plugin::Plugin>,
+        failure_mode: litellm_app::plugins::FailureMode::FailClosed,
+        timeout: std::time::Duration::from_secs(5),
+        mode: litellm_app::plugins::PluginMode::Blocking,
+        requires_full_response: false,
+        full_buffer_limit: None,
+        during: Default::default(),
+    };
+    (plugin, binding)
+}
+
+/// As [`rag_world`], with the screening plugin bound on the rig.
+async fn screened_world(case: &str) -> (Rag, Arc<Screening>) {
+    let (plugin, binding) = screening();
+    let w = rag_world_with(case, Arc::new(NoAttached), vec![binding]).await;
+    (w, plugin)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_mask_plugin_masks_the_retrieved_context_and_the_stored_body_is_the_masked_one() {
+    bounded(async {
+        let (w, plugin) = screened_world("rag_masked_context").await;
+        let rig = &w.v.w.rig;
+        *locked(&w.v.stub.answer) = Some(answer(&["the key is SECRET-42", "plain fact"]));
+        let (_, outcome) = call(rig, query(&w.store.id, json!({}))).await;
+        outcome.unwrap();
+        let messages = upstream_messages(rig);
+        let sent = serde_json::to_string(&messages).unwrap();
+        assert!(
+            sent.contains("[masked]") && !sent.contains("SECRET-42"),
+            "the context the model receives is masked: {sent}"
+        );
+        let saw = plugin.saw.lock().unwrap().clone();
+        assert_eq!(
+            saw.len(),
+            2,
+            "the chain ran on the request, then on the request with the context"
+        );
+        assert!(!saw[0].contains("SECRET-42") && saw[1].contains("SECRET-42"));
+        w.v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_block_plugin_on_retrieved_text_blocks_the_request() {
+    bounded(async {
+        let (w, _plugin) = screened_world("rag_blocked_context").await;
+        let rig = &w.v.w.rig;
+        *locked(&w.v.stub.answer) = Some(answer(&["BLOCKME"]));
+        let calls = rig.stub.calls.load(Ordering::SeqCst);
+        let (request, outcome) = call(rig, query(&w.store.id, json!({}))).await;
+        assert!(
+            matches!(outcome, Err(AppError::Plugin(_))),
+            "{:?}",
+            outcome.err()
+        );
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            calls,
+            "the completion never ran"
+        );
+        let rows = ops(rig, request).await;
+        assert!(
+            rows.iter().all(|row| row.4 != "dispatched"),
+            "nothing stays reserved or in flight after the refusal"
+        );
+        w.v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_principal_without_the_store_is_refused_before_any_search_and_a_rate_limited_group_refuses_the_query()
+ {
+    bounded(async {
+        let mut w = rag_world("rag_group_checks", Arc::new(NoAttached)).await;
+        let other = w.v.w.other_team().await;
+        let body = query(&w.store.id, json!({}));
+        let guardrails = BoundGuardrails::none();
+        let snapshot = w.v.w.rig.svc.snapshot.load();
+        let refused = w
+            .rag
+            .plan(&call_of(
+                &other,
+                &body,
+                &guardrails,
+                &snapshot,
+                (w.v.w.group, &w.v.w.rig),
+            ))
+            .await;
+        assert!(matches!(refused, Err(AppError::NotFound)), "{refused:?}");
+        assert_eq!(locked(&w.v.stub.searches).len(), 0);
+
+        // The key may make one request a minute: the plan's own count of the store's group
+        // takes it, so the second plan is refused as rate limited, still before any search.
+        let limited = LimitPolicy {
+            rate: Some(litellm_domain::limits::RateLimits {
+                rpm: Some(1),
+                ..Default::default()
+            }),
+            ..LimitPolicy::default()
+        };
+        sqlx::query!(
+            "UPDATE api_keys SET limit_policy = $2 WHERE id = $1",
+            to_uuid(w.v.w.rig.stack.key.key.ulid()),
+            serde_json::to_value(&limited).unwrap()
+        )
+        .execute(w.v.w.rig.pg())
+        .await
+        .unwrap();
+        w.v.w.rig.publish().await;
+        let owner = w.v.w.owner().await;
+        let snapshot = w.v.w.rig.svc.snapshot.load();
+        let first = w
+            .rag
+            .plan(&call_of(
+                &owner,
+                &body,
+                &guardrails,
+                &snapshot,
+                (w.v.w.group, &w.v.w.rig),
+            ))
+            .await;
+        assert!(first.is_ok(), "{first:?}");
+        let second = w
+            .rag
+            .plan(&call_of(
+                &owner,
+                &body,
+                &guardrails,
+                &snapshot,
+                (w.v.w.group, &w.v.w.rig),
+            ))
+            .await;
+        assert!(
+            matches!(
+                second,
+                Err(AppError::Admission(AdmissionFailure::RateLimited(_)))
+            ),
+            "{second:?}"
+        );
+        assert_eq!(locked(&w.v.stub.searches).len(), 0, "no search ran");
         w.v.close().await;
     })
     .await;

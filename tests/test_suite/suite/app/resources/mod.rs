@@ -166,7 +166,16 @@ pub(super) async fn world(case: &str, deployments: usize) -> World {
 }
 
 pub(super) async fn world_with(case: &str, deployments: usize, cfg: ResourcesConfig) -> World {
-    let mut rig = Rig::open_full(case, Setup::default(), false, Vec::new()).await;
+    world_with_plugins(case, deployments, cfg, Vec::new()).await
+}
+
+pub(super) async fn world_with_plugins(
+    case: &str,
+    deployments: usize,
+    cfg: ResourcesConfig,
+    plugins: Vec<litellm_app::plugins::PluginBinding>,
+) -> World {
+    let mut rig = Rig::open_full(case, Setup::default(), false, plugins).await;
     let group = rig
         .group(MODEL, ModelGroupKind::Exact, GroupPolicy::default())
         .await;

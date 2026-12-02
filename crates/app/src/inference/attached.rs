@@ -5,6 +5,7 @@
 //! before the upstream call, the others are dispatched with it, and every one of them settles in
 //! the transaction that settles the call.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -323,7 +324,7 @@ impl From<AttachedReject> for AppError {
                 AttachedFailure::Upstream(failure) => AppError::Upstream(failure),
                 AttachedFailure::InvalidRequest(reason) => AppError::InvalidRequest { reason },
                 AttachedFailure::Internal(what) => AppError::Internal(what),
-            }
+            },
         }
     }
 }
@@ -711,7 +712,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// `f` with the request replaced by `body`: its estimate and bound computed again.
     async fn refreeze(&self, f: Frozen<E>, body: Value) -> Result<Frozen<E>, AppError> {
         let svc = &*self.svc;
-        let req: E::Req = serde_json::from_value(body).map_err(|_| {
+        let mut req: E::Req = serde_json::from_value(body).map_err(|_| {
             AppError::Internal("an attached operation produced a request the endpoint cannot serve")
         })?;
         if E::model(&req) != E::model(&f.req) {
@@ -720,6 +721,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ));
         }
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
+        // What the operation put in the request (the retrieved context of a RAG query) is text the
+        // pre-call plugins and guardrails have not seen: the chain runs again on the request that
+        // will be sent, so it can mask or refuse that text like the user's own, and the view and
+        // the request log hold what is actually sent.
+        let row = crate::router::group_row(&f.snapshot, &f.principal, f.requested.group)
+            .cloned()
+            .ok_or(AppError::ModelNotFound)?;
+        let (chain, view) = self
+            .run_pre_call(&f.principal, &row, &mut req, &f.controls, &f.guardrails)
+            .await?;
         let input = self.estimate_input(&req).await;
         let value =
             serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
@@ -749,6 +760,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             },
             bound,
             unboundable: f.unboundable,
+            chain: Arc::new(chain),
+            view: Arc::new(view),
             ..f
         })
     }
