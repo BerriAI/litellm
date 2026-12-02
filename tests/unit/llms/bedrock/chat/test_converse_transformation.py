@@ -12352,6 +12352,14 @@ _SCHEMA_WITH_NULLS: Final = {
         "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "description": None},
         "status": {"enum": ["open", "closed", None], "examples": [None]},
         "priority": {"const": None, "enum": None, "examples": None},
+        "assignee": {"type": "string", "default": None},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low", None], "examples": [None]},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "default": None,
+        "const": {"type": "string", "description": None},
+        "label": {"anyOf": [{"type": "string"}, None]},
         "removed": None,
     },
 }
@@ -12403,7 +12411,17 @@ def test_bedrock_converse_schema_keeps_null_values_and_drops_null_keywords(
         "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
         "status": {"enum": ["open", "closed", None], "examples": [None]},
         "priority": {"const": None},
-    }, f"null values must reach Bedrock while null keywords like a null enum are dropped, got {schema!r}"
+        "assignee": {"type": "string"},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low"], "examples": []},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "const": {"type": "string"},
+        "label": {"anyOf": [{"type": "string"}]},
+    }, (
+        "null values must reach Bedrock only where the schema's type allows null, while null keywords "
+        f"and null properties are dropped, got {schema!r}"
+    )
     assert None not in schema.values(), f"a null schema keyword must not reach Bedrock, got {schema!r}"
 
 

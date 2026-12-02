@@ -172,58 +172,26 @@ def test_filter_internal_params_drops_only_the_mcp_handler_keys() -> None:
     assert filtered == rest_of_the_call
 
 
-def test_filter_exceptions_from_params_keeps_none_only_as_values_of_named_keys() -> None:
-    note_type: Final = [{"type": "string"}, {"type": "null"}]
-    schema: Final = {
-        "type": "object",
-        "title": None,
-        "required": None,
-        "properties": {
-            "note": {"anyOf": note_type, "default": None, "description": None},
-            "status": {"enum": ["open", None], "examples": [None]},
-            "priority": {"const": None, "enum": None, "examples": None},
-            "tags": {"default": [None]},
-            "label": {"enum": [{"text": None}]},
-            "default": {"type": "string", "description": None},
-            "removed": None,
-        },
-    }
+def test_filter_exceptions_from_params_keeps_none_only_when_asked() -> None:
+    tool: Final = {"function": {"name": "file_ticket", "description": None, "parameters": {"enum": ["open", None]}}}
     params: Final = {
-        "tools": [{"function": {"name": "file_ticket", "description": None, "parameters": schema}}],
+        "tools": [tool],
         "metadata": None,
         "leaked_error": ValueError("must not survive"),
         "leaked_callback": print,
+        "nested": {"leaked_error": ValueError("must not survive"), "errors": [ValueError("must not survive"), None]},
     }
 
-    kept: Final = filter_exceptions_from_params(
-        params, keep_none_under=frozenset({"enum", "examples"}), keep_none_at=frozenset({"const", "default"})
-    )
+    kept: Final = filter_exceptions_from_params(params, keep_none=True)
     dropped: Final = filter_exceptions_from_params(params)
 
-    def sent(properties: dict[str, object]) -> dict[str, object]:
-        parameters: Final = {"type": "object", "properties": properties}
-        return {"tools": [{"function": {"name": "file_ticket", "parameters": parameters}}]}
-
-    assert kept == sent(
-        {
-            "note": {"anyOf": note_type, "default": None},
-            "status": {"enum": ["open", None], "examples": [None]},
-            "priority": {"const": None},
-            "tags": {"default": [None]},
-            "label": {"enum": [{"text": None}]},
-            "default": {"type": "string"},
-        }
-    ), f"only nulls that are the value of a named key may survive, got {kept!r}"
-    assert dropped == sent(
-        {
-            "note": {"anyOf": note_type},
-            "status": {"enum": ["open"], "examples": []},
-            "priority": {},
-            "tags": {"default": []},
-            "label": {"enum": [{}]},
-            "default": {"type": "string"},
-        }
-    ), f"callers that pass no keys must keep dropping every null, got {dropped!r}"
+    assert kept == {"tools": [tool], "metadata": None, "nested": {"errors": [None]}}, (
+        f"keep_none must keep every null while still removing exceptions and callables, got {kept!r}"
+    )
+    assert dropped == {
+        "tools": [{"function": {"name": "file_ticket", "parameters": {"enum": ["open"]}}}],
+        "nested": {"errors": []},
+    }, f"callers that do not ask must keep dropping every null, got {dropped!r}"
 
 
 def test_reconstruct_model_name_prefers_deployment_value():
