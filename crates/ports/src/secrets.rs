@@ -151,6 +151,18 @@ impl<T: SecretResolver> SecretResolver for std::sync::Arc<T> {
     }
 }
 
+/// Asks a backend, now and never from a cache, whether it can serve a reference, and discards
+/// what it served: the value is not part of the answer, only whether the read succeeded.
+pub trait SecretProbe: Send + Sync {
+    fn probe(&self, r: &SecretRef) -> impl Future<Output = Result<(), SecretError>> + Send;
+}
+
+impl<T: SecretProbe> SecretProbe for std::sync::Arc<T> {
+    fn probe(&self, r: &SecretRef) -> impl Future<Output = Result<(), SecretError>> + Send {
+        (**self).probe(r)
+    }
+}
+
 /// Why an envelope operation failed. No variant carries key material or plaintext.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnvelopeError {

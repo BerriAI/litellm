@@ -9,7 +9,7 @@ use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
 use litellm_infra_cloud_auth::azure::AzureAuth;
 use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_infra_http::{HttpClients, UrlPolicy};
-use litellm_ports::secrets::{SecretError, SecretResolver};
+use litellm_ports::secrets::{SecretError, SecretProbe, SecretResolver};
 use url::Url;
 
 use crate::ReadCache;
@@ -384,6 +384,14 @@ impl std::fmt::Debug for Resolver {
             .field("cache_ttl", &self.cfg.cache_ttl)
             .field("http", &self.http)
             .finish_non_exhaustive()
+    }
+}
+
+impl SecretProbe for Resolver {
+    /// Reads the reference from its backend without the read cache: a cached success would
+    /// answer for a backend that is down. The value is dropped here.
+    async fn probe(&self, r: &SecretRef) -> Result<(), SecretError> {
+        self.fetch_remote(r).await.map(drop)
     }
 }
 

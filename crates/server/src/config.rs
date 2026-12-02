@@ -19,6 +19,7 @@ use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{BodyLimitExemption, InboundConfig};
 use litellm_api_http::session::CookieConfig;
 use litellm_app::admission::backlog::BacklogConfig;
+use litellm_app::admin::system::SecretBackendTarget;
 use litellm_app::agents::AgentCallConfig;
 use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
 use litellm_app::billing::{
@@ -970,6 +971,46 @@ impl Default for SecretsSection {
 }
 
 impl SecretsSection {
+    /// The configured backends with the canary each one's operator named, for the connection test.
+    pub(crate) fn backend_targets(&self) -> Vec<SecretBackendTarget> {
+        let target = |name, configured: bool, canary: Option<&Option<SecretRef>>| {
+            configured.then(|| SecretBackendTarget {
+                name,
+                canary: canary.and_then(Clone::clone),
+            })
+        };
+        [
+            target(
+                "aws",
+                self.aws.is_some(),
+                self.aws.as_ref().map(|s| &s.health_reference),
+            ),
+            target(
+                "gcp",
+                self.gcp.is_some(),
+                self.gcp.as_ref().map(|s| &s.health_reference),
+            ),
+            target(
+                "azure",
+                self.azure.is_some(),
+                self.azure.as_ref().map(|s| &s.health_reference),
+            ),
+            target(
+                "vault",
+                self.vault.is_some(),
+                self.vault.as_ref().map(|s| &s.health_reference),
+            ),
+            target(
+                "cyberark",
+                self.cyberark.is_some(),
+                self.cyberark.as_ref().map(|s| &s.health_reference),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     pub(crate) fn secrets_config(&self) -> SecretsConfig {
         SecretsConfig {
             cache_ttl: self.cache_ttl,
@@ -1009,6 +1050,8 @@ struct AwsSection {
     role_arn: Option<String>,
     #[serde(default)]
     external_id: Option<String>,
+    #[serde(default, deserialize_with = "de_aws_health_reference")]
+    health_reference: Option<SecretRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1016,6 +1059,8 @@ struct AwsSection {
 struct GcpSection {
     #[serde(default, deserialize_with = "de_opt_secret_ref")]
     service_account_json: Option<SecretRef>,
+    #[serde(default, deserialize_with = "de_gcp_health_reference")]
+    health_reference: Option<SecretRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1027,6 +1072,8 @@ struct AzureSection {
     client_id: Option<String>,
     #[serde(default, deserialize_with = "de_opt_secret_ref")]
     client_secret: Option<SecretRef>,
+    #[serde(default, deserialize_with = "de_azure_health_reference")]
+    health_reference: Option<SecretRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1037,6 +1084,8 @@ struct VaultSection {
     #[serde(default)]
     namespace: Option<String>,
     auth: VaultAuthSection,
+    #[serde(default, deserialize_with = "de_vault_health_reference")]
+    health_reference: Option<SecretRef>,
 }
 
 /// Exactly one of `[secrets.vault.auth.token]`, `[secrets.vault.auth.approle]` or
@@ -1114,6 +1163,8 @@ struct CyberArkSection {
     login: String,
     #[serde(deserialize_with = "de_secret_ref")]
     api_key: SecretRef,
+    #[serde(default, deserialize_with = "de_cyberark_health_reference")]
+    health_reference: Option<SecretRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1665,6 +1716,53 @@ fn de_secret_ref<'de, D: Deserializer<'de>>(d: D) -> Result<SecretRef, D::Error>
 
 fn de_opt_secret_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretRef>, D::Error> {
     de_secret_ref(d).map(Some)
+}
+
+/// The canary reference of a backend's section: it must be a reference of that backend, so a
+/// connection test never reads from another one.
+fn health_reference<'de, D: Deserializer<'de>>(
+    d: D,
+    backend: &'static str,
+    belongs: fn(&SecretRef) -> bool,
+) -> Result<Option<SecretRef>, D::Error> {
+    let reference = de_secret_ref(d)?;
+    if belongs(&reference) {
+        Ok(Some(reference))
+    } else {
+        Err(de::Error::custom(format!(
+            "health_reference must be a {backend} reference"
+        )))
+    }
+}
+
+fn de_aws_health_reference<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretRef>, D::Error> {
+    health_reference(d, "aws", |r| {
+        matches!(r, SecretRef::AwsSm { .. } | SecretRef::AwsKms { .. })
+    })
+}
+
+fn de_gcp_health_reference<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretRef>, D::Error> {
+    health_reference(d, "gcp", |r| {
+        matches!(r, SecretRef::GcpSm { .. } | SecretRef::GcpKms { .. })
+    })
+}
+
+fn de_azure_health_reference<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<SecretRef>, D::Error> {
+    health_reference(d, "azure", |r| matches!(r, SecretRef::AzureKv { .. }))
+}
+
+fn de_vault_health_reference<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<SecretRef>, D::Error> {
+    health_reference(d, "vault", |r| matches!(r, SecretRef::Vault { .. }))
+}
+
+fn de_cyberark_health_reference<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<SecretRef>, D::Error> {
+    health_reference(d, "cyberark", |r| matches!(r, SecretRef::CyberArk { .. }))
 }
 
 /// A non-zero humantime duration (`"30s"`, `"6h"`).

@@ -96,6 +96,13 @@ pub struct DependencyStatus {
     /// `None`: not tested by this call.
     pub reachable: Option<bool>,
     pub latency_ms: Option<u64>,
+    /// The failure class of a probe that failed (never a message of the backend); `None` when it
+    /// succeeded or was not run.
+    pub error_class: Option<&'static str>,
+    /// What the answer rests on: `live` (the dependency itself answered), `canary` (a configured
+    /// reference was resolved through the backend) or `configuration_only` (nothing was asked of
+    /// the dependency, so `reachable` is never set).
+    pub basis: &'static str,
 }
 
 /// The in-process facts of this instance. Backends are reached only at the addresses of the

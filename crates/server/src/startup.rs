@@ -978,6 +978,7 @@ async fn start(
         credential_service: Arc::clone(&credential_service),
         team_sealer: ops_sealer,
         metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
+        secrets: Arc::clone(&secrets.resolver),
     })?;
     let model_routes = models_wiring::routes(models_wiring::ModelsParts {
         cfg,
