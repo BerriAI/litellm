@@ -128,3 +128,49 @@ pub fn validate_manifest(manifest: &Value) -> Result<(), ManifestIssue> {
         Some(_) => Err(ManifestIssue::Preference),
     }
 }
+
+/// Whether a plugin named `name` passes the allowed lists of a reader's layers (its key, project
+/// and team). A layer with an empty list does not restrict; every layer with entries must name the
+/// plugin, so the lists intersect.
+pub fn allowed_by_layers(name: &str, layers: &[&[String]]) -> bool {
+    layers
+        .iter()
+        .filter(|list| !list.is_empty())
+        .all(|list| list.iter().any(|allowed| allowed == name))
+}
+
+/// The marketplace entry of a plugin: its name and source, its version and description when it
+/// has them, the optional presentation fields of the manifest, and `installationPreference` when
+/// the manifest sets one. A manifest without a `source` object has no entry.
+pub fn marketplace_entry(
+    name: &str,
+    plugin_version: Option<&str>,
+    description: Option<&str>,
+    manifest: &Value,
+) -> Option<Value> {
+    let source = manifest.get("source").filter(|source| source.is_object())?;
+    let mut entry = serde_json::Map::new();
+    entry.insert("name".to_owned(), Value::String(name.to_owned()));
+    entry.insert("source".to_owned(), source.clone());
+    if let Some(version) = plugin_version {
+        entry.insert("version".to_owned(), Value::String(version.to_owned()));
+    }
+    if let Some(description) = description {
+        entry.insert(
+            "description".to_owned(),
+            Value::String(description.to_owned()),
+        );
+    }
+    for field in ["author", "homepage", "keywords", "category"] {
+        if let Some(value) = manifest.get(field).filter(|value| !value.is_null()) {
+            entry.insert(field.to_owned(), value.clone());
+        }
+    }
+    if let Some(preference) = manifest
+        .get("installation_preference")
+        .filter(|value| value.is_string())
+    {
+        entry.insert("installationPreference".to_owned(), preference.clone());
+    }
+    Some(Value::Object(entry))
+}

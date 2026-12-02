@@ -5,9 +5,10 @@
 //! when the override only tightens it (`put_override`); every other namespace refuses overrides.
 
 use litellm_domain::admin::settings::{
-    AssetRefusal, HubSettings, ObservabilitySettings, PricingSettings, ReleaseCheckSettings,
-    RequestLoggingSettings, RoutingDefaults, TenantDefaultsTeam, TenantDefaultsUser, UiSettings,
-    WebsearchInterceptionSettings, check_asset, check_within_org,
+    AssetRefusal, ClaudeCodeMarketplaceSettings, HubSettings, ObservabilitySettings,
+    PricingSettings, ReleaseCheckSettings, RequestLoggingSettings, RoutingDefaults,
+    TenantDefaultsTeam, TenantDefaultsUser, UiSettings, WebsearchInterceptionSettings, check_asset,
+    check_within_org,
 };
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::ids::{EventId, OrgId, TeamId};
@@ -40,6 +41,7 @@ pub enum Namespace {
     ReleaseCheck,
     UiSettings,
     Hub,
+    ClaudeCodeMarketplace,
     TenantDefaultsTeam,
     TenantDefaultsUser,
 }
@@ -55,6 +57,7 @@ impl Namespace {
             "release-check" => Namespace::ReleaseCheck,
             "ui-settings" => Namespace::UiSettings,
             "hub" => Namespace::Hub,
+            "claude-code-marketplace" => Namespace::ClaudeCodeMarketplace,
             _ => return None,
         })
     }
@@ -69,6 +72,7 @@ impl Namespace {
             Namespace::ReleaseCheck => "release-check",
             Namespace::UiSettings => "ui-settings",
             Namespace::Hub => "hub",
+            Namespace::ClaudeCodeMarketplace => "claude-code-marketplace",
             Namespace::TenantDefaultsTeam => "tenant-defaults.team",
             Namespace::TenantDefaultsUser => "tenant-defaults.user",
         }
@@ -133,6 +137,9 @@ pub fn validated(
         }
         Namespace::UiSettings => typed::<UiSettings>(value, UiSettings::validate),
         Namespace::Hub => typed::<HubSettings>(value, HubSettings::validate),
+        Namespace::ClaudeCodeMarketplace => {
+            typed::<ClaudeCodeMarketplaceSettings>(value, |_| Ok(()))
+        }
         Namespace::RoutingDefaults => typed::<RoutingDefaults>(value, RoutingDefaults::validate),
         Namespace::RequestLogging => {
             typed::<RequestLoggingSettings>(value, |s| s.validate(retention_cap_days, patterns))
@@ -448,7 +455,10 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
         org: OrgId,
         team: Option<TeamId>,
     ) -> Result<SettingView, AdminFailure> {
-        if ns != Namespace::RequestLogging {
+        if !matches!(
+            ns,
+            Namespace::RequestLogging | Namespace::ClaudeCodeMarketplace
+        ) {
             return Err(AdminFailure::NotFound);
         }
         let target = self.override_target(org, team).await?;
@@ -480,7 +490,10 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
         value: &Value,
         expected_version: Option<u64>,
     ) -> Result<SettingView, AdminFailure> {
-        if ns != Namespace::RequestLogging {
+        if !matches!(
+            ns,
+            Namespace::RequestLogging | Namespace::ClaudeCodeMarketplace
+        ) {
             return Err(AdminFailure::NotFound);
         }
         let target = self.override_target(org, team).await?;
@@ -489,6 +502,11 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
             Decision::Deny(_) => return Err(AdminFailure::Forbidden),
         }
         let value = validated(ns, value, self.retention_cap_days, &self.pattern_limits)?;
+        if ns == Namespace::ClaudeCodeMarketplace {
+            return self
+                .put_marketplace_override(actor, org, team, value, expected_version)
+                .await;
+        }
         let candidate: RequestLoggingSettings =
             serde_json::from_value(value.clone()).map_err(|e| AdminFailure::InvalidRequest {
                 reason: e.to_string(),
@@ -504,6 +522,57 @@ impl<S: SettingsRepo, G: IdGen + 'static, L: LicenseRepo + 'static> SettingsAdmi
         }
         self.store(actor, ns, Some(org), team, value, expected_version)
             .await
+    }
+
+    /// An organization's `claude-code-marketplace` override: organization level only, and never
+    /// off while the platform value is on.
+    async fn put_marketplace_override(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+        team: Option<TeamId>,
+        value: Value,
+        expected_version: Option<u64>,
+    ) -> Result<SettingView, AdminFailure> {
+        if team.is_some() {
+            return Err(AdminFailure::InvalidRequest {
+                reason: "the marketplace setting has no team override".to_owned(),
+            });
+        }
+        let candidate: ClaudeCodeMarketplaceSettings = serde_json::from_value(value.clone())
+            .map_err(|e| AdminFailure::InvalidRequest {
+                reason: e.to_string(),
+            })?;
+        let platform = match self
+            .repo
+            .get(Namespace::ClaudeCodeMarketplace.name(), None, None)
+            .await
+            .map_err(failure)?
+        {
+            Some(row) => serde_json::from_value::<ClaudeCodeMarketplaceSettings>(row.value)
+                .map_err(|e| {
+                    tracing::error!(error = %e, "a stored marketplace setting is unreadable");
+                    AdminFailure::Persistence
+                })?,
+            None => ClaudeCodeMarketplaceSettings::default(),
+        };
+        if candidate.loosens(&platform) {
+            return Err(AdminFailure::Validation {
+                fields: vec![FieldError {
+                    path: "auth_required".to_owned(),
+                    reason: "an override may only tighten the platform setting".to_owned(),
+                }],
+            });
+        }
+        self.store(
+            actor,
+            Namespace::ClaudeCodeMarketplace,
+            Some(org),
+            None,
+            value,
+            expected_version,
+        )
+        .await
     }
 
     /// The policy an override of `org` (or of `team`) has to stay inside: the platform value,

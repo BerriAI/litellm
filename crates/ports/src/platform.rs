@@ -2002,3 +2002,39 @@ pub trait ClaudeCodePluginRepo: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Vec<ClaudeCodePlugin>, ClaudeCodePluginRepoError>> + Send;
 }
+
+/// Who reads the marketplace with a key: the organization, team and project of the key and the
+/// key itself, which together decide the plugins it may see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketplaceReader {
+    pub org: OrgId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    pub key: Option<litellm_domain::ids::ApiKeyId>,
+}
+
+/// The `allowed_plugins` lists of a reader's layers; an empty list does not restrict.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AllowedPluginLists {
+    pub key: Vec<String>,
+    pub project: Vec<String>,
+    pub team: Vec<String>,
+}
+
+/// What a keyed marketplace read loads (design §8.23.16).
+pub trait MarketplaceRepo: Send + Sync {
+    /// The live plugins the reader's organization may see: enabled global ones, its own enabled
+    /// private ones, and a disabled one of those two owners that a grant names for the reader's
+    /// organization, team or project. Another organization's plugin is never in it.
+    fn candidates(
+        &self,
+        reader: &MarketplaceReader,
+    ) -> impl Future<Output = Result<Vec<ClaudeCodePlugin>, ClaudeCodePluginRepoError>> + Send;
+
+    /// The lists of the reader's layers; `None` when a layer the reader names cannot be found,
+    /// which the caller treats as no plugins at all.
+    fn allowed_lists(
+        &self,
+        reader: &MarketplaceReader,
+    ) -> impl Future<Output = Result<Option<AllowedPluginLists>, ClaudeCodePluginRepoError>> + Send;
+}

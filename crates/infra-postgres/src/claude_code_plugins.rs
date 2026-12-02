@@ -3,8 +3,8 @@
 
 use litellm_domain::ids::{ClaudeCodePluginId, OrgId};
 use litellm_ports::platform::{
-    AdminReach, ClaudeCodePlugin, ClaudeCodePluginRepo, ClaudeCodePluginRepoError,
-    ClaudeCodePluginSpec,
+    AdminReach, AllowedPluginLists, ClaudeCodePlugin, ClaudeCodePluginRepo,
+    ClaudeCodePluginRepoError, ClaudeCodePluginSpec, MarketplaceReader, MarketplaceRepo,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
@@ -293,5 +293,65 @@ impl PgClaudeCodePluginRepo {
             Ok(None) => ClaudeCodePluginRepoError::NotFound,
             Err(error) => error,
         }
+    }
+}
+
+impl MarketplaceRepo for PgClaudeCodePluginRepo {
+    async fn candidates(
+        &self,
+        reader: &MarketplaceReader,
+    ) -> Result<Vec<ClaudeCodePlugin>, ClaudeCodePluginRepoError> {
+        let rows = sqlx::query_as!(
+            PluginDbRow,
+            r#"SELECT p.id, p.owner_org, p.name, p.plugin_version, p.description, p.manifest,
+                      p.enabled,
+                      (extract(epoch from p.created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from p.updated_at) * 1000000)::bigint AS "updated_us!",
+                      p.version
+                 FROM claude_code_plugins p
+                WHERE p.deleted_at IS NULL
+                  AND (p.owner_org IS NULL OR p.owner_org = $1)
+                  AND (p.enabled
+                       OR EXISTS (SELECT 1 FROM grants g
+                                   WHERE g.claude_code_plugin_id = p.id
+                                     AND (g.org_id = $1 OR g.team_id = $2 OR g.project_id = $3)))
+                ORDER BY p.name, p.id"#,
+            to_uuid(reader.org.ulid()),
+            to_uuid(reader.team.ulid()),
+            reader.project.map(|project| to_uuid(project.ulid()))
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter().map(PluginDbRow::into_plugin).collect()
+    }
+
+    async fn allowed_lists(
+        &self,
+        reader: &MarketplaceReader,
+    ) -> Result<Option<AllowedPluginLists>, ClaudeCodePluginRepoError> {
+        let row = sqlx::query!(
+            r#"SELECT COALESCE(k.allowed_plugins, '{}'::text[]) AS "key_list!",
+                      COALESCE(pr.allowed_plugins, '{}'::text[]) AS "project_list!",
+                      t.allowed_plugins AS "team_list!"
+                 FROM teams t
+                 LEFT JOIN api_keys k ON k.id = $3 AND k.team_id = t.id AND k.org_id = t.org_id
+                 LEFT JOIN projects pr ON pr.id = $4 AND pr.team_id = t.id
+                WHERE t.id = $1 AND t.org_id = $2 AND t.deleted_at IS NULL
+                  AND ($3::uuid IS NULL OR k.id IS NOT NULL)
+                  AND ($4::uuid IS NULL OR pr.id IS NOT NULL)"#,
+            to_uuid(reader.team.ulid()),
+            to_uuid(reader.org.ulid()),
+            reader.key.map(|key| to_uuid(key.ulid())),
+            reader.project.map(|project| to_uuid(project.ulid()))
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|row| AllowedPluginLists {
+            key: row.key_list,
+            project: row.project_list,
+            team: row.team_list,
+        }))
     }
 }
