@@ -128416,6 +128416,7 @@
         "supports_vision": true
     },
     "gemini/gemini-4-live": {
+        "gemini_audio_only_live": true,
         "input_cost_per_audio_token": 3e-06,
         "input_cost_per_image_token": 1e-06,
         "input_cost_per_token": 7.5e-07,
