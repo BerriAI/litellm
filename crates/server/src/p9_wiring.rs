@@ -4,9 +4,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::ops_wiring::{PgTeamSealer, SharedSealer};
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
-use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::admin::{
+    agents, claude_code_plugins, mcp_settings, memories, policies, prompts, sandbox, search_tools,
+    skills,
+};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
@@ -24,6 +28,9 @@ use litellm_app::inference::search::{
     SearchToolService,
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
+use litellm_app::platform::claude_code_marketplace::PluginAdmin;
+use litellm_app::platform::memory::MemoryAdmin;
+use litellm_app::platform::skills::SkillAdmin;
 use litellm_app::platform::traces::TraceService;
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
@@ -36,8 +43,12 @@ use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::blobs::PgBlobStore;
+use litellm_infra_postgres::claude_code_plugins::PgClaudeCodePluginRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
+use litellm_infra_postgres::memories::PgMemoryRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
+use litellm_infra_postgres::skills::PgSkillRepo;
 use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
@@ -262,6 +273,44 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) search_providers: BTreeSet<String>,
     pub(crate) providers: Arc<ProviderRegistry>,
     pub(crate) provider_credentials: Arc<dyn CredentialResolver>,
+    pub(crate) team_sealer: Arc<PgTeamSealer>,
+}
+
+/// The management routes of the memories, the hosted skills and the Claude Code plugins
+/// (`/admin/v1/memories`, `/admin/v1/skills`, `/admin/v1/claude-code-plugins`). A memory value is
+/// opened with the team data key recorded on its row; deleting a skill removes its sealed archive.
+fn platform_resource_routes(
+    identity: &Identity,
+    pools: &PgPools,
+    team_sealer: &Arc<PgTeamSealer>,
+) -> Router {
+    let memories = memories::router(
+        identity.admin_auth(),
+        Arc::new(MemoryAdmin::new(
+            PgMemoryRepo::new(pools),
+            SharedSealer(Arc::clone(team_sealer)),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
+    let skills = skills::router(
+        identity.admin_auth(),
+        Arc::new(SkillAdmin::new(
+            PgSkillRepo::new(pools),
+            PgBlobStore::new(pools, SharedSealer(Arc::clone(team_sealer))),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
+    let plugins = claude_code_plugins::router(
+        identity.admin_auth(),
+        Arc::new(PluginAdmin::new(
+            PgClaudeCodePluginRepo::new(pools),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
+    memories.merge(skills).merge(plugins)
 }
 
 /// The P9 management routes, behind the authentication of the identity side. A search tool may
@@ -277,7 +326,9 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         search_providers,
         providers,
         provider_credentials,
+        team_sealer,
     } = parts;
+    let resource_routes = platform_resource_routes(identity, pools, &team_sealer);
     let tools = Arc::new(SearchToolService::new(
         PgSearchToolRepo::new(pools),
         UlidGen,
@@ -340,6 +391,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(sandbox_routes)
         .merge(policy_routes)
         .merge(mcp_settings_routes)
+        .merge(resource_routes)
 }
 
 /// The harness session service over PostgreSQL, the sandbox runner and the sandbox billing.

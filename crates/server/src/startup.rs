@@ -942,6 +942,7 @@ async fn start(
         search_providers: search_providers.clone(),
         providers: probe_providers,
         provider_credentials: probe_credentials,
+        team_sealer: Arc::clone(&agents_sealer),
     });
     let mcp_admin = mcp_gateway::admin(
         mcp_gateway::AdminParts {

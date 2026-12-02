@@ -361,7 +361,7 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
 }
 
 /// Delegates sealing to the shared team sealer.
-struct SharedSealer(Arc<PgTeamSealer>);
+pub(crate) struct SharedSealer(pub(crate) Arc<PgTeamSealer>);
 
 pub(crate) type PgTeamSealer =
     litellm_app::secrets::TeamSealer<Arc<litellm_infra_secrets::KeyRing>, PgTeamDekRepo>;
