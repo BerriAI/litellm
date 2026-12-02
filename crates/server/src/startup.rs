@@ -60,6 +60,7 @@ use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
+use litellm_app::platform::skills::{SkillEdge, SkillsThrottle};
 use litellm_app::providers::aliases::{AliasTable, AliasedSource};
 use litellm_app::resources::BindingSealer;
 use litellm_app::responses::ResponseStore;
@@ -1084,6 +1085,9 @@ struct Inference {
     harness: Option<Router>,
     /// The agent management routes; the search by meaning embeds through this pipeline.
     agents_admin: Router,
+    /// The edge behind the `/v1/skills` interception and the public discovery routes.
+    skills: Arc<dyn SkillEdge>,
+    skills_public: Router,
     /// `POST /v1/guardrails/{name}/apply`.
     apply: axum::Router,
 }
@@ -1640,6 +1644,16 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         },
         Arc::clone(&services),
     );
+    let (skills, skills_public) = p9_wiring::skill_routes(
+        pools,
+        &services,
+        &edge,
+        ops_wiring::SharedSealer(Arc::clone(&team_sealer)),
+        Arc::new(SkillsThrottle::new(
+            Arc::clone(&limiter),
+            cfg.passthrough.anonymous_per_minute(),
+        )),
+    );
     let surface = p4_wiring::surface(
         &services,
         SurfaceParts {
@@ -1668,6 +1682,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         a2a,
         harness,
         agents_admin,
+        skills,
+        skills_public,
         apply,
     })
 }
@@ -2638,6 +2654,8 @@ async fn http_listen(
             a2a,
             harness,
             agents_admin,
+            skills,
+            skills_public,
             apply,
             mcp,
             ..
@@ -2656,10 +2674,15 @@ async fn http_listen(
                 Some(mcp) => mcp.merge(inference),
                 None => inference,
             };
-            let routes = apply.merge(surface.attach(match search {
-                Some(search) => search.merge(inference),
-                None => inference,
-            }));
+            let routes = apply
+                .merge(litellm_api_http::skills_local::attach(
+                    surface.attach(match search {
+                        Some(search) => search.merge(inference),
+                        None => inference,
+                    }),
+                    skills,
+                ))
+                .merge(skills_public);
             (routes, Some(agents_admin))
         }
         None => (Router::new(), None),

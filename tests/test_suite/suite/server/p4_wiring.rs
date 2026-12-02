@@ -823,3 +823,49 @@ async fn interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unkn
         }
     }
 }
+
+/// The local skills over the real server (design §8.23.4): `/v1/skills` with the `litellm_proxy`
+/// selector authenticates and lists, and the public discovery routes answer without a key, both
+/// paths with the same index and a cacheable answer.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn local_skill_routes_and_public_discovery_are_served() {
+    let live = Live::open("server_skill_routes", Setup::default()).await;
+    let port = live.server.port();
+    let key = live.gateway.key().to_owned();
+
+    let local = "/v1/skills?custom_llm_provider=litellm_proxy";
+    let anonymous = send(port, &call_request("GET", local, None, "")).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    let listed = send(port, &call_request("GET", local, Some(&key), "")).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert!(listed.json()["data"].as_array().is_some_and(Vec::is_empty));
+
+    for path in [
+        "/.well-known/skills/index.json",
+        "/.well-known/agent-skills/index.json",
+    ] {
+        let index = send(port, &call_request("GET", path, None, "")).await;
+        assert_eq!(index.status, 200, "{path}: {}", index.body);
+        assert_eq!(
+            index.header("cache-control"),
+            Some("max-age=3600"),
+            "{path}"
+        );
+        assert!(
+            index.json()["skills"].as_array().is_some_and(Vec::is_empty),
+            "{path}"
+        );
+    }
+    let archive = send(
+        port,
+        &call_request(
+            "GET",
+            "/.well-known/skills/litellm_skill_unknown.zip",
+            None,
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(archive.status, 404, "{}", archive.body);
+}

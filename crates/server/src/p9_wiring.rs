@@ -12,6 +12,7 @@ use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
 use litellm_api_http::inference::traces::{self, TracesApi};
 use litellm_api_http::search::{self, SearchApi};
+use litellm_api_http::skills_local::{PublicSkillsApi, public_router};
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
     SystemTeamSealer,
@@ -24,6 +25,7 @@ use litellm_app::inference::search::{
     SearchToolService,
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
+use litellm_app::platform::skills::{SkillDeps, SkillEdge, SkillService, SkillsGate};
 use litellm_app::platform::traces::TraceService;
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
@@ -33,11 +35,14 @@ use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent, SubCallRunne
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
+use litellm_infra_documents::ZipInspector;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::blobs::PgBlobStore;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
+use litellm_infra_postgres::skills::PgSkillRepo;
 use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
@@ -177,6 +182,42 @@ where
         identity_header_names: edge.auth_headers.identity(),
         webhook_header_names: edge.auth_headers.webhook(),
     })
+}
+
+/// The local skills (design §8.23.4): the edge the `/v1/skills` interception of the data plane
+/// serves through, and the unauthenticated `/.well-known/skills` discovery routes. The zip bodies
+/// are sealed per team, and the write-time embedding and the search embed through the pipeline of
+/// the instance with the same step limit as the agents' search. `gate` counts the public routes
+/// per source address.
+pub(crate) fn skill_routes<A, S>(
+    pools: &PgPools,
+    services: &Arc<PipelineServices<A>>,
+    edge: &Edge,
+    sealer: S,
+    gate: Arc<dyn SkillsGate>,
+) -> (Arc<dyn SkillEdge>, Router)
+where
+    A: ApiAuthentication + 'static,
+    S: ChunkSealer + 'static,
+{
+    let skills: Arc<dyn SkillEdge> = Arc::new(SkillService::new(
+        SkillDeps {
+            repo: PgSkillRepo::new(pools),
+            blobs: PgBlobStore::new(pools, sealer),
+            inspector: ZipInspector,
+            embedder: SubCallRunner::new(Arc::clone(services)),
+            models: PgSearchModels::new(pools),
+            ids: UlidGen,
+        },
+        services.snapshot.clone(),
+        AgentTimeouts::default().embed,
+    ));
+    let public = public_router(PublicSkillsApi {
+        edge: Arc::clone(&skills),
+        gate,
+        trusted_proxies: edge.trusted_proxies.clone(),
+    });
+    (skills, public)
 }
 
 /// What the agent-to-agent routes are assembled from.
