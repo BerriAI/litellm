@@ -44,6 +44,7 @@ CREATE TABLE teams (
   managed_by_provider_id uuid, scim_detached_at timestamptz,   -- P6；外键在身份块（identity_providers 晚于本表创建）
   policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
   allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
+  allowed_agents uuid[],   -- P9 Task 30：NULL = 不限制，空数组 = 一个也不可达；与 key 的 allowed_agents 取交集（§8.23.7）
   body_retention_days integer CHECK (body_retention_days >= 0),   -- P9：NULL 取平台默认，0 为不保留
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
@@ -155,6 +156,7 @@ CREATE TABLE api_keys (
   policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
   allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   agent_id uuid,   -- P9：agent key（actor agent，§8.23.7）；外键在 agents 之后补加
+  allowed_agents uuid[],   -- P9 Task 30：NULL = 不限制，空数组 = 一个也不可达；与 team 的 allowed_agents 取交集（§8.23.7）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0)),

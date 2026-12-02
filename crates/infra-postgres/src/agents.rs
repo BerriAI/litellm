@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use litellm_domain::ids::{AgentId, CredentialId, GrantId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, ApiKeyId, CredentialId, GrantId, OrgId, ProjectId, TeamId, UserId};
 use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
 use litellm_domain::platform::agent::price::AgentPrice;
 use litellm_domain::platform::agent::record::{
@@ -14,7 +14,7 @@ use litellm_ports::blob::SealFailure;
 use litellm_ports::config::{ConfigScope, Grantee};
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::platform::{
-    AgentGrant, AgentRepo, AgentRepoError, AgentScope, AgentSealer, Created, SearchModelError,
+    AgentGrant, AgentGrantError, AgentGrantFacts, AgentGrants, AgentRepo, AgentRepoError, AgentScope, AgentSealer, Created, SearchModelError,
     SearchModelSource,
 };
 use litellm_ports::tenancy::AuditEntry;
@@ -783,5 +783,74 @@ impl SearchModelSource for PgSearchModels {
         .await
         .map_err(|error| SearchModelError(error.to_string()))?;
         Ok(row.flatten())
+    }
+}
+
+/// The agent grants of keys and teams (`allowed_agents`), read at call time so a change takes
+/// effect on the next call. A grant that cannot be read is an error, which the caller turns into a
+/// refusal.
+#[derive(Clone)]
+pub struct PgAgentGrants {
+    pool: PgPool,
+}
+
+impl PgAgentGrants {
+    pub fn new(pools: &PgPools) -> PgAgentGrants {
+        PgAgentGrants {
+            pool: pools.admin().clone(),
+        }
+    }
+
+    async fn read(
+        &self,
+        key: Option<ApiKeyId>,
+        team: TeamId,
+    ) -> Result<AgentGrantFacts, AgentGrantError> {
+        let db = |error: sqlx::Error| AgentGrantError::Db(error.to_string());
+        let ids = |list: Vec<Uuid>| -> Vec<AgentId> {
+            list.into_iter()
+                .map(|id| AgentId::new(from_uuid(id)))
+                .collect()
+        };
+        let team_row = sqlx::query!(
+            "SELECT allowed_agents FROM teams WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(team.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?
+        .ok_or(AgentGrantError::Unknown)?;
+        let (key_list, actor) = match key {
+            None => (None, None),
+            Some(key) => {
+                let row = sqlx::query!(
+                    "SELECT allowed_agents, agent_id FROM api_keys WHERE id = $1",
+                    to_uuid(key.ulid())
+                )
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db)?
+                .ok_or(AgentGrantError::Unknown)?;
+                (
+                    row.allowed_agents.map(ids),
+                    row.agent_id.map(|id| AgentId::new(from_uuid(id))),
+                )
+            }
+        };
+        Ok(AgentGrantFacts {
+            key: key_list,
+            team: team_row.allowed_agents.map(ids),
+            actor,
+        })
+    }
+}
+
+impl AgentGrants for PgAgentGrants {
+    fn facts(
+        &self,
+        key: Option<ApiKeyId>,
+        team: TeamId,
+    ) -> futures_util::future::BoxFuture<'_, Result<AgentGrantFacts, AgentGrantError>> {
+        Box::pin(self.read(key, team))
     }
 }
