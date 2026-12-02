@@ -7,6 +7,7 @@ use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::admin::extract::AdminAuthority;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
@@ -24,15 +25,12 @@ use litellm_app::guardrails::usage::{
     GuardrailUsage, GuardrailUsageRepo, ResultLogCursor, ResultLogFilter, ResultLogRow,
     UsageBucket, UsageDayBucket, UsageTotals, UsageWindow, usage_window,
 };
-use crate::admin::extract::AdminAuthority;
 use litellm_domain::ids::{ContentFilterListId, GuardrailId, OrgId, RequestId};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::admin::{data_page_reply, data_reply, shape};
-use crate::guardrails::{
-    Fault, ListQuery, Reply, authenticate, bad_request, parse_id, read_json,
-};
+use crate::guardrails::{Fault, ListQuery, Reply, authenticate, bad_request, parse_id, read_json};
 use crate::ops::json_response;
 
 const PREFIX: &str = "/admin/v1";
@@ -51,11 +49,7 @@ struct Call<L, U> {
     body: Body,
 }
 
-async fn run<A, L, U, F, Fut>(
-    api: &GuardrailListsApi<A, L, U>,
-    req: Request,
-    work: F,
-) -> Response
+async fn run<A, L, U, F, Fut>(api: &GuardrailListsApi<A, L, U>, req: Request, work: F) -> Response
 where
     A: AdminAuthority,
     F: FnOnce(Call<L, U>) -> Fut,
@@ -145,26 +139,22 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let query = ListQuery::parse(&call.parts)?;
-            let after = query
-                .cursor
-                .as_deref()
-                .map(parse_id::<ContentFilterListId>)
-                .transpose()?;
-            let page = call.lists.list(&call.actor, after, query.limit).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &data_page_reply(
-                    page.items.iter().map(list_meta).collect(),
-                    page.next.map(|id| id.to_string()),
-                ),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let query = ListQuery::parse(&call.parts)?;
+        let after = query
+            .cursor
+            .as_deref()
+            .map(parse_id::<ContentFilterListId>)
+            .transpose()?;
+        let page = call.lists.list(&call.actor, after, query.limit).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &data_page_reply(
+                page.items.iter().map(list_meta).collect(),
+                page.next.map(|id| id.to_string()),
+            ),
+        ))
+    })
     .await
 }
 
@@ -177,30 +167,26 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let body: CreateBody = read_json(call.body).await?;
-            let owner = body
-                .owner_org
-                .map(|raw| raw.parse::<OrgId>().map_err(|_| bad_request()))
-                .transpose()?;
-            let row = call
-                .lists
-                .create(
-                    &call.actor,
-                    NewContentFilterList {
-                        owner,
-                        kind: body.kind,
-                        name: body.name,
-                        content: body.content,
-                    },
-                )
-                .await?;
-            Ok(json_response(StatusCode::CREATED, &list_meta(&row)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let body: CreateBody = read_json(call.body).await?;
+        let owner = body
+            .owner_org
+            .map(|raw| raw.parse::<OrgId>().map_err(|_| bad_request()))
+            .transpose()?;
+        let row = call
+            .lists
+            .create(
+                &call.actor,
+                NewContentFilterList {
+                    owner,
+                    kind: body.kind,
+                    name: body.name,
+                    content: body.content,
+                },
+            )
+            .await?;
+        Ok(json_response(StatusCode::CREATED, &list_meta(&row)))
+    })
     .await
 }
 
@@ -213,17 +199,13 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let body: ValidateBody = read_json(call.body).await?;
-            let verdict =
-                call.lists
-                    .validate(&call.actor, &body.kind, &body.name, &body.content)?;
-            Ok(json_response(StatusCode::OK, &validation_json(&verdict)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let body: ValidateBody = read_json(call.body).await?;
+        let verdict = call
+            .lists
+            .validate(&call.actor, &body.kind, &body.name, &body.content)?;
+        Ok(json_response(StatusCode::OK, &validation_json(&verdict)))
+    })
     .await
 }
 
@@ -237,15 +219,11 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let id = parse_id::<ContentFilterListId>(&id)?;
-            let row = call.lists.get(&call.actor, id).await?;
-            Ok(json_response(StatusCode::OK, &list_full(&row)?))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id = parse_id::<ContentFilterListId>(&id)?;
+        let row = call.lists.get(&call.actor, id).await?;
+        Ok(json_response(StatusCode::OK, &list_full(&row)?))
+    })
     .await
 }
 
@@ -259,15 +237,11 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let id = parse_id::<ContentFilterListId>(&id)?;
-            call.lists.delete(&call.actor, id).await?;
-            Ok(json_response(StatusCode::NO_CONTENT, &Value::Null))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id = parse_id::<ContentFilterListId>(&id)?;
+        call.lists.delete(&call.actor, id).await?;
+        Ok(json_response(StatusCode::NO_CONTENT, &Value::Null))
+    })
     .await
 }
 
@@ -300,11 +274,9 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move { Ok(names_json(&call.lists.builtin_categories(&call.actor)?)) },
-    )
+    run(&api, req, |call| async move {
+        Ok(names_json(&call.lists.builtin_categories(&call.actor)?))
+    })
     .await
 }
 
@@ -318,14 +290,10 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let content = call.lists.builtin_category(&call.actor, &name)?;
-            Ok(file_json(&name, content))
-        },
-    )
+    run(&api, req, |call| async move {
+        let content = call.lists.builtin_category(&call.actor, &name)?;
+        Ok(file_json(&name, content))
+    })
     .await
 }
 
@@ -338,11 +306,9 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move { Ok(names_json(&call.lists.builtin_templates(&call.actor)?)) },
-    )
+    run(&api, req, |call| async move {
+        Ok(names_json(&call.lists.builtin_templates(&call.actor)?))
+    })
     .await
 }
 
@@ -356,14 +322,10 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let content = call.lists.builtin_template(&call.actor, &name)?;
-            Ok(file_json(&name, content))
-        },
-    )
+    run(&api, req, |call| async move {
+        let content = call.lists.builtin_template(&call.actor, &name)?;
+        Ok(file_json(&name, content))
+    })
     .await
 }
 
@@ -376,14 +338,10 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let content = call.lists.major_airlines(&call.actor)?;
-            Ok(file_json("major_airlines", content))
-        },
-    )
+    run(&api, req, |call| async move {
+        let content = call.lists.major_airlines(&call.actor)?;
+        Ok(file_json("major_airlines", content))
+    })
     .await
 }
 
@@ -508,18 +466,14 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let window = UsageQuery::parse(&call.parts)?.window()?;
-            let buckets = call.usage.overview(&call.actor, window).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &data_reply(buckets.iter().map(bucket_json).collect()),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let window = UsageQuery::parse(&call.parts)?.window()?;
+        let buckets = call.usage.overview(&call.actor, window).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &data_reply(buckets.iter().map(bucket_json).collect()),
+        ))
+    })
     .await
 }
 
@@ -533,22 +487,18 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let id = parse_id::<GuardrailId>(&id)?;
-            let window = UsageQuery::parse(&call.parts)?.window()?;
-            let days = call.usage.detail(&call.actor, id, window).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &shape(&GuardrailUsageDetailReply {
-                    guardrail_id: id.to_string(),
-                    data: days.iter().map(day_view).collect(),
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id = parse_id::<GuardrailId>(&id)?;
+        let window = UsageQuery::parse(&call.parts)?.window()?;
+        let days = call.usage.detail(&call.actor, id, window).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&GuardrailUsageDetailReply {
+                guardrail_id: id.to_string(),
+                data: days.iter().map(day_view).collect(),
+            }),
+        ))
+    })
     .await
 }
 
@@ -561,30 +511,26 @@ where
     L: ContentFilterListRepo + 'static,
     U: GuardrailUsageRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let query = UsageQuery::parse(&call.parts)?;
-            let window = query.window()?;
-            let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
-            let filter = ResultLogFilter {
-                guardrail: query.guardrail,
-                request: query.request,
-            };
-            let page = call
-                .usage
-                .logs(&call.actor, &filter, window, after.as_ref(), query.limit)
-                .await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &data_page_reply(
-                    page.items.iter().map(result_json).collect(),
-                    page.next.as_ref().map(encode_cursor),
-                ),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let query = UsageQuery::parse(&call.parts)?;
+        let window = query.window()?;
+        let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
+        let filter = ResultLogFilter {
+            guardrail: query.guardrail,
+            request: query.request,
+        };
+        let page = call
+            .usage
+            .logs(&call.actor, &filter, window, after.as_ref(), query.limit)
+            .await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &data_page_reply(
+                page.items.iter().map(result_json).collect(),
+                page.next.as_ref().map(encode_cursor),
+            ),
+        ))
+    })
     .await
 }
 

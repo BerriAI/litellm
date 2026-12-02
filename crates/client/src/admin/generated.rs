@@ -2,7 +2,20 @@
 //! hand. Constraints that a client must not enforce (`pattern`, string `format`s,
 //! `additionalProperties: false`) are dropped before generation, so the types accept every answer
 //! the gateway can send and unknown fields are ignored.
-#![allow(warnings, clippy::all, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::let_underscore_must_use, clippy::let_underscore_future, clippy::dbg_macro)]
+#![allow(
+    warnings,
+    clippy::all,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_future,
+    clippy::dbg_macro
+)]
 
 #[doc = "`AccessGroupCreateBody`"]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]

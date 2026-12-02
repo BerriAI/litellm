@@ -422,7 +422,12 @@ async fn lar1_thresholds_are_422_with_the_routing_policy_path() {
     }
     // The defaults and a consistent custom set pass; the arguments are only checked for lar1.
     rig.routing
-        .put_routing_policy(&rig.root, group.id, 1, &policy(json!({"confidence_threshold_high": 0.9})))
+        .put_routing_policy(
+            &rig.root,
+            group.id,
+            1,
+            &policy(json!({"confidence_threshold_high": 0.9})),
+        )
         .await
         .unwrap();
 }

@@ -166,9 +166,15 @@ async fn resolution_and_adjustment_ids_come_from_idgen() {
             period: BudgetPeriod::Month,
             period_start: l.current_month().await.parse().unwrap(),
         };
-        repo.adjust_budget(account, money("0.50"), "contract renewal".to_owned(), user, None)
-            .await
-            .unwrap();
+        repo.adjust_budget(
+            account,
+            money("0.50"),
+            "contract renewal".to_owned(),
+            user,
+            None,
+        )
+        .await
+        .unwrap();
         let adjustment = sqlx::query_scalar!("SELECT id FROM budget_adjustments")
             .fetch_one(&l.pool)
             .await

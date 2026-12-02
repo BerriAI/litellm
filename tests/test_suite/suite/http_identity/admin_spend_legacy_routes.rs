@@ -43,13 +43,8 @@ async fn created_id(resp: http::Response<axum::body::Body>, expected: StatusCode
 
 async fn seeded(rig: &AdminRig, admin: &Browser) -> Seeded {
     let (org, team) = (rig.base.org.to_string(), rig.base.team.to_string());
-    let (alice, alice_user, alice_membership) = member(
-        rig,
-        "alice@example.test",
-        Role::Member,
-        Some(rig.base.team),
-    )
-    .await;
+    let (alice, alice_user, alice_membership) =
+        member(rig, "alice@example.test", Role::Member, Some(rig.base.team)).await;
     let key = created_id(
         alice
             .write(Method::POST, "/admin/v1/keys")
@@ -267,13 +262,9 @@ async fn legacy_report_scopes_stay_inside_what_the_caller_may_read() {
     let s = seeded(&rig, &admin).await;
     // A member reads its own memberships, not the organization, its team or its tags.
     assert_eq!(
-        read(
-            &rig,
-            &s.alice,
-            &uri("membership", &s.alice_membership, "")
-        )
-        .await
-        .0,
+        read(&rig, &s.alice, &uri("membership", &s.alice_membership, ""))
+            .await
+            .0,
         StatusCode::OK
     );
     for (scope, id) in [("org", &s.org), ("tag", &s.tag), ("team", &s.team)] {
@@ -323,7 +314,13 @@ async fn legacy_daily_activity_exports_are_spend_exports_of_the_requesters_scope
     let org = rig.base.org.to_string();
     // `GET /{agent,customer,end_user,organization,tag,team,user}/daily/activity/export`: the
     // export is an idempotent job that starts queued.
-    let (status, made) = export(&rig, &admin, Some("legacy-export"), &export_body(&org, "csv")).await;
+    let (status, made) = export(
+        &rig,
+        &admin,
+        Some("legacy-export"),
+        &export_body(&org, "csv"),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     assert_eq!(made["state"], "queued");
     let (status, state) = {

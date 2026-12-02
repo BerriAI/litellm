@@ -131,7 +131,10 @@ fn env_example_has_no_usable_default_secrets() {
             "compose does not refuse an empty {name}"
         );
     }
-    let kek = values.iter().find(|(key, _)| key == "LITELLM_KEK_K1").unwrap();
+    let kek = values
+        .iter()
+        .find(|(key, _)| key == "LITELLM_KEK_K1")
+        .unwrap();
     assert_ne!(
         STANDARD.decode(&kek.1).map(|bytes| bytes.len()).ok(),
         Some(32)
@@ -139,10 +142,15 @@ fn env_example_has_no_usable_default_secrets() {
 }
 
 fn default_image(image: &str) -> Option<String> {
-    let Some(inner) = image.strip_prefix("${").and_then(|rest| rest.strip_suffix('}')) else {
+    let Some(inner) = image
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
         return Some(image.to_owned());
     };
-    inner.split_once(":-").map(|(_, default)| default.to_owned())
+    inner
+        .split_once(":-")
+        .map(|(_, default)| default.to_owned())
 }
 
 #[test]
@@ -150,7 +158,9 @@ fn images_are_not_latest() {
     let services = services();
     for (name, service) in services.as_mapping().unwrap() {
         let name = name.as_str().expect("service names are strings");
-        let image = at(service, "image").as_str().expect("every service has an image");
+        let image = at(service, "image")
+            .as_str()
+            .expect("every service has an image");
         let Some(resolved) = default_image(image) else {
             assert!(image.contains(":?"), "{name}: unresolvable image `{image}`");
             continue;
@@ -232,7 +242,8 @@ fn real_compose_up_serves_ready() {
     if !require_live(test, &["docker"], false) {
         return;
     }
-    let Some(vars) = litellm_test_suite::live::require(test, &["LITELLM_TEST_SERVER_IMAGE"]).unwrap()
+    let Some(vars) =
+        litellm_test_suite::live::require(test, &["LITELLM_TEST_SERVER_IMAGE"]).unwrap()
     else {
         return;
     };

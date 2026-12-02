@@ -1251,10 +1251,18 @@ async fn policy_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_onl
         assert!(stderr.contains("policy"), "{key}: {stderr}");
     }
     let mut config = fx.config();
-    set(&mut config, "policy.templates_refresh_interval", "1m".into());
+    set(
+        &mut config,
+        "policy.templates_refresh_interval",
+        "1m".into(),
+    );
     let (code, stderr) = check_config("server_policy_low", &toml::to_string(&config).unwrap());
     assert_eq!(code, Some(0), "{stderr}");
-    set(&mut config, "policy.templates_refresh_interval", "30d".into());
+    set(
+        &mut config,
+        "policy.templates_refresh_interval",
+        "30d".into(),
+    );
     let (code, stderr) = check_config("server_policy_high", &toml::to_string(&config).unwrap());
     assert_eq!(code, Some(0), "{stderr}");
 }

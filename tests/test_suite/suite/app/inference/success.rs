@@ -500,7 +500,10 @@ async fn a_guardrail_post_call_block_is_a_typed_error_still_settled_and_not_cach
         .await;
         stubbed(&mut rig, "judged").await;
         let outcome = rig.call(chat("judged"), &[]).await;
-        assert!(matches!(outcome, Err(AppError::GuardrailBlocked(_))), "{outcome:?}");
+        assert!(
+            matches!(outcome, Err(AppError::GuardrailBlocked(_))),
+            "{outcome:?}"
+        );
         assert_eq!(rig.stack.in_state("settled").await, 1);
         assert_eq!(rig.stack.in_state("dispatched").await, 0);
         assert!(rig.cache_slot.lock().unwrap().is_none());

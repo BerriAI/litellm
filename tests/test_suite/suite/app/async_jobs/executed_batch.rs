@@ -1017,7 +1017,9 @@ async fn lines_of_a_group_whose_deployments_are_all_covered_settle_metered_only(
         );
         assert!(lines.iter().all(|l| l.settled_amount > Some(Decimal::ZERO)));
         assert_eq!(
-            crate::app::inference::attached::key_account(&e.w.rig).await.0,
+            crate::app::inference::attached::key_account(&e.w.rig)
+                .await
+                .0,
             Decimal::ZERO,
             "the budget account holds none of it"
         );

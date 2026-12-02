@@ -53,13 +53,22 @@ fn a_class_label_is_not_a_queue_priority() {
 fn the_group_bound_and_the_principal_bound_refuse_without_queueing() {
     let mut queue = QueueModel::default();
     let limits = limits(3, 2);
-    assert_eq!(queue.enqueue("a", "p1", score(1, 1), NOW_MS, &limits), Ok(()));
-    assert_eq!(queue.enqueue("b", "p1", score(1, 2), NOW_MS, &limits), Ok(()));
+    assert_eq!(
+        queue.enqueue("a", "p1", score(1, 1), NOW_MS, &limits),
+        Ok(())
+    );
+    assert_eq!(
+        queue.enqueue("b", "p1", score(1, 2), NOW_MS, &limits),
+        Ok(())
+    );
     assert_eq!(
         queue.enqueue("c", "p1", score(0, 3), NOW_MS, &limits),
         Err(Refusal::PrincipalFull)
     );
-    assert_eq!(queue.enqueue("d", "p2", score(1, 4), NOW_MS, &limits), Ok(()));
+    assert_eq!(
+        queue.enqueue("d", "p2", score(1, 4), NOW_MS, &limits),
+        Ok(())
+    );
     assert_eq!(
         queue.enqueue("e", "p3", score(0, 5), NOW_MS, &limits),
         Err(Refusal::GroupFull)
@@ -95,9 +104,15 @@ fn one_principal_cannot_starve_others_beyond_its_cap() {
 fn lower_priority_number_is_ranked_first_then_earlier_arrival() {
     let mut queue = QueueModel::default();
     let limits = limits(10, 10);
-    queue.enqueue("late-high", "p", score(0, 20), NOW_MS, &limits).unwrap();
-    queue.enqueue("early-low", "p", score(9, 1), NOW_MS, &limits).unwrap();
-    queue.enqueue("early-high", "q", score(0, 10), NOW_MS, &limits).unwrap();
+    queue
+        .enqueue("late-high", "p", score(0, 20), NOW_MS, &limits)
+        .unwrap();
+    queue
+        .enqueue("early-low", "p", score(9, 1), NOW_MS, &limits)
+        .unwrap();
+    queue
+        .enqueue("early-high", "q", score(0, 10), NOW_MS, &limits)
+        .unwrap();
     assert_eq!(queue.rank("early-high", NOW_MS), Some(0));
     assert_eq!(queue.rank("late-high", NOW_MS), Some(1));
     assert_eq!(queue.rank("early-low", NOW_MS), Some(2));
@@ -109,11 +124,18 @@ fn lower_priority_number_is_ranked_first_then_earlier_arrival() {
 fn crashed_instance_members_expire_by_ttl() {
     let mut queue = QueueModel::default();
     let limits = limits(2, 2);
-    queue.enqueue("gone", "p", score(0, 1), NOW_MS, &limits).unwrap();
-    queue.enqueue("live", "p", score(1, 1), NOW_MS, &limits).unwrap();
+    queue
+        .enqueue("gone", "p", score(0, 1), NOW_MS, &limits)
+        .unwrap();
+    queue
+        .enqueue("live", "p", score(1, 1), NOW_MS, &limits)
+        .unwrap();
     let later = NOW_MS + 60_000;
     assert_eq!(queue.rank("gone", later), None);
     assert_eq!(queue.len(later), 0);
     // Expired entries free their places for the bounds.
-    assert_eq!(queue.enqueue("fresh", "p", score(0, 2), later, &limits), Ok(()));
+    assert_eq!(
+        queue.enqueue("fresh", "p", score(0, 2), later, &limits),
+        Ok(())
+    );
 }

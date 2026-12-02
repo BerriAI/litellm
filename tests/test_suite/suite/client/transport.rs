@@ -2,7 +2,9 @@ use litellm_client::{ClientBuilder, ClientError};
 use url::Url;
 
 fn build(url: &str) -> Result<(), ClientError> {
-    ClientBuilder::new(Url::parse(url).unwrap()).build().map(|_| ())
+    ClientBuilder::new(Url::parse(url).unwrap())
+        .build()
+        .map(|_| ())
 }
 
 // The host decision reads the literal in the URL only. `example.test` and

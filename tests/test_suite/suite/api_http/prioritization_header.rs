@@ -26,7 +26,9 @@ fn headers(prioritized: bool) -> ResponseHeaders {
 fn response_header_marks_prioritization_used() {
     let marked = gateway_headers(&headers(true));
     assert_eq!(
-        marked.get("x-litellm-request-prioritization-used").map(|v| v.as_bytes()),
+        marked
+            .get("x-litellm-request-prioritization-used")
+            .map(|v| v.as_bytes()),
         Some(b"true".as_slice())
     );
     assert!(

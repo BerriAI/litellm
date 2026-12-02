@@ -36,7 +36,12 @@ fn is_alive(pid: u32) -> bool {
 }
 
 fn lock_pid(text: &str) -> Option<u32> {
-    text.lines().next()?.strip_prefix("pid=")?.trim().parse().ok()
+    text.lines()
+        .next()?
+        .strip_prefix("pid=")?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Takes the lock by creating the file exclusively, so two terminals cannot both run `up`.
@@ -59,7 +64,9 @@ fn take_lock(ctx: &Ctx) -> Result<(), CliError> {
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let holder = std::fs::read_to_string(&path).ok().and_then(|t| lock_pid(&t));
+            let holder = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| lock_pid(&t));
             match holder {
                 Some(pid) if is_alive(pid) => Err(CliError::usage(format!(
                     "`litellm up` is already running (pid {pid})"

@@ -230,7 +230,10 @@ fn cli_depends_only_on_util_and_client() {
     for dep in cli["dependencies"].as_array().unwrap() {
         let name = dep["name"].as_str().unwrap();
         if name.starts_with("litellm-") {
-            assert!(["litellm-util", "litellm-client"].contains(&name), "litellm-cli depends on {name}");
+            assert!(
+                ["litellm-util", "litellm-client"].contains(&name),
+                "litellm-cli depends on {name}"
+            );
         }
     }
 }

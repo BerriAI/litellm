@@ -170,7 +170,15 @@ fn a_request_without_tags_takes_default_deployments_else_everything() {
     assert_eq!(select(&group(), &req, &TagCfg::default()).unwrap(), vec![3]);
     let plain = vec![deployment(&["gold"]), deployment(&["silver"])];
     assert_eq!(
-        select(&plain, &req, &TagCfg { router_enabled: true, ..TagCfg::default() }).unwrap(),
+        select(
+            &plain,
+            &req,
+            &TagCfg {
+                router_enabled: true,
+                ..TagCfg::default()
+            }
+        )
+        .unwrap(),
         vec![0, 1]
     );
 }

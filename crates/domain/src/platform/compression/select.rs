@@ -353,7 +353,9 @@ pub fn content_type(text: &str) -> &'static str {
     let lines: Vec<&str> = sample.split('\n').collect();
     let indented = lines
         .iter()
-        .filter(|line| (line.starts_with("    ") || line.starts_with('\t')) && !line.trim().is_empty())
+        .filter(|line| {
+            (line.starts_with("    ") || line.starts_with('\t')) && !line.trim().is_empty()
+        })
         .count();
     if keywords >= 3 || (lines.len() > 5 && indented as f64 > lines.len() as f64 * 0.3) {
         "code"

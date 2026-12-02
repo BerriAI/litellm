@@ -116,12 +116,14 @@ fn failure(error: &AgentError) -> Response {
         AgentError::Budget(failure) => {
             fail(&AppError::Admission(failure.clone()), ErrorProtocol::OpenAi)
         }
-        AgentError::SearchUnavailable | AgentError::KekRotating | AgentError::Unavailable => refusal(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            "agents_unavailable",
-            "the agent listing is unavailable",
-        ),
+        AgentError::SearchUnavailable | AgentError::KekRotating | AgentError::Unavailable => {
+            refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "agents_unavailable",
+                "the agent listing is unavailable",
+            )
+        }
         AgentError::NotFound
         | AgentError::Forbidden
         | AgentError::Invalid(_)

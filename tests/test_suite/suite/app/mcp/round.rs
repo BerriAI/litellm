@@ -18,9 +18,9 @@ use litellm_app::mcp::round::{
     AccessDenied, BridgeMcp, PipelineRoundModel, ToolLoopEntry, ToolLoopReply, ToolLoopService,
     ToolWire,
 };
+use litellm_domain::ids::RequestId;
 use litellm_domain::mcp::permission::TriState;
 use litellm_domain::mcp::session::RouteScope;
-use litellm_domain::ids::RequestId;
 use litellm_infra_postgres::ids::to_uuid;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -267,7 +267,10 @@ fn loop_body(stream: bool) -> Value {
     body
 }
 
-fn service(rig: &Rig, mcp: &Arc<ScriptedMcp>) -> Arc<ToolLoopService<crate::app::inference::rig::Api>> {
+fn service(
+    rig: &Rig,
+    mcp: &Arc<ScriptedMcp>,
+) -> Arc<ToolLoopService<crate::app::inference::rig::Api>> {
     Arc::new(ToolLoopService::new(
         rig.services(),
         Arc::clone(mcp) as Arc<dyn BridgeMcp>,
@@ -320,7 +323,10 @@ async fn gateway_credentials_and_cookies_are_consumed_and_never_forwardable_to_t
         assert!(matches!(reply, ToolLoopReply::Complete(_)));
         let (headers, consumed) = mcp.seen.lock().unwrap().take().unwrap();
         for name in ["authorization", "x-litellm-api-key", "cookie"] {
-            assert!(!headers.contains_key(name), "{name} must not be forwardable");
+            assert!(
+                !headers.contains_key(name),
+                "{name} must not be forwardable"
+            );
             assert!(
                 consumed.contains(&http::HeaderName::from_static(name)),
                 "{name} must be consumed"
@@ -443,9 +449,16 @@ impl litellm_ports::guardrail::GuardrailDriver for BlockMarker {
             litellm_domain::guardrails::failure::DriverFailure,
         >,
     > {
-        use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Blocked, Verdict};
+        use litellm_domain::guardrails::verdict::{
+            BlockPresentation, BlockStatus, Blocked, Verdict,
+        };
         Box::pin(async move {
-            if cx.input.texts.iter().any(|text| text.text.contains("BLOCKME")) {
+            if cx
+                .input
+                .texts
+                .iter()
+                .any(|text| text.text.contains("BLOCKME"))
+            {
                 return Ok(Verdict::Block(Blocked {
                     guardrail: "loop_probe".to_owned(),
                     reason: "refused".to_owned(),
@@ -501,7 +514,10 @@ pub(crate) async fn guard_key(rig: &mut Rig) {
                 .unwrap(),
             Arc::new(litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider::new()),
         ),
-        (Arc::new(litellm_app::guardrails::binder::NoModelCalls), None),
+        (
+            Arc::new(litellm_app::guardrails::binder::NoModelCalls),
+            None,
+        ),
     );
 }
 
@@ -530,8 +546,16 @@ async fn a_block_guardrail_on_a_later_round_refuses_that_round_and_keeps_earlier
             "{error:?}"
         );
         drained(&rig).await;
-        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1, "round 1 reached no model");
-        assert_eq!(parts_of(&rig, request_id).await, [0], "round 0 stays settled");
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "round 1 reached no model"
+        );
+        assert_eq!(
+            parts_of(&rig, request_id).await,
+            [0],
+            "round 0 stays settled"
+        );
         rig.close().await;
     })
     .await;

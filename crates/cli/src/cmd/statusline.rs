@@ -45,7 +45,9 @@ fn text_of(cached: &Cached) -> String {
 pub fn safe_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn cache_file(ctx: &Ctx, session: &str) -> PathBuf {
@@ -92,11 +94,19 @@ async fn fetch(ctx: &Ctx, session: &str, agent: Agent) -> Option<Cached> {
 pub async fn run(ctx: &Ctx, args: &StatuslineArgs) -> Result<(), crate::exit::CliError> {
     let mut input = String::new();
     // A bad stdin only means a degraded line.
-    if std::io::stdin().take(MAX_STDIN).read_to_string(&mut input).is_err() {
+    if std::io::stdin()
+        .take(MAX_STDIN)
+        .read_to_string(&mut input)
+        .is_err()
+    {
         println!("{DEGRADED}");
         return Ok(());
     }
-    let agent = if args.codex_hook { Agent::Codex } else { Agent::Claude };
+    let agent = if args.codex_hook {
+        Agent::Codex
+    } else {
+        Agent::Claude
+    };
     let Some(session) = session_of(&input) else {
         println!("{DEGRADED}");
         return Ok(());

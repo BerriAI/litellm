@@ -79,7 +79,9 @@ async fn team_callback_without_the_scoped_callbacks_license_is_refused() {
         site.entitlement
             .0
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let (status, body) = site.create_in(TEAM_A, team_scope(&site), "unlicensed").await;
+        let (status, body) = site
+            .create_in(TEAM_A, team_scope(&site), "unlicensed")
+            .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["error"]["code"], "license_required");
         let (_, listed) = site.get(TEAM_A, "/admin/v1/integrations").await;
@@ -142,9 +144,7 @@ async fn team_logging_off_is_a_team_policy_its_org_admin_sets_and_other_orgs_can
         let (_, body) = site.get(ORG_A, &target).await;
         assert!(body["policy"].is_null(), "a refused write stores nothing");
 
-        let (status, _, body) = site
-            .call(Some(ORG_A), "PUT", &target, Some(off), &[])
-            .await;
+        let (status, _, body) = site.call(Some(ORG_A), "PUT", &target, Some(off), &[]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, body) = site.get(ORG_A, &target).await;
         assert_eq!(status, StatusCode::OK, "{body}");

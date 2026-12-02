@@ -550,7 +550,11 @@ impl DeploymentParams {
                 Ok(())
             }
         })?;
-        if self.budget.as_ref().is_some_and(|budget| !budget.is_valid()) {
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|budget| !budget.is_valid())
+        {
             return Err(PolicyError::RoutingBudget);
         }
         if let Some(pattern) = self

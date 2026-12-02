@@ -14,17 +14,13 @@ use litellm_domain::ids::{
     ApiKeyId, CatalogVersionId, DeploymentId, EventId, ModelGroupId, OperationId, OrgId, RequestId,
     TeamId,
 };
-use litellm_domain::integrations::{
-    DeliveryError, EventBody, EventKind, IntegrationEvent,
-};
+use litellm_domain::integrations::{DeliveryError, EventBody, EventKind, IntegrationEvent};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
-use litellm_ports::smart_rollups::{
-    RollupStoreError, RollupTurn, SmartRollupStore, TurnOutcome,
-};
+use litellm_ports::smart_rollups::{RollupStoreError, RollupTurn, SmartRollupStore, TurnOutcome};
 use rust_decimal::Decimal;
 use ulid::Ulid;
 
@@ -139,13 +135,20 @@ fn a_settled_user_turn_carries_its_served_group_tokens_and_cache_facts() {
 fn a_router_sub_call_an_unsettled_event_and_a_blank_session_are_handled_apart() {
     let mut sub_call = usage_event();
     sub_call.origin = UsageOrigin::RouterClassifier;
-    assert!(turn_of(&sub_call).is_none(), "a classifier call is not a turn");
+    assert!(
+        turn_of(&sub_call).is_none(),
+        "a classifier call is not a turn"
+    );
     let mut resolved = usage_event();
     resolved.status = UsageEventStatus::Resolved;
     assert!(turn_of(&resolved).is_none(), "only a settled event counts");
     let mut blank = usage_event();
     blank.session_id = Some("  ".to_owned());
-    assert_eq!(turn_of(&blank).unwrap().session, None, "no session: daily rollup only");
+    assert_eq!(
+        turn_of(&blank).unwrap().session,
+        None,
+        "no session: daily rollup only"
+    );
 }
 
 #[tokio::test]
@@ -165,5 +168,8 @@ async fn the_consumer_folds_user_turns_only_and_retries_a_store_failure() {
         ..Recording::default()
     });
     let error = failing.handle(&[wrapped(usage_event())]).await.unwrap_err();
-    assert!(matches!(error, DeliveryError::Retryable { .. }), "{error:?}");
+    assert!(
+        matches!(error, DeliveryError::Retryable { .. }),
+        "{error:?}"
+    );
 }

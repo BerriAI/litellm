@@ -11,14 +11,13 @@ use litellm_domain::ids::ModelGroupId;
 use litellm_domain::router::FallbackPolicy;
 use litellm_domain::router::Timeouts;
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_domain::router::budget_window::{BudgetPeriod, RoutingBudget};
 use litellm_domain::router::affinity::AffinityMode;
+use litellm_domain::router::budget_window::{BudgetPeriod, RoutingBudget};
 use litellm_domain::router::continuity::ContinuityPolicy;
 use litellm_domain::router::policy::{
     AffinityPolicy, ClientCredentials, ClientCredentialsMode, CooldownPolicy, DeploymentParams,
-    DeploymentTagRouting,
-    Endpoint, FailedJobBilling, Hedge, K8sEndpoint, K8sScheme, PodSelection, PolicyError,
-    PromptTemplate, RoleAffixes, RoutingPolicy, TimeoutPolicy, UnsupportedPolicy,
+    DeploymentTagRouting, Endpoint, FailedJobBilling, Hedge, K8sEndpoint, K8sScheme, PodSelection,
+    PolicyError, PromptTemplate, RoleAffixes, RoutingPolicy, TimeoutPolicy, UnsupportedPolicy,
     validate_deployment_tags, validate_upstream_model,
 };
 use litellm_domain::router::retry::RetryPolicy;

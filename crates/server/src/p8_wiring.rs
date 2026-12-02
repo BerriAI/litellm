@@ -21,7 +21,6 @@ use litellm_app::alerting::{
     StateAlertSweeper, TrackingDetector, UserSpendDetector,
 };
 use litellm_app::config::SnapshotHandle;
-use litellm_app::router::smart::rollup::SmartRollupConsumer;
 use litellm_app::guardrails::admin::{
     AdminServices as GuardrailAdminServices, GuardrailAdmin, GuardrailWriteGate,
 };
@@ -48,6 +47,7 @@ use litellm_app::integrations::{
 use litellm_app::jobs::{DynJob, Job, Schedule};
 use litellm_app::license::{RuntimeDecision, RuntimeGate};
 use litellm_app::policy::{PolicyResolver, SnapshotPolicySource};
+use litellm_app::router::smart::rollup::SmartRollupConsumer;
 use litellm_app::secrets::CredentialService;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::ids::InstanceId;
@@ -64,7 +64,6 @@ use litellm_infra_integrations_core::schema::ManifestSchemas;
 use litellm_infra_integrations_core::{DriverDeps, EgressConfig, EgressFactory};
 use litellm_infra_postgres::alerting::PgAlerts;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
-use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_infra_postgres::event_log::{PgEventLog, PgEventLogRetention};
 use litellm_infra_postgres::export_runs::PgExports;
 use litellm_infra_postgres::guardrail_lists::{
@@ -76,6 +75,7 @@ use litellm_infra_postgres::integrations::{
 };
 use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_infra_postgres::pools::PgPools;
+use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_infra_postgres::spend_alerts::PgSpendAlerts;
 use litellm_infra_redis::{
     KeySpace, RedisAlertWindows, RedisClient, RedisRoutePins, RedisSidecarClaims,
@@ -510,7 +510,9 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         )),
         default_timeout: cfg.guardrails.default_timeout,
     }));
-    let smart_rollup = Arc::new(SmartRollupConsumer::new(PgSmartRollupStore::new(parts.pools)));
+    let smart_rollup = Arc::new(SmartRollupConsumer::new(PgSmartRollupStore::new(
+        parts.pools,
+    )));
     let worker = Arc::new(DeliveryWorker::new(
         PgEventLog::new(parts.pools, Arc::clone(&clock))
             .with_retention(cfg.integrations.event_log_retention),

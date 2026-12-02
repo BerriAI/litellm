@@ -112,8 +112,10 @@ impl AdaptiveStore for PgAdaptiveStore {
         .map_err(db)?
         .into_iter()
         .map(|row| {
-            let request_type: RequestType =
-                row.request_type.parse().map_err(|_| corrupt("request_type"))?;
+            let request_type: RequestType = row
+                .request_type
+                .parse()
+                .map_err(|_| corrupt("request_type"))?;
             Ok(StoredCell {
                 request_type,
                 model: row.model,

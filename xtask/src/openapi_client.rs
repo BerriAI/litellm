@@ -24,7 +24,9 @@ fn plain(text: &str, what: &str) -> Result<(), XtaskError> {
     if text.bytes().all(|b| b.is_ascii_graphic()) && !text.contains(['"', '\\']) {
         Ok(())
     } else {
-        Err(generation_error(format!("{what} `{text}` is not plain ASCII")))
+        Err(generation_error(format!(
+            "{what} `{text}` is not plain ASCII"
+        )))
     }
 }
 
@@ -47,13 +49,13 @@ pub fn render(spec: &serde_json::Value) -> Result<String, XtaskError> {
             let id = operation
                 .get("operationId")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    generation_error(format!("{method} {path} has no operationId"))
-                })?;
+                .ok_or_else(|| generation_error(format!("{method} {path} has no operationId")))?;
             plain(path, "path")?;
             plain(id, "operationId")?;
             if !ids.insert(id.to_owned()) {
-                return Err(generation_error(format!("operationId `{id}` is used twice")));
+                return Err(generation_error(format!(
+                    "operationId `{id}` is used twice"
+                )));
             }
             rows.insert((path.clone(), method.to_ascii_uppercase(), id.to_owned()));
         }

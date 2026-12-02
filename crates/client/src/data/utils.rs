@@ -63,7 +63,10 @@ impl UtilsClient<'_> {
             .await
     }
 
-    pub async fn transform_request(&self, request: &TransformRequest) -> Result<Value, ClientError> {
+    pub async fn transform_request(
+        &self,
+        request: &TransformRequest,
+    ) -> Result<Value, ClientError> {
         self.post("/v1/utils/transform_request", request).await
     }
 }

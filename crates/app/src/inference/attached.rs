@@ -852,7 +852,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 &f.controls,
                 (
                     &*f.guardrails,
-                    f.internal.as_ref().is_none_or(|call| call.run_gateway_plugins),
+                    f.internal
+                        .as_ref()
+                        .is_none_or(|call| call.run_gateway_plugins),
                 ),
             )
             .await?;

@@ -42,7 +42,6 @@ pub mod limits;
 pub mod lockout;
 pub mod me;
 pub mod model_hub;
-pub mod public_catalog;
 pub mod models;
 pub mod passthrough;
 pub mod plugins;
@@ -50,6 +49,7 @@ pub mod pricing;
 pub mod provider_budgets;
 pub mod provider_connections;
 pub mod provider_specs;
+pub mod public_catalog;
 pub mod request_logs;
 pub mod routing;
 pub mod scope;
@@ -68,9 +68,9 @@ pub mod types {
     pub use litellm_ports::config::Grantee;
     pub use litellm_ports::tenancy::{
         AccessGroupMember, AccessGroupRow, BulkFailure, CascadeEffects, CascadeMode,
-        EndUserAdminRow, GrantFilter, GrantRow, LimitSource, LimitTarget, MemberRow, MemberSet, NewGrant,
-        NewMembership, NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, OrgRow, ProjectPatch,
-        ProjectRow, ServiceAccountPatch, ServiceAccountRow, TagCleanup, TagRow, TeamDetail,
-        TeamPatch, TeamRow, TemplateRow, TenancyError, UserFilter, UserPatch, UserRow,
+        EndUserAdminRow, GrantFilter, GrantRow, LimitSource, LimitTarget, MemberRow, MemberSet,
+        NewGrant, NewMembership, NewServiceAccount, NewTag, NewTeam, NewUser, OrgPatch, OrgRow,
+        ProjectPatch, ProjectRow, ServiceAccountPatch, ServiceAccountRow, TagCleanup, TagRow,
+        TeamDetail, TeamPatch, TeamRow, TemplateRow, TenancyError, UserFilter, UserPatch, UserRow,
     };
 }

@@ -18,14 +18,25 @@ const CREDENTIALS: &str = "/admin/v1/credentials";
 #[derive(Debug, Subcommand)]
 pub enum ModelsCommand {
     List,
-    Get { id: String },
+    Get {
+        id: String,
+    },
     /// Create a deployment from a JSON document (a file, or `-` for standard input).
-    Add { from: String },
+    Add {
+        from: String,
+    },
     /// Change a deployment from a JSON document; sends the version you read as If-Match.
-    Update { id: String, from: String },
-    Delete { id: String },
+    Update {
+        id: String,
+        from: String,
+    },
+    Delete {
+        id: String,
+    },
     /// Load model groups, credentials and deployments from a seed file.
-    Import { seed: PathBuf },
+    Import {
+        seed: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -45,7 +56,12 @@ pub async fn run_models(ctx: &Ctx, command: ModelsCommand) -> Result<(), CliErro
             let body = read_json_source(&from)?;
             let (created, _) = client
                 .admin()
-                .send(Method::POST, DEPLOYMENTS, Some(&body), &write_opts_with_key())
+                .send(
+                    Method::POST,
+                    DEPLOYMENTS,
+                    Some(&body),
+                    &write_opts_with_key(),
+                )
                 .await?;
             ctx.print(&created)
         }
@@ -159,7 +175,10 @@ pub fn parse_seed(text: &str) -> Result<Seed, CliError> {
             .and_then(|span| text.get(..span.start))
             .map_or(0, |head| head.matches('\n').count())
             + 1;
-        CliError::usage(format!("invalid seed file (line {line}): {}", error.message()))
+        CliError::usage(format!(
+            "invalid seed file (line {line}): {}",
+            error.message()
+        ))
     })
 }
 
@@ -212,7 +231,9 @@ async fn import(ctx: &Ctx, client: &Client, file: &std::path::Path) -> Result<()
         });
         if let Some(name) = &deployment.credential {
             let id = credential_ids.get(name).ok_or_else(|| {
-                CliError::usage(format!("a deployment names the unknown credential `{name}`"))
+                CliError::usage(format!(
+                    "a deployment names the unknown credential `{name}`"
+                ))
             })?;
             body["credential_id"] = json!(id);
         }
@@ -222,7 +243,12 @@ async fn import(ctx: &Ctx, client: &Client, file: &std::path::Path) -> Result<()
             let path = encode_path(&["admin", "v1", "deployments", &id, "disable"]);
             client
                 .admin()
-                .send(Method::POST, &path, Some(&json!({})), &WriteOptions::default())
+                .send(
+                    Method::POST,
+                    &path,
+                    Some(&json!({})),
+                    &WriteOptions::default(),
+                )
                 .await?;
         }
     }

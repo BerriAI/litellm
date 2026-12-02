@@ -602,9 +602,11 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
                 .into_iter()
                 .map(|id| GuardrailId::new(from_uuid(id)))
                 .collect(),
-            allowed_agents: r
-                .allowed_agents
-                .map(|ids| ids.into_iter().map(|id| AgentId::new(from_uuid(id))).collect()),
+            allowed_agents: r.allowed_agents.map(|ids| {
+                ids.into_iter()
+                    .map(|id| AgentId::new(from_uuid(id)))
+                    .collect()
+            }),
         })
     }
 

@@ -33,6 +33,7 @@ use litellm_app::guardrails::mcp_hooks::GuardrailMcpHooks;
 use litellm_app::identity::api_auth::ProviderSecrets;
 use litellm_app::identity::sessions::LogoutHook;
 use litellm_app::inference::models::ModelListing;
+use litellm_app::jobs::DynJob;
 use litellm_app::mcp::authz::{ManagementMode, McpAuthorizer, McpAuthzConfig};
 use litellm_app::mcp::call::ToolCallPipeline;
 use litellm_app::mcp::catalog::{CatalogConfig, CatalogService};
@@ -51,18 +52,17 @@ use litellm_app::mcp::features::{
     SessionCleanup, SessionFlows, SessionNotices, SessionServices, SubscriptionManager, ToolSearch,
     UpstreamOps,
 };
-use litellm_app::mcp::round::{BridgeMcp, McpBridge};
+use litellm_app::mcp::jobs::{
+    McpDiscoveryRetry, McpHealthCheck, McpServerSource, OauthRecordCleanup, OpenApiSpecRefresh,
+};
 use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::openapi_specs::OpenApiSpecService;
 use litellm_app::mcp::public_registry::PublicRegistryService;
+use litellm_app::mcp::round::{BridgeMcp, McpBridge};
 use litellm_app::mcp::sandbox_instances::SandboxInstanceService;
 use litellm_app::mcp::semantic_filter::{CatalogToolSource, Late, McpToolSource};
 use litellm_app::mcp::server_credentials::{
     CredentialServerSecrets, ServerCredentialResolver, SignerJwks,
-};
-use litellm_app::jobs::DynJob;
-use litellm_app::mcp::jobs::{
-    McpDiscoveryRetry, McpHealthCheck, McpServerSource, OauthRecordCleanup, OpenApiSpecRefresh,
 };
 use litellm_app::mcp::server_ops::{
     ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig, ServerOpsFlows,
@@ -1181,35 +1181,35 @@ pub(crate) async fn admin(
     })
     .await?;
     let router = mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
-            .merge(draft_router)
-            .merge(mcp_server_ops::rest_test_router(auth(), server_ops, edge()))
-            .merge(mcp_server_ops::specs_router(auth(), specs, edge()))
-            .merge(mcp_me::router(auth(), credential_admin, edge()))
-            .merge(mcp_me::catalog_router(
-                auth(),
-                Arc::new(EmbeddedCatalogs),
-                edge(),
-            ))
-            .merge(oauth)
-            .merge(mcp_stdio::specs_router(
-                auth(),
-                Arc::new(StdioSpecService::new(
-                    PgStdioSpecRepo::new(pools),
-                    UlidGen,
-                    cfg.sandbox_client.spec_limits(),
-                )),
-                edge(),
-            ))
-            .merge(mcp_stdio::instances_router(
-                auth(),
-                Arc::new(SandboxInstanceService::new(
-                    SandboxInstancesView::new(pools),
-                    OptionalRunner(stdio_runner(cfg, pools, resolver).await?),
-                    PgAuditSink::new(pools),
-                    UlidGen,
-                )),
-                edge(),
-            ));
+        .merge(draft_router)
+        .merge(mcp_server_ops::rest_test_router(auth(), server_ops, edge()))
+        .merge(mcp_server_ops::specs_router(auth(), specs, edge()))
+        .merge(mcp_me::router(auth(), credential_admin, edge()))
+        .merge(mcp_me::catalog_router(
+            auth(),
+            Arc::new(EmbeddedCatalogs),
+            edge(),
+        ))
+        .merge(oauth)
+        .merge(mcp_stdio::specs_router(
+            auth(),
+            Arc::new(StdioSpecService::new(
+                PgStdioSpecRepo::new(pools),
+                UlidGen,
+                cfg.sandbox_client.spec_limits(),
+            )),
+            edge(),
+        ))
+        .merge(mcp_stdio::instances_router(
+            auth(),
+            Arc::new(SandboxInstanceService::new(
+                SandboxInstancesView::new(pools),
+                OptionalRunner(stdio_runner(cfg, pools, resolver).await?),
+                PgAuditSink::new(pools),
+                UlidGen,
+            )),
+            edge(),
+        ));
     Ok(McpAdmin { router, jobs })
 }
 

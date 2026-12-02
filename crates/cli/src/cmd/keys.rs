@@ -23,7 +23,9 @@ pub enum KeysCommand {
         #[arg(long)]
         mine: bool,
     },
-    Get { id: String },
+    Get {
+        id: String,
+    },
     /// Create a key. The plaintext is printed once, here.
     Create {
         #[arg(long)]
@@ -45,12 +47,22 @@ pub enum KeysCommand {
         allowed_models: Option<Vec<String>>,
     },
     /// Issue a new secret for a key. The plaintext is printed once, here.
-    Rotate { id: String },
-    Revoke { id: String },
-    Block { id: String },
-    Unblock { id: String },
+    Rotate {
+        id: String,
+    },
+    Revoke {
+        id: String,
+    },
+    Block {
+        id: String,
+    },
+    Unblock {
+        id: String,
+    },
     /// Create keys from a CSV or JSON file; rerunning the same file creates nothing twice.
-    Import { file: PathBuf },
+    Import {
+        file: PathBuf,
+    },
 }
 
 pub async fn run(ctx: &Ctx, command: KeysCommand) -> Result<(), CliError> {
@@ -186,7 +198,9 @@ pub fn create_body(team: &str, name: &str, scopes: &[String], models: &[String])
 /// The rows of an import file: a JSON array of objects, or CSV with a header line (`scopes` and
 /// `allowed_models` cells are `;` separated).
 pub fn parse_rows(file: &std::path::Path, text: &str) -> Result<Vec<Map<String, Value>>, CliError> {
-    let is_json = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let is_json = file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     if is_json {
         let value: Value = serde_json::from_str(text)
             .map_err(|e| CliError::usage(format!("the import file is not valid JSON ({e})")))?;
@@ -215,7 +229,11 @@ pub fn parse_rows(file: &std::path::Path, text: &str) -> Result<Vec<Map<String, 
             for (column, cell) in header.iter().zip(line.split(',')) {
                 let cell = cell.trim();
                 let value = if matches!(*column, "scopes" | "allowed_models") {
-                    json!(cell.split(';').filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                    json!(
+                        cell.split(';')
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    )
                 } else {
                     json!(cell)
                 };
@@ -273,7 +291,12 @@ async fn import_row(
     let list = |name: &str| -> Vec<String> {
         row.get(name)
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let name = field("name").ok_or_else(|| ClientError::Decode {

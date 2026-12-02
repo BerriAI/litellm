@@ -5,7 +5,12 @@ use super::fixture::{TlsServer, self_signed};
 
 async fn get(client: &litellm_client::Client) -> Result<Value, ClientError> {
     client
-        .request_json(http::Method::GET, "/", None::<&()>, &WriteOptions::default())
+        .request_json(
+            http::Method::GET,
+            "/",
+            None::<&()>,
+            &WriteOptions::default(),
+        )
         .await
 }
 
@@ -15,14 +20,20 @@ async fn get(client: &litellm_client::Client) -> Result<Value, ClientError> {
 async fn invalid_certificate_fails_regardless_of_env_and_options() {
     let server = TlsServer::start().await;
     let default = ClientBuilder::new(server.url()).build().unwrap();
-    assert!(matches!(get(&default).await, Err(ClientError::Transport(_))));
+    assert!(matches!(
+        get(&default).await,
+        Err(ClientError::Transport(_))
+    ));
 
     let unrelated = self_signed().cert.pem();
     let with_other_ca = ClientBuilder::new(server.url())
         .ca_bundle_pem(unrelated.into_bytes())
         .build()
         .unwrap();
-    assert!(matches!(get(&with_other_ca).await, Err(ClientError::Transport(_))));
+    assert!(matches!(
+        get(&with_other_ca).await,
+        Err(ClientError::Transport(_))
+    ));
 }
 
 #[tokio::test]

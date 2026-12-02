@@ -1156,7 +1156,10 @@ fn session_terminate_org_admin_is_confined_to_own_org() {
     );
     for reach in [
         Some(OwnerReach::AlsoOtherOrgs),
-        Some(OwnerReach::NotInOrg), Some(OwnerReach::Platform), None] {
+        Some(OwnerReach::NotInOrg),
+        Some(OwnerReach::Platform),
+        None,
+    ] {
         assert_eq!(with(reach), vec![Who::PlatformAdmin], "{reach:?}");
     }
     assert_eq!(roles_at(term, At::OtherOrg), vec![Who::PlatformAdmin]);

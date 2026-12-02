@@ -8,11 +8,11 @@ use jiff::Timestamp;
 use litellm_domain::ids::{
     ApiKeyId, EventId, ModelGroupId, OrgId, RouterProfileId, TeamId, UserId,
 };
+use litellm_domain::smart_routing::adaptive::bandit::{COLD_START_MASS, SAMPLE_CAP};
+use litellm_domain::smart_routing::adaptive::request_type::RequestType;
 use litellm_domain::smart_routing::decision::{Cause, RoutingDecision};
 use litellm_domain::smart_routing::profile::RouterKind;
 use litellm_domain::smart_routing::rollup::cache_facts;
-use litellm_domain::smart_routing::adaptive::bandit::{COLD_START_MASS, SAMPLE_CAP};
-use litellm_domain::smart_routing::adaptive::request_type::RequestType;
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
 use litellm_infra_postgres::ids::{to_uuid, ts_to_micros};
@@ -20,9 +20,7 @@ use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_ports::adaptive::{AdaptiveStore, CellDelta};
-use litellm_ports::autorouter_baseline::{
-    AutorouterBaselineStore, NewObservation, RecordOutcome,
-};
+use litellm_ports::autorouter_baseline::{AutorouterBaselineStore, NewObservation, RecordOutcome};
 use litellm_ports::smart_insight::{RollupPrincipal, SmartInsightRepo};
 use litellm_ports::smart_rollups::{RollupTurn, SmartRollupStore, TurnOutcome};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -183,7 +181,10 @@ async fn session_rollups_are_read_only_under_their_own_principal() {
     assert_eq!(own.turns, 3);
     assert_eq!(own.last_model, "strong");
     let other = repo
-        .session(RollupPrincipal::Key(ApiKeyId::new(Ulid::new())), "session-1")
+        .session(
+            RollupPrincipal::Key(ApiKeyId::new(Ulid::new())),
+            "session-1",
+        )
         .await
         .unwrap();
     assert!(other.is_none(), "another key sees nothing");
@@ -198,7 +199,13 @@ async fn session_rollups_are_read_only_under_their_own_principal() {
     h.close().await;
 }
 
-fn observation(h: &Harness, group: ModelGroupId, scope: &str, request: Ulid, at: i64) -> NewObservation {
+fn observation(
+    h: &Harness,
+    group: ModelGroupId,
+    scope: &str,
+    request: Ulid,
+    at: i64,
+) -> NewObservation {
     NewObservation {
         request_id: request,
         scope: scope.to_owned(),
@@ -244,10 +251,13 @@ async fn baseline_observations_raise_the_revision_once_per_request_and_purge_by_
     assert_eq!(stored[0].request_id, first, "oldest first");
     assert_eq!(stored[0].data, "digest-and-counts");
 
-    sqlx::query!("UPDATE autorouter_baseline_comparisons SET retired = true WHERE scope = $1", scope)
-        .execute(&h.pool)
-        .await
-        .unwrap();
+    sqlx::query!(
+        "UPDATE autorouter_baseline_comparisons SET retired = true WHERE scope = $1",
+        scope
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
     let late = observation(&h, group, scope, Ulid::new(), 3_000);
     assert_eq!(
         store.record_observation(&late).await.unwrap(),
@@ -259,7 +269,10 @@ async fn baseline_observations_raise_the_revision_once_per_request_and_purge_by_
         .await
         .unwrap();
     assert_eq!(purged.observations, 1);
-    assert_eq!(purged.comparisons, 0, "an observation is left, the comparison stays");
+    assert_eq!(
+        purged.comparisons, 0,
+        "an observation is left, the comparison stays"
+    );
     h.close().await;
 }
 
@@ -348,8 +361,12 @@ async fn a_routed_turn_folds_into_the_session_and_daily_rollups_once() {
     .unwrap();
     let store = PgSmartRollupStore::new(&h.pools);
 
-    let (first, mut turn_one) = routed_turn(&h, router, served, 1_700_000_000, "0.25", "0.75").await;
-    assert_eq!(store.apply_turn(&turn_one).await.unwrap(), TurnOutcome::Applied);
+    let (first, mut turn_one) =
+        routed_turn(&h, router, served, 1_700_000_000, "0.25", "0.75").await;
+    assert_eq!(
+        store.apply_turn(&turn_one).await.unwrap(),
+        TurnOutcome::Applied
+    );
     assert_eq!(
         store.apply_turn(&turn_one).await.unwrap(),
         TurnOutcome::Duplicate,
@@ -358,7 +375,10 @@ async fn a_routed_turn_folds_into_the_session_and_daily_rollups_once() {
     let user = turn_one.user;
     let (second, mut turn_two) = routed_turn(&h, router, served, 1_700_000_060, "0.5", "1.5").await;
     turn_two.user = user;
-    assert_eq!(store.apply_turn(&turn_two).await.unwrap(), TurnOutcome::Applied);
+    assert_eq!(
+        store.apply_turn(&turn_two).await.unwrap(),
+        TurnOutcome::Applied
+    );
     turn_one.event_id = EventId::new(Ulid::new());
     assert_eq!(
         store.apply_turn(&turn_one).await.unwrap(),

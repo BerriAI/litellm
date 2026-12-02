@@ -34,7 +34,8 @@ pub fn run(ctx: &Ctx, command: ConfigCommand) -> Result<(), CliError> {
             Ok(())
         }
         ConfigCommand::Unset { key } => {
-            ctx.config.update(&ctx.profile_name, |p| p.set(&key, None))?;
+            ctx.config
+                .update(&ctx.profile_name, |p| p.set(&key, None))?;
             Ok(())
         }
     }

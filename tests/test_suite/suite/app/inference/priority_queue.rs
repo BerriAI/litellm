@@ -52,7 +52,8 @@ async fn both_class_admission_and_priority_queue_apply_in_that_order() {
         let group = rig
             .group("queued", ModelGroupKind::Exact, cooling_for(900))
             .await;
-        rig.deployment(group, STUB, closed_base(), PRICED_MODEL).await;
+        rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+            .await;
         rig.publish().await;
 
         // A rate limit from the only deployment cools it down.
@@ -104,7 +105,8 @@ async fn the_user_agent_regex_rule_matches_with_no_request_log() {
         let group = rig
             .group("agents", ModelGroupKind::Exact, GroupPolicy::default())
             .await;
-        rig.deployment(group, STUB, closed_base(), PRICED_MODEL).await;
+        rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+            .await;
         let by_agent = DeploymentParams {
             tag_routing: litellm_domain::router::policy::DeploymentTagRouting {
                 tag_regex: vec!["curl/.*".to_owned()],

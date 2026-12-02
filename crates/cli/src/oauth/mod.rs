@@ -112,7 +112,12 @@ pub fn aggregate_resource(discovery: &CliAuthDiscovery) -> String {
 /// Reads the login contract; it must offer `S256` and be a version this CLI knows.
 pub async fn discover(client: &Client) -> Result<CliAuthDiscovery, AuthError> {
     let found: CliAuthDiscovery = client
-        .request_json(Method::GET, CONTRACT_PATH, None::<&()>, &WriteOptions::default())
+        .request_json(
+            Method::GET,
+            CONTRACT_PATH,
+            None::<&()>,
+            &WriteOptions::default(),
+        )
         .await?;
     check_discovery(&found)?;
     Ok(found)
@@ -130,7 +135,9 @@ pub fn check_discovery(found: &CliAuthDiscovery) -> Result<(), AuthError> {
         .iter()
         .any(|m| m == "S256")
     {
-        return Err(AuthError::Contract("the gateway does not offer S256".into()));
+        return Err(AuthError::Contract(
+            "the gateway does not offer S256".into(),
+        ));
     }
     Ok(())
 }
@@ -138,8 +145,8 @@ pub fn check_discovery(found: &CliAuthDiscovery) -> Result<(), AuthError> {
 /// The path (and query) of an endpoint URL the gateway named. An endpoint on another origin is
 /// refused: tokens and codes go only to the gateway the user pointed the CLI at.
 pub fn endpoint_path(base: &Url, endpoint: &str) -> Result<String, AuthError> {
-    let url = Url::parse(endpoint)
-        .map_err(|_| AuthError::Contract("an endpoint is not a url".into()))?;
+    let url =
+        Url::parse(endpoint).map_err(|_| AuthError::Contract("an endpoint is not a url".into()))?;
     if url.origin() != base.origin() {
         return Err(AuthError::Contract(
             "an endpoint is on another origin than the gateway".into(),
@@ -164,12 +171,21 @@ async fn register(client: &Client, redirect_uri: &str, device: bool) -> Result<S
         "token_endpoint_auth_method": "none",
     });
     let registered: Registered = client
-        .request_json(Method::POST, REGISTER_PATH, Some(&body), &WriteOptions::default())
+        .request_json(
+            Method::POST,
+            REGISTER_PATH,
+            Some(&body),
+            &WriteOptions::default(),
+        )
         .await?;
     Ok(registered.client_id)
 }
 
-fn credentials(client_id: String, reply: TokenReply, previous_subject: Option<String>) -> StoredCredentials {
+fn credentials(
+    client_id: String,
+    reply: TokenReply,
+    previous_subject: Option<String>,
+) -> StoredCredentials {
     StoredCredentials {
         client_id,
         access_token: SecretValue::new(reply.access_token),
@@ -238,14 +254,20 @@ async fn respond(socket: &mut tokio::net::TcpStream, status: &str, text: &str) {
     if socket.write_all(reply.as_bytes()).await.is_ok() {
         // The peer may already be gone; nothing else depends on the shutdown.
         if let Err(error) = socket.shutdown().await {
-            eprintln!("note: closing the callback connection failed: {}", error.kind());
+            eprintln!(
+                "note: closing the callback connection failed: {}",
+                error.kind()
+            );
         }
     }
 }
 
 /// Waits for the one callback. A request to another path is answered 404 and ignored (a browser
 /// asks for `/favicon.ico`); a wrong state ends the login. The listener closes on return.
-async fn await_callback(listener: TcpListener, state: &SecretValue) -> Result<SecretValue, AuthError> {
+async fn await_callback(
+    listener: TcpListener,
+    state: &SecretValue,
+) -> Result<SecretValue, AuthError> {
     for _ in 0..MAX_CALLBACK_REQUESTS {
         let (mut socket, _) = listener
             .accept()
@@ -254,7 +276,12 @@ async fn await_callback(listener: TcpListener, state: &SecretValue) -> Result<Se
         let head = read_head(&mut socket).await?;
         match parse_callback(&head, state) {
             Ok(code) => {
-                respond(&mut socket, "200 OK", "Login finished. You can close this tab.").await;
+                respond(
+                    &mut socket,
+                    "200 OK",
+                    "Login finished. You can close this tab.",
+                )
+                .await;
                 return Ok(code);
             }
             Err(AuthError::UnexpectedPath) => {

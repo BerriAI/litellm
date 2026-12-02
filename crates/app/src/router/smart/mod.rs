@@ -2,9 +2,9 @@
 
 pub mod adaptive;
 pub mod admin;
+pub mod embeddings_job;
 pub mod insight;
 pub mod rollup;
-pub mod embeddings_job;
 pub mod semantic;
 
 use std::time::Duration;

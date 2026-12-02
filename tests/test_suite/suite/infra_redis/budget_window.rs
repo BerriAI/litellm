@@ -49,8 +49,15 @@ async fn window_counters_are_isolated_per_provider_budget_scope() {
     c.add(&global, Decimal::new(7, 0), ttl).await.unwrap();
     c.add(&org_a, Decimal::new(2, 0), ttl).await.unwrap();
     assert_eq!(
-        c.read_many(&[global, org_a, org_b, next_window]).await.unwrap(),
-        vec![Decimal::new(7, 0), Decimal::new(2, 0), Decimal::ZERO, Decimal::ZERO]
+        c.read_many(&[global, org_a, org_b, next_window])
+            .await
+            .unwrap(),
+        vec![
+            Decimal::new(7, 0),
+            Decimal::new(2, 0),
+            Decimal::ZERO,
+            Decimal::ZERO
+        ]
     );
 }
 
@@ -59,13 +66,21 @@ async fn a_counter_expires_with_its_window_and_a_zero_addition_stores_nothing() 
     let t = TestRedis::new("bw_ttl").unwrap();
     let c = counters(&t).await;
     let k = key(BudgetKind::Deployment, "dep", 9);
-    c.add(&k, Decimal::new(1, 0), Duration::from_millis(150)).await.unwrap();
-    c.add(&key(BudgetKind::Deployment, "zero", 9), Decimal::ZERO, Duration::from_secs(60))
+    c.add(&k, Decimal::new(1, 0), Duration::from_millis(150))
         .await
         .unwrap();
+    c.add(
+        &key(BudgetKind::Deployment, "zero", 9),
+        Decimal::ZERO,
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(
-        c.read_many(&[k, key(BudgetKind::Deployment, "zero", 9)]).await.unwrap(),
+        c.read_many(&[k, key(BudgetKind::Deployment, "zero", 9)])
+            .await
+            .unwrap(),
         vec![Decimal::ZERO, Decimal::ZERO]
     );
 }

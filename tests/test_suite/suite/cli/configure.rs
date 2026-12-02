@@ -45,12 +45,28 @@ fn json_merge_touches_only_declared_keys_and_preserves_order() {
     assert!(position("zeta") < position("theme"));
     assert!(position("theme") < position("env"));
     assert!(position("env") < position("alpha"));
-    let url = read_key(Path::new(FILE), &text, &["env", "ANTHROPIC_BASE_URL"]).unwrap().unwrap();
+    let url = read_key(Path::new(FILE), &text, &["env", "ANTHROPIC_BASE_URL"])
+        .unwrap()
+        .unwrap();
     assert_eq!(url, "https://gw.example.test");
-    assert_eq!(read_key(Path::new(FILE), &text, &["env", "KEEP"]).unwrap().unwrap(), "yes");
-    assert_eq!(read_key(Path::new(FILE), &text, &["alpha"]).unwrap().unwrap(), serde_json::json!([1, 2]));
+    assert_eq!(
+        read_key(Path::new(FILE), &text, &["env", "KEEP"])
+            .unwrap()
+            .unwrap(),
+        "yes"
+    );
+    assert_eq!(
+        read_key(Path::new(FILE), &text, &["alpha"])
+            .unwrap()
+            .unwrap(),
+        serde_json::json!([1, 2])
+    );
     assert_eq!(touched.len(), 2);
-    assert!(read_key(Path::new(FILE), &text, &["statusLine"]).unwrap().is_none());
+    assert!(
+        read_key(Path::new(FILE), &text, &["statusLine"])
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -66,16 +82,34 @@ fn undo_record_holds_no_secret_and_unconfigure_restores_the_old_token() {
     let (text, touched) = merge(Path::new(FILE), &existing, None, &patch(true)).unwrap();
     let rec = record(touched);
     let serialized = serde_json::to_string(&rec).unwrap();
-    assert!(!serialized.contains(OLD_TOKEN) && !serialized.contains(NEW_TOKEN), "{serialized}");
+    assert!(
+        !serialized.contains(OLD_TOKEN) && !serialized.contains(NEW_TOKEN),
+        "{serialized}"
+    );
     let (restored, kept) = unmerge(Path::new(FILE), &text, &rec, &existing).unwrap();
     assert!(kept.is_empty());
     assert_eq!(
-        read_key(Path::new(FILE), &restored, &["env", "ANTHROPIC_AUTH_TOKEN"]).unwrap().unwrap(),
+        read_key(Path::new(FILE), &restored, &["env", "ANTHROPIC_AUTH_TOKEN"])
+            .unwrap()
+            .unwrap(),
         OLD_TOKEN
     );
-    assert!(read_key(Path::new(FILE), &restored, &["env", "ANTHROPIC_BASE_URL"]).unwrap().is_none());
-    assert!(read_key(Path::new(FILE), &restored, &["statusLine"]).unwrap().is_none());
-    assert_eq!(read_key(Path::new(FILE), &restored, &["mine"]).unwrap().unwrap(), true);
+    assert!(
+        read_key(Path::new(FILE), &restored, &["env", "ANTHROPIC_BASE_URL"])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        read_key(Path::new(FILE), &restored, &["statusLine"])
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        read_key(Path::new(FILE), &restored, &["mine"])
+            .unwrap()
+            .unwrap(),
+        true
+    );
 }
 
 #[test]
@@ -88,12 +122,16 @@ fn unconfigure_keeps_user_edits_made_after_and_restores_the_rest() {
     let (restored, kept) = unmerge(Path::new(FILE), &edited, &rec, existing).unwrap();
     assert_eq!(kept, ["env.ANTHROPIC_BASE_URL"]);
     assert_eq!(
-        read_key(Path::new(FILE), &restored, &["env", "ANTHROPIC_BASE_URL"]).unwrap().unwrap(),
+        read_key(Path::new(FILE), &restored, &["env", "ANTHROPIC_BASE_URL"])
+            .unwrap()
+            .unwrap(),
         "https://mine.example.test"
     );
     // The status line goes back to what it was.
     assert_eq!(
-        read_key(Path::new(FILE), &restored, &["statusLine", "command"]).unwrap().unwrap(),
+        read_key(Path::new(FILE), &restored, &["statusLine", "command"])
+            .unwrap()
+            .unwrap(),
         "old-line"
     );
 }
@@ -103,12 +141,15 @@ fn reconfigure_is_idempotent_and_keeps_the_original_values() {
     let existing = r#"{"env": {"ANTHROPIC_BASE_URL": "https://original.example.test"}}"#;
     let (first, touched) = merge(Path::new(FILE), existing, None, &patch(false)).unwrap();
     let rec = record(touched);
-    let (second, touched_again) = merge(Path::new(FILE), &first, Some(&rec), &patch(false)).unwrap();
+    let (second, touched_again) =
+        merge(Path::new(FILE), &first, Some(&rec), &patch(false)).unwrap();
     assert_eq!(first, second);
     let rec_again = record(touched_again);
     let (restored, _) = unmerge(Path::new(FILE), &second, &rec_again, existing).unwrap();
     assert_eq!(
-        read_key(Path::new(FILE), &restored, &["env", "ANTHROPIC_BASE_URL"]).unwrap().unwrap(),
+        read_key(Path::new(FILE), &restored, &["env", "ANTHROPIC_BASE_URL"])
+            .unwrap()
+            .unwrap(),
         "https://original.example.test"
     );
 }
@@ -120,7 +161,10 @@ fn backup_keeps_mode_and_older_backups_are_trimmed() {
     std::fs::write(&file, "{}").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
     let first = backup(&file, 100).unwrap().unwrap();
-    assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o640);
+    assert_eq!(
+        std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
     for stamp in 101..110 {
         backup(&file, stamp).unwrap();
     }
@@ -134,7 +178,8 @@ fn backup_keeps_mode_and_older_backups_are_trimmed() {
     assert!(backup(&dir.join("absent.json"), 1).unwrap().is_none());
 }
 
-const CODEX_EXISTING: &str = "# my codex settings\nmodel = \"o3\"\n\n[model_providers.other]\nname = \"Other\" # keep me\n";
+const CODEX_EXISTING: &str =
+    "# my codex settings\nmodel = \"o3\"\n\n[model_providers.other]\nname = \"Other\" # keep me\n";
 
 fn codex_patch() -> CodexPatch {
     CodexPatch {
@@ -150,7 +195,10 @@ fn toml_edit_preserves_comments_and_unrelated_tables() {
     assert!(text.contains("name = \"Other\" # keep me"));
     assert!(text.contains("model_provider = \"litellm\""));
     assert!(text.contains("[model_providers.litellm]"));
-    assert!(!text.contains("sk-"), "no key is written to the Codex config");
+    assert!(
+        !text.contains("sk-"),
+        "no key is written to the Codex config"
+    );
     let rec = record(touched);
     let (restored, kept) = unedit(&text, &rec).unwrap();
     assert!(kept.is_empty());

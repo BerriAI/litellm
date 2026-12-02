@@ -9,7 +9,10 @@ pub const SDK_REPLACEMENTS: &[(&str, &[&str])] = &[
     ("completion", &[]),
     (
         "acount_tokens",
-        &["POST /v1/messages/count_tokens", "POST /v1/utils/token_counter"],
+        &[
+            "POST /v1/messages/count_tokens",
+            "POST /v1/utils/token_counter",
+        ],
     ),
     (
         "encode",

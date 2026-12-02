@@ -70,19 +70,22 @@ pub struct Session {
 
 impl Session {
     pub fn push(&mut self, role: &str, content: &str) {
-        self.messages.push(json!({"role": role, "content": content}));
+        self.messages
+            .push(json!({"role": role, "content": content}));
     }
 
     /// Writes the messages (mode 0600: they are a conversation).
     pub fn save(&self, path: &Path) -> Result<(), CliError> {
-        let text = serde_json::to_vec_pretty(&json!({"model": self.model, "messages": self.messages}))
-            .map_err(|e| CliError::other(e.to_string()))?;
+        let text =
+            serde_json::to_vec_pretty(&json!({"model": self.model, "messages": self.messages}))
+                .map_err(|e| CliError::other(e.to_string()))?;
         Ok(write_private(path, &text)?)
     }
 
     pub fn load(path: &Path) -> Result<Session, CliError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| CliError::usage(format!("cannot read {}: {}", path.display(), e.kind())))?;
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            CliError::usage(format!("cannot read {}: {}", path.display(), e.kind()))
+        })?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|_| CliError::usage("the session file is not valid JSON"))?;
         let messages = value
@@ -183,7 +186,11 @@ fn read_line(editor: &mut DefaultEditor) -> Result<Option<String>, CliError> {
     }
 }
 
-async fn default_model(ctx: &Ctx, client: &litellm_client::Client, chosen: Option<String>) -> Result<String, CliError> {
+async fn default_model(
+    ctx: &Ctx,
+    client: &litellm_client::Client,
+    chosen: Option<String>,
+) -> Result<String, CliError> {
     if let Some(model) = chosen.or_else(|| ctx.profile.default_model.clone()) {
         return Ok(model);
     }
@@ -204,8 +211,12 @@ pub async fn run(ctx: &Ctx, args: ChatArgs) -> Result<(), CliError> {
         model: default_model(ctx, &client, args.model).await?,
         messages: Vec::new(),
     };
-    let mut editor = DefaultEditor::new().map_err(|e| CliError::other(format!("no line editor: {e}")))?;
-    eprintln!("Chatting with {}. Commands: /model, /save <file>, /load <file>, /history, /clear, /exit.", session.model);
+    let mut editor =
+        DefaultEditor::new().map_err(|e| CliError::other(format!("no line editor: {e}")))?;
+    eprintln!(
+        "Chatting with {}. Commands: /model, /save <file>, /load <file>, /history, /clear, /exit.",
+        session.model
+    );
     while let Some(line) = read_line(&mut editor)? {
         match parse_input(&line) {
             Input::Empty => {}

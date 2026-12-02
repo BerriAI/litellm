@@ -2618,7 +2618,7 @@ async fn a_run_whose_recorded_price_version_cannot_be_loaded_refuses_the_next_ph
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn a_finished_run_whose_recorded_price_version_cannot_be_loaded_settles_nothing_and_stays_open()
-{
+ {
     bounded(async {
         let r = runs_world("settle_version_lost", hard("100"), None).await;
         let owner = r.w.owner().await;

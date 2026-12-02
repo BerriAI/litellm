@@ -18,11 +18,11 @@ use http::{HeaderValue, StatusCode, header};
 use litellm_app::auth::{Credentials, Principal};
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::platform::claude_code_marketplace::{ClaudeCodePlugin, MarketplaceReader};
 use litellm_app::platform::claude_code_marketplace::{
     KeySource, MarketplaceError, MarketplaceFlows,
 };
 use litellm_domain::platform::marketplace::marketplace_entry;
-use litellm_app::platform::claude_code_marketplace::{ClaudeCodePlugin, MarketplaceReader};
 use litellm_util::secret::SecretValue;
 use serde::Serialize;
 use serde_json::Value;

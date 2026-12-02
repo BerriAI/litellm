@@ -114,11 +114,20 @@ fn schema_spec() -> serde_json::Value {
 #[test]
 fn generated_types_need_only_serde_and_ignore_unknown_fields() {
     let text = ::xtask::openapi_client::render_types(&schema_spec()).unwrap();
-    assert!(text.contains("pub struct Thing") && text.contains("pub struct Child"), "{text}");
+    assert!(
+        text.contains("pub struct Thing") && text.contains("pub struct Child"),
+        "{text}"
+    );
     for forbidden in ["regress", "chrono", "uuid::", "deny_unknown_fields"] {
-        assert!(!text.contains(forbidden), "generated types mention `{forbidden}`");
+        assert!(
+            !text.contains(forbidden),
+            "generated types mention `{forbidden}`"
+        );
     }
-    assert_eq!(text, ::xtask::openapi_client::render_types(&schema_spec()).unwrap());
+    assert_eq!(
+        text,
+        ::xtask::openapi_client::render_types(&schema_spec()).unwrap()
+    );
 }
 
 #[test]
@@ -129,6 +138,9 @@ fn check_covers_the_types_file_too() {
     let types = root.join(::xtask::openapi_client::TYPES_FILE);
     std::fs::write(&types, "// edited by hand\n").unwrap();
     let error = run(&root, None, true).unwrap_err().to_string();
-    assert!(error.contains(::xtask::openapi_client::TYPES_FILE), "{error}");
+    assert!(
+        error.contains(::xtask::openapi_client::TYPES_FILE),
+        "{error}"
+    );
     assert!(!error.contains(OPS_FILE), "{error}");
 }

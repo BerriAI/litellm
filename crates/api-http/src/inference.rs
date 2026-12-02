@@ -29,7 +29,6 @@ use litellm_app::agents::{AGENT_MODEL_PREFIX, AgentCalls, AgentChatRequest, Agen
 use litellm_app::auth::{AuthError, Principal};
 use litellm_app::error::AppError;
 use litellm_app::guardrails::resolver::policy_header_values;
-use litellm_app::mcp::round::{ToolLoopEntry, ToolLoopReply, ToolWire};
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::count_tokens::{CountTokens, Counted};
 use litellm_app::inference::models::ModelListing;
@@ -39,6 +38,7 @@ use litellm_app::inference::{
     EmbeddingsEndpoint, GenerateContentEndpoint, Inbound, MessagesEndpoint, PipelineServices,
     ResponseBody, ResponseHeaders, ResponsesEndpoint,
 };
+use litellm_app::mcp::round::{ToolLoopEntry, ToolLoopReply, ToolWire};
 use litellm_app::ops::edge::{EventLogGate, EventLogVerdict, SharedStatus};
 use litellm_domain::identity::network::{
     HARNESS_CHAT, HARNESS_COMPLETIONS, HARNESS_COUNT_TOKENS, HARNESS_EMBEDDINGS, HARNESS_MESSAGES,
@@ -1476,7 +1476,11 @@ pub fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
         );
     }
     if source.prioritized {
-        set(&mut headers, "x-litellm-request-prioritization-used", "true");
+        set(
+            &mut headers,
+            "x-litellm-request-prioritization-used",
+            "true",
+        );
     }
     if let Some((applied, sources)) = policy_header_values(&source.policies) {
         set(&mut headers, "x-litellm-applied-policies", &applied);

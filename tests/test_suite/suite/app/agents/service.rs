@@ -2170,10 +2170,19 @@ async fn a_stale_kek_while_sealing_agent_secrets_is_kek_rotating_and_stores_noth
             .static_headers
             .insert("x-token".to_owned(), CANARY.to_owned());
         let refused = repo
-            .create(&audit_entry(), AgentId::new(Ulid::new()), &with_secret, None, None)
+            .create(
+                &audit_entry(),
+                AgentId::new(Ulid::new()),
+                &with_secret,
+                None,
+                None,
+            )
             .await
             .map(|_| ());
-        assert_eq!(refused, Err(litellm_ports::platform::AgentRepoError::KekRotating));
+        assert_eq!(
+            refused,
+            Err(litellm_ports::platform::AgentRepoError::KekRotating)
+        );
         let stored = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM agents"#)
             .fetch_one(&env.pool)
             .await

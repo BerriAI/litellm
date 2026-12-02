@@ -3,8 +3,6 @@
 //! PostgreSQL adapters: schema verification, identifier and timestamp conversions.
 
 pub mod adaptive;
-pub mod smart_insight;
-pub mod smart_rollups;
 pub mod admin_audit;
 pub mod admin_grants;
 pub mod admin_keys;
@@ -21,8 +19,8 @@ pub mod agents;
 pub mod alerting;
 pub mod async_jobs;
 pub mod audit;
-pub mod autorouter_baseline;
 pub mod auth;
+pub mod autorouter_baseline;
 pub mod beta_headers;
 pub mod billing;
 pub mod billing_ops;
@@ -95,6 +93,8 @@ pub mod search_tools;
 pub mod seed;
 pub mod settings;
 pub mod skills;
+pub mod smart_insight;
+pub mod smart_rollups;
 pub mod snapshot;
 pub mod spec_attestations;
 pub mod spend_admin;
@@ -104,6 +104,6 @@ pub mod subscription_accounts;
 pub mod system_admin;
 pub mod team_deks;
 pub mod tenancy;
-pub mod ui_plugins;
 pub mod traces;
+pub mod ui_plugins;
 pub mod workflows;

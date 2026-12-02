@@ -93,8 +93,10 @@ fn failing_path<T: DeserializeOwned>(source: &[u8]) -> String {
 }
 
 fn is_idempotent(method: &Method, opts: &WriteOptions) -> bool {
-    matches!(*method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE)
-        || (*method == Method::POST && opts.idempotency_key.is_some())
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+    ) || (*method == Method::POST && opts.idempotency_key.is_some())
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -137,10 +139,7 @@ fn parse_api_error(status: StatusCode, request_id: Option<String>, body: &[u8]) 
     let error = value.get("error");
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
     let (code, message) = match error {
-        Some(Value::String(code)) => (
-            Some(code.clone()),
-            text(value.get("error_description")),
-        ),
+        Some(Value::String(code)) => (Some(code.clone()), text(value.get("error_description"))),
         Some(object) => (
             text(object.get("code")).or_else(|| text(object.get("type"))),
             text(object.get("message")),

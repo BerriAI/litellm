@@ -19,19 +19,49 @@ fn start(period: &str, now: &str) -> Timestamp {
 #[test]
 fn rolling_window_is_calendar_aware_and_resets_at_expiry() {
     // A day window starts at midnight UTC and the next window starts at the next midnight.
-    assert_eq!(start("1d", "2026-03-10T15:30:00Z"), at("2026-03-10T00:00:00Z"));
-    assert_eq!(start("1d", "2026-03-10T23:59:59Z"), at("2026-03-10T00:00:00Z"));
-    assert_eq!(start("1d", "2026-03-11T00:00:00Z"), at("2026-03-11T00:00:00Z"));
+    assert_eq!(
+        start("1d", "2026-03-10T15:30:00Z"),
+        at("2026-03-10T00:00:00Z")
+    );
+    assert_eq!(
+        start("1d", "2026-03-10T23:59:59Z"),
+        at("2026-03-10T00:00:00Z")
+    );
+    assert_eq!(
+        start("1d", "2026-03-11T00:00:00Z"),
+        at("2026-03-11T00:00:00Z")
+    );
     // An hour, a minute and a second window align to their own unit.
-    assert_eq!(start("1h", "2026-03-10T15:30:00Z"), at("2026-03-10T15:00:00Z"));
-    assert_eq!(start("5m", "2026-03-10T15:33:10Z"), at("2026-03-10T15:30:00Z"));
-    assert_eq!(start("30s", "2026-03-10T15:33:10Z"), at("2026-03-10T15:33:00Z"));
+    assert_eq!(
+        start("1h", "2026-03-10T15:30:00Z"),
+        at("2026-03-10T15:00:00Z")
+    );
+    assert_eq!(
+        start("5m", "2026-03-10T15:33:10Z"),
+        at("2026-03-10T15:30:00Z")
+    );
+    assert_eq!(
+        start("30s", "2026-03-10T15:33:10Z"),
+        at("2026-03-10T15:33:00Z")
+    );
     // A month window follows the calendar, whatever the month's length.
-    assert_eq!(start("1mo", "2026-02-28T23:59:59Z"), at("2026-02-01T00:00:00Z"));
-    assert_eq!(start("1mo", "2026-03-01T00:00:00Z"), at("2026-03-01T00:00:00Z"));
-    assert_eq!(start("1mo", "2026-12-31T12:00:00Z"), at("2026-12-01T00:00:00Z"));
+    assert_eq!(
+        start("1mo", "2026-02-28T23:59:59Z"),
+        at("2026-02-01T00:00:00Z")
+    );
+    assert_eq!(
+        start("1mo", "2026-03-01T00:00:00Z"),
+        at("2026-03-01T00:00:00Z")
+    );
+    assert_eq!(
+        start("1mo", "2026-12-31T12:00:00Z"),
+        at("2026-12-01T00:00:00Z")
+    );
     // `3mo` windows begin in January, April, July and October counted from 1970.
-    assert_eq!(start("3mo", "2026-05-20T00:00:00Z"), at("2026-04-01T00:00:00Z"));
+    assert_eq!(
+        start("3mo", "2026-05-20T00:00:00Z"),
+        at("2026-04-01T00:00:00Z")
+    );
 }
 
 #[test]
@@ -53,7 +83,17 @@ fn periods_parse_and_print_in_the_stored_form() {
     for text in ["1s", "15m", "2h", "30d", "1mo", "12mo"] {
         assert_eq!(BudgetPeriod::from_str(text).unwrap().to_string(), text);
     }
-    for text in ["", "0d", "d", "1w", "-1d", "1.5h", "1 d", "mo", "99999999999d"] {
+    for text in [
+        "",
+        "0d",
+        "d",
+        "1w",
+        "-1d",
+        "1.5h",
+        "1 d",
+        "mo",
+        "99999999999d",
+    ] {
         assert_eq!(
             BudgetPeriod::from_str(text),
             Err(PeriodError::Invalid),

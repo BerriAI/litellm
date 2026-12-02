@@ -85,7 +85,8 @@ fn assert_secret_variables_are_sensitive_or_references(text: &str) {
         let sensitive_name = ["password", "token", "api_key", "secret_value"]
             .iter()
             .any(|word| name.contains(word));
-        let is_reference = name.ends_with("_arn") || name.ends_with("_id") || name.ends_with("_name");
+        let is_reference =
+            name.ends_with("_arn") || name.ends_with("_id") || name.ends_with("_name");
         if sensitive_name && !is_reference {
             let block = variable_block(text, name);
             assert!(
@@ -125,7 +126,10 @@ fn upper_bound(block: &str, variable: &str) -> u64 {
 #[test]
 fn aws_has_no_migration_task_and_has_db_init_task() {
     let text = tf_text(AWS).to_lowercase();
-    assert!(!text.contains("migrat"), "the aws module mentions a migration");
+    assert!(
+        !text.contains("migrat"),
+        "the aws module mentions a migration"
+    );
     assert!(text.contains("aws_ecs_task_definition\" \"db_init\""));
     assert!(text.contains("command = [\"db\", \"init\""));
 }
@@ -147,7 +151,10 @@ fn aws_deploys_a_single_server_image_variable() {
         );
     }
     let block = variable_block(&text, "image");
-    assert!(block.contains("@sha256:"), "image is not required to be a digest");
+    assert!(
+        block.contains("@sha256:"),
+        "image is not required to be a digest"
+    );
     assert!(block.contains("validation"));
 }
 
@@ -176,7 +183,10 @@ fn aws_rejects_stop_timeout_above_ecs_limit() {
         "postgres_close_timeout_seconds",
         "drain_timeout_seconds",
     ] {
-        assert!(block.contains(name), "the stop timeout check ignores {name}");
+        assert!(
+            block.contains(name),
+            "the stop timeout check ignores {name}"
+        );
     }
     let limit = upper_bound(&block, "stop_timeout_seconds");
     let readme = read_text(&format!("{AWS}/README.md"));
@@ -201,7 +211,10 @@ fn aws_grants_pg_monitor_documentation_exists() {
 #[test]
 fn gcp_has_no_migration_task() {
     let text = tf_text(GCP).to_lowercase();
-    assert!(!text.contains("migrat"), "the gcp module mentions a migration");
+    assert!(
+        !text.contains("migrat"),
+        "the gcp module mentions a migration"
+    );
 }
 
 #[test]
@@ -221,7 +234,10 @@ fn gcp_deploys_a_single_server_image_variable() {
                 .is_some_and(|name| name.starts_with("image"))
         })
         .count();
-    assert_eq!(image_variables, 2, "more than one server image is configurable");
+    assert_eq!(
+        image_variables, 2,
+        "more than one server image is configurable"
+    );
 }
 
 #[test]

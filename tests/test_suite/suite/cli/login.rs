@@ -77,7 +77,10 @@ fn discovery_without_s256_is_refused() {
 #[test]
 fn device_flow_handles_pending_slow_down_expired_and_denied() {
     let five = Duration::from_secs(5);
-    assert_eq!(next_step("authorization_pending", five), PollStep::Wait(five));
+    assert_eq!(
+        next_step("authorization_pending", five),
+        PollStep::Wait(five)
+    );
     assert_eq!(
         next_step("slow_down", five),
         PollStep::Wait(Duration::from_secs(10))
@@ -112,7 +115,11 @@ fn gateway_discovery(origin: &str) -> CliAuthDiscovery {
 // played by an HTTP client that follows the redirect_uri of the authorization URL.
 async fn login_with_browser(
     state_override: Option<&str>,
-) -> (Result<StoredCredentials, AuthError>, Vec<String>, Option<String>) {
+) -> (
+    Result<StoredCredentials, AuthError>,
+    Vec<String>,
+    Option<String>,
+) {
     let script = Script::start(|seen| match seen.target.as_str() {
         "/register" => Reply::json(201, r#"{"client_id":"cid-1"}"#),
         "/token" => Reply::json(
@@ -257,7 +264,10 @@ async fn authorization_code_login_requests_the_aggregate_resource_and_admin_scop
     let authorize = Url::parse(&authorize_url.unwrap()).unwrap();
     let pairs: std::collections::BTreeMap<_, _> = authorize.query_pairs().into_owned().collect();
     let resource = pairs["resource"].clone();
-    assert!(resource.ends_with("/mcp") && !resource.contains("//mcp"), "{resource}");
+    assert!(
+        resource.ends_with("/mcp") && !resource.contains("//mcp"),
+        "{resource}"
+    );
     assert_eq!(pairs["scope"], "admin:read admin:write");
     let exchange = bodies
         .iter()
@@ -281,15 +291,23 @@ async fn device_login_requests_the_aggregate_resource_and_admin_scopes() {
     let base = script.url();
     let origin = base.as_str().trim_end_matches('/').to_owned();
     let found = gateway_discovery(&origin);
-    login_device(&script.client(), &base, &found, &|_| {}).await.unwrap();
+    login_device(&script.client(), &base, &found, &|_| {})
+        .await
+        .unwrap();
     let start = script
         .seen()
         .into_iter()
         .find(|s| s.target == "/oauth/device_authorization")
         .unwrap();
     let body = String::from_utf8(start.body).unwrap();
-    assert_eq!(form_value(&body, "resource").unwrap(), aggregate_resource(&found));
-    assert_eq!(form_value(&body, "scope").unwrap(), "admin:read admin:write");
+    assert_eq!(
+        form_value(&body, "resource").unwrap(),
+        aggregate_resource(&found)
+    );
+    assert_eq!(
+        form_value(&body, "scope").unwrap(),
+        "admin:read admin:write"
+    );
 }
 
 #[test]

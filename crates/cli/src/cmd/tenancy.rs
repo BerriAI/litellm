@@ -10,18 +10,29 @@ use crate::exit::CliError;
 #[derive(Debug, Subcommand)]
 pub enum ResourceCommand {
     List,
-    Get { id: String },
+    Get {
+        id: String,
+    },
     /// Create from a JSON document (a file, or `-` for standard input).
-    Create { from: String },
+    Create {
+        from: String,
+    },
     /// Change from a JSON document; sends the version you read as If-Match.
-    Update { id: String, from: String },
-    Delete { id: String },
+    Update {
+        id: String,
+        from: String,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum CredentialsCommand {
     List,
-    Get { id: String },
+    Get {
+        id: String,
+    },
     /// Create a provider credential. The JSON document with the secret payload comes from a
     /// file (`--from-file`) or standard input (`--from-stdin`), never from an argument.
     Create {
@@ -30,7 +41,9 @@ pub enum CredentialsCommand {
         #[arg(long)]
         from_stdin: bool,
     },
-    Delete { id: String },
+    Delete {
+        id: String,
+    },
 }
 
 fn collection(resource: &str) -> String {

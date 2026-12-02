@@ -88,7 +88,11 @@ impl AdaptiveAccumulator {
     }
 
     pub fn counters(&self) -> InstanceCounters {
-        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner).len();
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
         InstanceCounters {
             pending: u64::try_from(pending).unwrap_or(u64::MAX),
             flushed: self.flushed.load(Ordering::Relaxed),
@@ -137,7 +141,9 @@ impl<S: AdaptiveStore> AdaptiveFlusher<S> {
                 }
             }
             Err(error) => {
-                self.accumulator.failed_flushes.fetch_add(1, Ordering::Relaxed);
+                self.accumulator
+                    .failed_flushes
+                    .fetch_add(1, Ordering::Relaxed);
                 tracing::error!(event = "adaptive_router_flush_failed", %error);
                 self.accumulator.restore(batch);
             }

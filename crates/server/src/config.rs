@@ -18,8 +18,8 @@ use jiff::SignedDuration;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{BodyLimitExemption, InboundConfig};
 use litellm_api_http::session::CookieConfig;
-use litellm_app::admin::system::SecretBackendTarget;
 use litellm_app::admin::keys::{CLI_LOGIN_DEFAULT_TTL, CLI_LOGIN_MAX_TTL};
+use litellm_app::admin::system::SecretBackendTarget;
 use litellm_app::admission::backlog::BacklogConfig;
 use litellm_app::agents::AgentCallConfig;
 use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
@@ -5599,13 +5599,21 @@ impl RouterSection {
             self.queue_member_ttl_seconds,
             MAX_QUEUE_TTL_SECONDS,
         )?;
-        within("router.queue_poll_ms", self.queue_poll_ms, MAX_QUEUE_POLL_MS)?;
+        within(
+            "router.queue_poll_ms",
+            self.queue_poll_ms,
+            MAX_QUEUE_POLL_MS,
+        )?;
         within(
             "router.budget_window_refresh_ms",
             self.budget_window_refresh_ms,
             MAX_BUDGET_REFRESH_MS,
         )?;
-        if self.tag_routing_prefix.as_deref().is_some_and(str::is_empty) {
+        if self
+            .tag_routing_prefix
+            .as_deref()
+            .is_some_and(str::is_empty)
+        {
             return Err(invalid("router.tag_routing_prefix", "must not be empty"));
         }
         Ok(())

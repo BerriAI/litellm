@@ -69,10 +69,10 @@ use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
-use litellm_app::platform::skills::SkillEdge;
 use litellm_app::platform::beta_headers::{
     BetaHeaderLimits, BetaHeadersRefreshJob, summary_of as beta_headers_summary,
 };
+use litellm_app::platform::skills::SkillEdge;
 use litellm_app::providers::aliases::{AliasTable, AliasedSource, CapabilitySwitches};
 use litellm_app::providers::attestation::{ProviderSpecReview, ServedSpecs};
 use litellm_app::resources::BindingSealer;
@@ -81,13 +81,10 @@ use litellm_app::responses::background::BackgroundRegistry;
 use litellm_app::responses::{ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
 use litellm_app::router::budget_window::BudgetWindows;
-use litellm_app::router::smart::adaptive::{AdaptiveAccumulator, AdaptiveFlusher, FLUSH_PERIOD};
-use litellm_app::router::queue::QueueRuntime;
-use litellm_infra_postgres::adaptive::PgAdaptiveStore;
-use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
-use litellm_infra_redis::{RedisBudgetWindow, RedisPriorityQueue};
 use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
 use litellm_app::router::health::HealthView;
+use litellm_app::router::queue::QueueRuntime;
+use litellm_app::router::smart::adaptive::{AdaptiveAccumulator, AdaptiveFlusher, FLUSH_PERIOD};
 use litellm_app::sandbox::HarnessReaper;
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
@@ -111,6 +108,7 @@ use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
 use litellm_infra_http::{Egress, HttpClients, SystemResolver};
 use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
+use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_models::PgModelAdminRepo;
 use litellm_infra_postgres::agents::PgAgentRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
@@ -130,19 +128,20 @@ use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
-use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
+use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::{PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::prompts::PgPromptRepo;
+use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
+use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate, Resource, ResourceState};
 use litellm_infra_postgres::schema::{
     InitError, InitOutcome, SCHEMA_SHA256, SchemaError, init_empty, verify_schema,
 };
-use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate, Resource, ResourceState};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::seed::PgSeedRepo;
@@ -159,9 +158,10 @@ use litellm_infra_providers_google::GoogleNativeDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
-    KeySpace, RedisClient, RedisEmbeddingIndex, RedisEventWake, RedisHealthStore,
-    RedisLimiter, RedisMode, RedisOauthTokens, RedisSessionSummaries, RedisStatus,
+    KeySpace, RedisClient, RedisEmbeddingIndex, RedisEventWake, RedisHealthStore, RedisLimiter,
+    RedisMode, RedisOauthTokens, RedisSessionSummaries, RedisStatus,
 };
+use litellm_infra_redis::{RedisBudgetWindow, RedisPriorityQueue};
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
@@ -177,7 +177,6 @@ use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
 use litellm_ports::admin::ModelAdminRepo;
 use litellm_ports::alerting::{DbFailureClass, OpsAlertWriter};
-use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_ports::billing_import::BillingImportRepo;
 use litellm_ports::blob::SealFailure;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
@@ -197,6 +196,7 @@ use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::session::SocketDialer;
 use litellm_ports::spec_attestation::SpecAttestationRepo;
 use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_ports::tenancy::{CascadeMode, TenancyRepo};
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
@@ -220,10 +220,10 @@ use crate::mcp_gateway;
 use crate::mcp_wiring;
 use crate::models_wiring;
 use crate::ops_wiring::{self, OpsParts};
-use crate::pricing_wiring;
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::p9_wiring;
+use crate::pricing_wiring;
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
 use litellm_infra_providers_compat::appended::AppendedSpecs;
@@ -1150,17 +1150,20 @@ async fn start(
             life.mcp_drain = Some(mcp.drain);
             // The chat route serves requests that name MCP tools of this gateway with the model and
             // tool loop; its round limit is `[mcp] bridge_max_rounds`.
-            inference.edge.tool_loop.set(Arc::new(litellm_app::mcp::round::ToolLoopService::new(
-                Arc::clone(&inference.services),
-                mcp.bridge,
-                cfg.server
-                    .public_base_url()
-                    .map(|url| url.to_string())
-                    .unwrap_or_default(),
-                litellm_app::mcp::bridge::LoopConfig {
-                    max_rounds: cfg.mcp.bridge_max_rounds,
-                },
-            )));
+            inference
+                .edge
+                .tool_loop
+                .set(Arc::new(litellm_app::mcp::round::ToolLoopService::new(
+                    Arc::clone(&inference.services),
+                    mcp.bridge,
+                    cfg.server
+                        .public_base_url()
+                        .map(|url| url.to_string())
+                        .unwrap_or_default(),
+                    litellm_app::mcp::bridge::LoopConfig {
+                        max_rounds: cfg.mcp.bridge_max_rounds,
+                    },
+                )));
             inference.mcp = Some(mcp.router);
             tracing::info!(
                 recovery_hooks = recovery_hooks_registered,
@@ -1724,7 +1727,10 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         snapshot.clone(),
         Arc::clone(&clock),
     );
-    budget_windows.spawn_sync(PgProviderBudgetRepo::new(pools), cfg.router.budget_refresh());
+    budget_windows.spawn_sync(
+        PgProviderBudgetRepo::new(pools),
+        cfg.router.budget_refresh(),
+    );
     let router = Arc::new(
         CallRouter::new(
             snapshot.clone(),
@@ -2939,11 +2945,7 @@ fn model_info_loop(
 
 /// The loop that adds this instance's adaptive router updates to the persisted cells; every
 /// instance flushes its own, the add is commutative (design 8.24.4).
-fn adaptive_flush_loop(
-    pools: &PgPools,
-    accumulator: Arc<AdaptiveAccumulator>,
-    tasks: Tasks<'_>,
-) {
+fn adaptive_flush_loop(pools: &PgPools, accumulator: Arc<AdaptiveAccumulator>, tasks: Tasks<'_>) {
     let Tasks { stop, set } = tasks;
     let flusher = AdaptiveFlusher::new(accumulator, PgAdaptiveStore::new(pools));
     set.spawn(flusher.run(FLUSH_PERIOD, stop.clone()));

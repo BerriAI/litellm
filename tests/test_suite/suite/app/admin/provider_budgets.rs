@@ -52,7 +52,13 @@ impl ProviderBudgetRepo for MemRepo {
         &self,
         id: ProviderBudgetId,
     ) -> Result<Option<StoredProviderBudget>, ProviderBudgetRepoError> {
-        Ok(self.0.lock().unwrap().iter().find(|row| row.id == id).cloned())
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|row| row.id == id)
+            .cloned())
     }
 
     async fn list_all(&self) -> Result<Vec<StoredProviderBudget>, ProviderBudgetRepoError> {
@@ -137,7 +143,10 @@ async fn provider_budget_admin_requires_platform_admin_for_global_scope() {
         svc.create(&org_admin(org), request(None, "openai")).await,
         Err(ProviderBudgetError::Forbidden)
     );
-    let global = svc.create(&platform_admin(), request(None, "openai")).await.unwrap();
+    let global = svc
+        .create(&platform_admin(), request(None, "openai"))
+        .await
+        .unwrap();
     let update = || ProviderBudgetUpdate {
         budget_limit: None,
         time_period: "1h".to_owned(),
@@ -162,26 +171,46 @@ async fn provider_budget_admin_requires_platform_admin_for_global_scope() {
         svc.update(&viewer, global.id, 1, update()).await,
         Err(ProviderBudgetError::Forbidden)
     );
-    assert_eq!(svc.update(&platform_admin(), global.id, 1, update()).await, Ok(2));
+    assert_eq!(
+        svc.update(&platform_admin(), global.id, 1, update()).await,
+        Ok(2)
+    );
 }
 
 #[tokio::test]
 async fn org_admin_manages_only_own_org_budgets_and_sees_nothing_else() {
     let svc = service();
     let (mine, other) = (OrgId::new(Ulid::new()), OrgId::new(Ulid::new()));
-    let own = svc.create(&org_admin(mine), request(Some(mine), "openai")).await.unwrap();
+    let own = svc
+        .create(&org_admin(mine), request(Some(mine), "openai"))
+        .await
+        .unwrap();
     assert_eq!(
-        svc.create(&org_admin(mine), request(Some(other), "openai")).await,
+        svc.create(&org_admin(mine), request(Some(other), "openai"))
+            .await,
         Err(ProviderBudgetError::Forbidden)
     );
-    svc.create(&platform_admin(), request(Some(other), "openai")).await.unwrap();
-    svc.create(&platform_admin(), request(None, "anthropic")).await.unwrap();
+    svc.create(&platform_admin(), request(Some(other), "openai"))
+        .await
+        .unwrap();
+    svc.create(&platform_admin(), request(None, "anthropic"))
+        .await
+        .unwrap();
 
     let listed = svc.list(&org_admin(mine)).await.unwrap();
-    assert_eq!(listed.iter().map(|b| b.id).collect::<Vec<_>>(), vec![own.id]);
+    assert_eq!(
+        listed.iter().map(|b| b.id).collect::<Vec<_>>(),
+        vec![own.id]
+    );
     assert_eq!(svc.list(&platform_admin()).await.unwrap().len(), 3);
-    let member = actor(Role::Member, RoleScope::Team(litellm_domain::ids::TeamId::new(Ulid::new())));
-    assert_eq!(svc.create(&member, request(Some(mine), "x")).await, Err(ProviderBudgetError::Forbidden));
+    let member = actor(
+        Role::Member,
+        RoleScope::Team(litellm_domain::ids::TeamId::new(Ulid::new())),
+    );
+    assert_eq!(
+        svc.create(&member, request(Some(mine), "x")).await,
+        Err(ProviderBudgetError::Forbidden)
+    );
     assert!(svc.list(&member).await.unwrap().is_empty());
 }
 
@@ -190,17 +219,26 @@ async fn invalid_scope_provider_limit_and_period_are_refused() {
     let svc = service();
     let root = platform_admin();
     let bad_provider = request(None, "has space");
-    assert_eq!(svc.create(&root, bad_provider).await, Err(ProviderBudgetError::InvalidProvider));
+    assert_eq!(
+        svc.create(&root, bad_provider).await,
+        Err(ProviderBudgetError::InvalidProvider)
+    );
     let zero = CreateProviderBudget {
         budget_limit: Some(Decimal::ZERO),
         ..request(None, "openai")
     };
-    assert_eq!(svc.create(&root, zero).await, Err(ProviderBudgetError::InvalidLimit));
+    assert_eq!(
+        svc.create(&root, zero).await,
+        Err(ProviderBudgetError::InvalidLimit)
+    );
     let bad_period = CreateProviderBudget {
         time_period: "1w".to_owned(),
         ..request(None, "openai")
     };
-    assert_eq!(svc.create(&root, bad_period).await, Err(ProviderBudgetError::InvalidPeriod));
+    assert_eq!(
+        svc.create(&root, bad_period).await,
+        Err(ProviderBudgetError::InvalidPeriod)
+    );
     svc.create(&root, request(None, "openai")).await.unwrap();
     assert_eq!(
         svc.create(&root, request(None, "openai")).await,

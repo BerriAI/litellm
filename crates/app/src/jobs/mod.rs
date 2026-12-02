@@ -1,10 +1,10 @@
 //! Leader-elected background jobs (design §8.16).
 
-mod metrics;
 pub mod async_jobs;
 pub mod batches;
 pub mod executed_batch;
 pub mod fine_tuning;
+mod metrics;
 pub mod poll;
 pub mod runs;
 mod scheduler;

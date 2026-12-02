@@ -42,8 +42,14 @@ async fn cross_origin_redirect_drops_credentials() {
     let location = format!("{}x", target.url());
     let origin = Script::start(move |_| Reply::json(302, "").with("location", &location)).await;
     let result = get_value(&origin.client(), "/start").await;
-    assert!(matches!(result, Err(ClientError::Transport(_))), "{result:?}");
-    assert!(target.seen().is_empty(), "the redirect target received a request");
+    assert!(
+        matches!(result, Err(ClientError::Transport(_))),
+        "{result:?}"
+    );
+    assert!(
+        target.seen().is_empty(),
+        "the redirect target received a request"
+    );
 }
 
 #[tokio::test]
@@ -126,14 +132,21 @@ async fn unknown_response_fields_are_ignored_and_missing_required_fields_fail_wi
     let missing: Result<Shape, ClientError> = client
         .request_json(Method::GET, "/short", None::<&()>, &WriteOptions::default())
         .await;
-    assert_eq!(missing.unwrap_err(), ClientError::Decode { path: "b".into() });
+    assert_eq!(
+        missing.unwrap_err(),
+        ClientError::Decode { path: "b".into() }
+    );
 }
 
 #[tokio::test]
 async fn status_codes_map_to_error_variants() {
     let script = Script::start(|seen| {
         let status: u16 = seen.target.trim_start_matches('/').parse().unwrap();
-        let code = if status == 409 { "version_conflict" } else { "some_code" };
+        let code = if status == 409 {
+            "version_conflict"
+        } else {
+            "some_code"
+        };
         Reply::json(
             status,
             &format!(r#"{{"error":{{"code":"{code}","message":"fixed text"}}}}"#),
@@ -159,25 +172,44 @@ async fn status_codes_map_to_error_variants() {
     assert_eq!(api.message, "fixed text");
     assert_eq!(api.request_id.as_deref(), Some("req-1"));
     assert!(matches!(call(409).await, ClientError::VersionConflict(_)));
-    assert!(matches!(call(412).await, ClientError::PreconditionFailed(_)));
-    assert!(matches!(call(428).await, ClientError::PreconditionFailed(_)));
+    assert!(matches!(
+        call(412).await,
+        ClientError::PreconditionFailed(_)
+    ));
+    assert!(matches!(
+        call(428).await,
+        ClientError::PreconditionFailed(_)
+    ));
     assert!(matches!(call(429).await, ClientError::RateLimited { .. }));
-    assert!(matches!(call(500).await, ClientError::Server { status: 500 }));
+    assert!(matches!(
+        call(500).await,
+        ClientError::Server { status: 500 }
+    ));
     assert!(matches!(call(422).await, ClientError::Api(e) if e.status == 422));
 }
 
 #[tokio::test]
 async fn error_text_never_contains_token_or_query_string() {
     let closed = client_for(url::Url::parse("http://127.0.0.1:1").unwrap());
-    let error = get_value(&closed, "/x?secret=query-value").await.unwrap_err();
+    let error = get_value(&closed, "/x?secret=query-value")
+        .await
+        .unwrap_err();
     let text = format!("{error} {error:?}");
     assert!(matches!(error, ClientError::Transport(_)));
-    assert!(!text.contains(TOKEN) && !text.contains("query-value"), "{text}");
+    assert!(
+        !text.contains(TOKEN) && !text.contains("query-value"),
+        "{text}"
+    );
 
     let script = Script::start(|_| Reply::json(500, "{}")).await;
-    let error = get_value(&script.client(), "/x?secret=query-value").await.unwrap_err();
+    let error = get_value(&script.client(), "/x?secret=query-value")
+        .await
+        .unwrap_err();
     let text = format!("{error} {error:?}");
-    assert!(!text.contains(TOKEN) && !text.contains("query-value"), "{text}");
+    assert!(
+        !text.contains(TOKEN) && !text.contains("query-value"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -194,12 +226,17 @@ async fn paginate_follows_cursors_until_exhausted_and_stops_on_error() {
     .await;
     let client = script.client();
     let admin = client.admin();
-    let collected: Vec<Result<Value, ClientError>> =
-        admin.list("/admin/v1/things", &[("limit", "2")]).collect().await;
+    let collected: Vec<Result<Value, ClientError>> = admin
+        .list("/admin/v1/things", &[("limit", "2")])
+        .collect()
+        .await;
     assert_eq!(collected.len(), 4);
     assert_eq!(collected[0].as_ref().unwrap(), &json!(1));
     assert_eq!(collected[2].as_ref().unwrap(), &json!(3));
-    assert!(matches!(collected[3], Err(ClientError::Server { status: 500 })));
+    assert!(matches!(
+        collected[3],
+        Err(ClientError::Server { status: 500 })
+    ));
     let targets: Vec<String> = script.seen().iter().map(|s| s.target.clone()).collect();
     assert_eq!(targets[0], "/admin/v1/things?limit=2");
     assert_eq!(targets[1], "/admin/v1/things?limit=2&cursor=c1");
@@ -211,7 +248,11 @@ async fn admin_calls_outside_the_management_prefixes_are_refused() {
     let client = ClientBuilder::new(script.url()).build().unwrap();
     let error = client.admin().get("/v1/models").await.unwrap_err();
     assert!(matches!(error, ClientError::InvalidPath(_)));
-    let error = client.admin().get("/admin/v1/../v1/models").await.unwrap_err();
+    let error = client
+        .admin()
+        .get("/admin/v1/../v1/models")
+        .await
+        .unwrap_err();
     assert!(matches!(error, ClientError::InvalidPath(_)));
     assert!(script.seen().is_empty());
 }

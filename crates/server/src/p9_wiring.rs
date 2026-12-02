@@ -9,8 +9,8 @@ use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
     agent_identity, agents, beta_headers, claude_code_plugins, compliance as admin_compliance,
-    mcp_settings, memories, policies, policy_templates, prompts, provider_budgets, router_insight, router_profiles,
-    sandbox, search_tools, skills, subscription_accounts, vector_stores,
+    mcp_settings, memories, policies, policy_templates, prompts, provider_budgets, router_insight,
+    router_profiles, sandbox, search_tools, skills, subscription_accounts, vector_stores,
     workflows as admin_workflows,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
@@ -26,6 +26,7 @@ use litellm_api_http::search::{self, SearchApi};
 use litellm_api_http::skill_hub;
 use litellm_api_http::skills_local::{self, PublicSkillsApi};
 use litellm_api_http::workflows::{self, WorkflowsApi};
+use litellm_app::admin::provider_budgets::ProviderBudgetService;
 use litellm_app::admin::spend::SpendAdmin;
 use litellm_app::agents::identity::AgentIdentityAdmin;
 use litellm_app::agents::{
@@ -40,22 +41,22 @@ use litellm_app::inference::search::{
     SearchToolService,
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
+use litellm_app::platform::beta_headers::{BetaHeaderAdmin, BetaHeaderLimits};
 use litellm_app::platform::claude_code_marketplace::PluginAdmin;
 use litellm_app::platform::claude_code_marketplace::{HubSettingsSwitch, Marketplace, SkillHub};
+use litellm_app::platform::compliance::ComplianceAdmin;
 use litellm_app::platform::memory::MemoryAdmin;
 use litellm_app::platform::memory::MemoryService;
 use litellm_app::platform::skills::SkillAdmin;
 use litellm_app::platform::skills::{SkillDeps, SkillEdge, SkillService, SkillsThrottle};
 use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
-use litellm_app::platform::beta_headers::{BetaHeaderAdmin, BetaHeaderLimits};
 use litellm_app::platform::traces::TraceService;
+use litellm_app::platform::workflows::WorkflowService;
 use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
 use litellm_app::resources::vector_stores::{
     VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
 };
 use litellm_app::resources::{BindingSealer, Deleters, ManagedResourceService, ResourcesConfig};
-use litellm_app::platform::compliance::ComplianceAdmin;
-use litellm_app::platform::workflows::WorkflowService;
 use litellm_app::router::smart::Embedder;
 use litellm_app::router::smart::adaptive::AdaptiveAccumulator;
 use litellm_app::router::smart::admin::RouterProfileAdmin;
@@ -68,35 +69,34 @@ use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::router::Timeouts;
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
-use litellm_infra_documents::ZipInspector;
 use litellm_infra_catalog::remote::RemoteCatalogSource;
+use litellm_infra_documents::ZipInspector;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
-use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::audit::PgAuditSink;
+use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::blobs::PgBlobStore;
+use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::claude_code_plugins::PgClaudeCodePluginRepo;
 use litellm_infra_postgres::compliance::PgComplianceRepo;
-use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
-use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::memories::PgMemoryRepo;
+use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::settings::PgSettingsRepo;
 use litellm_infra_postgres::skills::PgSkillRepo;
-use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
-use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
-use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
-use litellm_app::admin::provider_budgets::ProviderBudgetService;
-use litellm_infra_postgres::traces::PgTraceRepo;
-use litellm_infra_redis::RedisLimiter;
+use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
+use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_postgres::workflows::PgWorkflowRepo;
+use litellm_infra_redis::RedisLimiter;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
 use litellm_ports::clock::{Clock, IdGen};
@@ -115,14 +115,14 @@ use litellm_app::jobs::DynJob;
 use litellm_app::license::RuntimeGate;
 use litellm_app::mcp::settings::SettingsService;
 use litellm_app::policy::admin::{PolicyAdmin, PolicyBindings};
-use litellm_app::prompts::{
-    ON_DEMAND_LIMITS, PromptService, PromptSources, PromptSyncJob,
-    PromptSyncStatusService, RepoPromptExpander,
-};
 use litellm_app::policy::preview::{self as policy_preview, SnapshotPipelineDryRun};
 use litellm_app::policy::templates::{
     AssistFailure, AssistModel, AssistReply, AssistRequest, ContentFilterTester,
     OutboundTemplateSource, PolicyTemplates, RemoteMode, SubCallAssist,
+};
+use litellm_app::prompts::{
+    ON_DEMAND_LIMITS, PromptService, PromptSources, PromptSyncJob, PromptSyncStatusService,
+    RepoPromptExpander,
 };
 use litellm_app::sandbox::profiles::SandboxProfileService;
 use litellm_app::secrets::CredentialService;
@@ -1793,7 +1793,6 @@ pub(crate) fn gateway_plugins(parts: PluginParts<'_>) -> Result<GatewayPlugins, 
         skills_on: cfg.code_exec.skills,
     })
 }
-
 
 /// The runner connection code execution uses: the one of `[sandbox_client]`, built only when a
 /// plugin that runs code is on.

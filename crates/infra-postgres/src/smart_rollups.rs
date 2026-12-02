@@ -11,9 +11,7 @@ use litellm_domain::smart_routing::rollup::{
     Bucket, CACHE_TTL_1H_SECONDS, CACHE_TTL_5M_SECONDS, Miss, ModelClock, SessionState, apply,
     classify_turn,
 };
-use litellm_ports::smart_rollups::{
-    RollupStoreError, RollupTurn, SmartRollupStore, TurnOutcome,
-};
+use litellm_ports::smart_rollups::{RollupStoreError, RollupTurn, SmartRollupStore, TurnOutcome};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};

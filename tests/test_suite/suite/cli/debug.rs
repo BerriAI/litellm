@@ -36,11 +36,22 @@ async fn report_includes_bodies_only_with_read_body_permission() {
     })
     .await;
     let home = Home::new("cli_debug_bodies");
-    let output = run_cli(&home, script.url().as_str(), API_KEY, None, &["debug", "claude", "sess1"]).await;
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        API_KEY,
+        None,
+        &["debug", "claude", "sess1"],
+    )
+    .await;
     assert!(output.status.success(), "{}", stderr(&output));
     let text = stdout(&output);
     assert!(text.contains("hello body"));
-    let body_requests = script.seen().iter().filter(|s| s.target.ends_with("/body")).count();
+    let body_requests = script
+        .seen()
+        .iter()
+        .filter(|s| s.target.ends_with("/body"))
+        .count();
     assert_eq!(body_requests, 4, "r2 (failed) and the last three turns");
 }
 
@@ -68,16 +79,33 @@ async fn forbidden_body_degrades_to_metadata_only_and_the_report_file_is_0600() 
     let report = std::fs::read_to_string(&out).unwrap();
     assert!(report.starts_with("Bodies are not included"));
     assert!(report.contains("r2"));
-    assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     // After the first refusal no further body is asked for.
-    assert_eq!(script.seen().iter().filter(|s| s.target.ends_with("/body")).count(), 1);
+    assert_eq!(
+        script
+            .seen()
+            .iter()
+            .filter(|s| s.target.ends_with("/body"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
 async fn unknown_session_exits_5() {
     let script = Script::start(|_| Reply::json(200, r#"{"items":[],"next_cursor":null}"#)).await;
     let home = Home::new("cli_debug_unknown");
-    let output = run_cli(&home, script.url().as_str(), API_KEY, None, &["debug", "claude", "nope"]).await;
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        API_KEY,
+        None,
+        &["debug", "claude", "nope"],
+    )
+    .await;
     assert_eq!(output.status.code(), Some(5));
 }
 
@@ -88,7 +116,15 @@ async fn install_claude_command_is_idempotent_and_backed_up() {
     std::fs::create_dir_all(&commands).unwrap();
     let target = commands.join("litellm-debug.md");
     std::fs::write(&target, "my own command\n").unwrap();
-    let run = || run_cli(&home, "http://127.0.0.1:1", &[], None, &["debug", "install-claude-command"]);
+    let run = || {
+        run_cli(
+            &home,
+            "http://127.0.0.1:1",
+            &[],
+            None,
+            &["debug", "install-claude-command"],
+        )
+    };
     assert!(run().await.status.success());
     let installed = std::fs::read_to_string(&target).unwrap();
     assert!(installed.contains("litellm debug claude"));

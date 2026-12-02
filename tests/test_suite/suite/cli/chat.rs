@@ -22,7 +22,9 @@ fn gateway() -> impl Fn(&crate::client::fixture::Seen) -> Reply + Send + Sync + 
         ("GET", "/admin/v1/me") => Reply::json(200, r#"{"teams":["t1"]}"#),
         ("POST", "/admin/v1/me/cli-keys") => Reply::json(
             201,
-            &format!(r#"{{"key_id":"k1","secret":"{KEY}","expires_at":"2099-01-01T00:00:00Z","scopes":["inference"],"replaced_key_ids":[]}}"#),
+            &format!(
+                r#"{{"key_id":"k1","secret":"{KEY}","expires_at":"2099-01-01T00:00:00Z","scopes":["inference"],"replaced_key_ids":[]}}"#
+            ),
         ),
         ("POST", "/v1/chat/completions") => {
             Reply::event_stream(format!("{}{}data: [DONE]\n\n", event("Hel"), event("lo")))
@@ -33,9 +35,15 @@ fn gateway() -> impl Fn(&crate::client::fixture::Seen) -> Reply + Send + Sync + 
 
 #[test]
 fn slash_commands_are_parsed_and_plain_text_is_a_message() {
-    assert_eq!(parse_input("hello there"), Input::Message("hello there".into()));
+    assert_eq!(
+        parse_input("hello there"),
+        Input::Message("hello there".into())
+    );
     assert_eq!(parse_input("  "), Input::Empty);
-    assert_eq!(parse_input("/model gpt-x"), Input::Model(Some("gpt-x".into())));
+    assert_eq!(
+        parse_input("/model gpt-x"),
+        Input::Model(Some("gpt-x".into()))
+    );
     assert_eq!(parse_input("/model"), Input::Model(None));
     assert_eq!(parse_input("/save a.json"), Input::Save("a.json".into()));
     assert_eq!(parse_input("/load a.json"), Input::Load("a.json".into()));
@@ -53,13 +61,21 @@ async fn slash_commands_are_not_sent_as_messages() {
     let output = run_cli(
         &home,
         script.url().as_str(),
-        &[("LITELLM_API_KEY", OAUTH_TOKEN), ("LITELLM_TEST_DUMMY", "1")],
+        &[
+            ("LITELLM_API_KEY", OAUTH_TOKEN),
+            ("LITELLM_TEST_DUMMY", "1"),
+        ],
         Some("/clear\n/history\n/nope\n/exit\n"),
         &["chat", "--model", "m"],
     )
     .await;
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(script.seen().iter().all(|s| s.target != "/v1/chat/completions"));
+    assert!(
+        script
+            .seen()
+            .iter()
+            .all(|s| s.target != "/v1/chat/completions")
+    );
     assert!(stderr(&output).contains("unknown command"));
 }
 
@@ -78,9 +94,18 @@ async fn uses_a_cli_login_key_not_the_oauth_token() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("Hello"));
     let seen = script.seen();
-    let issue = seen.iter().find(|s| s.target == "/admin/v1/me/cli-keys").unwrap();
-    assert_eq!(issue.headers["authorization"], format!("Bearer {OAUTH_TOKEN}"));
-    let chat = seen.iter().find(|s| s.target == "/v1/chat/completions").unwrap();
+    let issue = seen
+        .iter()
+        .find(|s| s.target == "/admin/v1/me/cli-keys")
+        .unwrap();
+    assert_eq!(
+        issue.headers["authorization"],
+        format!("Bearer {OAUTH_TOKEN}")
+    );
+    let chat = seen
+        .iter()
+        .find(|s| s.target == "/v1/chat/completions")
+        .unwrap();
     assert_eq!(chat.headers["authorization"], format!("Bearer {KEY}"));
     assert!(!stdout(&output).contains(KEY) && !stderr(&output).contains(KEY));
 }
@@ -89,11 +114,17 @@ async fn uses_a_cli_login_key_not_the_oauth_token() {
 fn save_and_load_roundtrip_without_key_material() {
     let dir = litellm_test_suite::dist_dir("cli_chat_save").unwrap();
     let file = dir.join("session.json");
-    let mut session = Session { model: "m1".into(), messages: Vec::new() };
+    let mut session = Session {
+        model: "m1".into(),
+        messages: Vec::new(),
+    };
     session.push("user", "question");
     session.push("assistant", "answer");
     session.save(&file).unwrap();
-    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(!text.contains("sk-") && !text.to_lowercase().contains("authorization"));
     let loaded = Session::load(&file).unwrap();
@@ -109,7 +140,9 @@ async fn slow_gateway() -> (u16, tokio::sync::mpsc::Sender<()>) {
     let (go, mut gate) = tokio::sync::mpsc::channel::<()>(1);
     tokio::spawn(async move {
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
             let mut head = Vec::new();
             let mut buffer = vec![0u8; 8192];
             // Read the request head and the body (the head says how long the body is).
@@ -123,7 +156,11 @@ async fn slow_gateway() -> (u16, tokio::sync::mpsc::Sender<()>) {
                 if let Some(end) = text.find("\r\n\r\n") {
                     let length = text[..end]
                         .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
                         .unwrap_or(0);
                     if head.len() >= end + 4 + length {
                         break;
@@ -132,19 +169,35 @@ async fn slow_gateway() -> (u16, tokio::sync::mpsc::Sender<()>) {
             }
             let text = String::from_utf8_lossy(&head).into_owned();
             let (status, content_type, body) = if text.starts_with("GET /admin/v1/me ") {
-                ("200 OK", "application/json", r#"{"teams":["t1"]}"#.to_owned())
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"teams":["t1"]}"#.to_owned(),
+                )
             } else if text.starts_with("POST /admin/v1/me/cli-keys") {
-                ("201 Created", "application/json", format!(r#"{{"key_id":"k1","secret":"{KEY}","expires_at":"2099-01-01T00:00:00Z"}}"#))
+                (
+                    "201 Created",
+                    "application/json",
+                    format!(
+                        r#"{{"key_id":"k1","secret":"{KEY}","expires_at":"2099-01-01T00:00:00Z"}}"#
+                    ),
+                )
             } else {
                 ("200 OK", "text/event-stream", String::new())
             };
             if content_type == "application/json" {
-                let reply = format!("HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 socket.write_all(reply.as_bytes()).await.unwrap();
                 continue;
             }
             let first = event("first-token");
-            let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n", first.len());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n",
+                first.len()
+            );
             socket.write_all(reply.as_bytes()).await.unwrap();
             gate.recv().await;
             let rest = format!("{}data: [DONE]\n\n", event("second-token"));
@@ -164,7 +217,13 @@ async fn spawn_chat(home: &Home, port: u16) -> tokio::process::Child {
         .env("HOME", home.home())
         .env("LITELLM_CONFIG_DIR", home.config_dir())
         .env("LITELLM_API_KEY", OAUTH_TOKEN)
-        .args(["--base-url", &format!("http://127.0.0.1:{port}"), "chat", "--model", "m"])
+        .args([
+            "--base-url",
+            &format!("http://127.0.0.1:{port}"),
+            "chat",
+            "--model",
+            "m",
+        ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -190,7 +249,11 @@ impl Tail {
                 }
                 let mut buffer = [0u8; 4096];
                 let n = self.out.read(&mut buffer).await.unwrap();
-                assert!(n > 0, "the chat ended before printing `{needle}`; saw: {}", self.seen);
+                assert!(
+                    n > 0,
+                    "the chat ended before printing `{needle}`; saw: {}",
+                    self.seen
+                );
                 self.seen.push_str(&String::from_utf8_lossy(&buffer[..n]));
             }
         })
@@ -205,7 +268,10 @@ async fn streams_tokens_as_they_arrive() {
     let home = Home::new("cli_chat_stream");
     let mut child = spawn_chat(&home, port).await;
     let mut stdin = child.stdin.take().unwrap();
-    let mut out = Tail { out: child.stdout.take().unwrap(), seen: String::new() };
+    let mut out = Tail {
+        out: child.stdout.take().unwrap(),
+        seen: String::new(),
+    };
     stdin.write_all(b"hello\n").await.unwrap();
     // The first token is on stdout while the server still holds the rest back.
     out.wait_for("first-token").await;
@@ -222,15 +288,24 @@ async fn ctrl_c_cancels_stream_and_keeps_session() {
     let mut child = spawn_chat(&home, port).await;
     let pid = child.id().unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    let mut out = Tail { out: child.stdout.take().unwrap(), seen: String::new() };
+    let mut out = Tail {
+        out: child.stdout.take().unwrap(),
+        seen: String::new(),
+    };
     stdin.write_all(b"remember me\n").await.unwrap();
     out.wait_for("first-token").await;
-    let status = std::process::Command::new("kill").args(["-INT", &pid.to_string()]).status().unwrap();
+    let status = std::process::Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .unwrap();
     assert!(status.success());
     out.wait_for("[cancelled]").await;
     drop(go);
     stdin.write_all(b"/history\n/exit\n").await.unwrap();
     let rest = out.wait_for("assistant: first-token").await;
     assert!(rest.contains("user: remember me"), "{rest}");
-    assert!(child.wait().await.unwrap().success(), "the chat must survive Ctrl-C");
+    assert!(
+        child.wait().await.unwrap().success(),
+        "the chat must survive Ctrl-C"
+    );
 }

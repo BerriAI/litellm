@@ -47,7 +47,12 @@ pub async fn run(ctx: &Ctx, command: AutorouteCommand) -> Result<(), CliError> {
     }
     let (verdict, _) = client
         .admin()
-        .send(Method::POST, VALIDATE, Some(&Value::Object(check)), &WriteOptions::default())
+        .send(
+            Method::POST,
+            VALIDATE,
+            Some(&Value::Object(check)),
+            &WriteOptions::default(),
+        )
         .await?;
     if verdict.get("valid").and_then(Value::as_bool) == Some(false) {
         ctx.print(&verdict)?;
@@ -91,7 +96,12 @@ pub async fn run(ctx: &Ctx, command: AutorouteCommand) -> Result<(), CliError> {
                 }
             }
             admin
-                .send(Method::POST, PROFILES, Some(&Value::Object(body)), &write_opts_with_key())
+                .send(
+                    Method::POST,
+                    PROFILES,
+                    Some(&Value::Object(body)),
+                    &write_opts_with_key(),
+                )
                 .await?
                 .0
         }

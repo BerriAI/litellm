@@ -849,12 +849,24 @@ async fn org_admin_reaches_sessions_of_users_inside_the_organization_only() {
         let oa = rig.fx.h.member(admin, org_a, None, Role::OrgAdmin).await;
 
         let inside = rig.user("in-a@example.test", None, PASSWORD).await;
-        rig.fx.h.member(inside, org_a, Some(team_a), Role::Member).await;
+        rig.fx
+            .h
+            .member(inside, org_a, Some(team_a), Role::Member)
+            .await;
         let outside = rig.user("in-b@example.test", None, PASSWORD).await;
-        rig.fx.h.member(outside, org_b, Some(team_b), Role::Member).await;
+        rig.fx
+            .h
+            .member(outside, org_b, Some(team_b), Role::Member)
+            .await;
         let both = rig.user("in-ab@example.test", None, PASSWORD).await;
-        rig.fx.h.member(both, org_a, Some(team_a), Role::Member).await;
-        rig.fx.h.member(both, org_b, Some(team_b), Role::Member).await;
+        rig.fx
+            .h
+            .member(both, org_a, Some(team_a), Role::Member)
+            .await;
+        rig.fx
+            .h
+            .member(both, org_b, Some(team_b), Role::Member)
+            .await;
         let platform = rig
             .user(
                 "platform-sess@example.test",
@@ -862,7 +874,10 @@ async fn org_admin_reaches_sessions_of_users_inside_the_organization_only() {
                 PASSWORD,
             )
             .await;
-        rig.fx.h.member(platform, org_a, Some(team_a), Role::Member).await;
+        rig.fx
+            .h
+            .member(platform, org_a, Some(team_a), Role::Member)
+            .await;
 
         let s_inside = rig.session("in-a@example.test", PASSWORD).await;
         let s_outside = rig.session("in-b@example.test", PASSWORD).await;

@@ -10,6 +10,7 @@ use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::admin::extract::AdminAuthority;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
@@ -20,7 +21,6 @@ use http::{HeaderValue, StatusCode, header};
 use jiff::Timestamp;
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
-use crate::admin::extract::AdminAuthority;
 use litellm_app::integrations::{
     Actor, AdminError, AdminStore, Consent, CursorState, DLQ_PAGE_MAX, ExportCursor, ExportRun,
     IntegrationAdmin, IntegrationPatch, IntegrationRecord, IntegrationStatus, KindInfo,
@@ -156,11 +156,7 @@ fn admin_error(error: &AdminError) -> Response {
     }
 }
 
-async fn run<A, S, F, Fut>(
-    api: &IntegrationsApi<A, S>,
-    req: Request,
-    work: F,
-) -> Response
+async fn run<A, S, F, Fut>(api: &IntegrationsApi<A, S>, req: Request, work: F) -> Response
 where
     A: AdminAuthority,
     F: FnOnce(Call<S>) -> Fut,
@@ -596,14 +592,10 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let rec = call.admin.get(&call.actor, parse_id(&id)?).await?;
-            Ok(record_response(StatusCode::OK, &rec))
-        },
-    )
+    run(&api, req, |call| async move {
+        let rec = call.admin.get(&call.actor, parse_id(&id)?).await?;
+        Ok(record_response(StatusCode::OK, &rec))
+    })
     .await
 }
 
@@ -616,32 +608,28 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let id: IntegrationId = parse_id(&id)?;
-            let version = if_match(&call.parts)?;
-            let body: PatchBody = read_json(call.body).await?;
-            let rec = call
-                .admin
-                .update(
-                    &call.actor,
-                    id,
-                    version,
-                    IntegrationPatch {
-                        name: body.name,
-                        config: body.config,
-                        credential_id: body.credential_id,
-                        event_kinds: body.event_kinds,
-                        suppress_inherited: body.suppress_inherited,
-                        content: body.content,
-                    },
-                )
-                .await?;
-            Ok(record_response(StatusCode::OK, &rec))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id: IntegrationId = parse_id(&id)?;
+        let version = if_match(&call.parts)?;
+        let body: PatchBody = read_json(call.body).await?;
+        let rec = call
+            .admin
+            .update(
+                &call.actor,
+                id,
+                version,
+                IntegrationPatch {
+                    name: body.name,
+                    config: body.config,
+                    credential_id: body.credential_id,
+                    event_kinds: body.event_kinds,
+                    suppress_inherited: body.suppress_inherited,
+                    content: body.content,
+                },
+            )
+            .await?;
+        Ok(record_response(StatusCode::OK, &rec))
+    })
     .await
 }
 
@@ -654,14 +642,10 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            call.admin.delete(&call.actor, parse_id(&id)?).await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin.delete(&call.actor, parse_id(&id)?).await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 
@@ -674,27 +658,23 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let summary = call.admin.test(&call.actor, parse_id(&id)?).await?;
-            let (delivered, phase) = match summary.verdict {
-                TestVerdict::Delivered => (true, None),
-                TestVerdict::Failed(phase) => (false, Some(phase)),
-            };
-            Ok(json_response(
-                StatusCode::OK,
-                &shape(&IntegrationTestReply {
-                    delivered,
-                    phase: shape(&phase),
-                    status: summary.status,
-                    elapsed_ms: u64::try_from(summary.elapsed.as_millis()).unwrap_or(u64::MAX),
-                    body: summary.body,
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let summary = call.admin.test(&call.actor, parse_id(&id)?).await?;
+        let (delivered, phase) = match summary.verdict {
+            TestVerdict::Delivered => (true, None),
+            TestVerdict::Failed(phase) => (false, Some(phase)),
+        };
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&IntegrationTestReply {
+                delivered,
+                phase: shape(&phase),
+                status: summary.status,
+                elapsed_ms: u64::try_from(summary.elapsed.as_millis()).unwrap_or(u64::MAX),
+                body: summary.body,
+            }),
+        ))
+    })
     .await
 }
 
@@ -707,14 +687,10 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let status = call.admin.status(&call.actor, parse_id(&id)?).await?;
-            Ok(json_response(StatusCode::OK, &status_json(&status)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let status = call.admin.status(&call.actor, parse_id(&id)?).await?;
+        Ok(json_response(StatusCode::OK, &status_json(&status)))
+    })
     .await
 }
 
@@ -727,14 +703,10 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let rec = call.admin.pause(&call.actor, parse_id(&id)?).await?;
-            Ok(record_response(StatusCode::OK, &rec))
-        },
-    )
+    run(&api, req, |call| async move {
+        let rec = call.admin.pause(&call.actor, parse_id(&id)?).await?;
+        Ok(record_response(StatusCode::OK, &rec))
+    })
     .await
 }
 
@@ -747,14 +719,10 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let rec = call.admin.resume(&call.actor, parse_id(&id)?).await?;
-            Ok(record_response(StatusCode::OK, &rec))
-        },
-    )
+    run(&api, req, |call| async move {
+        let rec = call.admin.resume(&call.actor, parse_id(&id)?).await?;
+        Ok(record_response(StatusCode::OK, &rec))
+    })
     .await
 }
 
@@ -767,21 +735,17 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let id: IntegrationId = parse_id(&id)?;
-            let body: RewindBody = read_json(call.body).await?;
-            call.admin.rewind(&call.actor, id, body.to_seq).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &shape(&IntegrationRewindReply {
-                    cursor_seq: body.to_seq,
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id: IntegrationId = parse_id(&id)?;
+        let body: RewindBody = read_json(call.body).await?;
+        call.admin.rewind(&call.actor, id, body.to_seq).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&IntegrationRewindReply {
+                cursor_seq: body.to_seq,
+            }),
+        ))
+    })
     .await
 }
 
@@ -794,33 +758,29 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let query = ListQuery::parse(&call.parts)?;
-            let limit = query.limit.map(|limit| limit.min(DLQ_PAGE_MAX));
-            let entries = call
-                .admin
-                .dead_letters(&call.actor, parse_id(&id)?, limit)
-                .await?;
-            let data: Vec<Value> = entries
-                .iter()
-                .map(|view| {
-                    shape(&DeadLetterEntryView {
-                        seq: view.seq,
-                        event_id: view.entry.event.event_id.to_string(),
-                        kind: view.entry.event.kind.as_str().to_owned(),
-                        reason: shape(&view.entry.reason),
-                        attempts: shape(&view.entry.attempts),
-                        parked_at: timestamp(view.entry.parked_at),
-                        had_content: view.entry.had_content,
-                    })
+    run(&api, req, |call| async move {
+        let query = ListQuery::parse(&call.parts)?;
+        let limit = query.limit.map(|limit| limit.min(DLQ_PAGE_MAX));
+        let entries = call
+            .admin
+            .dead_letters(&call.actor, parse_id(&id)?, limit)
+            .await?;
+        let data: Vec<Value> = entries
+            .iter()
+            .map(|view| {
+                shape(&DeadLetterEntryView {
+                    seq: view.seq,
+                    event_id: view.entry.event.event_id.to_string(),
+                    kind: view.entry.event.kind.as_str().to_owned(),
+                    reason: shape(&view.entry.reason),
+                    attempts: shape(&view.entry.attempts),
+                    parked_at: timestamp(view.entry.parked_at),
+                    had_content: view.entry.had_content,
                 })
-                .collect();
-            Ok(json_response(StatusCode::OK, &data_reply(data)))
-        },
-    )
+            })
+            .collect();
+        Ok(json_response(StatusCode::OK, &data_reply(data)))
+    })
     .await
 }
 
@@ -833,23 +793,19 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let outcome = call
-                .admin
-                .replay_dead_letter(&call.actor, parse_id(&id)?, seq)
-                .await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &shape(&DeadLetterReplayReply {
-                    replayed: true,
-                    content_expired: outcome.content_expired,
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let outcome = call
+            .admin
+            .replay_dead_letter(&call.actor, parse_id(&id)?, seq)
+            .await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&DeadLetterReplayReply {
+                replayed: true,
+                content_expired: outcome.content_expired,
+            }),
+        ))
+    })
     .await
 }
 
@@ -862,16 +818,12 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            call.admin
-                .discard_dead_letter(&call.actor, parse_id(&id)?, seq)
-                .await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin
+            .discard_dead_letter(&call.actor, parse_id(&id)?, seq)
+            .await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 
@@ -880,14 +832,10 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let kinds: Vec<Value> = call.admin.kinds().iter().map(kind_json).collect();
-            Ok(json_response(StatusCode::OK, &data_reply(kinds)))
-        },
-    )
+    run(&api, req, |call| async move {
+        let kinds: Vec<Value> = call.admin.kinds().iter().map(kind_json).collect();
+        Ok(json_response(StatusCode::OK, &data_reply(kinds)))
+    })
     .await
 }
 
@@ -923,14 +871,10 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            call.admin.run_export(&call.actor, parse_id(&id)?).await?;
-            Ok(StatusCode::ACCEPTED.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin.run_export(&call.actor, parse_id(&id)?).await?;
+        Ok(StatusCode::ACCEPTED.into_response())
+    })
     .await
 }
 
@@ -952,20 +896,16 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let owner = policy_ref(call.parts.uri.path(), &id)?;
-            let policy = call.admin.logging_policy(&call.actor, owner).await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &shape(&LoggingPolicyReply {
-                    policy: shape(&policy),
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let owner = policy_ref(call.parts.uri.path(), &id)?;
+        let policy = call.admin.logging_policy(&call.actor, owner).await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&LoggingPolicyReply {
+                policy: shape(&policy),
+            }),
+        ))
+    })
     .await
 }
 
@@ -978,23 +918,19 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let owner = policy_ref(call.parts.uri.path(), &id)?;
-            let policy: Option<LoggingPolicy> = read_json(call.body).await?;
-            call.admin
-                .put_logging_policy(&call.actor, owner, policy.clone())
-                .await?;
-            Ok(json_response(
-                StatusCode::OK,
-                &shape(&LoggingPolicyReply {
-                    policy: shape(&policy),
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        let owner = policy_ref(call.parts.uri.path(), &id)?;
+        let policy: Option<LoggingPolicy> = read_json(call.body).await?;
+        call.admin
+            .put_logging_policy(&call.actor, owner, policy.clone())
+            .await?;
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&LoggingPolicyReply {
+                policy: shape(&policy),
+            }),
+        ))
+    })
     .await
 }
 
@@ -1044,21 +980,17 @@ where
     A: AdminAuthority,
     S: AdminStore,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            call.admin
-                .delete_consent(
-                    &call.actor,
-                    parse_id(&org)?,
-                    consent_target(&kind)?,
-                    parse_ulid(&target)?,
-                )
-                .await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        },
-    )
+    run(&api, req, |call| async move {
+        call.admin
+            .delete_consent(
+                &call.actor,
+                parse_id(&org)?,
+                consent_target(&kind)?,
+                parse_ulid(&target)?,
+            )
+            .await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
     .await
 }
 

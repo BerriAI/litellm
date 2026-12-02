@@ -16,9 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
 use litellm_app::agents::identity::{ManagedIdentityVerifier, TrustedProviders};
 use litellm_app::agents::managed_auth::ManagedAuth;
-use litellm_app::auth::{
-    ApiCredentials, AuthError, Credentials, Principal, RequestContext,
-};
+use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
 use litellm_app::identity::api_auth::{ApiAuthentication, McpAuthenticated};
 use litellm_app::identity::directory::LoadedProvider;
 use litellm_domain::authz::{KeyScope, Role};

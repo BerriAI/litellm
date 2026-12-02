@@ -885,9 +885,15 @@ fn push_configuration_urls_must_be_https_and_public_wherever_they_sit() {
         let failure = set(params.clone()).unwrap_err();
         assert_eq!(failure.code, ErrorCode::InvalidParams, "{params}");
     }
-    assert!(set(json!({"config": {"pushNotificationConfig": {"url": "https://hooks.example.com/x"}}})).is_ok());
+    assert!(
+        set(json!({"config": {"pushNotificationConfig": {"url": "https://hooks.example.com/x"}}}))
+            .is_ok()
+    );
     let nest = |levels: usize| {
-        (0..levels).fold(json!({"url": "https://hooks.example.com/x"}), |inner, _| json!({"n": inner}))
+        (0..levels).fold(
+            json!({"url": "https://hooks.example.com/x"}),
+            |inner, _| json!({"n": inner}),
+        )
     };
     assert!(set(nest(10)).is_ok());
     let too_deep = set(nest(40)).unwrap_err();

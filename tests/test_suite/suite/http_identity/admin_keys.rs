@@ -584,8 +584,7 @@ async fn allowed_agents_are_written_read_back_cleared_and_refuse_another_organiz
             .json(&body)
     };
     let read = || async {
-        let (status, got) =
-            get_json(&rig, &alice.browser, &format!("/admin/v1/keys/{id}")).await;
+        let (status, got) = get_json(&rig, &alice.browser, &format!("/admin/v1/keys/{id}")).await;
         assert_eq!(status, StatusCode::OK);
         got
     };
@@ -599,7 +598,11 @@ async fn allowed_agents_are_written_read_back_cleared_and_refuse_another_organiz
         .send(&rig.app)
         .await;
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(read().await["version"], 1, "a refused write changes nothing");
+    assert_eq!(
+        read().await["version"],
+        1,
+        "a refused write changes nothing"
+    );
 
     let set = patch("\"1\"", json!({"allowed_agents": [own]}))
         .send(&rig.app)

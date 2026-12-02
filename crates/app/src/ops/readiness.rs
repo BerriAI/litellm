@@ -316,10 +316,7 @@ impl ReadinessHandle {
             checks.insert(CHECK_TASKS, tasks);
         }
         Evaluation {
-            report: ReadinessReport {
-                status,
-                checks,
-            },
+            report: ReadinessReport { status, checks },
             missing_kek,
         }
     }

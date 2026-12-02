@@ -28,9 +28,11 @@ fn limits(max_len: usize, max_per_principal: usize) -> QueueLimits {
 
 async fn queued(mut fx: Fx, limits: QueueLimits) -> Fx {
     let queue = RedisPriorityQueue::new(connect(&fx.redis).await, KeySpace::new(fx.redis.prefix()));
-    fx.router = fx
-        .router
-        .with_priority_queue(QueueRuntime::new(Arc::new(queue), limits, "test".to_owned()));
+    fx.router = fx.router.with_priority_queue(QueueRuntime::new(
+        Arc::new(queue),
+        limits,
+        "test".to_owned(),
+    ));
     fx
 }
 
@@ -105,7 +107,10 @@ async fn wait_counts_against_the_request_budget_and_timeout_is_429_with_retry_af
         };
         assert_eq!(refusal.status, 429);
         assert!(refusal.retry_after_s >= 1, "Retry-After is set");
-        assert!(elapsed < Duration::from_secs(3), "the budget bounded the wait: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the budget bounded the wait: {elapsed:?}"
+        );
     })
     .await;
 }
@@ -327,7 +332,7 @@ async fn a_head_blocked_by_its_own_constraints_does_not_stall_a_satisfiable_wait
                             estimated_tokens: 1,
                             budget: within(5_000),
                             tags: vec![tag.to_owned()],
-                user_agent: None,
+                            user_agent: None,
                             region: None,
                             lar1: None,
                             excluded: &request.excluded,
@@ -380,7 +385,11 @@ async fn an_entry_left_by_a_crashed_instance_expires_and_does_not_hold_the_head(
         };
         use litellm_ports::priority_queue::PriorityQueue;
         stale_queue
-            .enqueue(&stale, litellm_domain::router::priority_queue::score(0, 1), &short)
+            .enqueue(
+                &stale,
+                litellm_domain::router::priority_queue::score(0, 1),
+                &short,
+            )
             .await
             .unwrap()
             .unwrap();

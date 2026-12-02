@@ -83,7 +83,12 @@ pub async fn ensure_integration_key(
     let body = json!({"team_id": team, "name": name});
     let (issued, _) = client
         .admin()
-        .send(Method::POST, CLI_KEYS, Some(&body), &WriteOptions::default())
+        .send(
+            Method::POST,
+            CLI_KEYS,
+            Some(&body),
+            &WriteOptions::default(),
+        )
         .await?;
     let secret = secret_of(&issued)?;
     let expires_at = issued
@@ -129,10 +134,9 @@ pub async fn run(ctx: &Ctx, agent: Agent, args: AgentArgs) -> Result<(), CliErro
         }
     }
     command.args(&args.args);
-    let status = command
-        .status()
-        .await
-        .map_err(|e| CliError::other(format!("could not start `{}`: {}", agent.name(), e.kind())))?;
+    let status = command.status().await.map_err(|e| {
+        CliError::other(format!("could not start `{}`: {}", agent.name(), e.kind()))
+    })?;
     match status.code() {
         Some(0) => Ok(()),
         Some(code) => Err(CliError::child_exit(u8::try_from(code).unwrap_or(1))),

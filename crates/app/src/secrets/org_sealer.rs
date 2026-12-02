@@ -76,12 +76,7 @@ impl<E: Envelope, R: OrgDekRepo> OrgSealer<E, R> {
 }
 
 impl<E: Envelope, R: OrgDekRepo> OrgRowSealer for OrgSealer<E, R> {
-    async fn seal(
-        &self,
-        org: OrgId,
-        aad: &[u8],
-        plain: &[u8],
-    ) -> Result<UserSealed, OrgSealError> {
+    async fn seal(&self, org: OrgId, aad: &[u8], plain: &[u8]) -> Result<UserSealed, OrgSealError> {
         let dek = self.dek(org).await?;
         let (row_key, dek_wrapped) = self.envelope.new_row_key(&dek, aad)?;
         let ciphertext = self.envelope.seal_with_data_key(&row_key, aad, plain)?;

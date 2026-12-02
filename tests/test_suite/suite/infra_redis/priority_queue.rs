@@ -67,7 +67,11 @@ async fn group_queue_cap_and_per_principal_cap_reject_without_enqueueing() {
         ("e", "p3", Err(Refusal::GroupFull)),
     ] {
         let e = entry(group, member, principal);
-        assert_eq!(q.enqueue(&e, score(1, 1), &l).await.unwrap(), expected, "{member}");
+        assert_eq!(
+            q.enqueue(&e, score(1, 1), &l).await.unwrap(),
+            expected,
+            "{member}"
+        );
     }
     for member in ["c", "e"] {
         assert_eq!(q.rank(&entry(group, member, "x")).await.unwrap(), None);
@@ -132,5 +136,8 @@ async fn wake_notification_is_delivered_across_instances() {
             break;
         }
     }
-    assert!(seen, "a notification of the group reached the other instance");
+    assert!(
+        seen,
+        "a notification of the group reached the other instance"
+    );
 }

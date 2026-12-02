@@ -104,7 +104,10 @@ async fn post(app: &Router, path: &str, key: Option<&str>, body: &Value) -> (Sta
         .method("POST")
         .uri(path)
         .header(header::CONTENT_TYPE, "application/json")
-        .extension(ConnectInfo(std::net::SocketAddr::from(([10, 1, 2, 3], 40_000))));
+        .extension(ConnectInfo(std::net::SocketAddr::from((
+            [10, 1, 2, 3],
+            40_000,
+        ))));
     if let Some(key) = key {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
     }
@@ -115,7 +118,10 @@ async fn post(app: &Router, path: &str, key: Option<&str>, body: &Value) -> (Sta
         .unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 fn inline(store: &str, name: &str, content: &str) -> Value {
@@ -199,8 +205,16 @@ async fn an_inline_text_document_is_stored_and_attached_to_the_callers_store_on_
             assert_eq!(reply["vector_store_id"], json!(w.store.id));
             assert!(reply["file_id"].as_str().is_some_and(|id| !id.is_empty()));
         }
-        assert_eq!(locked(&w.v.stub.attached).len(), 2, "attached once per ingest");
-        let files = w.v.vs.list_files(&w.owner, &w.store.id, None, 100).await.unwrap();
+        assert_eq!(
+            locked(&w.v.stub.attached).len(),
+            2,
+            "attached once per ingest"
+        );
+        let files =
+            w.v.vs
+                .list_files(&w.owner, &w.store.id, None, 100)
+                .await
+                .unwrap();
         assert_eq!(files.data.len(), 2);
         w.v.close().await;
     })
@@ -209,7 +223,8 @@ async fn an_inline_text_document_is_stored_and_attached_to_the_callers_store_on_
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn another_teams_store_is_404_malware_is_400_and_an_oversized_document_is_413_and_nothing_is_stored() {
+async fn another_teams_store_is_404_malware_is_400_and_an_oversized_document_is_413_and_nothing_is_stored()
+ {
     bounded(async {
         let mut w = ingesting("ingest_http_refusals", |limits| limits.max_bytes = 100).await;
         let other_key = crate::app::responses::other_team_key(&mut w.v.w.rig, "other-team").await;
@@ -224,8 +239,13 @@ async fn another_teams_store_is_404_malware_is_400_and_an_oversized_document_is_
             )
             .await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}: a foreign store");
-            let (status, _) = post(&app, path, Some(&key), &inline(&w.store.id, "e.txt", EICAR)).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: a malware signature");
+            let (status, _) =
+                post(&app, path, Some(&key), &inline(&w.store.id, "e.txt", EICAR)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{path}: a malware signature"
+            );
             let (status, _) = post(
                 &app,
                 path,
@@ -233,9 +253,16 @@ async fn another_teams_store_is_404_malware_is_400_and_an_oversized_document_is_
                 &inline(&w.store.id, "big.txt", &"x".repeat(200)),
             )
             .await;
-            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: over the size cap");
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{path}: over the size cap"
+            );
         }
-        assert!(w.provider_files.received().is_empty(), "no refused document is stored");
+        assert!(
+            w.provider_files.received().is_empty(),
+            "no refused document is stored"
+        );
         assert_eq!(locked(&w.v.stub.attached).len(), 0);
         w.v.close().await;
     })
@@ -265,13 +292,19 @@ async fn post_multipart(app: &Router, path: &str, key: &str, body: Vec<u8>) -> (
             format!("multipart/form-data; boundary={BOUNDARY}"),
         )
         .header(header::AUTHORIZATION, format!("Bearer {key}"))
-        .extension(ConnectInfo(std::net::SocketAddr::from(([10, 1, 2, 3], 40_000))))
+        .extension(ConnectInfo(std::net::SocketAddr::from((
+            [10, 1, 2, 3],
+            40_000,
+        ))))
         .body(Body::from(body))
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 #[tokio::test]
@@ -289,8 +322,16 @@ async fn a_multipart_file_part_is_stored_and_attached_to_the_callers_store_on_bo
             assert_eq!(reply["vector_store_id"], json!(w.store.id));
             assert!(reply["file_id"].as_str().is_some_and(|id| !id.is_empty()));
         }
-        assert_eq!(locked(&w.v.stub.attached).len(), 2, "attached once per ingest");
-        let files = w.v.vs.list_files(&w.owner, &w.store.id, None, 100).await.unwrap();
+        assert_eq!(
+            locked(&w.v.stub.attached).len(),
+            2,
+            "attached once per ingest"
+        );
+        let files =
+            w.v.vs
+                .list_files(&w.owner, &w.store.id, None, 100)
+                .await
+                .unwrap();
         assert_eq!(files.data.len(), 2);
         w.v.close().await;
     })
@@ -307,9 +348,16 @@ async fn an_oversized_multipart_file_part_is_413_on_both_paths_and_nothing_is_st
         for path in PATHS {
             let body = multipart_body(&w.store.id, "big.txt", &"x".repeat(200));
             let (status, _) = post_multipart(&app, path, &key, body).await;
-            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: over the size cap");
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{path}: over the size cap"
+            );
         }
-        assert!(w.provider_files.received().is_empty(), "no refused document is stored");
+        assert!(
+            w.provider_files.received().is_empty(),
+            "no refused document is stored"
+        );
         assert_eq!(locked(&w.v.stub.attached).len(), 0);
         w.v.close().await;
     })

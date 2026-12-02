@@ -785,14 +785,7 @@ async fn server_settings_are_written_by_an_update_and_the_default_group_must_be_
     };
     let put = async |version: &Value, body: Value| {
         let if_match = [("if-match", version.as_u64().unwrap().to_string())];
-        w.call(
-            "PUT",
-            &path,
-            &admin,
-            &if_match,
-            Some(body),
-        )
-        .await
+        w.call("PUT", &path, &admin, &if_match, Some(body)).await
     };
 
     let (status, row) = put(
@@ -918,9 +911,7 @@ async fn the_review_list_shows_pending_submissions_to_the_organization_administr
     assert_eq!(status, StatusCode::CREATED, "{reply}");
     let id = reply["id"].as_str().unwrap().to_owned();
     let list = format!("/admin/v1/mcp-servers?org_id={}", w.org_a);
-    let (status, listed) = w
-        .call("GET", &list, &w.org_admin(w.org_a), &[], None)
-        .await;
+    let (status, listed) = w.call("GET", &list, &w.org_admin(w.org_a), &[], None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     let pending: Vec<&Value> = listed["items"]
         .as_array()
@@ -932,9 +923,7 @@ async fn the_review_list_shows_pending_submissions_to_the_organization_administr
     assert_eq!(pending[0]["id"], id);
     assert_eq!(pending[0]["name"], "awaiting");
     // Another organization's administrator has no view of it, by list or by read.
-    let (status, _) = w
-        .call("GET", &list, &w.org_admin(w.org_b), &[], None)
-        .await;
+    let (status, _) = w.call("GET", &list, &w.org_admin(w.org_b), &[], None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = w
         .call(
@@ -957,9 +946,7 @@ async fn the_review_list_shows_pending_submissions_to_the_organization_administr
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    let (_, listed) = w
-        .call("GET", &list, &w.org_admin(w.org_a), &[], None)
-        .await;
+    let (_, listed) = w.call("GET", &list, &w.org_admin(w.org_a), &[], None).await;
     assert!(
         listed["items"]
             .as_array()

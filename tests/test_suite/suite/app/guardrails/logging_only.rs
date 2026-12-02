@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::future::BoxFuture;
 use litellm_app::guardrails::logging::{
     Billee, LOGGING_ONLY_CONSUMER, LedgerPrincipals, LoggedBody, LoggedContent, LoggedPrincipals,
-    LoggingBilling,
-    LoggingOnlyChecks, LoggingOnlyServices, protocol_of,
+    LoggingBilling, LoggingOnlyChecks, LoggingOnlyServices, protocol_of,
 };
 use litellm_app::guardrails::resolver::{DriverFacts, DriverRule, NoPolicySource};
 use litellm_app::guardrails::runner::GuardrailRunner;

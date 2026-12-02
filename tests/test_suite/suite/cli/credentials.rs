@@ -44,7 +44,10 @@ fn directory_is_0700_and_a_wider_directory_is_refused() {
     let store = FileStore::new(&home.config_dir());
     store.save("default", &creds()).unwrap();
     std::fs::set_permissions(home.config_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(matches!(store.load("default"), Err(StoreError::InsecurePermissions { .. })));
+    assert!(matches!(
+        store.load("default"),
+        Err(StoreError::InsecurePermissions { .. })
+    ));
 }
 
 #[test]
@@ -71,7 +74,10 @@ async fn env_api_key_never_touches_disk() {
     )
     .await;
     assert!(output.status.success(), "{}", super::stderr(&output));
-    assert_eq!(script.seen()[0].headers["authorization"], "Bearer env-key-secret");
+    assert_eq!(
+        script.seen()[0].headers["authorization"],
+        "Bearer env-key-secret"
+    );
     assert!(!home.config_dir().join("credentials.toml").exists());
     assert!(!stdout(&output).contains("env-key-secret"));
 }
@@ -80,9 +86,19 @@ async fn env_api_key_never_touches_disk() {
 async fn stdin_api_key_is_used_and_not_stored() {
     let script = Script::start(|_| Reply::json(200, "{}")).await;
     let home = Home::new("cli_stdin_key");
-    let output = run_cli(&home, script.url().as_str(), &[], Some("stdin-key-secret\n"), &["--api-key-stdin", "whoami"]).await;
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        &[],
+        Some("stdin-key-secret\n"),
+        &["--api-key-stdin", "whoami"],
+    )
+    .await;
     assert!(output.status.success(), "{}", super::stderr(&output));
-    assert_eq!(script.seen()[0].headers["authorization"], "Bearer stdin-key-secret");
+    assert_eq!(
+        script.seen()[0].headers["authorization"],
+        "Bearer stdin-key-secret"
+    );
     assert!(!home.config_dir().join("credentials.toml").exists());
 }
 
@@ -92,11 +108,32 @@ async fn set_rejects_secret_keys_and_get_never_prints_credentials() {
     let store = FileStore::new(&home.config_dir());
     store.save("default", &creds()).unwrap();
     let url = "http://127.0.0.1:1";
-    let set = run_cli(&home, url, &[], None, &["config", "set", "access_token", "x"]).await;
+    let set = run_cli(
+        &home,
+        url,
+        &[],
+        None,
+        &["config", "set", "access_token", "x"],
+    )
+    .await;
     assert_eq!(set.status.code(), Some(1));
-    let remote = run_cli(&home, url, &[], None, &["config", "set", "base_url", "http://example.test"]).await;
+    let remote = run_cli(
+        &home,
+        url,
+        &[],
+        None,
+        &["config", "set", "base_url", "http://example.test"],
+    )
+    .await;
     assert_ne!(remote.status.code(), Some(0));
-    let ok = run_cli(&home, url, &[], None, &["config", "set", "default_model", "m1"]).await;
+    let ok = run_cli(
+        &home,
+        url,
+        &[],
+        None,
+        &["config", "set", "default_model", "m1"],
+    )
+    .await;
     assert!(ok.status.success(), "{}", super::stderr(&ok));
     let get = run_cli(&home, url, &[], None, &["config", "get"]).await;
     let text = stdout(&get);
@@ -139,7 +176,9 @@ mod keyring_store {
             Ok(self.0.borrow().get(account).cloned())
         }
         fn set(&self, account: &str, value: &str) -> Result<(), BackendError> {
-            self.0.borrow_mut().insert(account.to_owned(), value.to_owned());
+            self.0
+                .borrow_mut()
+                .insert(account.to_owned(), value.to_owned());
             Ok(())
         }
         fn delete(&self, account: &str) -> Result<(), BackendError> {
@@ -148,7 +187,10 @@ mod keyring_store {
         }
     }
 
-    fn store(home: &Home, backend: impl SecretBackend + 'static) -> (KeyringStore, Rc<RefCell<Vec<String>>>) {
+    fn store(
+        home: &Home,
+        backend: impl SecretBackend + 'static,
+    ) -> (KeyringStore, Rc<RefCell<Vec<String>>>) {
         let notices = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&notices);
         let store = KeyringStore::new(
@@ -165,10 +207,24 @@ mod keyring_store {
         let (store, notices) = store(&home, Unavailable);
         store.save("default", &creds()).unwrap();
         store
-            .save_key("default", "integration:claude:h", &SavedKey { secret: SecretValue::new("k"), expires_at: Some(9) })
+            .save_key(
+                "default",
+                "integration:claude:h",
+                &SavedKey {
+                    secret: SecretValue::new("k"),
+                    expires_at: Some(9),
+                },
+            )
             .unwrap();
         assert_eq!(store.load("default").unwrap().unwrap().subject, "u1");
-        assert_eq!(store.load_key("default", "integration:claude:h").unwrap().unwrap().expires_at, Some(9));
+        assert_eq!(
+            store
+                .load_key("default", "integration:claude:h")
+                .unwrap()
+                .unwrap()
+                .expires_at,
+            Some(9)
+        );
         assert!(home.config_dir().join("credentials.toml").exists());
         assert_eq!(notices.borrow().len(), 1, "{:?}", notices.borrow());
         assert!(notices.borrow()[0].contains("credentials.toml"));
@@ -187,7 +243,15 @@ mod keyring_store {
         store.save("default", &creds()).unwrap();
         assert!(file.load("default").unwrap().is_none());
         assert!(notices.borrow().is_empty());
-        assert_eq!(store.load("default").unwrap().unwrap().access_token.expose(), "access-secret-1");
+        assert_eq!(
+            store
+                .load("default")
+                .unwrap()
+                .unwrap()
+                .access_token
+                .expose(),
+            "access-secret-1"
+        );
         assert_eq!(memory.0.borrow().len(), 1);
         store.delete("default").unwrap();
         assert!(memory.0.borrow().is_empty());
@@ -196,9 +260,15 @@ mod keyring_store {
     #[test]
     fn the_config_dir_variable_wins_over_home() {
         let both = FixedEnv::of(&[("LITELLM_CONFIG_DIR", "/x/cfg"), ("HOME", "/h")]);
-        assert_eq!(config_dir(&both).unwrap(), std::path::PathBuf::from("/x/cfg"));
+        assert_eq!(
+            config_dir(&both).unwrap(),
+            std::path::PathBuf::from("/x/cfg")
+        );
         let home_only = FixedEnv::of(&[("HOME", "/h")]);
-        assert_eq!(config_dir(&home_only).unwrap(), std::path::PathBuf::from("/h/.config/litellm"));
+        assert_eq!(
+            config_dir(&home_only).unwrap(),
+            std::path::PathBuf::from("/h/.config/litellm")
+        );
         assert!(config_dir(&FixedEnv::of(&[])).is_err());
     }
 }

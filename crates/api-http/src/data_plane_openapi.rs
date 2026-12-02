@@ -505,10 +505,7 @@ const FAMILIES: &[Family] = &[
     Family {
         tag: "traces",
         prefixes: &[""],
-        operations: &[
-            ("POST", "/v1/traces"),
-            ("POST", "/v1/logs"),
-        ],
+        operations: &[("POST", "/v1/traces"), ("POST", "/v1/logs")],
     },
     Family {
         tag: "ui-plugins",

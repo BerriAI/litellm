@@ -136,10 +136,10 @@ pub fn window_start(period: &BudgetPeriod, now: Timestamp) -> Result<Timestamp, 
                 .saturating_mul(12)
                 .saturating_add(i64::from(civil.month()) - 1);
             let start = months.saturating_sub(months.rem_euclid(i64::from(period.count.get())));
-            let year = i16::try_from(1970 + start.div_euclid(12))
-                .map_err(|_| PeriodError::OutOfRange)?;
-            let month = i8::try_from(start.rem_euclid(12) + 1)
-                .map_err(|_| PeriodError::OutOfRange)?;
+            let year =
+                i16::try_from(1970 + start.div_euclid(12)).map_err(|_| PeriodError::OutOfRange)?;
+            let month =
+                i8::try_from(start.rem_euclid(12) + 1).map_err(|_| PeriodError::OutOfRange)?;
             civil::date(year, month, 1)
                 .to_zoned(TimeZone::UTC)
                 .map(|zoned| zoned.timestamp())

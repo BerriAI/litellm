@@ -607,7 +607,11 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         let answer = self
             .p
             .guardrails
-            .check_input(principal, &agent.spec.guardrails, &guarded_text(rpc_request))
+            .check_input(
+                principal,
+                &agent.spec.guardrails,
+                &guarded_text(rpc_request),
+            )
             .await;
         guardrail_refusal(answer, (agent, &rpc_request.id), "message")
     }

@@ -113,7 +113,10 @@ async fn a_request_that_asks_for_redaction_keeps_at_most_redacted_content_and_ne
         let none = Recording::under(policy(ContentMode::None, true));
         let rig = world("redact_never_widens", &none).await;
         rig.call(redacting(true), &[]).await.unwrap();
-        assert!(none.sealed().is_empty(), "redact = true keeps nothing the policy does not keep");
+        assert!(
+            none.sealed().is_empty(),
+            "redact = true keeps nothing the policy does not keep"
+        );
         rig.close().await;
     })
     .await;
@@ -121,7 +124,8 @@ async fn a_request_that_asks_for_redaction_keeps_at_most_redacted_content_and_ne
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn switching_redaction_off_needs_the_capability_and_a_policy_that_allows_it_and_stops_at_redacted() {
+async fn switching_redaction_off_needs_the_capability_and_a_policy_that_allows_it_and_stops_at_redacted()
+ {
     bounded(async {
         let allowing = Recording::under(policy(ContentMode::None, true));
         let rig = world("redact_optout_allowed", &allowing).await;
@@ -134,7 +138,11 @@ async fn switching_redaction_off_needs_the_capability_and_a_policy_that_allows_i
             "the opt-out needs the capability: {without:?}"
         );
         assert!(allowing.sealed().is_empty());
-        rig.caps.0.lock().unwrap().insert(Capability::RedactionOptOut);
+        rig.caps
+            .0
+            .lock()
+            .unwrap()
+            .insert(Capability::RedactionOptOut);
         rig.call(redacting(false), &[]).await.unwrap();
         assert_eq!(
             allowing.sealed(),
@@ -145,7 +153,11 @@ async fn switching_redaction_off_needs_the_capability_and_a_policy_that_allows_i
 
         let refusing = Recording::under(policy(ContentMode::None, false));
         let rig = world("redact_optout_refused_by_policy", &refusing).await;
-        rig.caps.0.lock().unwrap().insert(Capability::RedactionOptOut);
+        rig.caps
+            .0
+            .lock()
+            .unwrap()
+            .insert(Capability::RedactionOptOut);
         rig.call(redacting(false), &[]).await.unwrap();
         assert!(
             refusing.sealed().is_empty(),
@@ -180,7 +192,10 @@ async fn the_disable_message_redaction_header_is_the_same_opt_out_and_fails_clos
             "{conflicting:?}"
         );
         let invalid = rig
-            .call(chat("rows"), &[("litellm-disable-message-redaction", "maybe")])
+            .call(
+                chat("rows"),
+                &[("litellm-disable-message-redaction", "maybe")],
+            )
             .await;
         assert!(
             matches!(
@@ -189,11 +204,21 @@ async fn the_disable_message_redaction_header_is_the_same_opt_out_and_fails_clos
             ),
             "{invalid:?}"
         );
-        rig.call(chat("rows"), &[("litellm-disable-message-redaction", "false")])
-            .await
-            .unwrap();
-        assert!(allowing.sealed().is_empty(), "a header that asks for nothing relaxes nothing");
-        rig.caps.0.lock().unwrap().insert(Capability::RedactionOptOut);
+        rig.call(
+            chat("rows"),
+            &[("litellm-disable-message-redaction", "false")],
+        )
+        .await
+        .unwrap();
+        assert!(
+            allowing.sealed().is_empty(),
+            "a header that asks for nothing relaxes nothing"
+        );
+        rig.caps
+            .0
+            .lock()
+            .unwrap()
+            .insert(Capability::RedactionOptOut);
         rig.call(chat("rows"), &header).await.unwrap();
         assert_eq!(allowing.sealed(), vec![ContentMode::Redacted]);
         rig.close().await;
