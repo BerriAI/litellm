@@ -44,6 +44,8 @@ def prices() -> dict:
         ("databricks/databricks-gemini-nano-banana-2-1", "databricks", "chat"),
         ("azure_ai/MAI-Image-2.7", "azure_ai", "image_generation"),
         ("azure_ai/MAI-Image-2.7-Flash", "azure_ai", "image_generation"),
+        ("mistral/zai-glm-5-4", "mistral", "chat"),
+        ("nebius/zai-org/GLM-5.4", "nebius", "chat"),
     ),
 )
 def test_provider_model_info_resolves_in_its_published_mode(
@@ -58,6 +60,8 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
+        ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
     ),
 )
 def test_registry_models_resolve_on_their_published_endpoints(
@@ -65,6 +69,21 @@ def test_registry_models_resolve_on_their_published_endpoints(
 ) -> None:
     info: Final = litellm.get_model_info(model)
     assert (info["mode"], info["supported_endpoints"]) == (mode, list(endpoints))
+
+
+def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: None, prices: CostMap) -> None:
+    model: Final = "gemini/gemini-4-live-translate"
+    row: Final = prices[model]
+    usage: Final = Usage(
+        prompt_tokens=10,
+        completion_tokens=15,
+        prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=10, text_tokens=0),
+        completion_tokens_details=CompletionTokensDetailsWrapper(audio_tokens=12, text_tokens=3),
+    )
+
+    assert litellm.cost_per_token(model=model, usage_object=usage) == pytest.approx(
+        (10 * row["input_cost_per_audio_token"], 12 * row["output_cost_per_audio_token"])
+    )
 
 
 @pytest.mark.parametrize(
