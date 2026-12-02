@@ -2,6 +2,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, chain, pairwise
+from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import Field, NonNegativeInt, TypeAdapter, ValidationError
@@ -17,8 +18,20 @@ from litellm.types.utils import Message
 
 THINKING_TEXT_LAYOUT_KEY: Final = "thinking_text_layout"
 
+_SERVER_TOOL_CALLS_KEY: Final = "server_tool_calls"
+_WEB_SEARCH_CALLS_KEY: Final = "web_search_calls"
+_WEB_SEARCH_RESULTS_KEY: Final = "web_search_results"
 _PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset(
-    {"thinking_blocks", "citation", "input_transformations", "stop_reason", "stop_details"}
+    {
+        "thinking_blocks",
+        "citation",
+        "input_transformations",
+        "stop_reason",
+        "stop_details",
+        _SERVER_TOOL_CALLS_KEY,
+        _WEB_SEARCH_CALLS_KEY,
+        _WEB_SEARCH_RESULTS_KEY,
+    }
 )
 
 
@@ -35,7 +48,13 @@ class TextRun:
     type: Literal["text"] = "text"
 
 
-LayoutRun: TypeAlias = ThinkingRun | TextRun
+@dataclass(frozen=True, slots=True)
+class SearchRun:
+    call_id: str
+    type: Literal["search"] = "search"
+
+
+LayoutRun: TypeAlias = ThinkingRun | TextRun | SearchRun
 ThinkingTextLayout: TypeAlias = tuple[LayoutRun, ...]
 
 _LAYOUT_ADAPTER: Final = TypeAdapter(tuple[Annotated[LayoutRun, Field(discriminator="type")], ...])
@@ -47,6 +66,8 @@ def _is_empty(run: LayoutRun) -> bool:
             return blocks == 0 and chars == 0
         case TextRun(chars=chars):
             return chars == 0
+        case SearchRun():
+            return False
 
 
 def _merged(first: LayoutRun, second: LayoutRun) -> LayoutRun | None:
@@ -70,7 +91,10 @@ def extend_layout(layout: ThinkingTextLayout, run: LayoutRun) -> ThinkingTextLay
 
 def interleaved_layout(runs: Iterable[LayoutRun]) -> ThinkingTextLayout | None:
     layout: Final[ThinkingTextLayout] = reduce(extend_layout, runs, ())
-    if not any(isinstance(prior, TextRun) and isinstance(run, ThinkingRun) for prior, run in pairwise(layout)):
+    first_thinking: Final = next((index for index, run in enumerate(layout) if isinstance(run, ThinkingRun)), None)
+    if first_thinking is None:
+        return None
+    if first_thinking == 0 and not any(isinstance(run, ThinkingRun | SearchRun) for run in layout[1:]):
         return None
     return layout
 
@@ -81,6 +105,8 @@ def _run_json(run: LayoutRun) -> Mapping[str, str | int]:
             return {"type": run.type, "blocks": blocks, "chars": chars}
         case TextRun(chars=chars):
             return {"type": run.type, "chars": chars}
+        case SearchRun(call_id=call_id):
+            return {"type": run.type, "call_id": call_id}
 
 
 def layout_hidden_param(layout: ThinkingTextLayout) -> tuple[Mapping[str, str | int], ...]:
@@ -116,18 +142,51 @@ def delta_thinking_run(delta: object) -> ThinkingRun:
     )
 
 
-def _delta_runs(delta: object) -> tuple[LayoutRun, LayoutRun]:
+def _delta_runs(delta: object, started_searches: Sequence[str] = ()) -> tuple[LayoutRun, ...]:
     content: Final = _field(delta, "content")
-    return delta_thinking_run(delta), TextRun(chars=len(content) if isinstance(content, str) else 0)
+    return (
+        delta_thinking_run(delta),
+        TextRun(chars=len(content) if isinstance(content, str) else 0),
+        *map(SearchRun, started_searches),
+    )
 
 
 def _carries_thinking_or_text(delta: object) -> bool:
     return not all(map(_is_empty, _delta_runs(delta)))
 
 
+def _provider_fields(delta: object) -> Mapping[str, object]:
+    return as_str_mapping(_field(delta, "provider_specific_fields")) or {}
+
+
 def _is_plain_delta(delta: object) -> bool:
-    provider_fields: Final = as_str_mapping(_field(delta, "provider_specific_fields")) or {}
-    return provider_fields.keys() <= _PLAIN_DELTA_PROVIDER_FIELDS
+    return _provider_fields(delta).keys() <= _PLAIN_DELTA_PROVIDER_FIELDS
+
+
+def _web_search_call_ids(delta: object) -> tuple[str, ...]:
+    return tuple(as_str_mapping(_provider_fields(delta).get(_WEB_SEARCH_CALLS_KEY)) or ())
+
+
+def _server_tool_call_ids(delta: object) -> frozenset[object]:
+    calls: Final = as_object_list(_provider_fields(delta).get(_SERVER_TOOL_CALLS_KEY)) or ()
+    return frozenset(_field(call, "id") for call in calls)
+
+
+def _started_searches(seen: frozenset[str], call_ids: Sequence[str]) -> tuple[str, ...]:
+    return tuple(call_id for call_id in call_ids if call_id not in seen)
+
+
+def _with_searches(seen: frozenset[str], call_ids: Sequence[str]) -> frozenset[str]:
+    return seen.union(call_ids)
+
+
+def _is_placeable_stream(deltas: Sequence[object], searched: frozenset[str]) -> bool:
+    server_tool_call_ids: Final = frozenset(chain.from_iterable(map(_server_tool_call_ids, deltas)))
+    return all(map(_is_plain_delta, deltas)) and server_tool_call_ids <= searched
+
+
+def _runs_after_tool_calls(deltas: Sequence[object], started: Sequence[Sequence[str]]) -> bool:
+    return any(map(_carries_thinking_or_text, deltas)) or any(started)
 
 
 def _first_choice_delta(chunk: object) -> object:
@@ -140,9 +199,14 @@ def streamed_layout(chunks: Iterable[object]) -> ThinkingTextLayout | None:
     first_tool_call: Final = next(
         (index for index, delta in enumerate(deltas) if _field(delta, "tool_calls")), len(deltas)
     )
-    if not all(map(_is_plain_delta, deltas)) or any(map(_carries_thinking_or_text, deltas[first_tool_call:])):
+    search_ids: Final = tuple(map(_web_search_call_ids, deltas))
+    seen_before: Final = tuple(accumulate(search_ids, _with_searches, initial=frozenset[str]()))
+    started: Final = tuple(map(_started_searches, seen_before, search_ids))
+    if not _is_placeable_stream(deltas, seen_before[-1]) or _runs_after_tool_calls(
+        deltas[first_tool_call:], started[first_tool_call:]
+    ):
         return None
-    return interleaved_layout(chain.from_iterable(map(_delta_runs, deltas[:first_tool_call])))
+    return interleaved_layout(chain.from_iterable(map(_delta_runs, deltas[:first_tool_call], started)))
 
 
 def logged_with_layout(logged: object, hidden_params: Mapping[str, object] | None) -> object:
@@ -177,6 +241,8 @@ def _run_sizes(run: LayoutRun) -> tuple[int, int, int]:
             return blocks, chars, 0
         case TextRun(chars=chars):
             return 0, 0, chars
+        case SearchRun():
+            return 0, 0, 0
 
 
 def _summed(first: tuple[int, int, int], second: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -220,6 +286,8 @@ def _run_message(message: Message, parts: _MessageParts, run: LayoutRun, end: tu
             return message.model_copy(update={"thinking_blocks": list(run_blocks), "reasoning_content": run_reasoning})
         case TextRun(chars=chars):
             return message.model_copy(update={"content": parts.content[content_end - chars : content_end]})
+        case SearchRun():
+            return message
 
 
 def split_message_by_layout(
@@ -236,17 +304,50 @@ def split_message_by_layout(
     return split if len(split) == len(layout) else None
 
 
+_SEARCH_ITEM_ID_KEYS: Final = MappingProxyType({_SERVER_TOOL_CALLS_KEY: "id", _WEB_SEARCH_RESULTS_KEY: "tool_use_id"})
+
+
+def _search_items(fields: Mapping[str, object], name: str, call_ids: frozenset[str]) -> tuple[object, ...]:
+    items: Final = as_object_list(fields.get(name)) or ()
+    return tuple(item for item in items if _field(item, _SEARCH_ITEM_ID_KEYS[name]) in call_ids)
+
+
+def _search_fields(fields: Mapping[str, object], call_ids: frozenset[str]) -> Mapping[str, tuple[object, ...]]:
+    found: Final = {name: _search_items(fields, name, call_ids) for name in _SEARCH_ITEM_ID_KEYS}
+    return MappingProxyType({name: items for name, items in found.items() if items})
+
+
 def _turn_message(message: Message, turn: Sequence[tuple[LayoutRun, Message]], is_last: bool) -> Message:
     thinking: Final = next((run_message for run, run_message in turn if isinstance(run, ThinkingRun)), None)
     text: Final = next((run_message for run, run_message in turn if isinstance(run, TextRun)), None)
     thinking_blocks: Final = thinking.thinking_blocks if thinking is not None else None
     reasoning: Final = thinking.reasoning_content if thinking is not None else None
     content: Final = text.content if text is not None else None
+    fields: Final = as_str_mapping(attribute_or_none(message, "provider_specific_fields")) or {}
+    call_ids: Final = frozenset(run.call_id for run, _ in turn if isinstance(run, SearchRun))
+    searches: Final = {name: list(items) for name, items in _search_fields(fields, call_ids).items()}
     if not is_last:
-        return Message(content=content, thinking_blocks=thinking_blocks, reasoning_content=reasoning)
+        return Message(
+            content=content,
+            thinking_blocks=thinking_blocks,
+            reasoning_content=reasoning,
+            provider_specific_fields=searches or None,
+        )
     return message.model_copy(
-        update={"thinking_blocks": thinking_blocks, "reasoning_content": reasoning, "content": content}
+        update={
+            "thinking_blocks": thinking_blocks,
+            "reasoning_content": reasoning,
+            "content": content,
+            "provider_specific_fields": {
+                **{name: value for name, value in fields.items() if name not in _SEARCH_ITEM_ID_KEYS},
+                **searches,
+            },
+        }
     )
+
+
+def _starts_turn(previous: LayoutRun | None, run: LayoutRun) -> bool:
+    return previous is None or isinstance(previous, SearchRun) or isinstance(run, ThinkingRun | SearchRun)
 
 
 def replay_messages(message: Message) -> tuple[Message, ...]:
@@ -254,6 +355,8 @@ def replay_messages(message: Message) -> tuple[Message, ...]:
     run_messages: Final = split_message_by_layout(message, layout) if layout is not None else None
     if layout is None or run_messages is None:
         return (message,)
-    starts: Final = tuple(index for index, run in enumerate(layout) if index == 0 or isinstance(run, ThinkingRun))
+    starts: Final = tuple(
+        index for index, (previous, run) in enumerate(zip((None, *layout), layout)) if _starts_turn(previous, run)
+    )
     turns: Final = tuple(run_messages[start:end] for start, end in pairwise((*starts, len(run_messages))))
     return tuple(_turn_message(message, turn, index == len(turns) - 1) for index, turn in enumerate(turns))

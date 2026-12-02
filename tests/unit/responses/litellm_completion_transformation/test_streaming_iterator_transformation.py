@@ -2811,3 +2811,75 @@ async def test_streamed_interleaved_thinking_gets_a_reasoning_item_per_run_only_
     ]
     assert added == output_types
     assert [item.type for item in events[-1].response.output] == output_types
+
+
+def _streamed_search(index: int, call_id: str, query: str) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "server_tool_use", "id": call_id, "name": "web_search", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "input_json_delta", "partial_json": json.dumps({"query": query})},
+        },
+        {"type": "content_block_stop", "index": index},
+        {
+            "type": "content_block_start",
+            "index": index + 1,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": call_id,
+                "content": [{"type": "web_search_result", "title": query, "url": "https://example.com/marks"}],
+            },
+        },
+        {"type": "content_block_stop", "index": index + 1},
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_searches_streamed_between_text_and_the_first_thinking_open_where_claude_ran_them(
+    sync_mode: bool,
+) -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    stream: Final = (
+        _STREAMED_INTERLEAVED_THINKING[0],
+        *_streamed_text(0, "Let me look up how watchmakers marked their work."),
+        *_streamed_search(1, "srvtoolu_01Marks", "watchmaker marks inside casebacks"),
+        *_streamed_search(3, "srvtoolu_01Restart", "restarting a stopped watch"),
+        *_streamed_thinking(5, "Both searches agree on the mark.", "CAQS8msKEAgUGAI4AUIIdGhpbmtpbmcSDJiJ9x/N"),
+        *_streamed_text(6, "Ines opened the caseback and found her own mark."),
+        *_STREAMED_INTERLEAVED_THINKING[-2:],
+    )
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(map(parser.chunk_parser, stream)),
+        request_input="Look it up, then finish the story.",
+        responses_api_request={"tools": [{"type": "web_search"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    added: Final = [
+        (event.output_index, event.item.type, event.item.id)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+    ]
+    assert [(item_type, item_id) for _, item_type, item_id in added if item_type == "web_search_call"] == [
+        ("web_search_call", "ws_srvtoolu_01Marks"),
+        ("web_search_call", "ws_srvtoolu_01Restart"),
+    ]
+    assert [item_type for _, item_type, _ in added] == [
+        "message",
+        "web_search_call",
+        "web_search_call",
+        "reasoning",
+        "message",
+    ]
+    assert [(index, item.type, item.id) for index, item in enumerate(events[-1].response.output)] == added

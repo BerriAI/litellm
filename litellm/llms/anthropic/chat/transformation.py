@@ -83,6 +83,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn
 from litellm.litellm_core_utils.thinking_text_layout import (
     THINKING_TEXT_LAYOUT_KEY,
     LayoutRun,
+    SearchRun,
     TextRun,
     ThinkingRun,
     ThinkingTextLayout,
@@ -620,6 +621,12 @@ def _layout_runs_of_block(block: object) -> tuple[LayoutRun, ...] | None:
             return (ThinkingRun(blocks=1, chars=0),)
         case {"type": "text", "text": str() as text}:
             return (TextRun(chars=len(text)),)
+        case {"type": "server_tool_use", "name": str() as name, "id": str() as call_id} if (
+            name in HOSTED_WEB_TOOL_NAMES
+        ):
+            return (SearchRun(call_id=call_id),)
+        case {"type": "web_search_tool_result" | "web_fetch_tool_result"}:
+            return ()
         case _:
             return None
 

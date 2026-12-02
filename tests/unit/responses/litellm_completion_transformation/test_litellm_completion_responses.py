@@ -9545,6 +9545,11 @@ def test_a_thinking_text_layout_that_fits_the_message_gives_each_run_its_own_ite
             id="no_thinking_after_text",
         ),
         pytest.param(list(_STORY_LAYOUT), {"annotations": [_URL_CITATION]}, id="message_with_annotations"),
+        pytest.param(
+            [*_STORY_LAYOUT[:2], {"type": "search", "call_id": "srvtoolu_01NotInTheResponse"}, *_STORY_LAYOUT[2:]],
+            {},
+            id="search_the_response_lacks",
+        ),
     ],
 )
 def test_a_thinking_text_layout_that_does_not_fit_the_message_keeps_one_reasoning_and_one_message_item(
