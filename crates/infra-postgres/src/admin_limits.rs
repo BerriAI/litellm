@@ -7,10 +7,11 @@
 use std::collections::BTreeSet;
 
 use litellm_domain::admin::VisibleScope;
-use litellm_domain::ids::{EndUserId, LimitTemplateId, OrgId};
+use litellm_domain::ids::{ApiKeyId, EndUserId, LimitTemplateId, OrgId, TeamId};
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::tenancy::{
-    AuditEntry, ConflictKind, LimitTarget, LimitTemplateRepo, TemplateRow, TenancyError,
+    AuditEntry, ConflictKind, LimitTarget, LimitTemplateRepo, TemplateReferrers, TemplateRow,
+    TenancyError,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -287,6 +288,86 @@ impl LimitTemplateRepo for PgLimitTemplateRepo {
         .await?;
         commit(tx).await?;
         version_of(row.version)
+    }
+
+    async fn template_referrers(
+        &self,
+        scope: &VisibleScope,
+        id: LimitTemplateId,
+        per_kind: u32,
+    ) -> Result<TemplateReferrers, TenancyError> {
+        let Some((platform, orgs, teams, _projects)) = scope_arrays(scope) else {
+            return Ok(TemplateReferrers::default());
+        };
+        let raw = to_uuid(id.ulid());
+        let fetch = i64::from(per_kind) + 1;
+        let mut found = TemplateReferrers::default();
+        let team_rows = sqlx::query!(
+            "SELECT id, org_id, name FROM teams
+              WHERE limit_template_id = $1 AND deleted_at IS NULL
+                AND ($2 OR org_id = ANY($3) OR id = ANY($4))
+              ORDER BY id LIMIT $5",
+            raw,
+            platform,
+            &orgs,
+            &teams,
+            fetch
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        let key_rows = sqlx::query!(
+            "SELECT id, org_id, name FROM api_keys
+              WHERE limit_template_id = $1 AND deleted_at IS NULL
+                AND ($2 OR org_id = ANY($3) OR team_id = ANY($4))
+              ORDER BY id LIMIT $5",
+            raw,
+            platform,
+            &orgs,
+            &teams,
+            fetch
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        // An end user belongs to an organization, never to a team: a team-scoped reader sees none.
+        let end_user_rows = sqlx::query!(
+            "SELECT id, org_id, external_id FROM end_users
+              WHERE limit_template_id = $1 AND ($2 OR org_id = ANY($3))
+              ORDER BY id LIMIT $4",
+            raw,
+            platform,
+            &orgs,
+            fetch
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        let cap = usize::try_from(per_kind).unwrap_or(usize::MAX);
+        found.truncated =
+            team_rows.len() > cap || key_rows.len() > cap || end_user_rows.len() > cap;
+        found.teams = team_rows
+            .into_iter()
+            .take(cap)
+            .map(|r| (TeamId::new(from_uuid(r.id)), org_id(r.org_id), r.name))
+            .collect();
+        found.keys = key_rows
+            .into_iter()
+            .take(cap)
+            .map(|r| (ApiKeyId::new(from_uuid(r.id)), org_id(r.org_id), r.name))
+            .collect();
+        found.end_users = end_user_rows
+            .into_iter()
+            .take(cap)
+            .map(|r| {
+                (
+                    EndUserId::new(from_uuid(r.id)),
+                    org_id(r.org_id),
+                    r.external_id,
+                )
+            })
+            .collect();
+        Ok(found)
     }
 
     async fn delete_template(

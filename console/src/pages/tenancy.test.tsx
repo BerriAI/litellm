@@ -152,6 +152,25 @@ describe('tenancy', () => {
     expect(within(again).queryByText('console-team-key')).toBeNull();
   });
 
+  it('pages_tenancy::template_referrers_report_reads_the_templates_referrer_route', async () => {
+    await openAs('admin', 'budgets');
+    const made = await request<{ id: string }>('POST', '/admin/v1/limit-policy-templates', {
+      body: { name: `console-referrers-${crypto.randomUUID()}`, policy: {} },
+    });
+    cleanup();
+    await openAs('admin', 'budgets');
+    const section = await sectionOf('budgets', 'referrers_update_together');
+    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
+    await loadFor(section, 'id', made.data.id);
+    // Nothing refers to the new template: the three kinds the route names are empty lists.
+    await waitFor(() => expect(within(section).queryAllByText(say('shell.loading'))).toEqual([]));
+    const reply = await request<{ teams: unknown[]; keys: unknown[]; end_users: unknown[]; truncated: boolean }>(
+      'GET',
+      `/admin/v1/limit-policy-templates/${made.data.id}/referrers`,
+    );
+    expect(reply.data).toEqual({ teams: [], keys: [], end_users: [], truncated: false });
+  });
+
   it('pages_tenancy::stale_version_conflict_prompts_reload_on_every_edit_form', async () => {
     // Every edit form of this batch: a write under If-Match (read from the resource's ETag or from
     // the version the reader saw in a list), whose server answer is 409.

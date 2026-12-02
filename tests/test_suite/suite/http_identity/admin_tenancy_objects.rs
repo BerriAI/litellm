@@ -349,3 +349,120 @@ async fn grants_access_groups_and_meta_roles() {
         "a viewer holds no write permission"
     );
 }
+
+fn referrer_ids(listed: &Value, kind: &str) -> Vec<String> {
+    listed[kind]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn template_referrers_list_only_the_entities_of_the_callers_visible_scope() {
+    let rig = AdminRig::new("tenancy_http_template_referrers").await;
+    let base = &rig.base;
+    let root = platform(&rig).await;
+    let boss = rig.browser_with("oa@example.test", None, true).await;
+    // A global template referred to by a team of each of two organizations.
+    let (status, global) = call(
+        &rig,
+        &root,
+        Method::POST,
+        "/admin/v1/limit-policy-templates",
+        None,
+        json!({"name": "shared", "policy": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{global}");
+    let global = global["id"].as_str().unwrap().to_owned();
+    let other = base
+        .tenancy
+        .create_org(
+            &base.root,
+            litellm_ports::tenancy::NewOrg {
+                name: "other-org".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let foreign = base
+        .tenancy
+        .create_team(
+            &base.root,
+            litellm_ports::tenancy::NewTeam {
+                org: other,
+                name: "foreign-team".into(),
+                limit_policy: None,
+                allowed_models: None,
+            },
+        )
+        .await
+        .unwrap();
+    let template = global.parse::<ulid::Ulid>().unwrap();
+    for team in [base.team, foreign] {
+        sqlx::query!(
+            "UPDATE teams SET limit_template_id = $1 WHERE id = $2",
+            litellm_infra_postgres::ids::to_uuid(template),
+            litellm_infra_postgres::ids::to_uuid(team.ulid())
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    let uri = format!("/admin/v1/limit-policy-templates/{global}/referrers");
+    // The platform administrator sees both teams and nothing else.
+    let (status, all) = get(&rig, &root, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let mut seen = referrer_ids(&all, "teams");
+    seen.sort();
+    let mut want = vec![base.team.to_string(), foreign.to_string()];
+    want.sort();
+    assert_eq!(seen, want);
+    assert!(referrer_ids(&all, "keys").is_empty());
+    assert!(referrer_ids(&all, "end_users").is_empty());
+    assert_eq!(all["truncated"], false);
+    // The organization administrator reads the same global template and sees only its own team:
+    // the other organization's referrer is not listed.
+    let (status, own) = get(&rig, &boss, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(referrer_ids(&own, "teams"), [base.team.to_string()]);
+    assert!(!own.to_string().contains(&foreign.to_string()));
+    // A template that does not exist, and another organization's own template, look missing.
+    let missing = ulid::Ulid::new();
+    let (status, _) = get(
+        &rig,
+        &boss,
+        &format!("/admin/v1/limit-policy-templates/{missing}/referrers"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, private) = call(
+        &rig,
+        &root,
+        Method::POST,
+        "/admin/v1/limit-policy-templates",
+        None,
+        json!({"owner_org_id": other.to_string(), "name": "theirs", "policy": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{private}");
+    let private = private["id"].as_str().unwrap().to_owned();
+    let (status, _) = get(
+        &rig,
+        &boss,
+        &format!("/admin/v1/limit-policy-templates/{private}/referrers"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A template nothing refers to lists nothing.
+    let (status, lonely) = get(
+        &rig,
+        &root,
+        &format!("/admin/v1/limit-policy-templates/{private}/referrers"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(referrer_ids(&lonely, "teams").is_empty());
+}
