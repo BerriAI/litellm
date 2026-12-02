@@ -936,26 +936,22 @@ def _unsigned_responses_item(item: object, separator: str) -> object:
     provider_fields: Final = _responses_item_fields(fields.get("provider_specific_fields")) or {}
     if not _is_thought_signed(fields, provider_fields, separator):
         return item
-    kept_provider_fields: Final = {key: value for key, value in provider_fields.items() if key != "thought_signature"}
-    unsigned_fields: Final = {
+    return {
         key: _unsigned_responses_item_field(key, value, separator)
         for key, value in fields.items()
         if key != "provider_specific_fields"
     }
-    return (
-        {**unsigned_fields, "provider_specific_fields": kept_provider_fields}
-        if kept_provider_fields
-        else unsigned_fields
-    )
 
 
 def responses_input_without_foreign_thought_signatures(
     request_input: _ResponsesInputT, model: str, custom_llm_provider: str | None
 ) -> _ResponsesInputT:
-    """Builds new items, so a fallback to a Gemini deployment still replays the caller's signed ids."""
+    """Builds new items, so a fallback to a Gemini deployment still replays the caller's signed ids.
+
+    A litellm_proxy target keeps them, since the LiteLLM behind it strips them for the deployment it routes to."""
     from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 
-    if _is_gemini_model(model, custom_llm_provider):
+    if custom_llm_provider == "litellm_proxy" or _is_gemini_model(model, custom_llm_provider):
         return request_input
     try:
         items: Final = _TOOL_LIST.validate_python(request_input, strict=True)

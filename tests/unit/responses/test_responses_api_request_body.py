@@ -1173,7 +1173,7 @@ _GEMINI_CALL_FIELDS: Final = {
 }
 
 
-def _gemini_call(call_id: str, provider_fields: Mapping[str, str] | None) -> dict[str, object]:
+def _gemini_call(call_id: str, provider_fields: Mapping[str, str] | None) -> Mapping[str, object]:
     return {
         **_GEMINI_CALL_FIELDS,
         "id": f"fc_{call_id}",
@@ -1182,7 +1182,7 @@ def _gemini_call(call_id: str, provider_fields: Mapping[str, str] | None) -> dic
     }
 
 
-def _weather_result(call_id: str) -> dict[str, str]:
+def _weather_result(call_id: str) -> Mapping[str, str]:
     return {"type": "function_call_output", "call_id": call_id, "output": '{"temp_c": 18}'}
 
 
@@ -1247,7 +1247,7 @@ async def test_aresponses_sends_a_gemini_function_call_to_openai_without_its_tho
 
 
 @pytest.mark.asyncio
-async def test_aresponses_keeps_other_provider_fields_on_a_gemini_function_call_sent_to_openai(
+async def test_aresponses_drops_every_provider_field_of_a_gemini_function_call_sent_to_openai(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -1263,10 +1263,7 @@ async def test_aresponses_keeps_other_provider_fields_on_a_gemini_function_call_
         input=[_WEATHER_QUESTION, gemini_call, _weather_result(_SIGNED_CALL_ID)],
     )
 
-    assert json.loads(upstream.calls[0].request.read())["input"][1] == {
-        **_UNSIGNED_REPLAY[1],
-        "provider_specific_fields": {"region": "eu"},
-    }
+    assert json.loads(upstream.calls[0].request.read())["input"][1] == _UNSIGNED_REPLAY[1]
 
 
 @pytest.mark.asyncio
@@ -1296,8 +1293,15 @@ async def test_aresponses_leaves_a_malformed_item_for_openai_to_reject_while_uns
 
 
 @pytest.mark.asyncio
-async def test_aresponses_replays_the_thought_signature_to_a_gemini_model_behind_a_litellm_proxy(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("litellm_proxy/gemini-3.8-flash", id="gemini-name"),
+        pytest.param("litellm_proxy/team-fast-model", id="alias-without-gemini-in-its-name"),
+    ],
+)
+async def test_aresponses_replays_the_thought_signature_to_a_litellm_proxy_target(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -1311,7 +1315,7 @@ async def test_aresponses_replays_the_thought_signature_to_a_gemini_model_behind
     ]
 
     await litellm.aresponses(
-        model="litellm_proxy/gemini-3.8-flash",
+        model=model,
         api_base="https://gateway.example.com/v1",
         api_key="fake-api-key",
         input=replay,
