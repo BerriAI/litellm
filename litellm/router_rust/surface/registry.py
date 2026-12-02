@@ -598,15 +598,30 @@ def register_deployment_in_model_cost(
             add_to_provider_model_sets=False,
         )
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
+    catalog: Final = catalog_with_runtime_registrations()
     shared_model_info: Final = _shared_backend_model_info_for_keys(
-        catalog=catalog_with_runtime_registrations(),
+        catalog=catalog,
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
         shared_model_info=shared_backend_model_info(registered),
     )
     register_model(
-        model_cost={key: keep_registered_mode(key, shared_model_info) for key in backend_keys},
+        model_cost={
+            key: keep_registered_mode(key, _keeping_row_provider(catalog, key, shared_model_info))
+            for key in backend_keys
+        },
         persist_across_reloads=False,
     )
+
+
+def _keeping_row_provider(
+    catalog: Mapping[str, Mapping[str, object]], backend_key: str, shared_model_info: Mapping[str, object]
+) -> Mapping[str, object]:
+    """``shared_model_info`` without a ``litellm_provider`` that differs from the one the row already names, since
+    the row is shared by every deployment of the model and a lookup under its own provider rejects any other."""
+    row_provider: Final = (catalog.get(model_cost_registration_key(backend_key)) or {}).get("litellm_provider")
+    if row_provider is None or row_provider == shared_model_info.get("litellm_provider"):
+        return shared_model_info
+    return without(shared_model_info, "litellm_provider")
 
 
 def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> None:

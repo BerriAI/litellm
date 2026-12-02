@@ -2472,6 +2472,96 @@ def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_th
     assert cost == pytest.approx((1000 * 2e-6 + 200 * 8e-6) * 0.5)
 
 
+@pytest.mark.parametrize("declared_provider", (None, "azure"))
+def test_realtime_session_bills_the_deployment_prices_whatever_provider_it_declares(
+    declared_provider: str | None,
+) -> None:
+    deployment_id: Final = _priced_deployment_id(
+        "openai/gpt-realtime-2.1", {"input_cost_per_token": 3e-6, "output_cost_per_token": 9e-6}, declared_provider
+    )
+    session: Final = LiteLLMRealtimeStreamLoggingObject(
+        usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200),
+        results=[
+            {"type": "session.created", "session": {"model": "gpt-realtime-2.1"}},
+            {
+                "type": "response.done",
+                "response": {"usage": {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200}},
+            },
+        ],
+    )
+
+    cost: Final = completion_cost(
+        completion_response=session,
+        model="gpt-realtime-2.1",
+        call_type=CallTypes.arealtime.value,
+        custom_llm_provider="openai",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(1000 * 3e-6 + 200 * 9e-6)
+
+
+def _gpt_deployment_ids(*declared_providers: str | None) -> tuple[str, ...]:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-deployment",
+                "litellm_params": {
+                    "model": "openai/gpt-6.2-sol",
+                    "api_key": "sk-test",
+                    "input_cost_per_token": 1e-6,
+                    "output_cost_per_token": 2e-6,
+                },
+                "model_info": {} if declared_provider is None else {"litellm_provider": declared_provider},
+            }
+            for declared_provider in declared_providers
+        ]
+    )
+    return tuple(deployment["model_info"]["id"] for deployment in router.registry().all())
+
+
+def _gpt_cost(usage: Usage, service_tier: str | None, router_model_id: str | None) -> float:
+    return completion_cost(
+        completion_response=ModelResponse(usage=usage),
+        model="gpt-6.2-sol",
+        custom_llm_provider="openai",
+        custom_pricing=router_model_id is not None,
+        router_model_id=router_model_id,
+        service_tier=service_tier,
+    )
+
+
+@pytest.mark.parametrize(
+    ("usage", "service_tier"),
+    (
+        pytest.param(
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=200,
+                total_tokens=1200,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=800),
+            ),
+            None,
+            id="cached-tokens",
+        ),
+        pytest.param(
+            Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200), "priority", id="priority-tier"
+        ),
+    ),
+)
+def test_a_deployment_declaring_another_provider_leaves_the_other_prices_of_its_model_alone(
+    usage: Usage, service_tier: str | None
+) -> None:
+    catalog_cost: Final = _gpt_cost(usage, service_tier, router_model_id=None)
+    (alone_id,) = _gpt_deployment_ids(None)
+    alone_cost: Final = _gpt_cost(usage, service_tier, router_model_id=alone_id)
+    _, after_foreign_id = _gpt_deployment_ids("azure", None)
+
+    assert _gpt_cost(usage, service_tier, router_model_id=after_foreign_id) == pytest.approx(alone_cost)
+    assert _gpt_cost(usage, service_tier, router_model_id=None) == pytest.approx(catalog_cost)
+
+
 @pytest.mark.parametrize(
     "model",
     (

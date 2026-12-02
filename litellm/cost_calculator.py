@@ -2706,6 +2706,7 @@ def completion_cost(
                             selected_model if priced_base_model is not None and not custom_pricing else None
                         ),
                         deployment_models=(priced_base_model, requested_model),
+                        token_model_info=model_info_override,
                     )
                 elif call_type == _MCP_CALL_TYPE:
                     from litellm.proxy.mcp_server.cost_calculator import (
@@ -4520,6 +4521,7 @@ def handle_realtime_stream_cost_calculation(
     custom_pricing_model: str | None = None,
     base_pricing_model: str | None = None,
     deployment_models: Sequence[str | None] = (),
+    token_model_info: ModelInfo | None = None,
 ) -> float:
     """
     Handles the cost calculation for realtime stream responses.
@@ -4532,6 +4534,8 @@ def handle_realtime_stream_cost_calculation(
             custom rates, tried ahead of the session-reported model
         base_pricing_model: the deployment's resolved base_model, tried ahead of the
             session-reported model but after custom rates
+        token_model_info: the deployment's own prices, used for the token costs in place of a
+            lookup when the deployment names a provider other than the call's
     """
     received_model: Final = next(
         (
@@ -4548,11 +4552,21 @@ def handle_realtime_stream_cost_calculation(
         received_model,
         litellm_model_name,
     )
-    input_cost_per_token, output_cost_per_token = _first_priced_realtime_token_costs(
-        potential_model_names=potential_model_names,
-        combined_usage_object=combined_usage_object,
-        custom_llm_provider=custom_llm_provider,
-        data_residency=data_residency,
+    input_cost_per_token, output_cost_per_token = (
+        generic_cost_per_token(
+            model=litellm_model_name,
+            usage=combined_usage_object,
+            custom_llm_provider=custom_llm_provider,
+            data_residency=data_residency,
+            model_info=token_model_info,
+        )
+        if token_model_info is not None
+        else _first_priced_realtime_token_costs(
+            potential_model_names=potential_model_names,
+            combined_usage_object=combined_usage_object,
+            custom_llm_provider=custom_llm_provider,
+            data_residency=data_residency,
+        )
     )
     transcription_cost: Final = (
         handle_realtime_transcription_cost_calculation(
