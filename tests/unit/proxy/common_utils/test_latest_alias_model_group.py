@@ -253,7 +253,7 @@ async def test_a_custom_auth_request_for_a_latest_alias_is_refused_on_the_versio
     monkeypatch.setattr(server, "model_max_budget_limiter", _BudgetSpentOn("a"))
     monkeypatch.setattr(server, "llm_router", _router(("flash-latest", ALIAS), ("a", VERSIONED)))
     request, _ = _chat_request("flash-latest")
-    with pytest.raises(Exception, match="(?i)budget"):
+    with pytest.raises(Exception, match=r"(?i)budget"):
         await user_api_key_auth(request=request, api_key="Bearer external-token")
 
 
