@@ -244,19 +244,43 @@ fn translate_reasoning_effort(
     })
 }
 
-fn drop_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
+fn map_disabled_thinking(
+    request: MessagesRequest,
+    context: &ThinkingContext,
+) -> Result<MessagesRequest, Error> {
     if !context.capabilities.thinking_always_on
         || !matches!(known_thinking(&request), Some(ThinkingConfig::Disabled(_)))
     {
-        return request;
+        return Ok(request);
     }
-    MessagesRequest {
+    if context.capabilities.supports_between_tools_thinking {
+        return Ok(MessagesRequest {
+            params: MessagesOptionalParams {
+                thinking: Some(Recognized::Known(ThinkingConfig::BetweenTools(
+                    DisabledThinking::default(),
+                ))),
+                ..request.params
+            },
+            ..request
+        });
+    }
+    if !context.drop_params {
+        return Err(Error::InvalidRequest(
+            crate::ErrorDetail::UnsupportedParameter {
+                model: request.model.clone(),
+                param: "thinking.type".into(),
+                value: "disabled".into(),
+                hint: "This model cannot disable thinking. ".into(),
+            },
+        ));
+    }
+    Ok(MessagesRequest {
         params: MessagesOptionalParams {
             thinking: None,
             ..request.params
         },
         ..request
-    }
+    })
 }
 
 fn translate_legacy_thinking_for_adaptive_model(
@@ -364,7 +388,7 @@ pub fn translate_thinking(
     context: &ThinkingContext,
 ) -> Result<MessagesRequest, Error> {
     let request = translate_reasoning_effort(request, context)?;
-    let request = drop_disabled_thinking(request, context);
+    let request = map_disabled_thinking(request, context)?;
     let request = translate_legacy_thinking_for_adaptive_model(request, context);
     let request = translate_adaptive_effort_for_non_adaptive_model(request, context)?;
     Ok(drop_incompatible_temperature_for_thinking(request, context))
@@ -567,11 +591,6 @@ mod tests {
         opus_4_7(),
         serde_json::json!({"max_tokens": 16000, "reasoning_effort": "low", "thinking": {"type": "enabled", "budget_tokens": 8000}}),
         serde_json::json!({"max_tokens": 16000, "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}})
-    )]
-    #[case::caller_disabled_thinking_is_kept_then_omitted_on_always_on_model(
-        fable_5_1(),
-        serde_json::json!({"max_tokens": 1024, "reasoning_effort": "high", "thinking": {"type": "disabled"}}),
-        serde_json::json!({"max_tokens": 1024, "output_config": {"effort": "high"}})
     )]
     #[case::non_adaptive_model_gets_no_output_config(
         opus_4_5(),
@@ -850,7 +869,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::omitted_on_always_on_model(fable_5_1(), serde_json::json!({"type": "disabled"}), None)]
+    #[case::between_tools_on_always_on_model_that_has_it(
+        MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"type": "disabled"}),
+        Some(serde_json::json!({"type": "between_tools"}))
+    )]
     #[case::kept_on_adaptive_model(opus_4_7(), serde_json::json!({"type": "disabled"}), Some(serde_json::json!({"type": "disabled"})))]
     #[case::kept_on_budget_model(haiku_4_5(), serde_json::json!({"type": "disabled"}), Some(serde_json::json!({"type": "disabled"})))]
     #[case::adaptive_kept_on_always_on_model(
@@ -858,7 +881,7 @@ mod tests {
         serde_json::json!({"type": "adaptive"}),
         Some(serde_json::json!({"type": "adaptive"}))
     )]
-    fn disabled_thinking_is_omitted_only_for_always_on_models(
+    fn disabled_thinking_maps_only_on_always_on_models(
         #[case] capabilities: MessagesModelCapabilities,
         #[case] thinking: Value,
         #[case] expected_thinking: Option<Value>,
@@ -874,6 +897,33 @@ mod tests {
             ),
             Ok(request(expected))
         );
+    }
+
+    #[rstest]
+    #[case::reject(false)]
+    #[case::drop(true)]
+    fn always_on_disabled_thinking_requires_drop_params(#[case] drop_params: bool) {
+        let context = ThinkingContext {
+            drop_params,
+            capabilities: fable_5_1(),
+            ..ThinkingContext::default()
+        };
+        let result = translate_thinking(
+            request(serde_json::json!({"max_tokens": 64, "thinking": {"type": "disabled"}})),
+            &context,
+        );
+        if drop_params {
+            assert_eq!(result, Ok(request(serde_json::json!({"max_tokens": 64}))));
+        } else {
+            let Err(Error::InvalidRequest(detail)) = result else {
+                panic!("expected an invalid request");
+            };
+            assert!(
+                detail
+                    .to_string()
+                    .contains("does not support thinking.type=disabled")
+            );
+        }
     }
 
     #[rstest]

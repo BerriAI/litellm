@@ -204,6 +204,16 @@ class TestNoneLevelPolarity:
         assert refused is not None and "none" not in refused
         assert accepted is not None and "none" in accepted
 
+    def test_a_gateway_that_takes_reasoning_effort_as_is_keeps_none_on_an_always_thinking_model(self):
+        gateway_row: Final = {
+            "supports_reasoning": True,
+            "litellm_provider": "kyma",
+            "key": "kyma/claude-fable-5",
+            "thinking_always_on": True,
+        }
+        resolved: Final = resolve_supported_reasoning_efforts(gateway_row, deployment_is_mapped=True)
+        assert resolved is not None and "none" in resolved
+
     @pytest.mark.parametrize(
         "model_key",
         ["azure/gpt-5", "azure/gpt-5-mini", "azure/gpt-5-nano", "azure/gpt-5.2", "azure/gpt-5.6"],

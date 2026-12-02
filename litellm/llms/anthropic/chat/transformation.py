@@ -1829,24 +1829,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             return None
         if reasoning_effort == "none":
             if AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
-                if AnthropicModelInfo.supports_model_capability(
-                    model, "supports_between_tools_thinking", custom_llm_provider
-                ):
-                    return AnthropicThinkingParam(type="between_tools")
-                if not (drop_params or litellm.drop_params):
-                    raise litellm.exceptions.BadRequestError(
-                        message=(
-                            f"{model} does not support reasoning_effort=none. This model cannot disable thinking. "
-                            "To drop unsupported params, set `litellm.drop_params = True`, "
-                            "or `drop_params: true` under `litellm_settings` in the proxy config."
-                        ),
-                        model=model,
-                        llm_provider=llm_provider,
-                    )
-                return None
-            if AnthropicModelInfo.thinks_by_default(
-                model, custom_llm_provider
-            ) and not AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
+                return AnthropicModelInfo.always_on_thinking_off_param(
+                    model, custom_llm_provider, "reasoning_effort=none", drop_params, llm_provider
+                )
+            if AnthropicModelInfo.thinks_by_default(model, custom_llm_provider):
                 return AnthropicThinkingParam(type="disabled")
             return None
         if AnthropicConfig._is_adaptive_thinking_model(model, custom_llm_provider):
@@ -2587,10 +2573,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             custom_llm_provider=self.custom_llm_provider,
         )
 
-        AnthropicModelInfo.maybe_drop_disabled_thinking(
+        AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=optional_params,
             custom_llm_provider=self._resolved_provider,
+            drop_params=drop_params,
         )
 
         # === Tool-name sanitization (single chokepoint) ===

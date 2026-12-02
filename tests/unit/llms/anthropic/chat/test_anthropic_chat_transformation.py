@@ -6633,29 +6633,18 @@ def test_is_anthropic_usage_object_rejects_responses_api_usage():
 
 
 @pytest.mark.parametrize(
-    "model, expected_dropped",
+    "model, expected",
     [
-        # always-on-thinking models reject thinking.type=disabled with a 400
-        ("claude-fable-5", True),
-        ("claude-fable-5-1", True),
-        ("claude-mythos-5", True),
-        # unmapped future family member -> claude-always-on-thinking fallback rule
-        ("claude-fable-6-1", True),
-        # adaptive-capable models that ACCEPT disabled must keep it verbatim
-        ("claude-opus-5", False),
-        ("claude-sonnet-5", False),
-        ("claude-opus-4-8", False),
-        # legacy models keep it verbatim
-        ("claude-sonnet-4-5-20250929", False),
+        ("claude-sonnet-5-5", {"type": "between_tools"}),
+        ("claude-sonnet-5-6", {"type": "between_tools"}),
+        ("claude-opus-5", {"type": "disabled"}),
+        ("claude-sonnet-5", {"type": "disabled"}),
+        ("claude-opus-4-8", {"type": "disabled"}),
+        ("claude-sonnet-4-5-20250929", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_omitted_only_for_always_on_models(local_model_cost_map, model, expected_dropped):
-    """``thinking={"type": "disabled"}`` is omitted for always-on-thinking models
-    (Fable/Mythos, which 400 on it: the API remedy is to omit the param) and is
-    forwarded verbatim for every model that accepts it."""
-    config = AnthropicConfig()
-
-    request = config.transform_request(
+def test_disabled_thinking_becomes_between_tools_or_passes_through(local_model_cost_map, model, expected):
+    request = AnthropicConfig().transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         optional_params={"max_tokens": 64, "thinking": {"type": "disabled"}},
@@ -6663,10 +6652,30 @@ def test_disabled_thinking_omitted_only_for_always_on_models(local_model_cost_ma
         headers={},
     )
 
-    if expected_dropped:
-        assert "thinking" not in request
-    else:
-        assert request["thinking"] == {"type": "disabled"}
+    assert request["thinking"] == expected
+
+
+@pytest.mark.parametrize(
+    "model", ["claude-fable-5", "claude-fable-5-1", "claude-mythos-5", "claude-fable-6-1", "claude-opus-5-5"]
+)
+def test_disabled_thinking_on_always_thinking_model_is_dropped_only_under_drop_params(
+    local_model_cost_map, model, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config = AnthropicConfig()
+
+    def transform(litellm_params: dict) -> dict:
+        return config.transform_request(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={"max_tokens": 64, "thinking": {"type": "disabled"}},
+            litellm_params=litellm_params,
+            headers={},
+        )
+
+    with pytest.raises(litellm.BadRequestError, match=r"does not support thinking\.type=disabled"):
+        transform({})
+    assert "thinking" not in transform({"drop_params": True})
 
 
 @pytest.mark.parametrize(

@@ -618,10 +618,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             drop_params=getattr(litellm_params, "drop_params", None) is True,
         )
 
-        AnthropicModelInfo.maybe_drop_disabled_thinking(
+        AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
+            drop_params=getattr(litellm_params, "drop_params", None) is True,
         )
 
         AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model(
