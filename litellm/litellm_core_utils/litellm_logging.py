@@ -786,6 +786,12 @@ class FailedAttemptsCost:
     original: float = 0.0
     discount: float = 0.0
     margin: float = 0.0
+    input: float = 0.0
+    cache_read: float = 0.0
+    cache_creation: float = 0.0
+    output: float = 0.0
+    reasoning: float = 0.0
+    tool_usage: float = 0.0
 
     @staticmethod
     def of(cost: float, breakdown: CostBreakdown | None, served_fixed_margin: float) -> "FailedAttemptsCost":
@@ -797,6 +803,12 @@ class FailedAttemptsCost:
             original=breakdown.get("original_cost", cost),
             discount=breakdown.get("discount_amount", 0.0),
             margin=breakdown.get("margin_total_amount", 0.0) - margin_owed_twice,
+            input=breakdown.get("input_cost", 0.0),
+            cache_read=breakdown.get("cache_read_cost", 0.0),
+            cache_creation=breakdown.get("cache_creation_cost", 0.0),
+            output=breakdown.get("output_cost", 0.0),
+            reasoning=breakdown.get("reasoning_cost", 0.0),
+            tool_usage=breakdown.get("tool_usage_cost", 0.0),
         )
 
     def __add__(self, other: "FailedAttemptsCost") -> "FailedAttemptsCost":
@@ -805,6 +817,12 @@ class FailedAttemptsCost:
             original=self.original + other.original,
             discount=self.discount + other.discount,
             margin=self.margin + other.margin,
+            input=self.input + other.input,
+            cache_read=self.cache_read + other.cache_read,
+            cache_creation=self.cache_creation + other.cache_creation,
+            output=self.output + other.output,
+            reasoning=self.reasoning + other.reasoning,
+            tool_usage=self.tool_usage + other.tool_usage,
         )
 
 
@@ -9216,12 +9234,51 @@ def _billed_usage(result: object) -> Usage | None:
 
 
 def _with_failed_attempts_cost(breakdown: CostBreakdown, own_cost: float, failed: FailedAttemptsCost) -> CostBreakdown:
-    return breakdown | CostBreakdown(
-        total_cost=own_cost + failed.total,
-        original_cost=breakdown.get("original_cost", own_cost) + failed.original,
-        discount_amount=breakdown.get("discount_amount", 0.0) + failed.discount,
-        margin_total_amount=breakdown.get("margin_total_amount", 0.0) + failed.margin,
-        additional_costs={**breakdown.get("additional_costs", {}), "failed_attempts_cost": failed.total},
+    return (
+        breakdown
+        | CostBreakdown(
+            total_cost=own_cost + failed.total,
+            original_cost=breakdown.get("original_cost", own_cost) + failed.original,
+            discount_amount=breakdown.get("discount_amount", 0.0) + failed.discount,
+            margin_total_amount=breakdown.get("margin_total_amount", 0.0) + failed.margin,
+            additional_costs={**breakdown.get("additional_costs", {}), "failed_attempts_cost": failed.total},
+        )
+        | _with_failed_attempts_components(breakdown, failed)
+    )
+
+
+def _with_failed_attempts_components(breakdown: CostBreakdown, failed: FailedAttemptsCost) -> CostBreakdown:
+    """A component the served breakdown leaves out stays out unless a failed attempt was charged for it."""
+    components: Final = (
+        (
+            "input_cost" in breakdown or failed.input != 0.0,
+            CostBreakdown(input_cost=breakdown.get("input_cost", 0.0) + failed.input),
+        ),
+        (
+            "cache_read_cost" in breakdown or failed.cache_read != 0.0,
+            CostBreakdown(cache_read_cost=breakdown.get("cache_read_cost", 0.0) + failed.cache_read),
+        ),
+        (
+            "cache_creation_cost" in breakdown or failed.cache_creation != 0.0,
+            CostBreakdown(cache_creation_cost=breakdown.get("cache_creation_cost", 0.0) + failed.cache_creation),
+        ),
+        (
+            "output_cost" in breakdown or failed.output != 0.0,
+            CostBreakdown(output_cost=breakdown.get("output_cost", 0.0) + failed.output),
+        ),
+        (
+            "reasoning_cost" in breakdown or failed.reasoning != 0.0,
+            CostBreakdown(reasoning_cost=breakdown.get("reasoning_cost", 0.0) + failed.reasoning),
+        ),
+        (
+            "tool_usage_cost" in breakdown or failed.tool_usage != 0.0,
+            CostBreakdown(tool_usage_cost=breakdown.get("tool_usage_cost", 0.0) + failed.tool_usage),
+        ),
+    )
+    return functools.reduce(
+        lambda summed, component: summed | component,
+        (component for charged, component in components if charged),
+        CostBreakdown(),
     )
 
 
