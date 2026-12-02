@@ -13,11 +13,17 @@ use jiff::Timestamp;
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::identity::jwt::JwtRejection;
 use litellm_domain::identity::provider::ProviderConfig;
-use litellm_domain::ids::{AgentId, OrgId};
+use litellm_domain::ids::{AgentId, EventId, OrgId};
 use litellm_domain::platform::agent::identity::{
     AgentSubject, IdentityDenied, classify, route_allowed,
 };
-use litellm_ports::agent_identity::{AgentIdentityError, AgentIdentityRepo, ManagedAgentRow};
+use litellm_domain::platform::agent::record::ExecutionMode;
+pub use litellm_ports::agent_identity::BindingDraft;
+use litellm_ports::agent_identity::{
+    AgentIdentityAdminRepo, AgentIdentityError, AgentIdentityRepo, BindingWriteError,
+    ManagedAgentRow,
+};
+use litellm_ports::clock::IdGen;
 use litellm_ports::identity::{IdentityRepo, JwksSource};
 use litellm_ports::tenancy::Actor;
 use litellm_util::secret::SecretValue;
@@ -231,19 +237,68 @@ pub struct IdentityStatus {
     pub binding: Option<litellm_domain::platform::agent::identity::IdentityBinding>,
 }
 
-/// Management reads of the managed identities.
-pub struct AgentIdentityAdmin<P, R> {
+/// Management reads and writes of the managed identities.
+pub struct AgentIdentityAdmin<P, R, W, G> {
     providers: P,
     repo: R,
+    writer: W,
+    ids: G,
 }
 
 fn allowed(actor: &Actor, owner: Option<OrgId>) -> bool {
     crate::platform::allowed(actor, Action::Read(AdminResource::Agents), owner)
 }
 
-impl<P: TrustedProviders, R: AgentIdentityRepo> AgentIdentityAdmin<P, R> {
-    pub fn new(providers: P, repo: R) -> Self {
-        Self { providers, repo }
+fn may_write(actor: &Actor, owner: Option<OrgId>) -> bool {
+    crate::platform::allowed(actor, Action::Write(AdminResource::Agents), owner)
+}
+
+/// The most roles or scopes one binding lists, and the longest text of any field of it.
+const MAX_LISTED: usize = 64;
+const MAX_TEXT: usize = 256;
+
+fn field(path: &str, reason: &str) -> AdminFailure {
+    AdminFailure::Validation {
+        fields: vec![crate::admin::failure::FieldError {
+            path: path.to_owned(),
+            reason: reason.to_owned(),
+        }],
+    }
+}
+
+fn text_ok(text: &str) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= MAX_TEXT
+}
+
+fn list_ok(list: &[String]) -> bool {
+    list.len() <= MAX_LISTED && list.iter().all(|item| text_ok(item))
+}
+
+fn write_failure(error: BindingWriteError) -> AdminFailure {
+    match error {
+        BindingWriteError::NotFound => AdminFailure::NotFound,
+        BindingWriteError::Duplicate => AdminFailure::Conflict,
+        BindingWriteError::Db(detail) => {
+            tracing::error!(%detail, "agent identity storage failed");
+            AdminFailure::Persistence
+        }
+    }
+}
+
+impl<P, R, W, G> AgentIdentityAdmin<P, R, W, G>
+where
+    P: TrustedProviders,
+    R: AgentIdentityRepo,
+    W: AgentIdentityAdminRepo,
+    G: IdGen,
+{
+    pub fn new(providers: P, repo: R, writer: W, ids: G) -> Self {
+        Self {
+            providers,
+            repo,
+            writer,
+            ids,
+        }
     }
 
     /// The issuers the owner scope `owner` trusts (the platform's for `None`, the organization's
@@ -271,30 +326,123 @@ impl<P: TrustedProviders, R: AgentIdentityRepo> AgentIdentityAdmin<P, R> {
             .collect())
     }
 
-    /// The identity status of agent `id`; an agent the caller may not read is a missing one.
-    pub async fn status(&self, actor: &Actor, id: AgentId) -> Result<IdentityStatus, AdminFailure> {
-        let row = self
-            .repo
+    async fn load(&self, id: AgentId) -> Result<ManagedAgentRow, AdminFailure> {
+        self.repo
             .agent(id)
             .await
             .map_err(|error| {
                 tracing::error!(%error, "agent identity storage failed");
                 AdminFailure::Persistence
             })?
-            .ok_or(AdminFailure::NotFound)?;
+            .ok_or(AdminFailure::NotFound)
+    }
+
+    /// The identity status of agent `id`; an agent the caller may not read is a missing one.
+    pub async fn status(&self, actor: &Actor, id: AgentId) -> Result<IdentityStatus, AdminFailure> {
+        let row = self.load(id).await?;
         if !allowed(actor, row.owner) {
             return Err(AdminFailure::NotFound);
         }
-        Ok(IdentityStatus {
-            identity_managed: row.identity_managed,
-            enabled: row.enabled,
-            execution_mode: row.mode.as_str(),
-            binding: row.binding,
-        })
+        Ok(status_of(row))
+    }
+
+    /// The agent `id` when the caller may write it: one it cannot read is a missing one, one it
+    /// can read but not write is refused.
+    async fn writable(&self, actor: &Actor, id: AgentId) -> Result<ManagedAgentRow, AdminFailure> {
+        let row = self.load(id).await?;
+        if !allowed(actor, row.owner) {
+            return Err(AdminFailure::NotFound);
+        }
+        if !may_write(actor, row.owner) {
+            return Err(AdminFailure::Forbidden);
+        }
+        Ok(row)
+    }
+
+    /// Binds the agent to the application `draft` names, or rewrites its binding (rotation); the
+    /// binding's revision rises either way, so a token judged against the earlier one is refused.
+    /// The issuer must be one the agent's owner scope trusts, and an autonomous agent needs the
+    /// service principal that its tokens' `oid` is matched against.
+    pub async fn bind(
+        &self,
+        actor: &Actor,
+        id: AgentId,
+        draft: BindingDraft,
+    ) -> Result<IdentityStatus, AdminFailure> {
+        let row = self.writable(actor, id).await?;
+        if draft.provider != "entra" {
+            return Err(field("provider", "is entra"));
+        }
+        for (path, value) in [
+            ("issuer", &draft.issuer),
+            ("tenant_id", &draft.tenant_id),
+            ("client_id", &draft.client_id),
+        ] {
+            if !text_ok(value) {
+                return Err(field(path, "must be 1 to 256 characters"));
+            }
+        }
+        if draft
+            .service_principal_id
+            .as_deref()
+            .is_some_and(|sp| !text_ok(sp))
+        {
+            return Err(field("service_principal_id", "must be 1 to 256 characters"));
+        }
+        if row.mode == ExecutionMode::Autonomous && draft.service_principal_id.is_none() {
+            return Err(field(
+                "service_principal_id",
+                "an autonomous agent needs the service principal object id",
+            ));
+        }
+        if !list_ok(&draft.required_roles) {
+            return Err(field(
+                "required_roles",
+                "at most 64 names of 1 to 256 characters",
+            ));
+        }
+        if !list_ok(&draft.required_scopes) {
+            return Err(field(
+                "required_scopes",
+                "at most 64 names of 1 to 256 characters",
+            ));
+        }
+        let trusted =
+            self.providers.of(row.owner).iter().any(
+                |p| matches!(&p.config, ProviderConfig::Jwt(cfg) if cfg.issuer == draft.issuer),
+            );
+        if !trusted {
+            return Err(field("issuer", "is not trusted for this agent's owner"));
+        }
+        let audit = crate::admin::tenancy::audit_entry(actor, EventId::new(self.ids.ulid()));
+        self.writer
+            .bind(&audit, id, row.owner, &draft)
+            .await
+            .map_err(write_failure)?;
+        self.status(actor, id).await
+    }
+
+    /// Ends the agent's binding: its tokens are refused from now on and the agent is disabled.
+    pub async fn unbind(&self, actor: &Actor, id: AgentId) -> Result<(), AdminFailure> {
+        let row = self.writable(actor, id).await?;
+        let audit = crate::admin::tenancy::audit_entry(actor, EventId::new(self.ids.ulid()));
+        self.writer
+            .unbind(&audit, id, row.owner)
+            .await
+            .map_err(write_failure)
     }
 }
 
-/// What the HTTP layer needs from the identity reads.
+fn status_of(row: ManagedAgentRow) -> IdentityStatus {
+    IdentityStatus {
+        identity_managed: row.identity_managed,
+        enabled: row.enabled,
+        execution_mode: row.mode.as_str(),
+        binding: row.binding,
+    }
+}
+
+/// What the HTTP layer needs from the identity use cases.
 pub trait AgentIdentityFlows: Send + Sync + 'static {
     fn issuers(
         &self,
@@ -307,10 +455,27 @@ pub trait AgentIdentityFlows: Send + Sync + 'static {
         actor: &Actor,
         id: AgentId,
     ) -> impl std::future::Future<Output = Result<IdentityStatus, AdminFailure>> + Send;
+
+    fn bind(
+        &self,
+        actor: &Actor,
+        id: AgentId,
+        draft: BindingDraft,
+    ) -> impl std::future::Future<Output = Result<IdentityStatus, AdminFailure>> + Send;
+
+    fn unbind(
+        &self,
+        actor: &Actor,
+        id: AgentId,
+    ) -> impl std::future::Future<Output = Result<(), AdminFailure>> + Send;
 }
 
-impl<P: TrustedProviders + 'static, R: AgentIdentityRepo + 'static> AgentIdentityFlows
-    for AgentIdentityAdmin<P, R>
+impl<P, R, W, G> AgentIdentityFlows for AgentIdentityAdmin<P, R, W, G>
+where
+    P: TrustedProviders + 'static,
+    R: AgentIdentityRepo + 'static,
+    W: AgentIdentityAdminRepo + 'static,
+    G: IdGen + 'static,
 {
     fn issuers(
         &self,
@@ -322,5 +487,18 @@ impl<P: TrustedProviders + 'static, R: AgentIdentityRepo + 'static> AgentIdentit
 
     async fn status(&self, actor: &Actor, id: AgentId) -> Result<IdentityStatus, AdminFailure> {
         AgentIdentityAdmin::status(self, actor, id).await
+    }
+
+    async fn bind(
+        &self,
+        actor: &Actor,
+        id: AgentId,
+        draft: BindingDraft,
+    ) -> Result<IdentityStatus, AdminFailure> {
+        AgentIdentityAdmin::bind(self, actor, id, draft).await
+    }
+
+    async fn unbind(&self, actor: &Actor, id: AgentId) -> Result<(), AdminFailure> {
+        AgentIdentityAdmin::unbind(self, actor, id).await
     }
 }

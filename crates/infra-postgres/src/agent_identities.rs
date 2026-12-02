@@ -4,11 +4,18 @@
 use litellm_domain::ids::{AgentId, OrgId};
 use litellm_domain::platform::agent::identity::IdentityBinding;
 use litellm_domain::platform::agent::record::ExecutionMode;
-use litellm_ports::agent_identity::{AgentIdentityError, AgentIdentityRepo, ManagedAgentRow};
-use sqlx::PgPool;
+use litellm_ports::agent_identity::{
+    AgentIdentityAdminRepo, AgentIdentityError, AgentIdentityRepo, BindingDraft, BindingWriteError,
+    ManagedAgentRow,
+};
+use litellm_ports::config::ConfigScope;
+use litellm_ports::tenancy::AuditEntry;
+use sqlx::{PgConnection, PgPool};
 
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
+use crate::revision::bump;
+use crate::tenancy::{Audited, write_audit_details};
 
 #[derive(Debug, Clone)]
 pub struct PgAgentIdentityRepo {
@@ -19,6 +26,13 @@ impl PgAgentIdentityRepo {
     pub fn new(pools: &PgPools) -> PgAgentIdentityRepo {
         PgAgentIdentityRepo {
             pool: pools.admission().clone(),
+        }
+    }
+
+    /// The repository of the management API, which writes through the admin pool.
+    pub fn admin(pools: &PgPools) -> PgAgentIdentityRepo {
+        PgAgentIdentityRepo {
+            pool: pools.admin().clone(),
         }
     }
 }
@@ -141,5 +155,164 @@ impl AgentIdentityRepo for PgAgentIdentityRepo {
         .await
         .map_err(db)?;
         Ok(())
+    }
+}
+
+fn write_db(error: impl std::fmt::Display) -> BindingWriteError {
+    BindingWriteError::Db(error.to_string())
+}
+
+fn write_error(error: sqlx::Error) -> BindingWriteError {
+    match &error {
+        sqlx::Error::Database(d) if d.is_unique_violation() => BindingWriteError::Duplicate,
+        _ => write_db(error),
+    }
+}
+
+fn scope_of(owner: Option<OrgId>) -> ConfigScope {
+    owner.map_or(ConfigScope::Global, ConfigScope::Org)
+}
+
+/// The application the agent was bound to, recorded as retired (once).
+async fn retire(conn: &mut PgConnection, agent: AgentId) -> Result<(), BindingWriteError> {
+    sqlx::query!(
+        "INSERT INTO retired_agent_identities (id, agent_id, provider, issuer, tenant_id, client_id)
+         SELECT $2, agent_id, provider, issuer, tenant_id, client_id
+           FROM agent_identities WHERE agent_id = $1
+         ON CONFLICT (provider, tenant_id, client_id) DO NOTHING",
+        to_uuid(agent.ulid()),
+        to_uuid(ulid::Ulid::new())
+    )
+    .execute(conn)
+    .await
+    .map_err(write_db)?;
+    Ok(())
+}
+
+async fn audit_and_bump(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    action: &'static str,
+    agent: AgentId,
+    owner: Option<OrgId>,
+) -> Result<(), BindingWriteError> {
+    write_audit_details(
+        conn,
+        audit,
+        Audited {
+            action,
+            target_kind: "agent",
+            target_id: agent.to_string(),
+            org: owner,
+            team: None,
+        },
+        &serde_json::json!({}),
+    )
+    .await
+    .map_err(write_db)?;
+    bump(conn, &scope_of(owner)).await.map_err(write_db)?;
+    Ok(())
+}
+
+impl AgentIdentityAdminRepo for PgAgentIdentityRepo {
+    async fn bind(
+        &self,
+        audit: &AuditEntry,
+        agent: AgentId,
+        owner: Option<OrgId>,
+        draft: &BindingDraft,
+    ) -> Result<i64, BindingWriteError> {
+        let id = to_uuid(agent.ulid());
+        let mut tx = self.pool.begin().await.map_err(write_db)?;
+        sqlx::query_scalar!(
+            "SELECT id FROM agents WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(write_db)?
+        .ok_or(BindingWriteError::NotFound)?;
+        let replaced = sqlx::query_scalar!(
+            r#"SELECT (provider, tenant_id, client_id) IS DISTINCT FROM ($2::text, $3::text, $4::text) AS "replaced!"
+                 FROM agent_identities WHERE agent_id = $1"#,
+            id,
+            draft.provider,
+            draft.tenant_id,
+            draft.client_id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(write_db)?;
+        if replaced == Some(true) {
+            retire(&mut tx, agent).await?;
+        }
+        let revision = sqlx::query_scalar!(
+            r#"INSERT INTO agent_identities
+                 (agent_id, active, provider, issuer, tenant_id, client_id, service_principal_id,
+                  required_roles, required_scopes)
+               VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8)
+               ON CONFLICT (agent_id) DO UPDATE SET
+                 active = true, provider = EXCLUDED.provider, issuer = EXCLUDED.issuer,
+                 tenant_id = EXCLUDED.tenant_id, client_id = EXCLUDED.client_id,
+                 service_principal_id = EXCLUDED.service_principal_id,
+                 required_roles = EXCLUDED.required_roles,
+                 required_scopes = EXCLUDED.required_scopes,
+                 revision = agent_identities.revision + 1, last_authenticated_at = NULL
+               RETURNING revision"#,
+            id,
+            draft.provider,
+            draft.issuer,
+            draft.tenant_id,
+            draft.client_id,
+            draft.service_principal_id,
+            &draft.required_roles,
+            &draft.required_scopes
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        sqlx::query!(
+            "UPDATE agents SET identity_managed = true, updated_at = now() WHERE id = $1",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_db)?;
+        audit_and_bump(&mut tx, audit, "agent.identity.bind", agent, owner).await?;
+        tx.commit().await.map_err(write_db)?;
+        Ok(revision)
+    }
+
+    async fn unbind(
+        &self,
+        audit: &AuditEntry,
+        agent: AgentId,
+        owner: Option<OrgId>,
+    ) -> Result<(), BindingWriteError> {
+        let id = to_uuid(agent.ulid());
+        let mut tx = self.pool.begin().await.map_err(write_db)?;
+        retire(&mut tx, agent).await?;
+        let touched = sqlx::query!(
+            "UPDATE agent_identities SET active = false, revision = revision + 1,
+                    last_authenticated_at = NULL
+              WHERE agent_id = $1",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_db)?
+        .rows_affected();
+        if touched == 0 {
+            return Err(BindingWriteError::NotFound);
+        }
+        sqlx::query!(
+            "UPDATE agents SET enabled = false, updated_at = now() WHERE id = $1",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_db)?;
+        audit_and_bump(&mut tx, audit, "agent.identity.unbind", agent, owner).await?;
+        tx.commit().await.map_err(write_db)
     }
 }
