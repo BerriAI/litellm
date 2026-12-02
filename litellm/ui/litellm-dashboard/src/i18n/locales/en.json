@@ -15867,7 +15867,8 @@
         "userActivity": "User Activity",
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
-        "errors": "Errors"
+        "errors": "Errors",
+        "providerCostReconciliation": "Provider Cost Reconciliation (Beta)"
       },
       "promptCaching": {
         "lowBadge": "{{count}} low",
@@ -16900,6 +16901,63 @@
       "loading": "Loading chart data...",
       "processingDateHint": "This will only take a moment",
       "loadingHint": "Fetching your data"
+    }
+  },
+  "spendCaptureRate": {
+    "filters": {
+      "end": "Last UTC day",
+      "start": "First UTC day",
+      "threshold": "Alert under (ratio)",
+      "upper": "Alert over (ratio)",
+      "window": "Range",
+      "customWindow": "Custom",
+      "lastDays_one": "Last {{count}} day",
+      "lastDays_other": "Last {{count}} days",
+      "settle": "Settle days"
+    },
+    "page": {
+      "adminOnly": "Provider cost reconciliation is available to proxy admins only",
+      "description": "Every provider's bill against what LiteLLM tracked, by UTC day",
+      "invalidFilters": "Pick a start day on or before the end day, a lower bound between 0 and 1, and an upper bound above 1",
+      "loading": "Reading the provider bills...",
+      "pendingNote_one": "Provider bills take about {{count}} day to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
+      "pendingNote_other": "Provider bills take about {{count}} days to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
+      "pendingTitle_one": "{{first}} is not included yet.",
+      "pendingTitle_other": "{{first}} to {{last}} are not included yet."
+    },
+    "status": {
+      "above": "Over bill",
+      "below": "Under bill",
+      "healthy": "Within range",
+      "noBill": "Nothing billed"
+    },
+    "summary": {
+      "billed": "Billed",
+      "captureRate": "Capture rate",
+      "captured": "LiteLLM tracked",
+      "difference": "Difference",
+      "gapOver": "LiteLLM tracked more than was billed",
+      "gapUnder": "Billed more than LiteLLM tracked",
+      "gapNone": "Billed matches LiteLLM tracked",
+      "notConnected": "not connected",
+      "through": "Through {{day}}"
+    },
+    "chart": {
+      "title": "Billed vs LiteLLM tracked",
+      "description": "Bars: what LiteLLM tracked per day, by provider. Line: what was billed. Below: the difference. Faded days are not final",
+      "billed": "Billed",
+      "tracked": "LiteLLM tracked · {{provider}}",
+      "differenceNote": "Above zero: the provider billed more than LiteLLM tracked. Below zero: LiteLLM tracked more",
+      "difference": "Billed minus LiteLLM tracked"
+    },
+    "table": {
+      "title": "By provider",
+      "description": "Provider totals cover finalized days only, like the cards above. Expand a provider to see it per day",
+      "provider": "Provider",
+      "status": "Status",
+      "notFinal": "not final",
+      "pending": "pending",
+      "toggleDays": "Show daily rows for {{provider}}"
     }
   },
   "telemetry": {
