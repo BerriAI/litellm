@@ -198,3 +198,53 @@ func TestRoutingDefaultsIsASingletonPutWithTheReadVersionThatDestroyKeeps(t *tes
 		t.Fatalf("sent %s If-Match %q body %v", put.Method, put.Header.Get("If-Match"), put.Body)
 	}
 }
+
+// A field that can only be set after create must reach the gateway even when the gateway's view of
+// the new resource does not carry it: the follow-up is judged from the gateway's answer, not the plan.
+func TestCreateSendsFollowUpUpdateForSettingsTheViewDoesNotEcho(t *testing.T) {
+	g := fakegateway.New()
+	defer g.Close()
+	r := newEngine(t, teamSpec, g)
+	ctx := context.Background()
+	vals, diags := r.create(ctx, planOf(teamSpec, Values{"name": sv("core"), "org_id": sv("o1"), "joinable": bv(true)}))
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	var patch *fakegateway.Request
+	for _, w := range writes(g) {
+		w := w
+		if w.Method == http.MethodPatch {
+			patch = &w
+		}
+	}
+	if patch == nil || patch.Body["joinable"] != true {
+		t.Fatalf("the follow-up update with joinable was not sent: %+v", writes(g))
+	}
+	if patch.Header.Get("If-Match") != `"1"` {
+		t.Fatalf("follow-up If-Match %q", patch.Header.Get("If-Match"))
+	}
+	held, _, err := r.viewOnly(ctx, vals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vals["joinable"].B || held["joinable"].Null || !held["joinable"].B {
+		t.Fatalf("state %+v, gateway %+v", vals["joinable"], held["joinable"])
+	}
+}
+
+func TestCreateWithASettingTheGatewayRefusesGivesADiagnosticAndNoClaimedSetting(t *testing.T) {
+	g := fakegateway.New()
+	defer g.Close()
+	g.RejectPatch["teams"] = "joinable"
+	r := newEngine(t, teamSpec, g)
+	vals, diags := r.create(context.Background(), planOf(teamSpec, Values{"name": sv("core"), "org_id": sv("o1"), "joinable": bv(true)}))
+	if !diags.HasError() {
+		t.Fatal("a refused follow-up must be an error")
+	}
+	if vals == nil || vals["id"].Null || vals["id"].S == "" {
+		t.Fatal("the created team's id must reach the state so it is not orphaned")
+	}
+	if !vals["joinable"].Null {
+		t.Fatalf("the state claims joinable = %+v that the gateway refused", vals["joinable"])
+	}
+}
