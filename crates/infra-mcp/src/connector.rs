@@ -445,7 +445,7 @@ fn pooled_key(server: &McpServerDef, upstream_session: &str, credential_fp: [u8;
 
 /// Org-private servers never run on platform credentials, and a credential bound to one
 /// organization never reaches another organization's server.
-fn check_credential_scope(
+pub(crate) fn check_credential_scope(
     server: &McpServerDef,
     cred: &ResolvedCredential,
 ) -> Result<(), ConnectError> {
@@ -505,7 +505,7 @@ fn len_prefixed(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn hex_of(bytes: &[u8]) -> String {
+pub(crate) fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

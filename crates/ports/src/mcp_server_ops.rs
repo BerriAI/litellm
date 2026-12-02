@@ -15,6 +15,8 @@ use url::Url;
 
 use crate::config::McpServerRow;
 use crate::credentials::NewCredential;
+
+use crate::jobs::{JobError, LeaderLease};
 use crate::mcp::ServerRepoError;
 use crate::tenancy::AuditEntry;
 
@@ -401,4 +403,64 @@ pub trait DraftUpstream: Send + Sync {
         state: &str,
         issuer: Option<&str>,
     ) -> impl Future<Output = Result<DraftGrant, RelayFault>> + Send;
+}
+
+/// Why a background job of the MCP side could not write: its lease was fenced, or the store failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum McpJobStoreError {
+    #[error("{0}")]
+    Fenced(JobError),
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// What one OAuth record cleanup removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OauthPurge {
+    pub grants: u64,
+    pub clients: u64,
+    pub upstream_clients: u64,
+    /// Sealed credential rows of the removed upstream clients that nothing else referred to.
+    pub credentials: u64,
+}
+
+/// The writes of the leader-elected MCP jobs (design §8.16). Every write starts with the fence of
+/// the lease, so a deposed leader cannot commit after a newer one was elected.
+pub trait McpJobStore: Send + Sync {
+    /// Stores the health of a server. A server deleted meanwhile is not an error.
+    fn record_health(
+        &self,
+        lease: &LeaderLease,
+        server: McpServerId,
+        status: HealthStatus,
+        error_class: Option<HealthErrorClass>,
+        checked_by_instance: &str,
+    ) -> impl Future<Output = Result<(), McpJobStoreError>> + Send;
+
+    /// The stored documents that name an address to be fetched again from.
+    fn refreshable_specs(
+        &self,
+    ) -> impl Future<Output = Result<Vec<StoredOpenApiSpec>, McpJobStoreError>> + Send;
+
+    /// Replaces the content of a spec when its stored version is `expected_version`; `false`
+    /// when the spec changed or vanished meanwhile.
+    fn refresh_spec(
+        &self,
+        lease: &LeaderLease,
+        id: McpOpenapiSpecId,
+        content: &str,
+        content_sha256: [u8; 32],
+        fetched_at: Timestamp,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<bool, McpJobStoreError>> + Send;
+
+    /// Deletes the grants that expired before `grants_expired_before` and the clients no grant
+    /// uses that were last used (or, never used, created) before `clients_idle_since`, and the
+    /// registered upstream clients of servers that expired before `grants_expired_before`.
+    fn purge_oauth(
+        &self,
+        lease: &LeaderLease,
+        grants_expired_before: Timestamp,
+        clients_idle_since: Timestamp,
+    ) -> impl Future<Output = Result<OauthPurge, McpJobStoreError>> + Send;
 }

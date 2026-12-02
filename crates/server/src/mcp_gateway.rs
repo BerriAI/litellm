@@ -56,8 +56,13 @@ use litellm_app::mcp::openapi_specs::OpenApiSpecService;
 use litellm_app::mcp::public_registry::PublicRegistryService;
 use litellm_app::mcp::sandbox_instances::SandboxInstanceService;
 use litellm_app::mcp::server_credentials::{CredentialServerSecrets, ServerCredentialResolver};
+use litellm_app::jobs::DynJob;
+use litellm_app::mcp::jobs::{
+    McpDiscoveryRetry, McpHealthCheck, McpServerSource, OauthRecordCleanup, OpenApiSpecRefresh,
+};
 use litellm_app::mcp::server_ops::{
     ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig, ServerOpsFlows,
+    ServerProbe,
 };
 use litellm_app::mcp::session::{McpAdmission, McpGateway, ToolSearchPresentation};
 use litellm_app::mcp::settings::SettingsService;
@@ -70,6 +75,7 @@ use litellm_domain::ids::{InstanceId, UserId};
 use litellm_domain::mcp::cursor::PageCap;
 use litellm_domain::mcp::exposure::{AllowedClient, ClientAllowlist};
 use litellm_domain::mcp::name::PrefixSep;
+use litellm_domain::mcp::openapi::SpecLimits;
 use litellm_domain::mcp::session::SessionCaps;
 use litellm_infra_http::{Egress, HttpClients, HttpDocumentFetcher, UrlPolicy};
 use litellm_infra_identity::{OidcSettings, OpenIdClient};
@@ -80,9 +86,9 @@ use litellm_infra_mcp::oauth::{
 };
 use litellm_infra_mcp::{
     ConnectorConfig, GatewaySessionConfig, GatewaySessionManager, GatewaySessionStore,
-    InstanceChannel, McpUpstreamConnector, McpUpstreamHeaders, McpUpstreamTokens, OwnershipConfig,
-    OwnershipLayer, RedisLegacyRelay, RoutedConnector, StdioConnectorConfig,
-    StdioUpstreamConnector, spawn_listener,
+    InstanceChannel, McpUpstreamConnector, McpUpstreamHeaders, McpUpstreamTokens, OpenApiConfig,
+    OpenApiConnector, OwnershipConfig, OwnershipLayer, RedisLegacyRelay, RepoSpecSource,
+    RoutedConnector, StdioConnectorConfig, StdioUpstreamConnector, spawn_listener,
 };
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
@@ -95,6 +101,7 @@ use litellm_infra_postgres::mcp_credentials::{
     PgSsoAssertions, PgUpstreamCredentials, PgUserVariables,
 };
 use litellm_infra_postgres::mcp_directory::PgMcpDirectory;
+use litellm_infra_postgres::mcp_jobs::PgMcpJobStore;
 use litellm_infra_postgres::mcp_openapi_specs::PgOpenApiSpecRepo;
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
 use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
@@ -117,8 +124,9 @@ use zeroize::Zeroizing;
 use crate::config::BootstrapConfig;
 use crate::identity_wiring::{Identity, PgGate, public_base_url};
 use crate::mcp_adapters::{
-    DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer, OptionalRunner, PgTeams,
-    Shared, SnapshotIdJagDirectory, StoredSpecs, UserOAuthAdapter,
+    DirectoryIdpKinds, InstanceSink, LateDirectory, MetadataDiscovery, OidcAssertionRenewer,
+    OptionalRunner, PgTeams, Shared, SnapshotIdJagDirectory, SnapshotServers, StoredSpecs,
+    UserOAuthAdapter,
 };
 use crate::mcp_wiring::redis_config;
 use crate::startup::{Exit, SCHEDULER, StartupError, Tasks, fail};
@@ -568,8 +576,27 @@ macro_rules! user_stack {
             Some(notices) => remote.with_notices(notices),
             None => remote,
         };
+
+        let openapi: Arc<dyn UpstreamConnector> = Arc::new(OpenApiConnector::new(
+            $http.clone(),
+            Arc::new(RepoSpecSource(PgOpenApiSpecRepo::new($pools))),
+            OpenApiConfig {
+                global_policy: $cfg.http.global_url_policy(),
+                org_policy: UrlPolicy::public_only(),
+                spec_limits: SpecLimits {
+                    max_bytes: usize::try_from(OPENAPI_MAX_BYTES).unwrap_or(usize::MAX),
+                    ..SpecLimits::default()
+                },
+                max_response_bytes: UPSTREAM_MAX_RESPONSE_BYTES,
+                request_timeout: UPSTREAM_REQUEST_TIMEOUT,
+                connect_timeout: $cfg.http.connect_timeout(),
+                max_redirects: 0,
+                spec_ttl: OPENAPI_SPEC_TTL,
+                max_cached_specs: OPENAPI_MAX_CACHED,
+            },
+        ));
         let $connector: Arc<dyn UpstreamConnector> =
-            Arc::new(RoutedConnector::new(remote, $stdio.clone()));
+            Arc::new(RoutedConnector::new(remote, $stdio.clone()).with_openapi(openapi));
     };
 }
 
@@ -985,6 +1012,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The largest OpenAPI document a specification download accepts.
 const OPENAPI_MAX_BYTES: u64 = 8 << 20;
 
+/// How long a parsed OpenAPI document is served before the store is read again, and how many are kept.
+const OPENAPI_SPEC_TTL: Duration = Duration::from_secs(30);
+const OPENAPI_MAX_CACHED: u64 = 256;
+
 pub(crate) struct AdminParts<'a> {
     pub(crate) cfg: &'a BootstrapConfig,
     pub(crate) http: &'a HttpClients,
@@ -1001,7 +1032,10 @@ pub(crate) struct AdminParts<'a> {
 
 /// The management routes that run on the credential stack: server drafts, import, tests, health
 /// and pins, OpenAPI specifications, the per-user credential routes and the embedded catalogs.
-pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Router, StartupError> {
+pub(crate) async fn admin(
+    parts: AdminParts<'_>,
+    tasks: Tasks<'_>,
+) -> Result<McpAdmin, StartupError> {
     let AdminParts {
         cfg,
         http,
@@ -1041,7 +1075,7 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
     let sealer = credentials.sealer.clone();
     let auth = || identity.admin_auth();
     let edge = || identity.edge();
-    let probe = ConnectorProbe::new(
+    let probe = Arc::new(ConnectorProbe::new(
         connector,
         upstream_credentials,
         OptionalRunner(stdio_runner(cfg, pools, resolver).await?),
@@ -1049,7 +1083,17 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
             timeout: PROBE_TIMEOUT,
             max_pages: usize::try_from(cfg.mcp.page_cap).unwrap_or(usize::MAX),
         },
-    );
+    ));
+    let jobs = jobs(JobParts {
+        cfg,
+        http,
+        pools,
+        snapshot,
+        redis,
+        keys,
+        instance,
+        probe: Arc::clone(&probe),
+    });
     let server_ops = Arc::new(ServerOps::new(
         PgMcpServerRepo::new(pools),
         UlidGen,
@@ -1110,8 +1154,7 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
         drafts: draft_callbacks,
     })
     .await?;
-    Ok(
-        mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
+    let router = mcp_server_ops::router(auth(), Arc::clone(&server_ops), edge())
             .merge(draft_router)
             .merge(mcp_server_ops::rest_test_router(auth(), server_ops, edge()))
             .merge(mcp_server_ops::specs_router(auth(), specs, edge()))
@@ -1140,8 +1183,8 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
                     UlidGen,
                 )),
                 edge(),
-            )),
-    )
+            ));
+    Ok(McpAdmin { router, jobs })
 }
 
 /// `/registry.json` and `/public/mcp_hub`: unauthenticated, rate limited per address, answering
@@ -1677,4 +1720,77 @@ async fn stdio_connector(
     ));
     let session_end: Arc<dyn SessionEndHook> = connector.clone();
     Ok(Some((connector, session_end)))
+}
+
+/// The management routes and the jobs of the MCP side, built over the same upstream stack.
+pub(crate) struct McpAdmin {
+    pub(crate) router: Router,
+    pub(crate) jobs: Vec<Box<dyn DynJob>>,
+}
+
+struct JobParts<'a> {
+    cfg: &'a BootstrapConfig,
+    http: &'a HttpClients,
+    pools: &'a PgPools,
+    snapshot: &'a SnapshotHandle,
+    redis: &'a RedisClient,
+    keys: &'a KeySpace,
+    instance: InstanceId,
+    probe: Arc<dyn ServerProbe>,
+}
+
+/// The leader-elected MCP jobs (design §8.16), registered on every role: the health check, the
+/// retry of upstream OAuth metadata discovery, the cleanup of OAuth records and the refresh of
+/// stored OpenAPI documents.
+fn jobs(parts: JobParts<'_>) -> Vec<Box<dyn DynJob>> {
+    let JobParts {
+        cfg,
+        http,
+        pools,
+        snapshot,
+        redis,
+        keys,
+        instance,
+        probe,
+    } = parts;
+    let servers: Arc<dyn McpServerSource> = Arc::new(SnapshotServers(snapshot.clone()));
+    let discovery = MetadataDiscovery::new(
+        OAuthHttp::new(
+            http.clone(),
+            UrlPolicy::public_only(),
+            Egress::Direct,
+            OAuthLimits {
+                timeout: cfg.http.request_timeout(),
+                connect_timeout: cfg.http.connect_timeout(),
+                max_body_bytes: OAUTH_MAX_BODY_BYTES,
+            },
+        ),
+        RedisFlowStore::new(redis.clone(), keys.clone()),
+        PgUpstreamOAuthClients::new(pools),
+    );
+    vec![
+        Box::new(McpHealthCheck {
+            servers: Arc::clone(&servers),
+            probe,
+            store: PgMcpJobStore::new(pools),
+            instance: instance.to_string(),
+            period: cfg.mcp.health_check_interval,
+        }),
+        Box::new(McpDiscoveryRetry::new(
+            servers,
+            Arc::new(discovery),
+            Arc::new(SystemClock),
+        )),
+        Box::new(OauthRecordCleanup {
+            store: PgMcpJobStore::new(pools),
+            clock: SystemClock,
+        }),
+        Box::new(OpenApiSpecRefresh {
+            store: PgMcpJobStore::new(pools),
+            fetcher: HttpDocumentFetcher::new(Arc::new(http.clone()), cfg.http.global_url_policy()),
+            clock: SystemClock,
+            max_bytes: OPENAPI_MAX_BYTES,
+            period: cfg.mcp.openapi_refresh_interval,
+        }),
+    ]
 }

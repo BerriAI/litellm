@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod draft_oauth;
 pub mod embedded_catalog;
 pub mod features;
+pub mod jobs;
 pub mod me;
 pub mod openapi_specs;
 pub mod permissions;

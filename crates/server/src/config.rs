@@ -4515,6 +4515,12 @@ pub(crate) struct McpSection {
     pub(crate) max_sse_event_bytes: usize,
     pub(crate) page_cap: u32,
     pub(crate) bridge_max_rounds: u32,
+    /// How often every server is probed (design §8.16, default 5 minutes).
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) health_check_interval: Duration,
+    /// How often the stored OpenAPI documents are fetched again from their addresses.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) openapi_refresh_interval: Duration,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4543,6 +4549,8 @@ impl Default for McpSection {
             max_sse_event_bytes: 4 << 20,
             page_cap: 100,
             bridge_max_rounds: 10,
+            health_check_interval: Duration::from_secs(5 * 60),
+            openapi_refresh_interval: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -4584,6 +4592,18 @@ impl McpSection {
         )?;
         within("mcp.page_cap", self.page_cap, 1, 10_000)?;
         within("mcp.bridge_max_rounds", self.bridge_max_rounds, 1, 100)?;
+        within(
+            "mcp.health_check_interval",
+            self.health_check_interval.as_secs(),
+            30,
+            86_400,
+        )?;
+        within(
+            "mcp.openapi_refresh_interval",
+            self.openapi_refresh_interval.as_secs(),
+            60,
+            604_800,
+        )?;
         for (key, list) in [
             ("mcp.allowed_hosts", &self.allowed_hosts),
             ("mcp.allowed_origins", &self.allowed_origins),

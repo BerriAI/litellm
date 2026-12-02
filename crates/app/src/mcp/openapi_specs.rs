@@ -5,27 +5,24 @@
 //! owner's scope (an organization's spec never reaches an internal address) and carries no gateway
 //! credential. The stored text is judged before it is stored: it must parse and generate tools.
 
-use std::collections::BTreeSet;
 use std::future::Future;
 
 use jiff::Timestamp;
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::ids::{EventId, McpOpenapiSpecId, OrgId};
+use litellm_domain::mcp::openapi::{OpenApiSpec, SpecError, SpecLimits};
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_ports::clock::IdGen;
 pub use litellm_ports::mcp_server_ops::StoredOpenApiSpec;
 use litellm_ports::mcp_server_ops::{OpenApiSpecRepo, OpenApiSpecRepoError};
 use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope};
 use litellm_ports::tenancy::Actor;
-use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::admin::tenancy::audit_entry;
 use crate::platform::allowed;
 
-const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
-const MAX_REF_DEPTH: usize = 16;
 const MAX_NAME_LEN: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -160,17 +157,11 @@ impl<R: OpenApiSpecRepo, F: DocumentFetcher, G: IdGen> OpenApiSpecService<R, F, 
     }
 
     async fn download(&self, owner: Option<OrgId>, url: &Url) -> Result<String, OpenApiSpecError> {
-        let scope = owner.map_or(FetchScope::Platform, FetchScope::Org);
-        let document = self.fetcher.fetch(scope, url, self.max_bytes).await?;
-        String::from_utf8(document.data.to_vec()).map_err(|_| OpenApiSpecError::Invalid("encoding"))
+        download_document(&self.fetcher, owner, url, self.max_bytes).await
     }
 
     fn judged(&self, content: &str) -> Result<[u8; 32], OpenApiSpecError> {
-        if u64::try_from(content.len()).unwrap_or(u64::MAX) > self.max_bytes {
-            return Err(OpenApiSpecError::TooLarge);
-        }
-        tools_from_document(content)?;
-        Ok(Sha256::digest(content.as_bytes()).into())
+        judge_document(content, self.max_bytes)
     }
 }
 
@@ -274,134 +265,36 @@ where
     }
 }
 
-/// The tools an OpenAPI 3 document generates, one per operation.
+/// The tools an OpenAPI 3 document generates, one per operation: the bounded parse of the domain,
+/// the one implementation the executor shares.
 pub fn tools_from_document(content: &str) -> Result<Vec<ToolDef>, OpenApiSpecError> {
-    let root: Value =
-        serde_yaml::from_str(content).map_err(|_| OpenApiSpecError::Invalid("parse"))?;
-    let version = root
-        .get("openapi")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !version.starts_with("3.") {
-        return Err(OpenApiSpecError::Invalid("openapi_version"));
-    }
-    let paths = root
-        .get("paths")
-        .and_then(Value::as_object)
-        .ok_or(OpenApiSpecError::Invalid("paths"))?;
-    let mut tools = Vec::new();
-    let mut names = BTreeSet::new();
-    for (path, item) in paths {
-        for method in METHODS {
-            let Some(operation) = item.get(method).and_then(Value::as_object) else {
-                continue;
-            };
-            let name = operation_name(operation, method, path);
-            if !names.insert(name.clone()) {
-                return Err(OpenApiSpecError::Invalid("duplicate_operation"));
-            }
-            tools.push(ToolDef {
-                name,
-                description: operation
-                    .get("summary")
-                    .or_else(|| operation.get("description"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                input_schema: input_schema(&root, item, operation),
-                read_only: false,
-            });
-        }
-    }
-    if tools.is_empty() {
-        return Err(OpenApiSpecError::Invalid("no_operations"));
-    }
-    Ok(tools)
-}
-
-fn operation_name(operation: &Map<String, Value>, method: &str, path: &str) -> String {
-    let raw = operation
-        .get("operationId")
-        .and_then(Value::as_str)
-        .map_or_else(|| format!("{method}_{path}"), str::to_owned);
-    let mut name: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
+    OpenApiSpec::parse(content.as_bytes(), SpecLimits::default())
+        .map(|spec| spec.tools())
+        .map_err(|error| match error {
+            SpecError::TooLarge => OpenApiSpecError::TooLarge,
+            other => OpenApiSpecError::Invalid(other.reason()),
         })
-        .collect();
-    name.truncate(MAX_NAME_LEN);
-    name
 }
 
-/// Parameters of the path item and the operation (path and query) plus the JSON request body,
-/// as one object schema with local references inlined.
-fn input_schema(root: &Value, item: &Value, operation: &Map<String, Value>) -> Value {
-    let mut properties = Map::new();
-    let mut required = Vec::new();
-    let shared = item.get("parameters").and_then(Value::as_array);
-    let own = operation.get("parameters").and_then(Value::as_array);
-    for parameter in shared.into_iter().chain(own).flatten() {
-        let parameter = resolve(root, parameter, 0);
-        let (Some(name), Some(place)) = (
-            parameter.get("name").and_then(Value::as_str),
-            parameter.get("in").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        if place != "path" && place != "query" {
-            continue;
-        }
-        let schema = parameter
-            .get("schema")
-            .map_or_else(|| json!({}), |schema| resolve(root, schema, 0));
-        properties.insert(name.to_owned(), schema);
-        if place == "path" || parameter.get("required").and_then(Value::as_bool) == Some(true) {
-            required.push(Value::String(name.to_owned()));
-        }
-    }
-    if let Some(body) = operation
-        .get("requestBody")
-        .map(|body| resolve(root, body, 0))
-        .and_then(|body| body.pointer("/content/application~1json/schema").cloned())
-    {
-        properties.insert("body".to_owned(), resolve(root, &body, 0));
-    }
-    json!({"type": "object", "properties": properties, "required": required})
+/// The document at `url`, fetched under the destination policy of the owner's scope and read up
+/// to `max_bytes`. The only place a spec address is fetched from: creation, an explicit refresh
+/// and the refresh job.
+pub async fn download_document<F: DocumentFetcher>(
+    fetcher: &F,
+    owner: Option<OrgId>,
+    url: &Url,
+    max_bytes: u64,
+) -> Result<String, OpenApiSpecError> {
+    let scope = owner.map_or(FetchScope::Platform, FetchScope::Org);
+    let document = fetcher.fetch(scope, url, max_bytes).await?;
+    String::from_utf8(document.data.to_vec()).map_err(|_| OpenApiSpecError::Invalid("encoding"))
 }
 
-/// `value` with every local `$ref` replaced by its target; a reference cycle ends in `{}` at the
-/// depth limit.
-fn resolve(root: &Value, value: &Value, depth: usize) -> Value {
-    if depth > MAX_REF_DEPTH {
-        return json!({});
+/// The digest of a document that fits `max_bytes`, parses and generates tools.
+pub fn judge_document(content: &str, max_bytes: u64) -> Result<[u8; 32], OpenApiSpecError> {
+    if u64::try_from(content.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(OpenApiSpecError::TooLarge);
     }
-    match value {
-        Value::Object(map) => {
-            if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
-                return match reference
-                    .strip_prefix('#')
-                    .and_then(|pointer| root.pointer(pointer))
-                {
-                    Some(target) => resolve(root, target, depth + 1),
-                    None => json!({}),
-                };
-            }
-            Value::Object(
-                map.iter()
-                    .map(|(key, inner)| (key.clone(), resolve(root, inner, depth + 1)))
-                    .collect(),
-            )
-        }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|inner| resolve(root, inner, depth + 1))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
+    tools_from_document(content)?;
+    Ok(Sha256::digest(content.as_bytes()).into())
 }
