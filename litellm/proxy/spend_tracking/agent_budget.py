@@ -27,7 +27,7 @@ def _parse_budget_entry(raw: object) -> tuple[float | None, AgentBudgetDuration 
     if raw is None:
         return None, None, True
     if not isinstance(raw, Mapping):
-        raise ValueError("Agent budget entry must be an object with budget_limit/max_budget and optional time_period.")
+        raise TypeError("Agent budget entry must be an object with budget_limit/max_budget and optional time_period.")
     raw_limit: Final = raw.get("budget_limit") if "budget_limit" in raw else raw.get("max_budget")
     limit: float | None = None
     if raw_limit is not None:
@@ -706,9 +706,11 @@ class AgentBudgetStore:
                 else None
             )
             effective_team_budget = team_budget_row.for_period(now) if team_budget_row is not None else None
-            if (effective_team_budget is None or effective_team_budget.max_budget is None) and (
+            missing_exact_team_cap: Final = effective_team_budget is None or effective_team_budget.max_budget is None
+            has_wildcard_team_cap: Final = (
                 wildcard_team_budget is not None and wildcard_team_budget.max_budget is not None
-            ):
+            )
+            if missing_exact_team_cap and has_wildcard_team_cap and wildcard_team_budget is not None:
                 base_team_spend = effective_team_budget.spend if effective_team_budget is not None else 0.0
                 effective_team_budget = AgentBudget(
                     agent_id=canonical_agent_id,

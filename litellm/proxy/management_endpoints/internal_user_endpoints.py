@@ -1943,7 +1943,7 @@ async def _update_single_user_helper(
                         user_id=target_agent_user_id,
                         agent_max_budget=agent_max_budget_patch,
                     )
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
         if "password" in non_default_values:
             # An admin set this user's password, which implies the old one may be

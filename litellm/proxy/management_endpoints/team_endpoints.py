@@ -3209,7 +3209,7 @@ async def update_team(
                     agent_max_budget=data.agent_max_budget,
                     team_member_agent_max_budget=data.team_member_agent_max_budget,
                 )
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         verbose_proxy_logger.info("Successfully updated team - %s, info", team_row.team_id)
@@ -4587,7 +4587,7 @@ async def team_member_update(
                 user_id=received_user_id,
                 agent_max_budget=data.agent_max_budget,
             )
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if budget_patch:
