@@ -1359,6 +1359,23 @@ impl AuthCall {
         core::is_public_route(route, &settings.0)
     }
 
+    /// Why a JWT with these verified claims may not call `model`, the name the host resolved its
+    /// request to after authentication, by its role's models and the scope mappings.
+    #[staticmethod]
+    fn jwt_resolved_model_denial(
+        claims: &Bound<'_, PyAny>,
+        model: &str,
+        settings: &AuthSettings,
+    ) -> PyResult<Option<DenialView>> {
+        let claims = jwt::Claims(from_py(claims)?);
+        Ok(
+            core::authz::check_resolved_model(&claims, model, &settings.0.jwt)
+                .err()
+                .and_then(|error| error.public())
+                .map(DenialView::from),
+        )
+    }
+
     #[staticmethod]
     /// `key` is the credential the key path authenticates: the token the plan was made on, a key custom
     /// auth handed back, or one a pass-through endpoint read from its own header.

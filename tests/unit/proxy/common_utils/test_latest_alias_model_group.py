@@ -6,14 +6,16 @@ from starlette.requests import Request
 
 import litellm
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
-from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_UserTable, ScopeMapping, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_model_from_request
+from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.user_api_key_auth import normalize_model_for_auth, user_api_key_auth
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
+from litellm.types.proxy.agent_identity import ManagedAgentContext
 
 ALIAS = "anthropic/claude-opus-latest"
 VERSIONED = expand_model_latest_alias(ALIAS)[1]
@@ -132,6 +134,91 @@ def test_a_config_model_the_callers_team_serves_with_another_model_is_not_a_targ
         ("a", "b"),
         ("a", "b"),
     ]
+
+
+def _jwt_auth_on(
+    monkeypatch: pytest.MonkeyPatch, jwt_auth: LiteLLM_JWTAuth, role_models: list[str] | None = None
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.litellm_jwtauth", jwt_auth)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings",
+        {} if role_models is None else {"role_permissions": [{"role": "internal_user", "models": role_models}]},
+    )
+
+
+_SCOPE_MODELS = LiteLLM_JWTAuth(
+    enforce_scope_based_access=True,
+    scope_mappings=[ScopeMapping(scope="latest", models=["flash-latest"]), ScopeMapping(scope="b", models=["b"])],
+)
+_ROLE_MODELS = LiteLLM_JWTAuth(enforce_rbac=True, user_id_jwt_field="sub")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("jwt_auth", "role_models", "claims"),
+    [
+        pytest.param(_SCOPE_MODELS, None, {"scope": "latest"}, id="scope models"),
+        pytest.param(_ROLE_MODELS, ["flash-latest"], {"sub": "u"}, id="role models"),
+    ],
+)
+async def test_a_jwt_allowed_only_the_latest_alias_is_refused_the_versioned_config_model(
+    monkeypatch: pytest.MonkeyPatch, jwt_auth: LiteLLM_JWTAuth, role_models: list[str] | None, claims: dict[str, str]
+) -> None:
+    _jwt_auth_on(monkeypatch, jwt_auth, role_models)
+    router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED))
+    with pytest.raises(ModelAccessDeniedHTTPException) as refused:
+        await _model_auth_sees(monkeypatch, router, "flash-latest", UserAPIKeyAuth(jwt_claims=claims))
+    assert (refused.value.status_code, "model=b" in refused.value.internal_message) == (403, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("jwt_auth", "role_models", "key", "expected"),
+    [
+        pytest.param(
+            _SCOPE_MODELS,
+            None,
+            UserAPIKeyAuth(jwt_claims={"scope": "latest b"}),
+            "b",
+            id="the first config model the scopes allow",
+        ),
+        pytest.param(
+            _ROLE_MODELS,
+            ["flash-latest", "b"],
+            UserAPIKeyAuth(jwt_claims={"sub": "u"}),
+            "b",
+            id="the first config model the role allows",
+        ),
+        pytest.param(
+            _SCOPE_MODELS,
+            None,
+            UserAPIKeyAuth(token="t", jwt_claims={"scope": "latest"}),
+            "a",
+            id="a JWT that maps to a virtual key answers to the key's models",
+        ),
+    ],
+)
+async def test_a_jwt_is_served_by_the_first_versioned_config_model_its_scopes_and_role_allow(
+    monkeypatch: pytest.MonkeyPatch,
+    jwt_auth: LiteLLM_JWTAuth,
+    role_models: list[str] | None,
+    key: UserAPIKeyAuth,
+    expected: str,
+) -> None:
+    _jwt_auth_on(monkeypatch, jwt_auth, role_models)
+    router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED))
+    assert await _model_auth_sees(monkeypatch, router, "flash-latest", key) == expected
+
+
+@pytest.mark.asyncio
+async def test_an_autonomous_managed_agent_jwt_is_not_held_to_scope_models_on_the_versioned_config_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _jwt_auth_on(monkeypatch, _SCOPE_MODELS)
+    router = _router(("flash-latest", ALIAS), ("a", VERSIONED))
+    key = UserAPIKeyAuth(jwt_claims={"scope": "latest"})
+    key.managed_agent_context = ManagedAgentContext(agent_id="agent-1", mode="autonomous")
+    assert await _model_auth_sees(monkeypatch, router, "flash-latest", key) == "a"
 
 
 @pytest.mark.asyncio

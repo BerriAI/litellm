@@ -159,6 +159,7 @@ from litellm.proxy.auth.impersonation import (
 from litellm.proxy.auth.impersonation import (
     UserLookup as ImpersonationUserLookup,
 )
+from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_network_context
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
@@ -554,6 +555,7 @@ async def _resolve_latest_alias_model(
     if not candidates or await read_raw_json_body(request=request) is None:
         return
     target: Final = await _first_callable_model(candidates, valid_token, llm_router)
+    _raise_if_jwt_may_not_call_resolved_model(target, valid_token)
     if _sets_something_on(valid_token, requested):
         _warn_once_of_settings_on_latest_alias(
             valid_token.key_alias or valid_token.key_name, valid_token.team_id, requested, target
@@ -563,6 +565,19 @@ async def _resolve_latest_alias_model(
         request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
 
 
+def _raise_if_jwt_may_not_call_resolved_model(model: str, valid_token: UserAPIKeyAuth) -> None:
+    """A JWT's role and scope models were checked on the name the request sent. A JWT that maps to a virtual key
+    and an autonomous managed agent are never held to them.
+    """
+    claims: Final = valid_token.jwt_claims
+    agent: Final = valid_token.managed_agent_context
+    if claims is None or valid_token.token is not None or (agent is not None and agent.mode == "autonomous"):
+        return
+    denial: Final = RustAuth.jwt_resolved_model_denial(claims, model, core.proxy_settings())
+    if denial is not None:
+        raise auth_denial.denial_error(denial)
+
+
 async def _first_callable_model(
     candidates: Sequence[str], valid_token: UserAPIKeyAuth, llm_router: litellm.Router
 ) -> str:
@@ -570,6 +585,7 @@ async def _first_callable_model(
 
     for candidate in candidates[:-1]:
         try:
+            _raise_if_jwt_may_not_call_resolved_model(candidate, valid_token)
             await can_key_call_resolved_model(candidate, None, valid_token, llm_router)
             await can_agent_call_model(
                 candidate, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
@@ -3341,7 +3357,18 @@ async def _authorize_authenticated_request(
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
-    await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
+    try:
+        await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
+    except ModelAccessDeniedHTTPException as denied:
+        return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            e=denied,
+            request=request,
+            request_data=request_data,
+            route=route,
+            parent_otel_span=user_api_key_auth_obj.parent_otel_span,
+            api_key=api_key,
+            resolved_identity=user_api_key_auth_obj,
+        )
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
     from litellm.proxy.proxy_server import llm_router as billing_router
