@@ -1430,7 +1430,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         before keying the marker dict. The marker is stored in
         ``kwargs["litellm_params"]["metadata"]["_otel_internal"]`` so it is
         request-local (kwargs is shared across the sync/async callbacks and
-        lifecycle hooks for one request).
+        lifecycle hooks for one request). Callers can pass one ``metadata``
+        dict to concurrent calls, which then share that marker dict, so the
+        key also includes ``litellm_call_id``.
         """
         _otel_internal = self._otel_internal_state(kwargs)
 
@@ -1442,6 +1444,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         dedupe_key: Final = (
             self.__class__.__name__,
             id(self),
+            kwargs.get("litellm_call_id"),
             kwargs.get("current_attempt_api_call_start_time") if scope == ("failure",) else None,
             *(_freeze_for_dedupe(part) for part in scope),
         )
@@ -1513,7 +1516,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # request (notably in streaming code paths). Guard against duplicate
         # span writes — but still close the proxy span on the skip path so
         # the trace doesn't leak an open root span.
-        if not self._emit_once(kwargs, kwargs.get("litellm_call_id"), "success"):
+        if not self._emit_once(kwargs, "success"):
             verbose_logger.debug(
                 "OpenTelemetry: skipping duplicate success span for handler=%s",
                 self.__class__.__name__,
@@ -2319,7 +2322,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # ``async_post_call_failure_hook`` can append the
         # "Failed Proxy Server Request" child span before closing it —
         # there is no proxy-span side-effect to preserve on the skip path.
-        if not self._emit_once(kwargs, kwargs.get("litellm_call_id"), "failure"):
+        if not self._emit_once(kwargs, "failure"):
             verbose_logger.debug(
                 "OpenTelemetry: skipping duplicate failure span for handler=%s",
                 self.__class__.__name__,
