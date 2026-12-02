@@ -1,7 +1,10 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import count
+from types import MappingProxyType
 from typing import Final, TypeAlias
 from urllib.parse import quote
 
@@ -448,26 +451,39 @@ async def sweep_vertex_interaction_polls(
 CredentialedCreator: TypeAlias = tuple[BackgroundResponseCreator, Mapping[str, str]]
 
 
+async def _credentials_for_batch(
+    batch: tuple[str, ...],
+    candidates: tuple[BackgroundResponseCreator, ...],
+    poll_headers: VertexPollHeaders,
+    timeout_seconds: float,
+) -> tuple[CredentialedCreator, ...]:
+    answers: Final = await asyncio.gather(*(_credential_or_none(poll_headers, url, timeout_seconds) for url in batch))
+    credentials: Final = MappingProxyType(
+        {url: headers for url, headers in zip(batch, answers, strict=True) if headers is not None}
+    )
+    return tuple(
+        (creator, credentials[creator.upstream_url]) for creator in candidates if creator.upstream_url in credentials
+    )
+
+
 async def _credentialed(
     candidates: tuple[BackgroundResponseCreator, ...],
     poll_headers: VertexPollHeaders,
     timeout_seconds: float,
     slots: int,
-) -> tuple[CredentialedCreator, ...]:
+) -> AsyncGenerator[CredentialedCreator, None]:
     collections: Final = tuple(dict.fromkeys(creator.upstream_url for creator in candidates))
-    found: Final = list[CredentialedCreator]()
+    yielded: Final = count(1)
     for start in range(0, len(collections), VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE):
-        if len(found) >= slots:
-            break
-        batch = collections[start : start + VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE]
-        answers = await asyncio.gather(*(_credential_or_none(poll_headers, url, timeout_seconds) for url in batch))
-        credentials = {url: headers for url, headers in zip(batch, answers, strict=True) if headers is not None}
-        found.extend(
-            (creator, credentials[creator.upstream_url])
-            for creator in candidates
-            if creator.upstream_url in credentials
-        )
-    return tuple(found[:slots])
+        for credentialed in await _credentials_for_batch(
+            collections[start : start + VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE],
+            candidates,
+            poll_headers,
+            timeout_seconds,
+        ):
+            yield credentialed
+            if next(yielded) >= slots:
+                return
 
 
 def _resumes_here(
@@ -493,7 +509,8 @@ async def _sweep_vertex(
         now: Final = poller.now()
         unleased: Final = await creators.unleased(now - timedelta(seconds=poller.schedule.timeout_seconds), now)
         candidates: Final = tuple(creator for creator in unleased if _resumes_here(creator, resumable, poller))
-        found: Final = await _credentialed(candidates, poll_headers, credential_timeout_seconds, slots)
+        async with aclosing(_credentialed(candidates, poll_headers, credential_timeout_seconds, slots)) as lookups:
+            found: Final = tuple([creator_and_headers async for creator_and_headers in lookups])
         credentialed: Final = found[: poller.free_poll_slots()]
         taken: Final = await asyncio.gather(
             *(creators.take_lease(creator.response_id, now, poller.lease_until()) for creator, _ in credentialed)
