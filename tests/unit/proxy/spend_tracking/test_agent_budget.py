@@ -43,12 +43,10 @@ async def test_id_jag_binds_requesting_app_agent_id() -> None:
     import base64
     import json
 
-    header: Final = base64.urlsafe_b64encode(
-        json.dumps({"alg": "RS256", "typ": "oauth-id-jag+jwt"}).encode()
-    ).rstrip(b"=").decode()
-    payload: Final = base64.urlsafe_b64encode(
-        json.dumps({"sub": "alice@company.com"}).encode()
-    ).rstrip(b"=").decode()
+    header: Final = (
+        base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "typ": "oauth-id-jag+jwt"}).encode()).rstrip(b"=").decode()
+    )
+    payload: Final = base64.urlsafe_b64encode(json.dumps({"sub": "alice@company.com"}).encode()).rstrip(b"=").decode()
     redemption: Final = AssertionRedemption(
         assertion=f"{header}.{payload}.sig",
         client_id="okta-strands-app",

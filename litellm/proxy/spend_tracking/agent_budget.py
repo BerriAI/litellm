@@ -276,9 +276,15 @@ class AgentBudgetStore:
                     observed_spend.get(row.agent_name or "", 0.0),
                 ),
                 max_budget=row.max_budget,
-                budget_duration=_parse_duration(row.budget_duration if row.budget_duration in valid_durations else None),
-                user_count=len(users_by_agent.get(row.agent_id, set()) | users_by_agent.get(row.agent_name or "", set())),
-                team_count=len(teams_by_agent.get(row.agent_id, set()) | teams_by_agent.get(row.agent_name or "", set())),
+                budget_duration=_parse_duration(
+                    row.budget_duration if row.budget_duration in valid_durations else None
+                ),
+                user_count=len(
+                    users_by_agent.get(row.agent_id, set()) | users_by_agent.get(row.agent_name or "", set())
+                ),
+                team_count=len(
+                    teams_by_agent.get(row.agent_id, set()) | teams_by_agent.get(row.agent_name or "", set())
+                ),
             )
             for row in registered_rows
         ]
@@ -307,7 +313,8 @@ class AgentBudgetStore:
             [
                 item
                 for item in items
-                if needle in item.agent_id.lower() or (item.agent_name is not None and needle in item.agent_name.lower())
+                if needle in item.agent_id.lower()
+                or (item.agent_name is not None and needle in item.agent_name.lower())
             ]
             if needle is not None
             else items
@@ -338,7 +345,9 @@ class AgentBudgetStore:
                 user_id=row.user_id,
                 spend=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).spend,
                 max_budget=row.max_budget,
-                budget_duration=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).budget_duration,
+                budget_duration=AgentBudgetRow.model_validate(row, from_attributes=True)
+                .for_period(now)
+                .budget_duration,
             )
             for row in user_rows
         )
@@ -349,7 +358,9 @@ class AgentBudgetStore:
                 spend=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).spend,
                 max_budget=row.max_budget,
                 default_member_max_budget=row.default_member_max_budget,
-                budget_duration=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).budget_duration,
+                budget_duration=AgentBudgetRow.model_validate(row, from_attributes=True)
+                .for_period(now)
+                .budget_duration,
             )
             for row in team_rows
         )
@@ -360,7 +371,9 @@ class AgentBudgetStore:
                 team_id=row.team_id,
                 spend=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).spend,
                 max_budget=row.max_budget,
-                budget_duration=AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now).budget_duration,
+                budget_duration=AgentBudgetRow.model_validate(row, from_attributes=True)
+                .for_period(now)
+                .budget_duration,
             )
             for row in member_rows
         )
