@@ -43,6 +43,8 @@ _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("
 
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
 
+_round_of_parent_row: Final[ContextVar[str | None]] = ContextVar("round_of_parent_row", default=None)
+
 
 @contextmanager
 def internal_sub_call(parent_request_id: str | None = None) -> Generator[None]:
@@ -68,9 +70,20 @@ def billed_separately() -> Generator[None]:
         internal_parent_request_id.reset(parent_token)
 
 
+@contextmanager
+def round_of_its_parent_row(call_id: str) -> Generator[None]:
+    """A model call the parent row bills as one of its rounds, while an agentic loop inside it bills its own calls."""
+    token: Final = _round_of_parent_row.set(call_id)
+    try:
+        with internal_sub_call(call_id):
+            yield
+    finally:
+        _round_of_parent_row.reset(token)
+
+
 def a_round_of_its_parent_row(call_id: str) -> bool:
     """This call runs on the logging object of the parent row that bills it, as one round of that row."""
-    return is_internal_call.get() and internal_parent_request_id.get() == call_id
+    return is_internal_call.get() and internal_parent_request_id.get() == call_id == _round_of_parent_row.get()
 
 
 @contextmanager

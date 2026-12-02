@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Protocol
 
-from litellm._internal_context import internal_sub_call
+from litellm._internal_context import round_of_its_parent_row
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -137,7 +137,7 @@ class RoundBilling:
         before: Final = _RoundStart(
             logging_obj.bridged_model_response, logging_obj.cost_breakdown, logging_obj.answer_an_agentic_loop_replaced
         )
-        with internal_sub_call(logging_obj.litellm_call_id):
+        with round_of_its_parent_row(logging_obj.litellm_call_id):
             response: Final = await call
         return self._billed(logging_obj, response, before)
 

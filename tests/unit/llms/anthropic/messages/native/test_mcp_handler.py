@@ -1260,6 +1260,35 @@ def test_auto_execute_bills_every_round_of_a_stream_held_outside_an_event_loop(
 
 
 @pytest.mark.asyncio
+async def test_auto_execute_bills_every_round_when_the_proxy_releases_the_log_of_a_stream_the_client_dropped(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages_entry: str
+):
+    rounds: Final = (_ASKS_FOR_ADD, _ANSWERS)
+    _serve_rounds(respx_mock, monkeypatch, _ROUNDS_HOST, tuple(_ok(body) for body in rounds))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, f"mcp-messages-proxy-release-{messages_entry}", True)
+    with _add_tool_served(AsyncMock(return_value=list(_ADDED))):
+        stream: Final = await litellm.anthropic_messages(
+            model=_ROUNDS_MODEL,
+            max_tokens=1000,
+            messages=[dict(_ASK)],
+            tools=[dict(_ADD_REFERENCE)],
+            api_key="sk-mcp-messages-rounds",
+            api_base=f"https://{_ROUNDS_HOST}",
+            stream=True,
+            client=AsyncHTTPHandler(),
+            litellm_logging_obj=logging_obj,
+        )
+    _ = await anext(cast(AsyncIterator[bytes], stream))
+    ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+    await recorder.settled(logged=1)
+    plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, rounds)
+
+    assert len(recorder.logged) == 1
+    _assert_bills(recorder.logged[0], plain_rows)
+
+
+@pytest.mark.asyncio
 async def test_auto_execute_bills_its_one_round_when_the_model_stops_for_a_tool_it_never_named(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1394,6 +1423,14 @@ _BRIDGED_PRICING: Final = MappingProxyType({"input_cost_per_token": 1e-6, "outpu
         pytest.param(
             _ROUNDS_MODEL, (_SEARCHES, _ASKS_FOR_ADD, _ANSWERS), MappingProxyType({}), False, id="search-then-mcp-round"
         ),
+        pytest.param(_ROUNDS_MODEL, (_SEARCHES, _ANSWERS), MappingProxyType({}), True, id="search-answers-streamed"),
+        pytest.param(
+            _ROUNDS_MODEL,
+            (_SEARCHES, _ASKS_FOR_ADD, _ANSWERS),
+            MappingProxyType({}),
+            True,
+            id="search-then-mcp-round-streamed",
+        ),
         pytest.param(
             _RESPONSES_MODEL,
             (_RESPONSES_SEARCHES, _RESPONSES_ANSWERS),
@@ -1476,11 +1513,17 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
     assert len({row["request_id"] for row in spend_rows if row["call_type"] != "asearch"}) == len(model_rows)
 
 
+@pytest.mark.parametrize("fixed_margin", [0.0, 0.25])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.asyncio
 async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages_entry: str, stream: bool
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    messages_entry: str,
+    stream: bool,
+    fixed_margin: float,
 ):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": fixed_margin}})
     _ = respx_mock.route(host="127.0.0.1").pass_through()
     overloaded: Final = httpx.Response(
         500, content=json.dumps({"type": "error", "error": {"type": "api_error", "message": "overloaded"}})
@@ -1519,4 +1562,10 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
     plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, (_ASKS_FOR_ADD, _ASKS_FOR_ADD, _ANSWERS))
 
     assert len(recorder.logged) == 1
-    _assert_bills(recorder.logged[0], plain_rows)
+    assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (
+        sum(plain["prompt_tokens"] for plain in plain_rows),
+        sum(plain["completion_tokens"] for plain in plain_rows),
+    )
+    assert recorder.logged[0]["response_cost"] == pytest.approx(
+        sum(plain["response_cost"] for plain in plain_rows) - fixed_margin * (len(plain_rows) - 1)
+    )
