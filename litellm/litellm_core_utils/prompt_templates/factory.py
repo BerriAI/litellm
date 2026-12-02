@@ -5774,6 +5774,9 @@ def _bedrock_converse_messages_pt(
     return [*converse_messages[:-1], _assistant_turn_with_its_final_guard_content_rstripped(converse_messages[-1])]
 
 
+BEDROCK_COMPUTER_USE_TOOLS: Final = ("computer_use_preview", "computer_", "bash_", "text_editor_")
+
+
 def make_valid_bedrock_tool_name(input_tool_name: str) -> str:
     """Normalize tool names to Bedrock pattern [a-zA-Z][a-zA-Z0-9_-]*."""
     if not input_tool_name:
@@ -5788,7 +5791,7 @@ def _sent_and_declared_tool_name(tool: object) -> tuple[str, str] | None:
             return name, name
         case {"function": {"name": str(name)}} | {"input_schema": object(), "name": str(name)}:
             return make_valid_bedrock_tool_name(name), name
-        case {"name": str(name)}:
+        case {"type": str(tool_type), "name": str(name)} if tool_type.startswith(BEDROCK_COMPUTER_USE_TOOLS):
             return name, name
         case _:
             return None

@@ -4922,8 +4922,26 @@ def _assistant_calling(name: str) -> ChatCompletionAssistantMessage:
         pytest.param(
             [{"type": "web_search_20250305", "name": "web_search"}],
             [_assistant_calling("web.search")],
+            {"web_search": "web.search"},
+            id="dropped-server-tool-leaves-history-renamed",
+        ),
+        pytest.param(
+            [_weather_function("web.search"), {"type": "web_search_20250305", "name": "web_search"}],
+            [],
+            {"web_search": "web.search"},
+            id="dropped-server-tool-leaves-declared-renamed",
+        ),
+        pytest.param(
+            [{"type": "tool_search_tool_regex_20251119", "name": "tool_search"}, _weather_function("tool.search")],
+            [],
+            {"tool_search": "tool.search"},
+            id="dropped-tool-search-leaves-declared-renamed",
+        ),
+        pytest.param(
+            [{"type": "text_editor_20250124", "name": "str_replace_editor"}],
+            [_assistant_calling("str.replace.editor")],
             {},
-            id="anthropic-server-tool-beats-history",
+            id="computer-use-tool-beats-history",
         ),
         pytest.param([_weather_function("")], [], {}, id="unnamed-function-tool"),
         pytest.param(
