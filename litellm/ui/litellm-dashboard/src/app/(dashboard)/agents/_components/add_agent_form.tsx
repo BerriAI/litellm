@@ -550,51 +550,47 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
         <h4 id="agent-governance-budgets" className="mb-3 text-sm font-medium text-foreground">
           {t("agents.addForm.governance.budgets.title")}
         </h4>
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-4">
-            <Field className="gap-1">
-              <FieldLabel htmlFor="agent-max-iterations">
-                {t("agents.addForm.governance.budgets.session.maxIterations.label")}
-              </FieldLabel>
-              <Input
-                id="agent-max-iterations"
-                type="number"
-                step="any"
-                placeholder={t("agents.addForm.governance.budgets.session.maxIterations.placeholder")}
-                disabled={!requireTraceIdOutbound}
-                value={maxIterations ?? ""}
-                onChange={(event) =>
-                  setMaxIterations(Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber)
-                }
-                onBlur={() => setMaxIterations((current) => (current !== null && current < 1 ? 1 : current))}
-              />
-              <p className="mt-1 text-xs text-muted-foreground">
-                {t("agents.addForm.governance.budgets.session.maxIterations.hint")}
-              </p>
-            </Field>
-            <Field className="gap-1">
-              <FieldLabel htmlFor="agent-max-budget-per-session">
-                {t("agents.addForm.governance.budgets.session.maxBudget.label")}
-              </FieldLabel>
-              <Input
-                id="agent-max-budget-per-session"
-                type="number"
-                step="any"
-                placeholder={t("agents.addForm.governance.budgets.session.maxBudget.placeholder")}
-                disabled={!requireTraceIdOutbound}
-                value={maxBudgetPerSession ?? ""}
-                onChange={(event) =>
-                  setMaxBudgetPerSession(Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber)
-                }
-                onBlur={() =>
-                  setMaxBudgetPerSession((current) => (current !== null && current < 0.01 ? 0.01 : current))
-                }
-              />
-              <p className="mt-1 text-xs text-muted-foreground">
-                {t("agents.addForm.governance.budgets.session.maxBudget.hint")}
-              </p>
-            </Field>
-          </div>
+        <div className="grid grid-cols-2 gap-4">
+          <Field className="gap-1">
+            <FieldLabel htmlFor="agent-max-iterations">
+              {t("agents.addForm.governance.budgets.session.maxIterations.label")}
+            </FieldLabel>
+            <Input
+              id="agent-max-iterations"
+              type="number"
+              step="any"
+              placeholder={t("agents.addForm.governance.budgets.session.maxIterations.placeholder")}
+              disabled={!requireTraceIdOutbound}
+              value={maxIterations ?? ""}
+              onChange={(event) =>
+                setMaxIterations(Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber)
+              }
+              onBlur={() => setMaxIterations((current) => (current !== null && current < 1 ? 1 : current))}
+            />
+            <p className="mt-1 text-xs text-muted-foreground">
+              {t("agents.addForm.governance.budgets.session.maxIterations.hint")}
+            </p>
+          </Field>
+          <Field className="gap-1">
+            <FieldLabel htmlFor="agent-max-budget-per-session">
+              {t("agents.addForm.governance.budgets.session.maxBudget.label")}
+            </FieldLabel>
+            <Input
+              id="agent-max-budget-per-session"
+              type="number"
+              step="any"
+              placeholder={t("agents.addForm.governance.budgets.session.maxBudget.placeholder")}
+              disabled={!requireTraceIdOutbound}
+              value={maxBudgetPerSession ?? ""}
+              onChange={(event) =>
+                setMaxBudgetPerSession(Number.isNaN(event.target.valueAsNumber) ? null : event.target.valueAsNumber)
+              }
+              onBlur={() => setMaxBudgetPerSession((current) => (current !== null && current < 0.01 ? 0.01 : current))}
+            />
+            <p className="mt-1 text-xs text-muted-foreground">
+              {t("agents.addForm.governance.budgets.session.maxBudget.hint")}
+            </p>
+          </Field>
         </div>
       </section>
 
