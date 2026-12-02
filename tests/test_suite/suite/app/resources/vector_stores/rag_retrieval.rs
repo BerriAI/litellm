@@ -165,6 +165,8 @@ async fn search_rerank_and_embedding_are_attached_operations_admitted_in_one_tra
         let w = rag_world("rag_attached_txn", Arc::new(NoAttached)).await;
         let rig = &w.v.w.rig;
         let cap = SpanCapture::install();
+        // The world's own setup (file and store creation) was admitted before this call.
+        let admitted_before = rig.plans.lock().unwrap().len();
         let (request, outcome) = call(rig, query(&w.store.id, json!({}))).await;
         let _response = outcome.unwrap();
         assert_eq!(
@@ -174,7 +176,11 @@ async fn search_rerank_and_embedding_are_attached_operations_admitted_in_one_tra
         );
         assert_eq!(locked(&w.v.stub.searches).len(), 1);
         let plans = rig.plans.lock().unwrap().clone();
-        assert_eq!(plans[0].ops.len(), 2, "the completion and the retrieval");
+        assert_eq!(
+            plans[admitted_before].ops.len(),
+            2,
+            "the completion and the retrieval"
+        );
 
         let rows = ops(rig, request).await;
         assert_eq!(rows.len(), 2);
