@@ -747,7 +747,7 @@ mod session_features {
     use futures_util::future::BoxFuture;
     use http_body_util::BodyExt;
     use litellm_app::mcp::features::{
-        DownstreamPeer, RESOURCE_UPDATED, SessionCtx, SessionFeatureError, SessionFlows,
+        DownstreamPeer, ListenCtx, RESOURCE_UPDATED, SessionCtx, SessionFeatureError, SessionFlows,
     };
     use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
@@ -801,7 +801,7 @@ mod session_features {
 
         fn listen<'a>(
             &'a self,
-            _session: SessionCtx,
+            _session: ListenCtx,
             _uris: Vec<String>,
             cancel: CancellationToken,
         ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
@@ -997,5 +997,59 @@ mod session_features {
         .await;
         assert!(reply.error_code().is_some());
         assert!(held(&flows.levels).is_empty());
+    }
+    fn wide_filter() -> rmcp::model::SubscriptionFilter {
+        let mut filter = rmcp::model::SubscriptionFilter::default();
+        filter.tools_list_changed = Some(true);
+        filter.prompts_list_changed = Some(true);
+        filter.resources_list_changed = Some(true);
+        filter.resource_subscriptions = Some(vec!["file:///a".to_owned()]);
+        filter
+    }
+
+    fn without(capabilities: &[Capability]) -> ProtocolPolicy {
+        ProtocolPolicy {
+            disabled_capabilities: capabilities.iter().copied().collect(),
+            ..ProtocolPolicy::default()
+        }
+    }
+
+    #[test]
+    fn listen_filter_drops_every_class_whose_capability_is_off() {
+        use litellm_api_http::mcp::handler::subscription_filter;
+        let requested = wide_filter();
+        // Everything enabled: nothing is dropped.
+        assert_eq!(
+            subscription_filter(&ProtocolPolicy::default(), &requested),
+            requested
+        );
+        let filtered = subscription_filter(&without(&[Capability::Resources]), &requested);
+        assert_eq!(filtered.tools_list_changed, Some(true));
+        assert_eq!(filtered.prompts_list_changed, Some(true));
+        assert_eq!(filtered.resources_list_changed, None);
+        assert_eq!(filtered.resource_subscriptions, None);
+        let filtered = subscription_filter(
+            &without(&[Capability::Tools, Capability::Prompts]),
+            &requested,
+        );
+        assert_eq!(filtered.tools_list_changed, None);
+        assert_eq!(filtered.prompts_list_changed, None);
+        assert_eq!(filtered.resources_list_changed, Some(true));
+        assert_eq!(
+            filtered.resource_subscriptions,
+            Some(vec!["file:///a".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_listen_naming_resources_is_refused_without_the_resources_capability() {
+        use litellm_api_http::mcp::handler::check_listen;
+        let requested = wide_filter();
+        assert!(check_listen(&without(&[Capability::Resources]), &requested).is_err());
+        assert!(check_listen(&ProtocolPolicy::default(), &requested).is_ok());
+        // Naming no resource needs no resources capability: the list classes are filtered instead.
+        let mut only_tools = rmcp::model::SubscriptionFilter::default();
+        only_tools.tools_list_changed = Some(true);
+        assert!(check_listen(&without(&[Capability::Resources]), &only_tools).is_ok());
     }
 }

@@ -1269,6 +1269,8 @@ mod server_requests {
     struct Admission {
         admits: AtomicUsize,
         live: Arc<AtomicUsize>,
+        /// Permits it grants at once; zero is no limit.
+        cap: AtomicUsize,
     }
 
     impl ListenAdmission for Admission {
@@ -1278,6 +1280,10 @@ mod server_requests {
             _server: McpServerId,
         ) -> BoxFuture<'a, Result<ListenPermit, AdmissionFailure>> {
             Box::pin(async move {
+                let cap = self.cap.load(Ordering::SeqCst);
+                if cap > 0 && self.live.load(Ordering::SeqCst) >= cap {
+                    return Err(AdmissionFailure::Forbidden);
+                }
                 self.admits.fetch_add(1, Ordering::SeqCst);
                 self.live.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::new(Permit(Arc::clone(&self.live))) as ListenPermit)
@@ -1587,5 +1593,270 @@ mod server_requests {
         // The client that may see the server got it whole; the one that may not got nothing.
         assert_eq!(sees.notices.lock().unwrap()[0].1["data"], NEEDLE);
         assert!(blind.methods().is_empty());
+    }
+    mod listen {
+        //! `subscriptions/listen` of the 2026-07-28 protocol (design §8.10.10): its own server-made
+        //! key, the caps before any work, and the release of everything on every way out.
+
+        use std::collections::BTreeMap;
+
+        use litellm_app::mcp::features::{
+            ListenService, MemorySubscriptions, ResourceServers, SessionFeatureError, listen_uris,
+        };
+
+        use super::*;
+
+        #[derive(Default)]
+        struct Resolver {
+            calls: AtomicUsize,
+            map: Mutex<BTreeMap<String, McpServerId>>,
+        }
+
+        impl ResourceServers for Resolver {
+            fn server_of<'a>(
+                &'a self,
+                _principal: &'a McpPrincipal,
+                _scope: &'a litellm_domain::mcp::session::RouteScope,
+                uri: &'a str,
+            ) -> BoxFuture<'a, Option<McpServerId>> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    self.map.lock().unwrap().get(uri).copied()
+                })
+            }
+        }
+
+        type Service = ListenService<Admission, Upstream, Sink, Resolver>;
+        type Listens = SubscriptionManager<MemorySubscriptions, Admission, Upstream>;
+
+        struct Rig {
+            service: Arc<Service>,
+            listens: Arc<Listens>,
+            changes: Arc<ListChangedRouter<Sink>>,
+            admission: Arc<Admission>,
+            resolver: Arc<Resolver>,
+        }
+
+        fn rig(server: McpServerId, uris: &[&str], cap: usize) -> Rig {
+            let admission = Arc::new(Admission::default());
+            admission.cap.store(cap, Ordering::SeqCst);
+            let resolver = Arc::new(Resolver::default());
+            for uri in uris {
+                resolver
+                    .map
+                    .lock()
+                    .unwrap()
+                    .insert((*uri).to_owned(), server);
+            }
+            let listens = Arc::new(SubscriptionManager::new(
+                Arc::new(MemorySubscriptions::default()),
+                Arc::clone(&admission),
+                Arc::new(Upstream::default()),
+            ));
+            let changes = Arc::new(ListChangedRouter::new(Arc::new(Sink::default())));
+            let service = Arc::new(ListenService::new(
+                Arc::clone(&listens),
+                Arc::clone(&changes),
+                Arc::clone(&resolver),
+            ));
+            Rig {
+                service,
+                listens,
+                changes,
+                admission,
+                resolver,
+            }
+        }
+
+        fn start(
+            rig: &Rig,
+            session: &Arc<Session>,
+            uris: &[&str],
+            cancel: &CancellationToken,
+        ) -> tokio::task::JoinHandle<Result<(), SessionFeatureError>> {
+            let service = Arc::clone(&rig.service);
+            let session: Arc<dyn SessionSubscriber> = session.clone();
+            let principal = caller(&[]);
+            let uris: Vec<String> = uris.iter().map(|uri| (*uri).to_owned()).collect();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                service
+                    .run(
+                        session,
+                        &principal,
+                        &litellm_domain::mcp::session::RouteScope::Aggregate,
+                        None,
+                        uris,
+                        cancel,
+                    )
+                    .await
+            })
+        }
+
+        async fn until(what: &str, mut done: impl FnMut() -> bool) {
+            for _ in 0..200 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{what}");
+        }
+
+        #[tokio::test]
+        async fn two_listens_with_the_same_jsonrpc_id_each_receive_only_their_own_notifications() {
+            let reach = server();
+            let rig = rig(reach, &["file:///a", "file:///b"], 0);
+            let (first, second) = (
+                Session::new(Some(caller(&[reach]))),
+                Session::new(Some(caller(&[reach]))),
+            );
+            let (stop_a, stop_b) = (CancellationToken::new(), CancellationToken::new());
+            // The listens carry no id of the client's: whatever it called them, they are two.
+            let a = start(&rig, &first, &["file:///a"], &stop_a);
+            let b = start(&rig, &second, &["file:///b"], &stop_b);
+            until("both listens hold a permit", || {
+                rig.admission.live.load(Ordering::SeqCst) == 2
+            })
+            .await;
+            rig.listens.resource_updated(reach, "file:///a").await;
+            assert_eq!(first.methods(), ["notifications/resources/updated"]);
+            assert!(second.methods().is_empty(), "the other listen heard it");
+            rig.listens.resource_updated(reach, "file:///b").await;
+            assert_eq!(second.methods(), ["notifications/resources/updated"]);
+            assert_eq!(first.methods().len(), 1);
+            stop_a.cancel();
+            stop_b.cancel();
+            a.await.unwrap().unwrap();
+            b.await.unwrap().unwrap();
+        }
+
+        #[test]
+        fn a_key_that_is_taken_is_not_registered_again() {
+            let changes = ListChangedRouter::new(Arc::new(Sink::default()));
+            let (first, second) = (Session::new(None), Session::new(None));
+            assert!(changes.try_register(sid("taken"), first));
+            assert!(!changes.try_register(sid("taken"), second));
+        }
+
+        #[tokio::test]
+        async fn a_listen_over_the_caps_is_refused_with_zero_catalog_calls() {
+            let reach = server();
+            let many: Vec<String> = (0..=100).map(|n| format!("file:///{n}")).collect();
+            let rig = rig(reach, &[], 0);
+            for uris in [many, vec!["x".repeat(3000)]] {
+                let session = Session::new(Some(caller(&[reach])));
+                let refs: Vec<&str> = uris.iter().map(String::as_str).collect();
+                let stop = CancellationToken::new();
+                let outcome = start(&rig, &session, &refs, &stop).await.unwrap();
+                assert!(
+                    matches!(
+                        outcome,
+                        Err(SessionFeatureError::Subscribe(
+                            SubscribeError::TooMany | SubscribeError::InvalidUri
+                        ))
+                    ),
+                    "{outcome:?}"
+                );
+            }
+            assert_eq!(rig.resolver.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(rig.admission.admits.load(Ordering::SeqCst), 0);
+            // The checks themselves.
+            assert_eq!(
+                listen_uris((0..=100).map(|n| n.to_string()).collect()),
+                Err(SubscribeError::TooMany)
+            );
+            assert_eq!(
+                listen_uris(vec!["x".repeat(3000)]),
+                Err(SubscribeError::InvalidUri)
+            );
+        }
+
+        #[tokio::test]
+        async fn duplicate_uris_are_resolved_once() {
+            let reach = server();
+            let rig = rig(reach, &["file:///a", "file:///b"], 0);
+            let session = Session::new(Some(caller(&[reach])));
+            let stop = CancellationToken::new();
+            stop.cancel();
+            start(
+                &rig,
+                &session,
+                &["file:///a", "file:///a", "file:///b", "file:///a"],
+                &stop,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(rig.resolver.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                listen_uris(vec!["a".into(), "a".into(), "b".into()]).unwrap(),
+                ["a", "b"]
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unseen_uri_refuses_the_whole_listen_and_holds_nothing() {
+            let reach = server();
+            let rig = rig(reach, &["file:///a"], 0);
+            let session = Session::new(Some(caller(&[reach])));
+            let outcome = start(
+                &rig,
+                &session,
+                &["file:///a", "file:///hidden"],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, Err(SessionFeatureError::UnknownResource));
+            assert_eq!(rig.admission.admits.load(Ordering::SeqCst), 0);
+            assert!(rig.changes.sessions().is_empty());
+        }
+
+        #[tokio::test]
+        async fn dropping_the_listen_mid_stream_releases_the_permit_and_tells_nobody() {
+            let reach = server();
+            let rig = rig(reach, &["file:///a"], 1);
+            let first = Session::new(Some(caller(&[reach])));
+            let stop = CancellationToken::new();
+            let running = start(&rig, &first, &["file:///a"], &stop);
+            until("the listen holds the permit", || {
+                rig.admission.live.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            // With the one permit held, a second listen on the server is refused.
+            let blocked = Session::new(Some(caller(&[reach])));
+            let refused = start(&rig, &blocked, &["file:///a"], &CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(matches!(
+                refused,
+                Err(SessionFeatureError::Subscribe(SubscribeError::Refused(_)))
+            ));
+            // The first listen's future is dropped, not cancelled: nothing runs its tail.
+            running.abort();
+            assert!(running.await.unwrap_err().is_cancelled());
+            until("the permit is back", || {
+                rig.admission.live.load(Ordering::SeqCst) == 0
+            })
+            .await;
+            assert!(rig.changes.sessions().is_empty());
+            assert!(first.methods().is_empty(), "teardown sends no notice");
+            // A new listen on the same server gets the permit.
+            let second = Session::new(Some(caller(&[reach])));
+            let stop_second = CancellationToken::new();
+            let next = start(&rig, &second, &["file:///a"], &stop_second);
+            until("the new listen holds the permit", || {
+                rig.admission.live.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            stop_second.cancel();
+            next.await.unwrap().unwrap();
+            until("the permit is back again", || {
+                rig.admission.live.load(Ordering::SeqCst) == 0
+            })
+            .await;
+            assert!(second.methods().is_empty());
+        }
     }
 }
