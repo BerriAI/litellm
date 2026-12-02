@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -228,13 +228,15 @@ async def _forgetting_bindings(written: AgentResponse, previous: AgentResponse |
     return written
 
 
-def _registration_conflict(agent: Mapping[str, object]) -> HTTPException:
-    identity: Final = agent.get("identity")
-    is_okta: Final[bool] = isinstance(identity, OktaIdentityConfig) or (
-        isinstance(identity, Mapping) and cast(Mapping[object, object], identity).get("provider") == "okta"
-    )
-    application: Final = "Okta" if is_okta else "Entra"
-    return HTTPException(409, f"Agent name or {application} application is already registered")
+def _registration_conflict(agent: Mapping[str, object], existing_identity: object = None) -> HTTPException:
+    identity: Final = agent.get("identity") if "identity" in agent else existing_identity
+    match identity:
+        case OktaIdentityConfig() | {"provider": "okta"}:
+            return HTTPException(409, "Agent name or Okta application is already registered")
+        case _ if getattr(identity, "provider", None) == "okta":
+            return HTTPException(409, "Agent name or Okta application is already registered")
+        case _:
+            return HTTPException(409, "Agent name or Entra application is already registered")
 
 
 def _dump_agent_params(raw: Mapping[str, object]) -> dict[str, object]:
@@ -783,12 +785,12 @@ class AgentRegistry:
         Returns:
             The patched agent
         """
+        existing_record: Final = await agents_table(prisma_client).find_unique(
+            where={"agent_id": agent_id}, include={"identity": True}
+        )
+        if existing_record is None:
+            raise Exception(f"Agent with ID {agent_id} not found")
         try:
-            existing_record: Final = await agents_table(prisma_client).find_unique(
-                where={"agent_id": agent_id}, include={"identity": True}
-            )
-            if existing_record is None:
-                raise Exception(f"Agent with ID {agent_id} not found")
             existing_agent: Final[Mapping[str, object]] = dict(existing_record)
 
             augment_agent: Final = {**existing_agent, **agent}
@@ -847,7 +849,7 @@ class AgentRegistry:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise _registration_conflict(agent) from e
+                raise _registration_conflict(agent, getattr(existing_record, "identity", None)) from e
             raise
 
     async def update_agent_in_db(
@@ -867,16 +869,15 @@ class AgentRegistry:
                 prisma_client=prisma_client,
                 updated_by=updated_by,
             )
+        # A PUT fully replaces litellm_params from the request body, so the
+        # existing row is read up front to restore any sensitive key the
+        # caller echoed back redacted (or omitted) rather than persisting
+        # the marker -- or nothing -- over the real stored credential.
+        existing_row: Final = await agents_table(prisma_client).find_unique(
+            where={"agent_id": agent_id}, include={"identity": True}
+        )
         try:
             agent_name: Final = agent.get("agent_name")
-
-            # A PUT fully replaces litellm_params from the request body, so the
-            # existing row is read up front to restore any sensitive key the
-            # caller echoed back redacted (or omitted) rather than persisting
-            # the marker -- or nothing -- over the real stored credential.
-            existing_row: Final = await agents_table(prisma_client).find_unique(
-                where={"agent_id": agent_id}, include={"identity": True}
-            )
             existing_litellm_params: Final = parse_agent_litellm_params(
                 existing_row.litellm_params if existing_row is not None else None
             )
@@ -957,7 +958,7 @@ class AgentRegistry:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise _registration_conflict(agent) from e
+                raise _registration_conflict(agent, getattr(existing_row, "identity", None)) from e
             raise
 
     @staticmethod

@@ -461,6 +461,13 @@ pub(crate) fn build(
             clean.set(field, get_or_none(&persisted_metadata, field).clone());
         }
     }
+    clean.set(
+        "agent_actor_chain",
+        match get_or_none(&persisted_metadata, "agent_actor_chain") {
+            Value::Str(chain) => Value::Str(chain.clone()),
+            _ => Value::None,
+        },
+    );
     for field in CUSTOMER_IDENTITY_FIELDS {
         if let Some(content) = non_blank_str(get_or_none(&persisted_metadata, field)) {
             clean.set(field, text(content));
