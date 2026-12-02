@@ -13,6 +13,11 @@ export const controlPlanePages: Record<string, { label: ParseKeys; description: 
     description: "controlPlane.fleetModelsDescription",
     scope: "fleet:read",
   },
+  "fleet-keys": {
+    label: "controlPlane.fleetKeys",
+    description: "controlPlane.fleetKeysDescription",
+    scope: "fleet:read",
+  },
   "fleet-teams": {
     label: "controlPlane.fleetTeams",
     description: "controlPlane.fleetTeamsDescription",
