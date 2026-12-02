@@ -6,6 +6,7 @@ pub mod decisions;
 pub mod error;
 pub mod memory;
 pub mod skills;
+pub mod subscription_accounts;
 pub mod traces;
 pub mod ui_plugins;
 pub mod workflows;

@@ -15,7 +15,7 @@ use futures_util::future::BoxFuture;
 use futures_util::{StreamExt, stream};
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::ResolvedModel;
-use litellm_domain::billing::{CallEnd, Slot};
+use litellm_domain::billing::{CallEnd, ChargePolicy, Slot};
 use litellm_domain::controls::RequestControls;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::ids::{ModelGroupId, OperationId, RequestId};
@@ -34,7 +34,9 @@ use super::CallEndpoint;
 use super::attempt::{AttemptEnd, DriveState, Opened, Prepared, Served, Stop, Success};
 use super::continuity::unwrap_request;
 use super::embeddings::malformed;
-use super::pipeline::{CallPipeline, Frozen, Source, deployment_url, frozen_request, plugin_error};
+use super::pipeline::{
+    CallPipeline, Frozen, Source, charge_of_group, deployment_url, frozen_request, plugin_error,
+};
 use super::settle::{Admitted, extra_tokens, failed, settle_with_retries, tokens_of};
 use super::stream::{LiveAttempt, PartState, PartsLive, UpstreamStream, sum_usage};
 use super::{PartMerge, PartMergeFailed};
@@ -787,6 +789,9 @@ pub struct LineFacts {
     pub input: u64,
     pub max_output: u64,
     pub identities: RequestIdentities,
+    /// How the line is charged: the line is routed after its admission, so it is metered only when
+    /// every deployment of its group is covered by a subscription account (§8.23.20).
+    pub charge: ChargePolicy,
 }
 
 /// The admitted operation a batch line runs under.
@@ -855,6 +860,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> BatchLinePort for CallPipe
                     .max_output
                     .saturating_mul(u64::from(E::n(&frozen.req))),
                 identities: frozen.identities.clone(),
+                charge: charge_of_group(&group_deployments(
+                    &frozen.snapshot,
+                    &frozen.principal,
+                    frozen.requested.group,
+                )),
             };
             Ok(Box::new(Line {
                 pipeline,

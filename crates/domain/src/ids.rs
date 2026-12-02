@@ -179,6 +179,8 @@ define_ulid_id!(
     PluginId,
     ClaudeCodePluginId,
     UiPluginId,
+
+    SubscriptionAccountId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

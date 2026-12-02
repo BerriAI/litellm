@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::Resolution;
 use litellm_domain::billing::{
-    CallEnd, ChargePolicy, OperationRole, SettlementBasis, SettlementContract, Slot, UsageOrigin,
+    CallEnd, OperationRole, SettlementBasis, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext};
 use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
@@ -54,7 +54,7 @@ use crate::billing::{Pricing, settle_item_for_end};
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::error::AppError;
 use crate::inference::{
-    CallAdmission, CredentialResolver, OwnedPricing, failed, settle_with_retries,
+    CallAdmission, CredentialResolver, OwnedPricing, charge_of, failed, settle_with_retries,
 };
 use crate::resources::{BindingSealer, ManagedResourceService, owner_of};
 use crate::responses::expand::viewer_of;
@@ -918,7 +918,7 @@ impl AsyncJobService {
                 origin: UsageOrigin::User,
                 resource: ResourceRef::ModelGroup(group),
                 contract: SettlementContract::Metered,
-                charge: ChargePolicy::Billable,
+                charge: charge_of(Some(deployment)),
                 bound: admission.bound,
                 priced_at: admission.priced_at,
             }],

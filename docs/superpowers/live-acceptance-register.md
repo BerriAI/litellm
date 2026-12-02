@@ -1285,3 +1285,13 @@ The filter is covered only against a scripted embedding model, an in-memory inde
 ## (number at merge) Semantic tool filter overflow alert (2026-12-02), accepted design gap
 
 The embedding-context-overflow alert of the semantic tool filter goes to `LogAlerts` (a structured `mcp_semantic_filter_context_overflow` warning), not to the alert router: the design defines no `AlertType` for it, so there is nothing to route. Accepted by the coordinator; an `AlertType` and its detector settings need a design decision first (design §8.10.11 asks for "退回不过滤并告警" without naming the alert).
+
+## (number at merge) Managed agent identity (Entra)
+
+Debt of P9 Task 31, 2026-12-02. The verification path (JWKS fetch, claim classification, owner-scope issuer trust, route allowlist) is covered by a local scripted provider; nothing ran against Microsoft Entra.
+
+| Case | What a live run must show | Needs |
+|---|---|---|
+| Application token of a registered Enterprise application | `azp`, `tid`, `oid` equal to the binding's service principal and `roles` carrying the required roles are accepted, on a JWK Set the real tenant publishes | An Entra tenant, an app registration with an app role, a service principal |
+| Delegated token | `scp` covers the required scopes and the person was registered as a verified subject by an interactive Microsoft login | The same tenant and a user |
+| Native agent-user token | `xms_sub_fct` containing 13 is refused | An Entra agent-user identity |

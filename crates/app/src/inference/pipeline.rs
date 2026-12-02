@@ -1315,7 +1315,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 origin: f.internal.map_or(UsageOrigin::User, |call| call.origin),
                 resource: ResourceRef::ModelGroup(group),
                 contract: SettlementContract::Metered,
-                charge: ChargePolicy::Billable,
+                charge: charge_of(deployment),
                 bound,
                 priced_at: f.frozen.priced_at,
             }],
@@ -1932,4 +1932,23 @@ fn log_body(
             Err(error) => tracing::warn!(event = "request_log_body_not_encoded", %error),
         }
     });
+}
+
+/// How calls served by any of `deployments` are charged, the one decision of §8.23.20: when every
+/// deployment a call may be served by is covered by a subscription account, the call settles as
+/// `MeteredOnly` (the amount is recorded but never reaches a budget account or billed spend). A
+/// call whose deployment is not known, or may be an uncovered one, is billable.
+pub(crate) fn charge_of_group(deployments: &[DeploymentRow]) -> ChargePolicy {
+    if !deployments.is_empty() && deployments.iter().all(|d| d.subscription_account.is_some()) {
+        ChargePolicy::MeteredOnly
+    } else {
+        ChargePolicy::Billable
+    }
+}
+
+/// How a call served by `deployment` is charged (`None` before a deployment is chosen).
+pub(crate) fn charge_of(deployment: Option<&DeploymentRow>) -> ChargePolicy {
+    deployment.map_or(ChargePolicy::Billable, |d| {
+        charge_of_group(std::slice::from_ref(d))
+    })
 }

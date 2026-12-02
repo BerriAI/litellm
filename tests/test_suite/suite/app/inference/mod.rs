@@ -24,6 +24,7 @@ mod search_allowances;
 mod search_call;
 mod semantic;
 mod services;
+pub(crate) mod subscription_coverage;
 mod session_summary;
 mod utils;
 

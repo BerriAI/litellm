@@ -73,5 +73,6 @@ mod smart_semantic;
 mod state_key;
 mod state_lifecycle;
 mod traces;
+mod subscription;
 mod usage;
 mod visible_scope;

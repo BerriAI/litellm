@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::ids::{
-    ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+    AgentId, ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::KeyHash;
@@ -25,6 +25,8 @@ use crate::tenancy::AuditEntry;
 #[derive(Debug, Clone)]
 pub struct KeyRecord {
     pub id: ApiKeyId,
+    /// The agent the key acts as (§8.23.7); `None` for every other key.
+    pub agent: Option<AgentId>,
     /// The first key of the key's rotation lineage (itself for a key issued fresh): the owner of
     /// the key-level budget accounts and rate-limit counters, shared by every rotated successor
     /// (E-FR-1 ②).

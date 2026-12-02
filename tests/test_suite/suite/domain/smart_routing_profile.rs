@@ -1203,3 +1203,131 @@ fn empty_tier_params_are_the_default_and_a_tier_can_be_a_bare_model() {
         Some(vec!["deep", "deep2"])
     );
 }
+
+fn capabilities_of(extra: Value) -> Vec<&'static str> {
+    let mut config = complexity_json();
+    for (key, value) in extra.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    RouterProfileConfig::from_stored(RouterKind::Complexity, config)
+        .unwrap()
+        .licensed_capabilities()
+        .into_iter()
+        .collect()
+}
+
+#[test]
+fn a_default_profile_uses_no_licensed_capability() {
+    assert!(capabilities_of(json!({})).is_empty());
+    for stated_default in [
+        json!({"classifier_type": "heuristic"}),
+        json!({"dimension_weights": {
+            "tokenCount": 0.10, "codePresence": 0.30, "reasoningMarkers": 0.25,
+            "technicalTerms": 0.25, "simpleIndicators": 0.05, "multiStepPatterns": 0.03,
+            "questionComplexity": 0.02
+        }}),
+        json!({"token_thresholds": {"simple": 15, "complex": 400}}),
+        json!({"classifier_type": "heuristic_first", "local_heuristic": "heuristic"}),
+    ] {
+        assert!(
+            capabilities_of(stated_default.clone()).is_empty(),
+            "{stated_default}"
+        );
+    }
+}
+
+#[test]
+fn every_path_to_the_heuristic_v2_classifier_is_a_licensed_capability() {
+    for (path, extra) in [
+        ("classifier", json!({"classifier_type": "heuristic_v2"})),
+        (
+            "heuristic_first local",
+            json!({"classifier_type": "heuristic_first", "local_heuristic": "heuristic_v2"}),
+        ),
+        (
+            "hybrid local",
+            json!({"classifier_type": "hybrid", "local_heuristic": "heuristic_v2"}),
+        ),
+        (
+            "success threshold",
+            json!({"heuristic_v2_success_threshold": 0.5}),
+        ),
+    ] {
+        assert_eq!(capabilities_of(extra), ["heuristic_v2"], "{path}");
+    }
+}
+
+#[test]
+fn every_path_to_the_capability_and_llm_v2_classifiers_is_a_licensed_capability() {
+    let capability = json!({
+        "efficient_tier": "SIMPLE", "capable_tier": "COMPLEX", "base_threshold": 0.5
+    });
+    assert_eq!(
+        capabilities_of(json!({"classifier_type": "capability"})),
+        ["capability"]
+    );
+    assert_eq!(
+        capabilities_of(json!({"capability_classifier_config": capability})),
+        ["capability"]
+    );
+    assert_eq!(
+        capabilities_of(json!({"classifier_type": "llm_v2"})),
+        ["llm_v2"]
+    );
+    assert_eq!(capabilities_of(json!({"llm_v2_config": {}})), ["llm_v2"]);
+}
+
+#[test]
+fn every_customization_of_the_heuristic_is_a_licensed_capability() {
+    for (path, extra) in [
+        ("simple keywords", json!({"simple_keywords": ["hi"]})),
+        ("code keywords", json!({"code_keywords": ["fn"]})),
+        ("reasoning keywords", json!({"reasoning_keywords": ["why"]})),
+        ("technical keywords", json!({"technical_keywords": ["tcp"]})),
+        (
+            "custom technical keywords",
+            json!({"custom_technical_keywords": ["tcp"]}),
+        ),
+        (
+            "custom dimensions",
+            json!({"custom_dimensions": [{"name": "legal", "keywords": ["contract"], "weight": 0.1}]}),
+        ),
+        (
+            "dimension weights",
+            json!({"dimension_weights": {"tokenCount": 0.15, "codePresence": 0.25}}),
+        ),
+        (
+            "tier boundaries",
+            json!({"tier_boundaries": {"simple_medium": 0.1, "medium_complex": 0.4, "complex_reasoning": 0.7}}),
+        ),
+        (
+            "token thresholds",
+            json!({"token_thresholds": {"simple": 10}}),
+        ),
+        ("tier labels", json!({"tier_labels": {"SIMPLE": "easy"}})),
+        (
+            "classification prompt",
+            json!({"classification_prompt": "rate it"}),
+        ),
+        (
+            "classification examples",
+            json!({"classification_examples": "a => b"}),
+        ),
+        (
+            "reasoning override",
+            json!({"reasoning_override_min_score": 0.5}),
+        ),
+    ] {
+        let found = capabilities_of(extra);
+        assert!(found.contains(&"customization"), "{path}: {found:?}");
+    }
+}
+
+#[test]
+fn other_kinds_use_no_licensed_capability() {
+    let quality =
+        RouterProfileConfig::from_stored(RouterKind::Quality, json!({"available_models": ["a"]}));
+    if let Ok(config) = quality {
+        assert!(config.licensed_capabilities().is_empty());
+    }
+}

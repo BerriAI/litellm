@@ -56,6 +56,7 @@ pub struct KeyView {
     pub default_tags: Vec<String>,
     pub expires_at: Option<String>,
     pub origin: String,
+    pub agent_id: Option<String>,
     pub version: u64,
     pub deleted: bool,
 }
@@ -226,6 +227,7 @@ pub struct GrantBody {
     ),
     paths(
         super::keys::create,
+        super::keys::create_agent,
         super::keys::rotate,
         super::keys::claim,
         super::keys::revoke,
@@ -317,6 +319,22 @@ pub struct GrantBody {
         crate::ui_plugins::list_public,
         crate::ui_plugins::auth_token,
         crate::ui_plugins::verify_token,
+        super::subscription_accounts::list,
+        super::subscription_accounts::usage,
+        super::subscription_accounts::read,
+        super::subscription_accounts::create,
+        super::subscription_accounts::update,
+        super::subscription_accounts::remove,
+        super::router_profiles::list,
+        super::router_profiles::validate,
+        super::router_profiles::read,
+        super::router_profiles::create,
+        super::router_profiles::update,
+        super::router_profiles::remove,
+        super::agent_identity::issuers,
+        super::agent_identity::status,
+        super::agent_identity::bind,
+        super::agent_identity::unbind,
     ),
     components(schemas(
         ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, KeyView, KeyPage, VersionReply,
@@ -741,7 +759,8 @@ pub struct GrantBody {
         (name = "me"), (name = "console"), (name = "request-logs"), (name = "analytics"),
         (name = "billing"),
         (name = "pricing"), (name = "catalog"),
-        (name = "passthrough"), (name = "provider-specs"), (name = "plugins"), (name = "ui-plugins")
+        (name = "passthrough"), (name = "provider-specs"), (name = "plugins"), (name = "ui-plugins"),
+        (name = "subscription-accounts"), (name = "router-profiles")
     )
 )]
 pub struct AdminApi;

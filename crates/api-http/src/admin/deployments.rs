@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use litellm_app::admin::models::{
     DeploymentDraft, DeploymentPatch, DeploymentRow, ModelsFlows, ProbeTarget,
 };
-use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId, SubscriptionAccountId};
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -76,6 +76,7 @@ pub(crate) fn deployment_json(d: &DeploymentRow) -> Value {
         tpm: d.tpm,
         ptu_count: d.ptu_count,
         cost_per_ptu_per_hour: d.cost_per_ptu_per_hour.map(|c| c.to_string()),
+        subscription_account_id: d.subscription_account.map(|a| a.to_string()),
         version: d.version,
     })
 }
@@ -244,6 +245,10 @@ pub(crate) struct PatchBody {
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<String>)]
     cost_per_ptu_per_hour: Option<Option<String>>,
+    /// The subscription account that covers the deployment's calls; null ends the coverage.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>)]
+    subscription_account_id: Option<Option<String>>,
 }
 
 impl PatchBody {
@@ -274,6 +279,14 @@ impl PatchBody {
             cost_per_ptu_per_hour: self
                 .cost_per_ptu_per_hour
                 .map(|c| c.as_deref().map(decimal).transpose())
+                .transpose()?,
+            subscription_account: self
+                .subscription_account_id
+                .map(|a| {
+                    a.as_deref()
+                        .map(|a| parsed::<SubscriptionAccountId>(a, "subscription_account_id"))
+                        .transpose()
+                })
                 .transpose()?,
         })
     }
@@ -419,6 +432,7 @@ pub struct DeploymentView {
     pub tpm: Option<u64>,
     pub ptu_count: Option<u32>,
     pub cost_per_ptu_per_hour: Option<String>,
+    pub subscription_account_id: Option<String>,
     pub version: u64,
 }
 

@@ -25,7 +25,9 @@ use litellm_domain::authz::{
 use litellm_domain::identity::network::{
     allowlist_entry_valid, cidrs_within, route_pattern_valid, route_pattern_within,
 };
-use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{
+    AgentId, ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+};
 use litellm_domain::keys::{KeyFormatError, RotationPolicy, parse_key, render_key};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
@@ -176,9 +178,43 @@ where
         idem_key: &str,
         request: &serde_json::Value,
     ) -> Result<Issued, KeyError> {
+        self.issue(actor, req, None, idem_key, request).await
+    }
+
+    /// Issues a key that acts as `agent` (§8.23.7): everything `create` requires, and the actor
+    /// must also manage the agent (`agents:write` at its owner), which must be the organization's
+    /// own or a gateway-wide one.
+    pub async fn create_agent(
+        &self,
+        actor: &Actor,
+        agent: AgentId,
+        req: KeyRequest,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        self.issue(actor, req, Some(agent), idem_key, request).await
+    }
+
+    async fn issue(
+        &self,
+        actor: &Actor,
+        req: KeyRequest,
+        agent: Option<AgentId>,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
         let now = self.clock.now();
         validate_request(&req, now)?;
-        let idem = idempotency_key(actor, "create", None, idem_key, request)?;
+        let idem = match agent {
+            None => idempotency_key(actor, "create", None, idem_key, request)?,
+            Some(agent) => idempotency_key(
+                actor,
+                "create_agent",
+                None,
+                idem_key,
+                &serde_json::json!({"agent_id": agent, "request": request}),
+            )?,
+        };
         let scope = req
             .project
             .map_or(LimitTarget::Team(req.team), LimitTarget::Project);
@@ -217,6 +253,9 @@ where
             ..place
         };
         permit_key(actor, Action::Write(AdminResource::Keys), &target)?;
+        if let Some(agent) = agent {
+            self.check_agent(actor, agent, target.org).await?;
+        }
         // Stated ids must be the ones the rows say (checked after authorization).
         if target.team != Some(req.team) || sa_team.is_some_and(|t| t != req.team) {
             return Err(KeyError::Forbidden);
@@ -276,6 +315,7 @@ where
             rotation_interval: req.rotation_interval,
             allowed_cidrs,
             allowed_routes,
+            agent,
             kind: KeyKind::Standard,
             origin: KeyOrigin::Manual,
         };
@@ -338,6 +378,7 @@ where
             rotation_interval: None,
             allowed_cidrs: None,
             allowed_routes: None,
+            agent: None,
             kind: KeyKind::Standard,
             origin: KeyOrigin::Playground,
         };
@@ -499,6 +540,32 @@ where
                 }
             }
         }
+    }
+
+    /// The agent a key may act as: the caller manages it, and it is the organization's own or
+    /// gateway-wide. A missing agent is `NotFound` only to a platform-wide key writer.
+    async fn check_agent(
+        &self,
+        actor: &Actor,
+        agent: AgentId,
+        key_org: Option<OrgId>,
+    ) -> Result<(), KeyError> {
+        let owner = self
+            .repo
+            .agent_owner(agent)
+            .await
+            .map_err(|e| hide(actor, e))?;
+        if owner.is_some() && owner != key_org {
+            return Err(KeyError::Forbidden);
+        }
+        permit_key(
+            actor,
+            Action::Write(AdminResource::Agents),
+            &Target {
+                org: owner,
+                ..Target::default()
+            },
+        )
     }
 
     /// The actor receives a secret that acts with `owner`'s roles: it must be that user,
@@ -964,6 +1031,15 @@ pub trait KeyFlows: Send + Sync + 'static {
         request: &serde_json::Value,
     ) -> impl std::future::Future<Output = Result<Issued, KeyError>> + Send;
 
+    fn create_agent(
+        &self,
+        actor: &Actor,
+        agent: AgentId,
+        req: KeyRequest,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<Issued, KeyError>> + Send;
+
     fn rotate(
         &self,
         actor: &Actor,
@@ -1017,6 +1093,17 @@ where
         request: &serde_json::Value,
     ) -> Result<Issued, KeyError> {
         Keys::create(self, actor, req, idem_key, request).await
+    }
+
+    async fn create_agent(
+        &self,
+        actor: &Actor,
+        agent: AgentId,
+        req: KeyRequest,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        Keys::create_agent(self, actor, agent, req, idem_key, request).await
     }
 
     async fn rotate(
