@@ -2334,19 +2334,15 @@ def test_per_query_priced_rerank_deployment_completion_cost_is_nonzero():
     assert cost == pytest.approx(3 * 0.001)
 
 
-@pytest.mark.parametrize(
-    ("declared_provider", "input_cost_per_token", "output_cost_per_token"),
-    (("deepseek", 2.1e-6, 8.4e-6), ("bigmodel", 2.1e-6, 8.4e-6), ("deepseek", 0.0, 0.0)),
-)
-def test_deployment_prices_apply_when_its_declared_provider_differs_from_the_call(
-    declared_provider: str, input_cost_per_token: float, output_cost_per_token: float
-) -> None:
+def _cross_provider_priced_deployment_id(
+    model: str, declared_provider: str, input_cost_per_token: float, output_cost_per_token: float
+) -> str:
     router: Final = litellm.Router(
         model_list=[
             {
                 "model_name": "cross-provider-priced",
                 "litellm_params": {
-                    "model": "anthropic/deepseek-v4-flash",
+                    "model": model,
                     "api_base": "https://example.invalid",
                     "api_key": "sk-test",
                     "input_cost_per_token": input_cost_per_token,
@@ -2356,16 +2352,53 @@ def test_deployment_prices_apply_when_its_declared_provider_differs_from_the_cal
             },
         ]
     )
+    return router.registry().all()[0]["model_info"]["id"]
+
+
+@pytest.mark.parametrize(
+    ("call_provider", "declared_provider", "input_cost_per_token", "output_cost_per_token"),
+    (
+        ("anthropic", "deepseek", 2.1e-6, 8.4e-6),
+        ("anthropic", "bigmodel", 2.1e-6, 8.4e-6),
+        ("anthropic", "deepseek", 0.0, 0.0),
+        ("openai", "huggingface", 2.1e-6, 8.4e-6),
+        ("openai", "lemonade", 2.1e-6, 8.4e-6),
+        ("openai", "scaledown", 2.1e-6, 8.4e-6),
+    ),
+)
+def test_deployment_prices_apply_when_its_declared_provider_differs_from_the_call(
+    call_provider: str, declared_provider: str, input_cost_per_token: float, output_cost_per_token: float
+) -> None:
+    deployment_id: Final = _cross_provider_priced_deployment_id(
+        f"{call_provider}/deepseek-v4-flash", declared_provider, input_cost_per_token, output_cost_per_token
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)),
+        model="deepseek-v4-flash",
+        custom_llm_provider=call_provider,
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(1000 * input_cost_per_token + 200 * output_cost_per_token)
+
+
+def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cost_discount_config", {"anthropic": 0.5, "deepseek": 0.25})
+    deployment_id: Final = _cross_provider_priced_deployment_id("anthropic/deepseek-v4-flash", "deepseek", 2e-6, 8e-6)
 
     cost: Final = completion_cost(
         completion_response=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)),
         model="deepseek-v4-flash",
         custom_llm_provider="anthropic",
         custom_pricing=True,
-        router_model_id=router.registry().all()[0]["model_info"]["id"],
+        router_model_id=deployment_id,
     )
 
-    assert cost == pytest.approx(1000 * input_cost_per_token + 200 * output_cost_per_token)
+    assert cost == pytest.approx((1000 * 2e-6 + 200 * 8e-6) * 0.5)
 
 
 @pytest.mark.parametrize(

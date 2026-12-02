@@ -126,6 +126,7 @@ from litellm.utils import (
     CostPerToken,
     EmbeddingResponse,
     ImageResponse,
+    ModelInfoLookupMiss,
     ModelResponse,
     ModelResponseStream,
     ProviderConfigManager,
@@ -136,6 +137,7 @@ from litellm.utils import (
     cached_model_info_for_call,
     cost_map_entry_foreign_provider,
     get_model_info_for_call,
+    lookup_catalog_model_info,
     mapped_model_fill_missing,
     pricing_with_overrides,
     provider_matched_runtime_model_cost_registrations,
@@ -2356,11 +2358,13 @@ def completion_cost(
         )
         requested_model: Final = model
         request_pricing_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
-        deployment_provider: Final = deployment_pricing_provider(
-            router_model_id, custom_pricing, request_pricing_provider
+        deployment_model_info: Final = (
+            foreign_deployment_model_info(router_model_id, custom_pricing, request_pricing_provider)
+            if requested_model_info_override is None
+            else None
         )
+        model_info_override: Final = requested_model_info_override or deployment_model_info
         raw_candidates: Final = (
-            *(((router_model_id, deployment_provider),) if deployment_provider is not None else ()),
             (
                 selected_model,
                 pricing_provider_override or request_pricing_provider,
@@ -2394,7 +2398,7 @@ def completion_cost(
             if pricing_provider_override is None
             and custom_cost_per_token is None
             and custom_cost_per_second is None
-            and requested_model_info_override is None
+            and model_info_override is None
             else None
         )
         if rust_priced is not None:
@@ -2772,7 +2776,7 @@ def completion_cost(
                     region_name=None if explicit_pricing else region_name,
                     custom_cost_per_second=custom_cost_per_second,
                     custom_cost_per_token=custom_cost_per_token,
-                    requested_model_info_override=requested_model_info_override,
+                    requested_model_info_override=model_info_override,
                     prompt_characters=prompt_characters,
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
@@ -2850,7 +2854,7 @@ def completion_cost(
                     data_residency=data_residency,
                     vertex_location=vertex_location,
                     custom_cost_per_token=custom_cost_per_token,
-                    bedrock_model_info=bedrock_model_info,
+                    bedrock_model_info=deployment_model_info or bedrock_model_info,
                     api_base=_request_api_base(litellm_logging_obj, response_api_base),
                     api_key=_request_api_key(litellm_logging_obj),
                 )
@@ -3223,15 +3227,21 @@ def _raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
     return raw_entry if isinstance(raw_entry, Mapping) else None
 
 
-def deployment_pricing_provider(
+def foreign_deployment_model_info(
     router_model_id: str | None, custom_pricing: bool | None, request_provider: str | None
-) -> str | None:
+) -> ModelInfo | None:
     if custom_pricing is not True or router_model_id is None:
         return None
     entry: Final = _raw_cost_map_entry(router_model_id)
     if entry is None or not _cost_map_entry_prices_anything(entry):
         return None
-    return cost_map_entry_foreign_provider(entry, request_provider)
+    declared_provider: Final = cost_map_entry_foreign_provider(entry, request_provider)
+    if declared_provider is None:
+        return None
+    info: Final = lookup_catalog_model_info(router_model_id, declared_provider)
+    if isinstance(info, ModelInfoLookupMiss):
+        return None
+    return ModelInfo(**info, supported_openai_params=None)
 
 
 def pricing_entry_for_cost_calc(
