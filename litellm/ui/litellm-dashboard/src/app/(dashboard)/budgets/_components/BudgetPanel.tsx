@@ -151,11 +151,15 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
             </TabsList>
             {BUDGET_EXAMPLE_TARGETS.map((target) => (
               <TabsContent key={target} value={target} keepMounted>
-                <h3 className="pt-4 text-sm font-medium">{t(`budgets.panel.examples.existing.${target}`)}</h3>
-                <SyntaxHighlighter language="bash" style={syntaxTheme}>
-                  {BUDGET_EXAMPLES[target].existing}
-                </SyntaxHighlighter>
-                <h3 className="pt-2 text-sm font-medium">{t(`budgets.panel.examples.create.${target}`)}</h3>
+                {BUDGET_EXAMPLES[target].existing !== undefined && (
+                  <>
+                    <h3 className="pt-4 text-sm font-medium">{t(`budgets.panel.examples.existing.${target}`)}</h3>
+                    <SyntaxHighlighter language="bash" style={syntaxTheme}>
+                      {BUDGET_EXAMPLES[target].existing}
+                    </SyntaxHighlighter>
+                  </>
+                )}
+                <h3 className="pt-4 text-sm font-medium">{t(`budgets.panel.examples.create.${target}`)}</h3>
                 <SyntaxHighlighter language="bash" style={syntaxTheme}>
                   {BUDGET_EXAMPLES[target].create}
                 </SyntaxHighlighter>

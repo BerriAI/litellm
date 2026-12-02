@@ -98,12 +98,12 @@ describe("Budget Panel", () => {
   });
 
   it.each([
-    ["Keys", "/key/update", "/key/generate"],
-    ["Customers", "/customer/update", "/customer/new"],
-    ["Organizations", "/organization/update", "/organization/new"],
-    ["Projects", "/project/update", "/project/new"],
-    ["Tags", "/tag/update", "/tag/new"],
-  ])("shows on the %s example tab the calls that assign a budget id", async (tab, updateRoute, createRoute) => {
+    ["Keys", ["/key/update", "/key/generate"]],
+    ["Customers", ["/customer/update", "/customer/new"]],
+    ["Organizations", ["/organization/new"]],
+    ["Projects", ["/project/new"]],
+    ["Tags", ["/tag/update", "/tag/new"]],
+  ])("shows on the %s example tab the calls that assign a budget id", async (tab, routes) => {
     const user = userEvent.setup();
     renderPanel();
 
@@ -111,8 +111,8 @@ describe("Budget Panel", () => {
     await user.click(screen.getByRole("tab", { name: tab }));
 
     const example = screen.getByRole("tabpanel", { name: tab });
-    expect(example).toHaveTextContent(`<your_proxy_base_url>${updateRoute}'`);
-    expect(example).toHaveTextContent(`<your_proxy_base_url>${createRoute}'`);
+    const shownRoutes = [...(example.textContent ?? "").matchAll(/<your_proxy_base_url>(\S+)'/g)].map((m) => m[1]);
+    expect(shownRoutes).toEqual(routes);
     expect(example).toHaveTextContent('"budget_id": "<BUDGET_ID>"');
   });
 

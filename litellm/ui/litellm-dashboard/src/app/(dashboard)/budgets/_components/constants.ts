@@ -9,7 +9,7 @@ export const BUDGET_EXAMPLE_TARGETS = ["key", "customer", "organization", "proje
 export type BudgetExampleTarget = (typeof BUDGET_EXAMPLE_TARGETS)[number];
 
 interface BudgetExample {
-  existing: string;
+  existing?: string;
   create: string;
 }
 
@@ -23,11 +23,9 @@ export const BUDGET_EXAMPLES: Record<BudgetExampleTarget, BudgetExample> = {
     create: curlPost("/customer/new", `{"user_id": "my-customer-id", "budget_id": "<BUDGET_ID>"}`),
   },
   organization: {
-    existing: curlPost("/organization/update", `{"organization_id": "<ORGANIZATION_ID>", "budget_id": "<BUDGET_ID>"}`),
     create: curlPost("/organization/new", `{"organization_alias": "my-organization", "budget_id": "<BUDGET_ID>"}`),
   },
   project: {
-    existing: curlPost("/project/update", `{"project_id": "<PROJECT_ID>", "budget_id": "<BUDGET_ID>"}`),
     create: curlPost(
       "/project/new",
       `{"project_alias": "my-project", "team_id": "<TEAM_ID>", "budget_id": "<BUDGET_ID>"}`,
