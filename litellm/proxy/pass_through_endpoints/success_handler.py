@@ -28,6 +28,8 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues, PassThroughEndpointLoggingTypedDict
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    SETTLES_BACKGROUND_RESPONSE_KWARG,
+    BackgroundResponseSettlement,
     PassthroughStandardLoggingPayload,
 )
 from litellm.types.utils import LlmProviders, StandardPassThroughResponseObject, Usage
@@ -176,6 +178,11 @@ def _finished_for_creator(creator: BackgroundResponseCreator, response_body: Map
     if _is_vertex_interaction_creator(creator):
         return is_settled_vertex_interaction(response_body)
     return is_finished_background_response(response_body)
+
+
+def _bills_a_vertex_interaction_creator(url_route: str, call_details: Mapping[str, object]) -> bool:
+    settles: Final = call_details.get(SETTLES_BACKGROUND_RESPONSE_KWARG) is BackgroundResponseSettlement.SETTLES
+    return settles and vertex_interaction_id(url_route) is not None
 
 
 def _may_settle_background_response(url_route: str) -> bool:
@@ -576,6 +583,8 @@ class PassThroughEndpointLogging:
         )
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
         logging_obj.model_call_details[USAGE_ONLY_SETTLEMENT_KEY] = True
+        if _is_vertex_interaction_creator(creator):
+            logging_obj.model_call_details[SETTLES_BACKGROUND_RESPONSE_KWARG] = BackgroundResponseSettlement.SETTLES
         return await self._log_llm_pass_through(
             httpx_response=httpx.Response(200, json=response_body, request=httpx.Request("GET", url_route)),
             response_body=dict(response_body),
@@ -590,7 +599,6 @@ class PassThroughEndpointLogging:
             custom_llm_provider=context.custom_llm_provider,
             finalize_before_dispatch=True,
             background_response_settled_before=False,
-            bills_vertex_interaction_creator=_is_vertex_interaction_creator(creator),
             forwarded={
                 "litellm_params": litellm_params,
                 "call_type": "pass_through_endpoint",
@@ -718,27 +726,6 @@ class PassThroughEndpointLogging:
             case _:
                 return
 
-    def normalize_vertex_interaction_creator_bill(
-        self,
-        httpx_response: httpx.Response,
-        request_body: Mapping[str, object],
-        logging_obj: LiteLLMLoggingObj,
-        url_route: str,
-        start_time: datetime,
-        end_time: datetime,
-        forwarded: Mapping[str, object],
-    ) -> NormalizedPassThroughLoggingPayload:
-        creator_bill: Final = VertexPassthroughLoggingHandler.background_interaction_creator_bill_handler(
-            httpx_response=httpx_response,
-            request_body=request_body,
-            logging_obj=logging_obj,
-            url_route=url_route,
-            kwargs=forwarded,
-            start_time=start_time,
-            end_time=end_time,
-        )
-        return {"standard_logging_response_object": creator_bill["result"], "kwargs": creator_bill["kwargs"]}
-
     def normalize_llm_passthrough_logging_payload(
         self,
         httpx_response: httpx.Response,
@@ -771,7 +758,7 @@ class PassThroughEndpointLogging:
             )
             standard_logging_response_object = gemini_passthrough_logging_handler_result["result"]
             kwargs = gemini_passthrough_logging_handler_result["kwargs"]
-        elif self.is_vertex_route(url_route):
+        elif self.is_vertex_route(url_route, logging_obj):
             vertex_passthrough_logging_handler_result = VertexPassthroughLoggingHandler.vertex_passthrough_handler(
                 httpx_response=httpx_response,
                 logging_obj=logging_obj,
@@ -1121,7 +1108,6 @@ class PassThroughEndpointLogging:
                 custom_llm_provider=custom_llm_provider,
                 finalize_before_dispatch=finalize_before_dispatch,
                 background_response_settled_before=leaves_the_caller_unbilled(settlement),
-                bills_vertex_interaction_creator=False,
                 forwarded=kwargs,
             )
             await self.register_background_response_create(
@@ -1149,35 +1135,22 @@ class PassThroughEndpointLogging:
         custom_llm_provider: str | None,
         finalize_before_dispatch: bool,
         background_response_settled_before: bool,
-        bills_vertex_interaction_creator: bool,
         forwarded: Mapping[str, object],
     ) -> bool:
         try:
-            normalized_llm_passthrough_logging_payload: Final = (
-                self.normalize_vertex_interaction_creator_bill(
-                    httpx_response=httpx_response,
-                    request_body=request_body,
-                    logging_obj=logging_obj,
-                    url_route=url_route,
-                    start_time=start_time,
-                    end_time=end_time,
-                    forwarded=forwarded,
-                )
-                if bills_vertex_interaction_creator
-                else self.normalize_llm_passthrough_logging_payload(
-                    httpx_response=httpx_response,
-                    response_body=response_body,
-                    request_body=request_body,
-                    logging_obj=logging_obj,
-                    url_route=url_route,
-                    result=result,
-                    start_time=start_time,
-                    end_time=end_time,
-                    cache_hit=cache_hit,
-                    custom_llm_provider=custom_llm_provider,
-                    background_response_settled_before=background_response_settled_before,
-                    **forwarded,
-                )
+            normalized_llm_passthrough_logging_payload: Final = self.normalize_llm_passthrough_logging_payload(
+                httpx_response=httpx_response,
+                response_body=response_body,
+                request_body=request_body,
+                logging_obj=logging_obj,
+                url_route=url_route,
+                result=result,
+                start_time=start_time,
+                end_time=end_time,
+                cache_hit=cache_hit,
+                custom_llm_provider=custom_llm_provider,
+                background_response_settled_before=background_response_settled_before,
+                **forwarded,
             )
         except Exception:
             if not finalize_before_dispatch:
@@ -1238,12 +1211,16 @@ class PassThroughEndpointLogging:
         )
         return True
 
-    def is_vertex_route(self, url_route: str) -> bool:
+    def is_vertex_route(self, url_route: str, logging_obj: LiteLLMLoggingObj | None = None) -> bool:
         if any(f":{method}" in url_route for method in self.TRACKED_VERTEX_METHOD_ROUTES):
             return True
         if any(resource in url_route for resource in self.TRACKED_VERTEX_RESOURCE_ROUTES):
             return True
-        return VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
+        if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route):
+            return True
+        return logging_obj is not None and _bills_a_vertex_interaction_creator(
+            url_route, logging_obj.model_call_details
+        )
 
     def is_anthropic_route(self, url_route: str):
         for route in self.TRACKED_ANTHROPIC_ROUTES:

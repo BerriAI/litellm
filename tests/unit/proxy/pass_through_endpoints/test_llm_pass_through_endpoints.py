@@ -4554,28 +4554,6 @@ async def test_a_resumed_background_response_poll_has_no_headers_without_an_open
     assert await openai_passthrough_poll_headers("https://api.openai.com/") is None
 
 
-@pytest.mark.asyncio
-async def test_a_vertex_interaction_poll_gets_no_token_when_the_proxy_holds_no_vertex_credential() -> None:
-    minted_with: Final[list[object]] = []
-
-    async def mint(
-        credentials: object, project: str | None, location: str | None
-    ) -> tuple[str | None, str | None]:
-        minted_with.append(credentials)
-        return "unexpected-token", project
-
-    headers: Final = await vertex_passthrough_poll_headers(
-        httpx.URL(
-            "https://aiplatform.googleapis.com/v1beta1/projects/proj-caller/locations/global/interactions/v1_abc"
-        ),
-        router=PassthroughEndpointRouter(),
-        mint=mint,
-    )
-
-    assert headers is None
-    assert minted_with == []
-
-
 def _two_vertex_projects() -> PassthroughEndpointRouter:
     router: Final = PassthroughEndpointRouter()
     router.add_vertex_credentials(project_id="proj-a", location="global", vertex_credentials='{"sa": "a"}')
@@ -4584,26 +4562,39 @@ def _two_vertex_projects() -> PassthroughEndpointRouter:
 
 
 @pytest.mark.asyncio
-async def test_a_vertex_interaction_poll_mints_a_token_from_the_credential_of_its_own_project_and_location() -> None:
-    minted_with: Final[list[tuple[object, str | None, str | None]]] = []
+@pytest.mark.parametrize(
+    ("router", "interaction_url", "headers", "minted_with"),
+    [
+        (
+            PassthroughEndpointRouter,
+            "https://aiplatform.googleapis.com/v1beta1/projects/proj-caller/locations/global/interactions/v1_abc",
+            None,
+            [],
+        ),
+        (
+            _two_vertex_projects,
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj-b/locations/us-central1"
+            "/interactions/v1_b",
+            {"Authorization": "Bearer token-for-proj-b"},
+            [('{"sa": "b"}', "proj-b", "us-central1")],
+        ),
+    ],
+    ids=["no_proxy_vertex_credential", "credential_of_its_own_project_and_location"],
+)
+async def test_a_vertex_interaction_poll_mints_a_token_only_from_the_proxy_credential_for_its_collection(
+    router: Callable[[], PassthroughEndpointRouter],
+    interaction_url: str,
+    headers: Mapping[str, str] | None,
+    minted_with: list[tuple[object, str | None, str | None]],
+) -> None:
+    minted: Final[list[tuple[object, str | None, str | None]]] = []
 
-    async def mint(
-        credentials: object, project: str | None, location: str | None
-    ) -> tuple[str | None, str | None]:
-        minted_with.append((credentials, project, location))
+    async def mint(credentials: object, project: str | None, location: str | None) -> tuple[str | None, str | None]:
+        minted.append((credentials, project, location))
         return f"token-for-{project}", project
 
-    headers: Final = await vertex_passthrough_poll_headers(
-        httpx.URL(
-            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj-b/locations/us-central1"
-            "/interactions/v1_b"
-        ),
-        router=_two_vertex_projects(),
-        mint=mint,
-    )
-
-    assert headers == {"Authorization": "Bearer token-for-proj-b"}
-    assert minted_with == [('{"sa": "b"}', "proj-b", "us-central1")]
+    assert await vertex_passthrough_poll_headers(httpx.URL(interaction_url), router=router(), mint=mint) == headers
+    assert minted == minted_with
 
 
 @pytest.mark.asyncio

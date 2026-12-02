@@ -1,6 +1,6 @@
 import asyncio
 import contextlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Final
@@ -613,8 +613,30 @@ async def test_a_refused_read_is_not_sent_again_without_a_different_credential(c
     assert len(provider.requests) == 1
 
 
+async def _fresh_vertex_token(url: httpx.URL) -> Mapping[str, str]:
+    return {"Authorization": "Bearer fresh-vertex-token"}
+
+
+async def _failed_vertex_token_exchange(url: httpx.URL) -> Mapping[str, str]:
+    raise RuntimeError("service account token exchange failed")
+
+
 @pytest.mark.asyncio
-async def test_a_vertex_interaction_read_whose_token_expired_reads_again_with_a_fresh_vertex_token():
+@pytest.mark.parametrize(
+    ("vertex_credential", "outcome", "authorizations"),
+    [
+        (
+            _fresh_vertex_token,
+            Fetched(body={"id": "v1_abc", "status": "completed", "usage": {"total_input_tokens": 8}}),
+            ["Bearer expired-vertex-token", "Bearer fresh-vertex-token"],
+        ),
+        (_failed_vertex_token_exchange, StopPolling(status_code=401), ["Bearer expired-vertex-token"]),
+    ],
+    ids=["refreshed", "refresh_fails"],
+)
+async def test_a_vertex_interaction_read_whose_token_expired_asks_only_the_vertex_credential(
+    vertex_credential: Callable[[httpx.URL], Awaitable[Mapping[str, str]]], outcome: object, authorizations: list[str]
+):
     interaction_url: Final = httpx.URL(
         "https://aiplatform.googleapis.com/v1beta1/projects/proj-creator/locations/global/interactions/v1_abc"
     )
@@ -626,13 +648,13 @@ async def test_a_vertex_interaction_read_whose_token_expired_reads_again_with_a_
 
     async def current_vertex_credential(url: httpx.URL) -> Mapping[str, str] | None:
         vertex_asked_for.append(url)
-        return {"Authorization": "Bearer fresh-vertex-token"}
+        return await vertex_credential(url)
 
     async def current_openai_credential(api_base: str) -> Mapping[str, str] | None:
         openai_asked_for.append(api_base)
         return await _fresh_token(api_base)
 
-    outcome: Final = await HttpxBackgroundResponseFetch(
+    read: Final = await HttpxBackgroundResponseFetch(
         client=lambda: client,
         current_credential=current_openai_credential,
         current_vertex_credential=current_vertex_credential,
@@ -643,14 +665,11 @@ async def test_a_vertex_interaction_read_whose_token_expired_reads_again_with_a_
         )
     )
 
-    assert outcome == Fetched(body=completed)
+    assert read == outcome
     assert vertex_asked_for == [interaction_url]
     assert openai_asked_for == []
-    assert [read.headers["authorization"] for read in provider.requests] == [
-        "Bearer expired-vertex-token",
-        "Bearer fresh-vertex-token",
-    ]
-    assert provider.requests[1].headers["x-goog-user-project"] == "proj-creator"
+    assert [request.headers["authorization"] for request in provider.requests] == authorizations
+    assert all(request.headers["x-goog-user-project"] == "proj-creator" for request in provider.requests)
 
 
 @pytest.mark.asyncio
@@ -667,16 +686,16 @@ async def test_a_read_refused_for_another_reason_keeps_its_credential(status_cod
     assert len(provider.requests) == 1
 
 
-VERTEX_GLOBAL_COLLECTION: Final = (
-    "https://aiplatform.googleapis.com/v1beta1/projects/proj-global/locations/global/interactions"
-)
-VERTEX_REGIONAL_COLLECTION: Final = (
-    "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj-regional/locations/us-central1/interactions"
-)
-VERTEX_OTHER_COLLECTION: Final = (
-    "https://aiplatform.googleapis.com/v1beta1/projects/proj-other/locations/global/interactions"
-)
 VERTEX_COMPLETED: Final = {"status": "completed", "usage": {"total_input_tokens": 8, "total_output_tokens": 32}}
+
+
+def _vertex_collection(project: str, location: str = "global") -> str:
+    host: Final = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
+    return f"https://{host}/v1beta1/projects/{project}/locations/{location}/interactions"
+
+
+def _vertex_job(project: str, location: str = "global") -> BackgroundResponseCreator:
+    return _creator(f"v1_{project}", _vertex_collection(project, location))
 
 
 def _is_vertex_creator(creator: BackgroundResponseCreator) -> bool:
@@ -700,16 +719,16 @@ def _vertex_tokens(
 
 async def _vertex_swept(
     provider: _Provider,
-    settled: _Settled,
     table: _CreatorTable,
     poll_headers: Callable[[httpx.URL], object],
     poller: BackgroundResponsePoller | None = None,
     creators: PrismaBackgroundResponseCreatorStore | None = None,
+    settled: _Settled | None = None,
 ) -> int:
     polls: Final = await sweep_vertex_interaction_polls(
         creators=_store(table) if creators is None else creators,
         poller=poller or provider.poller(),
-        settle=settled,
+        settle=settled or _Settled(),
         resumable=_is_vertex_creator,
         poll_headers=poll_headers,
     )
@@ -722,88 +741,105 @@ async def _vertex_swept(
     return len(polls)
 
 
+def _completed_reads(provider: _Provider) -> dict[str, str]:
+    return {str(read.url): read.headers["authorization"] for read in provider.requests}
+
+
 @pytest.mark.asyncio
 async def test_a_vertex_sweep_resumes_each_lapsed_interaction_poll_with_its_collections_credential():
     provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
     settled: Final = _Settled()
-    table: Final = _CreatorTable(
-        _row(_creator("v1_global", VERTEX_GLOBAL_COLLECTION)),
-        _row(_creator("v1_regional", VERTEX_REGIONAL_COLLECTION)),
-        _row(_creator()),
-    )
+    global_job: Final = _vertex_job("proj-global")
+    regional_job: Final = _vertex_job("proj-regional", "us-central1")
+    table: Final = _CreatorTable(_row(global_job), _row(regional_job), _row(_creator()))
     poll_headers, asked_for = _vertex_tokens(
         {
-            VERTEX_GLOBAL_COLLECTION: {"Authorization": "Bearer global-token"},
-            VERTEX_REGIONAL_COLLECTION: {"Authorization": "Bearer regional-token"},
+            global_job.upstream_url: {"Authorization": "Bearer global-token"},
+            regional_job.upstream_url: {"Authorization": "Bearer regional-token"},
         }
     )
 
-    resumed: Final = await _vertex_swept(provider, settled, table, poll_headers)
+    resumed: Final = await _vertex_swept(provider, table, poll_headers, settled=settled)
 
     assert resumed == 2
-    assert sorted(asked_for) == sorted([VERTEX_GLOBAL_COLLECTION, VERTEX_REGIONAL_COLLECTION])
-    assert {str(read.url): read.headers["authorization"] for read in provider.requests} == {
-        f"{VERTEX_GLOBAL_COLLECTION}/v1_global": "Bearer global-token",
-        f"{VERTEX_REGIONAL_COLLECTION}/v1_regional": "Bearer regional-token",
+    assert sorted(asked_for) == sorted([global_job.upstream_url, regional_job.upstream_url])
+    assert _completed_reads(provider) == {
+        f"{global_job.upstream_url}/{global_job.response_id}": "Bearer global-token",
+        f"{regional_job.upstream_url}/{regional_job.response_id}": "Bearer regional-token",
     }
-    assert {response_id for response_id, _ in settled.bodies} == {"v1_global", "v1_regional"}
+    assert {response_id for response_id, _ in settled.bodies} == {global_job.response_id, regional_job.response_id}
     assert table.rows[RESPONSE_ID].poll_lease_expires_at is None
 
 
 @pytest.mark.asyncio
-async def test_vertex_collections_without_a_credential_do_not_take_the_poll_slots_of_one_that_has_it():
+@pytest.mark.parametrize(
+    ("answers", "max_active_polls"),
+    [
+        ((RuntimeError("token exchange failed"), None, {"Authorization": "Bearer token"}), 1),
+        ((TimeoutError(), {"Authorization": "Bearer token"}), 1000),
+        ((None, None, None, RuntimeError("token exchange failed"), {"Authorization": "Bearer token"}), 1),
+    ],
+    ids=["failed_and_missing_before_it", "timed_out_before_it", "a_whole_batch_before_it"],
+)
+async def test_only_the_collection_with_a_credential_is_resumed_and_the_others_stay_unleased(
+    answers: tuple[Mapping[str, str] | None | Exception, ...], max_active_polls: int
+):
+    jobs: Final = tuple(_vertex_job(f"proj-{index}") for index in range(len(answers)))
     provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
-    settled: Final = _Settled()
-    table: Final = _CreatorTable(
-        _row(_creator("v1_failing", VERTEX_GLOBAL_COLLECTION)),
-        _row(_creator("v1_uncredentialed", VERTEX_REGIONAL_COLLECTION)),
-        _row(_creator("v1_credentialed", VERTEX_OTHER_COLLECTION)),
-    )
-    poll_headers, _ = _vertex_tokens(
-        {
-            VERTEX_GLOBAL_COLLECTION: RuntimeError("token exchange failed"),
-            VERTEX_REGIONAL_COLLECTION: None,
-            VERTEX_OTHER_COLLECTION: {"Authorization": "Bearer other-token"},
-        }
+    table: Final = _CreatorTable(*(_row(job) for job in jobs))
+    poll_headers, asked_for = _vertex_tokens(
+        {job.upstream_url: answer for job, answer in zip(jobs, answers, strict=True)}
     )
 
     resumed: Final = await _vertex_swept(
-        provider, settled, table, poll_headers, poller=provider.poller(max_active_polls=1)
+        provider, table, poll_headers, poller=provider.poller(max_active_polls=max_active_polls)
     )
 
     assert resumed == 1
-    assert [str(read.url) for read in provider.requests] == [f"{VERTEX_OTHER_COLLECTION}/v1_credentialed"]
-    assert table.rows["v1_failing"].poll_lease_expires_at is None
-    assert table.rows["v1_uncredentialed"].poll_lease_expires_at is None
+    assert sorted(asked_for) == sorted(job.upstream_url for job in jobs)
+    assert _completed_reads(provider) == {f"{jobs[-1].upstream_url}/{jobs[-1].response_id}": "Bearer token"}
+    assert all(table.rows[job.response_id].poll_lease_expires_at is None for job in jobs[:-1])
 
 
 @pytest.mark.asyncio
-async def test_a_vertex_credential_lookup_that_timed_out_leaves_the_other_collection_resumable():
+@pytest.mark.parametrize(
+    ("row", "max_active_polls"),
+    [
+        (_row(_creator()), 1000),
+        (_row(_vertex_job("proj-leased"), lease=RESUMED_AT + timedelta(minutes=5)), 1000),
+        (
+            _row(
+                _vertex_job("proj-stale"),
+                created_at=RESUMED_AT - timedelta(seconds=BACKGROUND_RESPONSE_POLL_SCHEDULE.timeout_seconds + 1),
+            ),
+            1000,
+        ),
+        (_row(_vertex_job("proj-waiting")), 0),
+    ],
+    ids=["openai_only", "vertex_still_leased", "vertex_outside_the_poll_window", "no_free_poll_slot"],
+)
+async def test_a_vertex_sweep_with_nothing_to_resume_asks_for_no_credential_and_reads_nothing(
+    row: _Row, max_active_polls: int
+):
     provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
     settled: Final = _Settled()
-    table: Final = _CreatorTable(
-        _row(_creator("v1_timed_out", VERTEX_GLOBAL_COLLECTION)),
-        _row(_creator("v1_answered", VERTEX_REGIONAL_COLLECTION)),
-    )
-    poll_headers, asked_for = _vertex_tokens(
-        {
-            VERTEX_GLOBAL_COLLECTION: TimeoutError(),
-            VERTEX_REGIONAL_COLLECTION: {"Authorization": "Bearer regional-token"},
-        }
+    table: Final = _CreatorTable(row)
+    poll_headers, asked_for = _vertex_tokens({})
+
+    resumed: Final = await _vertex_swept(
+        provider, table, poll_headers, poller=provider.poller(max_active_polls=max_active_polls), settled=settled
     )
 
-    resumed: Final = await _vertex_swept(provider, settled, table, poll_headers)
-
-    assert resumed == 1
-    assert sorted(asked_for) == sorted([VERTEX_GLOBAL_COLLECTION, VERTEX_REGIONAL_COLLECTION])
-    assert [str(read.url) for read in provider.requests] == [f"{VERTEX_REGIONAL_COLLECTION}/v1_answered"]
-    assert table.rows["v1_timed_out"].poll_lease_expires_at is None
+    assert resumed == 0
+    assert asked_for == []
+    assert provider.requests == []
+    assert settled.bodies == []
+    assert table.rows == {row.response_id: row}
 
 
 @pytest.mark.asyncio
 async def test_the_openai_sweep_leaves_vertex_interactions_to_the_vertex_sweep():
     provider: Final = _Provider((httpx.Response(200, json=COMPLETED),))
-    settled: Final = _Settled()
     asked_for: Final[list[str]] = []
 
     async def openai_credential(api_base: str) -> Mapping[str, str]:
@@ -811,69 +847,12 @@ async def test_the_openai_sweep_leaves_vertex_interactions_to_the_vertex_sweep()
         return await _credential(api_base)
 
     resumed: Final = await _resume(
-        provider,
-        settled,
-        (_creator("v1_global", VERTEX_GLOBAL_COLLECTION), RESUMED_AT),
-        poll_headers=openai_credential,
+        provider, _Settled(), (_vertex_job("proj-global"), RESUMED_AT), poll_headers=openai_credential
     )
 
     assert resumed == 0
     assert asked_for == []
     assert provider.requests == []
-
-
-@pytest.mark.asyncio
-async def test_a_vertex_interaction_read_whose_token_refresh_fails_stops_without_asking_openai():
-    provider: Final = _Provider((httpx.Response(401), httpx.Response(200, json=VERTEX_COMPLETED)))
-    client: Final = httpx.AsyncClient(transport=httpx.MockTransport(provider.handle))
-    openai_asked_for: Final[list[str]] = []
-
-    async def failing_vertex_credential(url: httpx.URL) -> Mapping[str, str] | None:
-        raise RuntimeError("service account token exchange failed")
-
-    async def openai_credential(api_base: str) -> Mapping[str, str] | None:
-        openai_asked_for.append(api_base)
-        return await _fresh_token(api_base)
-
-    outcome: Final = await HttpxBackgroundResponseFetch(
-        client=lambda: client,
-        current_credential=openai_credential,
-        current_vertex_credential=failing_vertex_credential,
-    )(
-        BackgroundResponsePollRequest(
-            url=httpx.URL(f"{VERTEX_GLOBAL_COLLECTION}/v1_global"), headers=(("Authorization", "Bearer expired"),)
-        )
-    )
-
-    assert outcome == StopPolling(status_code=401)
-    assert len(provider.requests) == 1
-    assert openai_asked_for == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "row",
-    [
-        _row(_creator()),
-        _row(_creator("v1_leased", VERTEX_GLOBAL_COLLECTION), lease=RESUMED_AT + timedelta(minutes=5)),
-        _row(
-            _creator("v1_stale", VERTEX_GLOBAL_COLLECTION),
-            created_at=RESUMED_AT - timedelta(seconds=BACKGROUND_RESPONSE_POLL_SCHEDULE.timeout_seconds + 1),
-        ),
-    ],
-    ids=["openai_only", "vertex_still_leased", "vertex_outside_the_poll_window"],
-)
-async def test_a_vertex_sweep_with_nothing_to_resume_asks_for_no_credential_and_reads_nothing(row: _Row):
-    provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
-    settled: Final = _Settled()
-    poll_headers, asked_for = _vertex_tokens({})
-
-    resumed: Final = await _vertex_swept(provider, settled, _CreatorTable(row), poll_headers)
-
-    assert resumed == 0
-    assert asked_for == []
-    assert provider.requests == []
-    assert settled.bodies == []
 
 
 @dataclass(frozen=True, slots=True)
@@ -891,31 +870,23 @@ class _ListingFailsOnce(PrismaBackgroundResponseCreatorStore):
 async def test_a_vertex_sweep_whose_store_fails_ends_quietly_and_the_next_sweep_resumes_the_job():
     provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
     settled: Final = _Settled()
-    table: Final = _CreatorTable(_row(_creator("v1_global", VERTEX_GLOBAL_COLLECTION)))
+    job: Final = _vertex_job("proj-global")
+    table: Final = _CreatorTable(_row(job))
     creators: Final = _ListingFailsOnce(table=lambda: table, timeout_seconds=5)
-    poll_headers, asked_for = _vertex_tokens({VERTEX_GLOBAL_COLLECTION: {"Authorization": "Bearer global-token"}})
+    poll_headers, asked_for = _vertex_tokens({job.upstream_url: {"Authorization": "Bearer global-token"}})
 
-    failed_sweep: Final = await _vertex_swept(provider, settled, table, poll_headers, creators=creators)
+    failed_sweep: Final = await _vertex_swept(provider, table, poll_headers, creators=creators, settled=settled)
 
     assert failed_sweep == 0
     assert creators.failed_listings == [RESUMED_AT]
     assert asked_for == []
     assert provider.requests == []
 
-    next_sweep: Final = await _vertex_swept(provider, settled, table, poll_headers, creators=creators)
+    next_sweep: Final = await _vertex_swept(provider, table, poll_headers, creators=creators, settled=settled)
 
     assert next_sweep == 1
-    assert [str(read.url) for read in provider.requests] == [f"{VERTEX_GLOBAL_COLLECTION}/v1_global"]
-    assert provider.requests[0].headers["authorization"] == "Bearer global-token"
-    assert [response_id for response_id, _ in settled.bodies] == ["v1_global"]
-
-
-def _vertex_collection(project: str) -> str:
-    return f"https://aiplatform.googleapis.com/v1beta1/projects/{project}/locations/global/interactions"
-
-
-def _pending_vertex_jobs(projects: Sequence[str]) -> _CreatorTable:
-    return _CreatorTable(*(_row(_creator(f"v1_{project}", _vertex_collection(project))) for project in projects))
+    assert _completed_reads(provider) == {f"{job.upstream_url}/{job.response_id}": "Bearer global-token"}
+    assert [response_id for response_id, _ in settled.bodies] == [job.response_id]
 
 
 class _HeldCredentialLookups:
@@ -938,12 +909,12 @@ class _HeldCredentialLookups:
 
 @pytest.mark.asyncio
 async def test_a_vertex_sweep_looks_up_credentials_for_only_a_few_collections_at_once():
-    projects: Final = tuple(f"proj-{index}" for index in range(VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE + 2))
-    collections: Final = tuple(_vertex_collection(project) for project in projects)
+    jobs: Final = tuple(_vertex_job(f"proj-{index}") for index in range(VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE + 2))
+    collections: Final = tuple(job.upstream_url for job in jobs)
     lookups: Final = _HeldCredentialLookups(cohort=VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE)
     provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
     sweeping: Final = asyncio.create_task(
-        _vertex_swept(provider, _Settled(), _pending_vertex_jobs(projects), lookups)
+        _vertex_swept(provider, _CreatorTable(*(_row(job) for job in jobs)), lookups)
     )
 
     try:
@@ -957,66 +928,22 @@ async def test_a_vertex_sweep_looks_up_credentials_for_only_a_few_collections_at
 
     assert sorted(lookups.held) == sorted(collections[:VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE])
     assert sorted(lookups.started) == sorted(collections)
-    assert resumed == len(projects)
-
-
-@pytest.mark.asyncio
-async def test_a_vertex_sweep_with_no_free_poll_slot_asks_for_no_credential():
-    provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
-    table: Final = _pending_vertex_jobs(("proj-a", "proj-b"))
-    poll_headers, asked_for = _vertex_tokens({})
-
-    resumed: Final = await _vertex_swept(
-        provider, _Settled(), table, poll_headers, poller=provider.poller(max_active_polls=0)
-    )
-
-    assert resumed == 0
-    assert asked_for == []
-    assert provider.requests == []
-    assert all(row.poll_lease_expires_at is None for row in table.rows.values())
+    assert resumed == len(jobs)
 
 
 @pytest.mark.asyncio
 async def test_a_vertex_sweep_stops_looking_up_credentials_once_its_free_poll_slots_are_filled():
-    projects: Final = tuple(f"proj-{index}" for index in range(VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE * 3))
-    collections: Final = tuple(_vertex_collection(project) for project in projects)
+    jobs: Final = tuple(_vertex_job(f"proj-{index}") for index in range(VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE * 3))
     provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
-    poll_headers, asked_for = _vertex_tokens(
-        {collection: {"Authorization": "Bearer token"} for collection in collections}
-    )
+    poll_headers, asked_for = _vertex_tokens({job.upstream_url: {"Authorization": "Bearer token"} for job in jobs})
 
     resumed: Final = await _vertex_swept(
-        provider, _Settled(), _pending_vertex_jobs(projects), poll_headers, poller=provider.poller(max_active_polls=1)
+        provider, _CreatorTable(*(_row(job) for job in jobs)), poll_headers, poller=provider.poller(max_active_polls=1)
     )
 
     assert resumed == 1
-    assert sorted(asked_for) == sorted(collections[:VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE])
-    assert [str(read.url) for read in provider.requests] == [f"{collections[0]}/v1_{projects[0]}"]
-
-
-@pytest.mark.asyncio
-async def test_a_vertex_sweep_keeps_looking_past_a_batch_of_collections_without_a_credential():
-    projects: Final = tuple(f"proj-{index}" for index in range(VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE + 1))
-    collections: Final = tuple(_vertex_collection(project) for project in projects)
-    provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
-    table: Final = _pending_vertex_jobs(projects)
-    poll_headers, asked_for = _vertex_tokens(
-        {
-            **{collection: None for collection in collections[:-2]},
-            collections[-2]: RuntimeError("token exchange failed"),
-            collections[-1]: {"Authorization": "Bearer last-token"},
-        }
-    )
-
-    resumed: Final = await _vertex_swept(
-        provider, _Settled(), table, poll_headers, poller=provider.poller(max_active_polls=1)
-    )
-
-    assert resumed == 1
-    assert sorted(asked_for) == sorted(collections)
-    assert [str(read.url) for read in provider.requests] == [f"{collections[-1]}/v1_{projects[-1]}"]
-    assert provider.requests[0].headers["authorization"] == "Bearer last-token"
-    assert all(table.rows[f"v1_{project}"].poll_lease_expires_at is None for project in projects[:-1])
+    assert sorted(asked_for) == sorted(job.upstream_url for job in jobs[:VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE])
+    assert [str(read.url) for read in provider.requests] == [f"{jobs[0].upstream_url}/{jobs[0].response_id}"]
 
 
 class _HeldFetch:
@@ -1032,7 +959,7 @@ class _HeldFetch:
 
 @pytest.mark.asyncio
 async def test_a_vertex_sweep_takes_no_lease_when_its_poll_slot_fills_while_it_waits_for_a_credential():
-    waiting: Final = _creator("v1_waiting", VERTEX_GLOBAL_COLLECTION)
+    waiting: Final = _vertex_job("proj-waiting")
     occupier: Final = _creator("resp_occupier")
     table: Final = _CreatorTable(_row(waiting))
     fetch: Final = _HeldFetch()
@@ -1084,4 +1011,4 @@ async def test_a_vertex_sweep_takes_no_lease_when_its_poll_slot_fills_while_it_w
 
     assert occupying[0] is not None
     assert started == ()
-    assert table.rows["v1_waiting"].poll_lease_expires_at is None
+    assert table.rows[waiting.response_id].poll_lease_expires_at is None

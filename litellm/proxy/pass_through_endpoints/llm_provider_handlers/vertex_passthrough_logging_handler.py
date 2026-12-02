@@ -38,11 +38,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attributio
     optional_str,
     request_tags_from_metadata,
 )
-from litellm.types.passthrough_endpoints.pass_through_endpoints import (
-    SETTLES_BACKGROUND_RESPONSE_KWARG,
-    BackgroundResponseSettlement,
-    EndpointType,
-)
+from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.utils import (
     Choices,
     EmbeddingResponse,
@@ -234,31 +230,6 @@ class VertexPassthroughLoggingHandler:
         return {"result": result, "kwargs": logging_kwargs}
 
     @staticmethod
-    def background_interaction_creator_bill_handler(
-        httpx_response: httpx.Response,
-        request_body: Mapping[str, object] | None,
-        logging_obj: LiteLLMLoggingObj,
-        url_route: str,
-        kwargs: Mapping[str, object],
-        start_time: datetime,
-        end_time: datetime,
-    ) -> PassThroughEndpointLoggingTypedDict:
-        handled: Final = VertexPassthroughLoggingHandler.interactions_passthrough_handler(
-            httpx_response=httpx_response,
-            request_body=request_body,
-            logging_obj=logging_obj,
-            kwargs=dict(kwargs),
-            start_time=start_time,
-            end_time=end_time,
-            custom_llm_provider="vertex_ai",
-            vertex_location=_record_vertex_location(logging_obj, url_route),
-        )
-        logging_obj.model_call_details[SETTLES_BACKGROUND_RESPONSE_KWARG] = (  # rebind-ok: spend rows read it here
-            BackgroundResponseSettlement.SETTLES
-        )
-        return handled
-
-    @staticmethod
     def interactions_stream_passthrough_handler(
         all_chunks: Sequence[str],
         request_body: Mapping[str, object] | None,
@@ -333,7 +304,10 @@ class VertexPassthroughLoggingHandler:
         **kwargs: object,
     ) -> PassThroughEndpointLoggingTypedDict:
         vertex_location: Final = _record_vertex_location(logging_obj, url_route)
-        if VertexPassthroughLoggingHandler.is_interactions_route(url_route):
+        if (
+            VertexPassthroughLoggingHandler.is_interactions_route(url_route)
+            or vertex_interaction_id(url_route) is not None
+        ):
             return VertexPassthroughLoggingHandler.interactions_passthrough_handler(
                 httpx_response=httpx_response,
                 request_body=request_body,

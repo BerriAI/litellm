@@ -1091,12 +1091,17 @@ class _BackgroundInteractions:
 
 
 def _background_interactions(
-    polls: bool, settlements: _SettlementTable | None = None, creators: _CreatorTable | None = None
+    polls: bool,
+    settlements: _SettlementTable | None = None,
+    creators: _CreatorTable | None = None,
+    database: bool = True,
 ) -> _BackgroundInteractions:
     rows: Final = _SpendRows()
     settlement_table: Final = _SettlementTable() if settlements is None else settlements
-    settlement_store: Final = PrismaBackgroundResponseSettlementStore(table=lambda: settlement_table, timeout_seconds=5)
     creator_table: Final = _CreatorTable() if creators is None else creators
+    settlement_store: Final = PrismaBackgroundResponseSettlementStore(
+        table=lambda: settlement_table if database else None, timeout_seconds=5
+    )
     fetch: Final = _ScriptedFetch()
     return _BackgroundInteractions(
         rows=rows,
@@ -1108,7 +1113,7 @@ def _background_interactions(
             log_dispatch=rows,
             background_response_settlement=settlement_store,
             background_response_creators=PrismaBackgroundResponseCreatorStore(
-                table=lambda: creator_table, timeout_seconds=5
+                table=lambda: creator_table if database else None, timeout_seconds=5
             ),
             background_response_poller=BackgroundResponsePoller(
                 fetch=fetch, schedule=_POLLS, database_configured=lambda: polls, now=lambda: _DISPATCH_TIME
@@ -1333,25 +1338,16 @@ class TestVertexBackgroundInteractionCreatorBilling:
         assert interactions.creators.rows == {}
 
     @pytest.mark.asyncio
-    async def test_a_background_interaction_nobody_reads_is_billed_once_by_its_poll(self, local_model_cost_map):
-        interactions: Final = _background_interactions(polls=True)
-        await _created(interactions)
-
-        async with _cancelled_on_exit(interactions):
-            await _bounded(interactions.fetch.entered.wait())
-            poll: Final = interactions.poll()
-            interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("in_progress")))
-            interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", _BACKGROUND_USAGE)))
-            await _bounded(poll)
-
-        _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
-        assert [request.url for request in interactions.fetch.requests] == [httpx.URL(_INTERACTION_URL)] * 2
-        assert ("authorization", _UPSTREAM_AUTHORIZATION) in interactions.fetch.requests[0].headers
-        assert interactions.creators.rows == {}
-
-    @pytest.mark.asyncio
-    async def test_a_poll_that_finds_the_interaction_ended_without_usage_forgets_it_unbilled(
-        self, local_model_cost_map
+    @pytest.mark.parametrize(
+        ("fetched", "bills"),
+        [
+            ((_interaction("in_progress"), _interaction("completed", _BACKGROUND_USAGE)), True),
+            ((_interaction("cancelled"),), False),
+        ],
+        ids=["finishes_with_usage", "ends_without_usage"],
+    )
+    async def test_a_background_interaction_nobody_reads_is_settled_by_its_poll(
+        self, local_model_cost_map, fetched: tuple[dict[str, object], ...], bills: bool
     ):
         interactions: Final = _background_interactions(polls=True)
         await _created(interactions)
@@ -1359,12 +1355,18 @@ class TestVertexBackgroundInteractionCreatorBilling:
         async with _cancelled_on_exit(interactions):
             await _bounded(interactions.fetch.entered.wait())
             poll: Final = interactions.poll()
-            interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("cancelled")))
+            for body in fetched:
+                interactions.fetch.outcomes.put_nowait(Fetched(body=body))
             await _bounded(poll)
 
+        assert [request.url for request in interactions.fetch.requests] == [httpx.URL(_INTERACTION_URL)] * len(fetched)
+        assert ("authorization", _UPSTREAM_AUTHORIZATION) in interactions.fetch.requests[0].headers
+        assert interactions.creators.rows == {}
+        if bills:
+            _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+            return
         assert interactions.rows.billed() == ()
         assert interactions.settlements.claimed == set()
-        assert interactions.creators.rows == {}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1394,93 +1396,76 @@ class TestVertexBackgroundInteractionCreatorBilling:
         assert set(interactions.creators.rows) == {_INTERACTION_ID}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("recorded", ["foreground_create", "unknown_to_the_proxy", "creator_lookup_fails"])
-    async def test_a_finished_read_without_a_recorded_background_creator_bills_nobody(
-        self, local_model_cost_map, recorded: str
-    ):
-        interactions: Final = _background_interactions(
-            polls=False, creators=_CreatorTable(lookups_fail=recorded == "creator_lookup_fails")
-        )
-        if recorded == "foreground_create":
-            await _created(interactions, {**_BACKGROUND_REQUEST, "background": False})
-        if recorded == "creator_lookup_fails":
-            await _created(interactions)
-
-        await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
-
-        (read_row,) = interactions.rows.logged_for(_READER_METADATA["user_api_key_team_id"])
-        assert not read_row["spend"]
-        assert len(interactions.rows.billed()) == (1 if recorded == "foreground_create" else 0)
-        assert interactions.settlements.claimed == set()
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "read_url",
+        ("create", "read_url", "lookups_fail"),
         [
-            _INTERACTION_URL.replace("aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com"),
-            _INTERACTION_URL.replace("proj-creator", "proj-reader"),
-            _INTERACTION_URL.replace("locations/global", "locations/us-central1"),
+            ("foreground", _INTERACTION_URL, False),
+            (None, _INTERACTION_URL, False),
+            ("background", _INTERACTION_URL, True),
+            (
+                "background",
+                _INTERACTION_URL.replace("aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com"),
+                False,
+            ),
+            ("background", _INTERACTION_URL.replace("proj-creator", "proj-reader"), False),
+            ("background", _INTERACTION_URL.replace("locations/global", "locations/us-central1"), False),
         ],
-        ids=["other_host", "same_host_other_project", "same_host_other_location"],
+        ids=[
+            "foreground_create",
+            "unknown_to_the_proxy",
+            "creator_lookup_fails",
+            "other_host",
+            "same_host_other_project",
+            "same_host_other_location",
+        ],
     )
-    async def test_a_finished_read_of_another_collection_does_not_bill_the_creator(
-        self, local_model_cost_map, read_url: str
+    async def test_a_finished_read_the_creator_does_not_own_bills_nobody(
+        self, local_model_cost_map, create: str | None, read_url: str, lookups_fail: bool
     ):
-        interactions: Final = _background_interactions(polls=False)
-        await _created(interactions)
+        interactions: Final = _background_interactions(polls=False, creators=_CreatorTable(lookups_fail=lookups_fail))
+        if create is not None:
+            await _created(interactions, {**_BACKGROUND_REQUEST, "background": create == "background"})
 
         await _read(interactions, _interaction("completed", _BACKGROUND_USAGE), url=read_url)
 
-        assert interactions.rows.billed() == ()
+        (read_row,) = interactions.rows.logged_for(_READER_METADATA["user_api_key_team_id"])
+        assert not read_row["spend"]
+        assert len(interactions.rows.billed()) == (1 if create == "foreground" else 0)
         assert interactions.settlements.claimed == set()
-        assert set(interactions.creators.rows) == {_INTERACTION_ID}
+        assert set(interactions.creators.rows) == ({_INTERACTION_ID} if create == "background" else set())
 
     @pytest.mark.asyncio
-    async def test_a_finished_interaction_deleted_through_the_proxy_bills_its_creator_first(
-        self, local_model_cost_map
+    @pytest.mark.parametrize(
+        ("delete_url", "bills"),
+        [(_INTERACTION_URL, True), (_INTERACTION_URL.replace("proj-creator", "proj-reader"), False)],
+        ids=["the_creators_interaction", "another_projects_interaction"],
+    )
+    async def test_a_delete_through_the_proxy_settles_only_the_creators_finished_interaction_first(
+        self, local_model_cost_map, delete_url: str, bills: bool
     ):
         interactions: Final = _background_interactions(polls=False)
         await _created(interactions)
         interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", _BACKGROUND_USAGE)))
 
         await interactions.logging.settle_background_response_before_delete(
-            "DELETE", _INTERACTION_URL, {"authorization": "Bearer ya29.reader-token"}
+            "DELETE", delete_url, {"authorization": "Bearer ya29.reader-token"}
         )
 
-        _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
-        assert [request.url for request in interactions.fetch.requests] == [httpx.URL(_INTERACTION_URL)]
-
-    @pytest.mark.asyncio
-    async def test_a_delete_of_another_projects_interaction_does_not_settle_the_creator(self, local_model_cost_map):
-        interactions: Final = _background_interactions(polls=False)
-        await _created(interactions)
-
-        await interactions.logging.settle_background_response_before_delete(
-            "DELETE", _INTERACTION_URL.replace("proj-creator", "proj-reader"), {}
-        )
-
+        if bills:
+            _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+            assert [request.url for request in interactions.fetch.requests] == [httpx.URL(_INTERACTION_URL)]
+            return
         assert interactions.fetch.requests == []
         assert interactions.rows.billed() == ()
         assert set(interactions.creators.rows) == {_INTERACTION_ID}
 
     @pytest.mark.asyncio
     async def test_without_a_proxy_database_a_background_create_is_never_polled_or_billed(self, local_model_cost_map):
-        rows: Final = _SpendRows()
-        fetch: Final = _ScriptedFetch()
-        settlement_store: Final = PrismaBackgroundResponseSettlementStore(table=lambda: None)
-        passthrough_logging: Final = PassThroughEndpointLogging(
-            log_dispatch=rows,
-            background_response_settlement=settlement_store,
-            background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: None),
-            background_response_poller=BackgroundResponsePoller(fetch=fetch, database_configured=lambda: False),
-        )
-        interactions: Final = _BackgroundInteractions(
-            rows, _SettlementTable(), settlement_store, _CreatorTable(), fetch, passthrough_logging
-        )
+        interactions: Final = _background_interactions(polls=False, database=False)
 
         await _created(interactions)
         await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
 
-        assert passthrough_logging.background_response_poller.active == {}
-        assert fetch.requests == []
-        assert rows.billed() == ()
+        assert interactions.logging.background_response_poller.active == {}
+        assert interactions.fetch.requests == []
+        assert interactions.rows.billed() == ()

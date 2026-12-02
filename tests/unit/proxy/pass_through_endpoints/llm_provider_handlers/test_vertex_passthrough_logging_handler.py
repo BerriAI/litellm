@@ -711,35 +711,50 @@ _BACKGROUND_USAGE: Final = {
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("url", "interaction_id"),
     [
-        f"https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/interactions/{_INTERACTION_ID}",
-        f"https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/interactions/"
-        f"{_INTERACTION_ID}/",
-        f"https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/p/locations/eu/interactions/"
-        f"{_INTERACTION_ID}?alt=sse",
+        (
+            f"https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/interactions/{_INTERACTION_ID}",
+            "v1_abc",
+        ),
+        (
+            f"https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/interactions/"
+            f"{_INTERACTION_ID}/",
+            "v1_abc",
+        ),
+        (
+            f"https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/p/locations/eu/interactions/"
+            f"{_INTERACTION_ID}?alt=sse",
+            "v1_abc",
+        ),
+        (
+            f"https://vertex-gateway.example.com/v1beta1/projects/p/locations/global/interactions/{_INTERACTION_ID}",
+            None,
+        ),
+        (
+            f"https://aiplatform.googleapis.com.example.com/v1beta1/projects/p/locations/global/interactions/"
+            f"{_INTERACTION_ID}",
+            None,
+        ),
+        (f"https://generativelanguage.googleapis.com/v1beta/interactions/{_INTERACTION_ID}", None),
+        (_INTERACTIONS_ROUTE, None),
+        (f"{_INTERACTIONS_ROUTE}/{_INTERACTION_ID}:cancel", None),
+        (f"{_INTERACTIONS_ROUTE}/{_INTERACTION_ID}/steps", None),
     ],
-    ids=["global", "regional", "multi_region"],
-)
-def test_a_read_of_one_interaction_on_a_vertex_host_names_that_interaction(url: str):
-    assert vertex_interaction_id(url) == _INTERACTION_ID
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        f"https://vertex-gateway.example.com/v1beta1/projects/p/locations/global/interactions/{_INTERACTION_ID}",
-        f"https://aiplatform.googleapis.com.example.com/v1beta1/projects/p/locations/global/interactions/"
-        f"{_INTERACTION_ID}",
-        f"https://generativelanguage.googleapis.com/v1beta/interactions/{_INTERACTION_ID}",
-        _INTERACTIONS_ROUTE,
-        f"{_INTERACTIONS_ROUTE}/{_INTERACTION_ID}:cancel",
-        f"{_INTERACTIONS_ROUTE}/{_INTERACTION_ID}/steps",
+    ids=[
+        "global",
+        "regional",
+        "multi_region",
+        "foreign_host",
+        "lookalike_host",
+        "gemini_api",
+        "collection",
+        "custom_method",
+        "sub_resource",
     ],
-    ids=["foreign_host", "lookalike_host", "gemini_api", "collection", "custom_method", "sub_resource"],
 )
-def test_anything_but_a_vertex_interaction_read_names_no_interaction(url: str):
-    assert vertex_interaction_id(url) is None
+def test_only_a_read_of_one_interaction_on_a_vertex_host_names_that_interaction(url: str, interaction_id: str | None):
+    assert vertex_interaction_id(url) == interaction_id
 
 
 @pytest.mark.parametrize(
@@ -785,37 +800,18 @@ def test_an_interaction_is_settled_once_it_stops_running_with_interactions_usage
     assert is_settled_vertex_interaction(response_body) is settled
 
 
-def test_the_creator_bill_of_a_background_interaction_prices_it_like_the_same_foreground_create(local_model_cost_map):
+def test_a_read_of_a_finished_interaction_is_priced_like_the_same_foreground_create(local_model_cost_map):
     completed: Final = {
         "id": _INTERACTION_ID,
         "model": "gemini-omni-1.2-flash",
         "status": "completed",
         "usage": _BACKGROUND_USAGE,
     }
-    logging_obj: Final = Logging(
-        model="gemini-omni-1.2-flash",
-        messages=[],
-        stream=False,
-        call_type="pass_through_endpoint",
-        start_time=datetime(2026, 1, 1),
-        litellm_call_id="call-creator",
-        function_id="fn-1",
-    )
-    logging_obj.optional_params = {}
-    read_url: Final = f"{_INTERACTIONS_ROUTE}/{_INTERACTION_ID}"
 
-    billed: Final = VertexPassthroughLoggingHandler.background_interaction_creator_bill_handler(
-        httpx_response=httpx.Response(200, json=completed, request=httpx.Request("GET", read_url)),
-        request_body={"model": "gemini-omni-1.2-flash"},
-        logging_obj=logging_obj,
-        url_route=read_url,
-        kwargs={},
-        start_time=datetime(2026, 1, 1),
-        end_time=datetime(2026, 1, 1),
-    )
-    foreground: Final = _handle(_INTERACTIONS_ROUTE, completed)
+    read: Final = _handle(f"{_INTERACTIONS_ROUTE}/{_INTERACTION_ID}", completed)
+    create: Final = _handle(_INTERACTIONS_ROUTE, completed)
 
-    response: Final = billed["result"]
+    response: Final = read["result"]
     assert isinstance(response, ModelResponse)
     assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (
         8,
@@ -823,6 +819,6 @@ def test_the_creator_bill_of_a_background_interaction_prices_it_like_the_same_fo
         1026,
     )
     assert response.usage.completion_tokens_details.reasoning_tokens == 986
-    assert billed["kwargs"]["custom_llm_provider"] == "vertex_ai"
-    assert billed["kwargs"]["response_cost"] == pytest.approx(foreground["kwargs"]["response_cost"])
-    assert billed["kwargs"]["response_cost"] > 0
+    assert read["kwargs"]["custom_llm_provider"] == "vertex_ai"
+    assert read["kwargs"]["response_cost"] == pytest.approx(create["kwargs"]["response_cost"])
+    assert read["kwargs"]["response_cost"] > 0

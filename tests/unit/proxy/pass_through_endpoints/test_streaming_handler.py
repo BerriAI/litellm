@@ -641,7 +641,12 @@ async def _finished_polls(passthrough_logging: PassThroughEndpointLogging) -> No
 
 
 async def _streamed_background_interaction(
-    chunks: tuple[bytes, ...], creators: _CreatorRows, fetch: _FirstPoll, client_disconnects: bool
+    chunks: tuple[bytes, ...],
+    creators: _CreatorRows,
+    fetch: _FirstPoll,
+    client_disconnects: bool,
+    background: bool = True,
+    status_code: int = 200,
 ) -> PassThroughEndpointLogging:
     return await _streamed_background_create(
         chunks,
@@ -650,9 +655,15 @@ async def _streamed_background_interaction(
         client_disconnects,
         custom_llm_provider=None,
         create_url=f"{VERTEX_INTERACTIONS_URL}?alt=sse",
-        request_body=VERTEX_BACKGROUND_STREAM_REQUEST,
+        request_body={**VERTEX_BACKGROUND_STREAM_REQUEST, "background": background},
         endpoint_type=EndpointType.GENERIC,
+        status_code=status_code,
     )
+
+
+VERTEX_INTERACTION_CREATED: Final = _interaction_event(
+    "interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}
+)
 
 
 @pytest.mark.asyncio
@@ -660,7 +671,7 @@ async def test_a_streamed_background_interaction_the_client_leaves_early_records
     creators: Final = _CreatorRows()
     fetch: Final = _FirstPoll()
     chunks: Final = (
-        _interaction_event("interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}),
+        VERTEX_INTERACTION_CREATED,
         b'event: step.delta\ndata: {"event_type": "step.delta", "index": 0, "delta": {"text": "Autumn"}}\n\n',
     )
 
@@ -678,69 +689,39 @@ async def test_a_streamed_background_interaction_the_client_leaves_early_records
 
 
 @pytest.mark.asyncio
-async def test_a_streamed_background_interaction_that_ran_to_completion_records_no_creator():
+@pytest.mark.parametrize(
+    ("chunks", "client_disconnects", "background", "status_code"),
+    [
+        (
+            (
+                VERTEX_INTERACTION_CREATED,
+                _interaction_event(
+                    "interaction.completed",
+                    {
+                        "id": VERTEX_INTERACTION_ID,
+                        "status": "completed",
+                        "model": "gemini-omni-1.2-flash",
+                        "usage": {"total_input_tokens": 8, "total_output_tokens": 32, "total_thought_tokens": 986},
+                    },
+                ),
+            ),
+            False,
+            True,
+            200,
+        ),
+        ((VERTEX_INTERACTION_CREATED,), True, False, 200),
+        ((VERTEX_INTERACTION_CREATED,), True, True, 429),
+    ],
+    ids=["background_ran_to_completion", "foreground_left_early", "background_refused_upstream"],
+)
+async def test_a_streamed_interaction_that_leaves_nothing_running_in_the_background_records_no_creator(
+    chunks: tuple[bytes, ...], client_disconnects: bool, background: bool, status_code: int
+):
     creators: Final = _CreatorRows()
     fetch: Final = _FirstPoll()
-    usage: Final = {"total_input_tokens": 8, "total_output_tokens": 32, "total_thought_tokens": 986}
-    chunks: Final = (
-        _interaction_event("interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}),
-        _interaction_event(
-            "interaction.completed",
-            {"id": VERTEX_INTERACTION_ID, "status": "completed", "model": "gemini-omni-1.2-flash", "usage": usage},
-        ),
-    )
 
     passthrough_logging: Final = await _streamed_background_interaction(
-        chunks, creators, fetch, client_disconnects=False
-    )
-
-    assert passthrough_logging.background_response_poller.active == {}
-    assert creators.rows == {}
-    assert not fetch.request.done()
-
-
-@pytest.mark.asyncio
-async def test_a_streamed_foreground_interaction_the_client_leaves_early_records_no_creator():
-    creators: Final = _CreatorRows()
-    fetch: Final = _FirstPoll()
-    chunks: Final = (
-        _interaction_event("interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}),
-    )
-
-    passthrough_logging: Final = await _streamed_background_create(
-        chunks,
-        creators,
-        fetch,
-        client_disconnects=True,
-        custom_llm_provider=None,
-        create_url=f"{VERTEX_INTERACTIONS_URL}?alt=sse",
-        request_body={**VERTEX_BACKGROUND_STREAM_REQUEST, "background": False},
-        endpoint_type=EndpointType.GENERIC,
-    )
-
-    assert passthrough_logging.background_response_poller.active == {}
-    assert creators.rows == {}
-    assert not fetch.request.done()
-
-
-@pytest.mark.asyncio
-async def test_a_refused_background_interaction_stream_records_no_creator():
-    creators: Final = _CreatorRows()
-    fetch: Final = _FirstPoll()
-    chunks: Final = (
-        _interaction_event("interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}),
-    )
-
-    passthrough_logging: Final = await _streamed_background_create(
-        chunks,
-        creators,
-        fetch,
-        client_disconnects=True,
-        custom_llm_provider=None,
-        create_url=f"{VERTEX_INTERACTIONS_URL}?alt=sse",
-        request_body=VERTEX_BACKGROUND_STREAM_REQUEST,
-        endpoint_type=EndpointType.GENERIC,
-        status_code=429,
+        chunks, creators, fetch, client_disconnects=client_disconnects, background=background, status_code=status_code
     )
 
     assert passthrough_logging.background_response_poller.active == {}
