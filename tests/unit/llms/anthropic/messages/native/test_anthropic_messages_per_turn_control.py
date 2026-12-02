@@ -211,6 +211,8 @@ def test_anthropic_sends_message_output_config_only_to_a_model_with_per_turn_eff
 ) -> None:
     """Anthropic takes per-turn-control-2026-07-01 on Sonnet 5 and still answers 400 "output_config.effort
     requires a model that supports per-turn effort" (live /v1/messages calls, 2026-12-02)."""
+    from typing import Final
+
     import litellm
     from litellm.types.router import GenericLiteLLMParams
 
@@ -218,7 +220,7 @@ def test_anthropic_sends_message_output_config_only_to_a_model_with_per_turn_eff
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
     monkeypatch.setattr(litellm, "drop_params", False)
 
-    request = AnthropicMessagesConfig().transform_anthropic_messages_request(
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
         model=model,
         messages=[
             {"role": "user", "content": "hi"},
