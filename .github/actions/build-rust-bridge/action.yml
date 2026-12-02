@@ -34,29 +34,12 @@ runs:
     - name: Cache the Rust build
       if: steps.cache.outputs.restored != 'true'
       uses: ./.github/actions/cache-cargo-build
-      with:
-        target-platform: manylinux2014-x86_64
-
-    - name: Validate and attest a restored Rust bridge
-      id: validate-cache
-      if: steps.cache.outputs.restored == 'true'
-      shell: bash
-      env:
-        MATCHED_KEY: ${{ steps.cache.outputs.cache-matched-key }}
-      run: |
-        if python3 .github/scripts/ensure_rust_bridge.py write-manifest \
-          --directory rust-bridge-dist --restored-key "$MATCHED_KEY"; then
-          echo "valid=true" >> "$GITHUB_OUTPUT"
-        else
-          rm -rf rust-bridge-dist
-          echo "valid=false" >> "$GITHUB_OUTPUT"
-        fi
 
     - name: Build Rust bridge in the pinned manylinux image
-      if: steps.validate-cache.outputs.valid != 'true'
+      if: steps.cache.outputs.restored != 'true'
       shell: bash
       env:
-        BUILDER_IMAGE: ${{ steps.cache.outputs.builder-image }}
+        BUILDER_IMAGE: ghcr.io/pyo3/maturin@sha256:0d1711efd2d3aab276f738bdcda48d378bceef2eeb7f8a8caf59451defddee72
         GATEWAY: ${{ inputs.gateway }}
       run: |
         mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
@@ -74,7 +57,7 @@ runs:
           --entrypoint /bin/bash "$BUILDER_IMAGE" -euo pipefail -c '
             toolchain=$(sed -n "s/^[[:space:]]*channel[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" litellm/rust/rust-toolchain.toml)
             test -n "$toolchain"
-            installed_toolchain=$(rustc --version | awk "{print \$2}")
+            installed_toolchain=$(rustc --version | cut -d" " -f2)
             test "$toolchain" = "$installed_toolchain"
             export RUSTUP_TOOLCHAIN=stable
             python_bin=/opt/python/cp312-cp312/bin/python
@@ -82,9 +65,9 @@ runs:
             maturin_wheel=/tmp/maturin-1.15.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl
             maturin_url=https://files.pythonhosted.org/packages/fe/91/b495e19e2f5c503b540452b2039115e7b2363867e8c5ad4179eb752fa92c/maturin-1.15.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl
             maturin_sha256=653020a63525bb224e5ab0adf02e17a2e08bc86dbea7fc1399c9a56d7529b99e
-            "$python_bin" -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+            "$python_bin" -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" \
               "$maturin_url" "$maturin_wheel"
-            printf '%s  %s\n' "$maturin_sha256" "$maturin_wheel" | sha256sum --check -
+            printf "%s  %s\\n" "$maturin_sha256" "$maturin_wheel" | sha256sum --check -
             "$python_bin" -m pip install --no-cache-dir --no-deps --no-index "$maturin_wheel"
             mkdir -p rust-bridge-dist
             "$python_bin" .github/packaging/build_backend.py rust-bridge-dist
@@ -99,25 +82,13 @@ runs:
             done
           '
 
-    - name: Write the Rust bridge manifest
-      if: steps.validate-cache.outputs.valid != 'true'
-      shell: bash
-      env:
-        GATEWAY: ${{ inputs.gateway }}
-      run: |
-        arguments=()
-        if [ "$GATEWAY" = true ]; then arguments+=(--gateway); fi
-        python3 .github/scripts/ensure_rust_bridge.py write-manifest \
-          --directory rust-bridge-dist "${arguments[@]}"
-
     - name: Name the Rust bridge artifact
       id: name
       shell: bash
       env:
-        CACHE_KEY: ${{ steps.cache.outputs.key }}
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
-      run: echo "artifact=${CACHE_KEY}-${RUN_ID}-${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      run: echo "artifact=rust-bridge-${RUN_ID}-${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
     - name: Upload Rust bridge artifact
       uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1

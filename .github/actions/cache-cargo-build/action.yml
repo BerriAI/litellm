@@ -20,10 +20,6 @@ inputs:
     description: "Cargo profile the build uses (dev or release)"
     required: false
     default: "dev"
-  target-platform:
-    description: "Optional target environment namespace for the Cargo target cache"
-    required: false
-    default: ""
 
 runs:
   using: composite
@@ -33,12 +29,8 @@ runs:
       shell: bash
       env:
         PROFILE: ${{ inputs.profile }}
-        TARGET_PLATFORM: ${{ inputs.target-platform }}
       run: |
-        prefix="${RUNNER_OS}-maturin-${PROFILE}"
-        if [ -n "${TARGET_PLATFORM}" ]; then
-          prefix="${prefix}-${TARGET_PLATFORM}"
-        fi
+        prefix="${RUNNER_OS}-maturin-${PROFILE}-manylinux2014"
         if [ "${PROFILE}" = dev ]; then
           echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
           prefix="${prefix}-nodebug"

@@ -17,6 +17,7 @@ EDITABLE_MODULE: Final = "_litellm_cli_editable"
 
 class Arguments(Protocol):
     wheels: list[Path]
+    source: Path | None
 
 
 def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:
@@ -107,7 +108,8 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
 
 if __name__ == "__main__":
     parser: Final = argparse.ArgumentParser()
+    parser.add_argument("--source", type=Path)
     parser.add_argument("wheels", nargs="+", type=Path)
     arguments: Final = cast(Arguments, parser.parse_args())
     for wheel in arguments.wheels:
-        map_wheel(wheel)
+        map_wheel(wheel, source=arguments.source)

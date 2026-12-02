@@ -16,13 +16,11 @@
 help:
 	@echo "Available commands:"
 	@echo "  make bootstrap          - Provision a fresh clone/worktree"
-	@echo "  make bootstrap-rust-bridge-cache - Bootstrap with the optional Rust bridge cache"
 	@echo "  make install-dev        - Install development dependencies"
 	@echo "  make install-proxy-dev  - Install proxy development dependencies"
 	@echo "  make install-dev-ci     - Install dev dependencies (CI-compatible, pins OpenAI)"
 	@echo "  make install-proxy-dev-ci - Install proxy dev dependencies (CI-compatible)"
 	@echo "  make install-test-deps  - Install the full local test environment"
-	@echo "  make install-test-deps-rust-bridge-cache - Install test deps with the optional Rust bridge cache"
 	@echo "  make install-helm-unittest - Install helm unittest plugin"
 	@echo "  make install-hooks      - Install git hooks (Conventional Commits)"
 	@echo "  make check              - Run CI-equivalent lint on staged files, or on the diff vs the base branch when nothing is staged"
@@ -64,11 +62,7 @@ help:
 
 UV := uv
 RUST_BRIDGE_CACHE ?= 0
-ifeq ($(RUST_BRIDGE_CACHE),1)
-RUST_BRIDGE_SYNC_FLAGS := --no-install-project --no-install-package litellm-proxy
-else
-RUST_BRIDGE_SYNC_FLAGS :=
-endif
+RUST_BRIDGE_SYNC_FLAGS = $(if $(filter 1,$(RUST_BRIDGE_CACHE)),--no-install-project --no-install-package litellm-proxy)
 export RUSTUP_TOOLCHAIN ?= $(shell sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' litellm/rust/rust-toolchain.toml)
 export CARGO_NET_RETRY ?= 5
 export CARGO_HTTP_MULTIPLEXING ?= false
@@ -103,7 +97,7 @@ install-dev:
 # machine-wide slots the CPU-bound gates below share.
 bootstrap:
 	$(UV) sync --inexact --frozen $(RUST_BRIDGE_SYNC_FLAGS) --extra proxy --group proxy-dev --group e2e-dev
-	@if [ "$(RUST_BRIDGE_CACHE)" = "1" ]; then python3 .github/scripts/ensure_rust_bridge.py install; fi
+	@if [ "$(RUST_BRIDGE_CACHE)" = "1" ]; then python3 .github/scripts/ensure_rust_bridge.py; fi
 	$(UV_RUN) python litellm/scripts/prisma_generate_if_needed.py
 	cd litellm/ui/litellm-dashboard && ../../scripts/with_dashboard_node.sh npm install --no-audit --no-fund
 	@main_root=$$(git worktree list --porcelain | head -1 | sed 's/^worktree //'); \
@@ -116,7 +110,7 @@ bootstrap:
 
 install-proxy-dev:
 	$(UV) sync --frozen $(RUST_BRIDGE_SYNC_FLAGS) --group proxy-dev --extra proxy
-	@if [ "$(RUST_BRIDGE_CACHE)" = "1" ]; then python3 .github/scripts/ensure_rust_bridge.py install; fi
+	@if [ "$(RUST_BRIDGE_CACHE)" = "1" ]; then python3 .github/scripts/ensure_rust_bridge.py; fi
 
 # CI-compatible installations (matches GitHub workflows exactly)
 install-dev-ci:
@@ -127,7 +121,6 @@ install-proxy-dev-ci:
 
 install-test-deps: install-proxy-dev
 	$(UV) sync --frozen $(RUST_BRIDGE_SYNC_FLAGS) --all-groups --all-extras
-	@if [ "$(RUST_BRIDGE_CACHE)" = "1" ]; then python3 .github/scripts/ensure_rust_bridge.py install; fi
 	$(UV_RUN) prisma generate --schema litellm/proxy/schema.prisma
 
 bootstrap-rust-bridge-cache:
