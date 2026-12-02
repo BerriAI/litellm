@@ -518,6 +518,7 @@ impl World {
             tpm: None,
             ptu_count: None,
             cost_per_ptu_per_hour: None,
+            lar1_type: None,
         };
         edit(&mut row);
         let id = row.id;
@@ -724,6 +725,7 @@ pub(crate) struct Ask {
     pub(crate) region: Option<String>,
     pub(crate) excluded: BTreeSet<DeploymentId>,
     pub(crate) resources: litellm_app::resources::ResourceRefSet,
+    pub(crate) lar1: Option<litellm_domain::router::lar1::Lar1Meta>,
 }
 
 pub(crate) fn ask(group: ModelGroupId) -> Ask {
@@ -744,6 +746,7 @@ pub(crate) fn ask(group: ModelGroupId) -> Ask {
         region: None,
         excluded: BTreeSet::new(),
         resources: litellm_app::resources::ResourceRefSet::default(),
+        lar1: None,
     }
 }
 
@@ -766,6 +769,7 @@ impl Fx {
                 region: ask.region.clone(),
                 excluded: &ask.excluded,
                 resources: &ask.resources,
+                lar1: ask.lar1.clone(),
             })
             .await
     }

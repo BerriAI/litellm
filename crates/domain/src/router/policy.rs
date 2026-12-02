@@ -73,6 +73,8 @@ pub struct RoutingPolicy {
     /// Continue a stream that broke after the client saw plain text on another deployment, with
     /// the text as an assistant prefill (D46). Off unless the group asks; a request cannot.
     pub mid_stream_continuation: bool,
+    /// Arguments of the strategy (`lar1`: `confidence_threshold_low`, `_medium`, `_high`).
+    pub strategy_args: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `cooldown_ms` is how long a tripped deployment stays cooling down (§8.3). `allowed_fails`
@@ -198,6 +200,8 @@ pub enum PolicyError {
     CallSecondsWithoutWebrtc,
     #[error("agent_max_cost must be greater than zero")]
     AgentMaxCost,
+    #[error("lar1 thresholds must satisfy 0 < low < medium < high < 1")]
+    Lar1Thresholds,
 }
 
 impl RoutingPolicy {
@@ -225,6 +229,11 @@ impl RoutingPolicy {
             && interval.get() < MIN_PROBE_INTERVAL_S
         {
             return Err(PolicyError::ProbeInterval(interval.get()));
+        }
+        if self.strategy == Strategy::Lar1
+            && super::lar1::Thresholds::from_args(&self.strategy_args).is_err()
+        {
+            return Err(PolicyError::Lar1Thresholds);
         }
         Ok(())
     }

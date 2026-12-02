@@ -265,6 +265,8 @@ pub struct DeploymentRow {
     /// Provisioned throughput units of a fixed-cost deployment (D30).
     pub ptu_count: Option<u32>,
     pub cost_per_ptu_per_hour: Option<Decimal>,
+    /// The deployment type the `lar1` strategy matches (§8.24.6).
+    pub lar1_type: Option<String>,
 }
 
 impl DeploymentRow {

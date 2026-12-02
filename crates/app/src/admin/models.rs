@@ -710,6 +710,7 @@ where
             tpm: draft.tpm,
             ptu_count: draft.ptu_count,
             cost_per_ptu_per_hour: draft.cost_per_ptu_per_hour,
+            lar1_type: None,
         }
     }
 

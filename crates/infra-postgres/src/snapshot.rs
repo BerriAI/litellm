@@ -776,6 +776,7 @@ async fn fetch_deployments(
         "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
          d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, \
          d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+         d.lar1_type, \
          mg.kind AS group_kind \
          FROM deployments d \
          JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \
@@ -807,6 +808,7 @@ pub(crate) struct DeploymentRecord {
     pub(crate) tpm: Option<i64>,
     pub(crate) ptu_count: Option<i32>,
     pub(crate) cost_per_ptu_per_hour: Option<Decimal>,
+    pub(crate) lar1_type: Option<String>,
     pub(crate) upstream_model: String,
     pub(crate) protocol: Option<String>,
     pub(crate) weight: i32,
@@ -853,6 +855,7 @@ pub(crate) fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, Snaps
         tpm: unsigned_opt(TABLE, r.id, "tpm", r.tpm)?,
         ptu_count: unsigned_opt(TABLE, r.id, "ptu_count", r.ptu_count)?,
         cost_per_ptu_per_hour: r.cost_per_ptu_per_hour,
+        lar1_type: r.lar1_type,
     })
 }
 

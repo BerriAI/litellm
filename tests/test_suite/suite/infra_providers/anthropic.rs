@@ -429,6 +429,7 @@ fn row(base: &Url, params: DeploymentParams) -> DeploymentRow {
         tpm: None,
         ptu_count: None,
         cost_per_ptu_per_hour: None,
+        lar1_type: None,
     }
 }
 
