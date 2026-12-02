@@ -31,7 +31,7 @@ const SKIP_FILE_ALLOWED: [&str; 4] = [
     "xtask/src/release.rs",
 ];
 
-pub const ENV_ALLOWLIST: [(&str, &str); 19] = [
+pub const ENV_ALLOWLIST: [(&str, &str); 23] = [
     (
         "tests/test_suite/src/live.rs",
         "the live gate reads the mode and the required variables",
@@ -96,6 +96,22 @@ pub const ENV_ALLOWLIST: [(&str, &str); 19] = [
     (
         "tests/test_suite/suite/client/vscode.rs",
         "PATH handed to the extension test runner after env_clear",
+    ),
+    (
+        "tests/test_suite/suite/cli/agents.rs",
+        "PATH handed to the agent stand-in launcher",
+    ),
+    (
+        "tests/test_suite/suite/cli/chat.rs",
+        "PATH handed to the CLI child process after env_clear",
+    ),
+    (
+        "tests/test_suite/suite/cli/mod.rs",
+        "PATH handed to the CLI child process after env_clear",
+    ),
+    (
+        "tests/test_suite/suite/cli/updown.rs",
+        "PATH handed to the CLI child process after env_clear",
     ),
     (
         "tests/test_suite/suite/deploy/mod.rs",
