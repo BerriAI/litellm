@@ -697,3 +697,41 @@ fn a_body_that_lacks_a_later_guardrail_edit_is_not_kept_as_masked() {
         "{body}"
     );
 }
+
+#[test]
+fn attribution_is_merged_so_a_call_made_for_the_request_never_removes_what_the_request_recorded() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let ctx = begin(&hook);
+    ctx.set_principal(&principal());
+    let end_user = litellm_domain::ids::EndUserId::new(Ulid::new());
+    ctx.set_requested("alpha", None);
+    ctx.set_session(Some("sess-1"), Some("0af7651916cd43dd8448eb211c80319c"));
+    ctx.set_attribution(Some(end_user), vec!["team-a".to_owned(), "prod".to_owned()]);
+    // A judge call admitted under the same context: no end user, a subset of the tags, one more.
+    ctx.set_attribution(None, vec!["prod".to_owned(), "judge".to_owned()]);
+    assert!(ctx.finish(end(200, Some(id()), false)));
+    let records = sink.0.lock().expect("records");
+    let (r, _) = &records[0];
+    assert_eq!(r.end_user_id, Some(end_user));
+    assert_eq!(r.tags, ["team-a", "prod", "judge"]);
+    assert_eq!(r.session_id.as_deref(), Some("sess-1"));
+    assert_eq!(
+        r.trace_id.as_deref(),
+        Some("0af7651916cd43dd8448eb211c80319c")
+    );
+    assert_eq!(r.requested_model.as_deref(), Some("alpha"));
+}
+
+#[test]
+fn a_request_that_never_authenticated_keeps_no_session_and_no_end_user() {
+    let sink = Arc::new(Recorder::default());
+    let hook = hook(sink.clone(), 20);
+    let ctx = begin(&hook);
+    ctx.set_session(Some("sess-1"), None);
+    ctx.set_attribution(Some(litellm_domain::ids::EndUserId::new(Ulid::new())), Vec::new());
+    assert!(ctx.finish(end(401, Some(id()), false)));
+    let records = sink.0.lock().expect("records");
+    let (r, _) = &records[0];
+    assert!(r.session_id.is_none() && r.end_user_id.is_none());
+}

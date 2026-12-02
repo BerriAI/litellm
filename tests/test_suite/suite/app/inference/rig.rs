@@ -2134,6 +2134,25 @@ impl Rig {
             ]);
     }
 
+    /// The next streaming call answers two chunks and then fails upstream with an overload.
+    pub(crate) fn fail_next_stream_midway(&self) {
+        self.stub
+            .scripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(vec![
+                delta(json!({"role": "assistant", "content": ""})),
+                delta(json!({"content": "hello"})),
+                Scripted::Fail(litellm_ports::provider::UpstreamError {
+                    class: litellm_domain::router::UpstreamErrorClass::Overloaded,
+                    status: Some(529),
+                    provider_code: None,
+                    retry_after: None,
+                    sent: true,
+                }),
+            ]);
+    }
+
     /// The next non-streaming call is held at the provider until [`Rig::release_call`].
     pub(crate) fn pause_next_call(&self) {
         self.stub.pause.store(true, Ordering::SeqCst);
