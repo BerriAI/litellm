@@ -613,13 +613,13 @@ def test_codex_reasoning_levels_are_the_ones_the_requesting_codex_parses(client,
 
 
 def test_codex_defaults_an_unmapped_claude_5_and_later_group_to_a_level_it_can_send(
-    client, auth_as, monkeypatch, local_model_cost_map
-):
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+) -> None:
     """Codex sends the catalog's default level on every turn, and Opus 5.5 refuses the
     thinking.type.disabled that ``none`` maps to, so an unmapped Claude 5+ group must not default to it."""
-    model = "anthropic/claude-newfamily-7"
+    model: Final = "anthropic/claude-newfamily-7"
     assert model.split("/", 1)[1] not in litellm.model_cost
-    router = litellm.Router(
+    router: Final = litellm.Router(
         model_list=[{"model_name": "new-claude", "litellm_params": {"model": model, "api_key": "sk-ant-test"}}]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -629,7 +629,7 @@ def test_codex_defaults_an_unmapped_claude_5_and_later_group_to_a_level_it_can_s
     monkeypatch.setattr(proxy_server, "prisma_client", None)
 
     with auth_as():
-        response = client.get("/v1/models", params={"client_version": "0.166.0"})
+        response: Final = client.get("/v1/models", params={"client_version": "0.166.0"})
 
     (entry,) = response.json()["models"]
     assert entry["default_reasoning_level"] == "medium"
