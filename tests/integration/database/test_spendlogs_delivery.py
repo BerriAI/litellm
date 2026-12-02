@@ -671,24 +671,32 @@ def _enqueue(
     connection: psycopg.Connection[tuple[object, ...]],
     deliveries: Sequence[tuple[str, str, str | None, int]],
 ) -> None:
-    """Queues deliveries in the given order, each charging its team and, when named, a membership in a second team."""
+    """Queues deliveries in the given order. One naming a reported team charges a member of its accounting team and
+    carries a different top-level team, which accounting never charges."""
     from psycopg.types.json import Jsonb
 
-    for position, (delivery_id, team_id, member_team_id, attempts) in enumerate(deliveries):
+    for position, (delivery_id, team_id, reported_team_id, attempts) in enumerate(deliveries):
         connection.execute(
             'INSERT INTO "LiteLLM_SpendLogDelivery" '
             "(delivery_id, request_id, accounting_payload, is_batch, attempts, next_attempt_at) "
             "VALUES (%s, %s, %s, false, %s, TIMESTAMP '2000-01-01' + make_interval(secs => %s))",
-            (delivery_id, delivery_id, Jsonb(_team_payload(delivery_id, team_id, member_team_id)), attempts, position),
+            (
+                delivery_id,
+                delivery_id,
+                Jsonb(_team_payload(delivery_id, team_id, reported_team_id)),
+                attempts,
+                position,
+            ),
         )
 
 
-def _team_payload(delivery_id: str, team_id: str, member_team_id: str | None) -> Mapping[str, object]:
+def _team_payload(delivery_id: str, team_id: str, reported_team_id: str | None) -> Mapping[str, object]:
+    member: Final = {"user": "member"} if reported_team_id else {}
     return {
         "request_id": delivery_id,
         "spend": 0.5,
-        "metadata": {"accounting_entities": {"team_id": team_id}},
-        **({"user": "member", "team_id": member_team_id} if member_team_id else {}),
+        "metadata": {"accounting_entities": {"team_id": team_id, **member}},
+        **({"team_id": reported_team_id} if reported_team_id else {}),
     }
 
 
@@ -759,7 +767,7 @@ async def test_a_held_team_lock_defers_its_deliveries_while_queued_cold_teams_ap
             ("a-hot", "team-hot", None, 0),
             ("b-hot", "team-hot", None, 0),
             ("c-cold", "team-cold", None, 0),
-            ("d-cold-with-hot-member", "team-cold", "team-hot", 0),
+            ("d-hot-member-reported-cold", "team-hot", "team-cold", 0),
         ),
     )
     stamps: Final[asyncio.Queue[str]] = asyncio.Queue()
@@ -777,17 +785,17 @@ async def test_a_held_team_lock_defers_its_deliveries_while_queued_cold_teams_ap
         assert _deferred_by(delivery_database, stamps.get_nowait()) == [("a-hot",), ("b-hot",)]
         _schedule(delivery_database, ("a-hot", "b-hot"), _NOT_DUE)
         assert await flush(2) == (1, 1, 0), "the cold delivery queued behind it applies in the next batch"
-        assert _deferred_by(delivery_database, stamps.get_nowait()) == [("d-cold-with-hot-member",)]
-        _schedule(delivery_database, ("d-cold-with-hot-member",), _NOT_DUE)
+        assert _deferred_by(delivery_database, stamps.get_nowait()) == [("d-hot-member-reported-cold",)]
+        _schedule(delivery_database, ("d-hot-member-reported-cold",), _NOT_DUE)
         assert _states(delivery_database) == [
             ("a-hot", "pending", 0, None),
             ("b-hot", "pending", 0, None),
             ("c-cold", "applied", 0, None),
-            ("d-cold-with-hot-member", "pending", 0, None),
+            ("d-hot-member-reported-cold", "pending", 0, None),
         ]
         assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
 
-    _schedule(delivery_database, ("a-hot", "b-hot", "d-cold-with-hot-member"), _DUE)
+    _schedule(delivery_database, ("a-hot", "b-hot", "d-hot-member-reported-cold"), _DUE)
     assert await flush(10) == (3, 0, 0)
     assert await flush(10) == (0, 0, 0)
     assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (2.0,)
