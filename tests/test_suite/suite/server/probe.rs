@@ -1,4 +1,4 @@
-//! `litServerProcess::spawn(case, &toml::to_string(config).unwrap(), &[], &env).unwrap()llm-server healthcheck` and `drain`: probes an image without a shell can run. They read
+//! `litellm-server healthcheck` and `drain`: probes an image without a shell can run. They read
 //! only the `[server]` table of the configuration, so every `run` here gets an empty environment
 //! unless it is the point of the case.
 
@@ -45,7 +45,7 @@ fn spawn_with_env(
 ) -> ServerProcess {
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     ServerProcess::spawn(case, &toml::to_string(config).unwrap(), &[], &env).unwrap_or_else(|e| {
-        panic!("{case}: {e} ({})", fx.db.name());
+        panic!("{case}: {e}");
     })
 }
 
