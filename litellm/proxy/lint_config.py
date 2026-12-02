@@ -28,8 +28,6 @@ from unittest.mock import patch
 import yaml
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
-from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-
 PathKey: TypeAlias = "tuple[str | int, ...]"
 Severity: TypeAlias = Literal["error", "warning"]
 
@@ -172,10 +170,15 @@ def _dotted(path: PathKey) -> str:
     return "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in path).lstrip(".") or "<root>"
 
 
-def _node_events(node: yaml.Node, path: PathKey) -> Iterator[tuple[PathKey, int] | Finding]:
-    yield (path, node.start_mark.line + 1)
-    if len(path) >= DEFAULT_MAX_RECURSE_DEPTH:
+def _node_events(
+    node: yaml.Node, path: PathKey, ancestors: frozenset[int] = frozenset()
+) -> Iterator[tuple[PathKey, int] | Finding]:
+    node_line: Final = node.start_mark.line + 1
+    yield (path, node_line)
+    if id(node) in ancestors:
+        yield Finding("warning", path, "YAML alias refers to itself, values inside it are not checked", node_line)
         return
+    inside: Final = ancestors | {id(node)}
     if isinstance(node, yaml.MappingNode):
         items: Final = _MappingNodeItems.model_validate(node).value
         keys: Final = tuple(str(_NodeValue.model_validate(key_node).value) for key_node, _ in items)
@@ -185,18 +188,20 @@ def _node_events(node: yaml.Node, path: PathKey) -> Iterator[tuple[PathKey, int]
             if key in keys[:index]:
                 yield Finding("error", (*path, key), "duplicate key, only the last value is used", line)
             yield ((*path, key), line)
-            yield from itertools.islice(_node_events(value_node, (*path, key)), 1, None)
+            yield from itertools.islice(_node_events(value_node, (*path, key), inside), 1, None)
     elif isinstance(node, yaml.SequenceNode):
         for index, item in enumerate(_SequenceNodeItems.model_validate(node).value):
-            yield from _node_events(item, (*path, index))
+            yield from _node_events(item, (*path, index), inside)
 
 
 def _source_keys(pattern: str, *relative_globs: str) -> frozenset[str]:
     import litellm
 
-    root: Final = Path(litellm.__file__).parent
+    root: Final = Path(litellm.__file__).resolve().parent
+    linter: Final = Path(__file__).resolve()
     regex: Final = re.compile(pattern)
-    sources: Final = itertools.chain.from_iterable(root.glob(relative_glob) for relative_glob in relative_globs)
+    globbed: Final = itertools.chain.from_iterable(root.glob(relative_glob) for relative_glob in relative_globs)
+    sources: Final = (source for source in globbed if source != linter)
     texts: Final = (source.read_text(encoding="utf-8", errors="ignore") for source in sources)
     return frozenset(itertools.chain.from_iterable(regex.findall(text) for text in texts))
 
@@ -295,19 +300,20 @@ def _type_findings(model: type[BaseModel], section: Mapping[str, object], path: 
             yield Finding("warning", (*path, *detail["loc"]), f"unexpected value: {detail['msg']}")
 
 
-def _strings(value: object, path: PathKey) -> Iterator[tuple[PathKey, str]]:
+def _strings(value: object, path: PathKey, ancestors: frozenset[int] = frozenset()) -> Iterator[tuple[PathKey, str]]:
     if isinstance(value, str):
         yield (path, value)
         return
-    if len(path) >= DEFAULT_MAX_RECURSE_DEPTH:
+    if id(value) in ancestors:
         return
+    inside: Final = ancestors | {id(value)}
     as_mapping: Final = _mapping(value)
     if as_mapping is not None:
         for key, item in as_mapping.items():
-            yield from _strings(item, (*path, key))
+            yield from _strings(item, (*path, key), inside)
         return
     for index, item in enumerate(_sequence(value) or ()):
-        yield from _strings(item, (*path, index))
+        yield from _strings(item, (*path, index), inside)
 
 
 def _env_findings(config: Mapping[str, object], environ: Mapping[str, str]) -> Iterator[Finding]:
@@ -709,15 +715,12 @@ def _included_files(pending: tuple[tuple[str, str], ...], seen: frozenset[str], 
     return (location, *_included_files((*pending[1:], *nested), seen | {location}, root))
 
 
-def _included_duplicates(location: str, line: int | None) -> Iterator[Finding]:
+def _included_node_findings(location: str, line: int | None) -> Iterator[Finding]:
     node: Final = _compose(Path(location).read_text(encoding="utf-8"))
     for event in _node_events(node, ()) if node is not None else ():
         if isinstance(event, Finding):
             yield Finding(
-                "error",
-                ("include",),
-                f"{location}:{event.line}: duplicate key {_dotted(event.path)}, only the last value is used",
-                line,
+                event.severity, ("include",), f"{location}:{event.line}: {_dotted(event.path)}: {event.message}", line
             )
 
 
@@ -738,12 +741,12 @@ def lint_file(
         return (Finding("error", (), "config must be a YAML mapping"),)
     events: Final = tuple(_node_events(root_node, ()))
     lines: Final = MappingProxyType(dict(event for event in events if not isinstance(event, Finding)))
-    duplicates: Final = tuple(event for event in events if isinstance(event, Finding))
+    node_findings: Final = tuple(event for event in events if isinstance(event, Finding))
     try:
         merged: Final = _with_includes(config, config_path)
     except (OSError, ValueError, yaml.YAMLError) as error:
         return (
-            *duplicates,
+            *node_findings,
             Finding("error", ("include",), f"cannot load included config: {error}", lines.get(("include",))),
         )
     root: Final = str(config_path.resolve())
@@ -757,11 +760,11 @@ def lint_file(
         _located(found, lines, replaced, "include" in config)
         for found in lint_config(merged, environ, require_explicit_prices=require_explicit_prices)
     )
-    included_duplicates: Final = itertools.chain.from_iterable(
-        _included_duplicates(location, lines.get(("include",))) for location in locations
+    included_node_findings: Final = itertools.chain.from_iterable(
+        _included_node_findings(location, lines.get(("include",))) for location in locations
     )
     return tuple(
-        sorted((*duplicates, *included_duplicates, *located), key=lambda found: (found.line or 0, found.severity))
+        sorted((*node_findings, *included_node_findings, *located), key=lambda found: (found.line or 0, found.severity))
     )
 
 

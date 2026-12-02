@@ -1,12 +1,17 @@
+import fnmatch
 import os
 import re
+import shutil
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 from typing import Final, cast
 
 import pytest
 
 import litellm
-from litellm.proxy.lint_config import format_finding, lint_file, main
+from litellm.proxy.lint_config import _GATEWAY_GENERAL_SETTINGS, format_finding, lint_file, main
 
 VALID: Final = """\
 model_list:
@@ -30,6 +35,7 @@ router_settings:
   routing_strategy: simple-shuffle
 """
 ENVIRON: Final = {"OPENAI_API_KEY": "sk-test", "ANTHROPIC_API_KEY": "sk-test", "LITELLM_MASTER_KEY": "sk-test"}
+REPO: Final = Path(__file__).parents[3]
 
 
 def _lint(tmp_path: Path, text: str, environ: dict[str, str] | None = None) -> list[str]:
@@ -112,7 +118,19 @@ def test_malformed_yaml_is_one_error_with_a_line(tmp_path: Path) -> None:
 
 
 def test_yaml_alias_that_contains_itself_is_linted_instead_of_crashing(tmp_path: Path) -> None:
-    assert _lint(tmp_path, VALID + "loop: &loop [*loop]\n") == ["config.yaml:20: warning: loop: unknown key"]
+    assert _lint(tmp_path, VALID + "loop: &loop [*loop]\n") == [
+        "config.yaml:20: warning: loop[0]: YAML alias refers to itself, values inside it are not checked",
+        "config.yaml:20: warning: loop: unknown key",
+    ]
+
+
+def test_alias_that_refers_to_itself_in_an_included_file_is_reported(tmp_path: Path) -> None:
+    included: Final = tmp_path / "settings.yaml"
+    included.write_text("environment_variables:\n  NESTED: &loop {inner: *loop}\n", encoding="utf-8")
+    assert _lint(tmp_path, VALID + "include:\n  - settings.yaml\n") == [
+        f"config.yaml:20: warning: include: {included}:2: environment_variables.NESTED.inner: "
+        "YAML alias refers to itself, values inside it are not checked"
+    ]
 
 
 def test_unset_environment_variable_is_reported_unless_declared_in_config(tmp_path: Path) -> None:
@@ -162,13 +180,56 @@ def test_litellm_setting_under_general_settings_is_reported(tmp_path: Path) -> N
     ]
 
 
-def test_every_general_setting_the_rust_gateway_reads_is_known(tmp_path: Path) -> None:
-    settings: Final = Path(__file__).parents[3] / "litellm/rust/crates/config/src/settings.rs"
+def test_name_only_the_linter_itself_mentions_is_an_unknown_general_setting(tmp_path: Path) -> None:
+    assert _lint(tmp_path, "general_settings:\n  openai_service_account_id: sa-123\n") == [
+        "config.yaml:2: warning: general_settings.openai_service_account_id: unknown key"
+    ]
+
+
+def _wheel_excludes() -> tuple[str, ...]:
+    maturin: Final = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["maturin"]
+    return tuple(
+        entry if isinstance(entry, str) else entry["path"]
+        for entry in maturin["exclude"]
+        if isinstance(entry, str) or entry.get("format") == "wheel"
+    )
+
+
+def test_linter_runs_from_only_the_files_the_wheel_ships(tmp_path: Path) -> None:
+    excludes: Final = _wheel_excludes()
+
+    def left_out_of_the_wheel(directory: str, names: list[str]) -> set[str]:
+        relative = Path(directory).relative_to(REPO).as_posix()
+        return {name for name in names if any(fnmatch.fnmatchcase(f"{relative}/{name}", glob) for glob in excludes)}
+
+    shutil.copytree(REPO / "litellm", tmp_path / "litellm", ignore=left_out_of_the_wheel, copy_function=os.symlink)
+    (tmp_path / "config.yaml").write_text("general_settings:\n  database_statement_timeout: 30\n", encoding="utf-8")
+    result: Final = subprocess.run(
+        [sys.executable, "-P", "-m", "litellm.proxy.lint_config", "--strict", "config.yaml"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode, result.stdout) == (0, "config.yaml: no problems found\n"), result.stderr
+
+
+def _rust_general_settings() -> frozenset[str]:
+    settings: Final = REPO / "litellm/rust/crates/config/src/settings.rs"
     fields: Final = settings.read_text(encoding="utf-8").split("pub struct GeneralSettings {", 1)[1].split("\n}\n")[0]
-    keys: Final = [name for name in re.findall(r"pub (\w+):", fields) if name != "additional_fields"]
+    return frozenset(name for name in re.findall(r"pub (\w+):", fields) if name != "additional_fields")
+
+
+def test_every_general_setting_the_rust_gateway_reads_is_known(tmp_path: Path) -> None:
+    keys: Final = sorted(_rust_general_settings())
     assert len(keys) > 50
     findings: Final = _lint(tmp_path, "general_settings:\n" + "".join(f"  {key}: null\n" for key in keys))
     assert [finding for finding in findings if ": unexpected value: " not in finding] == []
+
+
+def test_built_in_gateway_settings_are_all_still_read_by_the_rust_gateway() -> None:
+    assert _GATEWAY_GENERAL_SETTINGS - _rust_general_settings() == frozenset()
 
 
 def test_fallback_targets_that_are_not_a_list_are_an_error(tmp_path: Path) -> None:
@@ -195,11 +256,19 @@ def test_duplicate_key_in_included_file_is_reported_beside_its_other_mistakes(tm
         "litellm_settings:\n  set_verbose: true\n  set_verbose: false\n  drop_parms: true\n", encoding="utf-8"
     )
     assert _lint(tmp_path, VALID + "include:\n  - settings.yaml\n") == [
-        f"config.yaml:20: error: include: {included}:3: duplicate key litellm_settings.set_verbose, "
+        f"config.yaml:20: error: include: {included}:3: litellm_settings.set_verbose: duplicate key, "
         "only the last value is used",
         'config.yaml:20: warning: litellm_settings.drop_parms: unknown key, did you mean "drop_params"? '
         "(in an included file)",
     ]
+
+
+def test_missing_included_file_still_reports_the_root_files_duplicate_keys(tmp_path: Path) -> None:
+    text: Final = "general_settings: {}\ngeneral_settings: {}\ninclude:\n  - missing.yaml\n"
+    findings: Final = _lint(tmp_path, text)
+    assert len(findings) == 2
+    assert findings[0] == "config.yaml:2: error: general_settings: duplicate key, only the last value is used"
+    assert findings[1].startswith("config.yaml:3: error: include: cannot load included config: "), findings[1]
 
 
 def test_fallback_shape_is_checked_when_models_live_in_the_db(tmp_path: Path) -> None:
