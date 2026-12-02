@@ -2142,3 +2142,5 @@ async fn legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms() 
         format!("{BASE}/v1/mcp/oauth/authorize")
     );
 }
+
+mod cli_login;
