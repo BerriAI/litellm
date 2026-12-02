@@ -801,7 +801,7 @@ async fn session_trace_and_requested_model_are_recorded_for_a_served_call_and_a_
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn a_malformed_body_a_rate_limited_call_and_a_stream_that_fails_midway_each_leave_one_record()
- {
+{
     use crate::app::admission::e2e::{policy, rates};
     bounded(async {
         // 400: the body is not JSON.

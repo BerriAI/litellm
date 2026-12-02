@@ -97,10 +97,7 @@ impl SystemRepo for PgSystemRepo {
             rows("request_log_bodies", row.request_log_bodies),
             rows("request_rollups", row.request_rollups),
             rows("tool_call_rollups", row.tool_call_rollups),
-            rows(
-                "deployment_health_checks",
-                row.deployment_health_checks,
-            ),
+            rows("deployment_health_checks", row.deployment_health_checks),
         ])
     }
 

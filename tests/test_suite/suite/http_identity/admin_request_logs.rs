@@ -1274,32 +1274,104 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
         Ulid::new(),
     );
     let (group1, group2, dep1, dep2) = (Ulid::new(), Ulid::new(), Ulid::new(), Ulid::new());
-    let rollup = |key, user, group, deployment, status, cache_hit, client, days_ago, requests, errors| Rollup {
-        key,
-        user,
-        group,
-        deployment,
-        status,
-        cache_hit,
-        client,
-        days_ago,
-        requests,
-        errors,
-    };
+    let rollup =
+        |key, user, group, deployment, status, cache_hit, client, days_ago, requests, errors| {
+            Rollup {
+                key,
+                user,
+                group,
+                deployment,
+                status,
+                cache_hit,
+                client,
+                days_ago,
+                requests,
+                errors,
+            }
+        };
     for r in [
-        rollup(Some(key1), Some(user1), Some(group1), Some(dep1), 200, true, "curl", 0, 10, 0),
-        rollup(Some(key1), Some(user1), Some(group1), Some(dep1), 200, false, "curl", 0, 30, 0),
-        rollup(Some(key1), Some(user1), Some(group1), Some(dep1), 500, false, "curl", 0, 5, 5),
-        rollup(Some(key2), Some(user2), Some(group2), Some(dep2), 502, false, "vscode", 0, 8, 8),
-        rollup(Some(key1), Some(user1), Some(group1), Some(dep1), 200, false, "vscode", 0, 1, 0),
-        rollup(Some(key2), Some(user3), Some(group2), Some(dep2), 200, false, "curl", 3, 2, 0),
+        rollup(
+            Some(key1),
+            Some(user1),
+            Some(group1),
+            Some(dep1),
+            200,
+            true,
+            "curl",
+            0,
+            10,
+            0,
+        ),
+        rollup(
+            Some(key1),
+            Some(user1),
+            Some(group1),
+            Some(dep1),
+            200,
+            false,
+            "curl",
+            0,
+            30,
+            0,
+        ),
+        rollup(
+            Some(key1),
+            Some(user1),
+            Some(group1),
+            Some(dep1),
+            500,
+            false,
+            "curl",
+            0,
+            5,
+            5,
+        ),
+        rollup(
+            Some(key2),
+            Some(user2),
+            Some(group2),
+            Some(dep2),
+            502,
+            false,
+            "vscode",
+            0,
+            8,
+            8,
+        ),
+        rollup(
+            Some(key1),
+            Some(user1),
+            Some(group1),
+            Some(dep1),
+            200,
+            false,
+            "vscode",
+            0,
+            1,
+            0,
+        ),
+        rollup(
+            Some(key2),
+            Some(user3),
+            Some(group2),
+            Some(dep2),
+            200,
+            false,
+            "curl",
+            3,
+            2,
+            0,
+        ),
     ] {
         rollup_detail(&rig, r).await;
     }
-    // Twenty-seven more keys that failed once each: the ranking keeps 25.
+    // Twenty-seven more callers that failed once each: every ranking keeps 25.
     sqlx::query!(
-        r#"INSERT INTO request_rollups (day, org_id, team_id, key_id, route_family, http_status, requests, errors)
-           SELECT current_date, $1, $2, gen_random_uuid(), 'chat', 500, 1, 1 FROM generate_series(1, 27)"#,
+        r#"INSERT INTO request_rollups (day, org_id, team_id, key_id, user_id, served_group_id, deployment_id,
+                                        route_family, http_status, requests, errors)
+           SELECT current_date, $1, $2, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),
+                  'chat', 500, 1, 1
+             FROM generate_series(1, 27)"#,
         to_uuid(base.org.ulid()),
         to_uuid(base.team.ulid())
     )
@@ -1375,6 +1447,11 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
     assert_eq!(errors["top_deployments"][0]["id"], dep2.to_string());
     assert_eq!(errors["top_teams"][0]["id"], base.team.to_string());
     assert_eq!(errors["top_teams"][0]["errors"], 8 + 5 + 27);
+    assert_eq!(
+        errors["top_users"].as_array().unwrap().len(),
+        25,
+        "a ranking keeps 25 entries"
+    );
     let overview = get("overview").await;
     assert_eq!(
         total(&overview["requests"]),
@@ -1384,7 +1461,10 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
 
     let cache = get("cache").await;
     let rate = find(&cache, "model_group_id", &group1.to_string());
-    assert_eq!((rate["requests"].as_i64(), rate["cache_hits"].as_i64()), (Some(46), Some(10)));
+    assert_eq!(
+        (rate["requests"].as_i64(), rate["cache_hits"].as_i64()),
+        (Some(46), Some(10))
+    );
     let rate2 = find(&cache, "model_group_id", &group2.to_string());
     assert_eq!(rate2["cache_hits"], 0);
 
@@ -1392,16 +1472,28 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
     let activity = |kind: &str| find(&agents["activity"], "client_kind", kind).clone();
     let (curl, vscode) = (activity("curl"), activity("vscode"));
     assert_eq!(
-        (curl["dau"].as_i64(), curl["wau"].as_i64(), curl["mau"].as_i64()),
+        (
+            curl["dau"].as_i64(),
+            curl["wau"].as_i64(),
+            curl["mau"].as_i64()
+        ),
         (Some(1), Some(2), Some(2)),
         "user3 was active three days ago: in the week, not in the day"
     );
     assert_eq!(
-        (vscode["dau"].as_i64(), vscode["wau"].as_i64(), vscode["mau"].as_i64()),
+        (
+            vscode["dau"].as_i64(),
+            vscode["wau"].as_i64(),
+            vscode["mau"].as_i64()
+        ),
         (Some(2), Some(2), Some(2))
     );
     let users = agents["users"].as_array().unwrap();
-    assert_eq!(users[0]["user_id"], user1.to_string(), "the busiest user first");
+    assert_eq!(
+        users[0]["user_id"],
+        user1.to_string(),
+        "the busiest user first"
+    );
 
     let tools = get("tools").await;
     let search = tools["items"]
@@ -1411,7 +1503,11 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
         .find(|t| t["tool_name"] == "search")
         .unwrap();
     assert_eq!(
-        (search["calls"].as_i64(), search["errors"].as_i64(), search["duration_ms_sum"].as_i64()),
+        (
+            search["calls"].as_i64(),
+            search["errors"].as_i64(),
+            search["duration_ms_sum"].as_i64()
+        ),
         (Some(9), Some(2), Some(900))
     );
     assert_eq!(tools["items"][0]["tool_name"], "search", "most calls first");
@@ -1429,25 +1525,42 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| (r["decision"].as_str().unwrap(), r["count"].as_i64().unwrap()))
+        .map(|r| {
+            (
+                r["decision"].as_str().unwrap(),
+                r["count"].as_i64().unwrap(),
+            )
+        })
         .collect();
-    assert_eq!(decisions, [("allow", 7), ("block", 3)], "one guardrail, most decisions first");
+    assert_eq!(
+        decisions,
+        [("allow", 7), ("block", 3)],
+        "one guardrail, most decisions first"
+    );
 
     let leaky_report = get("prompt-caching/leaky-keys").await;
     let keys = leaky_report["items"].as_array().unwrap();
-    assert_eq!(keys.len(), 1, "only the key that never read the cache is listed");
+    assert_eq!(
+        keys.len(),
+        1,
+        "only the key that never read the cache is listed"
+    );
     assert_eq!(keys[0]["key_id"], leaky.to_string());
     assert_eq!(keys[0]["cache_write_tokens"], 42);
     assert_eq!(keys[0]["requests"], 2);
 
-    // A team administrator of another team's organization reads none of it.
-    let (_, outsider) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    // An organization administrator reads the tools of its own organization.
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
     let own = body_json(
-        outsider
+        org_admin
             .get(&format!("/admin/v1/analytics/tools?{q}"))
             .send(&rig.app)
             .await,
     )
     .await;
-    assert_eq!(own["items"].as_array().unwrap().len(), 2, "an org admin reads its organization's tools");
+    assert_eq!(
+        own["items"].as_array().unwrap().len(),
+        2,
+        "an org admin reads its organization's tools"
+    );
 }
