@@ -519,38 +519,25 @@ def test_legacy_thinking_left_untouched_on_non_adaptive_model():
 
 
 @pytest.mark.parametrize(
-    "model, drop_params, expected",
+    "model, expected",
     [
-        ("claude-fable-5", True, None),
-        ("claude-opus-5-5", True, None),
-        ("claude-sonnet-5-5", False, {"type": "between_tools"}),
-        ("claude-opus-5", False, {"type": "disabled"}),
-        ("claude-sonnet-4-5", False, {"type": "disabled"}),
+        ("claude-fable-5", None),
+        ("claude-opus-5-5", None),
+        ("claude-sonnet-5-5", {"type": "between_tools"}),
+        ("claude-opus-5", {"type": "disabled"}),
+        ("claude-sonnet-4-5", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_maps_like_reasoning_effort_none_messages(local_model_cost_map, model, drop_params, expected):
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
+    local_model_cost_map, model, expected, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
     result = AnthropicMessagesConfig().transform_anthropic_messages_request(
         model=model,
         messages=[{"role": "user", "content": "Hello"}],
         anthropic_messages_optional_request_params={"max_tokens": 64, "thinking": {"type": "disabled"}},
-        litellm_params=GenericLiteLLMParams(drop_params=drop_params),
+        litellm_params=GenericLiteLLMParams(),
         headers={},
     )
 
     assert result.get("thinking") == expected
-
-
-@pytest.mark.parametrize("model", ["claude-fable-5", "claude-opus-5-5"])
-def test_disabled_thinking_on_always_thinking_model_requires_drop_params_messages(
-    local_model_cost_map, model, monkeypatch
-):
-    monkeypatch.setattr(litellm, "drop_params", False)
-
-    with pytest.raises(litellm.BadRequestError, match=r"does not support thinking\.type=disabled"):
-        AnthropicMessagesConfig().transform_anthropic_messages_request(
-            model=model,
-            messages=[{"role": "user", "content": "Hello"}],
-            anthropic_messages_optional_request_params={"max_tokens": 64, "thinking": {"type": "disabled"}},
-            litellm_params=GenericLiteLLMParams(),
-            headers={},
-        )

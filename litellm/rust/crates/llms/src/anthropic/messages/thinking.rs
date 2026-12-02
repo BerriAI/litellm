@@ -368,11 +368,22 @@ fn translate_reasoning_effort(
     })
 }
 
-fn drop_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
+fn map_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
     if !context.capabilities.thinking_always_on
         || !matches!(known_thinking(&request), Some(ThinkingConfig::Disabled(_)))
     {
         return request;
+    }
+    if context.capabilities.supports_between_tools_thinking {
+        return MessagesRequest {
+            params: MessagesOptionalParams {
+                thinking: Some(Recognized::Known(ThinkingConfig::BetweenTools(
+                    DisabledThinking::default(),
+                ))),
+                ..request.params
+            },
+            ..request
+        };
     }
     if context.warns_dropped_disabled_thinking {
         tracing::warn!(
@@ -621,7 +632,7 @@ pub fn translate_thinking(
     context: &ThinkingContext,
 ) -> Result<MessagesRequest, Error> {
     let request = translate_reasoning_effort(request, context)?;
-    let request = drop_disabled_thinking(request, context);
+    let request = map_disabled_thinking(request, context);
     let request = translate_legacy_thinking_for_adaptive_model(request, context)?;
     let request = translate_adaptive_effort_for_non_adaptive_model(request, context)?;
     Ok(drop_incompatible_temperature_for_thinking(request, context))
@@ -1129,6 +1140,11 @@ mod tests {
 
     #[rstest]
     #[case::omitted_on_always_on_model(fable_5_1(), serde_json::json!({"type": "disabled"}), None)]
+    #[case::between_tools_on_always_on_model_that_has_it(
+        MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"type": "disabled"}),
+        Some(serde_json::json!({"type": "between_tools"}))
+    )]
     #[case::kept_on_adaptive_model(opus_4_7(), serde_json::json!({"type": "disabled"}), Some(serde_json::json!({"type": "disabled"})))]
     #[case::kept_on_budget_model(haiku_4_5(), serde_json::json!({"type": "disabled"}), Some(serde_json::json!({"type": "disabled"})))]
     #[case::adaptive_kept_on_always_on_model(
@@ -1136,7 +1152,7 @@ mod tests {
         serde_json::json!({"type": "adaptive"}),
         Some(serde_json::json!({"type": "adaptive"}))
     )]
-    fn disabled_thinking_is_omitted_only_for_always_on_models(
+    fn disabled_thinking_maps_only_on_always_on_models(
         #[case] capabilities: MessagesModelCapabilities,
         #[case] thinking: Value,
         #[case] expected_thinking: Option<Value>,

@@ -7261,6 +7261,11 @@ def test_is_anthropic_usage_object_rejects_responses_api_usage():
 @pytest.mark.parametrize(
     "model, expected",
     [
+        ("claude-fable-5", None),
+        ("claude-fable-5-1", None),
+        ("claude-mythos-5", None),
+        ("claude-fable-6-1", None),
+        ("claude-opus-5-5", None),
         ("claude-sonnet-5-5", {"type": "between_tools"}),
         ("claude-sonnet-5-6", {"type": "between_tools"}),
         ("claude-opus-5", {"type": "disabled"}),
@@ -7269,7 +7274,10 @@ def test_is_anthropic_usage_object_rejects_responses_api_usage():
         ("claude-sonnet-4-5-20250929", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_becomes_between_tools_or_passes_through(local_model_cost_map, model, expected):
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_on_always_thinking_models(
+    local_model_cost_map, model, expected, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
     request = AnthropicConfig().transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
@@ -7278,30 +7286,7 @@ def test_disabled_thinking_becomes_between_tools_or_passes_through(local_model_c
         headers={},
     )
 
-    assert request["thinking"] == expected
-
-
-@pytest.mark.parametrize(
-    "model", ["claude-fable-5", "claude-fable-5-1", "claude-mythos-5", "claude-fable-6-1", "claude-opus-5-5"]
-)
-def test_disabled_thinking_on_always_thinking_model_is_dropped_only_under_drop_params(
-    local_model_cost_map, model, monkeypatch
-):
-    monkeypatch.setattr(litellm, "drop_params", False)
-    config = AnthropicConfig()
-
-    def transform(litellm_params: dict) -> dict:
-        return config.transform_request(
-            model=model,
-            messages=[{"role": "user", "content": "hi"}],
-            optional_params={"max_tokens": 64, "thinking": {"type": "disabled"}},
-            litellm_params=litellm_params,
-            headers={},
-        )
-
-    with pytest.raises(litellm.BadRequestError, match=r"does not support thinking\.type=disabled"):
-        transform({})
-    assert "thinking" not in transform({"drop_params": True})
+    assert request.get("thinking") == expected
 
 
 @pytest.mark.parametrize(

@@ -2835,7 +2835,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             model=model,
             optional_params=optional_params,
             custom_llm_provider=self._resolved_provider,
-            drop_params=drop_params,
         )
 
         # === Tool-name sanitization (single chokepoint) ===

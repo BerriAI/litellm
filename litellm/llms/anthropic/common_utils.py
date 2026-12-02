@@ -113,9 +113,9 @@ DROP_FORCED_TOOL_CHOICE_WARNING: Final = (
     "'any'/'tool' with a 400 because thinking is always on and a forced call would skip it."
 )
 DROP_DISABLED_THINKING_WARNING: Final = (
-    "Dropping `thinking={'type': 'disabled'}` for model=%s (drop_params=True): thinking is always on for this model "
-    "and cannot be disabled. The model will still think adaptively, its response can contain thinking blocks, and "
-    "those thinking tokens are billed as output tokens."
+    "Dropping `thinking={'type': 'disabled'}` for model=%s: thinking is always on for this model and cannot be "
+    "disabled (the alternative is a provider 400). The model will still think adaptively, its response can contain "
+    "thinking blocks, and those thinking tokens are billed as output tokens."
 )
 DROP_SERVER_SIDE_FALLBACK_BETA_WARNING: Final = (
     "Dropping the %s beta for model=%s (drop_params=True): neither its model_info nor the model cost map lists "
@@ -1377,18 +1377,14 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in _maybe_drop_speed_param
         custom_llm_provider: str,
-        drop_params: bool,
     ) -> None:
         thinking: Final = optional_params.get("thinking")
         if not isinstance(thinking, dict) or thinking.get("type") != "disabled":
             return
         if not AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
             return
-        replacement: Final = AnthropicModelInfo.always_on_thinking_off_param(
-            model, custom_llm_provider, "thinking.type=disabled", drop_params, custom_llm_provider
-        )
-        if replacement is not None:
-            optional_params["thinking"] = replacement  # rebind-ok: in-place out-param, like the pop below
+        if AnthropicModelInfo.supports_model_capability(model, "supports_between_tools_thinking", custom_llm_provider):
+            optional_params["thinking"] = AnthropicThinkingParam(type="between_tools")  # rebind-ok: in-place out-param
             return
         litellm.verbose_logger.warning(DROP_DISABLED_THINKING_WARNING, model)
         optional_params.pop("thinking", None)
@@ -1528,7 +1524,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         container: Final = optional_params.get("container")
         if container and isinstance(container, dict):
             skills: Final = container.get("skills")
-            if skills and isinstance(skills, list) and len(skills) > 0:
+            if skills and isinstance(skills, list):
                 return True
         return False
 
