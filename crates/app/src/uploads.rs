@@ -134,8 +134,8 @@ impl UploadRoute {
             ),
             UploadRoute::Ocr | UploadRoute::RagIngest => (&["model", "purpose"], &["file"]),
             UploadRoute::Videos => (
-                &["model", "prompt", "seconds", "size"],
-                &["input_reference"],
+                &["model", "prompt", "seconds", "size", "name"],
+                &["input_reference", "video"],
             ),
             UploadRoute::ContainerFiles => (&["purpose"], &["file"]),
             UploadRoute::VectorStoreFiles => (&["purpose", "chunking_strategy"], &["file"]),
@@ -677,6 +677,10 @@ impl FileCheck {
 
     pub fn extension(&self) -> &'static str {
         self.rule.ext
+    }
+
+    pub fn kind(&self) -> FileKind {
+        self.rule.kind
     }
 
     /// Whether the first bytes of the file are what its extension says.

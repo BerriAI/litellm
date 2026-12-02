@@ -259,6 +259,8 @@ const FAMILIES: &[Family] = &[
             ("GET", ""),
             ("POST", "/edits"),
             ("POST", "/extensions"),
+            ("POST", "/characters"),
+            ("GET", "/characters/{id}"),
             ("GET", "/{id}"),
             ("DELETE", "/{id}"),
             ("GET", "/{id}/content"),
