@@ -92,6 +92,7 @@ zip = { version = "=9.7.3", default-features = false, features = ["deflate"] }
 pdf-extract = "=0.12.1"
 minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "macros", "fuel", "serde", "unstable_machinery"] }
 toml = "0.8"
+toml_edit = "0.22"
 phf = { version = "0.13", features = ["macros"] }
 globset = "0.4"
 rstest = "0.26.1"

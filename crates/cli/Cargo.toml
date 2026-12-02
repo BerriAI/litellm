@@ -1,0 +1,37 @@
+[package]
+name = "litellm-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The litellm command line: login, keys, models, agent integration"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "litellm"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-client.workspace = true
+litellm-util.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["io-util", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+url.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+futures-util.workspace = true
+http.workspace = true
+ulid.workspace = true
+thiserror.workspace = true

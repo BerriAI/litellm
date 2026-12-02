@@ -1,5 +1,5 @@
 mod data_plane;
-mod fixture;
+pub(crate) mod fixture;
 mod pipeline;
 mod sdk_replacement;
 mod tls;
