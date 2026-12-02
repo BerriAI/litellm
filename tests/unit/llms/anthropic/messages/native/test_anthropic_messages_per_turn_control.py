@@ -207,8 +207,8 @@ _EFFORT_ONLY_SYSTEM_TURN = {"role": "system", "content": [], "output_config": {"
     ],
 )
 def test_anthropic_sends_message_output_config_only_to_a_model_with_per_turn_effort(
-    model, litellm_params, sent_system, monkeypatch
-):
+    model: str, litellm_params: dict[str, object], sent_system: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Anthropic takes per-turn-control-2026-07-01 on Sonnet 5 and still answers 400 "output_config.effort
     requires a model that supports per-turn effort" (live /v1/messages calls, 2026-12-02)."""
     import litellm
