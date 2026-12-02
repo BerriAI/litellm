@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -10,8 +11,8 @@ from litellm.llms.openrouter.image_generation import get_openrouter_image_genera
 from litellm.llms.openrouter.image_generation.images_api_transformation import OpenRouterImagesAPIGenerationConfig
 from litellm.types.utils import ImageResponse
 
-IMAGES_API_ONLY_MODEL = "openai/gpt-image-2.6-sunburst"
-CHAT_MODEL = "google/gemini-2.5-flash-image"
+IMAGES_API_ONLY_MODEL: Final = "openai/gpt-image-2.6-sunburst"
+CHAT_MODEL: Final = "google/gemini-2.5-flash-image"
 
 
 def _url(model: str, api_base: str | None) -> str:
@@ -38,7 +39,9 @@ def _url(model: str, api_base: str | None) -> str:
         (CHAT_MODEL, "https://proxy.example/api/v1", "https://proxy.example/api/v1/chat/completions"),
     ],
 )
-def test_images_api_only_models_are_sent_to_images_and_the_rest_stay_on_chat(model, api_base, expected, monkeypatch):
+def test_images_api_only_models_are_sent_to_images_and_the_rest_stay_on_chat(
+    model: str, api_base: str | None, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
 
     assert _url(model, api_base) == expected
@@ -54,9 +57,11 @@ def test_images_api_only_models_are_sent_to_images_and_the_rest_stay_on_chat(mod
         (IMAGES_API_ONLY_MODEL, [], "https://openrouter.ai/api/v1/images"),
     ],
 )
-def test_cost_map_supported_endpoints_decide_the_route_before_the_name_list(model, endpoints, expected, monkeypatch):
+def test_cost_map_supported_endpoints_decide_the_route_before_the_name_list(
+    model: str, endpoints: list[str] | None, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
-    entry = {"litellm_provider": "openrouter", "mode": "image_generation"}
+    entry: Final = {"litellm_provider": "openrouter", "mode": "image_generation"}
     monkeypatch.setattr(
         litellm,
         "model_cost",
@@ -67,8 +72,8 @@ def test_cost_map_supported_endpoints_decide_the_route_before_the_name_list(mode
     assert _url(f"openrouter/{model}", None) == expected
 
 
-def test_chat_model_request_keeps_the_chat_completions_body():
-    body = get_openrouter_image_generation_config(CHAT_MODEL).transform_image_generation_request(
+def test_chat_model_request_keeps_the_chat_completions_body() -> None:
+    body: Final = get_openrouter_image_generation_config(CHAT_MODEL).transform_image_generation_request(
         model=CHAT_MODEL, prompt="A cabin", optional_params={}, litellm_params={}, headers={}
     )
 
@@ -95,13 +100,15 @@ def test_chat_model_request_keeps_the_chat_completions_body():
         ({"n": 1, "seed": 7}, True, {"n": 1}),
     ],
 )
-def test_openai_params_become_images_api_fields_in_the_request_body(non_default_params, drop_params, expected):
-    config = get_openrouter_image_generation_config(IMAGES_API_ONLY_MODEL)
-    optional_params = config.map_openai_params(
+def test_openai_params_become_images_api_fields_in_the_request_body(
+    non_default_params: dict[str, object], drop_params: bool, expected: str
+) -> None:
+    config: Final = get_openrouter_image_generation_config(IMAGES_API_ONLY_MODEL)
+    optional_params: Final = config.map_openai_params(
         non_default_params=non_default_params, optional_params={}, model=IMAGES_API_ONLY_MODEL, drop_params=drop_params
     )
 
-    body = config.transform_image_generation_request(
+    body: Final = config.transform_image_generation_request(
         model=IMAGES_API_ONLY_MODEL, prompt="A cabin", optional_params=optional_params, litellm_params={}, headers={}
     )
 
@@ -121,8 +128,8 @@ def _transform(payload: object) -> ImageResponse:
     )
 
 
-def test_images_api_response_maps_images_usage_and_cost():
-    response = _transform(
+def test_images_api_response_maps_images_usage_and_cost() -> None:
+    response: Final = _transform(
         {
             "created": 1,
             "data": [{"b64_json": "aGVsbG8="}, {"url": "https://example.com/a.png", "b64_json": None}, {}],
@@ -145,14 +152,14 @@ def test_images_api_response_maps_images_usage_and_cost():
 
 
 @pytest.mark.parametrize("payload", [{}, {"data": []}, {"data": None}, {"data": [{"b64_json": "", "url": None}]}])
-def test_images_api_response_without_a_usable_image_has_no_images(payload):
+def test_images_api_response_without_a_usable_image_has_no_images(payload: object) -> None:
     assert _transform(payload).data == []
 
 
 @pytest.mark.parametrize(
     "payload", [["not", "an", "object"], {"data": 7}, {"data": ["not an object"]}, {"data": [{"b64_json": 7}]}]
 )
-def test_malformed_images_api_response_is_wrapped_without_echoing_the_payload(payload):
+def test_malformed_images_api_response_is_wrapped_without_echoing_the_payload(payload: object) -> None:
     with pytest.raises(OpenRouterException) as exc_info:
         _transform(payload)
 
@@ -161,7 +168,7 @@ def test_malformed_images_api_response_is_wrapped_without_echoing_the_payload(pa
     assert exc_info.value.status_code == 500
 
 
-def test_images_api_response_that_is_not_json_keeps_the_provider_status():
+def test_images_api_response_that_is_not_json_keeps_the_provider_status() -> None:
     with pytest.raises(OpenRouterException) as exc_info:
         OpenRouterImagesAPIGenerationConfig().transform_image_generation_response(
             model=IMAGES_API_ONLY_MODEL,

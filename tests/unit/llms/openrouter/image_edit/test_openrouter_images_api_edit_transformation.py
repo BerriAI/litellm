@@ -1,5 +1,6 @@
 import base64
 from io import BytesIO
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -10,11 +11,12 @@ import litellm
 from litellm.llms.openrouter.common_utils import OpenRouterException
 from litellm.llms.openrouter.image_edit import get_openrouter_image_edit_config
 from litellm.types.router import GenericLiteLLMParams
+from litellm.types.utils import ImageResponse
 
-IMAGES_API_ONLY_MODEL = "openai/gpt-image-2.6-flare"
-CHAT_MODEL = "google/gemini-2.5-flash-image"
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 20
-JPEG = b"\xff\xd8\xff" + b"\x01" * 20
+IMAGES_API_ONLY_MODEL: Final = "openai/gpt-image-2.6-flare"
+CHAT_MODEL: Final = "google/gemini-2.5-flash-image"
+PNG: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 20
+JPEG: Final = b"\xff\xd8\xff" + b"\x01" * 20
 
 
 def _data_url(mime: str, raw: bytes) -> str:
@@ -31,10 +33,12 @@ def _data_url(mime: str, raw: bytes) -> str:
         (CHAT_MODEL, None, "https://openrouter.ai/api/v1/chat/completions"),
     ],
 )
-def test_images_api_only_models_are_edited_on_images_and_the_rest_stay_on_chat(model, api_base, expected, monkeypatch):
+def test_images_api_only_models_are_edited_on_images_and_the_rest_stay_on_chat(
+    model: str, api_base: str | None, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
 
-    config = get_openrouter_image_edit_config(model)
+    config: Final = get_openrouter_image_edit_config(model)
 
     assert config.get_complete_url(model=model, api_base=api_base, litellm_params={}) == expected
 
@@ -47,8 +51,8 @@ def test_images_api_only_models_are_edited_on_images_and_the_rest_stay_on_chat(m
     ],
 )
 def test_cost_map_supported_endpoints_decide_the_edit_route_before_the_name_list(
-    model, endpoints, expected, monkeypatch
-):
+    model: str, endpoints: list[str] | None, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
     monkeypatch.setattr(
         litellm,
@@ -56,12 +60,12 @@ def test_cost_map_supported_endpoints_decide_the_edit_route_before_the_name_list
         {f"openrouter/{model}": {"litellm_provider": "openrouter", "supported_endpoints": endpoints}},
     )
 
-    config = get_openrouter_image_edit_config(model)
+    config: Final = get_openrouter_image_edit_config(model)
 
     assert config.get_complete_url(model=model, api_base=None, litellm_params={}) == expected
 
 
-def test_chat_model_edit_request_keeps_the_chat_completions_body():
+def test_chat_model_edit_request_keeps_the_chat_completions_body() -> None:
     body, _ = get_openrouter_image_edit_config(CHAT_MODEL).transform_image_edit_request(
         model=CHAT_MODEL,
         prompt="Make it blue",
@@ -98,9 +102,11 @@ def test_chat_model_edit_request_keeps_the_chat_completions_body():
         ),
     ],
 )
-def test_images_api_edit_request_sends_source_images_as_input_references(prompt, params, expected_options):
-    config = get_openrouter_image_edit_config(IMAGES_API_ONLY_MODEL)
-    optional_params = config.map_openai_params(
+def test_images_api_edit_request_sends_source_images_as_input_references(
+    prompt: str | None, params: dict[str, object], expected_options: dict[str, object]
+) -> None:
+    config: Final = get_openrouter_image_edit_config(IMAGES_API_ONLY_MODEL)
+    optional_params: Final = config.map_openai_params(
         image_edit_optional_params=params, model=IMAGES_API_ONLY_MODEL, drop_params=False
     )
 
@@ -124,7 +130,7 @@ def test_images_api_edit_request_sends_source_images_as_input_references(prompt,
     assert list(files) == []
 
 
-def test_images_api_edit_request_accepts_a_single_image():
+def test_images_api_edit_request_accepts_a_single_image() -> None:
     body, _ = get_openrouter_image_edit_config(IMAGES_API_ONLY_MODEL).transform_image_edit_request(
         model=IMAGES_API_ONLY_MODEL,
         prompt="Make it blue",
@@ -137,14 +143,14 @@ def test_images_api_edit_request_accepts_a_single_image():
     assert body["input_references"] == [{"type": "image_url", "image_url": {"url": _data_url("image/png", PNG)}}]
 
 
-def _transform(response: httpx.Response):
+def _transform(response: httpx.Response) -> ImageResponse:
     return get_openrouter_image_edit_config(IMAGES_API_ONLY_MODEL).transform_image_edit_response(
         model=IMAGES_API_ONLY_MODEL, raw_response=response, logging_obj=MagicMock()
     )
 
 
-def test_images_api_edit_response_maps_images_usage_and_cost():
-    response = _transform(
+def test_images_api_edit_response_maps_images_usage_and_cost() -> None:
+    response: Final = _transform(
         httpx.Response(
             200,
             json={
@@ -181,7 +187,9 @@ def test_images_api_edit_response_maps_images_usage_and_cost():
         (httpx.Response(200, json={"data": [{"b64_json": 7}]}), 500),
     ],
 )
-def test_unusable_images_api_edit_response_raises_an_openrouter_error(response, status_code):
+def test_unusable_images_api_edit_response_raises_an_openrouter_error(
+    response: httpx.Response, status_code: int
+) -> None:
     with pytest.raises(OpenRouterException) as exc_info:
         _transform(response)
 
