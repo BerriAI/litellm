@@ -1244,3 +1244,8 @@ Bridge flow (`/{s}/authorize`, `/callback`, `/{s}/token`) against a real upstrea
 ## 105. MCP draft OAuth relay (2026-12-01, not compiled, no network)
 
 The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` and the `/callback` hand-off) is covered against `FakeOAuthServer` and in-memory fakes only. Not run against a real authorization server with dynamic registration (Keycloak, Okta, Auth0, a real MCP server's own AS): which `error` codes real servers answer a refused RFC 7591 request with, whether they accept the gateway callback as the only redirect, whether they hand out `client_secret_expires_at` and registration management fields the gateway must ignore, and RFC 9728 resource documents whose `resource` differs from the server URL by a trailing slash or path. The admin console page that drives the relay (opens `authorization_url`, returns to `return_to`) is not part of this branch.
+
+## (number at merge) P6/P8 residuals (2026-12-02, not compiled, no network)
+
+- Azure Storage SharedKey (`azure_blob` with `account_name` and `account_key`) is checked against the documented signature strings and a recomputed HMAC only; no real storage account accepted a signed DFS create, append or flush call. The page gives no key for its example signature, so no end-to-end signature vector exists.
+- Trusted-header and authentication-webhook authentication on `/admin/v1` is covered with a context-reading fake authenticator; no real oauth2-proxy or webhook endpoint was used.
