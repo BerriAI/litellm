@@ -18,4 +18,4 @@ mod p5_token_live;
 mod p8_exit;
 mod record_plan;
 pub(crate) mod recorded;
-mod replay_all;
+pub(crate) mod replay_all;

@@ -26,7 +26,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 
 use crate::SupportError;
-use crate::faults::{Fault, FaultProxy};
+use crate::faults::{Fault, FaultProxy, Window};
 
 /// A sample may hold at most this many bytes (adr_010 §3).
 pub const MAX_SAMPLE_BYTES: u64 = 8 * 1024 * 1024;
@@ -307,17 +307,27 @@ impl ReplayUpstream {
         Self::start_inner(sample, None).await
     }
 
+    /// Serves `sample` behind a `FaultProxy` that injects `fault` into the connections of
+    /// `window` and passes the rest through.
+    pub async fn start_with_fault_in(
+        sample: &Sample,
+        fault: Fault,
+        window: Window,
+    ) -> Result<ReplayUpstream, SupportError> {
+        Self::start_inner(sample, Some((fault, window))).await
+    }
+
     /// Serves `sample` behind a `FaultProxy` injecting `fault`.
     pub async fn start_with_fault(
         sample: &Sample,
         fault: Fault,
     ) -> Result<ReplayUpstream, SupportError> {
-        Self::start_inner(sample, Some(fault)).await
+        Self::start_inner(sample, Some((fault, Window::ALL))).await
     }
 
     async fn start_inner(
         sample: &Sample,
-        fault: Option<Fault>,
+        fault: Option<(Fault, Window)>,
     ) -> Result<ReplayUpstream, SupportError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -341,8 +351,8 @@ impl ReplayUpstream {
             }
         });
         let (proxy, served): (Option<FaultProxy>, SocketAddr) = match fault {
-            Some(fault) => {
-                let proxy = FaultProxy::start(addr, fault).await?;
+            Some((fault, window)) => {
+                let proxy = FaultProxy::start_in(addr, fault, window).await?;
                 let proxy_addr = proxy.addr();
                 (Some(proxy), proxy_addr)
             }

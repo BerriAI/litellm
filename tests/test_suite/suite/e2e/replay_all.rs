@@ -17,11 +17,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_domain::cache::CachePolicy;
+use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_test_suite::faults::{Fault, Window};
 use litellm_test_suite::replay::{
     Observed, ObservedAttempt, ObservedError, ObservedSettlement, ReplayUpstream, Sample,
-    StreamEvent, compare,
+    SampleExchange, StreamEvent, compare,
 };
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture, TenantFixture};
 use litellm_test_suite::workspace_root;
@@ -32,7 +34,7 @@ use ulid::Ulid;
 use url::Url;
 use uuid::Uuid;
 
-use crate::server::p3_wiring::{post_request, send, test_key};
+use crate::server::p3_wiring::{Reply, post_request, send, test_key};
 use crate::server::{Fixture, STARTUP, is_step, set};
 
 const BATCHES_DIR: &str = "batches";
@@ -66,6 +68,21 @@ pub(crate) struct GroupConfig {
     /// The provider id stored on the deployment rows.
     pub(crate) provider: String,
     pub(crate) deployment: Vec<DeploymentConfig>,
+    /// The groups the gateway falls back to, by name, per failure class.
+    #[serde(default)]
+    pub(crate) fallbacks: FallbackConfig,
+}
+
+/// Fallback chains of a group: the names of groups defined in the same gateway file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FallbackConfig {
+    #[serde(default)]
+    pub(crate) generic: Vec<String>,
+    #[serde(default)]
+    pub(crate) context_window: Vec<String>,
+    #[serde(default)]
+    pub(crate) content_policy: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -167,7 +184,7 @@ fn enumerate(root: &Path) -> std::io::Result<Vec<SampleDir>> {
                     out.push(SampleDir {
                         id: format!("{cell}/{}", name(&sample)),
                         cell: cell.clone(),
-                        family: name(&family),
+                        family: client_family(&name(&provider), &name(&family)),
                         path: sample,
                     });
                 }
@@ -178,6 +195,29 @@ fn enumerate(root: &Path) -> std::io::Result<Vec<SampleDir>> {
 }
 
 // ---- the gateway replay ----
+
+/// The provider directory of the bridge samples: `bridges/<bridge>/<mode>/<sample>`, a request of
+/// the bridge's source protocol answered through its target protocol. The directory under it
+/// names the bridge, not a family.
+pub(crate) const BRIDGES_DIR: &str = "bridges";
+
+/// The family whose client path a sample is sent to: the family directory itself, or for a
+/// bridge sample the family of the bridge's source protocol. A bridge whose source protocol has
+/// no family here (generateContent, interactions, a2a) keeps its name, which has no client path,
+/// so its samples fail by name instead of being skipped.
+pub(crate) fn client_family(provider: &str, directory: &str) -> String {
+    if provider != BRIDGES_DIR {
+        return directory.to_owned();
+    }
+    match directory {
+        "b1" | "b2" => "chat",
+        "b3" | "b4" => "msg",
+        "b5" | "b6" => "resp",
+        "b7a" | "b7b" | "b7c" => "tc",
+        other => other,
+    }
+    .to_owned()
+}
 
 fn client_path(family: &str) -> Option<&'static str> {
     Some(match family {
@@ -195,7 +235,7 @@ fn text(value: &str) -> toml::Value {
 }
 
 /// Splits an SSE body into the events F9 compares.
-fn sse_events(body: &str) -> Vec<StreamEvent> {
+pub(crate) fn sse_events(body: &str) -> Vec<StreamEvent> {
     body.split("\n\n")
         .filter_map(|block| {
             let mut event = None;
@@ -293,21 +333,87 @@ fn error_of(body: Option<&Value>) -> Option<ObservedError> {
     })
 }
 
+/// How a gateway-level case runs a sample beyond the plain replay of its own exchange: the group
+/// it asks the gateway for, the faults between gateway and upstream, the exchanges the upstream
+/// serves besides the sample's own, and the requests the client sends. The recorded bytes are
+/// never altered: an exchange that is served twice is the same recorded exchange.
+#[derive(Default)]
+pub(crate) struct Scenario {
+    pub(crate) routing: RoutingPolicy,
+    pub(crate) cache: CachePolicy,
+    pub(crate) params: DeploymentParams,
+    /// A fault injected into the connections of the window to the upstream.
+    pub(crate) fault: Option<(Fault, Window)>,
+    /// How many times each recorded exchange of the sample is served; 0 is once.
+    pub(crate) serve_times: usize,
+    /// Exchanges of other samples the upstream serves too, after the sample's own.
+    pub(crate) also: Vec<SampleExchange>,
+    /// The bodies the client sends in turn; empty is the sample's own request once.
+    pub(crate) requests: Vec<Value>,
+    /// A recorded exchange the gateway never asked for is not a failure: the scenario fails the
+    /// request before the exchange is reached. A request with no recorded answer still is.
+    pub(crate) tolerate_unused: bool,
+}
+
+impl Scenario {
+    fn served(&self, sample: &Sample) -> Sample {
+        let times = self.serve_times.max(1);
+        let mut exchanges: Vec<SampleExchange> = Vec::new();
+        for _ in 0..times {
+            exchanges.extend(sample.exchanges.iter().cloned());
+        }
+        exchanges.extend(self.also.iter().cloned());
+        for (index, exchange) in exchanges.iter_mut().enumerate() {
+            exchange.record.attempt_index = u32::try_from(index).unwrap_or(u32::MAX);
+        }
+        Sample {
+            request: sample.request.clone(),
+            exchanges,
+            expect: sample.expect.clone(),
+        }
+    }
+}
+
+/// What a gateway-level run produced: the client's replies in order, the observation of the last
+/// one against the ledger, and the settlement basis of every ledger row.
+pub(crate) struct Replayed {
+    pub(crate) sample: Sample,
+    pub(crate) replies: Vec<Reply>,
+    pub(crate) observed: Observed,
+    pub(crate) bases: Vec<String>,
+}
+
 async fn replay_through_gateway(
     case: &str,
     sample: &Sample,
     family: &str,
     group: &GroupConfig,
-) -> Result<Observed, String> {
+    targets: &[GroupConfig],
+    scenario: &Scenario,
+) -> Result<Replayed, String> {
     let path =
         client_path(family).ok_or_else(|| format!("family `{family}` has no client path"))?;
-    let upstream = ReplayUpstream::start(sample)
-        .await
-        .map_err(|err| format!("replay upstream: {err}"))?;
-    let outcome = run_gateway(case, sample, path, group, &upstream.base_url).await;
+    let served = scenario.served(sample);
+    let upstream = match scenario.fault {
+        Some((fault, window)) => ReplayUpstream::start_with_fault_in(&served, fault, window).await,
+        None => ReplayUpstream::start(&served).await,
+    }
+    .map_err(|err| format!("replay upstream: {err}"))?;
+    let outcome = run_gateway(
+        case,
+        sample,
+        path,
+        group,
+        targets,
+        &upstream.base_url,
+        scenario,
+    )
+    .await;
     match &outcome {
         Ok(_) => {
-            if let Err(failure) = upstream.finish() {
+            if let Err(failure) = upstream.finish()
+                && !(scenario.tolerate_unused && failure.unmatched.is_empty())
+            {
                 return Err(format!("F2: {failure}"));
             }
         }
@@ -316,39 +422,29 @@ async fn replay_through_gateway(
     outcome
 }
 
-async fn run_gateway(
-    case: &str,
-    sample: &Sample,
-    path: &str,
+/// Creates `group` with its deployments and a grant to the organization.
+async fn create_group(
+    pool: &sqlx::PgPool,
+    (org, user): (Ulid, Ulid),
     group: &GroupConfig,
+    policy: &GroupPolicy,
     upstream_url: &str,
-) -> Result<Observed, String> {
-    let fx = Fixture::new(case);
-    let pool = fx.db.pool().await.map_err(|err| err.to_string())?;
-    let key = test_key();
-    let ids = TenantFixture::insert_org_team_key_with_secret(&pool, &key)
+    params: &DeploymentParams,
+    labels: &mut HashMap<Uuid, String>,
+) -> Result<litellm_domain::ids::ModelGroupId, String> {
+    let group_id = ModelFixture::group(pool, None, &group.name, ModelGroupKind::Exact, policy)
         .await
         .map_err(|err| err.to_string())?;
-    let group_id = ModelFixture::group(
-        &pool,
-        None,
-        &group.name,
-        ModelGroupKind::Exact,
-        &GroupPolicy::default(),
-    )
-    .await
-    .map_err(|err| err.to_string())?;
-    let mut labels: HashMap<Uuid, String> = HashMap::new();
     for deployment in &group.deployment {
         let base = Url::parse(&format!("{upstream_url}{}", deployment.base_path))
             .map_err(|err| err.to_string())?;
         let id = ModelFixture::deployment(
-            &pool,
+            pool,
             group_id,
             &group.provider,
             &Endpoint::Url { base_url: base },
             &deployment.model,
-            &DeploymentParams::default(),
+            params,
         )
         .await
         .map_err(|err| err.to_string())?;
@@ -358,12 +454,87 @@ async fn run_gateway(
         "INSERT INTO grants (id, model_group_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
         to_uuid(Ulid::new()),
         to_uuid(group_id.ulid()),
-        to_uuid(ids.org),
-        to_uuid(ids.user)
+        to_uuid(org),
+        to_uuid(user)
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .map_err(|err| err.to_string())?;
+    Ok(group_id)
+}
+
+async fn run_gateway(
+    case: &str,
+    sample: &Sample,
+    path: &str,
+    group: &GroupConfig,
+    targets: &[GroupConfig],
+    upstream_url: &str,
+    scenario: &Scenario,
+) -> Result<Replayed, String> {
+    let fx = Fixture::new(case);
+    let pool = fx.db.pool().await.map_err(|err| err.to_string())?;
+    let key = test_key();
+    let ids = TenantFixture::insert_org_team_key_with_secret(&pool, &key)
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut labels: HashMap<Uuid, String> = HashMap::new();
+    let mut fallbacks = litellm_domain::router::fallback::FallbackPolicy::default();
+    let mut chains = [
+        (&group.fallbacks.generic, &mut fallbacks.generic),
+        (
+            &group.fallbacks.context_window,
+            &mut fallbacks.context_window,
+        ),
+        (
+            &group.fallbacks.content_policy,
+            &mut fallbacks.content_policy,
+        ),
+    ];
+    let mut made: HashMap<&str, litellm_domain::ids::ModelGroupId> = HashMap::new();
+    for (names, ids_of_chain) in &mut chains {
+        for name in names.iter() {
+            let target = targets
+                .iter()
+                .find(|target| target.name == *name)
+                .ok_or_else(|| format!("fallback group `{name}` is not defined"))?;
+            let id = match made.get(name.as_str()) {
+                Some(id) => *id,
+                None => {
+                    let id = create_group(
+                        &pool,
+                        (ids.org, ids.user),
+                        target,
+                        &GroupPolicy::default(),
+                        upstream_url,
+                        &scenario.params,
+                        &mut labels,
+                    )
+                    .await?;
+                    made.insert(name.as_str(), id);
+                    id
+                }
+            };
+            ids_of_chain.push(id);
+        }
+    }
+    let mut routing = scenario.routing.clone();
+    routing.fallbacks = fallbacks;
+    let policy = GroupPolicy {
+        routing,
+        cache: scenario.cache,
+        ..GroupPolicy::default()
+    };
+    create_group(
+        &pool,
+        (ids.org, ids.user),
+        group,
+        &policy,
+        upstream_url,
+        &scenario.params,
+        &mut labels,
+    )
+    .await?;
     let mut config = fx.config();
     set(
         &mut config,
@@ -375,17 +546,34 @@ async fn run_gateway(
         .wait_for_log(|line| is_step(line, "ready"), STARTUP)
         .await
         .map_err(|err| err.to_string())?;
-    let body = sample.request.to_string();
-    let reply = send(server.port(), &post_request(path, Some(&key), &[], &body)).await;
-    let deadline = Instant::now() + SETTLE_WITHIN;
-    while open_operations(&pool).await > 0 {
-        if Instant::now() > deadline {
-            return Err("an operation stayed open after the settle window".to_owned());
+    let bodies: Vec<String> = if scenario.requests.is_empty() {
+        vec![sample.request.to_string()]
+    } else {
+        scenario.requests.iter().map(Value::to_string).collect()
+    };
+    let mut replies = Vec::new();
+    for body in &bodies {
+        replies.push(send(server.port(), &post_request(path, Some(&key), &[], body)).await);
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        while open_operations(&pool).await > 0 {
+            if Instant::now() > deadline {
+                return Err("an operation stayed open after the settle window".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let rows = ledger(&pool).await;
-    let streamed = sample.request.get("stream").and_then(Value::as_bool) == Some(true);
+    let last_request = bodies
+        .last()
+        .and_then(|b| serde_json::from_str::<Value>(b).ok());
+    let streamed = last_request
+        .as_ref()
+        .and_then(|r| r.get("stream"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let reply = replies
+        .last()
+        .ok_or_else(|| "the client sent nothing".to_owned())?;
     let parsed: Option<Value> = serde_json::from_str(&reply.body).ok();
     let mut observed = Observed {
         status: reply.status,
@@ -403,12 +591,13 @@ async fn run_gateway(
         observed.error = error_of(parsed.as_ref());
         observed.body = parsed;
     }
+    let served = scenario.served(sample);
     observed.attempts = rows
         .iter()
         .filter_map(|row| {
             let index = u32::try_from(row.attempt_index).ok()?;
             let label = labels.get(&row.deployment?)?.clone();
-            let status = sample
+            let status = served
                 .exchanges
                 .iter()
                 .find(|e| e.record.attempt_index == index)
@@ -441,42 +630,126 @@ async fn run_gateway(
             evidence: last.evidence.clone(),
         });
     }
-    Ok(observed)
+    let bases = rows.iter().filter_map(|row| row.basis.clone()).collect();
+    Ok(Replayed {
+        sample: sample.clone(),
+        replies,
+        observed,
+        bases,
+    })
 }
 
-async fn replay_sample(root: &Path, shared: Option<&GatewayFile>, dir: &SampleDir) -> Vec<String> {
-    let sample = match Sample::load(&dir.path) {
-        Ok(sample) => sample,
-        Err(err) => return vec![format!("sample does not load: {err}")],
-    };
-    let own = match load_gateway(&dir.path.join(GATEWAY_FILE)) {
-        Ok(own) => own,
-        Err(err) => return vec![err],
-    };
+/// The sample of `dir` and the group the gateway is configured with for it.
+fn prepare(
+    root: &Path,
+    shared: Option<&GatewayFile>,
+    dir: &SampleDir,
+) -> Result<(Sample, GroupConfig, Vec<GroupConfig>), String> {
+    let sample = Sample::load(&dir.path).map_err(|err| format!("sample does not load: {err}"))?;
+    let own = load_gateway(&dir.path.join(GATEWAY_FILE))?;
     let model = sample
         .request
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let group = match resolve_group(shared, own.as_ref(), model) {
-        Ok(group) => group,
-        Err(err) => return vec![err],
-    };
+    let group = resolve_group(shared, own.as_ref(), model)?;
     if group.deployment.iter().any(|d| d.api_key.is_some()) {
-        return vec![format!(
+        return Err(format!(
             "not replayed: group `{}` declares a credential and the gateway cannot decrypt a placeholder credential (root {})",
             group.name,
             root.display()
-        )];
+        ));
     }
+    let mut targets: Vec<GroupConfig> = Vec::new();
+    let chains = [
+        &group.fallbacks.generic,
+        &group.fallbacks.context_window,
+        &group.fallbacks.content_policy,
+    ];
+    for name in chains.into_iter().flatten() {
+        if !targets.iter().any(|target| target.name == *name) {
+            targets.push(resolve_group(shared, own.as_ref(), name)?);
+        }
+    }
+    Ok((sample, group, targets))
+}
+
+async fn replay_sample(root: &Path, shared: Option<&GatewayFile>, dir: &SampleDir) -> Vec<String> {
+    let (sample, group, targets) = match prepare(root, shared, dir) {
+        Ok(prepared) => prepared,
+        Err(err) => return vec![err],
+    };
     let case = format!("replay_{}", dir.id.replace('/', "_"));
-    match replay_through_gateway(&case, &sample, &dir.family, &group).await {
-        Ok(observed) => compare(&sample.expect, &observed)
+    match replay_through_gateway(
+        &case,
+        &sample,
+        &dir.family,
+        &group,
+        &targets,
+        &Scenario::default(),
+    )
+    .await
+    {
+        Ok(replayed) => compare(&sample.expect, &replayed.observed)
             .into_iter()
             .map(|m| format!("{}: {}", m.field, m.detail))
             .collect(),
         Err(err) => vec![err],
     }
+}
+
+/// The sample directories of one recorded cell (`<provider>/<family>/<mode>`), sorted.
+pub(crate) fn cell_samples(cell: &str) -> Vec<PathBuf> {
+    subdirs(
+        &workspace_root()
+            .join("tests/test_suite/fixtures/replay")
+            .join(cell),
+    )
+    .unwrap_or_default()
+}
+
+/// Loads the sample at `dir` (a path from [`cell_samples`]) for a case to read or to pick.
+pub(crate) fn load_sample(dir: &Path) -> Result<Sample, String> {
+    Sample::load(dir).map_err(|err| format!("{}: {err}", dir.display()))
+}
+
+/// Runs the sample at `dir` through the gateway under `scenario`. The sample's own gateway
+/// configuration (or the shared one) names the group and its deployments.
+pub(crate) async fn replay_scenario(
+    test: &str,
+    dir: &Path,
+    scenario: &Scenario,
+) -> Result<Replayed, String> {
+    let root = workspace_root().join("tests/test_suite/fixtures/replay");
+    let shared = load_gateway(&root.join(GATEWAY_FILE))?;
+    let relative = dir.strip_prefix(&root).map_err(|err| err.to_string())?;
+    let parts: Vec<String> = relative
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let [provider, family, mode, id] = parts.as_slice() else {
+        return Err(format!("{} is not a sample directory", dir.display()));
+    };
+    let sample_dir = SampleDir {
+        id: format!("{provider}/{family}/{mode}/{id}"),
+        cell: format!("{provider}/{family}/{mode}"),
+        family: client_family(provider, family),
+        path: dir.to_path_buf(),
+    };
+    let (sample, group, targets) = prepare(&root, shared.as_ref(), &sample_dir)?;
+    let case = format!(
+        "{}_{}",
+        test.replace("::", "_"),
+        sample_dir.id.replace('/', "_")
+    );
+    replay_through_gateway(
+        &case,
+        &sample,
+        &sample_dir.family,
+        &group,
+        &targets,
+        scenario,
+    ).await
 }
 
 async fn run_over(root: &Path) -> Result<Vec<SampleResult>, String> {
@@ -607,4 +880,16 @@ async fn an_unreadable_shared_gateway_file_fails_the_whole_run_and_an_empty_root
     assert!(run_over(&root.join("missing")).await.unwrap().is_empty());
     std::fs::write(root.join(GATEWAY_FILE), "[[group]]\nbogus = 1\n").unwrap();
     assert!(run_over(&root).await.is_err());
+}
+
+#[test]
+fn a_group_names_its_fallback_groups_and_nothing_else() {
+    let text = "[[group]]\nname = \"m\"\nprovider = \"a\"\n[group.fallbacks]\ngeneric = [\"n\"]\ncontext_window = [\"n\"]\n[[group.deployment]]\nlabel = \"d\"\nmodel = \"x\"\n[[group]]\nname = \"n\"\nprovider = \"a\"\n[[group.deployment]]\nlabel = \"e\"\nmodel = \"y\"\n";
+    let parsed = parse_gateway(text).unwrap();
+    assert_eq!(parsed.group[0].fallbacks.generic, ["n"]);
+    assert_eq!(parsed.group[0].fallbacks.context_window, ["n"]);
+    assert!(parsed.group[0].fallbacks.content_policy.is_empty());
+    assert_eq!(parsed.group[1].fallbacks, FallbackConfig::default());
+    let unknown = text.replace("generic = [\"n\"]", "generic = [\"n\"]\nsurprise = 1");
+    assert!(parse_gateway(&unknown).is_err());
 }

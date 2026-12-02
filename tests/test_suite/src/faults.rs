@@ -30,6 +30,38 @@ pub enum Fault {
     Passthrough,
 }
 
+/// Which connections of a proxy, counted from 0 in the order they are accepted, get its fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    from: usize,
+    len: usize,
+}
+
+impl Window {
+    /// Every connection.
+    pub const ALL: Window = Window {
+        from: 0,
+        len: usize::MAX,
+    };
+
+    /// The first `len` connections.
+    pub fn first(len: usize) -> Window {
+        Window { from: 0, len }
+    }
+
+    /// The connection number `index` alone.
+    pub fn nth(index: usize) -> Window {
+        Window {
+            from: index,
+            len: 1,
+        }
+    }
+
+    fn holds(self, accepted: usize) -> bool {
+        accepted >= self.from && accepted - self.from < self.len
+    }
+}
+
 type Captured = Arc<Mutex<Vec<Bytes>>>;
 
 /// A running proxy; stops accepting when dropped.
@@ -43,13 +75,30 @@ pub struct FaultProxy {
 impl FaultProxy {
     /// Binds `127.0.0.1:0` and forwards every connection to `target` through `fault`.
     pub async fn start(target: SocketAddr, fault: Fault) -> Result<FaultProxy, SupportError> {
+        Self::start_in(target, fault, Window::ALL).await
+    }
+
+    /// [`FaultProxy::start`] for the connections of `window` only: the others pass through
+    /// untouched, which is how a retry meets a healthy upstream after a cut.
+    pub async fn start_in(
+        target: SocketAddr,
+        fault: Fault,
+        window: Window,
+    ) -> Result<FaultProxy, SupportError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let captured = Captured::default();
         let sink = Arc::clone(&captured);
         let task = tokio::spawn(async move {
+            let mut accepted = 0_usize;
             while let Ok((client, _)) = listener.accept().await {
                 let sink = Arc::clone(&sink);
+                let fault = if window.holds(accepted) {
+                    fault
+                } else {
+                    Fault::Passthrough
+                };
+                accepted = accepted.saturating_add(1);
                 tokio::spawn(async move {
                     if let Err(err) = serve(client, target, fault, sink).await {
                         eprintln!("fault proxy connection ended: {err}");
