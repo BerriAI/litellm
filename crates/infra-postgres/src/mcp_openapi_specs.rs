@@ -41,7 +41,7 @@ fn write_error(error: sqlx::Error) -> OpenApiSpecRepoError {
     }
 }
 
-async fn fetch(
+pub(crate) async fn fetch(
     conn: &mut PgConnection,
     id: McpOpenapiSpecId,
 ) -> Result<Option<StoredOpenApiSpec>, OpenApiSpecRepoError> {

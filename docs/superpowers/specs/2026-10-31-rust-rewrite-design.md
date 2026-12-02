@@ -2600,6 +2600,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - 工具生成：每个 operation 一个工具，名称取 `operationId` 规范化（旧 `sanitize_openapi_tool_name`），输入 schema 由 path/query/header 参数与 requestBody 合成，`$ref` 解析有深度上限。
 - 执行：`base_url` 取规格 `servers[0]` 或覆盖值，必须在 server 的 credential `allowed_origins` 内；path 参数值做路径段转义（拒绝 `..` 与 `/`，旧 `_sanitize_path_parameter_value`）；认证按 server 的 `UpstreamAuth` 变体注入；**跨 origin 重定向时剥离凭证**（旧 `_drop_credential_across_origin`），默认不跟随重定向。响应按 content-type 映射为 text 或 JSON 内容，HTTP 4xx/5xx 映射为 `isError`。
 - `/openapi-registry` 的内置清单（常见 API 的规格 URL 与 OAuth 元数据）作为编译期内嵌资源（`include_str!`），通过 `GET /admin/v1/mcp-catalog/openapi` 提供。
+- **实现期回写（P7 Task 29，E-P7T29-1）**：规格解析与工具生成是纯函数，放在 `domain::mcp::openapi`（管理预览与执行器共用的唯一实现，`infra_mcp::openapi` 重新导出 `OpenApiSpec`）。解析带节点预算（YAML 别名展开在预算耗尽处即停止，不先展开再计数）；`$ref` 环（递归 schema）收敛为 `{}`，非环的引用链超过深度上限（默认 16）则拒绝整份规格。工具名规范化为旧 `sanitize_openapi_tool_name`：非 `[a-zA-Z0-9_-]` 换 `_`、转小写、上限 128。凭证头由 `HeaderBuilder` 绑定到 server 自己的 `url` 的 origin：带凭证的 OpenAPI server 必须有 `url`（否则连接即 `Blocked`，规格的 `servers[0]` 不接收凭证）；`url` 缺省时无凭证调用才取规格 `servers[0]`。重定向默认不跟随，可配置跳数，跨 origin 的一跳不带凭证；header 参数不得覆盖凭证头或保留头。内置清单的唯一实现是 `app::mcp::embedded_catalog`（`mcp_servers.json`、`openapi_specs.json`），不另建 `openapi_registry.json` 副本。
 
 #### 8.10.15 管理面工作流
 
@@ -3016,6 +3017,8 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 **实现期回写（P1，D21 修订与 Task 18 裁定，正式记录见 `adr_014`）**：每个任务一把会话级 advisory lock，key 为 `sha256("litellm-job:" + name)` 前 8 字节按大端解释的 `i64`；同一实例的全部任务锁在一条直连会话上，该会话的 `application_name = litellm_jobs_<instance ulid 小写>`，**每实例唯一**（共用同一个名字时，按名终止连接会误杀其他实例的锁连接）。当选事务带 `lock_timeout`（等于选举间隔），避免被另一持有者的围栏事务无限期阻塞选举与关停；当选事务同时返回该任务的 `last_started_at`，使 `Every(d)` 任务的周期跨 leader 保持，发布与故障切换不会让每日、每小时任务立即重跑。分区预创建与清理随首个分区表 `spend_events` 移到 P2（D22）。
 
 **Fencing**：advisory lock 在直连会话上，而任务的业务事务走 pooler 连接，锁连接断开后旧 leader 可能仍在执行。因此每次当选时在 `job_runs` 中递增该任务的 `leader_epoch`，任务的每个业务事务都以 `WHERE leader_epoch = $mine` 条件校验（或在事务开头 `SELECT … FOR SHARE` 校验），epoch 不匹配即中止，杜绝新旧 leader 双写（分区 DROP、目录激活、rewrap、key 生命周期等）。
+
+**实现期回写（P7 Task 39，E-P7T39-1）**：MCP 四个任务（`mcp_health_check`、`mcp_discovery_retry`、`oauth_record_cleanup`、`openapi_spec_refresh`）`admin_only = false`，所有 role 参与选主；server 清单取配置快照（只含 `active`），写入经 `McpJobStore`，事务以 fence 开头。健康检查对按用户凭证或引用用户变量的 server 与 OpenAPI server 写 `unknown`，stdio 只问 runner，其余以 server 自己的凭证列工具（`ProbeTarget::Service`），只存分类。发现重试的退避状态在实例内存中（新 leader 对每个 server 多一次尝试），1、2、4 分钟起翻倍，上限 30 分钟，找到后不再重试，server 定义版本变化则重来。OAuth 清理：过期 grant（被未过期 grant 的 `replaced_by` 引用者除外）、无 grant 引用且 30 天未使用（从未使用以 `created_at` 计）的 `oauth_clients`、已过期且无 server 引用的 `mcp_oauth_clients`；上游 DCR client 的密封凭证行与 draft 残留不在此任务清理（draft 由 Redis TTL 自行过期）。规格刷新：只在内容摘要变化且仍可解析、生成工具时以版本号 CAS 替换，单份失败不阻断其余，任一份失败则本轮记为失败。
 
 | 任务 | 周期 | 说明 |
 |---|---|---|

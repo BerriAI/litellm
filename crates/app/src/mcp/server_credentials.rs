@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use litellm_domain::credential::CredentialPayload;
-use litellm_domain::ids::UserId;
+use litellm_domain::ids::{McpServerId, UserId};
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::server::{McpServerDef, UpstreamTransport};
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
@@ -228,6 +228,26 @@ impl<'a> Caller<'a> {
             headers: &principal.headers,
             consumed: &principal.consumed,
             digest: principal.digest(),
+        }
+    }
+
+    /// The gateway itself, for a server probed with no user: no inbound headers, no downstream
+    /// credential, no identity provider and no user, so only the server's own credential resolves.
+    fn service(
+        server: McpServerId,
+        headers: &'a HeaderMap,
+        consumed: &'a HashSet<HeaderName>,
+    ) -> Caller<'a> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"litellm-mcp-service-probe-v1");
+        hasher.update(server.to_string().as_bytes());
+        Caller {
+            user: None,
+            idp: None,
+            downstream: None,
+            headers,
+            consumed,
+            digest: hasher.finalize().into(),
         }
     }
 
@@ -783,6 +803,22 @@ where
             let headers = HeaderMap::new();
             let consumed = HashSet::new();
             let caller = Caller::administrator(admin, &headers, &consumed);
+            match self.access(&caller, server).await {
+                Ok(access) => Ok(access.credential),
+                Err(AccessIssue::AuthRequired) => Err(CredentialIssue::Missing),
+                Err(AccessIssue::Internal) => Err(CredentialIssue::Internal),
+            }
+        })
+    }
+
+    fn resolve_service<'a>(
+        &'a self,
+        server: &'a McpServerRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredential, CredentialIssue>> {
+        Box::pin(async move {
+            let headers = HeaderMap::new();
+            let consumed = HashSet::new();
+            let caller = Caller::service(server.id, &headers, &consumed);
             match self.access(&caller, server).await {
                 Ok(access) => Ok(access.credential),
                 Err(AccessIssue::AuthRequired) => Err(CredentialIssue::Missing),

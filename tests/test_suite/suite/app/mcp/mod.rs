@@ -7,6 +7,7 @@ mod credentials;
 pub(crate) mod draft_oauth;
 mod envelope_binding;
 pub(crate) mod features;
+mod jobs;
 mod round;
 mod server_credentials;
 mod settings;

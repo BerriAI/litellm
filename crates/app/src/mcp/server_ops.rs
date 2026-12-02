@@ -96,6 +96,9 @@ pub enum ProbeTarget<'a> {
         row: &'a McpServerRow,
         admin: UserId,
     },
+    /// A saved server under its own credential, for the health job: no administrator takes part,
+    /// so a server that needs a per-user credential cannot be probed this way.
+    Service(&'a McpServerRow),
 }
 
 /// Connects to an upstream and reads what it offers, for the tests, the health check and the pin.
@@ -123,6 +126,12 @@ pub trait ProbeCredentials: Send + Sync {
         &'a self,
         server: &'a McpServerRow,
         admin: UserId,
+    ) -> BoxFuture<'a, Result<ResolvedCredential, CredentialIssue>>;
+
+    /// The server's own credential, with no administrator.
+    fn resolve_service<'a>(
+        &'a self,
+        server: &'a McpServerRow,
     ) -> BoxFuture<'a, Result<ResolvedCredential, CredentialIssue>>;
 }
 
@@ -194,6 +203,14 @@ fn upstream_failure(error: &UpstreamError) -> ProbeFailure {
     }
 }
 
+/// What a probe reports when its credential cannot be resolved.
+fn issue_failure(issue: CredentialIssue) -> ProbeFailure {
+    match issue {
+        CredentialIssue::Missing => ProbeFailure::Class(HealthErrorClass::AuthRequired),
+        CredentialIssue::Internal => ProbeFailure::Class(HealthErrorClass::Internal),
+    }
+}
+
 /// The credential of an unsaved definition: the headers the client wrote and nothing else.
 fn client_credential(def: &McpServerDef) -> ResolvedCredential {
     let headers: BTreeMap<String, SecretValue> = def
@@ -210,28 +227,34 @@ fn client_credential(def: &McpServerDef) -> ResolvedCredential {
 
 impl<Cr: ProbeCredentials, R: SandboxRunner> ConnectorProbe<Cr, R> {
     async fn run(&self, target: ProbeTarget<'_>) -> Result<Vec<ToolDef>, ProbeFailure> {
-        let (def, credential) =
-            match target {
-                ProbeTarget::Unsaved(def) => (def, client_credential(def)),
-                ProbeTarget::Saved { row, admin } => {
-                    let credential = self.credentials.resolve(row, admin).await.map_err(
-                        |issue| match issue {
-                            CredentialIssue::Missing => {
-                                ProbeFailure::Class(HealthErrorClass::AuthRequired)
-                            }
-                            CredentialIssue::Internal => {
-                                ProbeFailure::Class(HealthErrorClass::Internal)
-                            }
-                        },
-                    )?;
-                    (&row.def, credential)
-                }
-            };
+        let (def, credential) = match target {
+            ProbeTarget::Unsaved(def) => (def, client_credential(def)),
+            ProbeTarget::Saved { row, admin } => {
+                let credential = self
+                    .credentials
+                    .resolve(row, admin)
+                    .await
+                    .map_err(issue_failure)?;
+                (&row.def, credential)
+            }
+            ProbeTarget::Service(row) => {
+                let credential = self
+                    .credentials
+                    .resolve_service(row)
+                    .await
+                    .map_err(issue_failure)?;
+                (&row.def, credential)
+            }
+        };
         let caller = match target {
             ProbeTarget::Unsaved(_) => CallerScope::default(),
             ProbeTarget::Saved { row, admin } => CallerScope {
                 org: row.def.owner_org,
                 user: Some(admin),
+                ..CallerScope::default()
+            },
+            ProbeTarget::Service(row) => CallerScope {
+                org: row.def.owner_org,
                 ..CallerScope::default()
             },
         };
@@ -581,7 +604,7 @@ impl<R, G, P, D, K, T> ServerOps<R, G, P, D, K, T> {
 
 /// A server that uses a credential of the calling user (or the caller's own) cannot be checked
 /// with one of its own.
-fn takes_user_credential(row: &McpServerRow) -> bool {
+pub(crate) fn takes_user_credential(row: &McpServerRow) -> bool {
     matches!(
         row.def.auth,
         UpstreamAuth::Byok { .. }
@@ -1095,5 +1118,18 @@ where
             .await
             .map_err(|_| ServerAdminError::Unavailable)?;
         Ok(created)
+    }
+}
+
+impl<P: ServerProbe + ?Sized> ServerProbe for Arc<P> {
+    fn list_tools<'a>(
+        &'a self,
+        target: ProbeTarget<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ToolDef>, ProbeFailure>> {
+        (**self).list_tools(target)
+    }
+
+    fn runner_reachable(&self) -> BoxFuture<'_, bool> {
+        (**self).runner_reachable()
     }
 }

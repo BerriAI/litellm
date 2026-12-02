@@ -157,17 +157,11 @@ impl<R: OpenApiSpecRepo, F: DocumentFetcher, G: IdGen> OpenApiSpecService<R, F, 
     }
 
     async fn download(&self, owner: Option<OrgId>, url: &Url) -> Result<String, OpenApiSpecError> {
-        let scope = owner.map_or(FetchScope::Platform, FetchScope::Org);
-        let document = self.fetcher.fetch(scope, url, self.max_bytes).await?;
-        String::from_utf8(document.data.to_vec()).map_err(|_| OpenApiSpecError::Invalid("encoding"))
+        download_document(&self.fetcher, owner, url, self.max_bytes).await
     }
 
     fn judged(&self, content: &str) -> Result<[u8; 32], OpenApiSpecError> {
-        if u64::try_from(content.len()).unwrap_or(u64::MAX) > self.max_bytes {
-            return Err(OpenApiSpecError::TooLarge);
-        }
-        tools_from_document(content)?;
-        Ok(Sha256::digest(content.as_bytes()).into())
+        judge_document(content, self.max_bytes)
     }
 }
 
@@ -280,4 +274,27 @@ pub fn tools_from_document(content: &str) -> Result<Vec<ToolDef>, OpenApiSpecErr
             SpecError::TooLarge => OpenApiSpecError::TooLarge,
             other => OpenApiSpecError::Invalid(other.reason()),
         })
+}
+
+/// The document at `url`, fetched under the destination policy of the owner's scope and read up
+/// to `max_bytes`. The only place a spec address is fetched from: creation, an explicit refresh
+/// and the refresh job.
+pub async fn download_document<F: DocumentFetcher>(
+    fetcher: &F,
+    owner: Option<OrgId>,
+    url: &Url,
+    max_bytes: u64,
+) -> Result<String, OpenApiSpecError> {
+    let scope = owner.map_or(FetchScope::Platform, FetchScope::Org);
+    let document = fetcher.fetch(scope, url, max_bytes).await?;
+    String::from_utf8(document.data.to_vec()).map_err(|_| OpenApiSpecError::Invalid("encoding"))
+}
+
+/// The digest of a document that fits `max_bytes`, parses and generates tools.
+pub fn judge_document(content: &str, max_bytes: u64) -> Result<[u8; 32], OpenApiSpecError> {
+    if u64::try_from(content.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(OpenApiSpecError::TooLarge);
+    }
+    tools_from_document(content)?;
+    Ok(Sha256::digest(content.as_bytes()).into())
 }
