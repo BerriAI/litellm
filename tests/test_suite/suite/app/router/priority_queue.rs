@@ -82,6 +82,9 @@ async fn request_enters_the_queue_only_when_the_candidate_set_is_empty() {
         drop(served);
 
         fx.cool(only, 60_000).await;
+        // The view caches a key's state for 1 s (design §8.3 cooldown, line 1740), so a cooldown written
+        // straight to the store after the first read becomes visible once that cache expires.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
         let started = Instant::now();
         let refused = wait(&fx, g, 300, None, false).await;
         assert!(
