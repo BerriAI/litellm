@@ -5,7 +5,7 @@ from typing import Final
 
 import httpx
 from integration._support.client import Gateway, eventually, object_value, string_value
-from integration._support.database import read_rows
+from integration._support.database import read_rows, write_rows
 from pydantic import JsonValue
 
 CONCURRENT_CREATES: Final = 8
@@ -309,3 +309,22 @@ def test_member_delete_takes_the_user_off_the_organization_teams_on_gateway_and_
                 assert served.status_code == 200, served.text
                 assert _observed(upstream) == [_observation(text)]
                 upstream.delete("/__observations").raise_for_status()
+
+
+def test_org_removal_clears_legacy_team_references(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        member: Final = scenario.org_member(organization, role="internal_user")
+        inside: Final = scenario.team(organization_id=organization)
+        outside: Final = scenario.team()
+        write_rows(
+            'UPDATE "LiteLLM_UserTable" SET teams = ARRAY[%s, %s] WHERE user_id = %s',
+            (inside, outside, member),
+        )
+
+        removed: Final = gateway.request(
+            "DELETE", "/organization/member_delete", {"organization_id": organization, "user_id": member}
+        )
+
+        assert removed.status_code == 200, removed.text
+        assert _user_teams(member) == [outside]

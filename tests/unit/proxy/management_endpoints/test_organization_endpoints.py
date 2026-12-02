@@ -1859,6 +1859,9 @@ class _UserRows:
         return [_Row(**row) for user_id, row in self.rows.items() if user_id in where["user_id"]["in"]]
 
     async def find_unique(self, where: Mapping[str, str]) -> _Row | None:
+        if "user_id" in where:
+            row: Final = self.rows.get(where["user_id"])
+            return _Row(**row) if row is not None else None
         return next((_Row(**row) for row in self.rows.values() if row["user_email"] == where["user_email"]), None)
 
     async def update(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, Sequence[str]]]) -> _Row:
@@ -1989,7 +1992,10 @@ async def test_organization_member_delete_removes_the_user_from_every_team_of_th
     lead: Final = {"user_id": "lead", "user_email": None, "role": "admin"}
     dev: Final = {"user_id": "dev", "user_email": None, "role": "admin"}
     org_team_key: Final = LiteLLM_VerificationToken(token="hash-org-team-key", user_id="dev", team_id="team-eng")
-    other_org_team_key: Final = LiteLLM_VerificationToken(token="hash-other-team-key", user_id="dev", team_id="team-ext")
+    stale_team_key: Final = LiteLLM_VerificationToken(token="hash-stale-team-key", user_id="dev", team_id="team-eng-2")
+    other_org_team_key: Final = LiteLLM_VerificationToken(
+        token="hash-other-team-key", user_id="dev", team_id="team-ext"
+    )
     personal_key: Final = LiteLLM_VerificationToken(token="hash-personal-key", user_id="dev", team_id=None)
     prisma: Final = _OrgMemberDeletePrisma(
         teams=(
@@ -1998,15 +2004,24 @@ async def test_organization_member_delete_removes_the_user_from_every_team_of_th
             {"team_id": "team-ext", "organization_id": "org-ext", "members_with_roles": [dev]},
         ),
         users=(
-            {"user_id": "dev", "user_email": "dev@example.com", "teams": ["team-eng", "team-ext"]},
+            {"user_id": "dev", "user_email": "dev@example.com", "teams": ["team-eng-2", "team-ext"]},
             {"user_id": "lead", "user_email": "lead@example.com", "teams": ["team-eng", "team-eng-2"]},
         ),
-        team_memberships=(("team-eng", "dev"), ("team-eng", "lead"), ("team-eng-2", "lead"), ("team-ext", "dev")),
-        keys=(org_team_key, other_org_team_key, personal_key),
+        team_memberships=(
+            ("team-eng", "dev"),
+            ("team-eng", "lead"),
+            ("team-eng-2", "lead"),
+            ("team-eng-2", "dev"),
+            ("team-ext", "dev"),
+        ),
+        keys=(org_team_key, stale_team_key, other_org_team_key, personal_key),
         org_memberships=(("dev", "org-eng"), ("lead", "org-eng"), ("dev", "org-ext")),
     )
     prisma.lag_replica_teams(
-        ({"team_id": "team-eng", "organization_id": "org-eng", "members_with_roles": [lead]},),
+        (
+            {"team_id": "team-eng", "organization_id": "org-eng", "members_with_roles": [lead]},
+            {"team_id": "team-eng-2", "organization_id": "org-eng", "members_with_roles": [lead]},
+        ),
     )
     cache: Final = UserApiKeyCache()
     for cache_key in (
@@ -2038,9 +2053,10 @@ async def test_organization_member_delete_removes_the_user_from_every_team_of_th
         ("team-ext", "dev"),
     }
     assert set(prisma.writer_db.litellm_verificationtoken.rows) == {other_org_team_key.token, personal_key.token}
-    assert [record["token"] for record in prisma.writer_db.litellm_deletedverificationtoken.records] == [
-        org_team_key.token
-    ]
+    assert {record["token"] for record in prisma.writer_db.litellm_deletedverificationtoken.records} == {
+        org_team_key.token,
+        stale_team_key.token,
+    }
     assert cache.get_cache(key=AuthObject.team("team-eng")) is None
     assert cache.get_cache(key=AuthObject.virtual_key(org_team_key.token)) is None
     assert cache.get_cache(key=AuthObject.team("team-ext")) == {"cached": True}

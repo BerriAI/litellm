@@ -1724,10 +1724,12 @@ async def _remove_user_from_organization_teams(
     organization_teams: Final = await TeamRepository(prisma_client, use_writer=True).find_by_organization_id(
         organization_id
     )
+    user: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(where={"user_id": user_id})
+    user_team_ids: Final = frozenset(user.teams if user is not None else ())
     member_team_ids: Final = tuple(
         team.team_id
         for team in organization_teams
-        if any(member.user_id == user_id for member in team.members_with_roles)
+        if team.team_id in user_team_ids or any(member.user_id == user_id for member in team.members_with_roles)
     )
     for team_id in member_team_ids:
         await _remove_user_from_team_unless_already_gone(team_id, user_id, user_api_key_dict)
