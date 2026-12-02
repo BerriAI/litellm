@@ -1,9 +1,10 @@
 import asyncio
 import contextlib
+import copy
 import inspect
 import json
 import socket
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, time, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Dict, Final, Literal, Optional
@@ -9279,8 +9280,10 @@ class TestTeamMemberAutoRouterWrites:
     @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
     @pytest.mark.parametrize("change_config", [False, True])
     async def test_team_admin_unrelated_updates_preserve_stored_environment_references(
-        self, endpoint: str, change_config: bool
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, change_config: bool
     ) -> None:
+        monkeypatch.setenv("SAVED_JEV_KEY", "synthetic-saved-jev-key")
+        monkeypatch.setenv("SAVED_JEV_BASE", "https://classifier.example")
         connection: Final = {"api_key": "os.environ/SAVED_JEV_KEY", "api_base": "os.environ/SAVED_JEV_BASE"}
         stored_config: Final = self._classifier_config(connection, True)
         row: Final = self._row().model_copy(update={"litellm_params": {
@@ -9625,6 +9628,273 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize(
+        "classifier,required",
+        [
+            ({}, "TYPESAFE_API_KEY is required"),
+            ({"api_key": "os.environ/UNSET_JEV_WRITE_KEY"}, "TYPESAFE_API_KEY is required"),
+            ({"provider": "laya", "model": "english"}, "laya requires api_base"),
+            ({"provider": "databricks", "model": "ai_decide"}, "Databricks requires api_key"),
+        ],
+    )
+    async def test_unloadable_classifier_connection_is_rejected_before_persistence_on_every_attempt(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        endpoint: str,
+        legacy: bool,
+        classifier: Mapping[str, object],
+        required: str,
+    ) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        unset: Final = (
+            "TYPESAFE_API_KEY",
+            "UNSET_JEV_WRITE_KEY",
+            "LAYA_API_BASE",
+            "DATABRICKS_API_BASE",
+            "DATABRICKS_API_KEY",
+        )
+        for name in unset:
+            monkeypatch.delenv(name, raising=False)
+        row: Final = self._row()
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        config: Final = self._classifier_config(classifier, legacy)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams(complexity_router_config=config),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        deployment: Final = Deployment(
+            model_name="keyless-classifier-router",
+            litellm_params=LiteLLM_Params(model="auto_router/complexity_router", complexity_router_config=config),
+            model_info=ModelInfo(id="keyless-classifier-router"),
+        )
+        operations: Final = {
+            "create": lambda: add_new_model(deployment, actor),
+            "patch": lambda: patch_model(row.model_id, request, actor),
+            "legacy": lambda: update_model(request, actor),
+        }
+        with self._environment(database, row):
+            for _ in range(2):
+                with pytest.raises(ProxyException) as denied:
+                    await operations[endpoint]()
+                assert denied.value.code == "400"
+                assert required in denied.value.message
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    @staticmethod
+    def _defaultless_config(**extra: str) -> Mapping[str, object]:
+        return {"tiers": {"COMPLEX": "allowed"}, "classifier_fallback": "default_model", **extra}
+
+    def _default_model_writes(
+        self,
+        row: LiteLLM_ProxyModelTable,
+        create_params: Mapping[str, object],
+        update_params: Mapping[str, object],
+    ) -> Mapping[str, Callable[[], Awaitable[object]]]:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(update_params),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        deployment: Final = Deployment(
+            model_name="defaulted-router",
+            litellm_params=LiteLLM_Params.model_validate({"model": "auto_router/complexity_router", **create_params}),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        return {
+            "create": lambda: add_new_model(deployment, actor),
+            "patch": lambda: patch_model(row.model_id, request, actor),
+            "legacy": lambda: update_model(request, actor),
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize(
+        "stored,create_default,update,required",
+        [
+            (
+                {"complexity_router_config": {"tiers": {"SIMPLE": "allowed"}, "default_model": "allowed"}},
+                None,
+                "config",
+                "complexity_router_default_model is required",
+            ),
+            (
+                {"complexity_router_default_model": "allowed"},
+                "",
+                "default",
+                "classifier_fallback='default_model' requires a default model",
+            ),
+        ],
+    )
+    async def test_complexity_router_without_a_resolvable_default_model_is_rejected_before_persistence(
+        self,
+        endpoint: str,
+        stored: Mapping[str, object],
+        create_default: str | None,
+        update: str,
+        required: str,
+    ) -> None:
+        original: Final = self._row()
+        row: Final = original.model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": self._defaultless_config(),
+                    **stored,
+                }
+            }
+        )
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        create_params: Final = {
+            "complexity_router_config": self._defaultless_config(),
+            "complexity_router_default_model": create_default,
+        }
+        update_params: Final = (
+            {"complexity_router_config": self._defaultless_config()}
+            if update == "config"
+            else {"complexity_router_default_model": ""}
+        )
+        operations: Final = self._default_model_writes(row, create_params, update_params)
+        with self._environment(database, row):
+            for _ in range(2):
+                with pytest.raises(ProxyException) as denied:
+                    await operations[endpoint]()
+                assert denied.value.code == "400"
+                assert required in denied.value.message
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    async def test_an_encrypted_empty_stored_default_model_is_judged_after_decryption(
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str
+    ) -> None:
+        monkeypatch.setenv("LITELLM_SALT_KEY", "default-model-test-salt")
+        original: Final = self._row()
+        row: Final = original.model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": self._defaultless_config(default_model="allowed"),
+                    "complexity_router_default_model": encrypt_value_helper(""),
+                }
+            }
+        )
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        operations: Final = self._default_model_writes(
+            row, {}, {"complexity_router_config": self._defaultless_config()}
+        )
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await operations[endpoint]()
+        assert denied.value.code == "400"
+        assert "classifier_fallback='default_model' requires a default model" in denied.value.message
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    def _row_with_deployment_default(self, config: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return self._row().model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": config,
+                    "complexity_router_default_model": "allowed",
+                }
+            }
+        )
+
+    @pytest.mark.asyncio
+    async def test_removing_the_only_default_model_is_rejected_before_persistence(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        row: Final = self._row_with_deployment_default(self._defaultless_config())
+        stored_params: Final = copy.deepcopy(row.litellm_params)
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        removal: Final = PatchModelRequest(litellm_params_to_remove=("complexity_router_default_model",))
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await patch_model(row.model_id, removal, actor)
+        assert denied.value.code == "400"
+        assert "complexity_router_default_model is required" in denied.value.message
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        assert row.litellm_params == stored_params
+
+    @pytest.mark.asyncio
+    async def test_removing_the_deployment_default_model_is_accepted_when_the_config_has_one(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        row: Final = self._row_with_deployment_default(self._defaultless_config(default_model="allowed"))
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        removal: Final = PatchModelRequest(litellm_params_to_remove=("complexity_router_default_model",))
+        with self._environment(database, row):
+            await patch_model(row.model_id, removal, actor)
+        written: Final = database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]
+        assert "complexity_router_default_model" not in json.loads(written["litellm_params"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize("default_source", ["deployment", "config"])
+    async def test_complexity_router_default_model_from_the_deployment_or_config_is_accepted(
+        self, endpoint: str, default_source: str
+    ) -> None:
+        original: Final = self._row()
+        row: Final = (
+            original
+            if default_source == "deployment"
+            else original.model_copy(
+                update={
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router",
+                        "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}},
+                    }
+                }
+            )
+        )
+        config: Final = (
+            self._defaultless_config()
+            if default_source == "deployment"
+            else self._defaultless_config(default_model="allowed")
+        )
+        database: Final = self._database(self._team(), row)
+        operations: Final = self._default_model_writes(
+            row,
+            {
+                "complexity_router_config": config,
+                "complexity_router_default_model": "allowed" if default_source == "deployment" else None,
+            },
+            {"complexity_router_config": config},
+        )
+        with (
+            self._environment(database, row),
+            patch(
+                "litellm.proxy.proxy_server.proxy_config.add_deployment",
+                new=AsyncMock(
+                    return_value=ReconcileOutcome(  # test-quality-ok: [TQ008] model reload I/O boundary
+                        still_desired=frozenset((row.model_id,)), live_after=frozenset((row.model_id,))
+                    )
+                ),
+            ),
+            patch(
+                "litellm.proxy.management_endpoints.model_management_endpoints.append_team_models", new=AsyncMock()
+            ),  # test-quality-ok: [TQ008] team allowlist persistence boundary
+        ):
+            await operations[endpoint]()
+        table: Final = database.db.litellm_proxymodeltable
+        written: Final = (table.create if endpoint == "create" else table.update).await_args.kwargs["data"]
+        assert json.loads(written["litellm_params"])["complexity_router_config"] == config
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint,change", [("patch", "config"), ("legacy", "strategy"), ("patch", "unrelated")])
     async def test_admin_router_changes_release_member_scope(self, endpoint: str, change: str) -> None:
         from litellm.proxy.management_endpoints.model_management_endpoints import patch_model, update_model
@@ -9658,8 +9928,9 @@ class TestTeamMemberAutoRouterWrites:
     @pytest.mark.parametrize("stored_legacy,supplied_legacy", [(True, True), (True, False), (False, True), (False, False)])
     @pytest.mark.parametrize("change", ["save", "rotate", "move", "move-without-key", "reset", "heuristic"])
     async def test_jev_dashboard_save_preserves_server_transport(
-        self, endpoint: str, change: str, stored_legacy: bool, supplied_legacy: bool
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, change: str, stored_legacy: bool, supplied_legacy: bool
     ) -> None:
+        monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-environment-jev-key")
         original: Final = self._row()
         transport: Final = {"api_key": "synthetic-original-jev-key", "api_base": "https://jev.example.com"}
         stored_config: Final = self._classifier_config(
@@ -9755,10 +10026,13 @@ class TestTeamMemberAutoRouterWrites:
         ],
     )
     async def test_decision_provider_changes_cannot_reuse_a_stored_key(
-        self, endpoint: str, stored_provider: str, stored_base: str | None,
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: str, stored_provider: str, stored_base: str | None,
         supplied: Mapping[str, object], expected_transport: Mapping[str, object],
         stored_legacy: bool, supplied_legacy: bool,
     ) -> None:
+        monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-environment-jev-key")
+        monkeypatch.setenv("LAYA_API_BASE", "https://laya-environment.test")
+        monkeypatch.setenv("BESPOKE_API_BASE", "https://bespoke-environment.test")
         original: Final = self._row()
         row: Final = original.model_copy(update={"litellm_params": {
             "model": "auto_router/complexity_router",

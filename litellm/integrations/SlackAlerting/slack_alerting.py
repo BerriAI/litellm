@@ -1403,13 +1403,11 @@ Model Info:
                 "html": email_html_content,
             }
 
-            await send_email(
+            return await send_email(
                 receiver_email=email_event["to"],
                 subject=email_event["subject"],
                 html=email_event["html"],
             )
-
-            return True
 
         except Exception as e:
             verbose_proxy_logger.error("Error sending email alert %s", str(e))
