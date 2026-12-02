@@ -10,16 +10,19 @@ A2A Protocol Format:
 - Output: JSON-RPC 2.0 with result containing message/artifact parts
 """
 
+import operator
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, Protocol, runtime_checkable
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
+    attribute_or_none,
     has_attributes,
     loads_json_object,
     require_attributes,
@@ -42,10 +45,6 @@ _UNSUPPORTED_RESPONSE: Final = object()
 
 class _ModelDumpable(Protocol):
     def model_dump(self) -> object: ...
-
-
-class _JsonRpcResponseModel(Protocol):
-    def model_copy(self, *, update: Mapping[str, object] | None = None) -> object: ...
 
 
 class _ResultLookup(Protocol):
@@ -168,16 +167,53 @@ def _streamed_text_parts(item: object) -> tuple[_StreamedTextPart, ...]:
     )
 
 
-def _streamed_groups(responses_so_far: Sequence[object]) -> tuple[tuple[_StreamedTextPart, ...], ...]:
-    streamed: Final = tuple(chain.from_iterable(_streamed_text_parts(item) for item in responses_so_far))
-    keys: Final = tuple(dict.fromkeys(streamed_part.part.stream_key for streamed_part in streamed))
-    return tuple(
-        tuple(streamed_part for streamed_part in streamed if streamed_part.part.stream_key == key) for key in keys
+@dataclass(frozen=True, slots=True)
+class _StreamedGroup:
+    parts: tuple[_StreamedTextPart, ...]
+    text: str
+
+
+_EMPTY_GROUP: Final = _StreamedGroup(parts=(), text="")
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedStream:
+    items: tuple[object, ...]
+    groups: Mapping[tuple[str, ...], _StreamedGroup]
+
+
+_UNPARSED_STREAM: Final = _ParsedStream(items=(), groups=MappingProxyType({}))
+
+
+def _extended_group(group: _StreamedGroup, new_parts: Sequence[_StreamedTextPart]) -> _StreamedGroup:
+    return _StreamedGroup(
+        parts=(*group.parts, *new_parts),
+        text=group.text + _joined_text(tuple(streamed_part.part for streamed_part in new_parts)),
     )
 
 
-def _streamed_group_text(group: Sequence[_StreamedTextPart]) -> str:
-    return _joined_text(tuple(streamed_part.part for streamed_part in group))
+def _extended_stream(parsed: _ParsedStream, responses_so_far: Sequence[object]) -> _ParsedStream:
+    still_prefix: Final = len(responses_so_far) >= len(parsed.items) and all(
+        map(operator.is_, parsed.items, responses_so_far)
+    )
+    known: Final = parsed if still_prefix else _UNPARSED_STREAM
+    new_items: Final = tuple(responses_so_far[len(known.items) :])
+    if not new_items:
+        return known
+    new_parts: Final = tuple(chain.from_iterable(_streamed_text_parts(item) for item in new_items))
+    keys: Final = tuple(dict.fromkeys((*known.groups, *(streamed_part.part.stream_key for streamed_part in new_parts))))
+    return _ParsedStream(
+        items=(*known.items, *new_items),
+        groups=MappingProxyType(
+            {
+                key: _extended_group(
+                    known.groups.get(key, _EMPTY_GROUP),
+                    tuple(streamed_part for streamed_part in new_parts if streamed_part.part.stream_key == key),
+                )
+                for key in keys
+            }
+        ),
+    )
 
 
 class A2AGuardrailHandler(BaseTranslation):
@@ -192,6 +228,14 @@ class A2AGuardrailHandler(BaseTranslation):
     - Input: params.message.parts[].text (kind == "text" in A2A 0.3, a kindless text part in 1.0)
     - Output: result.message.parts[].text or result.artifacts[].parts[].text
     """
+
+    def __init__(self) -> None:
+        self._parsed_stream: _ParsedStream = _UNPARSED_STREAM
+        self._reported_unapplied_rewrite = False
+
+    def _streamed_groups(self, responses_so_far: Sequence[object]) -> tuple[_StreamedGroup, ...]:
+        self._parsed_stream = _extended_stream(self._parsed_stream, responses_so_far)
+        return tuple(self._parsed_stream.groups.values())
 
     async def process_input_messages(
         self,
@@ -276,7 +320,8 @@ class A2AGuardrailHandler(BaseTranslation):
             return response
 
         response_dict: Final = require_attributes(payload, _ResultLookup, "get")
-        result: Final = response_dict.get("result", {})
+        live_result: Final = attribute_or_none(response, "result")
+        result: Final = live_result if isinstance(live_result, dict) else response_dict.get("result", {})
         if not result or not isinstance(result, dict):
             verbose_proxy_logger.debug("A2A: No result in response, skipping guardrail")
             return response
@@ -320,8 +365,6 @@ class A2AGuardrailHandler(BaseTranslation):
 
         verbose_proxy_logger.debug("A2A: Processed output response")
 
-        if has_attributes(response, _JsonRpcResponseModel, "result", "model_copy"):
-            return response.model_copy(update={"result": result})
         return response
 
     async def process_output_streaming_response(
@@ -332,10 +375,10 @@ class A2AGuardrailHandler(BaseTranslation):
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
         request_data: dict[str, object] | None = None,
     ) -> list[object]:
-        groups: Final = _streamed_groups(responses_so_far)
+        groups: Final = self._streamed_groups(responses_so_far)
         if not groups:
             return responses_so_far
-        group_texts: Final = tuple(_streamed_group_text(group) for group in groups)
+        group_texts: Final = tuple(group.text for group in groups)
 
         if request_data is None:
             request_data = {"responses_so_far": responses_so_far}
@@ -355,15 +398,32 @@ class A2AGuardrailHandler(BaseTranslation):
             logging_obj=litellm_logging_obj,
         )
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-        if len(guardrailed_texts) == len(groups):
-            for group, group_text, guardrailed_text in zip(groups, group_texts, guardrailed_texts):
-                if guardrailed_text != group_text and all(streamed_part.rewritable for streamed_part in group):
-                    _collapse_into_first_part(
-                        tuple((streamed_part.result, streamed_part.part) for streamed_part in group), guardrailed_text
-                    )
+        rewrites: Final = (
+            tuple(
+                (group, guardrailed_text)
+                for group, group_text, guardrailed_text in zip(groups, group_texts, guardrailed_texts)
+                if guardrailed_text != group_text
+            )
+            if len(guardrailed_texts) == len(groups)
+            else ()
+        )
+        applied: Final = tuple(
+            (group, text) for group, text in rewrites if all(streamed_part.rewritable for streamed_part in group.parts)
+        )
+        for group, text in applied:
+            _collapse_into_first_part(
+                tuple((streamed_part.result, streamed_part.part) for streamed_part in group.parts), text
+            )
+        if applied:
+            self._parsed_stream = _UNPARSED_STREAM
+        if len(applied) < len(rewrites) and not self._reported_unapplied_rewrite:
+            self._reported_unapplied_rewrite = True
+            verbose_proxy_logger.warning(
+                "A2A: guardrail %s changed the text of a streamed reply whose events cannot be rewritten, "
+                "so the client gets the original text. Use a blocking guardrail action on A2A streams.",
+                guardrail_to_apply.guardrail_name,
+            )
         return responses_so_far
 
     def get_streaming_scan_key(self, responses_so_far: Sequence[object]) -> StreamingScanKey | None:
-        return StreamingScanKey(
-            texts=tuple(_streamed_group_text(group) for group in _streamed_groups(responses_so_far))
-        )
+        return StreamingScanKey(texts=tuple(group.text for group in self._streamed_groups(responses_so_far)))

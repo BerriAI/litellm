@@ -96,6 +96,17 @@ class TestA2AGuardrailHandlerOutputResponse:
         assert processed.result == {**SSN_REPLY, "parts": [{"kind": "text", "text": "SSN [SSN]"}]}
         assert processed.hidden_params == {"response_cost": 0.25}
 
+    async def test_the_send_reply_the_success_log_holds_carries_the_guardrailed_text(self):
+        reply_held_for_logging: Final = LiteLLMSendMessageResponse(
+            id="req-1", result=json.loads(json.dumps(SSN_REPLY))
+        )
+
+        await A2AGuardrailHandler().process_output_response(
+            reply_held_for_logging, _MaskingGuardrail(guardrail_name="mask-ssn")
+        )
+
+        assert reply_held_for_logging.result == {**SSN_REPLY, "parts": [{"kind": "text", "text": "SSN [SSN]"}]}
+
     async def test_pydantic_response_text_reaches_the_guardrail(self):
         response: Final = LiteLLMSendMessageResponse(id="req-1", result=json.loads(json.dumps(SSN_REPLY)))
 

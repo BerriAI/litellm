@@ -1,4 +1,6 @@
 import asyncio
+import logging
+from collections import Counter
 
 import pytest
 from fastapi import HTTPException
@@ -492,6 +494,77 @@ async def test_a2a_stream_held_for_a_masking_guardrail_reaches_the_client_masked
         "",
         "",
     ]
+
+
+class _LivePhoneMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        return {"texts": [text.replace("555-0100", "[PHONE]") for text in inputs.get("texts", [])]}
+
+
+@pytest.mark.asyncio
+async def test_a2a_message_stream_warns_once_when_a_guardrail_change_cannot_reach_the_client(monkeypatch, caplog):
+    events = [_a2a_v03_sdk_stream_event(text) for text in ("Call 555-0100", " now", " please")]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        served = await _served_a2a_stream(
+            monkeypatch,
+            events,
+            guardrail=_LivePhoneMaskingGuardrail(guardrail_name="mask-phone", event_hook="post_call", default_on=True),
+        )
+
+    assert served == events
+    assert [record.getMessage() for record in caplog.records if "mask-phone" in record.getMessage()] == [
+        "A2A: guardrail mask-phone changed the text of a streamed reply whose events cannot be rewritten, "
+        "so the client gets the original text. Use a blocking guardrail action on A2A streams."
+    ]
+
+
+class _GuardrailServiceDown(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        raise HTTPException(status_code=503, detail={"error": "guardrail service unavailable"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "code"),
+    [
+        (_ZebraBlockingGuardrail(guardrail_name="zebra-code", event_hook="post_call", default_on=True), -32000),
+        (_GuardrailServiceDown(guardrail_name="down", event_hook="post_call", default_on=True), -32603),
+    ],
+    ids=["block", "guardrail-failure"],
+)
+async def test_a2a_stream_reports_a_block_as_a_refusal_and_a_failed_guardrail_as_an_internal_error(
+    monkeypatch, guardrail, code
+):
+    served = await _served_a2a_stream(
+        monkeypatch, [_a2a_v1_stream_event("the "), _a2a_v1_stream_event("zebra runs")], guardrail=guardrail
+    )
+
+    assert served[-1]["error"]["code"] == code
+
+
+class _DecodeCountingA2AEvent:
+    def __init__(self, text: str, decodes: Counter) -> None:
+        self.text = text
+        self.decodes = decodes
+
+    def model_dump(self) -> dict:
+        self.decodes[self.text] += 1
+        return _a2a_v1_stream_event(self.text)
+
+    def __deepcopy__(self, memo: dict) -> "_DecodeCountingA2AEvent":
+        return self
+
+
+@pytest.mark.asyncio
+async def test_a_guarded_a2a_stream_decodes_each_event_a_fixed_number_of_times_however_long_it_runs(monkeypatch):
+    decodes: Counter = Counter()
+    events = [_DecodeCountingA2AEvent(f"word{index} ", decodes) for index in range(200)]
+
+    served = await _served_a2a_stream(monkeypatch, events)
+
+    assert served == events
+    assert max(decodes.values()) <= 2
 
 
 @pytest.mark.asyncio

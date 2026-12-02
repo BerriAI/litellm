@@ -9,6 +9,7 @@ Unified Guardrail, leveraging LiteLLM's /applyGuardrail endpoint
 import asyncio
 import contextlib
 import copy
+import functools
 import json
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
@@ -240,7 +241,7 @@ def _a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) -
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {
-            "code": -32000,
+            "code": -32000 if exc.status_code < 500 else -32603,
             "message": detail.get("error", detail.get("message", str(exc.detail))),
             "data": {k: v for k, v in detail.items() if k not in ("error", "message")},
         },
@@ -1342,6 +1343,10 @@ class UnifiedLLMGuardrails(CustomLogger):
         # Each chunk is copied once, when a scan first covers it.
         scanned_responses: Final[list[object]] = []  # mutable-ok: grows with the scanned stream
 
+        @functools.cache
+        def stream_translation(stream_call_type: str) -> "BaseTranslation":
+            return mappings[CallTypes(stream_call_type)]()
+
         try:
             async for item in response:
                 responses_so_far.append(item)
@@ -1370,7 +1375,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                     return
 
                 # Typed, so the type checker knows what the split returns.
-                framing_translation: BaseTranslation = mappings[CallTypes(call_type)]()
+                framing_translation: BaseTranslation = stream_translation(call_type)
                 whole_frames, frame_tail = framing_translation.split_whole_stream_frames(frame_tail, item)
                 responses_so_far.pop()
                 if whole_frames is None:
@@ -1385,7 +1390,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 # moderation runs below.
                 if end_of_stream_only:
                     if not buffer_until_moderated:
-                        endpoint_translation = mappings[CallTypes(call_type)]()
+                        endpoint_translation = stream_translation(call_type)
                         stream_has_ended = hasattr(
                             endpoint_translation, "_check_streaming_has_ended"
                         ) and endpoint_translation._check_streaming_has_ended(responses_so_far)
@@ -1404,15 +1409,15 @@ class UnifiedLLMGuardrails(CustomLogger):
                     continue
 
                 if scan_in_background and (
-                    pending_end_of_stream_items or _ends_stream(mappings[CallTypes(call_type)](), item)
+                    pending_end_of_stream_items or _ends_stream(stream_translation(call_type), item)
                 ):
                     pending_end_of_stream_items.append(item)
                     continue
 
                 if holds_tool_calls and (
                     pending_end_of_stream_items
-                    or mappings[CallTypes(call_type)]().starts_client_tool_call(item)
-                    or _ends_stream(mappings[CallTypes(call_type)](), item)
+                    or stream_translation(call_type).starts_client_tool_call(item)
+                    or _ends_stream(stream_translation(call_type), item)
                 ):
                     pending_end_of_stream_items.append(item)
                     continue
@@ -1426,7 +1431,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 if buffer_until_moderated:
                     withheld_items.append(item)
                 if _remainder(chunk_counter, sampling_rate) == 0 and pending_scan is None:
-                    endpoint_translation = mappings[CallTypes(call_type)]()
+                    endpoint_translation = stream_translation(call_type)
                     scan_key = endpoint_translation.get_streaming_scan_key(responses_so_far)
                     if scan_key is not None:
                         tool_calls_in_flight = scan_key.tool_calls_in_flight
@@ -1552,7 +1557,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                     guardrail_to_apply.guardrail_name,
                 )
 
-                endpoint_translation = mappings[CallTypes(call_type)]()
+                endpoint_translation = stream_translation(call_type)
 
                 if pending_scan is not None:
                     await asyncio.wait((pending_scan,))
