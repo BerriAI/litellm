@@ -25,6 +25,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::future::BoxFuture;
 use litellm_domain::oauth::grant::{AUTH_CODE_TTL, MANUAL_CODE_TTL};
 use litellm_domain::oauth::redirect::RedirectPolicy;
 use litellm_ports::clock::SecretRng;
@@ -430,14 +431,44 @@ pub trait OAuthFlows: Send + Sync + 'static {
         async { Ok(None) }
     }
 
-    /// The public keys the gateway signs its tokens with, as a JWK Set.
-    fn jwks(&self) -> serde_json::Value;
+    /// The public keys the gateway signs its tokens with, as a JWK Set: its own token keys and the
+    /// keys of the `jwt_signer` servers it signs upstream tokens with (design §8.10.9).
+    fn jwks(&self) -> impl Future<Output = serde_json::Value> + Send;
 
     /// Ends every grant of `user`: the user was disabled, deleted or logged out.
     fn revoke_user_grants(
         &self,
         user: UserId,
     ) -> impl Future<Output = Result<u64, OAuthError>> + Send;
+}
+
+/// The public JWKs of the keys the gateway signs upstream MCP tokens with (design §8.10.9),
+/// published in the same JWK Set as the keys of its own tokens.
+pub trait UpstreamSigningKeys: Send + Sync {
+    fn keys(&self) -> BoxFuture<'_, Vec<serde_json::Value>>;
+}
+
+/// `base` (a JWK Set) followed by the `extra` keys. A key whose `kid` is already in the set, or is
+/// missing, is left out, so a signing server can never replace or shadow a key of the
+/// authorization server.
+pub fn merge_jwks(base: &serde_json::Value, extra: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut keys = base
+        .get("keys")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for key in extra {
+        let Some(kid) = key.get("kid").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let taken = keys
+            .iter()
+            .any(|have| have.get("kid").and_then(serde_json::Value::as_str) == Some(kid));
+        if !taken {
+            keys.push(key);
+        }
+    }
+    serde_json::json!({ "keys": keys })
 }
 
 /// The authorization server: its services behind [`OAuthFlows`].
@@ -455,6 +486,7 @@ pub struct OAuthServer<R, F, G, T, U, D, S> {
     fetcher: Arc<dyn DocumentFetcher>,
     jwks: serde_json::Value,
     drafts: Option<Arc<dyn DraftCallbacks>>,
+    upstream_keys: Option<Arc<dyn UpstreamSigningKeys>>,
 }
 
 impl<R, F, G, T, U, D, S> OAuthServer<R, F, G, T, U, D, S>
@@ -550,12 +582,19 @@ where
             fetcher,
             jwks,
             drafts: None,
+            upstream_keys: None,
         }
     }
 
     /// Serves the callbacks of the authorizations server drafts start.
     pub fn with_draft_callbacks(mut self, drafts: Arc<dyn DraftCallbacks>) -> Self {
         self.drafts = Some(drafts);
+        self
+    }
+
+    /// Publishes the public keys of the upstream signing servers in the JWK Set.
+    pub fn with_upstream_signing_keys(mut self, keys: Arc<dyn UpstreamSigningKeys>) -> Self {
+        self.upstream_keys = Some(keys);
         self
     }
 }
@@ -760,8 +799,11 @@ where
         self.bridge.refresh_token(client_id, refresh)
     }
 
-    fn jwks(&self) -> serde_json::Value {
-        self.jwks.clone()
+    async fn jwks(&self) -> serde_json::Value {
+        match &self.upstream_keys {
+            Some(source) => merge_jwks(&self.jwks, source.keys().await),
+            None => self.jwks.clone(),
+        }
     }
 
     async fn draft_callback(

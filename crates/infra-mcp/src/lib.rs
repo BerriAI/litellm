@@ -20,8 +20,8 @@ mod failure;
 mod sse_limit;
 
 pub use auth::{
-    AuthBuildError, BuiltAuth, HeaderBuilder, HeaderSpec, InboundHeaders, McpUpstreamHeaders,
-    McpUpstreamTokens, ResolvedSecret, SigV4Signer,
+    AuthBuildError, BuiltAuth, HeaderBuilder, HeaderSpec, InboundHeaders, JwtSigner,
+    McpUpstreamHeaders, McpUpstreamTokens, ResolvedSecret, SigV4Signer,
 };
 pub use connector::{ConnectorConfig, McpUpstreamConnector, credential_fingerprint};
 pub use events::{EventStoreFault, GatewayEventStore, SessionScope};
