@@ -127908,7 +127908,7 @@
         "source": "https://lyceum.technology/models/",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
-        "supports_reasoning": false,
+        "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": false
     },
@@ -127939,7 +127939,7 @@
         "source": "https://lyceum.technology/models/",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
-        "supports_reasoning": false,
+        "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_video_input": true,
         "supports_vision": true
@@ -128062,7 +128062,7 @@
         "source": "https://lyceum.technology/models/",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
-        "supports_reasoning": false,
+        "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_video_input": true,
         "supports_vision": true
