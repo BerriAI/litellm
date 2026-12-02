@@ -4,19 +4,25 @@
 //! needs a model is made for the caller, and a refusal of it is a `warnings` entry or an error,
 //! never an empty success.
 
+use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
-use http::StatusCode;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use futures_util::stream::{self, BoxStream};
+use http::{HeaderValue, StatusCode, header};
 use litellm_app::policy::templates::{
-    EnrichRequest, PolicyTemplateFlows, SuggestRequest, TemplateError,
+    EnrichEvent, EnrichRequest, Enriched, PolicyTemplateFlows, SuggestRequest, TemplateError,
 };
 use litellm_domain::platform::policy::templates::Template;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, json_body};
@@ -47,7 +53,7 @@ impl From<TemplateError> for AdminError {
     }
 }
 
-pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
+pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge, keepalive: Duration) -> Router
 where
     Au: AdminAuthority,
     S: PolicyTemplateFlows,
@@ -55,6 +61,14 @@ where
     Router::new()
         .route("/admin/v1/policy-templates", get(list::<Au, S>))
         .route("/admin/v1/policy-templates/enrich", post(enrich::<Au, S>))
+        .route(
+            "/admin/v1/policy-templates/enrich/stream",
+            post(
+                move |state: State<St<Au, S>>, caller: AdminCaller, req: Request| {
+                    enrich_stream(state, caller, req, keepalive)
+                },
+            ),
+        )
         .route("/admin/v1/policy-templates/suggest", post(suggest::<Au, S>))
         .route("/admin/v1/policy-templates/test", post(test::<Au, S>))
         .route("/admin/v1/policy-templates/{id}", get(read::<Au, S>))
@@ -83,7 +97,7 @@ async fn read<Au: AdminAuthority, S: PolicyTemplateFlows>(
     Path(id): Path<String>,
 ) -> Result<Response, AdminError> {
     let template = st.service.get(&caller.actor, &id)?;
-    Ok(ok(&shape(&template_view(template))))
+    Ok(ok(&shape(&template_view(&template))))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -100,6 +114,27 @@ pub(crate) struct EnrichBody {
     instruction: Option<String>,
 }
 
+impl From<EnrichBody> for EnrichRequest {
+    fn from(body: EnrichBody) -> EnrichRequest {
+        EnrichRequest {
+            template_id: body.template_id,
+            parameters: body.parameters,
+            model: body.model,
+            competitors: body.competitors,
+            instruction: body.instruction,
+        }
+    }
+}
+
+fn enrich_reply(enriched: Enriched) -> PolicyTemplateEnrichReply {
+    PolicyTemplateEnrichReply {
+        guardrail_definitions: enriched.definitions,
+        competitors: enriched.competitors,
+        competitor_variations: enriched.variations,
+        warnings: enriched.warnings,
+    }
+}
+
 async fn enrich<Au: AdminAuthority, S: PolicyTemplateFlows>(
     State(st): State<St<Au, S>>,
     caller: AdminCaller,
@@ -107,25 +142,69 @@ async fn enrich<Au: AdminAuthority, S: PolicyTemplateFlows>(
 ) -> Result<Response, AdminError> {
     let (parts, body) = req.into_parts();
     let body: EnrichBody = json_body(&parts.headers, body).await?;
-    let enriched = st
-        .service
-        .enrich(
-            &caller.actor,
-            EnrichRequest {
-                template_id: body.template_id,
-                parameters: body.parameters,
-                model: body.model,
-                competitors: body.competitors,
-                instruction: body.instruction,
-            },
-        )
-        .await?;
-    Ok(ok(&shape(&PolicyTemplateEnrichReply {
-        guardrail_definitions: enriched.definitions,
-        competitors: enriched.competitors,
-        competitor_variations: enriched.variations,
-        warnings: enriched.warnings,
-    })))
+    let enriched = st.service.enrich(&caller.actor, body.into()).await?;
+    Ok(ok(&shape(&enrich_reply(enriched))))
+}
+
+const PING: &[u8] = b": ping\n\n";
+
+/// One event of the enrichment stream. A failure is an `error` event, because the status line is
+/// sent before the model has been asked.
+fn event_frame(event: &EnrichEvent) -> Bytes {
+    let (name, data) = match event {
+        EnrichEvent::Status(status) => ("status", json!({"status": status})),
+        EnrichEvent::Competitor(name) => ("competitor", json!({"name": name})),
+        EnrichEvent::Done(enriched) => ("done", shape(&enrich_reply(enriched.clone()))),
+        EnrichEvent::Failed(error) => (
+            "error",
+            json!({"error": {
+                "code": AdminError::from(error.clone()).code(),
+                "message": error.to_string(),
+            }}),
+        ),
+    };
+    Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
+}
+
+/// The events of an enrichment as they happen, with a comment frame every `keepalive` while the
+/// model is being waited for. The stream ends when the enrichment has reported its outcome.
+fn event_stream(
+    events: tokio::sync::mpsc::UnboundedReceiver<EnrichEvent>,
+    keepalive: Duration,
+) -> BoxStream<'static, Result<Bytes, io::Error>> {
+    let ticks = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
+    stream::unfold((events, ticks), |(mut events, mut ticks)| async move {
+        tokio::select! {
+            event = events.recv() => event.map(|event| (Ok(event_frame(&event)), (events, ticks))),
+            _ = ticks.tick() => Some((Ok(Bytes::from_static(PING)), (events, ticks))),
+        }
+    })
+    .boxed()
+}
+
+async fn enrich_stream<Au: AdminAuthority, S: PolicyTemplateFlows>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    req: Request,
+    keepalive: Duration,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: EnrichBody = json_body(&parts.headers, body).await?;
+    let (events, received) = tokio::sync::mpsc::unbounded_channel();
+    let service = Arc::clone(&st.service);
+    let actor = caller.actor;
+    tokio::spawn(async move {
+        service.enrich_streamed(&actor, body.into(), events).await;
+    });
+    let mut response = Response::new(Body::from_stream(event_stream(received, keepalive)));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(response)
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
