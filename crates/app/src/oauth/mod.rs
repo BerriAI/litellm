@@ -579,7 +579,12 @@ where
                 .await
                 .map_err(AuthorizeFailure::Page)?;
             if let Some(server) = bridged {
-                let to = self.bridge.start(req, user, server).await?;
+                let team = self
+                    .authorize
+                    .named_team(user, req.team.as_deref())
+                    .await
+                    .map_err(AuthorizeFailure::Page)?;
+                let to = self.bridge.start(req, user, server, team).await?;
                 return Ok(AuthorizeStep::Upstream { to });
             }
         }

@@ -13,7 +13,7 @@ use litellm_app::oauth::envelope::UpstreamTokens;
 use litellm_app::oauth::grants::{GatewayAdmission, IssuedTokens, NewGrant};
 use litellm_app::oauth::registration::ClientRecord;
 use litellm_domain::authz::{AuthMethod, KeyScope};
-use litellm_domain::ids::{ApiKeyId, McpServerId, OAuthClientId, OAuthGrantId, UserId};
+use litellm_domain::ids::{ApiKeyId, McpServerId, OAuthClientId, OAuthGrantId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::grant::GrantKind;
 use litellm_domain::oauth::scope::{OAuthScope, audience_for};
@@ -298,6 +298,7 @@ pub(crate) fn seal(
         .seal(UpstreamTokens {
             server,
             subject,
+            team: None,
             access: &access,
             refresh: Some(&refresh),
             expires_in,
@@ -420,4 +421,37 @@ async fn altered_expired_refresh_and_misplaced_envelopes_are_refused() {
         AuthError::Unauthenticated,
         "an expired envelope"
     );
+}
+
+#[tokio::test]
+async fn an_envelope_made_for_a_team_selects_that_team_and_the_membership_is_judged_later() {
+    let rig = rig();
+    let server = McpServerId::new(Ulid::new());
+    let user = UserId::new(Ulid::new());
+    let team = TeamId::new(Ulid::new());
+    let access = SecretValue::new("upstream-access-77");
+    let pair = rig
+        .envelopes
+        .seal(UpstreamTokens {
+            server,
+            subject: &user.to_string(),
+            team: Some(team),
+            access: &access,
+            refresh: None,
+            expires_in: Duration::from_secs(600),
+        })
+        .unwrap();
+    let route = RouteScope::Server("files".to_owned());
+    let admitted = admit(&rig, &gateway(&pair.access), &route).await.unwrap();
+    // The admission names the team; whether the user still belongs to it is the authenticator's
+    // judgement of that selection on every request.
+    assert_eq!(
+        admitted.granted.unwrap().selection.entity,
+        Selected::User {
+            user,
+            team: Some(team),
+            email: None
+        }
+    );
+    assert_eq!(admitted.envelope.unwrap().team, Some(team));
 }

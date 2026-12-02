@@ -471,7 +471,7 @@ impl<G: GrantRepo> GatewayAdmission<G> {
                     },
                     entity: Selected::User {
                         user,
-                        team: None,
+                        team: opened.team,
                         email: None,
                     },
                     scopes: BTreeSet::from([KeyScope::Mcp]),

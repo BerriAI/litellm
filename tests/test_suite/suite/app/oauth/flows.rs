@@ -46,6 +46,7 @@ fn request(client: &str) -> AuthorizeRequest {
         scope: Some("mcp".to_owned()),
         resource: None,
         route: RouteScope::Aggregate,
+        team: None,
     }
 }
 
@@ -902,4 +903,32 @@ async fn two_concurrent_completions_by_the_owner_complete_the_flow_once() {
         1,
         "exactly one of two concurrent completions issues a code"
     );
+}
+
+#[tokio::test]
+async fn a_bridged_authorization_can_name_only_a_team_of_the_user() {
+    let rig = rig();
+    let user = UserId::new(Ulid::new());
+    assert_eq!(rig.authorize.named_team(user, None).await, Ok(None));
+    assert_eq!(
+        rig.authorize
+            .named_team(user, Some(&rig.team.to_string()))
+            .await,
+        Ok(Some(rig.team))
+    );
+    let stranger = litellm_domain::ids::TeamId::new(Ulid::new()).to_string();
+    for named in [stranger.as_str(), "not-a-team", ""] {
+        let refused = rig
+            .authorize
+            .named_team(user, Some(named))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused.kind,
+                OAuthErrorKind::AccessDenied | OAuthErrorKind::InvalidRequest
+            ),
+            "{named}"
+        );
+    }
 }
