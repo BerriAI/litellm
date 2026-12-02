@@ -35,7 +35,10 @@ use xtask::parity::cli::{
 };
 use xtask::parity::gate::Profile;
 use xtask::release::{Context as ReleaseContext, run_gate};
-use xtask::release_check::{fill_formula, parse_checksums, verify_formula};
+use xtask::release_check::{
+    ClientMajor, api_path_major, check_client_major, check_versions, collect_versions,
+    fill_formula, parse_checksums, verify_formula,
+};
 use xtask::replay::{
     DEFAULT_FIXTURES, ImportArgs, exit_code as scan_exit_code, import as replay_import,
     parse_flags, scan as replay_scan,
@@ -547,7 +550,39 @@ fn license_verify(args: &[String]) -> Result<(), LicenseKeysError> {
 const FORMULA_TEMPLATE: &str = "deploy/homebrew/litellm.rb";
 const RELEASE_FORMULA_USAGE: &str = "usage: xtask release-check formula --version <v> --checksums <file> (--out <file> [--template <file>] | --verify <file>)";
 
+const CLIENT_OPENAPI_PATH: &str = "crates/client/openapi/admin-v1.json";
+
+fn versions_command() -> ExitCode {
+    match workspace_root().and_then(|root| print_versions(&root)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("xtask release-check versions: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Fails unless the workspace, chart, extension, provider and client versions agree and the
+/// client major matches the API path major.
+fn print_versions(root: &std::path::Path) -> Result<(), XtaskError> {
+    let versions = collect_versions(root)?;
+    check_versions(&versions)?;
+    if let Some(client) = &versions.client {
+        let api = api_path_major(&std::fs::read_to_string(root.join(CLIENT_OPENAPI_PATH))?)?;
+        if check_client_major(client, api)? == ClientMajor::PreRelease {
+            println!(
+                "note: litellm-client {client} is a 0.y.z pre-release, its major is bound to /admin/v{api} from 1.0.0 on"
+            );
+        }
+    }
+    println!("versions agree at {}", versions.workspace);
+    Ok(())
+}
+
 fn release_check_command(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("versions") {
+        return versions_command();
+    }
     let Some((_, flags)) = args.split_first().filter(|(sub, _)| *sub == "formula") else {
         eprintln!("{RELEASE_FORMULA_USAGE}");
         return ExitCode::from(2);

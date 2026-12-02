@@ -159,3 +159,105 @@ fn parse_checksums_refuses_malformed_lines_and_conflicting_digests() {
         assert!(parse_checksums(&bad).is_err(), "accepted `{bad}`");
     }
 }
+
+mod versions {
+    use ::xtask::release_check::{
+        ArtifactVersions, ClientMajor, api_path_major, chart_app_version, check_client_major,
+        check_versions, collect_versions, extension_version, workspace_version,
+    };
+    use litellm_test_suite::workspace_root;
+
+    fn agreeing() -> ArtifactVersions {
+        ArtifactVersions {
+            workspace: "1.0.0".to_owned(),
+            chart_app_version: "1.0.0".to_owned(),
+            vscode_extension: "1.0.0".to_owned(),
+            provider: Some("1.0.0".to_owned()),
+            client: Some("1.0.0".to_owned()),
+        }
+    }
+
+    #[test]
+    fn versions_across_artifacts_agree() {
+        assert!(check_versions(&agreeing()).is_ok());
+        let mut absent = agreeing();
+        absent.provider = None;
+        absent.client = None;
+        assert!(check_versions(&absent).is_ok());
+        for (name, mutate) in [
+            (
+                "helm chart appVersion",
+                (|v: &mut ArtifactVersions| v.chart_app_version = "1.0.1".to_owned())
+                    as fn(&mut ArtifactVersions),
+            ),
+            ("vscode extension", |v| {
+                v.vscode_extension = "0.9.0".to_owned()
+            }),
+            ("terraform provider", |v| {
+                v.provider = Some("2.0.0".to_owned())
+            }),
+            ("litellm-client", |v| v.client = Some("0.1.0".to_owned())),
+        ] {
+            let mut versions = agreeing();
+            mutate(&mut versions);
+            let err = check_versions(&versions).unwrap_err().to_string();
+            assert!(err.contains(name), "{name}: {err}");
+        }
+        let mut malformed = agreeing();
+        malformed.workspace = "one".to_owned();
+        assert!(check_versions(&malformed).is_err());
+    }
+
+    #[test]
+    fn the_client_major_must_equal_the_api_path_major_from_ga_on() {
+        assert_eq!(check_client_major("1.4.2", 1).unwrap(), ClientMajor::Agrees);
+        assert_eq!(
+            check_client_major("0.1.0", 1).unwrap(),
+            ClientMajor::PreRelease
+        );
+        assert!(check_client_major("2.0.0", 1).is_err());
+        assert!(check_client_major("1.0.0", 2).is_err());
+        assert!(check_client_major("latest", 1).is_err());
+    }
+
+    #[test]
+    fn the_api_path_major_is_the_single_prefix_of_every_path() {
+        let doc = |paths: &[&str]| {
+            let body: Vec<String> = paths.iter().map(|p| format!("\"{p}\": {{}}")).collect();
+            format!("{{\"paths\": {{{}}}}}", body.join(","))
+        };
+        assert_eq!(
+            api_path_major(&doc(&["/admin/v1/keys", "/admin/v1/teams/{id}"])).unwrap(),
+            1
+        );
+        assert!(api_path_major(&doc(&["/admin/v1/keys", "/admin/v2/keys"])).is_err());
+        assert!(api_path_major(&doc(&["/v1/chat/completions"])).is_err());
+        assert!(api_path_major(&doc(&[])).is_err());
+        assert!(api_path_major("{}").is_err());
+    }
+
+    #[test]
+    fn artifact_readers_take_the_declared_field() {
+        assert_eq!(
+            workspace_version("[workspace.package]\nversion = \"3.2.1\"\n").unwrap(),
+            "3.2.1"
+        );
+        assert!(workspace_version("[workspace]\n").is_err());
+        assert_eq!(
+            chart_app_version("name: x\nversion: 0.1.0\nappVersion: \"4.5.6\"\n").unwrap(),
+            "4.5.6"
+        );
+        assert!(chart_app_version("name: x\n").is_err());
+        assert_eq!(
+            extension_version("{\"name\":\"x\",\"version\":\"7.8.9\"}").unwrap(),
+            "7.8.9"
+        );
+        assert!(extension_version("{}").is_err());
+    }
+
+    #[test]
+    fn the_checkout_declares_one_version_everywhere() {
+        let versions = collect_versions(&workspace_root()).unwrap();
+        check_versions(&versions).unwrap();
+    }
+}
