@@ -20,8 +20,10 @@ use litellm_app::mcp::session::{McpAccessError, McpFlows, session_origin};
 use litellm_domain::mcp::session::RouteScope;
 use serde::Serialize;
 
-use super::policy::OriginRefusal;
-use super::stateless::{Backend, BodyKind, SESSION_HEADER, SessionMode, body_kind, select};
+use super::policy::{DownstreamTransport, OriginRefusal};
+use super::stateless::{
+    Backend, BodyKind, SESSION_HEADER, SessionMode, body_kind, initialize_versions, select,
+};
 use super::{Authenticated, McpHttpConfig};
 use crate::auth::credentials_for;
 use crate::client_ip::request_context;
@@ -292,6 +294,35 @@ fn access_refusal(config: &McpHttpConfig, parts: &Parts, error: &McpAccessError)
     }
 }
 
+/// Whether every version the request speaks is valid on the transport it takes (the table of
+/// `ProtocolPolicy::transport_allows`, plan P7 OD-9): the `MCP-Protocol-Version` header, and for an
+/// `initialize` the version it announces. `2024-11-05` has no streamable HTTP, `2026-07-28` has no
+/// session and no `initialize`; neither is served nor silently downgraded.
+fn version_fits_transport(
+    protocol: &super::policy::ProtocolPolicy,
+    headers: &http::HeaderMap,
+    body: &[u8],
+    kind: BodyKind,
+    mode: SessionMode,
+) -> bool {
+    let transport = match mode {
+        SessionMode::Stateful => DownstreamTransport::StatefulStreamable,
+        SessionMode::Stateless => DownstreamTransport::StatelessStreamable,
+    };
+    let header = headers
+        .get(PROTOCOL_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let announced = match kind {
+        BodyKind::Initialize | BodyKind::BatchWithInitialize => initialize_versions(body),
+        BodyKind::Other => Vec::new(),
+    };
+    header
+        .into_iter()
+        .map(str::to_owned)
+        .chain(announced)
+        .all(|version| protocol.transport_allows(&version, transport))
+}
+
 async fn serve<F: McpFlows>(
     st: &McpHttp<F>,
     scope: RouteScope,
@@ -332,6 +363,9 @@ async fn serve<F: McpFlows>(
         return refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal");
     };
     let mode = select(&parts.headers, kind);
+    if !version_fits_transport(&st.config.protocol, &parts.headers, &body, kind, mode) {
+        return refusal(StatusCode::BAD_REQUEST, "unsupported_protocol_transport");
+    }
     parts.extensions.insert(origin);
     parts.extensions.insert(authenticated);
     let backend = match mode {

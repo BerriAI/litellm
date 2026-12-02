@@ -171,7 +171,42 @@ impl Default for ProtocolPolicy {
     }
 }
 
+/// The three downstream transports of the interoperability matrix (design §8.10.5, plan P7 OD-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownstreamTransport {
+    StatefulStreamable,
+    StatelessStreamable,
+    LegacySse,
+}
+
+/// The valid cells of OD-9 as `[stateful streamable, stateless streamable, legacy HTTP+SSE]` per
+/// version. 2024-11-05 defines only HTTP+SSE; 2025-03-26 to 2025-11-25 allow all three (legacy SSE
+/// for backward compatibility); 2026-07-28 removed sessions and `/mcp/sse` (design §8.10.5:
+/// "`/mcp/sse` 拒绝 `2026-07-28`", "2026-07-28 客户端默认无状态"), so it is valid on stateless
+/// streamable HTTP only.
+const VERSION_TRANSPORTS: [(&str, [bool; 3]); 5] = [
+    ("2024-11-05", [false, false, true]),
+    ("2025-03-26", [true, true, true]),
+    ("2025-06-18", [true, true, true]),
+    ("2025-11-25", [true, true, true]),
+    ("2026-07-28", [false, true, false]),
+];
+
 impl ProtocolPolicy {
+    /// Whether `version` may be spoken over `transport`. A version outside the table is left to
+    /// the `serves` check and to rmcp's negotiation.
+    pub fn transport_allows(&self, version: &str, transport: DownstreamTransport) -> bool {
+        let index = match transport {
+            DownstreamTransport::StatefulStreamable => 0,
+            DownstreamTransport::StatelessStreamable => 1,
+            DownstreamTransport::LegacySse => 2,
+        };
+        VERSION_TRANSPORTS
+            .iter()
+            .find(|(known, _)| *known == version)
+            .is_none_or(|(_, cells)| cells.get(index).copied().unwrap_or(false))
+    }
+
     pub fn serves(&self, version: &str) -> bool {
         self.versions.contains(version)
     }

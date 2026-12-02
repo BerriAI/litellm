@@ -89,23 +89,21 @@ impl Served {
 }
 
 async fn serve(rig: Rig) -> Served {
+    serve_router(rig.router, rig.flows).await
+}
+
+async fn serve_router(router: Router, flows: Arc<StubFlows>) -> Served {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = rig
-        .router
-        .into_make_service_with_connect_info::<SocketAddr>();
+    let app = router.into_make_service_with_connect_info::<SocketAddr>();
     let task = tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
             eprintln!("interop gateway stopped: {error}");
         }
     });
-    Served {
-        base,
-        flows: rig.flows,
-        task,
-    }
+    Served { base, flows, task }
 }
 
 async fn open_ready(
@@ -254,11 +252,8 @@ matrix_cell!(
 /// The four invalid cells of OD-9: 2024-11-05 defines only HTTP+SSE, 2026-07-28 removed sessions
 /// and `/mcp/sse`. Each is refused with HTTP 400 or JSON-RPC `-32602` and a body that names the
 /// reason; none is served, none is silently downgraded.
-///
-/// Production state at the time of writing (api-http `mcp::routes::admit`, `mcp::legacy`): only
-/// `2026-07-28` on `/mcp/sse` is refused by the gateway itself. The other three cells depend on a
-/// version-by-transport gate that the gateway does not have yet; a failure here for those cells is
-/// the finding, not a test defect (plan Task 41 step 3: fix in the owning task).
+/// The gate is `ProtocolPolicy::transport_allows` (api-http `mcp::policy`), applied in
+/// `mcp::routes::serve` and `mcp::legacy`.
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_cells_are_rejected_explicitly() {
     let cells = [
@@ -364,11 +359,8 @@ impl ServerHandler for AskHandler {
 /// Streamable HTTP: the server's `elicitation/create` arrives on the stream of the call, the
 /// client's answer goes back by POST, and the call ends with the user's action, passed through.
 ///
-/// Legacy HTTP+SSE: BLOCKED. The elicitation of a legacy session is a gateway feature (the peer
-/// registry and the relay of `feature/mcp-features`: `McpHttpConfig.peers`, handler `with_peers`)
-/// and the stub use case has no tool that asks. `McpSession::call_answering_elicitation` already
-/// drives the legacy stream; the case is added when that lane is merged and the stub has an
-/// asking tool. Recorded as debt in the P7 ledger.
+/// This is the protocol-level half (an rmcp server of its own); the gateway's relay is driven by
+/// `gateway_elicitation_relay_streamable_http` and `gateway_elicitation_relay_legacy_sse` below.
 #[tokio::test(flavor = "multi_thread")]
 async fn elicitation_works_on_streamable_http_and_legacy_sse() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -1415,4 +1407,243 @@ async fn security_regression_stdio_injection_and_isolation() {
         "a refused launch started a process"
     );
     rig.stop().await;
+}
+
+/// The version-by-transport table is exactly the OD-9 matrix: 11 valid cells, 4 invalid ones, so
+/// dropping or flipping one row changes this count and the named cell.
+#[test]
+fn version_transport_table_is_the_od9_matrix() {
+    use litellm_api_http::mcp::{DownstreamTransport, ProtocolPolicy};
+    let policy = ProtocolPolicy::default();
+    let valid = |version: &str, transport| policy.transport_allows(version, transport);
+    let expected = [
+        ("2024-11-05", [false, false, true]),
+        ("2025-03-26", [true, true, true]),
+        ("2025-06-18", [true, true, true]),
+        ("2025-11-25", [true, true, true]),
+        ("2026-07-28", [false, true, false]),
+    ];
+    let mut valid_cells = 0;
+    for (version, cells) in expected {
+        for (transport, want) in [
+            DownstreamTransport::StatefulStreamable,
+            DownstreamTransport::StatelessStreamable,
+            DownstreamTransport::LegacySse,
+        ]
+        .into_iter()
+        .zip(cells)
+        {
+            assert_eq!(valid(version, transport), want, "{version} x {transport:?}");
+            valid_cells += usize::from(want);
+        }
+    }
+    assert_eq!(valid_cells, 11);
+}
+
+/// The gateway's elicitation relay through the real router and the real rmcp services: a tool
+/// that needs the user asks the client of its session. The use case here is the stub of
+/// `http_mcp` with one asking tool; the lookup of the client is the production one (the peer
+/// registry, keyed by the session id of the request).
+///
+/// DEPENDS ON feature/mcp-features: `McpHttpConfig::peers`, `litellm_app::mcp::features::
+/// {PeerRegistry, DownstreamPeer, PeerError}` and the lease the handler takes in `call_tool`.
+mod gateway_ask {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures_util::future::BoxFuture;
+    use http::HeaderMap;
+    use litellm_api_http::mcp::router;
+    use litellm_app::auth::{ApiCredentials, RequestContext};
+    use litellm_app::mcp::McpPrincipal;
+    use litellm_app::mcp::call::ToolCallRequest;
+    use litellm_app::mcp::features::{DownstreamPeer, PeerError, PeerRegistry};
+    use litellm_app::mcp::session::{
+        ListedTools, McpAccessError, McpFlowError, McpFlows, ToolReply,
+    };
+    use litellm_domain::mcp::session::RouteScope;
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{McpSession, Opened, Transport, serve_router};
+    use crate::http_mcp::{StubFlows, config};
+
+    /// The stub use case plus the tool `ask`, which sends `elicitation/create` to the client of
+    /// the calling session and returns what the client answered.
+    struct AskFlows {
+        inner: Arc<StubFlows>,
+        peers: Arc<PeerRegistry>,
+    }
+
+    fn describe(error: &PeerError) -> String {
+        match error {
+            PeerError::Unsupported => "unsupported".to_owned(),
+            PeerError::Disconnected => "disconnected".to_owned(),
+            PeerError::Timeout => "timeout".to_owned(),
+            PeerError::Rpc { code, message, .. } => format!("rpc {code}: {message}"),
+        }
+    }
+
+    impl McpFlows for AskFlows {
+        fn authenticate<'a>(
+            &'a self,
+            creds: ApiCredentials,
+            ctx: &'a RequestContext,
+            scope: &'a RouteScope,
+            headers: &'a HeaderMap,
+        ) -> BoxFuture<'a, Result<McpPrincipal, McpAccessError>> {
+            self.inner.authenticate(creds, ctx, scope, headers)
+        }
+
+        fn list_tools<'a>(
+            &'a self,
+            principal: &'a McpPrincipal,
+            scope: &'a RouteScope,
+            cursor: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<ListedTools, McpFlowError>> {
+            self.inner.list_tools(principal, scope, cursor)
+        }
+
+        fn list_prompts<'a>(
+            &'a self,
+            principal: &'a McpPrincipal,
+            scope: &'a RouteScope,
+            cursor: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<litellm_app::mcp::catalog::ItemPage, McpFlowError>> {
+            self.inner.list_prompts(principal, scope, cursor)
+        }
+
+        fn list_resources<'a>(
+            &'a self,
+            principal: &'a McpPrincipal,
+            scope: &'a RouteScope,
+            cursor: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<litellm_app::mcp::catalog::ItemPage, McpFlowError>> {
+            self.inner.list_resources(principal, scope, cursor)
+        }
+
+        fn list_resource_templates<'a>(
+            &'a self,
+            principal: &'a McpPrincipal,
+            scope: &'a RouteScope,
+            cursor: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<litellm_app::mcp::catalog::ItemPage, McpFlowError>> {
+            self.inner.list_resource_templates(principal, scope, cursor)
+        }
+
+        fn call_tool<'a>(
+            &'a self,
+            principal: &'a McpPrincipal,
+            scope: &'a RouteScope,
+            request: ToolCallRequest,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<ToolReply, McpFlowError>> {
+            Box::pin(async move {
+                if request.name != "ask" {
+                    return self
+                        .inner
+                        .call_tool(principal, scope, request, cancel)
+                        .await;
+                }
+                let peer = principal
+                    .headers
+                    .get("mcp-session-id")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|session| self.peers.peer(session));
+                let text = match peer {
+                    None => "no client to ask".to_owned(),
+                    Some(peer) => {
+                        let params = json!({
+                            "mode": "form",
+                            "message": "confirm",
+                            "requestedSchema": {"type": "object", "properties": {}},
+                        });
+                        match peer
+                            .request(
+                                "elicitation/create",
+                                params,
+                                Duration::from_secs(10),
+                                &cancel,
+                            )
+                            .await
+                        {
+                            Ok(answer) => answer.to_string(),
+                            Err(error) => format!("error {}", describe(&error)),
+                        }
+                    }
+                };
+                Ok(ToolReply::Result(
+                    json!({"content": [{"type": "text", "text": text}], "isError": false}),
+                ))
+            })
+        }
+    }
+
+    async fn run(transport: Transport, version: &str) -> (Value, Value) {
+        let peers = Arc::new(PeerRegistry::default());
+        let mut cfg = config();
+        cfg.peers = Some(Arc::clone(&peers));
+        let stub = StubFlows::new();
+        let flows = Arc::new(AskFlows {
+            inner: Arc::clone(&stub),
+            peers,
+        });
+        let app = router(
+            flows,
+            Arc::new(LocalSessionManager::default()),
+            tower::layer::util::Identity::new(),
+            cfg,
+        );
+        let served = serve_router(app, stub).await;
+        let opened = McpSession::open(
+            served.client("good-a"),
+            transport,
+            version,
+            "/mcp",
+            json!({"elicitation": {"form": {}}}),
+        )
+        .await
+        .unwrap();
+        let Opened::Ready(mut session) = opened else {
+            panic!("{} was refused", transport.name());
+        };
+        session
+            .call_answering_elicitation(
+                "ask",
+                json!({}),
+                json!({"action": "accept", "content": {}}),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn assert_accepted(asked: &Value, done: &Value, what: &str) {
+        assert_eq!(asked["method"], "elicitation/create", "{what}: {asked}");
+        let text = done["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains("accept"),
+            "{what}: the answer did not reach the tool: {done}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_elicitation_relay_streamable_http() {
+        let (asked, done) = run(Transport::StatefulStreamable, "2025-11-25").await;
+        assert_accepted(&asked, &done, "streamable HTTP");
+    }
+
+    /// Legacy HTTP+SSE: the asking request arrives on the session stream, the answer is POSTed to
+    /// the messages endpoint. The gateway looks the client up by the `Mcp-Session-Id` of the
+    /// request (`GatewayHandler::lease_peer`), and a legacy request has no such header (its
+    /// session id is a query parameter), so on `feature/mcp-features` as it stands the tool finds
+    /// no client and this case is expected to fail with "no client to ask" until `lease_peer`
+    /// keys a legacy session by its own id. That is a production finding, not a test defect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_elicitation_relay_legacy_sse() {
+        let (asked, done) = run(Transport::LegacySse, "2025-06-18").await;
+        assert_accepted(&asked, &done, "legacy HTTP+SSE");
+    }
 }
