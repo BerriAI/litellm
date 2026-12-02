@@ -9,7 +9,6 @@ rows = [
   ["GET", "/config/field/info", "not_applicable", "replaced by typed resources or bootstrap configuration (design 8.11.9)"],
   ["GET", "/config/yaml", "not_applicable", "replaced by typed resources or bootstrap configuration (design 8.11.9)"],
   ["GET", "/config/list", "not_applicable", "replaced by typed resources or bootstrap configuration (design 8.11.9)"],
-  ["POST", "/config_overrides/hashicorp_vault", "not_applicable", "infrastructure connection, read-only status only (design 8.11.9)"],
   ["POST", "/config/field/delete", "not_applicable", "replaced by typed resources or bootstrap configuration (design 8.11.9)"],
   ["POST", "/config/field/update", "not_applicable", "replaced by typed resources or bootstrap configuration (design 8.11.9)"],
   ["GET", "/get/default_team_settings", "route", "GET /admin/v1/tenant-defaults/{kind}"],
