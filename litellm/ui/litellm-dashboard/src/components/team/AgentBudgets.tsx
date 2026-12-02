@@ -6,17 +6,76 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { backgroundFetchClient } from "@/lib/http/api";
-import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 
-const teamPath = "/team/{team_id}/agent_budgets";
-const memberPath = "/team/{team_id}/member/{user_id}/agent_budgets";
-const userPath = "/user/{user_id}/agent_budgets";
+type AgentBudgetDuration = "1d" | "7d" | "30d";
+interface AgentBudget {
+  agent_id: string;
+  agent_name?: string | null;
+  spend: number;
+  max_budget: number | null;
+  default_member_max_budget?: number | null;
+  limit_source?: "team_default" | "override" | null;
+  budget_duration?: AgentBudgetDuration | null;
+  budget_reset_at?: string | null;
+}
+interface AgentBudgetSaveInput {
+  agentId: string;
+  maxBudget: number | null;
+  defaultMemberMaxBudget?: number | null;
+  budgetDuration?: AgentBudgetDuration | null;
+}
 
-type AgentBudget = components["schemas"]["AgentBudget"];
-type AgentBudgetDuration = NonNullable<AgentBudget["budget_duration"]>;
 const budgetDurations = ["1d", "7d", "30d"] as const satisfies readonly AgentBudgetDuration[];
+
+interface TeamInfoAgentUsageResponse {
+  team_info?: { agent_max_budget_usage?: Record<string, Record<string, unknown>> | null } | null;
+  team_memberships?: Array<{
+    user_id?: string | null;
+    agent_max_budget_usage?: Record<string, Record<string, unknown>> | null;
+  }> | null;
+}
+
+interface UserInfoAgentUsageResponse {
+  user_info?: { agent_max_budget_usage?: Record<string, Record<string, unknown>> | null } | null;
+}
+
+function toAgentBudgetList(usage: Record<string, Record<string, unknown>> | null | undefined): AgentBudget[] {
+  if (!usage) return [];
+  return Object.entries(usage)
+    .map(([agentId, raw]) => {
+      const spend = typeof raw.spend === "number" ? raw.spend : 0;
+      const maxBudget = typeof raw.max_budget === "number" ? raw.max_budget : null;
+      const defaultMember = typeof raw.default_member_max_budget === "number" ? raw.default_member_max_budget : null;
+      const duration = budgetDurations.find((d) => d === raw.budget_duration) ?? null;
+      const limitSource: AgentBudget["limit_source"] =
+        raw.limit_source === "team_default" || raw.limit_source === "override" ? raw.limit_source : null;
+      return {
+        agent_id: typeof raw.agent_id === "string" ? raw.agent_id : agentId,
+        agent_name: typeof raw.agent_name === "string" ? raw.agent_name : null,
+        spend,
+        max_budget: maxBudget,
+        default_member_max_budget: defaultMember,
+        limit_source: limitSource,
+        budget_duration: duration,
+        budget_reset_at: typeof raw.budget_reset_at === "string" ? raw.budget_reset_at : null,
+      };
+    })
+    .sort((a, b) => a.agent_id.localeCompare(b.agent_id));
+}
+
+function buildBudgetEntry(
+  limit: number | null,
+  duration?: AgentBudgetDuration | null,
+): Record<string, number | string | null> | null {
+  if (limit === null && duration === undefined) return null;
+  const entry: Record<string, number | string | null> = { budget_limit: limit };
+  if (duration !== undefined) {
+    entry.time_period = duration;
+  }
+  return entry;
+}
 
 const belowCent = "<$0.01";
 const isSubcent = (value: number) => value > 0 && value < 0.01;
@@ -182,6 +241,7 @@ function AgentPicker({
 
   const candidates = (results.data ?? []).filter((item) => !existingIds.has(item.agent_id));
   const exactMatch = (results.data ?? []).some((item) => item.agent_id === trimmed || item.agent_name === trimmed);
+  const canAddCustom = trimmed !== "" && !exactMatch && !existingIds.has(trimmed);
 
   return (
     <div className="space-y-2 rounded-md border bg-background p-3">
@@ -215,7 +275,7 @@ function AgentPicker({
             <span className="text-xs text-muted-foreground tabular-nums">{money(item.spend)}</span>
           </button>
         ))}
-        {trimmed !== "" && !exactMatch && !existingIds.has(trimmed) && (
+        {canAddCustom && (
           <button
             type="button"
             onClick={() => onSelect(trimmed, null)}
@@ -241,61 +301,83 @@ export function AgentBudgets({ teamId, userId }: { teamId?: string; userId?: str
   const isUserOnly = teamId === undefined && userId !== undefined;
   const queryKey = ["agent-budgets", teamId ?? null, userId ?? null] as const;
 
-  const budgets = useQuery({
+  const queryOptions = {
     queryKey,
     staleTime: 15_000,
     enabled: Boolean(teamId || userId),
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
       if (isTeam && teamId) {
-        const { data, error } = await backgroundFetchClient.GET(teamPath, {
-          params: { path: { team_id: teamId } },
+        const { data, error } = await backgroundFetchClient.GET("/team/info", {
+          params: { query: { team_id: teamId } },
           signal,
         });
         if (!data) throw error ?? new Error("Agent budgets unavailable");
-        return data;
+        const teamData = data as TeamInfoAgentUsageResponse;
+        return toAgentBudgetList(teamData.team_info?.agent_max_budget_usage);
       }
       if (isUserOnly && userId) {
-        const { data, error } = await backgroundFetchClient.GET(userPath, {
-          params: { path: { user_id: userId } },
+        const { data, error } = await backgroundFetchClient.GET("/user/info", {
+          params: { query: { user_id: userId } },
           signal,
         });
         if (!data) throw error ?? new Error("Agent budgets unavailable");
-        return data;
+        const userData = data as UserInfoAgentUsageResponse;
+        return toAgentBudgetList(userData.user_info?.agent_max_budget_usage);
       }
       if (teamId && userId) {
-        const { data, error } = await backgroundFetchClient.GET(memberPath, {
-          params: { path: { team_id: teamId, user_id: userId } },
+        const { data, error } = await backgroundFetchClient.GET("/team/info", {
+          params: { query: { team_id: teamId } },
           signal,
         });
         if (!data) throw error ?? new Error("Agent budgets unavailable");
-        return data;
+        const teamData = data as TeamInfoAgentUsageResponse;
+        const membership = teamData.team_memberships?.find((member) => member.user_id === userId);
+        return toAgentBudgetList(membership?.agent_max_budget_usage);
       }
       return [];
     },
-  });
+  };
+  const budgets = useQuery(queryOptions);
 
   const update = useMutation({
-    mutationFn: (body: components["schemas"]["AgentBudgetUpdate"]) => {
+    mutationFn: async (input: AgentBudgetSaveInput) => {
+      const entry = buildBudgetEntry(input.maxBudget, input.budgetDuration);
       if (isTeam && teamId) {
-        return backgroundFetchClient.PUT(teamPath, { params: { path: { team_id: teamId } }, body });
+        const body: Record<string, unknown> = {
+          team_id: teamId,
+          agent_max_budget: { [input.agentId]: entry },
+        };
+        if (input.defaultMemberMaxBudget !== undefined) {
+          body.team_member_agent_max_budget = {
+            [input.agentId]: buildBudgetEntry(input.defaultMemberMaxBudget, input.budgetDuration),
+          };
+        }
+        const result = await backgroundFetchClient.POST("/team/update", { body: body as never });
+        if (result.error) throw result.error;
+        return result.data;
       }
       if (isUserOnly && userId) {
-        return backgroundFetchClient.PUT(userPath, { params: { path: { user_id: userId } }, body });
+        const result = await backgroundFetchClient.POST("/user/update", {
+          body: { user_id: userId, agent_max_budget: { [input.agentId]: entry } } as never,
+        });
+        if (result.error) throw result.error;
+        return result.data;
       }
-      return backgroundFetchClient.PUT(memberPath, {
-        params: { path: { team_id: teamId ?? "", user_id: userId ?? "" } },
-        body,
+      const result = await backgroundFetchClient.POST("/team/member_update", {
+        body: {
+          team_id: teamId ?? "",
+          user_id: userId ?? "",
+          agent_max_budget: { [input.agentId]: entry },
+        } as never,
       });
+      if (result.error) throw result.error;
+      return result.data;
     },
-    onSuccess: ({ data }) => {
-      if (data) {
-        queryClient.setQueryData(queryKey, data);
-        setEditing(undefined);
-        setDraftAgent(null);
-        toast.success(t("teams.agentBudgets.saved"));
-      } else {
-        toast.error(t("teams.agentBudgets.saveError"));
-      }
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey });
+      setEditing(undefined);
+      setDraftAgent(null);
+      toast.success(t("teams.agentBudgets.saved"));
     },
     onError: () => {
       toast.error(t("teams.agentBudgets.saveError"));
@@ -399,15 +481,13 @@ export function AgentBudgets({ teamId, userId }: { teamId?: string; userId?: str
                       if (draftAgent?.id === budget.agent_id) setDraftAgent(null);
                     }}
                     onSave={(maxBudget, defaultMemberMaxBudget, budgetDuration) => {
-                      const body: components["schemas"]["AgentBudgetUpdate"] = {
-                        agent_id: budget.agent_id,
-                        max_budget: maxBudget,
-                        ...(defaultMemberMaxBudget !== undefined
-                          ? { default_member_max_budget: defaultMemberMaxBudget }
-                          : {}),
-                        ...(budgetDuration !== undefined ? { budget_duration: budgetDuration } : {}),
+                      const payload: AgentBudgetSaveInput = {
+                        agentId: budget.agent_id,
+                        maxBudget,
+                        defaultMemberMaxBudget,
+                        budgetDuration,
                       };
-                      update.mutate(body);
+                      update.mutate(payload);
                     }}
                   />
                 )}

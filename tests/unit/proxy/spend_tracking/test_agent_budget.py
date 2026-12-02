@@ -23,6 +23,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
 from litellm.proxy.mcp_server.id_jag_grant import AssertionRedemption, IdJagPrerequisites, identity_from_id_jag
 from litellm.proxy.spend_tracking.agent_budget import (
     AgentBudgetStore,
+    build_agent_budget_usage_map,
     resolve_request_agent_id,
 )
 from litellm.types.agents import AgentCaller
@@ -224,14 +225,26 @@ class _FakeTable:
         elif "membership" in data:
             mem_conn = data["membership"]
             assert isinstance(mem_conn, dict)
-            key = mem_conn["connect"]["user_id_team_id"]
-            self.rows[(key["team_id"], key["user_id"], data["agent_id"])] = row
+            composite = mem_conn["connect"]["user_id_team_id"]
+            self.rows[(composite["team_id"], composite["user_id"], data["agent_id"])] = row
         elif "user" in data:
             user_conn = data["user"]
             assert isinstance(user_conn, dict)
             user_id = user_conn["connect"]["user_id"]
             self.rows[(user_id, data["agent_id"])] = row
         return row
+
+    async def upsert(self, where: dict[str, object], data: dict[str, object]) -> SimpleNamespace:
+        existing: Final = await self.find_unique(where)
+        if existing is None:
+            create_data = data["create"]
+            assert isinstance(create_data, dict)
+            return await self.create(create_data)
+        update_data = data["update"]
+        assert isinstance(update_data, dict)
+        for key, value in update_data.items():
+            setattr(existing, key, value)
+        return existing
 
     async def update(self, where: dict[str, object], data: dict[str, object]) -> SimpleNamespace | None:
         row: Final = await self.find_unique(where)
@@ -430,3 +443,69 @@ async def test_search_agents_and_list_consumers_include_unregistered_shadow_agen
     assert consumers.spend == pytest.approx(0.40)
     assert [u.user_id for u in consumers.users] == ["bob"]
     assert [t.team_id for t in consumers.teams] == ["team-eng"]
+
+
+@pytest.mark.asyncio
+async def test_apply_agent_max_budget_and_wildcard_enforcement() -> None:
+    team_agent: Final = _FakeTable()
+    member_agent: Final = _FakeTable()
+    user_agent: Final = _FakeTable()
+    store: Final = AgentBudgetStore(
+        _fake_prisma(
+            team_agent=team_agent,
+            member_agent=member_agent,
+            user_agent=user_agent,
+        )  # type: ignore[arg-type]
+    )
+
+    await store.apply_team_agent_max_budget(
+        team_id="team-eng",
+        agent_max_budget={"code-gen-agent": {"budget_limit": 100.0, "time_period": "30d"}},
+        team_member_agent_max_budget={
+            "code-gen-agent": {"budget_limit": 25.0, "time_period": "30d"},
+            "*": {"budget_limit": 10.0, "time_period": "30d"},
+        },
+    )
+    team_usage: Final = build_agent_budget_usage_map(await store.list_team("team-eng"))
+    assert team_usage["code-gen-agent"]["max_budget"] == pytest.approx(100.0)
+    assert team_usage["code-gen-agent"]["default_member_max_budget"] == pytest.approx(25.0)
+    assert team_usage["*"]["default_member_max_budget"] == pytest.approx(10.0)
+
+    # Seed spend on an unregistered shadow agent exceeding the '*' default member cap ($10)
+    member_agent.rows[("team-eng", "alice", "unknown-shadow-agent")] = SimpleNamespace(
+        team_id="team-eng",
+        user_id="alice",
+        agent_id="unknown-shadow-agent",
+        spend=12.0,
+        max_budget=None,
+        budget_duration=None,
+        window_spend=0.0,
+        window_end=None,
+    )
+    with pytest.raises(BudgetExceededError):
+        await store.check(agent_id="unknown-shadow-agent", team_id="team-eng", user_id="alice")
+
+    # Member override raises Alice's cap on that shadow agent above spend -> allowed
+    await store.apply_team_member_agent_max_budget(
+        team_id="team-eng",
+        user_id="alice",
+        agent_max_budget={"unknown-shadow-agent": {"budget_limit": 50.0}},
+    )
+    await store.check(agent_id="unknown-shadow-agent", team_id="team-eng", user_id="alice")
+
+    # User-level wildcard cap blocks any unregistered agent once user spend reaches it
+    await store.apply_user_agent_max_budget(
+        user_id="alice",
+        agent_max_budget={"*": {"budget_limit": 5.0}},
+    )
+    user_agent.rows[("alice", "another-shadow-agent")] = SimpleNamespace(
+        user_id="alice",
+        agent_id="another-shadow-agent",
+        spend=6.0,
+        max_budget=None,
+        budget_duration=None,
+        window_spend=0.0,
+        window_end=None,
+    )
+    with pytest.raises(BudgetExceededError):
+        await store.check(agent_id="another-shadow-agent", team_id=None, user_id="alice")

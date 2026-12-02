@@ -247,9 +247,8 @@ from litellm.proxy.management_helpers.utils import (
     management_endpoint_wrapper,
 )
 from litellm.proxy.spend_tracking.agent_budget import (
-    AgentBudget,
     AgentBudgetStore,
-    AgentBudgetUpdate,
+    build_agent_budget_usage_map,
 )
 from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudget, AIToolBudgetDuration, AIToolBudgetStore
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
@@ -3187,6 +3186,10 @@ async def update_team(
         if "router_settings" in updated_kv and updated_kv["router_settings"] is not None:
             updated_kv["router_settings"] = safe_dumps(updated_kv["router_settings"])
 
+        # Pop agent_max_budget / team_member_agent_max_budget (stored in LiteLLM_TeamAgentSpend).
+        updated_kv.pop("agent_max_budget", None)
+        updated_kv.pop("team_member_agent_max_budget", None)
+
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
         team_update_data: Final[Mapping[str, object]] = updated_kv
         team_row: Final = await _write_team_update(
@@ -3198,6 +3201,16 @@ async def update_team(
                 status_code=400,
                 detail={"error": f"Team doesn't exist. Got={team_row}"},
             )
+
+        if data.agent_max_budget is not None or data.team_member_agent_max_budget is not None:
+            try:
+                await AgentBudgetStore(prisma_client).apply_team_agent_max_budget(
+                    team_id=team_row.team_id,
+                    agent_max_budget=data.agent_max_budget,
+                    team_member_agent_max_budget=data.team_member_agent_max_budget,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         verbose_proxy_logger.info("Successfully updated team - %s, info", team_row.team_id)
         await sync_team_access_group_membership(prisma_client=prisma_client, team_id=team_row.team_id)
@@ -4567,6 +4580,16 @@ async def team_member_update(
             budget_patch=budget_patch,
             team_default_budget_id=team_default_budget_id,
         )
+    if data.agent_max_budget is not None:
+        try:
+            await AgentBudgetStore(prisma_client).apply_team_member_agent_max_budget(
+                team_id=data.team_id,
+                user_id=received_user_id,
+                agent_max_budget=data.agent_max_budget,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if budget_patch:
         await invalidate_team_member_spend_state(
             user_id=received_user_id,
@@ -4597,6 +4620,7 @@ async def team_member_update(
         temp_budget_increase=data.temp_budget_increase,
         temp_budget_expiry=data.temp_budget_expiry,
         model_max_budget=data.model_max_budget,
+        agent_max_budget=data.agent_max_budget,
     )
 
 
@@ -4748,82 +4772,6 @@ async def update_team_member_ai_tool_budget(
     """Set a member's limit for one AI tool, or remove that limit with null."""
     store: Final = await _ai_tool_budget_store(team_id, user_id, auth)
     return await _set_ai_tool_budget(store, team_id, user_id, data)
-
-
-async def _agent_budget_store(team_id: str, user_id: str | None, auth: UserAPIKeyAuth) -> AgentBudgetStore:
-    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
-
-    if prisma_client is None:
-        raise HTTPException(status_code=503, detail="Database is not connected.")
-    team: Final = await get_team_object(
-        team_id=team_id,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        check_db_only=True,
-    )
-    if not await get_team_access().allows(auth, team, TEAM_OR_ORG_ADMIN):
-        team_access_denied()
-    if user_id is not None and (
-        await _team_membership_db(prisma_client).find_unique(
-            where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
-        )
-        is None
-    ):
-        raise HTTPException(status_code=404, detail="User is not a member of this team.")
-    return AgentBudgetStore(prisma_client)
-
-
-@router.get("/team/{team_id}/agent_budgets", tags=["team management"])
-async def list_team_agent_budgets(
-    team_id: str, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
-) -> tuple[AgentBudget, ...]:
-    """List a team's shared agent limits and tracked spend."""
-    store: Final = await _agent_budget_store(team_id, None, auth)
-    return await store.list_team(team_id)
-
-
-@router.put("/team/{team_id}/agent_budgets", tags=["team management"])
-async def update_team_agent_budget(
-    team_id: str, data: AgentBudgetUpdate, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
-) -> tuple[AgentBudget, ...]:
-    """Set a team's shared limit (and optional default member limit) for one agent."""
-    store: Final = await _agent_budget_store(team_id, None, auth)
-    await store.set_team_limit(
-        team_id=team_id,
-        agent_id=data.agent_id,
-        max_budget=data.max_budget,
-        default_member_max_budget=data.default_member_max_budget,
-        update_default="default_member_max_budget" in data.model_fields_set,
-        budget_duration=data.budget_duration,
-        update_duration="budget_duration" in data.model_fields_set,
-    )
-    return await store.list_team(team_id)
-
-
-@router.get("/team/{team_id}/member/{user_id}/agent_budgets", tags=["team management"])
-async def list_team_member_agent_budgets(
-    team_id: str, user_id: str, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
-) -> tuple[AgentBudget, ...]:
-    """List a team member's per-agent limits and tracked spend."""
-    store: Final = await _agent_budget_store(team_id, user_id, auth)
-    return await store.list_team_member(team_id, user_id)
-
-
-@router.put("/team/{team_id}/member/{user_id}/agent_budgets", tags=["team management"])
-async def update_team_member_agent_budget(
-    team_id: str, user_id: str, data: AgentBudgetUpdate, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
-) -> tuple[AgentBudget, ...]:
-    """Set a team member's per-agent limit override, or remove it with null."""
-    store: Final = await _agent_budget_store(team_id, user_id, auth)
-    await store.set_team_member_limit(
-        team_id=team_id,
-        user_id=user_id,
-        agent_id=data.agent_id,
-        max_budget=data.max_budget,
-        budget_duration=data.budget_duration,
-        update_duration="budget_duration" in data.model_fields_set,
-    )
-    return await store.list_team_member(team_id, user_id)
 
 
 @router.post(
@@ -6010,6 +5958,12 @@ async def team_info(
             if include_members
             else ()
         )
+        agent_budget_store: Final = AgentBudgetStore(prisma_client)
+        team_agent_usage: Final = build_agent_budget_usage_map(await agent_budget_store.list_team(team_id))
+        member_agent_usage: Final = {
+            tm.user_id: build_agent_budget_usage_map(await agent_budget_store.list_team_member(team_id, tm.user_id))
+            for tm in returned_tm
+        }
         hydrated_team_info: Final = resolved_team_info.model_copy(
             update={
                 "members_with_roles": hydrated_members,
@@ -6020,6 +5974,7 @@ async def team_info(
                     model_max_budget=resolved_team_info.model_max_budget,
                     cache=model_max_budget_limiter.dual_cache,
                 ),
+                "agent_max_budget_usage": team_agent_usage,
                 "budget_limits_usage": await build_budget_limits_usage(
                     budget_limits=resolved_team_info.budget_limits,
                     counter_key=lambda duration: team_window_counter(team_id, duration),
@@ -6041,6 +5996,7 @@ async def team_info(
                             **tm.model_dump(),
                             **tm.rollover_usage(get_utc_datetime()),
                             "budget_source": member_budget_source(tm.budget_id, active_default_budget_id),
+                            "agent_max_budget_usage": member_agent_usage.get(tm.user_id),
                         }
                     )
                 )

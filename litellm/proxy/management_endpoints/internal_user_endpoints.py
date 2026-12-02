@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, Protocol, cast, overload
+from typing import Final, Literal, Protocol, cast, overload
 
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -105,9 +105,8 @@ from litellm.proxy.management_helpers.utils import (
     management_endpoint_wrapper,
 )
 from litellm.proxy.spend_tracking.agent_budget import (
-    AgentBudget,
     AgentBudgetStore,
-    AgentBudgetUpdate,
+    build_agent_budget_usage_map,
 )
 from litellm.proxy.utils import handle_exception_on_proxy, hash_password, query_raw_rows, run_off_loop_if_fips
 from litellm.redis.stores.auth_cache import AuthObject
@@ -1043,6 +1042,7 @@ def _build_user_info_response(
     team_list: list[TeamListResponseObject],
     teams_1: list[TeamListResponseObject] | None,
     model_max_budget_usage: dict[str, dict[str, object]] | None = None,
+    agent_max_budget_usage: dict[str, dict[str, object]] | None = None,
     budget_limits_usage: Mapping[str, Mapping[str, object]] | None = None,
 ) -> UserInfoResponse:
     """Create UserInfoResponse while filtering sensitive fields."""
@@ -1067,6 +1067,8 @@ def _build_user_info_response(
         info_fields["metadata"] = _redact_scim_enterprise_metadata(info_fields.get("metadata"))
         if model_max_budget_usage is not None:
             info_fields["model_max_budget_usage"] = model_max_budget_usage
+        if agent_max_budget_usage is not None:
+            info_fields["agent_max_budget_usage"] = agent_max_budget_usage
         if budget_limits_usage is not None:
             info_fields["budget_limits_usage"] = budget_limits_usage
 
@@ -1170,6 +1172,11 @@ async def user_info(
                 entity_id=user_id,
                 model_max_budget=getattr(user_info, "model_max_budget", None),
                 cache=model_max_budget_limiter.dual_cache,
+            ),
+            agent_max_budget_usage=(
+                build_agent_budget_usage_map(await AgentBudgetStore(prisma_client).list_user(user_id))
+                if user_id
+                else None
             ),
             budget_limits_usage=await _user_budget_limits_usage(user_id, getattr(user_info, "budget_limits", None)),
         )
@@ -1825,6 +1832,7 @@ async def _update_single_user_helper(
             "rollover_max_budget",
             "budget_limits",
             "model_max_budget",
+            "agent_max_budget",
             "soft_budget",
             "spend",
             "object_permission",
@@ -1886,6 +1894,9 @@ async def _update_single_user_helper(
         # the link is dropped instead, which is what makes the documented clear actually clear.
         non_default_values["object_permission_id"] = None
 
+    # Pop agent_max_budget before writing to LiteLLM_UserTable (stored in LiteLLM_UserAgentSpend).
+    agent_max_budget_patch: Final = non_default_values.pop("agent_max_budget", None)
+
     # Perform the update
     response: Mapping[str, object] | None = None
 
@@ -1924,6 +1935,16 @@ async def _update_single_user_helper(
             response = inserted_user_row  # pyright: ignore[reportAssignmentType]  # insert_data returns a prisma row
 
     if response is not None:
+        if isinstance(agent_max_budget_patch, Mapping):
+            target_agent_user_id: Final = non_default_values.get("user_id")
+            if isinstance(target_agent_user_id, str):
+                try:
+                    await AgentBudgetStore(prisma_client).apply_user_agent_max_budget(
+                        user_id=target_agent_user_id,
+                        agent_max_budget=agent_max_budget_patch,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
         if "password" in non_default_values:
             # An admin set this user's password, which implies the old one may be
             # compromised; kill every existing UI session for the target. Revoke-all
@@ -3386,47 +3407,3 @@ async def get_user_daily_activity(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error": f"Failed to fetch analytics: {e}"},
         )
-
-
-async def _user_agent_budget_store(user_id: str, auth: UserAPIKeyAuth, *, write: bool) -> AgentBudgetStore:
-    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
-
-    if prisma_client is None:
-        raise HTTPException(status_code=503, detail="Database is not connected.")
-    is_admin: Final = auth.user_role == LitellmUserRoles.PROXY_ADMIN
-    if not is_admin and (write or auth.user_id != user_id):
-        raise HTTPException(status_code=403, detail="Not authorized to manage agent budgets for this user.")
-    user_row: Final = await get_user_object(
-        user_id=user_id,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        user_id_upsert=False,
-    )
-    if user_row is None:
-        raise HTTPException(status_code=404, detail=f"User '{user_id}' not found.")
-    return AgentBudgetStore(prisma_client)
-
-
-@router.get("/user/{user_id}/agent_budgets", tags=["Internal User management"])
-async def list_user_agent_budgets(
-    user_id: str, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
-) -> tuple[AgentBudget, ...]:
-    """List a user's global per-agent limits and tracked spend."""
-    store: Final = await _user_agent_budget_store(user_id, auth, write=False)
-    return await store.list_user(user_id)
-
-
-@router.put("/user/{user_id}/agent_budgets", tags=["Internal User management"])
-async def update_user_agent_budget(
-    user_id: str, data: AgentBudgetUpdate, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
-) -> tuple[AgentBudget, ...]:
-    """Set a user's global limit for one agent, or remove it with null."""
-    store: Final = await _user_agent_budget_store(user_id, auth, write=True)
-    await store.set_user_limit(
-        user_id=user_id,
-        agent_id=data.agent_id,
-        max_budget=data.max_budget,
-        budget_duration=data.budget_duration,
-        update_duration="budget_duration" in data.model_fields_set,
-    )
-    return await store.list_user(user_id)
