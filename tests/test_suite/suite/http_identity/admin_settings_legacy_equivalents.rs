@@ -403,3 +403,39 @@ fn product_telemetry_is_not_served_by_any_document_and_its_legacy_rows_are_mappe
         );
     }
 }
+
+#[test]
+fn legacy_alerting_and_event_mail_rows_name_documented_operations() {
+    use litellm_test_suite::workspace_root;
+
+    let design = std::fs::read_to_string(
+        workspace_root().join("docs/superpowers/specs/2026-10-31-rust-rewrite-design.md"),
+    )
+    .unwrap();
+    let fixture = std::fs::read_to_string(
+        workspace_root().join("tests/test_suite/fixtures/admin/parity/g41-alerting.toml"),
+    )
+    .unwrap();
+    let table: toml::Table = toml::from_str(&fixture).unwrap();
+    let doc: Value =
+        serde_json::from_str(&litellm_api_http::admin::openapi::admin_document().unwrap()).unwrap();
+    let rows = table["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        let cells: Vec<&str> = row
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cell| cell.as_str().unwrap())
+            .collect();
+        assert!(
+            design.contains(&format!("| {} | `{}` |", cells[0], cells[1])),
+            "{cells:?} is not a row of appendix A.2"
+        );
+        let (method, path) = cells[3].split_once(' ').unwrap();
+        assert!(
+            doc["paths"][path][method.to_lowercase()].is_object(),
+            "{path} {method} is not in the management document"
+        );
+    }
+}
