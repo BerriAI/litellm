@@ -37,6 +37,7 @@ mod responses;
 pub mod scim;
 pub mod search;
 pub mod session;
+pub mod skill_hub;
 mod session_summary;
 pub mod skills_local;
 pub mod ui_config;
