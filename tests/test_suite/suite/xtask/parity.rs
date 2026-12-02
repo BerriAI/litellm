@@ -549,6 +549,42 @@ fn an_enterprise_route_is_flagged_and_a_plain_one_is_not() {
 mod results_parsing {
     use ::xtask::parity::results::{SkipRow, TestOutcome, parse_list, parse_run, parse_skipped};
 
+    const FIXTURE_HINT: &str = "capture it as fixtures/xtask/CAPTURE.md says";
+
+    fn captured(name: &str) -> String {
+        let path = litellm_test_suite::fixture_path(&format!("xtask/{name}"));
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}; {FIXTURE_HINT}", path.display()))
+    }
+
+    #[test]
+    fn the_captured_list_output_names_every_harness_test() {
+        let text = captured("libtest_list.txt");
+        let listed = parse_list(&text);
+        let test_lines = text.lines().filter(|line| line.ends_with(": test")).count();
+        assert!(!listed.is_empty());
+        assert_eq!(listed.len(), test_lines);
+        assert!(
+            listed.iter().all(|id| id.starts_with("harness::")),
+            "{listed:?}"
+        );
+    }
+
+    #[test]
+    fn the_captured_run_output_accounts_for_the_listed_tests() {
+        let listed = parse_list(&captured("libtest_list.txt"));
+        let outcomes = parse_run(&captured("libtest_run.txt")).unwrap();
+        assert!(!outcomes.is_empty());
+        assert!(
+            outcomes.keys().all(|id| listed.contains(id)),
+            "a test ran that the list does not name"
+        );
+        assert!(
+            listed.iter().all(|id| outcomes.contains_key(id)),
+            "a listed test has no result line, so the run was filtered or cut short"
+        );
+    }
+
     #[test]
     fn list_parser_reads_only_test_entries() {
         let listed = parse_list(
@@ -1202,6 +1238,145 @@ mod git_rules {
         assert!(introducing_author(&dir, "docs/parity/waivers.toml", "A1:missing").is_err());
         assert!(is_ancestor(&dir, &first, &second).unwrap());
         assert!(!is_ancestor(&dir, &second, &first).unwrap());
+    }
+
+    use ::xtask::parity::cli::{parse_args, run};
+    use ::xtask::parity::gate::{ParityRule, Report};
+    use ::xtask::parity::rows::{RowStatus, extract_all};
+
+    fn accepted_row_id() -> String {
+        extract_all(&super::design())
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.status.0 == RowStatus::Accepted)
+            .unwrap()
+            .id
+            .0
+    }
+
+    fn ledger_text(row: &str, tests: &str) -> String {
+        format!(
+            "[meta]\nbaseline = \"a713ed6bab\"\n[[evidence]]\nid = \"e1\"\nrows = [\"{row}\"]\ntests = [{tests}]\nkind = \"local\"\nfresh = \"hours72\"\n"
+        )
+    }
+
+    const LEDGER: &str = "docs/parity/ledger.toml";
+
+    /// A repository with the design, an approver and a ledger giving `row` two tests. Returns the
+    /// repository and the commit holding that ledger.
+    fn baseline_repo(name: &str, row: &str) -> (PathBuf, String) {
+        let dir = repo(name);
+        commit(&dir, "docs/design.md", &super::design(), "alice");
+        commit(&dir, "docs/parity/waivers.toml", "waiver = []\n", "alice");
+        commit(
+            &dir,
+            "docs/parity/approvers.toml",
+            "approvers = [\"lead\"]\n",
+            "alice",
+        );
+        let baseline = commit(
+            &dir,
+            LEDGER,
+            &ledger_text(row, "\"t::one\", \"t::two\""),
+            "alice",
+        );
+        (dir, baseline)
+    }
+
+    fn rc_report(dir: &Path, head: &str) -> PathBuf {
+        let path = dir.join("rc.json");
+        std::fs::write(
+            &path,
+            format!("{{\"source_tip\":\"x\",\"head_at_report\":\"{head}\"}}"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn parity(dir: &Path, flags: &[&str]) -> Result<Report, ::xtask::XtaskError> {
+        let mut all = vec![
+            "--design".to_owned(),
+            dir.join("docs/design.md").to_string_lossy().into_owned(),
+            "--ledger".to_owned(),
+            dir.join(LEDGER).to_string_lossy().into_owned(),
+        ];
+        all.extend(flags.iter().map(|s| (*s).to_owned()));
+        run(dir, &parse_args(&all)?, jiff::Timestamp::now())
+    }
+
+    fn ratchet_findings(report: &Report) -> usize {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule == ParityRule::R8Ratchet)
+            .count()
+    }
+
+    #[test]
+    fn cutover_has_no_against_argument_and_uses_the_rc_report_head() {
+        let row = accepted_row_id();
+        let (dir, rc_head) = baseline_repo("parity_cutover_rc_head", &row);
+        commit(&dir, LEDGER, &ledger_text(&row, "\"t::one\""), "alice");
+        let report = rc_report(&dir, &rc_head);
+        let flags = [
+            "--profile",
+            "cutover",
+            "--rc-report",
+            report.to_str().unwrap(),
+        ];
+        let shrunk = parity(&dir, &flags).unwrap();
+        assert_eq!(ratchet_findings(&shrunk), 1, "{:?}", shrunk.findings);
+        let mut with_against = flags.to_vec();
+        with_against.extend(["--against", "HEAD"]);
+        assert!(parity(&dir, &with_against).is_err());
+    }
+
+    #[test]
+    fn rc_report_head_that_is_not_an_ancestor_of_head_fails() {
+        let row = accepted_row_id();
+        let (dir, _) = baseline_repo("parity_rc_head_not_ancestor", &row);
+        let later = commit(&dir, "docs/notes.md", "later", "alice");
+        git(&dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        let report = rc_report(&dir, &later);
+        let err = parity(
+            &dir,
+            &[
+                "--profile",
+                "cutover",
+                "--rc-report",
+                report.to_str().unwrap(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not an ancestor"), "{err}");
+    }
+
+    #[test]
+    fn against_head_in_rc_is_a_noop_and_never_accepted_in_cutover() {
+        let row = accepted_row_id();
+        let (dir, rc_head) = baseline_repo("parity_against_head", &row);
+        commit(&dir, LEDGER, &ledger_text(&row, "\"t::one\""), "alice");
+        let noop = parity(&dir, &["--profile", "rc", "--against", "HEAD"]).unwrap();
+        assert_eq!(ratchet_findings(&noop), 0, "{:?}", noop.findings);
+        let real = parity(&dir, &["--profile", "rc", "--against", &rc_head]).unwrap();
+        assert_eq!(ratchet_findings(&real), 1, "{:?}", real.findings);
+        let report = rc_report(&dir, &rc_head);
+        assert!(
+            parity(
+                &dir,
+                &[
+                    "--profile",
+                    "cutover",
+                    "--rc-report",
+                    report.to_str().unwrap(),
+                    "--against",
+                    "HEAD"
+                ],
+            )
+            .is_err()
+        );
     }
 }
 

@@ -262,7 +262,7 @@ impl BillingRepo for PgBillingRepo {
         next: AdmissionBatch,
         owner: InstanceId,
     ) -> Result<ArmedTurn, AdmitError> {
-        let span = txn_span!("billing.settle_and_arm_txn");
+        let span = txn_span!("billing.session_turn_txn");
         let mut n = Statements::default();
         let result = arm::settle_and_arm(
             &self.pool, &*self.ids, self.cfg, settlement, &next, owner, &mut n,

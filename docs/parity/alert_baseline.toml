@@ -1,6 +1,6 @@
 # Draft. Metric names were taken from the Rust sources at the commit this branch started from. They are not yet confirmed against a running /metrics endpoint (Task 38 step 1 and its test do that),
 # and thresholds are proposals for the owner to review, not frozen values. Every rule alerts when the value is above the threshold. Ratios are 0 to 1, times are seconds, counts are per window. For a timestamp metric the compared value is now minus the metric.
-# threshold_on_call is half of threshold_normal (decision OD-8). litellm_request_log_dropped_total was not found in the sources and must be registered by P8 before this file is accepted.
+# threshold_on_call is half of threshold_normal (decision OD-8). Every metric name is checked against the code by the test xtask::release::handbook_names_exist_in_the_code.
 
 [[rule]]
 name = "request_failure_ratio"

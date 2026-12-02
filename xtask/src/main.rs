@@ -18,7 +18,9 @@ use xtask::deps::{CrateGraph, cargo_metadata, check};
 use xtask::gates::compare::{
     DEFAULT_WARN_MARGIN_SHRINK, diff as diff_verdicts, warnings as margin_warnings,
 };
-use xtask::gates::verdict::Verdict;
+use xtask::gates::verdict::{
+    Verdict, evaluate as evaluate_verdict, load_inputs as load_verdict_inputs,
+};
 use xtask::gen_integrations::run as run_gen_integrations;
 use xtask::host_probe::{rss_samples, startup_runs};
 use xtask::k6_quantiles::{compute as compute_k6_quantiles, compute_shapes as compute_k6_shapes};
@@ -33,7 +35,10 @@ use xtask::parity::cli::{
 };
 use xtask::parity::gate::Profile;
 use xtask::release::{Context as ReleaseContext, run_gate};
-use xtask::release_check::{fill_formula, parse_checksums, verify_formula};
+use xtask::release_check::{
+    ClientMajor, api_path_major, check_client_major, check_versions, collect_versions,
+    fill_formula, parse_checksums, verify_formula,
+};
 use xtask::replay::{
     DEFAULT_FIXTURES, ImportArgs, exit_code as scan_exit_code, import as replay_import,
     parse_flags, scan as replay_scan,
@@ -45,7 +50,7 @@ use xtask::strict_scan::scan as strict_scan;
 use xtask::ttfb_probe::{
     ProbeArgs, ProbeConfig, USAGE as TTFB_USAGE, run as run_ttfb_probe, write_report,
 };
-use xtask::zero_python::{PythonHit, scan};
+use xtask::zero_python::{PythonHit, scan, scan_image};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -67,6 +72,7 @@ fn main() -> ExitCode {
         Some("ttfb-probe") => ttfb_probe_command(args.get(1..).unwrap_or_default()),
         Some("k6-quantiles") => k6_quantiles_command(args.get(1..).unwrap_or_default()),
         Some("bench-compare") => bench_compare_command(args.get(1..).unwrap_or_default()),
+        Some("bench-verdict") => bench_verdict_command(args.get(1..).unwrap_or_default()),
         Some("replay-gate") => replay_gate_command(args.get(1..).unwrap_or_default()),
         Some("parity") => parity_command(args.get(1..).unwrap_or_default()),
         Some("rss-sampler") => rss_sampler_command(args.get(1..).unwrap_or_default()),
@@ -157,11 +163,16 @@ fn console_command(build: bool) -> ExitCode {
 }
 
 fn zero_python_command(flags: &[String]) -> ExitCode {
+    if let [flag, image] = flags
+        && flag == "--image"
+    {
+        return zero_python_image_command(image);
+    }
     let set = match flags {
         [] => FileSet::Tracked,
         [flag] if flag == "--staged" => FileSet::Staged,
         _ => {
-            eprintln!("usage: xtask zero-python [--staged]");
+            eprintln!("usage: xtask zero-python [--staged | --image <oci-or-docker-save-tar>]");
             return ExitCode::from(2);
         }
     };
@@ -171,6 +182,22 @@ fn zero_python_command(flags: &[String]) -> ExitCode {
             for hit in &hits {
                 let reasons: Vec<String> = hit.reasons.iter().map(ToString::to_string).collect();
                 println!("{}: {}", hit.path.display(), reasons.join("; "));
+            }
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("xtask zero-python: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn zero_python_image_command(image: &str) -> ExitCode {
+    match scan_image(std::path::Path::new(image)) {
+        Ok(hits) if hits.is_empty() => ExitCode::SUCCESS,
+        Ok(hits) => {
+            for hit in &hits {
+                println!("{} ({}): {}", hit.path, hit.layer, hit.reason);
             }
             ExitCode::from(1)
         }
@@ -476,6 +503,39 @@ fn print_bench_compare(base: &str, head: &str, threshold: f64) -> Result<(), Xta
     Ok(())
 }
 
+const BENCH_VERDICT_USAGE: &str =
+    "usage: xtask bench-verdict --dir <results dir> --out <verdict.toml>";
+
+fn bench_verdict_command(flags: &[String]) -> ExitCode {
+    let [d, dir, o, out] = flags else {
+        eprintln!("{BENCH_VERDICT_USAGE}");
+        return ExitCode::from(2);
+    };
+    if d != "--dir" || o != "--out" {
+        eprintln!("{BENCH_VERDICT_USAGE}");
+        return ExitCode::from(2);
+    }
+    match write_bench_verdict(dir, out) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(err) => {
+            eprintln!("xtask bench-verdict: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Evaluates the runs of `dir`, writes the verdict to `out`, and reports whether every gate
+/// passed (a gate without a verdict is not a pass).
+fn write_bench_verdict(dir: &str, out: &str) -> Result<bool, XtaskError> {
+    let verdict = evaluate_verdict(&load_verdict_inputs(std::path::Path::new(dir))?)?;
+    std::fs::write(out, verdict.to_toml()?)?;
+    for line in verdict.summary_lines() {
+        println!("{line}");
+    }
+    Ok(verdict.all_pass())
+}
+
 fn license_command(args: &[String]) -> ExitCode {
     let (sub, rest) = args
         .split_first()
@@ -512,9 +572,39 @@ fn license_verify(args: &[String]) -> Result<(), LicenseKeysError> {
 const FORMULA_TEMPLATE: &str = "deploy/homebrew/litellm.rb";
 const RELEASE_FORMULA_USAGE: &str = "usage: xtask release-check formula --version <v> --checksums <file> (--out <file> [--template <file>] | --verify <file>)";
 
+fn versions_command() -> ExitCode {
+    match workspace_root().and_then(|root| print_versions(&root)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("xtask release-check versions: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Fails unless the workspace, chart, extension, provider and client versions agree and the
+/// client major matches the API path major.
+fn print_versions(root: &std::path::Path) -> Result<(), XtaskError> {
+    let versions = collect_versions(root)?;
+    check_versions(&versions)?;
+    if let Some(client) = &versions.client {
+        let api = api_path_major(&std::fs::read_to_string(root.join(xtask::openapi_client::DEFAULT_SPEC))?)?;
+        if check_client_major(client, api)? == ClientMajor::PreRelease {
+            println!(
+                "note: litellm-client {client} is a 0.y.z pre-release, its major is bound to /admin/v{api} from 1.0.0 on"
+            );
+        }
+    }
+    println!("versions agree at {}", versions.workspace);
+    Ok(())
+}
+
 fn release_check_command(args: &[String]) -> ExitCode {
     if args.first().map(String::as_str) == Some("client") {
         return finish("release-check", run_client_check());
+    }
+    if args.first().map(String::as_str) == Some("versions") {
+        return versions_command();
     }
     let Some((_, flags)) = args.split_first().filter(|(sub, _)| *sub == "formula") else {
         eprintln!("{RELEASE_FORMULA_USAGE}");
@@ -1024,6 +1114,6 @@ fn run_client_check() -> Result<(), XtaskError> {
     let spec: serde_json::Value = serde_json::from_slice(&std::fs::read(
         root.join(xtask::openapi_client::DEFAULT_SPEC),
     )?)?;
-    println!("{}", xtask::release_check::check_client_major(&metadata, &spec)?);
+    println!("{}", xtask::release_check::check_client_release(&metadata, &spec)?);
     xtask::release_check::check_client_closure(&metadata)
 }

@@ -305,3 +305,345 @@ mod sql_checks {
         assert_eq!((counts.uncertain, counts.old_non_terminal), (0, 0));
     }
 }
+
+mod seeder {
+    use std::collections::{BTreeMap, HashMap};
+
+    use ::xtask::XtaskError;
+    use litellm_domain::keys::parse_key;
+    use litellm_test_suite::SupportError;
+    use litellm_test_suite::bench_dataset::{
+        BACKGROUND_KEYS_FILE, HOT_KEYS_FILE, KEYS_PER_TEAM, ORGS, SeedArgs, TEAMS_PER_ORG, build,
+        run_seed,
+    };
+    use litellm_test_suite::dist_dir;
+    use litellm_test_suite::pg::TestDb;
+    use litellm_test_suite::tenant::TenantFixture;
+    use ulid::Ulid;
+
+    fn args(url: &str, keys_out: &std::path::Path, extra: &[&str]) -> SeedArgs {
+        let mut flags: Vec<String> = vec![
+            "--db-url".to_owned(),
+            url.to_owned(),
+            "--keys-out".to_owned(),
+            keys_out.display().to_string(),
+            "--policy".to_owned(),
+            "owned-test-case".to_owned(),
+        ];
+        flags.extend(extra.iter().map(|s| (*s).to_owned()));
+        SeedArgs::parse(&flags).unwrap()
+    }
+
+    #[tokio::test]
+    async fn seeder_refuses_a_database_that_already_has_organizations() {
+        let db = TestDb::fresh("bench_seed_occupied").unwrap();
+        let pool = db.pool().await.unwrap();
+        TenantFixture::insert_org_team_key(&pool).await.unwrap();
+        pool.close().await;
+        let out = dist_dir("bench_seed_occupied").unwrap().join("keys");
+        let err = run_seed(&args(&db.url(), &out, &[])).await.unwrap_err();
+        assert!(matches!(err, SupportError::Fixture(_)), "{err}");
+        assert!(!out.join(HOT_KEYS_FILE).exists());
+        let pool = db.pool().await.unwrap();
+        let orgs = litellm_test_suite::bench_dataset::organization_count(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        assert_eq!(orgs, 1, "the refused run must not have written anything");
+    }
+
+    #[tokio::test]
+    async fn seeder_refuses_non_bench_database_names() {
+        let out = dist_dir("bench_seed_names").unwrap().join("keys");
+        let bench_policy = |url: &str| {
+            SeedArgs::parse(&[
+                "--db-url".to_owned(),
+                url.to_owned(),
+                "--keys-out".to_owned(),
+                out.display().to_string(),
+            ])
+            .unwrap()
+        };
+        for name in [
+            "litellm_rust_test",
+            "litellm_rust_bench_t_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "litellm_production",
+            "postgres",
+        ] {
+            // The unreachable host proves the refusal comes before any connection.
+            let url = format!("postgres://unused.invalid/{name}");
+            let err = run_seed(&bench_policy(&url)).await.unwrap_err();
+            assert!(
+                matches!(err, SupportError::Xtask(XtaskError::ForeignDatabase(_))),
+                "{name}: {err}"
+            );
+        }
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn background_key_list_is_zipf_weighted_with_s_1() {
+        let data = build(7);
+        let weights = data.background_key_weights();
+        assert_eq!(weights.len(), (ORGS - 1) * TEAMS_PER_ORG * KEYS_PER_TEAM);
+        let org_of: HashMap<Ulid, usize> = data
+            .orgs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, org)| {
+                org.teams
+                    .iter()
+                    .flat_map(|team| team.keys.iter().map(move |key| (key.id, i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut share: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut previous = 0.0;
+        for (key, cumulative) in &weights {
+            assert!(*cumulative > previous, "cumulative weights must increase");
+            *share.entry(org_of[key]).or_default() += cumulative - previous;
+            previous = *cumulative;
+        }
+        assert_eq!(previous, 1.0);
+        assert!(
+            !share.contains_key(&0),
+            "the hot organization is not background"
+        );
+        assert_eq!(
+            share.len(),
+            ORGS - 1,
+            "every background organization is present"
+        );
+        for rank in [2usize, 5, 10, 50, 999] {
+            let ratio = share[&1] / share[&rank];
+            assert!(
+                (ratio - rank as f64).abs() < 1e-6 * rank as f64,
+                "rank {rank}: ratio {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_keys_of_one_organization_share_its_weight_uniformly() {
+        let data = build(7);
+        let weights = data.background_key_weights();
+        let per_org = TEAMS_PER_ORG * KEYS_PER_TEAM;
+        let first_org: Vec<f64> = weights.iter().take(per_org).map(|(_, w)| *w).collect();
+        let step = first_org[0];
+        for (index, weight) in first_org.iter().enumerate() {
+            assert!((weight - step * (index + 1) as f64).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn the_same_seed_builds_the_same_ids() {
+        let (a, b, c) = (build(3), build(3), build(4));
+        assert_eq!(a.orgs[0].id, b.orgs[0].id);
+        assert_ne!(a.orgs[0].id, c.orgs[0].id);
+        assert_eq!(a.orgs.len(), ORGS);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn seeding_writes_authenticating_secrets_and_a_report_without_the_url() {
+        let db = TestDb::fresh("bench_seed_full").unwrap();
+        let out = dist_dir("bench_seed_full").unwrap().join("keys");
+        let report = run_seed(&args(&db.url(), &out, &["--seed", "3"]))
+            .await
+            .unwrap();
+        assert_eq!(report.organizations, ORGS);
+        assert_eq!(report.keys, ORGS * TEAMS_PER_ORG * KEYS_PER_TEAM);
+        assert_eq!(report.hot_keys, TEAMS_PER_ORG * KEYS_PER_TEAM);
+        assert_eq!(
+            report.background_keys,
+            (ORGS - 1) * TEAMS_PER_ORG * KEYS_PER_TEAM
+        );
+        let text = report.to_toml();
+        assert!(!text.contains("postgres://"), "{text}");
+        assert!(!text.contains(db.name()), "{text}");
+
+        let hot = std::fs::read_to_string(out.join(HOT_KEYS_FILE)).unwrap();
+        let secrets: Vec<&str> = hot.split(',').collect();
+        assert_eq!(secrets.len(), report.hot_keys);
+        let background = std::fs::read_to_string(out.join(BACKGROUND_KEYS_FILE)).unwrap();
+        let lines: Vec<&str> = background.lines().collect();
+        assert_eq!(lines.len(), report.background_keys);
+        let last: Vec<&str> = lines[lines.len() - 1].split('\t').collect();
+        assert_eq!(last[1].parse::<f64>().unwrap(), 1.0);
+        assert!(parse_key(last[0]).is_ok());
+        assert!(secrets.iter().all(|s| !background.contains(s)));
+
+        let parsed = parse_key(secrets[0]).unwrap();
+        let pool = db.pool().await.unwrap();
+        let matching = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM api_keys WHERE key_hash = $1 AND key_prefix = $2"#,
+            parsed.hash.0.as_slice(),
+            parsed.prefix.to_string()
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        assert_eq!(matching, 1);
+    }
+}
+
+mod seed_async_jobs {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use litellm_test_suite::async_job_seed::{SeedJobsArgs, run_seed_jobs};
+    use litellm_test_suite::dist_dir;
+    use litellm_test_suite::pg::TestDb;
+    use litellm_test_suite::tenant::{FixtureOrg, FixtureTeam, TenantFixture};
+    use rand::RngCore;
+    use ulid::Ulid;
+
+    fn config(case: &str) -> std::path::PathBuf {
+        let mut material = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut material);
+        let path = dist_dir(case).unwrap().join("bench.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[kek]\nid = \"bench-kek\"\nmaterial = \"{}\"\n",
+                STANDARD.encode(material)
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn args(db: &TestDb, config: &std::path::Path, count: &str, policy: &str) -> SeedJobsArgs {
+        let flags: Vec<String> = [
+            "--db-url",
+            &db.url(),
+            "--count",
+            count,
+            "--bench-config",
+            &config.display().to_string(),
+            "--upstream-url",
+            "http://127.0.0.1:9/v1",
+            "--policy",
+            policy,
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        SeedJobsArgs::parse(&flags).unwrap()
+    }
+
+    fn orgs(count: usize) -> Vec<FixtureOrg> {
+        (0..count)
+            .map(|i| FixtureOrg {
+                id: Ulid::new(),
+                name: format!("seed-jobs-org-{i}"),
+                teams: vec![FixtureTeam {
+                    id: Ulid::new(),
+                    name: format!("seed-jobs-team-{i}"),
+                    keys: vec![Ulid::new()],
+                }],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_arguments_need_a_positive_count_and_every_path() {
+        let ok = [
+            "--db-url",
+            "postgres://h/litellm_bench_x",
+            "--count",
+            "5",
+            "--bench-config",
+            "b.toml",
+            "--upstream-url",
+            "http://127.0.0.1:9",
+        ];
+        let parse = |extra: &[&str], drop: Option<&str>| {
+            let mut flags: Vec<String> = ok.iter().map(|s| (*s).to_owned()).collect();
+            if let Some(name) = drop {
+                let at = flags.iter().position(|f| f == name).unwrap();
+                flags.drain(at..at + 2);
+            }
+            flags.extend(extra.iter().map(|s| (*s).to_owned()));
+            SeedJobsArgs::parse(&flags)
+        };
+        assert!(parse(&[], None).is_ok());
+        for name in ["--db-url", "--count", "--bench-config", "--upstream-url"] {
+            assert!(parse(&[], Some(name)).is_err(), "{name}");
+        }
+        assert!(parse(&["--count", "0"], Some("--count")).is_err());
+        assert!(parse(&["--policy", "anything"], None).is_err());
+        assert!(parse(&["--extra", "1"], None).is_err());
+    }
+
+    #[tokio::test]
+    async fn seed_async_jobs_refuses_non_bench_databases() {
+        let db = TestDb::fresh("seed_jobs_policy").unwrap();
+        let cfg = config("seed_jobs_policy");
+        let err = run_seed_jobs(&args(&db, &cfg, "1", "bench"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("litellm_rust"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn seed_async_jobs_needs_seeded_tenants() {
+        let db = TestDb::fresh("seed_jobs_empty").unwrap();
+        let cfg = config("seed_jobs_empty");
+        let err = run_seed_jobs(&args(&db, &cfg, "1", "owned-test-case"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("bench_seed"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn seed_async_jobs_hands_each_job_over_through_accept_async_across_all_organizations() {
+        let db = TestDb::fresh("seed_jobs_full").unwrap();
+        let pool = db.pool().await.unwrap();
+        TenantFixture::insert_tenants(&pool, &orgs(3))
+            .await
+            .unwrap();
+        let cfg = config("seed_jobs_full");
+        let report = run_seed_jobs(&args(&db, &cfg, "6", "owned-test-case"))
+            .await
+            .unwrap();
+        assert_eq!((report.jobs, report.organizations), (6, 3));
+        let running = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM async_jobs WHERE state = 'running' AND next_poll_at <= now()"#
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(running, 6, "six running jobs, due now");
+        let pending = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = 'async_pending'"#
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 6, "each job's operation is async_pending");
+        let per_org = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM async_jobs j JOIN teams t ON t.id = j.team_id
+                GROUP BY t.org_id"#
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            per_org,
+            [2, 2, 2],
+            "the jobs are spread evenly over the organizations"
+        );
+        let sealed =
+            sqlx::query_scalar!(r#"SELECT provider_job_ref AS "ref!" FROM async_jobs LIMIT 1"#)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            !sealed.windows(11).any(|w| w == b"batch_bench"),
+            "the provider reference is stored sealed"
+        );
+        pool.close().await;
+    }
+}

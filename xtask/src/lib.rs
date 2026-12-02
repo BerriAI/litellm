@@ -87,4 +87,7 @@ pub enum XtaskError {
     Release(String),
     #[error("parity error: {0}")]
     Parity(String),
+    /// A container image archive could not be read.
+    #[error("image scan: {0}")]
+    Image(String),
 }
