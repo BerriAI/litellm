@@ -677,6 +677,7 @@ pub(crate) async fn build(
             litellm_infra_postgres::admin_models::PgPublicModelGroups::new(parts.pools),
             litellm_infra_postgres::admin_models::PgPublicAgents::new(parts.pools),
             PgSettingsRepo::new(parts.pools),
+            Arc::new(crate::models_wiring::catalog_info(parts.snapshot.clone())),
             public_base_url(cfg)?,
         )),
         Arc::new(cfg.public_catalog.limiter()),

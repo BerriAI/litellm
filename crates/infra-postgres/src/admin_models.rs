@@ -856,6 +856,11 @@ impl PublicModelGroups for PgPublicModelGroups {
                                  WHERE d.model_group_id = g.id AND d.owner_org IS NULL
                                    AND d.deleted_at IS NULL AND d.admin_state = 'enabled'),
                                '{}') AS "providers!: Vec<String>",
+                      COALESCE((SELECT jsonb_agg(DISTINCT jsonb_build_array(d.provider, d.upstream_model))
+                                  FROM deployments d
+                                 WHERE d.model_group_id = g.id AND d.owner_org IS NULL
+                                   AND d.deleted_at IS NULL AND d.admin_state = 'enabled'),
+                               '[]'::jsonb) AS "upstream!: serde_json::Value",
                       h.status AS "health_status?",
                       (extract(epoch from h.checked_at) * 1000000)::bigint AS "health_checked_us?"
                  FROM model_groups g
@@ -881,9 +886,12 @@ impl PublicModelGroups for PgPublicModelGroups {
                     }),
                     _ => None,
                 };
+                let upstream =
+                    serde_json::from_value::<Vec<(String, String)>>(row.upstream).map_err(db)?;
                 Ok(PublicModelGroup {
                     name: row.name,
                     providers: row.providers,
+                    upstream,
                     health,
                 })
             })

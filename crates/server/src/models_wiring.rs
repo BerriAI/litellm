@@ -131,7 +131,7 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
 }
 
 /// The catalog entry of a model as the group listing shows it: text token rates and capabilities.
-fn catalog_info(
+pub(crate) fn catalog_info(
     snapshot: SnapshotHandle,
 ) -> impl Fn(
     Option<litellm_domain::ids::OrgId>,

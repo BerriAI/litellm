@@ -1,15 +1,24 @@
 //! The public catalog (design §8.23.17): the global model groups and agents an administrator marked
 //! public, shown without a login while the platform's hub settings switch the catalog on. A group
 //! or agent of an organization never appears. A group shows its name, the providers of its enabled
-//! deployments and the latest probe result; an agent shows the card its own card route serves (the
-//! endpoint is the gateway's). Nothing of an endpoint, credential, price or limit is in either.
-//! A catalog that was never switched on answers like one that is off.
+//! deployments, its modes and features and the latest probe result; an agent shows the card its own
+//! card route serves (the endpoint is the gateway's). Nothing of an endpoint, credential, upstream
+//! model name, price or limit is in either. A catalog that was never switched on answers like one
+//! that is off.
+//!
+//! Modes and features are the union over the group's enabled global deployments of what the
+//! catalog says of the model each one serves; a deployment whose model has no catalog entry
+//! contributes nothing.
 
+use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::Arc;
 
 use litellm_domain::admin::settings::HubSettings;
 use litellm_domain::platform::agent::card::{gateway_agent_url, served};
-use litellm_ports::admin::{PublicAgents, PublicModelGroup, PublicModelGroups};
+use litellm_ports::admin::{
+    ModelInfoSource, PublicAgents, PublicGroupHealth, PublicModelGroup, PublicModelGroups,
+};
 use litellm_ports::settings::SettingsRepo;
 use serde_json::Value;
 use url::Url;
@@ -17,6 +26,9 @@ use url::Url;
 /// The page size of the `/public/v1` lists when the caller names none, and the most it may name.
 pub const PAGE_SIZE_DEFAULT: u64 = 50;
 pub const PAGE_SIZE_MAX: u64 = 100;
+
+/// The prefix the catalog may put on a capability name; the public name is without it.
+const FEATURE_PREFIX: &str = "supports_";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HubError {
@@ -34,10 +46,22 @@ pub struct HubInfo {
     pub useful_links: Vec<String>,
 }
 
+/// A public model group as the catalog shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicGroup {
+    pub name: String,
+    pub providers: Vec<String>,
+    pub modes: Vec<String>,
+    pub features: Vec<String>,
+    pub health: Option<PublicGroupHealth>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortField {
     ModelGroup,
     Providers,
+    Mode,
+    Features,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,12 +70,14 @@ pub struct SortKey {
     pub descending: bool,
 }
 
-/// A parsed list or facet request. `providers` keeps the groups that have any of the named
-/// providers (empty: no filter); `search` is a case-insensitive substring of the group name.
+/// A parsed list or facet request. Each filter keeps the groups that have any of the named values
+/// (empty: no filter); `search` is a case-insensitive substring of the group name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubQuery {
     pub search: Option<String>,
     pub providers: Vec<String>,
+    pub modes: Vec<String>,
+    pub features: Vec<String>,
     pub sort: Vec<SortKey>,
     pub page: u64,
     pub page_size: u64,
@@ -66,17 +92,23 @@ pub struct HubPage<T> {
     pub has_more: bool,
 }
 
+/// Whether `held` has any of `wanted` (everything matches an empty `wanted`).
+fn any_of(held: &[String], wanted: &[String]) -> bool {
+    wanted.is_empty() || held.iter().any(|value| wanted.contains(value))
+}
+
 /// The groups that match `query`, ordered by its sort keys with the name as the last key.
-fn matching(groups: Vec<PublicModelGroup>, query: &HubQuery) -> Vec<PublicModelGroup> {
+fn matching(groups: Vec<PublicGroup>, query: &HubQuery) -> Vec<PublicGroup> {
     let needle = query.search.as_ref().map(|s| s.to_lowercase());
-    let mut found: Vec<PublicModelGroup> = groups
+    let mut found: Vec<PublicGroup> = groups
         .into_iter()
         .filter(|g| {
             needle
                 .as_ref()
                 .is_none_or(|n| g.name.to_lowercase().contains(n))
-                && (query.providers.is_empty()
-                    || g.providers.iter().any(|p| query.providers.contains(p)))
+                && any_of(&g.providers, &query.providers)
+                && any_of(&g.modes, &query.modes)
+                && any_of(&g.features, &query.features)
         })
         .collect();
     found.sort_by(|a, b| {
@@ -84,6 +116,8 @@ fn matching(groups: Vec<PublicModelGroup>, query: &HubQuery) -> Vec<PublicModelG
             let ordering = match key.field {
                 SortField::ModelGroup => a.name.cmp(&b.name),
                 SortField::Providers => a.providers.cmp(&b.providers),
+                SortField::Mode => a.modes.cmp(&b.modes),
+                SortField::Features => a.features.cmp(&b.features),
             };
             let ordering = if key.descending {
                 ordering.reverse()
@@ -120,15 +154,43 @@ fn paged<T>(rows: Vec<T>, query: &HubQuery) -> HubPage<T> {
     }
 }
 
+/// The facets a catalog serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Facet {
+    Providers,
+    Modes,
+    Features,
+}
+
+impl Facet {
+    pub fn parse(name: &str) -> Option<Facet> {
+        match name {
+            "providers" => Some(Facet::Providers),
+            "modes" => Some(Facet::Modes),
+            "features" => Some(Facet::Features),
+            _ => None,
+        }
+    }
+
+    fn values(self, group: PublicGroup) -> Vec<String> {
+        match self {
+            Facet::Providers => group.providers,
+            Facet::Modes => group.modes,
+            Facet::Features => group.features,
+        }
+    }
+}
+
 pub trait PublicModelHubFlows: Send + Sync + 'static {
-    fn groups(&self) -> impl Future<Output = Result<Vec<PublicModelGroup>, HubError>> + Send;
+    fn groups(&self) -> impl Future<Output = Result<Vec<PublicGroup>, HubError>> + Send;
     fn group_page(
         &self,
         query: &HubQuery,
-    ) -> impl Future<Output = Result<HubPage<PublicModelGroup>, HubError>> + Send;
-    /// The distinct providers of the groups that match `query`, sorted.
-    fn provider_facet(
+    ) -> impl Future<Output = Result<HubPage<PublicGroup>, HubError>> + Send;
+    /// The distinct values of `facet` over the groups that match `query`, sorted.
+    fn facet(
         &self,
+        facet: Facet,
         query: &HubQuery,
     ) -> impl Future<Output = Result<HubPage<String>, HubError>> + Send;
     /// The public agents' cards as their own card routes serve them.
@@ -140,17 +202,26 @@ pub struct PublicModelHub<G, A, S> {
     groups: G,
     agents: A,
     settings: S,
+    catalog: Arc<dyn ModelInfoSource>,
     base: Url,
 }
 
 impl<G: PublicModelGroups, A: PublicAgents, S: SettingsRepo> PublicModelHub<G, A, S> {
-    /// `base` is the externally reachable origin of the gateway (`public_base_url`): the agents'
-    /// cards name their gateway endpoint under it.
-    pub fn new(groups: G, agents: A, settings: S, base: Url) -> PublicModelHub<G, A, S> {
+    /// `catalog` answers for the models of global deployments (no owner organization); `base` is
+    /// the externally reachable origin of the gateway (`public_base_url`): the agents' cards name
+    /// their gateway endpoint under it.
+    pub fn new(
+        groups: G,
+        agents: A,
+        settings: S,
+        catalog: Arc<dyn ModelInfoSource>,
+        base: Url,
+    ) -> PublicModelHub<G, A, S> {
         PublicModelHub {
             groups,
             agents,
             settings,
+            catalog,
             base,
         }
     }
@@ -177,34 +248,58 @@ impl<G: PublicModelGroups, A: PublicAgents, S: SettingsRepo> PublicModelHub<G, A
         }
     }
 
-    async fn listed_groups(&self) -> Result<Vec<PublicModelGroup>, HubError> {
+    /// The union of the catalog's mode and capability names over the group's deployments.
+    fn shown(&self, group: PublicModelGroup) -> PublicGroup {
+        let mut modes = BTreeSet::new();
+        let mut features = BTreeSet::new();
+        for (provider, model) in &group.upstream {
+            let Some(info) = self.catalog.info(None, provider, model) else {
+                continue;
+            };
+            modes.extend(info.mode);
+            features.extend(info.supports.into_iter().map(|name| {
+                name.strip_prefix(FEATURE_PREFIX)
+                    .map_or(name.clone(), str::to_owned)
+            }));
+        }
+        PublicGroup {
+            name: group.name,
+            providers: group.providers,
+            modes: modes.into_iter().collect(),
+            features: features.into_iter().collect(),
+            health: group.health,
+        }
+    }
+
+    async fn listed_groups(&self) -> Result<Vec<PublicGroup>, HubError> {
         self.enabled_settings().await?;
-        self.groups.list().await.map_err(|error| {
+        let groups = self.groups.list().await.map_err(|error| {
             tracing::error!(%error, "public_hub_groups_read_failed");
             HubError::Unavailable
-        })
+        })?;
+        Ok(groups.into_iter().map(|g| self.shown(g)).collect())
     }
 }
 
 impl<G: PublicModelGroups + 'static, A: PublicAgents + 'static, S: SettingsRepo + 'static>
     PublicModelHubFlows for PublicModelHub<G, A, S>
 {
-    async fn groups(&self) -> Result<Vec<PublicModelGroup>, HubError> {
+    async fn groups(&self) -> Result<Vec<PublicGroup>, HubError> {
         self.listed_groups().await
     }
 
-    async fn group_page(&self, query: &HubQuery) -> Result<HubPage<PublicModelGroup>, HubError> {
+    async fn group_page(&self, query: &HubQuery) -> Result<HubPage<PublicGroup>, HubError> {
         Ok(paged(matching(self.listed_groups().await?, query), query))
     }
 
-    async fn provider_facet(&self, query: &HubQuery) -> Result<HubPage<String>, HubError> {
-        let mut providers: Vec<String> = matching(self.listed_groups().await?, query)
+    async fn facet(&self, facet: Facet, query: &HubQuery) -> Result<HubPage<String>, HubError> {
+        let mut values: Vec<String> = matching(self.listed_groups().await?, query)
             .into_iter()
-            .flat_map(|g| g.providers)
+            .flat_map(|g| facet.values(g))
             .collect();
-        providers.sort();
-        providers.dedup();
-        Ok(paged(providers, query))
+        values.sort();
+        values.dedup();
+        Ok(paged(values, query))
     }
 
     async fn agents(&self) -> Result<Vec<Value>, HubError> {

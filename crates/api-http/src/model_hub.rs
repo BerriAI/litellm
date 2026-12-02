@@ -15,10 +15,9 @@ use http::header::CACHE_CONTROL;
 use http::request::Parts;
 use http::{HeaderValue, StatusCode};
 use litellm_app::admin::model_hub::{
-    HubError, HubPage, HubQuery, PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, PublicModelHubFlows, SortField,
-    SortKey,
+    Facet, HubError, HubPage, HubQuery, PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, PublicGroup,
+    PublicModelHubFlows, SortField, SortKey,
 };
-use litellm_ports::admin::PublicModelGroup;
 use serde::Serialize;
 
 use crate::admin::shape;
@@ -42,6 +41,10 @@ pub struct ModelHubHealthView {
 pub struct ModelHubGroupView {
     pub model_group: String,
     pub providers: Vec<String>,
+    /// The modes of the models the group serves, from the price catalog.
+    pub modes: Vec<String>,
+    /// The capabilities of those models (`function_calling`, `vision`, ...), from the catalog.
+    pub features: Vec<String>,
     pub health: Option<ModelHubHealthView>,
 }
 
@@ -92,10 +95,12 @@ pub fn router<S: PublicModelHubFlows>(
         })
 }
 
-fn group_view(group: PublicModelGroup) -> ModelHubGroupView {
+fn group_view(group: PublicGroup) -> ModelHubGroupView {
     ModelHubGroupView {
         model_group: group.name,
         providers: group.providers,
+        modes: group.modes,
+        features: group.features,
         health: group.health.map(|health| ModelHubHealthView {
             status: health.status,
             checked_at: health.checked_at.to_string(),
@@ -156,22 +161,28 @@ async fn info<S: PublicModelHubFlows>(State(st): State<HubState<S>>, parts: Part
 
 /// The query names the list accepts; a name outside it is refused, since a silently ignored
 /// filter would return more than the caller asked to see.
-const LIST_PARAMS: [&str; 6] = [
+const LIST_PARAMS: [&str; 9] = [
     "page",
     "page_size",
     "sort",
     "search",
     "filter[providers]",
     "filter[providers][in]",
+    "filter[mode]",
+    "filter[mode][in]",
+    "filter[features][in]",
 ];
-const FACET_PARAMS: [&str; 5] = [
+const FACET_PARAMS: [&str; 8] = [
     "page",
     "page_size",
     "search",
     "filter[providers]",
     "filter[providers][in]",
+    "filter[mode]",
+    "filter[mode][in]",
+    "filter[features][in]",
 ];
-const SORT_FIELDS: [&str; 2] = ["model_group", "providers"];
+const SORT_FIELDS: [&str; 4] = ["model_group", "providers", "mode", "features"];
 /// The most values one `[in]` filter carries and the longest search text.
 const MAX_FILTER_VALUES: usize = 20;
 const MAX_SEARCH_CHARS: usize = 200;
@@ -238,6 +249,8 @@ fn sort_keys(raw: &str) -> Result<Vec<SortKey>, Response> {
         let field = match name {
             "model_group" => SortField::ModelGroup,
             "providers" => SortField::Providers,
+            "mode" => SortField::Mode,
+            "features" => SortField::Features,
             _ => {
                 return Err(problem(
                     StatusCode::BAD_REQUEST,
@@ -313,21 +326,31 @@ fn hub_query(raw: Option<&str>, allowed: &[&str]) -> Result<HubQuery, Response> 
             "'search' is at most {MAX_SEARCH_CHARS} characters."
         )));
     }
-    let mut providers: Vec<String> = value("filter[providers]")
-        .map(str::to_owned)
-        .into_iter()
-        .collect();
-    if let Some(list) = value("filter[providers][in]") {
-        providers.extend(list.split(',').map(|p| p.trim().to_owned()));
-    }
-    if providers.len() > MAX_FILTER_VALUES || providers.iter().any(String::is_empty) {
-        return Err(invalid(format!(
-            "'filter[providers]' takes 1 to {MAX_FILTER_VALUES} non-empty values."
-        )));
-    }
+    // `filter[x]` is one value (`eq`), `filter[x][in]` a comma separated list; both add to one set.
+    let filter = |name: &str, with_eq: bool| -> Result<Vec<String>, Response> {
+        let mut values: Vec<String> = if with_eq {
+            value(&format!("filter[{name}]"))
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(list) = value(&format!("filter[{name}][in]")) {
+            values.extend(list.split(',').map(|v| v.trim().to_owned()));
+        }
+        if values.len() > MAX_FILTER_VALUES || values.iter().any(String::is_empty) {
+            return Err(invalid(format!(
+                "'filter[{name}]' takes 1 to {MAX_FILTER_VALUES} non-empty values."
+            )));
+        }
+        Ok(values)
+    };
     Ok(HubQuery {
         search,
-        providers,
+        providers: filter("providers", true)?,
+        modes: filter("mode", true)?,
+        features: filter("features", false)?,
         sort,
         page,
         page_size,
@@ -395,7 +418,7 @@ fn admitted<S>(st: &HubState<S>, parts: &Parts) -> Result<(), Response> {
     admit_public(parts, &st.edge, &st.limiter)
 }
 
-#[utoipa::path(get, path = "/public/v1/model_hub", tag = "console", operation_id = "public_v1_model_hub", params(("page" = Option<u64>, Query), ("page_size" = Option<u64>, Query, description = "default 50, at most 100"), ("sort" = Option<String>, Query, description = "model_group or providers, comma separated, `-` for descending"), ("search" = Option<String>, Query), ("filter[providers]" = Option<String>, Query), ("filter[providers][in]" = Option<String>, Query)), responses((status = 200, body = ModelHubListReply), (status = 400, body = ProblemReply), (status = 404, body = ProblemReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = ProblemReply)))]
+#[utoipa::path(get, path = "/public/v1/model_hub", tag = "console", operation_id = "public_v1_model_hub", params(("page" = Option<u64>, Query), ("page_size" = Option<u64>, Query, description = "default 50, at most 100"), ("sort" = Option<String>, Query, description = "model_group, providers, mode or features, comma separated, `-` for descending"), ("search" = Option<String>, Query), ("filter[providers]" = Option<String>, Query), ("filter[providers][in]" = Option<String>, Query), ("filter[mode]" = Option<String>, Query), ("filter[mode][in]" = Option<String>, Query), ("filter[features][in]" = Option<String>, Query)), responses((status = 200, body = ModelHubListReply), (status = 400, body = ProblemReply), (status = 404, body = ProblemReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = ProblemReply)))]
 async fn v1_list<S: PublicModelHubFlows>(State(st): State<HubState<S>>, parts: Parts) -> Response {
     if let Err(refused) = admitted(&st, &parts) {
         return refused;
@@ -416,7 +439,7 @@ async fn v1_list<S: PublicModelHubFlows>(State(st): State<HubState<S>>, parts: P
     }
 }
 
-#[utoipa::path(get, path = "/public/v1/model_hub/{facet}", tag = "console", operation_id = "public_v1_model_hub_facet", params(("facet" = String, Path, description = "providers"), ("page" = Option<u64>, Query), ("page_size" = Option<u64>, Query), ("search" = Option<String>, Query), ("filter[providers]" = Option<String>, Query), ("filter[providers][in]" = Option<String>, Query)), responses((status = 200, body = ModelHubFacetReply), (status = 400, body = ProblemReply), (status = 404, body = ProblemReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = ProblemReply)))]
+#[utoipa::path(get, path = "/public/v1/model_hub/{facet}", tag = "console", operation_id = "public_v1_model_hub_facet", params(("facet" = String, Path, description = "providers, modes or features"), ("page" = Option<u64>, Query), ("page_size" = Option<u64>, Query), ("search" = Option<String>, Query), ("filter[providers]" = Option<String>, Query), ("filter[providers][in]" = Option<String>, Query), ("filter[mode]" = Option<String>, Query), ("filter[mode][in]" = Option<String>, Query), ("filter[features][in]" = Option<String>, Query)), responses((status = 200, body = ModelHubFacetReply), (status = 400, body = ProblemReply), (status = 404, body = ProblemReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = ProblemReply)))]
 async fn v1_facet<S: PublicModelHubFlows>(
     State(st): State<HubState<S>>,
     axum::extract::Path(facet): axum::extract::Path<String>,
@@ -425,16 +448,15 @@ async fn v1_facet<S: PublicModelHubFlows>(
     if let Err(refused) = admitted(&st, &parts) {
         return refused;
     }
-    // `modes` and `features` need the catalog entry of a group's model, which a group does not
-    // name, so only the providers facet exists.
-    if facet != "providers" {
+    // A facet the catalog does not have looks like a route that does not exist.
+    let Some(facet) = Facet::parse(&facet) else {
         return problem_failure(HubError::Disabled);
-    }
+    };
     let query = match hub_query(parts.uri.query(), &FACET_PARAMS) {
         Ok(query) => query,
         Err(refused) => return refused,
     };
-    match st.service.provider_facet(&query).await {
+    match st.service.facet(facet, &query).await {
         Ok(page) => cacheable(json_reply(
             StatusCode::OK,
             &shape(&ModelHubFacetReply {
