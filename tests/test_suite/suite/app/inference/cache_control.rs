@@ -3,9 +3,16 @@
 //! prompt kept as raw JSON) and re-encode the request only when one was placed.
 
 use litellm_app::inference::{CallEndpoint, ChatEndpoint, MessagesEndpoint};
+use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cache::{BreakpointDialect, CachePolicy};
 use litellm_protocol::{chat, messages};
+use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
+use url::Url;
+
+use super::rig::{ANTHROPIC_STUB, OPENAI_STUB, Rig, STUB, StubChat, closed_base};
+use crate::app::admission::e2e::Setup;
+use crate::support::bounded;
 
 fn policy(points: Value) -> CachePolicy {
     serde_json::from_value(json!({ "cache_control_injection_points": points })).unwrap()
@@ -163,4 +170,146 @@ fn messages_request_takes_only_the_anthropic_dialect() {
     .unwrap();
     assert_eq!(added, 0);
     assert_eq!(wire(&request), body);
+}
+
+const CLAUDE: &str = "claude-sonnet-4-5";
+const GPT: &str = "gpt-5.6";
+
+fn marking_group(points: bool) -> GroupPolicy {
+    GroupPolicy {
+        cache: if points {
+            policy(json!([{"location": "message", "index": -1}]))
+        } else {
+            CachePolicy::default()
+        },
+        ..GroupPolicy::default()
+    }
+}
+
+/// One call to a group whose single deployment is served by `provider` at `base`; the messages
+/// the stub of that provider received.
+async fn sent_messages(
+    name: &str,
+    provider: &str,
+    base: Url,
+    model: &str,
+    points: bool,
+    stub_of: impl FnOnce(&Rig) -> &std::sync::Arc<StubChat>,
+) -> Vec<Value> {
+    let mut rig = Rig::open(name, Setup::default()).await;
+    let group = rig
+        .group("marked", ModelGroupKind::Exact, marking_group(points))
+        .await;
+    rig.deployment(group, provider, base, model).await;
+    rig.publish().await;
+    rig.call(
+        json!({"model": "marked", "max_tokens": 5,
+               "messages": [{"role": "user", "content": "hi"}]}),
+        &[],
+    )
+    .await
+    .unwrap();
+    let seen = stub_of(&rig).seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "one call reached the provider");
+    let messages = wire(&seen[0])["messages"].as_array().unwrap().clone();
+    rig.close().await;
+    messages
+}
+
+fn is_marked(messages: &[Value]) -> bool {
+    let text = Value::Array(messages.to_vec()).to_string();
+    text.contains("cache_control") || text.contains("prompt_cache_breakpoint")
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_attempt_served_by_anthropic_carries_the_groups_cache_control() {
+    bounded(async {
+        let sent = sent_messages(
+            "cc_anthropic",
+            ANTHROPIC_STUB,
+            closed_base(),
+            CLAUDE,
+            true,
+            |r| &r.stub_anthropic,
+        )
+        .await;
+        assert_eq!(
+            sent[0]["content"],
+            json!([{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_attempt_served_by_openai_itself_carries_the_breakpoint_dialect() {
+    bounded(async {
+        let base = Url::parse("https://api.openai.com/v1").unwrap();
+        let sent = sent_messages("cc_openai", OPENAI_STUB, base, GPT, true, |r| {
+            &r.stub_openai
+        })
+        .await;
+        assert_eq!(
+            sent[0]["content"],
+            json!([{"type": "text", "text": "hi", "prompt_cache_breakpoint": {"mode": "explicit"}}])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_attempt_served_by_another_provider_id_is_left_unmarked() {
+    bounded(async {
+        let sent = sent_messages("cc_other", STUB, closed_base(), CLAUDE, true, |r| &r.stub).await;
+        assert!(!is_marked(&sent), "{sent:?}");
+        assert_eq!(sent[0]["content"], json!("hi"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_openai_compatible_deployment_on_another_host_is_left_unmarked() {
+    bounded(async {
+        let base = Url::parse("https://openai-compatible.example.test/v1").unwrap();
+        let sent = sent_messages("cc_compat", OPENAI_STUB, base, GPT, true, |r| {
+            &r.stub_openai
+        })
+        .await;
+        assert!(!is_marked(&sent), "{sent:?}");
+        let lookalike = Url::parse("https://api.openai.com.example.test/v1").unwrap();
+        let sent = sent_messages("cc_lookalike", OPENAI_STUB, lookalike, GPT, true, |r| {
+            &r.stub_openai
+        })
+        .await;
+        assert!(!is_marked(&sent), "{sent:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_group_with_no_injection_policy_is_left_unmarked_on_both_providers() {
+    bounded(async {
+        let sent = sent_messages(
+            "cc_none_a",
+            ANTHROPIC_STUB,
+            closed_base(),
+            CLAUDE,
+            false,
+            |r| &r.stub_anthropic,
+        )
+        .await;
+        assert!(!is_marked(&sent), "{sent:?}");
+        let base = Url::parse("https://api.openai.com/v1").unwrap();
+        let sent = sent_messages("cc_none_o", OPENAI_STUB, base, GPT, false, |r| {
+            &r.stub_openai
+        })
+        .await;
+        assert!(!is_marked(&sent), "{sent:?}");
+    })
+    .await;
 }
