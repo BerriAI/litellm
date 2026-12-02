@@ -1,0 +1,37 @@
+# ADR 044: 交付物与发布：CLI、镜像、版本一致性与未决的发布动作
+
+Status: Accepted in part **[设计方决定，控制方签字，用户可否决]**（P11 计划 OD-1 至 OD-17，Task 42b；设计 §8.27；本记录写于 2026-12-02，只记录计划与账本里已经裁定、且能在树 `989c3bd317` 里找到对应物的决定；未裁定项在最后一节单列，不当作已决）
+
+## Context
+
+设计 §8.27 只写了交付物清单，没有写 CLI 退出码、输出格式、凭证存储的平台差异、探针子命令、`db init` 在已初始化库上的行为、版本号规则与发布动作。P11 计划把这些列为开放决策 OD-1 至 OD-17。编号：`adr_043` 是单一加密 provider（P11 Task 5），本记录是计划为 Task 42b 预分配的 `adr_044`；`adr_045` 记录 OD-16（`litellm-client` 的发布方案）。
+
+## Decision（已裁定并有代码对应物）
+
+- **CLI 退出码（OD-3）**：0 成功，1 未分类，2 用法错误，3 未登录或令牌失效，4 权限不足，5 未找到，6 版本冲突或前置条件失败，7 网络或服务端不可用。与 `litellm-server` 的 0 至 4 分开（`crates/cli/src/exit.rs:9`）。
+- **CLI 输出（OD-4）**：`--output table|json`，不做 yaml（`crates/cli/src/output.rs:7`）。
+- **凭证存储（OD-5）**：macOS 与 Windows 用系统 keyring，Linux 默认 0600 文件存储，不用 Linux 内核 keyutils，Secret Service 在 musl 下的行为未实证前不引入（`crates/cli/Cargo.toml:42`，`crates/cli/src/store/`）。设计 §8.27.1 写的 Secret Service 据此收窄。
+- **探针子命令（OD-6）**：`litellm-server healthcheck [--ready]` 与 `drain`，见设计 §8.27.4 的回写。镜像的 `HEALTHCHECK` 用前者（`deploy/docker/Dockerfile:16`）。
+- **非 TLS 远端（OD-11）**：拒绝非回环主机的 `http://`，回环只认字面 `127.0.0.0/8`、`::1`、`localhost`，不做 DNS 判定（`crates/client/src/builder.rs:26`，裁定 E-T8-1，2026-11-12）。
+- **`db init` 幂等（OD-15）**：已初始化且 `schema_meta` 哈希等于本二进制时退出 0，不执行任何语句（`crates/server/src/startup.rs:378`）。计划另写了"事务内先取固定键 `pg_advisory_xact_lock`"，该锁在 `startup.rs` 中**未核对到**，不记为已决，见下。
+- **版本号（OD-12）**：P12 门禁前一律 `0.y.z`；GA 时 client 主版本等于 `/admin/v<N>` 的 N。`xtask release-check versions` 断言 workspace、chart `appVersion`、VS Code 扩展、provider 与 client 版本一致（`xtask/src/release_check.rs`，用例 `xtask::release_check::versions`）。provider 暂无版本文件，该项为 `None`。
+- **Windows（OD-13）**：只编译，不做运行测试，登记欠账 P11-G8。
+- **OpenAPI 到 client（OD-2）**：`typify` 生成 schema 类型，xtask 生成操作表，手写泛型调用层。
+- **Terraform 验收网关来源（OD-7）**：默认 `ServerProcess`，testcontainers 变体为 live 用例。
+- **默认只构建，不发布（OD-9）**：每个发布目的地需要用户的账号、令牌或密钥，工作流默认 `publish: false`。
+
+## 未裁定或与计划不一致（不是决定）
+
+- OD-1（CI 托管位置）：2026-11-12 用户裁定"CI later, not now"（E-OD1-1），CI 相关任务推迟。树里只有 `.github/workflows/saml-xmlsec1-crosscheck.yml`。
+- OD-8（cosign keyless 与 SBOM）、OD-10（`git-cliff`）：**需用户确认**，未确认，`cliff.toml` 与发布工作流步骤未写。
+- OD-14（AWS 与 GCP 计算目标）：计划要求先核对官方文档再定，核对结果见 Task 39、40 的账本，不在本记录里下结论。
+- OD-17（交付物 profile）：计划写 `release-fast`；用户 2026-11-24 的裁定改为只用 Cargo 内置 `release`，`deploy/docker/Dockerfile:8` 用 `--release`，以后者为准，计划条目作废。
+- OD-6 的 `drain` 实际从 `server.drain_token` 读取，不是计划写的环境变量 `LITELLM_DRAIN_TOKEN`。
+
+## Alternatives Considered
+
+见 P11 计划 OD 表各行的"选项"列，本记录不重复。
+
+## Consequences
+
+发布前的版本一致性有机器检查；发布动作本身（crates.io、Marketplace、Terraform Registry、签名）全部等用户确认。
