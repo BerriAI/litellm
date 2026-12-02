@@ -184,7 +184,7 @@ fn enumerate(root: &Path) -> std::io::Result<Vec<SampleDir>> {
                     out.push(SampleDir {
                         id: format!("{cell}/{}", name(&sample)),
                         cell: cell.clone(),
-                        family: client_family(&name(&provider), &name(&family)),
+                        family: client_family(&name(&provider), &name(&family), &name(&mode)),
                         path: sample,
                     });
                 }
@@ -202,25 +202,69 @@ fn enumerate(root: &Path) -> std::io::Result<Vec<SampleDir>> {
 pub(crate) const BRIDGES_DIR: &str = "bridges";
 
 /// The family whose client path a sample is sent to: the family directory itself, or for a
-/// bridge sample the family of the bridge's source protocol. A bridge whose source protocol has
-/// no family here (generateContent, interactions, a2a) keeps its name, which has no client path,
-/// so the case that owns them records a skip naming the reason (generateContent carries the model in the path and an a2a call is JSON-RPC to an agent card; the driver speaks neither).
-pub(crate) fn client_family(provider: &str, directory: &str) -> String {
+/// bridge sample the family of the bridge's source protocol and mode. The model group of a
+/// generateContent or a2a sample is the `model` of its `request.json`: it goes in the request
+/// path (`/v1beta/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`) or names the
+/// agent (`/a2a/{agent}`) and is not sent in the body.
+pub(crate) fn client_family(provider: &str, directory: &str, mode: &str) -> String {
     if provider != BRIDGES_DIR {
         return directory.to_owned();
     }
+    let streaming = mode == "stream";
     match directory {
         "b1" | "b2" => "chat",
         "b3" | "b4" => "msg",
         "b5" | "b6" => "resp",
         "b7a" | "b7b" | "b7c" => "tc",
         "b9a" | "b9b" | "b9c" => "interactions",
+        "b8a" | "b8b" | "b8c" if streaming => "generate_content_stream",
+        "b8a" | "b8b" | "b8c" => "generate_content",
+        "b10a" | "b10b" | "b10c" if streaming => "a2a_stream",
+        "b10a" | "b10b" | "b10c" => "a2a",
         other => other,
     }
     .to_owned()
 }
 
-fn client_path(family: &str) -> Option<&'static str> {
+fn client_path(family: &str, request: &Value) -> Option<String> {
+    let model = request.get("model").and_then(Value::as_str);
+    Some(match family {
+        "generate_content" => format!("/v1beta/models/{}:generateContent", model?),
+        "generate_content_stream" => {
+            format!("/v1beta/models/{}:streamGenerateContent?alt=sse", model?)
+        }
+        "a2a" | "a2a_stream" => format!("/a2a/{}", model?),
+        _ => return client_fixed(family).map(str::to_owned),
+    })
+}
+
+/// The body a client of `family` sends for the recorded `request`: the request itself, without the
+/// model for generateContent, and for a2a a JSON-RPC `message/send` or `message/stream` call whose
+/// params are the request without the agent (a request that already is a JSON-RPC call is sent
+/// as it is).
+fn client_body(family: &str, request: &Value) -> String {
+    let without_model = || {
+        let mut rest = request.clone();
+        if let Some(map) = rest.as_object_mut() {
+            map.remove("model");
+        }
+        rest
+    };
+    match family {
+        "generate_content" | "generate_content_stream" => without_model().to_string(),
+        "a2a" | "a2a_stream" if request.get("jsonrpc").is_some() => request.to_string(),
+        "a2a" | "a2a_stream" => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": if family == "a2a_stream" { "message/stream" } else { "message/send" },
+            "params": without_model(),
+        })
+        .to_string(),
+        _ => request.to_string(),
+    }
+}
+
+fn client_fixed(family: &str) -> Option<&'static str> {
     Some(match family {
         "chat" => "/v1/chat/completions",
         "msg" => "/v1/messages",
@@ -393,8 +437,8 @@ async fn replay_through_gateway(
     targets: &[GroupConfig],
     scenario: &Scenario,
 ) -> Result<Replayed, String> {
-    let path =
-        client_path(family).ok_or_else(|| format!("family `{family}` has no client path"))?;
+    let path = client_path(family, &sample.request)
+        .ok_or_else(|| format!("family `{family}` has no client path"))?;
     let served = scenario.served(sample);
     let upstream = match scenario.fault {
         Some((fault, window)) => ReplayUpstream::start_with_fault_in(&served, fault, window).await,
@@ -404,7 +448,8 @@ async fn replay_through_gateway(
     let outcome = run_gateway(
         case,
         sample,
-        path,
+        family,
+        &path,
         group,
         targets,
         &upstream.base_url,
@@ -468,6 +513,7 @@ async fn create_group(
 async fn run_gateway(
     case: &str,
     sample: &Sample,
+    family: &str,
     path: &str,
     group: &GroupConfig,
     targets: &[GroupConfig],
@@ -549,9 +595,13 @@ async fn run_gateway(
         .await
         .map_err(|err| err.to_string())?;
     let bodies: Vec<String> = if scenario.requests.is_empty() {
-        vec![sample.request.to_string()]
+        vec![client_body(family, &sample.request)]
     } else {
-        scenario.requests.iter().map(Value::to_string).collect()
+        scenario
+            .requests
+            .iter()
+            .map(|request| client_body(family, request))
+            .collect()
     };
     let mut replies = Vec::new();
     for body in &bodies {
@@ -568,11 +618,12 @@ async fn run_gateway(
     let last_request = bodies
         .last()
         .and_then(|b| serde_json::from_str::<Value>(b).ok());
-    let streamed = last_request
-        .as_ref()
-        .and_then(|r| r.get("stream"))
-        .and_then(Value::as_bool)
-        == Some(true);
+    let streamed = family.ends_with("_stream")
+        || last_request
+            .as_ref()
+            .and_then(|r| r.get("stream"))
+            .and_then(Value::as_bool)
+            == Some(true);
     let reply = replies
         .last()
         .ok_or_else(|| "the client sent nothing".to_owned())?;
@@ -735,7 +786,7 @@ pub(crate) async fn replay_scenario(
     let sample_dir = SampleDir {
         id: format!("{provider}/{family}/{mode}/{id}"),
         cell: format!("{provider}/{family}/{mode}"),
-        family: client_family(provider, family),
+        family: client_family(provider, family, mode),
         path: dir.to_path_buf(),
     };
     let (sample, group, targets) = prepare(&root, shared.as_ref(), &sample_dir)?;
@@ -895,4 +946,39 @@ fn a_group_names_its_fallback_groups_and_nothing_else() {
     assert_eq!(parsed.group[1].fallbacks, FallbackConfig::default());
     let unknown = text.replace("generic = [\"n\"]", "generic = [\"n\"]\nsurprise = 1");
     assert!(parse_gateway(&unknown).is_err());
+}
+
+#[test]
+fn generate_content_and_a2a_clients_take_the_model_from_the_recorded_request() {
+    let request =
+        serde_json::json!({"model": "planner", "contents": [{"parts": [{"text": "hi"}]}]});
+    assert_eq!(
+        client_family("bridges", "b8a", "non_stream"),
+        "generate_content"
+    );
+    assert_eq!(
+        client_family("bridges", "b8c", "stream"),
+        "generate_content_stream"
+    );
+    assert_eq!(client_family("bridges", "b10b", "stream"), "a2a_stream");
+    assert_eq!(client_family("bridges", "b10a", "non_stream"), "a2a");
+    assert_eq!(client_family("openai", "chat", "stream"), "chat");
+    assert_eq!(
+        client_path("generate_content", &request).unwrap(),
+        "/v1beta/models/planner:generateContent"
+    );
+    assert_eq!(
+        client_path("generate_content_stream", &request).unwrap(),
+        "/v1beta/models/planner:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(client_path("a2a", &request).unwrap(), "/a2a/planner");
+    assert!(client_path("generate_content", &serde_json::json!({})).is_none());
+    let body: Value = serde_json::from_str(&client_body("generate_content", &request)).unwrap();
+    assert!(body.get("model").is_none() && body.get("contents").is_some());
+    let rpc: Value = serde_json::from_str(&client_body("a2a_stream", &request)).unwrap();
+    assert_eq!(rpc["method"], "message/stream");
+    assert_eq!(rpc["jsonrpc"], "2.0");
+    assert!(rpc["params"].get("model").is_none());
+    let rpc: Value = serde_json::from_str(&client_body("a2a", &request)).unwrap();
+    assert_eq!(rpc["method"], "message/send");
 }
