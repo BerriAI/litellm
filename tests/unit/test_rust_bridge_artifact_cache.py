@@ -14,6 +14,7 @@ import pytest
 
 REPOSITORY: Path = Path(__file__).resolve().parents[2]
 MODEL_PRICE_PATH = "model_prices_and_context_window.json"
+LICENSE_PUBLIC_KEY_PATH = "litellm/proxy/auth/public_key.pem"
 TRUSTED_RUN: Mapping[str, object] = {
     "id": 42,
     "run_attempt": 1,
@@ -108,6 +109,7 @@ def _fingerprint(cache: CacheTools) -> dict[str, object]:
         {
             "litellm/rust/crates/python-bridge/src/lib.rs": "rust-source-hash",
             MODEL_PRICE_PATH: "model-price-hash",
+            LICENSE_PUBLIC_KEY_PATH: "license-public-key-hash",
         }
     )
 
@@ -241,12 +243,21 @@ def test_rust_source_model_map_and_builder_platform_invalidate_the_key(cache_too
         {
             "litellm/rust/crates/python-bridge/src/lib.rs": "changed-rust-source",
             MODEL_PRICE_PATH: "model-price-hash",
+            LICENSE_PUBLIC_KEY_PATH: "license-public-key-hash",
         }
     )
     changed_prices = cache_tools.fingerprint_from_hashes(
         {
             "litellm/rust/crates/python-bridge/src/lib.rs": "rust-source-hash",
             MODEL_PRICE_PATH: "changed-model-price-hash",
+            LICENSE_PUBLIC_KEY_PATH: "license-public-key-hash",
+        }
+    )
+    changed_public_key = cache_tools.fingerprint_from_hashes(
+        {
+            "litellm/rust/crates/python-bridge/src/lib.rs": "rust-source-hash",
+            MODEL_PRICE_PATH: "model-price-hash",
+            LICENSE_PUBLIC_KEY_PATH: "changed-license-public-key-hash",
         }
     )
     platform = dict(cache_tools.BUILD_PLATFORM)
@@ -255,6 +266,7 @@ def test_rust_source_model_map_and_builder_platform_invalidate_the_key(cache_too
         {
             "litellm/rust/crates/python-bridge/src/lib.rs": "rust-source-hash",
             MODEL_PRICE_PATH: "model-price-hash",
+            LICENSE_PUBLIC_KEY_PATH: "license-public-key-hash",
         },
         platform,
     )
@@ -262,6 +274,8 @@ def test_rust_source_model_map_and_builder_platform_invalidate_the_key(cache_too
     assert original["key"] != changed_rust["key"]
     assert original["key"] != changed_prices["key"]
     assert original["base_key"] == changed_prices["base_key"]
+    assert original["key"] != changed_public_key["key"]
+    assert original["base_key"] != changed_public_key["base_key"]
     assert original["key"] != changed_platform["key"]
     assert original["base_key"] != changed_platform["base_key"]
 

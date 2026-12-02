@@ -39,6 +39,7 @@ BUILD_PLATFORM: Final[Mapping[str, str]] = {
 BUILD_FILES: Final = (
     "pyproject.toml",
     MODEL_PRICE_PATH,
+    "litellm/proxy/auth/public_key.pem",
     ".github/actions/build-rust-bridge/action.yml",
     ".github/actions/restore-rust-bridge/action.yml",
     ".github/actions/cache-cargo-build/action.yml",
