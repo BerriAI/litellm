@@ -33,6 +33,12 @@ fn cooling_for(ms: u64) -> GroupPolicy {
     routing.retry.base_ms = 1;
     routing.retry.max_ms = 1;
     routing.cooldown.cooldown_ms = NonZeroU64::new(ms).unwrap();
+    // A group with one deployment is never cooled by a bare 429 (§8.3 rule 2 needs a non-single
+    // group); a per-class allowance of zero makes the first rate limit trip it.
+    routing
+        .cooldown
+        .allowed_fails_per_class
+        .insert(UpstreamErrorClass::RateLimited, 0);
     GroupPolicy {
         routing,
         ..GroupPolicy::default()

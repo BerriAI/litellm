@@ -106,9 +106,11 @@ fn observations_store_digests_and_counts_never_message_content() {
         digest(&json!({"b": [true, null], "a": 1})),
         sha(r#"{"a":1,"b":[true,null]}"#)
     );
-    assert_eq!(digest(&json!("é")), sha(r#""é""#));
-    assert_eq!(digest(&json!("😀")), sha(r#""😀""#));
+    // Python `json.dumps` default (`ensure_ascii`): `\u00e9`, and a surrogate pair above the BMP.
+    assert_eq!(digest(&json!("é")), sha(r#""\u00e9""#));
+    assert_eq!(digest(&json!("😀")), sha(r#""\ud83d\ude00""#));
     assert_eq!(digest(&json!("a\"b\\c\n")), sha(r#""a\"b\\c\n""#));
+    assert_eq!(digest(&json!("\u{8}\u{c}\u{1}")), sha(r#""\b\f\u0001""#));
     let body = object(json!({"model": "m", "messages": [1], "metadata": {"u": 1}, "stream": true}));
     let without = object(json!({"model": "m", "messages": [1]}));
     assert_eq!(native_body_digest(&body), native_body_digest(&without));

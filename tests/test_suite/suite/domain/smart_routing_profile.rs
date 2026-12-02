@@ -1274,7 +1274,14 @@ fn every_path_to_the_capability_and_llm_v2_classifiers_is_a_licensed_capability(
         capabilities_of(json!({"classifier_type": "llm_v2"})),
         ["llm_v2"]
     );
-    assert_eq!(capabilities_of(json!({"llm_v2_config": {}})), ["llm_v2"]);
+    // `max_quality_gap` has no default, so a stored llm_v2 configuration states it.
+    let llm_v2 = json!({
+        "efficient_profile": "e", "capable_profile": "c", "harness": "h", "max_quality_gap": 0.1
+    });
+    assert_eq!(
+        capabilities_of(json!({"llm_v2_config": llm_v2})),
+        ["llm_v2"]
+    );
 }
 
 #[test]

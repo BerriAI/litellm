@@ -496,6 +496,7 @@ impl HealthView {
         let span = tracing::info_span!("health.report", items = batch.len());
         match self.store.report(&batch).instrument(span).await {
             Ok(opened) => {
+                self.forget_changed(&batch);
                 if self.report_down.swap(false, Ordering::Relaxed) {
                     tracing::info!("health reports reach the store again");
                 }
@@ -534,6 +535,21 @@ impl HealthView {
                     );
                 }
             }
+        }
+    }
+
+    /// Drops the cached state of every deployment this batch reported a failure or a probe
+    /// result for, so the instance that tripped or closed a breaker sees it on its next read
+    /// instead of after the 1 s refresh.
+    fn forget_changed(&self, batch: &[HealthReport]) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        for report in batch
+            .iter()
+            .filter(|r| !r.failures.is_empty() || r.probe.is_some())
+        {
+            cache.retain(|key, _| {
+                key.deployment != report.key.deployment || key.captured != report.key.captured
+            });
         }
     }
 

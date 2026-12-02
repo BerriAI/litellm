@@ -11,7 +11,8 @@ use ulid::Ulid;
 use super::attached::{call, key_account};
 use super::rig::{Rig, STUB, chat, closed_base};
 use super::success::{PRICED_MODEL, expected_cost};
-use crate::app::admission::e2e::Setup;
+use crate::app::admission::e2e::{Setup, policy};
+use crate::infra_postgres::billing::monthly;
 use crate::support::bounded;
 use litellm_infra_postgres::ids::to_uuid;
 
@@ -33,6 +34,14 @@ pub(crate) async fn cover(rig: &Rig, deployment: DeploymentId) {
     .execute(rig.pg())
     .await
     .unwrap();
+}
+
+/// A key budget, so a budget account exists for the settled amount to reach or to miss.
+fn budgeted() -> Setup {
+    Setup {
+        key_policy: Some(policy(Some(monthly("100.00")), None)),
+        ..Setup::default()
+    }
 }
 
 async fn served(rig: &mut Rig, name: &str, covered: bool) -> litellm_domain::ids::RequestId {
@@ -68,7 +77,7 @@ async fn charge_policy(rig: &Rig, request: litellm_domain::ids::RequestId) -> (S
 #[serial_test::serial(pg_heavy)]
 async fn a_covered_deployment_settles_metered_only_and_stays_out_of_the_budget_account() {
     bounded(async {
-        let mut rig = Rig::open("sub_covered", Setup::default()).await;
+        let mut rig = Rig::open("sub_covered", budgeted()).await;
         let request = served(&mut rig, "covered", true).await;
         let cost = expected_cost(&rig);
         assert!(cost > Money::ZERO);
@@ -84,7 +93,7 @@ async fn a_covered_deployment_settles_metered_only_and_stays_out_of_the_budget_a
         );
         let rolled = sqlx::query!(
             r#"SELECT coalesce(sum(cost), 0) AS "billed!", coalesce(sum(metered_only_cost), 0) AS "metered!"
-               FROM spend_rollups WHERE scope_type = 'org_team'"#
+               FROM spend_rollups WHERE scope_type = 'org_team' AND period_type = 'day'"#
         )
         .fetch_one(rig.pg())
         .await
@@ -100,7 +109,7 @@ async fn a_covered_deployment_settles_metered_only_and_stays_out_of_the_budget_a
 #[serial_test::serial(pg_heavy)]
 async fn an_uncovered_deployment_still_bills() {
     bounded(async {
-        let mut rig = Rig::open("sub_uncovered", Setup::default()).await;
+        let mut rig = Rig::open("sub_uncovered", budgeted()).await;
         let request = served(&mut rig, "plain", false).await;
         let cost = expected_cost(&rig);
         assert_eq!(
