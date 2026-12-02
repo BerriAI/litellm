@@ -19,6 +19,7 @@ from litellm._logging import verbose_logger
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
     redact_nested_match_and_regex_keys,
@@ -141,11 +142,12 @@ def is_guardrail_intervention(e: Exception) -> bool:
 def _user_api_key_auth_from_request(request_data: Mapping[str, object]) -> "UserAPIKeyAuth":
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
-    metadata: Final = request_data.get(get_metadata_variable_name_from_kwargs(request_data))
-    stamped: Final[Mapping[str, object]] = metadata if isinstance(metadata, dict) else {}
+    buckets: Final = tuple(
+        bucket for name in ("metadata", "litellm_metadata") if (bucket := as_str_mapping(request_data.get(name)))
+    )
 
     def stamped_str(field: str) -> str | None:
-        value: Final = stamped.get(field)
+        value: Final = next((bucket[field] for bucket in buckets if field in bucket), None)
         return value if isinstance(value, str) else None
 
     return UserAPIKeyAuth(
