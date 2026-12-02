@@ -2388,7 +2388,7 @@ def test_azure_ai_reference_only_tool_result_names_the_loaded_tool():
     assert request["messages"][2] == {
         "role": "tool",
         "tool_call_id": "call_1",
-        "content": [{"type": "text", "text": "Loaded tool WebFetch."}],
+        "content": "Loaded tool WebFetch.",
     }
 
 
