@@ -4561,8 +4561,9 @@ async def test_a_finished_unmanaged_batch_the_poller_never_costs_leaves_the_poll
     row.unified_object_id = "8823717160934178816"
     row.file_object = _unmanaged_vertex_file_object(input_file_id=input_file_id, status=db_status)
     router: Final = MagicMock()
-    router.registry.return_value.resolve.return_value = None
-    router.registry.return_value.deployments.return_value = []
+    router.resolve_model_name_from_model_id.return_value = None
+    router.get_model_list.return_value = []
+    router.get_deployment.return_value = None
     router.aretrieve_batch = AsyncMock()
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.get_proxy_hook.return_value = None

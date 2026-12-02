@@ -216,6 +216,10 @@ class _OneUnmanagedBatchRowTable:
 
 
 _GEMINI_BATCH_INPUT: Final = "gs://bucket/batches/publishers/google/models/gemini-3.5-flash-lite/batch.jsonl"
+_BEDROCK_BATCH_INPUT: Final = (
+    "s3://bucket/litellm-bedrock-files-us.anthropic.claude-sonnet-4-6-74b61828-9191-4d80-addb-5a0f9ab0ec6a.jsonl"
+)
+_BEDROCK_MODEL: Final = "bedrock/us.anthropic.claude-sonnet-4-6"
 
 
 def _unmanaged_batch_poller_setup(
@@ -240,9 +244,9 @@ def _unmanaged_batch_poller_setup(
         llm_router=Router(
             model_list=[
                 {
-                    "model_name": deployed_model,
-                    "litellm_params": {"model": f"vertex_ai/{deployed_model}"},
-                    "model_info": {"id": "vertex-batch-deployment"},
+                    "model_name": deployed_model.split("/", 1)[1],
+                    "litellm_params": {"model": deployed_model},
+                    "model_info": {"id": "batch-deployment"},
                 }
             ]
         ),
@@ -258,12 +262,13 @@ def _unmanaged_batch_poller_setup(
 @pytest.mark.parametrize(
     ("track_unmanaged_batch_cost", "input_file_id", "batch_processed", "status", "deployed_model", "poller_owns_it"),
     (
-        (True, _GEMINI_BATCH_INPUT, False, "validating", "gemini-3.5-flash-lite", True),
-        (True, _GEMINI_BATCH_INPUT, True, "complete", "gemini-3.5-flash-lite", False),
-        (False, _GEMINI_BATCH_INPUT, False, "validating", "gemini-3.5-flash-lite", False),
-        (True, _GEMINI_BATCH_INPUT, False, "stale_expired", "gemini-3.5-flash-lite", False),
-        (True, _GEMINI_BATCH_INPUT, False, "validating", "gemini-3.5-pro", False),
-        (True, "file-abc-123", False, "validating", "gemini-3.5-flash-lite", False),
+        (True, _BEDROCK_BATCH_INPUT, False, "validating", _BEDROCK_MODEL, True),
+        (True, _BEDROCK_BATCH_INPUT, True, "complete", _BEDROCK_MODEL, False),
+        (False, _BEDROCK_BATCH_INPUT, False, "validating", _BEDROCK_MODEL, False),
+        (True, _BEDROCK_BATCH_INPUT, False, "stale_expired", _BEDROCK_MODEL, False),
+        (True, _BEDROCK_BATCH_INPUT, False, "validating", "bedrock/us.amazon.nova-lite-v1:0", False),
+        (True, "file-abc-123", False, "validating", _BEDROCK_MODEL, False),
+        (True, _GEMINI_BATCH_INPUT, False, "validating", "vertex_ai/gemini-3.5-flash-lite", False),
     ),
     ids=(
         "tracked_and_routable",
@@ -272,6 +277,7 @@ def _unmanaged_batch_poller_setup(
         "given_up_by_the_poller",
         "no_deployment_for_its_model",
         "no_model_in_its_input_file",
+        "vertex_output_the_poller_cannot_read",
     ),
 )
 async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_retired_or_given_up_on(
@@ -311,9 +317,9 @@ async def test_no_cost_poller_owns_an_unmanaged_batch_whose_row_it_cannot_read(m
     prisma_client, table = _unmanaged_batch_poller_setup(
         monkeypatch,
         track_unmanaged_batch_cost=True,
-        input_file_id=_GEMINI_BATCH_INPUT,
+        input_file_id=_BEDROCK_BATCH_INPUT,
         batch_processed=False,
-        deployed_model="gemini-3.5-flash-lite",
+        deployed_model=_BEDROCK_MODEL,
     )
     break_the_row(table)
 
@@ -327,9 +333,9 @@ async def test_a_retrieve_reads_no_batch_row_when_unmanaged_tracking_is_off(monk
     prisma_client, table = _unmanaged_batch_poller_setup(
         monkeypatch,
         track_unmanaged_batch_cost=False,
-        input_file_id=_GEMINI_BATCH_INPUT,
+        input_file_id=_BEDROCK_BATCH_INPUT,
         batch_processed=False,
-        deployed_model="gemini-3.5-flash-lite",
+        deployed_model=_BEDROCK_MODEL,
     )
     table.find_first = AsyncMock(side_effect=table.find_first)
 
@@ -345,9 +351,9 @@ async def test_no_cost_poller_owns_an_unmanaged_batch_when_polling_is_off(monkey
     prisma_client, _ = _unmanaged_batch_poller_setup(
         monkeypatch,
         track_unmanaged_batch_cost=True,
-        input_file_id=_GEMINI_BATCH_INPUT,
+        input_file_id=_BEDROCK_BATCH_INPUT,
         batch_processed=False,
-        deployed_model="gemini-3.5-flash-lite",
+        deployed_model=_BEDROCK_MODEL,
     )
     monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", False, raising=False)
 

@@ -64,6 +64,8 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
 )
 
 UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
+# this line's deployment credentials drop allow_legacy_cloud_file_ids, so the poller cannot read a raw gs:// output
+POLLER_READABLE_UNMANAGED_BATCH_PROVIDERS: Final = frozenset({"bedrock"})
 
 
 class _ReadableFileContent(Protocol):
@@ -498,7 +500,11 @@ class CheckBatchCost:
         if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
             return False
         unmanaged_model: Final = self._unmanaged_batch_model(job)
-        return unmanaged_model is not None and self._unmanaged_batch_deployment_id(job, unmanaged_model) is not None
+        return (
+            unmanaged_model is not None
+            and unmanaged_model.llm_provider in POLLER_READABLE_UNMANAGED_BATCH_PROVIDERS
+            and self._unmanaged_batch_deployment_id(job, unmanaged_model) is not None
+        )
 
     def _never_costs_unmanaged_batch(self, job: "ManagedObjectRow") -> bool:
         return not self.tracks_unmanaged_batch_cost or self._unmanaged_batch_model(job) is None
