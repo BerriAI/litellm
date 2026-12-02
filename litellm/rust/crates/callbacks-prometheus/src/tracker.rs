@@ -56,7 +56,7 @@ impl<V: Clone + Eq + Hash> Tracker<V> {
         due
     }
 
-    fn expired(&self, name: &str, now: f64, ttl: f64) -> Vec<Vec<V>> {
+    fn expired_series(&self, name: &str, now: f64, ttl: f64) -> Vec<Vec<V>> {
         self.series.get(name).map_or_else(Vec::new, |series| {
             series
                 .iter()
@@ -78,7 +78,7 @@ impl<V: Clone + Eq + Hash> Tracker<V> {
         self.series.entry(name.to_owned()).or_default();
         let removed = match limits.ttl_seconds {
             Some(ttl) if self.is_cleanup_due(name, now, limits.cleanup_interval_seconds) => {
-                let expired = self.expired(name, now, ttl);
+                let expired = self.expired_series(name, now, ttl);
                 for gone in &expired {
                     self.forget(name, gone);
                 }
@@ -117,7 +117,7 @@ impl<V: Clone + Eq + Hash> Tracker<V> {
         series.insert(values.to_vec(), now);
         match limits.ttl_seconds {
             Some(ttl) if self.is_cleanup_due(name, now, limits.cleanup_interval_seconds) => {
-                self.expired(name, now, ttl)
+                self.expired_series(name, now, ttl)
             }
             _ => Vec::new(),
         }
