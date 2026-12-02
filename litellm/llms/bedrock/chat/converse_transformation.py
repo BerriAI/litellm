@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 from litellm.litellm_core_utils.prompt_templates.factory import (
+    BEDROCK_COMPUTER_USE_TOOLS,
     BedrockConverseMessagesProcessor,
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
@@ -173,13 +174,6 @@ ADAPTIVE_THINKING_ON_UNRESOLVED_ARN_WARNING: Final = (
     "the deployment (for example `us.anthropic.claude-opus-4-8`) to send adaptive thinking as requested."
 )
 
-# Computer use tool prefixes supported by Bedrock
-BEDROCK_COMPUTER_USE_TOOLS: Final = [
-    "computer_use_preview",
-    "computer_",
-    "bash_",
-    "text_editor_",
-]
 BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS: Final = 16
 
 # Beta header patterns that are not supported by Bedrock Converse API
