@@ -1775,12 +1775,26 @@ def _is_nova(model: str) -> bool:
     return get_bedrock_base_model(model).startswith("amazon.nova")
 
 
+_TOOL_CACHE_POINT_FLAG: Final = "supports_bedrock_tool_cache_point"
+
+
 def bedrock_model_accepts_tool_cache_points(
     model: str | None, deployment_model: str | None = None, model_info: Mapping[str, object] | None = None
 ) -> bool:
-    return bedrock_model_accepts_cache_points(model, deployment_model, model_info) and not any(
-        _is_nova(candidate) for candidate in (model, deployment_model) if candidate is not None
+    candidates: Final = tuple(candidate for candidate in (deployment_model, model) if candidate is not None)
+    declared: Final = next(
+        (
+            entry.get(_TOOL_CACHE_POINT_FLAG) is True
+            for candidate in candidates
+            for entry in _cache_point_flag_entries(candidate, model_info)
+            if entry.get(_TOOL_CACHE_POINT_FLAG) is not None
+        ),
+        None,
     )
+    tools_cacheable: Final = (
+        declared if declared is not None else not any("amazon.nova" in candidate.lower() for candidate in candidates)
+    )
+    return tools_cacheable and bedrock_model_accepts_cache_points(model, deployment_model, model_info)
 
 
 _CACHE_POINT_FLAG: Final = "supports_bedrock_converse_cache_point"

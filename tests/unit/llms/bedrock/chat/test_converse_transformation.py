@@ -7897,6 +7897,43 @@ def test_nova_caches_marked_system_and_messages_but_never_tools(model):
     assert [tuple(tool) for tool in request["toolConfig"]["tools"]] == [("toolSpec",)]
 
 
+@pytest.mark.parametrize(
+    ("model", "model_info", "expected_tool_keys"),
+    [
+        pytest.param("xx.amazon.nova-9-test-v1:0", None, [("toolSpec",)], id="nova-missing-from-the-cost-map"),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+            {"supports_bedrock_tool_cache_point": False},
+            [("toolSpec",)],
+            id="deployment-declares-no-tool-cache-points",
+        ),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+            None,
+            [("toolSpec",), ("cachePoint",)],
+            id="undeclared-profile-keeps-tool-cache-points",
+        ),
+    ],
+)
+def test_tool_cache_point_follows_the_declared_flag_before_the_model_name(model, model_info, expected_tool_keys):
+    request = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        },
+        litellm_params={} if model_info is None else {"model_info": model_info},
+    )
+
+    assert [tuple(tool) for tool in request["toolConfig"]["tools"]] == expected_tool_keys
+
+
 def test_cache_control_injection_tool_config_no_tools():
     """Test that tool_config injection is ignored when no tools are provided."""
     config = AmazonConverseConfig()

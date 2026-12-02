@@ -872,12 +872,13 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @classmethod
     def target_consumes_cache_control(cls, model: str) -> bool:
-        model_lower: Final = model.lower()
+        from litellm.llms.bedrock.common_utils import bedrock_model_known_to_accept_cache_points
+
         return (
             cls.is_anthropic_claude_model(model)
             or cls.is_bedrock_arn_model(model)
-            or "gemini" in model_lower
-            or "amazon.nova" in model_lower
+            or "gemini" in model.lower()
+            or bedrock_model_known_to_accept_cache_points(model)
         )
 
     @staticmethod
