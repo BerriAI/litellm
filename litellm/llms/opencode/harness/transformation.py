@@ -18,12 +18,18 @@ already has, so reusing the ids would break the original wherever it was saved. 
 import files a session under the folder named in its JSON, so the copy names the sandbox folder.
 A failed or timed-out export or import fails that turn instead of hanging, and the next turn
 tries again. Verified against opencode 1.14.41, 1.15.5, 1.15.6 and 1.19.3.
+
+OpenCode 2 removed --pure and does not run version 1 plugins. The handler probes
+`opencode --version` once at session start, and this config omits --pure when the probed
+version is 2.x or later. A version that does not parse keeps --pure, the behaviour every
+verified 1.x has.
 """
 
 from __future__ import annotations
 
 import itertools
 import json
+import re
 import secrets
 import string
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -68,6 +74,9 @@ if TYPE_CHECKING:
     from litellm.harness.context import SessionContext
 
 OPENCODE_BINARY: Final = "opencode"
+OPENCODE_VERSION_COMMAND: Final = (OPENCODE_BINARY, "--version")
+PURE_REMOVED_IN_VERSION: Final = (2, 0, 0)
+_VERSION_PATTERN: Final = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 OPENCODE_PROVIDER_ID: Final = "litellm"
 OPENCODE_PROVIDER_NPM: Final = "@ai-sdk/openai-compatible"
 # A fixed title skips opencode's extra title-generation model call on the first turn.
@@ -108,7 +117,7 @@ MANAGED_CONFIG_KEYS: Final = frozenset(
         "tools",
         "enabled_providers",
         "disabled_providers",
-        # plugins run arbitrary code as the host user; runs always use --pure
+        # plugins run arbitrary code as the host user
         "plugin",
     }
 )
@@ -252,7 +261,17 @@ def filed_under(exported: JsonValue, workdir: str) -> JsonValue:
             return exported
 
 
-def session_copy(exported: str, path: str, workdir: str) -> HarnessSessionCopy | None:
+def parse_opencode_version(output: str) -> tuple[int, int, int] | None:
+    """The version in `opencode --version` output, or None when no version appears in it."""
+    match: Final = _VERSION_PATTERN.search(output)
+    if match is None:
+        return None
+    return (int(match[1]), int(match[2]), int(match[3]))
+
+
+def session_copy(
+    exported: str, path: str, workdir: str, pure_args: Sequence[str] = ("--pure",)
+) -> HarnessSessionCopy | None:
     """A copy of an exported session filed under workdir, or None when the session is already filed there."""
     try:
         raw: Final = EXPORT_JSON.validate_json(exported)
@@ -266,7 +285,7 @@ def session_copy(exported: str, path: str, workdir: str) -> HarnessSessionCopy |
         session_id=fresh[session.info.id],
         path=path,
         data=json.dumps(filed_under(with_id_fields_replaced(raw, fresh), workdir)).encode("utf-8"),
-        import_command=(OPENCODE_BINARY, "--pure", "import", path),
+        import_command=(OPENCODE_BINARY, *pure_args, "import", path),
     )
 
 
@@ -410,11 +429,24 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         permission_modes=frozenset({"read-only", "edit", "full"}),
     )
 
+    def __init__(self) -> None:
+        self._opencode_version: tuple[int, int, int] | None = None
+
     def get_binary(self) -> str:
         return OPENCODE_BINARY
 
     def get_install_hint(self) -> str:
         return "npm install -g opencode-ai (or brew install sst/tap/opencode)"
+
+    def transform_version_command(self) -> Sequence[str]:
+        return OPENCODE_VERSION_COMMAND
+
+    def note_version_output(self, output: str) -> None:
+        self._opencode_version = parse_opencode_version(output)
+
+    def _pure_args(self) -> tuple[str, ...]:
+        version: Final = self._opencode_version
+        return () if version is not None and version >= PURE_REMOVED_IN_VERSION else ("--pure",)
 
     def validate_environment(self, ctx: SessionContext) -> None:
         options: OpenCodeOptions = self.get_options(ctx)
@@ -466,12 +498,12 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
     ) -> HarnessTurnRequest:
         options: OpenCodeOptions = self.get_options(ctx)
         model = ctx.model or (ctx.endpoint.model if ctx.endpoint else None)
-        # --pure: never load plugins. A repo's .opencode/plugin/*.js would otherwise run as the
-        # host user at startup, before any tool permission applies.
+        # --pure (opencode 1.x, removed in 2.x): never load plugins. A repo's .opencode/plugin/*.js
+        # would otherwise run as the host user at startup, before any tool permission applies.
         argv: Final = (
             OPENCODE_BINARY,
             "run",
-            "--pure",
+            *self._pure_args(),
             "--format",
             "json",
             "--thinking",
@@ -484,10 +516,12 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         return HarnessTurnRequest(argv=argv, env=setup.env, stdin=turn_prompt(ctx, prompt), cwd=ctx.sandbox.workdir)
 
     def transform_resume_export_command(self, native_session_id: str) -> Sequence[str]:
-        return (OPENCODE_BINARY, "--pure", "export", native_session_id)
+        return (OPENCODE_BINARY, *self._pure_args(), "export", native_session_id)
 
     def transform_resume_copy(self, exported: str, private_dir: str, workdir: str) -> HarnessSessionCopy | None:
-        return session_copy(exported, f"{private_dir}/{RESUME_COPY_FILENAME}", workdir)
+        return session_copy(
+            exported, f"{private_dir}/{RESUME_COPY_FILENAME}", workdir, pure_args=self._pure_args()
+        )
 
     def create_stream_state(self) -> OpenCodeStreamState:
         return OpenCodeStreamState()

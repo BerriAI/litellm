@@ -547,7 +547,8 @@ async def test_start_writes_token_only_in_private_file():
 async def test_start_persists_xdg_dir():
     _, _, sandbox = await started()
     assert sandbox.runs == [
-        ["sh", "-c", PERSIST_DIR_SCRIPT, "sh", "/tmp/oc-1/xdg", "opencode"]
+        ("opencode", "--version"),
+        ["sh", "-c", PERSIST_DIR_SCRIPT, "sh", "/tmp/oc-1/xdg", "opencode"],
     ]
 
 
@@ -713,7 +714,7 @@ async def test_later_turns_after_a_resume_do_not_export_again() -> None:
     sandbox.outputs.append(fixture_proc("turn2_session_skill.jsonl"))
     await collect(handler, ctx, "again")
 
-    assert [run[2] for run in sandbox.runs if run[0] == "opencode"] == ["export", "import"]
+    assert [run[2] for run in sandbox.runs if run[0] == "opencode" and len(run) > 2] == ["export", "import"]
 
 
 async def test_each_resume_elsewhere_makes_its_own_copy() -> None:
@@ -900,6 +901,51 @@ def test_turn_request_never_loads_plugins():
     ctx = make_ctx()
     argv = list(CONFIG.transform_turn_request(ctx, setup_for(ctx), PRIVATE, "hi", None).argv)
     assert argv[:3] == ["opencode", "run", "--pure"]
+
+
+def versioned_config(version_output: str) -> OpenCodeHarnessConfig:
+    config = OpenCodeHarnessConfig()
+    config.note_version_output(version_output)
+    return config
+
+
+def test_turn_request_omits_pure_on_opencode_2():
+    """OpenCode 2 removed --pure, so a 2.x binary must not be passed it (issue #55562)."""
+    config = versioned_config("2.4.3")
+    ctx = make_ctx()
+    argv = list(config.transform_turn_request(ctx, setup_for(ctx), PRIVATE, "hi", None).argv)
+    assert "--pure" not in argv
+    assert argv[:3] == ["opencode", "run", "--format"]
+
+
+def test_turn_request_keeps_pure_on_opencode_1():
+    config = versioned_config("1.19.3")
+    ctx = make_ctx()
+    argv = list(config.transform_turn_request(ctx, setup_for(ctx), PRIVATE, "hi", None).argv)
+    assert argv[:3] == ["opencode", "run", "--pure"]
+
+
+def test_turn_request_keeps_pure_when_the_version_does_not_parse():
+    config = versioned_config("opencode (custom build)")
+    ctx = make_ctx()
+    argv = list(config.transform_turn_request(ctx, setup_for(ctx), PRIVATE, "hi", None).argv)
+    assert argv[:3] == ["opencode", "run", "--pure"]
+
+
+def test_resume_commands_omit_pure_on_opencode_2():
+    config = versioned_config("opencode v2.1.4")
+    assert list(config.transform_resume_export_command(SESSION)) == ["opencode", "export", SESSION]
+    copy = config.transform_resume_copy(exported_session("/other"), PRIVATE, "/work")
+    assert copy is not None
+    assert list(copy.import_command) == ["opencode", "import", COPY_PATH]
+
+
+async def test_turn_omits_pure_when_the_sandbox_opencode_is_version_2():
+    handler, ctx, sandbox = await started(FakeSandbox(run_stdout="2.4.3"))
+    sandbox.outputs.append(fixture_proc("turn1_write_read.jsonl"))
+    await collect(handler, ctx, "hi")
+    assert ("opencode", "--version") in [tuple(run) for run in sandbox.runs]
+    assert "--pure" not in sandbox.execs[0]["cmd"]
 
 
 def test_options_config_cannot_add_plugins():
