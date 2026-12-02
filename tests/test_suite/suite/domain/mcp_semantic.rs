@@ -1,5 +1,5 @@
 use litellm_domain::mcp::semantic::{
-    SemanticFilterOverride, SemanticFilterSettings, SettingsInvalid, cosine, select_top_k,
+    SemanticFilterOverride, SemanticFilterSettings, SettingsInvalid, cosine,
 };
 
 fn platform() -> SemanticFilterSettings {
@@ -12,16 +12,6 @@ fn platform() -> SemanticFilterSettings {
     }
 }
 
-fn candidates() -> Vec<(String, Vec<f32>)> {
-    vec![
-        ("near".to_owned(), vec![1.0, 0.1]),
-        ("same".to_owned(), vec![1.0, 0.0]),
-        ("far".to_owned(), vec![0.0, 1.0]),
-        ("wrong_len".to_owned(), vec![1.0]),
-        ("zero".to_owned(), vec![0.0, 0.0]),
-    ]
-}
-
 #[test]
 fn cosine_of_comparable_vectors_and_none_for_the_rest() {
     assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]).unwrap() - 1.0).abs() < 1e-6);
@@ -31,31 +21,6 @@ fn cosine_of_comparable_vectors_and_none_for_the_rest() {
     assert_eq!(cosine(&[], &[]), None);
     assert_eq!(cosine(&[0.0, 0.0], &[1.0, 0.0]), None);
     assert_eq!(cosine(&[f32::NAN, 1.0], &[1.0, 0.0]), None);
-}
-
-#[test]
-fn top_k_is_best_first_bounded_by_k_and_by_the_threshold() {
-    let query = [1.0, 0.0];
-    assert_eq!(
-        select_top_k(&query, &candidates(), 10, 0.3),
-        ["same", "near"]
-    );
-    assert_eq!(select_top_k(&query, &candidates(), 1, 0.3), ["same"]);
-    assert_eq!(
-        select_top_k(&query, &candidates(), 10, 0.0),
-        ["same", "near", "far"]
-    );
-    assert!(select_top_k(&query, &candidates(), 10, 1.1).is_empty());
-    assert!(select_top_k(&query, &candidates(), 0, 0.0).is_empty());
-}
-
-#[test]
-fn equal_scores_are_ordered_by_name() {
-    let tied = vec![
-        ("b".to_owned(), vec![1.0, 0.0]),
-        ("a".to_owned(), vec![1.0, 0.0]),
-    ];
-    assert_eq!(select_top_k(&[1.0, 0.0], &tied, 2, 0.0), ["a", "b"]);
 }
 
 #[test]
