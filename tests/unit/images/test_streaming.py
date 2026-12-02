@@ -289,6 +289,49 @@ async def test_an_error_event_inside_an_edit_stream_raises_and_is_logged_as_a_fa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("kind", ["generation", "edit"])
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            {
+                "type": "image_generation_user_error",
+                "code": "moderation_blocked",
+                "message": "Your request was rejected by the safety system.",
+                "param": None,
+            },
+            litellm.ContentPolicyViolationError,
+        ),
+        (
+            {"type": "invalid_request_error", "code": None, "message": "Invalid size.", "param": "size"},
+            litellm.BadRequestError,
+        ),
+    ],
+    ids=["moderation_blocked", "invalid_request"],
+)
+async def test_a_request_error_event_raises_the_same_error_class_as_the_unstreamed_call(
+    respx_mock: respx.MockRouter,
+    outcomes: _Outcomes,
+    kind: str,
+    is_async: bool,
+    error: dict[str, object],
+    expected: type[litellm.BadRequestError],
+) -> None:
+    frame: Final = json.dumps({"type": "error", "error": error, "sequence_number": 0})
+    _provider(respx_mock, kind, f"event: error\ndata: {frame}\n\n".encode())
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await _events(await _settled(_call(kind, is_async, stream=True)))
+    status, exception = await outcomes.next_outcome()
+
+    assert type(raised.value) is expected
+    assert raised.value.status_code == 400
+    assert status == "failure" and type(exception) is expected
+    assert await outcomes.has_no_more()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("kind", ["generation", "edit"])
 async def test_a_provider_that_answers_stream_true_with_json_still_returns_the_image_and_its_cost(
     respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str, is_async: bool
 ) -> None:

@@ -353,7 +353,9 @@ def _openai_moderation_blocked(
     custom_llm_provider: str,
     request_kwargs: Mapping[str, object],
 ) -> bool:
-    call_type: Final[object] = getattr(request_kwargs.get("litellm_logging_obj"), "call_type", None)
+    call_type: Final[object] = getattr(
+        request_kwargs.get("litellm_logging_obj"), "call_type", None
+    ) or request_kwargs.get("call_type")
     if custom_llm_provider != "openai" or call_type not in _OPENAI_IMAGE_CALL_TYPES:
         return False
     if getattr(original_exception, "status_code", None) != 400:

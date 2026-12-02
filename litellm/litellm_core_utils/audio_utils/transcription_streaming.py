@@ -4,6 +4,7 @@ import datetime
 import json
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from types import MappingProxyType
 from typing import Final, Protocol
 
 import anyio
@@ -49,7 +50,9 @@ def litellm_exception_mapper(call_details: Mapping[str, object]) -> Transcriptio
 
     model: Final = call_details.get("model")
     custom_llm_provider: Final = call_details.get("custom_llm_provider")
-    extra_kwargs: Final = with_deployment_api_base(call_details.get("litellm_params"))
+    extra_kwargs: Final = MappingProxyType(
+        {**with_deployment_api_base(call_details.get("litellm_params")), "call_type": call_details.get("call_type")}
+    )
 
     def map_exception(exception: Exception) -> Exception:
         try:
