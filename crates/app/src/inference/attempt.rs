@@ -11,6 +11,7 @@ use litellm_domain::continuity::Provenance;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::money::Money;
 use litellm_domain::router::affinity::{AffinityKey, affinity_key};
+use litellm_domain::router::lar1::Lar1Meta;
 use litellm_domain::router::retry::next_delay;
 use litellm_domain::router::timeouts::{RequestBudget, budget_allows};
 use litellm_domain::router::{ContinuityDomain, UpstreamErrorClass};
@@ -491,6 +492,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             region: f.controls.region.clone(),
             excluded,
             resources: &f.resources,
+            lar1: f
+                .controls
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("lar1"))
+                .map(|raw| Lar1Meta::parse(Some(raw))),
         }
     }
 

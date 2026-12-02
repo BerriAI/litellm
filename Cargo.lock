@@ -3874,6 +3874,7 @@ dependencies = [
  "pkcs1 0.7.5",
  "pkcs8 0.10.2",
  "regex",
+ "regex-syntax",
  "rust_decimal",
  "serde",
  "serde_json",

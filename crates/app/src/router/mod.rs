@@ -24,6 +24,8 @@ use litellm_domain::router::continuity::{ContinuityOutcome, ContinuityPolicy, co
 use litellm_domain::router::cooldown::AllowedFails;
 use litellm_domain::router::fallback::{FallbackPolicy, fallback_chain};
 use litellm_domain::router::health::{Admission, admission};
+use litellm_domain::router::lar1::{Lar1Meta, Thresholds, target_type};
+use litellm_domain::router::strategy::Strategy;
 use litellm_domain::router::policy::{AffinityPolicy, RoutingPolicy};
 use litellm_domain::router::select::{
     CandidateFacts, FilterReason, Selection, SelectionInput, select,
@@ -90,6 +92,8 @@ pub struct RouteRequest<'a> {
     pub excluded: &'a BTreeSet<DeploymentId>,
     /// The managed resources the request references: only a deployment with an active binding
     /// of each of them is a candidate (§8.18.7.3).
+    /// The request's `metadata.lar1` (§8.24.6), read by the `lar1` strategy only.
+    pub lar1: Option<Lar1Meta>,
     pub resources: &'a ResourceRefSet,
 }
 
@@ -330,6 +334,7 @@ impl Router {
             estimated_tokens: ctx.req.estimated_tokens,
             affinity_target: ctx.affinity_target,
             strategy: ctx.settings.routing.strategy,
+            lar1_target: lar1_target(ctx),
         }
     }
 
@@ -774,4 +779,16 @@ pub fn deployment_row(snapshot: &Snapshot, org: OrgId, id: DeploymentId) -> Opti
                 .iter()
                 .find(|row| row.id == id)
         })
+}
+
+/// The deployment type the `lar1` strategy looks for: the request's `metadata.lar1` against the
+/// group's thresholds (invalid thresholds are refused when the group is written, so the defaults
+/// here only cover a group stored before that rule).
+fn lar1_target(ctx: &Context<'_>) -> Option<&'static str> {
+    let routing = &ctx.settings.routing;
+    (routing.strategy == Strategy::Lar1).then(|| {
+        let thresholds = Thresholds::from_args(&routing.strategy_args).unwrap_or_default();
+        let meta = ctx.req.lar1.clone().unwrap_or_default();
+        target_type(&meta, &thresholds)
+    })
 }

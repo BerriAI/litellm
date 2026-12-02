@@ -200,6 +200,8 @@ fn deployment_of(provider: &str, org: Option<OrgId>) -> DeploymentRow {
         ptu_count: None,
         cost_per_ptu_per_hour: None,
         subscription_account: None,
+
+        lar1_type: None,
     }
 }
 

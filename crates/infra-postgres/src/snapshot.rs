@@ -783,6 +783,7 @@ async fn fetch_deployments(
         "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
          d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, \
          d.subscription_account_id, d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+         d.lar1_type, \
          mg.kind AS group_kind \
          FROM deployments d \
          JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \
@@ -815,6 +816,8 @@ pub(crate) struct DeploymentRecord {
     pub(crate) ptu_count: Option<i32>,
     pub(crate) cost_per_ptu_per_hour: Option<Decimal>,
     pub(crate) subscription_account_id: Option<Uuid>,
+
+    pub(crate) lar1_type: Option<String>,
     pub(crate) upstream_model: String,
     pub(crate) protocol: Option<String>,
     pub(crate) weight: i32,
@@ -864,6 +867,8 @@ pub(crate) fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, Snaps
         subscription_account: r
             .subscription_account_id
             .map(|a| SubscriptionAccountId::new(from_uuid(a))),
+
+        lar1_type: r.lar1_type,
     })
 }
 

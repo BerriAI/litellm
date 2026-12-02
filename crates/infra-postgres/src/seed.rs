@@ -109,8 +109,8 @@ async fn insert_deployment(
     sqlx::query!(
         "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, \
          credential_id, admin_state, rpm, tpm, ptu_count, cost_per_ptu_per_hour, upstream_model, \
-         protocol, weight, region, tags, params) \
-         VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+         protocol, weight, region, tags, params, lar1_type) \
+         VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
         to_uuid(row.id.ulid()),
         to_uuid(row.model_group_id.ulid()),
         row.provider,
@@ -126,7 +126,8 @@ async fn insert_deployment(
         weight,
         row.region,
         &row.tags,
-        params
+        params,
+        row.lar1_type
     )
     .execute(conn)
     .await

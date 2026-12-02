@@ -980,3 +980,81 @@ async fn a_deployment_is_covered_only_by_an_account_of_its_own_owner() {
         .unwrap();
     assert_eq!(uncovered.subscription_account, None);
 }
+
+#[tokio::test]
+async fn lar1_type_is_validated_stored_patched_and_cleared() {
+    let rig = Rig::new("models_lar1_type", false).await;
+    let group = rig.group(&rig.admin_a, Some(rig.org_a), "lar1-group").await;
+    // A value that is not one of the four deployment types is refused with its field path.
+    let mut bad = deployment_draft(group.id, "https://93.184.216.34/v1");
+    bad.lar1_type = Some("cloud-medium".to_owned());
+    assert_eq!(
+        paths(&rig.models.create_deployment(&rig.admin_a, bad).await.unwrap_err()),
+        ["lar1_type"]
+    );
+    let mut draft = deployment_draft(group.id, "https://93.184.216.34/v1");
+    draft.lar1_type = Some("local".to_owned());
+    let created = rig.models.create_deployment(&rig.admin_a, draft).await.unwrap();
+    assert_eq!(created.lar1_type.as_deref(), Some("local"));
+    // Patching: another valid type, an invalid one, then null clears it.
+    let patch = |value| DeploymentPatch {
+        lar1_type: Some(value),
+        ..DeploymentPatch::default()
+    };
+    let changed = rig
+        .models
+        .update_deployment(&rig.admin_a, created.id, created.version, patch(Some("deep".to_owned())))
+        .await
+        .unwrap();
+    assert_eq!(changed.lar1_type.as_deref(), Some("deep"));
+    assert_eq!(
+        paths(
+            &rig.models
+                .update_deployment(&rig.admin_a, created.id, changed.version, patch(Some("x".to_owned())))
+                .await
+                .unwrap_err()
+        ),
+        ["lar1_type"]
+    );
+    let cleared = rig
+        .models
+        .update_deployment(&rig.admin_a, created.id, changed.version, patch(None))
+        .await
+        .unwrap();
+    assert_eq!(cleared.lar1_type, None);
+    // Another organization's admin cannot write it: the same authority as every deployment field.
+    assert!(
+        rig.models
+            .update_deployment(&rig.admin_b, created.id, cleared.version, patch(Some("local".to_owned())))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_stored_routing_policy_that_no_longer_validates_blocks_group_edits_with_the_routing_path() {
+    let rig = Rig::new("models_routing_check", false).await;
+    let group = rig.group(&rig.root, None, "global-routing").await;
+    // A policy stored by an earlier version: the lar1 strategy with thresholds out of order.
+    let stored = json!({
+        "strategy": "lar1",
+        "strategy_args": {"confidence_threshold_low": 0.8, "confidence_threshold_medium": 0.5}
+    });
+    sqlx::query!(
+        "UPDATE model_groups SET routing_policy = $2 WHERE id = $1",
+        litellm_infra_postgres::ids::to_uuid(group.id.ulid()),
+        stored
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    let failure = rig
+        .models
+        .update_group(&rig.root, group.id, 1, rename("global-routing-2"))
+        .await
+        .unwrap_err();
+    assert_eq!(paths(&failure), ["routing"]);
+    assert!(
+        matches!(&failure, AdminFailure::Validation { fields } if fields[0].reason.contains("lar1 thresholds"))
+    );
+}

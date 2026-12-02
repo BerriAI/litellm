@@ -79,6 +79,10 @@ pub(crate) fn full_routing_policy() -> RoutingPolicy {
         }),
         probe_interval_s: Some(nz(30)),
         mid_stream_continuation: true,
+        strategy_args: serde_json::json!({"confidence_threshold_low": 0.2})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
     }
 }
 
