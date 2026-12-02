@@ -5997,14 +5997,12 @@ class ProxyConfig:
         elif file_path is not None:
             raise Exception(f"Config file not found: {file_path}")
         else:
-            config = _YAML_DICT_ADAPTER.validate_python(
-                {
-                    "model_list": [],
-                    "general_settings": {},
-                    "router_settings": {},
-                    "litellm_settings": {},
-                }
-            )
+            config = {
+                "model_list": [],
+                "general_settings": {},
+                "router_settings": {},
+                "litellm_settings": {},
+            }
 
         if config is None:
             raise Exception("Config cannot be None or Empty.")
