@@ -47,6 +47,10 @@ pub enum ServerAdminError {
     PinRequiresCredential,
     #[error("the request is too large")]
     TooLarge,
+    /// The client secret a draft registered cannot be stored as a credential of the saved server;
+    /// the draft is kept so that the client can be registered again.
+    #[error("the client registered for the draft cannot be saved")]
+    DraftClientUnusable,
     #[error("the upstream check failed: {0}")]
     ProbeFailed(&'static str),
     #[error("the service is unavailable")]

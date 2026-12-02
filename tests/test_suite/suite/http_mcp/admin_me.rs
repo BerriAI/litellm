@@ -317,7 +317,7 @@ impl McpServerRepo for Servers {
         _: McpServerId,
         _: &McpServerDef,
         _: UserId,
-        _: Option<&litellm_ports::mcp_server_ops::DraftOAuthClient>,
+        _: Option<&litellm_ports::mcp_server_ops::PromotedOAuthClient>,
         _: Option<&litellm_ports::idempotency::IdempotencyKey>,
     ) -> Result<McpServerId, ServerRepoError> {
         Err(ServerRepoError::Db("not used by these tests".to_owned()))

@@ -13,6 +13,7 @@ use litellm_util::secret::SecretValue;
 use url::Url;
 
 use crate::config::McpServerRow;
+use crate::credentials::NewCredential;
 use crate::mcp::ServerRepoError;
 use crate::tenancy::AuditEntry;
 
@@ -101,13 +102,42 @@ pub struct ImportFailure {
     pub error: ServerRepoError,
 }
 
+/// The secret of a confidential client a draft registered, with the endpoint it authenticates at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftClientSecret {
+    pub secret: SecretValue,
+    pub token_endpoint: Url,
+}
+
 /// The OAuth client a draft obtained from its upstream, carried to the saved server.
+/// `client_secret` is set only on what the relay attaches to the draft; reading a draft back
+/// never returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftOAuthClient {
     pub issuer: String,
     pub client_id: String,
     pub redirect_uris: Vec<String>,
     pub expires_at: Option<Timestamp>,
+    pub client_secret: Option<DraftClientSecret>,
+}
+
+/// A credential row of a promoted client's secret, already sealed, with the audit entry written
+/// in the transaction that stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedCredential {
+    pub credential: NewCredential,
+    pub audit: AuditEntry,
+}
+
+/// The OAuth client of a draft as the repository links it to the saved server. A confidential
+/// client's secret reaches the repository only as `credential`, sealed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedOAuthClient {
+    pub issuer: String,
+    pub client_id: String,
+    pub redirect_uris: Vec<String>,
+    pub expires_at: Option<Timestamp>,
+    pub credential: Option<PromotedCredential>,
 }
 
 pub trait ServerOpsRepo: Send + Sync {
@@ -249,6 +279,8 @@ pub struct UpstreamRegistration {
 #[derive(Debug, Clone)]
 pub struct UpstreamClient {
     pub issuer: Url,
+    /// The token endpoint of the authorization server that registered the client.
+    pub token_endpoint: Url,
     pub client_id: String,
     pub client_secret: Option<SecretValue>,
     pub token_endpoint_auth_method: Option<String>,

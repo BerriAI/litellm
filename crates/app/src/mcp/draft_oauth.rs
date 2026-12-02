@@ -24,8 +24,8 @@ use litellm_ports::clock::Clock;
 use litellm_ports::mcp::{CredentialUser, CredentialUsers, TokenLock};
 pub use litellm_ports::mcp_server_ops::RelayFault;
 use litellm_ports::mcp_server_ops::{
-    DRAFT_TTL, DraftOAuthClient, DraftUpstream, FlowClient, FlowTarget, UpstreamClient,
-    UpstreamRegistration,
+    DRAFT_TTL, DraftClientSecret, DraftOAuthClient, DraftUpstream, FlowClient, FlowTarget,
+    UpstreamClient, UpstreamRegistration,
 };
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use litellm_ports::sessions::{FlowKind, FlowStore};
@@ -489,6 +489,13 @@ where
                     client_id: client.client_id.clone(),
                     redirect_uris: redirect_uris.clone(),
                     expires_at: client.secret_expires_at,
+                    client_secret: client
+                        .client_secret
+                        .clone()
+                        .map(|secret| DraftClientSecret {
+                            secret,
+                            token_endpoint: client.token_endpoint.clone(),
+                        }),
                 }),
                 None,
             )

@@ -193,6 +193,7 @@ impl DraftUpstream for Upstream {
         let secret = (*self.0.with_secret.lock().unwrap()).then(|| SecretValue::new(MINTED_SECRET));
         Ok(UpstreamClient {
             issuer: issuer(),
+            token_endpoint: Url::parse("https://idp.example/token").unwrap(),
             client_id: format!("minted-{n}"),
             token_endpoint_auth_method: Some(
                 if secret.is_some() {
@@ -503,6 +504,11 @@ async fn a_registered_client_is_attached_to_the_draft_and_its_secret_never_shown
     let attached = w.drafts.client(&id).unwrap();
     assert_eq!(attached.client_id, "minted-1");
     assert_eq!(attached.issuer, "https://idp.example/");
+    let held = attached
+        .client_secret
+        .expect("a confidential client's secret travels with the draft to its promotion");
+    assert_eq!(held.secret.expose(), MINTED_SECRET);
+    assert_eq!(held.token_endpoint.as_str(), "https://idp.example/token");
     assert!(
         w.flows
             .dump()
