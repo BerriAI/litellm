@@ -1,14 +1,12 @@
-use std::time::Duration;
-
 use crate::call::CallContext;
 use crate::money::{Multiplier, Usd};
 use crate::price::{Adjustments, InputUnit, Meter, OutputUnit, Prices, TokenKind};
 use crate::priced::{Line, Outcome, Priced, Quantity, Side};
 use crate::quote::Quote;
-use crate::usage::{DurationMeter, Usage};
+use crate::usage::Usage;
 
 /// Prices one online call from its prompt and completion tokens, prompt characters, input images,
-/// input audio and video time and queries. No other field of `usage` is read. Each side is summed
+/// input audio and video time and queries. No other meter of `usage` is read. Each side is summed
 /// in a fixed order so the totals match the Python calculator it replaced to the last bit
 pub fn calculate(
     prices: &Prices,
@@ -52,71 +50,59 @@ type Charge = (Meter, Quantity);
 /// The prompt-side charges, grouped the way Python adds them: the cache reads and the cache writes
 /// are each summed on their own before joining the total
 fn prompt_charges(quote: &Quote<'_>, usage: &Usage) -> Vec<Vec<Charge>> {
-    let input = |kind: TokenKind| usage.tokens.input.get(&kind).copied().unwrap_or(0);
-    let lasted = |meter: DurationMeter| usage.durations.get(&meter).copied().unwrap_or_default();
     let unit = |unit: InputUnit| Meter::Input(unit);
-    let tokens_unless = |kind: TokenKind, billed_by: InputUnit, used: bool| {
-        let replaced = used && quote.rate(&unit(billed_by)).is_some();
-        let tokens = if replaced { 0 } else { input(kind) };
-        vec![(unit(InputUnit::Token(kind)), Quantity::Count(tokens))]
-    };
-    let video = lasted(DurationMeter::InputVideo);
-    let audio = lasted(DurationMeter::InputAudio);
     let video_second = InputUnit::VideoSecond { over_seconds: None };
+    let tokens_unless = |kind: TokenKind, billed_by: InputUnit| {
+        let billed_by = unit(billed_by);
+        let replaced =
+            usage.quantities.contains_key(&billed_by) && quote.rate(&billed_by).is_some();
+        match replaced {
+            true => Vec::new(),
+            false => used(usage, unit(InputUnit::Token(kind))),
+        }
+    };
+    let cached = |is_cache: fn(&Meter) -> bool| {
+        usage
+            .quantities
+            .iter()
+            .filter(|(meter, _)| is_cache(meter))
+            .map(|(meter, quantity)| (meter.clone(), *quantity))
+            .collect()
+    };
     vec![
-        tokens_unless(
-            TokenKind::Text,
-            InputUnit::Character,
-            usage.characters.prompt > 0,
-        ),
-        usage
-            .tokens
-            .cache_read
-            .iter()
-            .map(|(&(kind, mode), &tokens)| {
-                (Meter::CacheRead { kind, mode }, Quantity::Count(tokens))
-            })
-            .collect(),
-        tokens_unless(TokenKind::Audio, InputUnit::AudioSecond, !audio.is_zero()),
-        tokens_unless(TokenKind::Image, InputUnit::Image, usage.images.input > 0),
-        tokens_unless(TokenKind::Video, video_second, !video.is_zero()),
-        usage
-            .tokens
-            .cache_write
-            .iter()
-            .map(|(&(kind, ttl), &tokens)| {
-                (Meter::CacheWrite { kind, ttl }, Quantity::Count(tokens))
-            })
-            .collect(),
-        vec![(
-            unit(InputUnit::Character),
-            Quantity::Count(usage.characters.prompt),
-        )],
-        vec![(unit(InputUnit::Image), Quantity::Count(usage.images.input))],
-        vec![(unit(video_second), Quantity::Duration(video))],
-        vec![(unit(InputUnit::AudioSecond), Quantity::Duration(audio))],
-        vec![(
-            unit(InputUnit::Query { over_results: None }),
-            Quantity::Count(usage.search.queries),
-        )],
+        tokens_unless(TokenKind::Text, InputUnit::Character),
+        cached(|meter| matches!(meter, Meter::CacheRead { .. })),
+        tokens_unless(TokenKind::Audio, InputUnit::AudioSecond),
+        tokens_unless(TokenKind::Image, InputUnit::Image),
+        tokens_unless(TokenKind::Video, video_second),
+        cached(|meter| matches!(meter, Meter::CacheWrite { .. })),
+        used(usage, unit(InputUnit::Character)),
+        used(usage, unit(InputUnit::Image)),
+        used(usage, unit(video_second)),
+        used(usage, unit(InputUnit::AudioSecond)),
+        used(usage, unit(InputUnit::Query { over_results: None })),
     ]
 }
 
 fn completion_charges(usage: &Usage) -> Vec<Vec<Charge>> {
-    let output = |kind: TokenKind| {
-        let tokens = usage.tokens.output.get(&kind).copied().unwrap_or(0);
-        vec![(
-            Meter::Output(OutputUnit::Token(kind)),
-            Quantity::Count(tokens),
-        )]
-    };
+    let output = |kind: TokenKind| used(usage, Meter::Output(OutputUnit::Token(kind)));
     vec![
         output(TokenKind::Text),
         output(TokenKind::Audio),
-        vec![(Meter::REASONING, Quantity::Count(usage.tokens.reasoning))],
+        used(usage, Meter::REASONING),
         output(TokenKind::Image),
         output(TokenKind::Video),
     ]
+}
+
+/// The charge of `meter`, none when the call did not use it
+fn used(usage: &Usage, meter: Meter) -> Vec<Charge> {
+    usage
+        .quantities
+        .get(&meter)
+        .map(|quantity| (meter, *quantity))
+        .into_iter()
+        .collect()
 }
 
 struct Billed {
@@ -142,7 +128,7 @@ impl Billed {
             .map(|group| {
                 group
                     .into_iter()
-                    .filter(|(_, quantity)| !is_zero(*quantity))
+                    .filter(|(_, quantity)| !quantity.is_zero())
                     .map(|(meter, quantity)| match quote.rate(&meter) {
                         Some(rate) => Ok(Line {
                             meter,
@@ -178,16 +164,9 @@ impl Billed {
     }
 }
 
-fn is_zero(quantity: Quantity) -> bool {
-    match quantity {
-        Quantity::Count(units) => units == 0,
-        Quantity::Duration(duration) => duration == Duration::ZERO,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use rstest::rstest;
 
@@ -201,22 +180,17 @@ mod tests {
     use crate::testing::{
         AUDIO_INPUT, BASE, CACHE_WRITE_HOUR, call, off_peak_all_day, over, prices, prices_with,
     };
-    use crate::usage::{Characters, Images, Search, Tokens};
 
     const INPUT: Meter = Meter::TEXT_INPUT;
     const OUTPUT: Meter = Meter::TEXT_OUTPUT;
     const CHARACTER: Meter = Meter::Input(InputUnit::Character);
 
+    fn count(meter: Meter, units: u64) -> (Meter, Quantity) {
+        (meter, Quantity::Count(units))
+    }
+
     fn text(prompt_tokens: u64, input: u64, output: u64) -> Usage {
-        Usage {
-            prompt_tokens,
-            tokens: Tokens {
-                input: BTreeMap::from([(TokenKind::Text, input)]),
-                output: BTreeMap::from([(TokenKind::Text, output)]),
-                ..Tokens::default()
-            },
-            ..Usage::default()
-        }
+        Usage::new(prompt_tokens, [count(INPUT, input), count(OUTPUT, output)])
     }
 
     fn priced(prices: &Prices, usage: &Usage) -> Priced {
@@ -283,24 +257,26 @@ mod tests {
             (Meter::CACHE_WRITE, Standard, BASE, 1.25),
             (CACHE_WRITE_HOUR, Standard, BASE, 2.0),
         ]);
-        let usage = Usage {
-            prompt_tokens: 1_000,
-            tokens: Tokens {
-                input: BTreeMap::from([(TokenKind::Text, 100)]),
-                cache_read: BTreeMap::from([
-                    ((TokenKind::Text, CacheReadMode::Implicit), 800),
-                    ((TokenKind::Audio, CacheReadMode::Implicit), 16),
-                    ((TokenKind::Image, CacheReadMode::Implicit), 8),
-                ]),
-                cache_write: BTreeMap::from([
-                    ((TokenKind::Text, CacheTtl::Default), 40),
-                    ((TokenKind::Text, CacheTtl::OneHour), 20),
-                    ((TokenKind::Text, CacheTtl::TwelveHours), 4),
-                ]),
-                ..Tokens::default()
-            },
-            ..Usage::default()
+        let read = |kind| Meter::CacheRead {
+            kind,
+            mode: CacheReadMode::Implicit,
         };
+        let write = |ttl| Meter::CacheWrite {
+            kind: TokenKind::Text,
+            ttl,
+        };
+        let usage = Usage::new(
+            1_000,
+            [
+                count(INPUT, 100),
+                count(read(TokenKind::Text), 800),
+                count(read(TokenKind::Audio), 16),
+                count(read(TokenKind::Image), 8),
+                count(write(CacheTtl::Default), 40),
+                count(write(CacheTtl::OneHour), 20),
+                count(write(CacheTtl::TwelveHours), 4),
+            ],
+        );
         let priced = priced(&prices, &usage);
 
         assert_eq!(
@@ -337,13 +313,9 @@ mod tests {
             (Meter::CACHE_READ, Standard, BASE, 0.5),
             (Meter::EXPLICIT_CACHE_READ, Standard, BASE, 0.25),
         ]);
-        let read = |mode| Usage {
-            prompt_tokens: 100,
-            tokens: Tokens {
-                cache_read: BTreeMap::from([((TokenKind::Text, mode), 100)]),
-                ..Tokens::default()
-            },
-            ..Usage::default()
+        let read = |mode| {
+            let kind = TokenKind::Text;
+            Usage::new(100, [count(Meter::CacheRead { kind, mode }, 100)])
         };
         assert_eq!(
             sides(&priced(&prices, &read(CacheReadMode::Explicit))),
@@ -368,13 +340,7 @@ mod tests {
             (INPUT, Standard, BASE, 1.0),
             (CHARACTER, Standard, BASE, character_price),
         ]);
-        let usage = Usage {
-            characters: Characters {
-                prompt: characters,
-                completion: 0,
-            },
-            ..text(100, 100, 0)
-        };
+        let usage = Usage::new(100, [count(INPUT, 100), count(CHARACTER, characters)]);
         let priced = priced(&prices, &usage);
 
         assert_eq!((priced.prompt.get(), billed(&priced)), expected);
@@ -383,13 +349,7 @@ mod tests {
     #[rstest]
     fn characters_without_a_price_leave_the_text_tokens_billed() {
         let prices = prices(&[(INPUT, Standard, BASE, 1.0)]);
-        let usage = Usage {
-            characters: Characters {
-                prompt: 400,
-                completion: 0,
-            },
-            ..text(100, 100, 0)
-        };
+        let usage = Usage::new(100, [count(INPUT, 100), count(CHARACTER, 400)]);
         let priced = priced(&prices, &usage);
 
         assert_eq!(billed(&priced), [(INPUT, 100.0)]);
@@ -397,30 +357,25 @@ mod tests {
     }
 
     fn multimodal() -> Usage {
-        Usage {
-            prompt_tokens: 60,
-            tokens: Tokens {
-                input: BTreeMap::from([
-                    (TokenKind::Audio, 10),
-                    (TokenKind::Image, 20),
-                    (TokenKind::Video, 30),
-                ]),
-                ..Tokens::default()
-            },
-            durations: BTreeMap::from([
-                (DurationMeter::InputAudio, Duration::from_millis(2_500)),
-                (DurationMeter::InputVideo, Duration::from_secs(4)),
-            ]),
-            images: Images {
-                input: 3,
-                ..Images::default()
-            },
-            search: Search {
-                queries: 2,
-                ..Search::default()
-            },
-            ..Usage::default()
-        }
+        let input = |unit| Meter::Input(unit);
+        Usage::new(
+            60,
+            [
+                count(input(InputUnit::Token(TokenKind::Audio)), 10),
+                count(input(InputUnit::Token(TokenKind::Image)), 20),
+                count(input(InputUnit::Token(TokenKind::Video)), 30),
+                (
+                    input(InputUnit::AudioSecond),
+                    Quantity::Duration(Duration::from_millis(2_500)),
+                ),
+                (
+                    input(InputUnit::VideoSecond { over_seconds: None }),
+                    Quantity::Duration(Duration::from_secs(4)),
+                ),
+                count(input(InputUnit::Image), 3),
+                count(input(InputUnit::Query { over_results: None }), 2),
+            ],
+        )
     }
 
     #[rstest]
@@ -485,18 +440,16 @@ mod tests {
             (audio.clone(), Standard, BASE, 16.0),
             (Meter::REASONING, Standard, BASE, 4.0),
         ]);
-        let usage = Usage {
-            tokens: Tokens {
-                output: BTreeMap::from([
-                    (TokenKind::Text, 10),
-                    (TokenKind::Audio, 2),
-                    (TokenKind::Image, 5),
-                ]),
-                reasoning: 3,
-                ..Tokens::default()
-            },
-            ..Usage::default()
-        };
+        let output = |kind| Meter::Output(OutputUnit::Token(kind));
+        let usage = Usage::new(
+            0,
+            [
+                count(OUTPUT, 10),
+                count(output(TokenKind::Audio), 2),
+                count(Meter::REASONING, 3),
+                count(output(TokenKind::Image), 5),
+            ],
+        );
         let priced = priced(&prices, &usage);
 
         assert_eq!(
