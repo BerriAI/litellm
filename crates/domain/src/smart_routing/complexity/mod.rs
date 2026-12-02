@@ -3,6 +3,7 @@
 //! classifier calls that may follow live in the application layer.
 
 pub mod calibration;
+pub mod compaction;
 pub mod custom_dims;
 pub mod fuse;
 pub mod heuristic_v1;
