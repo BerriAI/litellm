@@ -9508,9 +9508,9 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | autorouter_baseline_cache | 为 auto-router 节省估算记录"基线 deployment 的缓存成本观测" | §8.24 智能路由 | 作为 auto_router 的节省估算组件，数据来自 UsageEvent（requested 与 served group） | 未开始 |
 | search_free_tier | 按 provider/组/周期在 Redis 计 grounding/web search 单元，免费额度内费用置零 | §8.8 成本（`server_tool_calls` 计费单元的免费额度规则） | 免费额度计数改为 PG 表 `free_quota_counters`（§6.4、§8.23.9，在结算事务中原子扣减），**差异**：旧无 Redis 时全价计费，新系统始终准确 | 实现中（免费额度计数 `free_quota_counters` 在结算事务中扣减，`infra-postgres/src/billing/settle.rs`） |
 | proxy_track_cost_callback | 主 spend 管道：写 spend logs、DB 行、计数器与预算预留；失败写失败行 | §8.7 账本 | 同步 PG 结算（已有设计），矩阵记"由 §8.7 取代" **阶段回写（P2）**：由 §8.7 的同步 PG 结算取代：`infra_postgres::billing::*`、`app::billing::*`，以及准入编排的端到端准入/派发/结算（`app::admission::e2e::{call_shape_happy_path, attached_and_fan_out_ops_share_transactions}`，准入 5/1、dispatch 2、结算 5/2） | 已验收 |
-| key_management_event_hooks | key 生成/更新/轮换/删除后写审计、可选把 virtual key 存入外部 secret manager（`store_virtual_keys`）、发送 key 邮件 | §8.11 + outbox `KeyLifecycle` + §8.22 | 审计在同一事务（已有设计）；邮件由 §8.22 事件邮件订阅；**外部 secret manager 存储 virtual key 明文**：新系统 key 明文只在签发响应中返回一次（§8.11），**[设计方决定，经用户授权代决 2026-11-01]** 按对等保留，作为显式开启的能力：由 platform_admin 配置目标 secret manager 与路径模板、组织逐个开启；签发事务提交后、在同一请求内把明文写入目标（明文不进入日志、outbox、插件），写入失败不影响签发但发告警并记审计；网关永不从外部 secret manager 读回 key 用于认证 | 未开始 |
-| user_management_event_hooks | 用户创建后写审计、发邀请邮件 | 同上 | 同上 | 未开始 |
-| litellm_skills | pre_call 把 `litellm_skill_*` 展开为 tools + 代码执行工具；post_call 在 sandbox 执行并循环对话 | §8.23 skills + sandbox | 作为 pre_call/post_call 插件，sandbox 执行经 sandbox-runner（§8.10.13）；循环中的每次模型调用独立准入与计费 | 未开始 |
+| key_management_event_hooks | key 生成/更新/轮换/删除后写审计、可选把 virtual key 存入外部 secret manager（`store_virtual_keys`）、发送 key 邮件 | §8.11 + outbox `KeyLifecycle` + §8.22 | 审计在同一事务（已有设计）；邮件由 §8.22 事件邮件订阅；**外部 secret manager 存储 virtual key 明文**：新系统 key 明文只在签发响应中返回一次（§8.11），**[设计方决定，经用户授权代决 2026-11-01]** 按对等保留，作为显式开启的能力：由 platform_admin 配置目标 secret manager 与路径模板、组织逐个开启；签发事务提交后、在同一请求内把明文写入目标（明文不进入日志、outbox、插件），写入失败不影响签发但发告警并记审计；网关永不从外部 secret manager 读回 key 用于认证 | 实现中（2026-12-02 按合入树 989c3bd317 核对：`app::admin::key_storage::KeyStorage`，crates/app/src/admin/key_storage.rs:54；用例 `app::key_storage::plaintext_is_written_after_commit_and_never_logged_or_audited`、`app::key_storage::org_must_opt_in_and_unconfigured_target_is_a_no_op`；未经检查点运行，不记已验收） |
+| user_management_event_hooks | 用户创建后写审计、发邀请邮件 | 同上 | 同上 | 实现中（用例 `app::admin::tenancy_users::creating_a_user_audits_it_once_and_a_refused_duplicate_audits_nothing`、`app::identity::onboarding::invite_get_token_claim_end_to_end`） |
+| litellm_skills | pre_call 把 `litellm_skill_*` 展开为 tools + 代码执行工具；post_call 在 sandbox 执行并循环对话 | §8.23 skills + sandbox | 作为 pre_call/post_call 插件，sandbox 执行经 sandbox-runner（§8.10.13）；循环中的每次模型调用独立准入与计费 | 实现中（`crates/app/src/platform/skills/injection.rs`、`crates/app/src/sandbox/code_exec.rs`；用例 `app::platform::skills_injection::skill_content_is_injected_as_system_text_and_never_as_tool_results_or_instructions_from_the_user_turn`、`app::sandbox::code_exec::loop_stops_at_10_rounds_and_120s_per_round`；未经检查点运行） |
 | mcp_semantic_filter | 嵌入用户问题，按相似度保留 top-k MCP 工具，加响应头 | §8.10 语义工具过滤 | 同语义；embedding 调用作为附属 operation 计费（§8.18.8）；响应头保留 `x-litellm-semantic-filter(-tools)` | 实现中（`app::mcp::settings` 的 semantic_filter 设置与 `app::inference::controls` 的请求头解析；过滤效果归 P7） |
 | managed_files [ENT] | 统一文件 id、归属校验、按 deployment 映射 provider 文件 id、Vertex base64 转换 | §8.18 托管资源 | `managed_resources`；核心（§8.17.2，不受控） **P4 用例**：app::resources::files、app::resources::service。 | 实现中（见 **P4 用例**） |
 | managed_vector_stores [ENT] | 跨 `target_model_names` 的统一 vector store id | §8.18 托管资源 | 同上，核心（§8.17.2，不受控） **P4 用例**：app::resources::vector_stores。 | 实现中（见 **P4 用例**） |
@@ -9607,12 +9607,12 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 |---|---|
 | local | 已验收（P3 验收，`infra-cache-memory` L1，用例 `infra_cache::*`） |
 | redis（含 cluster、节点隔离、batch） | 实现中（P3 验收基础 redis L2 后端；cluster、节点隔离与 batch 变体不在 P3） |
-| redis-semantic | 实现中（P9 Task 36，未编译；live 登记） |
+| redis-semantic | 实现中（P9 Task 36，`infra-cache-semantic` 已合入，用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`、`infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；未经检查点运行；live 登记） |
 | valkey-semantic | 实现中（同 redis-semantic，同一实现） |
-| qdrant-semantic | 实现中（P9 Task 36，未编译；live 登记） |
-| s3 | 实现中（P9 Task 37，未编译；live 登记） |
-| gcs | 实现中（P9 Task 37，未编译；live 登记） |
-| azure-blob | 实现中（P9 Task 37，未编译；live 登记） |
+| qdrant-semantic | 实现中（P9 Task 36，`infra-cache-semantic` 已合入，用例 `infra_cache_semantic::redis::redis_namespaces_never_meet`、`infra_cache_semantic::qdrant::qdrant_namespaces_and_teams_never_meet`；未经检查点运行；live 登记） |
+| s3 | 实现中（P9 Task 37，`infra-cache-object` 已合入，用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`、`infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`、`infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；未经检查点运行；live 登记） |
+| gcs | 实现中（P9 Task 37，`infra-cache-object` 已合入，用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`、`infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`、`infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；未经检查点运行；live 登记） |
+| azure-blob | 实现中（P9 Task 37，`infra-cache-object` 已合入，用例 `infra_cache_object::s3::s3_store_honours_the_cache_store_contract`、`infra_cache_object::gcs::gcs_store_honours_the_cache_store_contract`、`infra_cache_object::azure_blob::azure_blob_store_honours_the_cache_store_contract`；未经检查点运行；live 登记） |
 | DualCache | 实现中（P3 以 L1 加 L2 的组合实现） |
 | affinity cache | 实现中（由 `HealthStore` 的亲和映射承担，A.3.6） |
 | prompt caching cache | 实现中（由 `prompt_prefix` 亲和承担） |
@@ -9705,10 +9705,10 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | custom auth webhook、custom SSO webhook、oauth2-proxy 可信头 | `infra-identity::webhook`（回复签名绑定请求，E-T24-1）、`app::identity::api_auth`；可信头与 webhook 头名称由 `AuthHeaderNames`（来自 `IdentityDirectory`）给出 | `infra_identity::webhook::*`、`app::identity::api_auth::*` | 实现中（推理路径已验收；管理面 `AdminAuth` 没有接入头名称，可信头与 webhook 认证只在推理路径生效，登记给 P6 Task 33 的审计与 P10，§8.21.14） |
 | IP 白名单与 trusted proxy | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（`scoped_ip_allowlist` 的写入门控见 A.3.12 的门控部分） |
 | RBAC 与 route checks | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（`key_route_acl` 的写入门控见 A.3.12 的门控部分，推理 scope 检查见 virtual key 行） |
-| team grants | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 未开始 |
-| MCP idp token exchange 与 bridge token | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 未开始 |
+| team grants | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（用例 `app::admin::grants_admin::org_admin_grants_global_model_group_to_own_team_but_not_to_other_orgs`、`app::cascade`） |
+| MCP idp token exchange 与 bridge token | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（`app::oauth::exchange`；用例 `http_mcp::oauth::idjag_and_token_exchange_issue_gateway_credentials_through_the_token_route`、`app::mcp::credentials::unlicensed_token_exchange_is_blocked_not_downgraded`） |
 | agent subject enrollment | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 未开始 |
-| CLI 登录（§8.27.1） | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 未开始 |
+| CLI 登录（§8.27.1） | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行及各项所在设计节的阶段验收 | 实现中（登录授权服务器半边：`app::oauth::flows::device_flow_polling_slow_down_approval_and_single_redemption`；推理 key 签发：`Keys::issue_cli_login`，crates/app/src/admin/keys.rs:433，用例 `http_identity::admin_cli_login_keys::issuing_again_under_the_same_name_revokes_the_previous_key_in_any_team`，上限规则见 §8.21.10） |
 
 #### A.3.8 告警
 
@@ -9773,30 +9773,30 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | 项 | 状态 |
 |---|---|
 | prompt 管理（registry、dotprompt、GitLab、Bitbucket、自定义） | 实现中（`infra-prompt-sources`） |
-| 策略引擎（registry、matcher、resolver、validator、pipeline executor、attachments） | 未开始 |
-| decisions | 未开始 |
-| skills | 未开始 |
+| 策略引擎（registry、matcher、resolver、validator、pipeline executor、attachments） | 实现中（`app::policy::admin::a_condition_and_a_pipeline_are_validated_at_write`、`app::policy::resolver::org_private_attachment_never_matches_another_org`；policy-template enrich 与 suggest：`app::policy::templates::enrich_and_suggest_bill_the_callers_team_with_policy_template_assist_origin`） |
+| decisions | 实现中（`app::platform::decisions::hard_budget_denies_before_any_upstream_call`） |
+| skills | 实现中（`app::platform::skills::a_skill_round_trips_and_its_blob_is_deleted_with_it`） |
 | memory | 已验收（A.2 g18 的全部行已验收，用例见 docs/parity/ledger.toml 中对应条目：`api_http::memory_routes::memory_is_created_read_listed_changed_and_deleted_over_http`） |
 | harness 与 sandbox（Claude Code、Codex、OpenCode、pi、Deep Agents、Tool Loop；docker/local sandbox，另有 e2b、opensandbox provider） | 实现中（`sandbox-runner`、`infra-sandbox-client`） |
 | A2A 协议 | 实现中（`infra-a2a`） |
-| agent registry（kill switch、managed identity、Databricks OAuth） | 未开始 |
-| RAG | 未开始 |
+| agent registry（kill switch、managed identity、Databricks OAuth） | 实现中（`app::agents::service::kill_switch_to_a_private_range_or_metadata_address_is_refused`、`app::agents::identity::an_org_agent_refuses_another_orgs_issuer`；Databricks OAuth 是 credential 种类） |
+| RAG | 实现中（`/v1/rag/ingest`、`/v1/rag/query`：`crates/app/src/inference/rag/ingest.rs:374`、`crates/api-http/src/rag.rs`；用例 `app::resources::vector_stores::rag_ingest::foreign_vector_store_id_anywhere_in_the_request_is_404_before_any_byte_is_read`、`app::resources::vector_stores::rag_retrieval::vector_store_of_another_team_is_404`、`api_http::rag_routes::a_query_without_a_key_is_401_on_both_paths`） |
 | search tools | 实现中（admin API `api-http/src/admin/search_tools.rs` 与 `infra-postgres/src/search_tools.rs`） |
-| vector stores 与 vector store files | 实现中（见 A.3.3 managed_vector_stores） |
+| vector stores 与 vector store files | 实现中（见 A.3.3 managed_vector_stores；管理面 `/admin/v1/vector-stores` 的列表与删除：用例 `app::resources::vector_stores::an_org_admin_lists_reads_and_deletes_the_stores_of_its_own_organization`） |
 | managed files 与 batches [ENT 部分] | 实现中（见 A.3.3 managed_files、batch_rate_limiter） |
-| 压缩（compression、native compaction） | 实现中（`app::inference::compact` 的 compact 端点；compression 插件未见实现） |
-| response polling | 未开始 |
+| 压缩（compression、native compaction） | 实现中（`app::inference::compact` 的 compact 端点；compression 插件：`crates/app/src/platform/compression/plugin.rs:47`，用例 `app::plugin_assembly::the_compression_plugin_acts_through_the_chain`；未经检查点运行） |
+| response polling | 实现中（`app::responses::background::redis_down_falls_back_to_pg_polling`） |
 | telemetry | 不适用（新系统不向厂商回传数据，见附录 A.4）**[设计方决定]** |
 | lens | 不适用（依赖第三方服务与外部 npm 包，没有公开契约，见附录 A.4）**[设计方决定]** |
 | workflows | 已验收（A.2 g17 的全部行已验收，用例见 docs/parity/ledger.toml 中对应条目：`api_http::workflows_routes::default_limits_and_caps_apply_to_every_listing`、`api_http::workflows_routes::runs_events_and_messages_round_trip_over_http`） |
-| Claude Code 插件市场（ROI calculator 已于参考源退役，不适用，§8.23.15） | 未开始 |
-| 公共目录 | 未开始 |
-| fallback 管理 | 未开始 |
-| beta header 目录 | 未开始 |
-| subscription accounts | 未开始 |
-| UI 插件 | 未开始 |
-| compliance | 未开始 |
-| onboarding | 未开始 |
+| Claude Code 插件市场（ROI calculator 已于参考源退役，不适用，§8.23.15） | 实现中（`GET /claude-code/marketplace.json`：crates/api-http/src/claude_code.rs:38；`/admin/v1/claude-code-plugins`；用例 `app::platform::marketplace::a_keyed_reader_sees_its_organizations_plugins_and_never_another_organizations`、`app::platform::plugin_admin::an_organizations_plugin_does_not_exist_for_another_organization`） |
+| 公共目录 | 实现中（`GET /public/model_hub`：crates/api-http/src/model_hub.rs:86，`/public/mcp_hub`：crates/api-http/src/mcp/public.rs:136；用例 `http_identity::public_catalog`、`http_identity::public_model_hub` 两个模块） |
+| fallback 管理 | 实现中（`app::admin::routing_admin::put_fallbacks_takes_effect_in_the_snapshot_after_revision`） |
+| beta header 目录 | 实现中（`app::platform::beta_headers`、`app::admin::catalog_admin::activate_and_rollback_bump_global_revision_and_snapshot_follows`） |
+| subscription accounts | 实现中（`/admin/v1/subscription-accounts`：crates/api-http/src/admin/subscription_accounts.rs:40；用例 `http_identity::admin_routing_subscriptions::an_org_admin_account_is_org_private_and_a_global_account_is_platform_only`） |
+| UI 插件 | 实现中（`app::platform::ui_plugins::an_altered_or_truncated_or_foreign_token_is_refused`、`http_identity::admin_ui_plugins`） |
+| compliance | 实现中（`GET /admin/v1/compliance/{regulation}`：crates/api-http/src/admin/compliance.rs:25；用例 `http_identity::admin_workflows_compliance::a_check_follows_the_visibility_of_spend_events`） |
+| onboarding | 实现中（`app::identity::onboarding::claim_is_single_use_under_concurrency`） |
 | Moyai | 不适用（只对接外部产品，没有公开契约，见附录 A.4）**[设计方决定]** |
 
 逐项设计与 Rust 归属见 §8.23（原需确认项已在 §8.23.3、§8.23.12–§8.23.14、§8.23.20–§8.23.25 中核实）。
