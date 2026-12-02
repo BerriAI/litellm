@@ -2576,7 +2576,8 @@ def test_expired_access_with_a_transient_refresh_failure_preserves_the_grant_and
             caller: Final = McpCaller(cold, key, "server_mcp", alias)
             failed: Final = caller.list_tools()
             assert failed.status == 200, failed.raw
-            assert failed.error is not None and '"http_status": 503' in failed.error, failed.raw
+            assert failed.tools == (), failed.raw
+            assert f'"{alias}":{{"status":"internal","http_status":503}}' in failed.raw, failed.raw
             assert _user_credential_row_count(user_id, identity) == 1
             assert tool_calls(peer.drain()) == ()
             recovered: Final = caller.list_tools()
