@@ -236,7 +236,7 @@ fn the_default_limit_table_is_the_design_table() {
     assert_eq!(one(UploadRoute::ImageEdit).total_file_bytes, 100 * MIB);
     assert_eq!(one(UploadRoute::ImageVariation).total_file_bytes, 100 * MIB);
     assert_eq!(one(UploadRoute::Ocr).file_bytes, 50 * MIB);
-    assert_eq!(one(UploadRoute::RagIngest).file_bytes, 50 * MIB);
+    assert_eq!(one(UploadRoute::RagIngest).file_bytes, 512 * MIB);
     assert_eq!(one(UploadRoute::Videos).file_bytes, 100 * MIB);
     assert_eq!(one(UploadRoute::ContainerFiles).file_bytes, 512 * MIB);
     assert_eq!(one(UploadRoute::VectorStoreFiles).file_bytes, 512 * MIB);

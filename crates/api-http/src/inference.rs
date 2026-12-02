@@ -145,6 +145,8 @@ pub struct Edge {
     pub agents: Option<Arc<dyn AgentChatEntry>>,
     /// The request log (design §8.26): when set, every request gets a context and one record.
     pub request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
+    /// The bounds of a RAG query (`[rag]`), which the route checks the request against.
+    pub rag_limits: litellm_app::inference::rag::RagQueryLimits,
 }
 
 pub(crate) struct Http<A: ApiAuthentication> {
@@ -297,6 +299,8 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(crate::jobs::service_routes::<A>())
         .merge(crate::jobs::run_routes::<A>())
         .merge(crate::resources::routes::<A>())
+        .merge(crate::rag::routes::<A>())
+        .merge(crate::rag::ingest_routes::<A>())
         .merge(crate::realtime::routes::<A>(realtime))
         .merge(inference_health::<A>())
         .merge(crate::session_summary::routes::<A>())

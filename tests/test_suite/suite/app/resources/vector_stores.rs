@@ -344,7 +344,16 @@ struct Vs {
 }
 
 async fn vs_world(case: &str, deployments: usize, with_copier: bool) -> Vs {
-    let w = world(case, deployments).await;
+    vs_world_with_plugins(case, deployments, with_copier, Vec::new()).await
+}
+
+async fn vs_world_with_plugins(
+    case: &str,
+    deployments: usize,
+    with_copier: bool,
+    plugins: Vec<litellm_app::plugins::PluginBinding>,
+) -> Vs {
+    let w = super::world_with_plugins(case, deployments, ResourcesConfig::default(), plugins).await;
     let stub = Arc::new(StubStores::default());
     let registry = Arc::new(ProviderRegistry::new([stub.ports()]).unwrap());
     let upstream = Arc::new(VectorStoreUpstream::new(
@@ -2398,3 +2407,6 @@ async fn a_file_id_or_another_kind_of_resource_is_not_a_vector_store_to_the_mana
     })
     .await;
 }
+
+mod rag_retrieval;
+mod rag_ingest;

@@ -112,6 +112,19 @@ fn search_usage(request: &SearchRequest) -> Option<Usage> {
     })
 }
 
+/// A search as it is priced: see [`VectorStoreResources::search_pricing`].
+pub struct SearchPricing {
+    pub store: VectorStoreId,
+    pub deployment: DeploymentRow,
+    pub usage: Usage,
+    pub prices: litellm_domain::cost::price::Prices,
+    pub adjustments: litellm_domain::cost::price::Adjustments,
+    pub bound: UpperBound,
+    pub unboundable: Option<Unboundable>,
+    pub price: litellm_domain::cost::version::PriceVersion,
+    pub priced_at: jiff::Timestamp,
+}
+
 fn search_plan(
     group: ModelGroupId,
     deployment: &DeploymentRow,
@@ -260,15 +273,17 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             .await
     }
 
-    pub async fn search(
+    /// What a search of the store `id` is priced as: the store and deployment that serve it, the
+    /// usage the bound is computed on and the bound itself. The store is looked up as the
+    /// principal's own, so one it may not use is not found.
+    pub async fn search_pricing(
         &self,
         p: &Principal,
         id: &str,
-        body: SearchRequest,
-    ) -> Result<Read<Value>, AppError> {
-        let group = self.store_group(p, id).await?;
+        body: &SearchRequest,
+    ) -> Result<SearchPricing, AppError> {
         let (store, deployment) = self.stores.search_target(p, id).await?;
-        let usage = search_usage(&body).ok_or(AdmissionFailure::Unboundable(Unboundable {
+        let usage = search_usage(body).ok_or(AdmissionFailure::Unboundable(Unboundable {
             unit: "search_queries",
             reason: "query_not_boundable",
         }))?;
@@ -299,6 +314,56 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             Ok(bound) => (bound, None),
             Err(reason) => (zero_bound(price), Some(reason)),
         };
+        Ok(SearchPricing {
+            store,
+            deployment,
+            usage,
+            prices,
+            adjustments,
+            bound,
+            unboundable,
+            price,
+            priced_at,
+        })
+    }
+
+    /// The group a request on the store `id` is counted under; the store is looked up as the
+    /// principal's own, so one it may not use is not found.
+    pub async fn search_group(&self, p: &Principal, id: &str) -> Result<ModelGroupId, AppError> {
+        self.store_group(p, id).await
+    }
+
+    /// The search of the store `id` without admission or settlement of its own: it is admitted by
+    /// the attached plan of the request it belongs to (the RAG retrieval, after the store's group
+    /// was counted in the rate and the store looked up as the principal's own) and settles there.
+    pub(crate) async fn search_unmetered(
+        &self,
+        p: &Principal,
+        id: &str,
+        body: SearchRequest,
+    ) -> Result<Value, AppError> {
+        json(self.stores.search(p, id, body).await?.response)
+    }
+
+    pub async fn search(
+        &self,
+        p: &Principal,
+        id: &str,
+        body: SearchRequest,
+    ) -> Result<Read<Value>, AppError> {
+        let group = self.store_group(p, id).await?;
+        let SearchPricing {
+            store,
+            deployment,
+            usage,
+            prices,
+            adjustments,
+            bound,
+            unboundable,
+            price,
+            priced_at,
+        } = self.search_pricing(p, id, &body).await?;
+        let svc = &*self.svc;
         let key = OperationKey {
             request_id: RequestId::from_ulid(svc.ids.ulid()),
             attempt_index: 0,

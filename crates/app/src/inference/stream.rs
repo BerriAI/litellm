@@ -398,6 +398,7 @@ impl ErrorFields {
             | AppError::Bridge(_)
             | AppError::BridgeUnavailable { .. }
             | AppError::PayloadTooLarge { .. }
+            | AppError::PdfTooLargeForInlineExtraction { .. }
             | AppError::BodyTimeout
             | AppError::EdgeRateLimited { .. }
             | AppError::LimiterUnavailable

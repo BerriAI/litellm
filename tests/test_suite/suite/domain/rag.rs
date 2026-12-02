@@ -1,64 +1,8 @@
-use litellm_domain::rag::chunk::{ChunkError, split};
 use litellm_domain::rag::upload::{
     EICAR_LEN, MAX_UPLOAD_BYTES, Sniffed, UploadError, accept, eicar, sniff,
     validate_vector_store_options, within_size,
 };
 use serde_json::json;
-
-fn chunks(text: &str, size: usize, overlap: usize) -> Vec<String> {
-    split(text, size, overlap).unwrap()
-}
-
-#[test]
-fn words_are_merged_up_to_the_size_and_overlap_by_whole_words() {
-    assert_eq!(
-        chunks("aaaa bbbb cccc dddd", 10, 3),
-        ["aaaa bbbb", "bbbb cccc", "cccc dddd"]
-    );
-}
-
-#[test]
-fn paragraphs_are_the_first_boundary_and_stay_together_while_they_fit() {
-    assert_eq!(chunks("ab\n\ncd", 10, 3), ["ab\n\ncd"]);
-}
-
-#[test]
-fn the_last_piece_of_a_chunk_is_carried_into_the_next_even_without_overlap() {
-    assert_eq!(chunks("ab\n\ncd", 3, 0), ["ab", "ab\n\ncd"]);
-}
-
-#[test]
-fn text_without_a_boundary_is_cut_by_characters_with_the_overlap() {
-    let text = "x".repeat(25);
-    assert_eq!(
-        chunks(&text, 10, 2),
-        ["x".repeat(10), "x".repeat(10), "x".repeat(9)]
-    );
-}
-
-#[test]
-fn lengths_count_characters_not_bytes() {
-    assert_eq!(chunks("你好世界", 3, 1), ["你好世", "世界"]);
-}
-
-#[test]
-fn a_piece_as_long_as_the_size_is_split_down_to_single_characters() {
-    assert_eq!(chunks("ab c", 1, 0), ["a", "b", "c"]);
-}
-
-#[test]
-fn blank_text_has_no_chunks_and_chunks_are_trimmed() {
-    assert!(chunks("", 10, 3).is_empty());
-    assert!(chunks(" \n\n \n", 10, 3).is_empty());
-    assert_eq!(chunks("  ab  ", 10, 3), ["ab"]);
-}
-
-#[test]
-fn a_size_or_overlap_that_would_not_advance_is_refused() {
-    assert_eq!(split("a", 0, 0), Err(ChunkError::ZeroSize));
-    assert_eq!(split("a", 5, 5), Err(ChunkError::OverlapNotBelowSize));
-    assert_eq!(split("a", 5, 9), Err(ChunkError::OverlapNotBelowSize));
-}
 
 #[test]
 fn sniff_tells_pdf_text_and_everything_else_apart() {
