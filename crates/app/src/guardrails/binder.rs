@@ -45,6 +45,7 @@ use super::resolver::{
 use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
 use super::stream::{
     AbortCause, StageSpec, StreamAbort, StreamGuard, StreamGuardConfig, StreamLimits,
+    StreamRecording,
 };
 use super::verdicts::{VerdictRecorder, VerdictSink};
 use crate::auth::Principal;
@@ -132,6 +133,17 @@ pub struct BoundGuardrails {
     recorder: Option<VerdictRecorder>,
 }
 
+/// The sources a bound guardrail was mounted from.
+fn mount_sources(bound: &Bound) -> Vec<MountSource> {
+    bound
+        .plugin
+        .set()
+        .members()
+        .iter()
+        .flat_map(|member| member.sources.iter().copied())
+        .collect()
+}
+
 fn closed() -> AppError {
     AppError::GuardrailUnavailable {
         cause: GuardrailUnavailable {
@@ -177,37 +189,12 @@ impl BoundGuardrails {
         self.plugins
             .iter()
             .flat_map(|bound| {
-                let sources = bound
-                    .plugin
-                    .set()
-                    .members()
-                    .iter()
-                    .flat_map(|member| member.sources.iter().copied())
-                    .collect::<Vec<_>>();
+                let sources = mount_sources(bound);
                 bound
                     .plugin
                     .recorded()
                     .into_iter()
-                    .map(move |(mode, result)| GuardrailVerdict {
-                        request: recorder.request,
-                        guardrail: result.guardrail,
-                        mode,
-                        status: result.status,
-                        took_ms: u64::try_from(result.took.as_millis()).unwrap_or(u64::MAX),
-                        units: result
-                            .units
-                            .iter()
-                            .map(|(unit, count)| (unit.as_str().to_owned(), *count))
-                            .collect(),
-                        sources: sources.clone(),
-                        score: result
-                            .detection
-                            .as_ref()
-                            .and_then(|detection| detection.score)
-                            .map(|score| f64::from(score.get())),
-                        org: recorder.org,
-                        team: recorder.team,
-                    })
+                    .map(move |(mode, result)| recorder.verdict(mode, &result, sources.clone()))
             })
             .collect()
     }
@@ -726,6 +713,7 @@ impl SnapshotGuardrailBinder {
         (plugins, managed): (&[Bound], &BTreeSet<GuardrailId>),
         pipelines: &[Arc<PipelinePlugin>],
         vault: &PiiVault,
+        recorder: Option<&VerdictRecorder>,
     ) -> Result<Option<StreamGuard>, GuardrailBindError> {
         let checked: Vec<(&Bound, StreamPolicy)> = plugins
             .iter()
@@ -774,7 +762,18 @@ impl SnapshotGuardrailBinder {
             limits: self.stream_limits,
             upstream: CancellationToken::new(),
         })
-        .map(Some)
+        .map(|guard| {
+            Some(match recorder {
+                Some(recorder) => guard.with_recording(StreamRecording {
+                    recorder: recorder.clone(),
+                    sources: checked
+                        .iter()
+                        .map(|(bound, _)| (bound.plugin.guardrail(), mount_sources(bound)))
+                        .collect(),
+                }),
+                None => guard,
+            })
+        })
         .map_err(GuardrailBindError::from)
     }
 }
@@ -857,21 +856,22 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
             });
             let pinned = self.pinned(session.as_ref()).await;
             let pipelines = self.pipeline_plugins(&resolved, &plugins)?;
+            let recorder = self
+                .verdicts
+                .as_ref()
+                .map(|sink| sink.recorder(ctx.request_id, ctx.principal.org, ctx.principal.team));
             let stream = Mutex::new(self.stream_guard(
                 ctx,
                 (&plugins, &resolved.managed),
                 &pipelines,
                 &vault,
+                recorder.as_ref(),
             )?);
             let buffered = pipelines
                 .iter()
                 .filter(|plugin| ctx.stream && plugin.checks_response())
                 .map(|plugin| plugin.id().to_owned())
                 .collect();
-            let recorder = self
-                .verdicts
-                .as_ref()
-                .map(|sink| sink.recorder(ctx.request_id, ctx.principal.org, ctx.principal.team));
             Ok(BoundGuardrails {
                 stream,
                 buffered,
