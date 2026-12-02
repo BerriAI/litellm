@@ -351,7 +351,7 @@ def update_response_metadata(
     metadata.set_timing_metrics(start_time, end_time, logging_obj, include_overhead)
     metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
-    if logging_obj.stream is not True and kwargs.get("stream") is not True:
+    if logging_obj.stream is not True:
         _stamp_responses_usage_cost(result)
     if logging_obj.stream is True:
         # the response assembled from the chunks never inherits the stream wrapper's
