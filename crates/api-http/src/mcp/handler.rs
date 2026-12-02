@@ -7,35 +7,85 @@ use std::sync::Arc;
 
 use litellm_app::mcp::call::{CallSource, McpCallError, RequestMeta, ToolCallRequest, ToolResume};
 use litellm_app::mcp::catalog::CatalogError;
+use litellm_app::mcp::features::{
+    ListenCtx, PeerLease, PeerRegistry, SessionCtx, SessionFeatureError, SessionFlows,
+    SubscribeError,
+};
 use litellm_app::mcp::session::{McpFlowError, McpFlows, ToolReply};
 use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::authz::KeyScope;
+use litellm_domain::mcp::session::SessionId;
+use litellm_domain::usage::event::TraceRef;
 use rmcp::ErrorData;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
     ErrorCode, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+    SetLevelRequestParams, SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use serde_json::{Map, Value, json};
 
 use super::Authenticated;
+use super::peer::{ListenPeer, RmcpPeer};
 use super::policy::{Capability, ProtocolPolicy};
+
+/// The request header that asks for the redacted diagnostics of a tool call.
+const DEBUG_HEADER: &str = "x-litellm-mcp-debug";
+const SESSION_HEADER: &str = "mcp-session-id";
 
 pub struct GatewayHandler<F> {
     flows: Arc<F>,
     protocol: ProtocolPolicy,
+    peers: Option<Arc<PeerRegistry>>,
+    sessions: Option<Arc<dyn SessionFlows>>,
+    /// The id of the legacy SSE session this handler serves, which that transport keeps in the
+    /// endpoint url and not in a header.
+    legacy_session: Option<String>,
 }
 
 impl<F> GatewayHandler<F> {
     pub fn new(flows: Arc<F>, protocol: ProtocolPolicy) -> GatewayHandler<F> {
-        GatewayHandler { flows, protocol }
+        GatewayHandler {
+            flows,
+            protocol,
+            peers: None,
+            sessions: None,
+            legacy_session: None,
+        }
+    }
+
+    /// Makes this the handler of the legacy SSE session `id`, the id the gateway made for it when
+    /// the stream opened. The session of every request it serves is that id, whatever header the
+    /// client sent, so the client of that stream is the one the session's peers are looked up by.
+    pub fn with_legacy_session(mut self, id: String) -> GatewayHandler<F> {
+        self.legacy_session = Some(id);
+        self
+    }
+
+    /// Serves `resources/subscribe`, `resources/unsubscribe` and `logging/setLevel`; without it
+    /// those methods do not exist and the capabilities are not advertised.
+    pub fn with_sessions(mut self, sessions: Option<Arc<dyn SessionFlows>>) -> GatewayHandler<F> {
+        self.sessions = sessions;
+        self
+    }
+
+    /// Lets the upstream servers of a call reach the client of its session (sampling, elicitation
+    /// and roots relay, log lines).
+    pub fn with_peers(mut self, peers: Option<Arc<PeerRegistry>>) -> GatewayHandler<F> {
+        self.peers = peers;
+        self
     }
 }
 
 fn error(code: i64, message: impl Into<Cow<'static, str>>) -> ErrorData {
     let code = i32::try_from(code).unwrap_or(ErrorCode::INTERNAL_ERROR.0);
     ErrorData::new(ErrorCode(code), message, None)
+}
+
+fn error_with(code: i64, message: &'static str) -> ErrorData {
+    error(code, message)
 }
 
 fn invalid_params(message: &'static str) -> ErrorData {
@@ -96,6 +146,122 @@ fn resume_of(request: &CallToolRequestParams) -> Result<Option<ToolResume>, Erro
     }))
 }
 
+/// The `_meta` of a `tools/call` the pipeline acts on: the W3C trace context the client sent, and
+/// the diagnostics request, which only a caller holding `admin:read` can make. Without that scope
+/// the header is ignored, so the answer reveals nothing about it.
+fn call_meta(
+    request: &CallToolRequestParams,
+    context: &RequestContext<RoleServer>,
+    caller: &Authenticated,
+) -> Option<RequestMeta> {
+    let trace = request
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get_traceparent())
+        .and_then(TraceRef::from_traceparent);
+    let asked = context
+        .extensions
+        .get::<http::request::Parts>()
+        .and_then(|parts| parts.headers.get(DEBUG_HEADER))
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let debug = asked
+        && caller
+            .principal
+            .principal
+            .scopes
+            .contains(&KeyScope::AdminRead);
+    let progress_token = request
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get_progress_token())
+        .and_then(|token| serde_json::to_value(token).ok());
+    (trace.is_some() || debug || progress_token.is_some()).then_some(RequestMeta {
+        trace,
+        progress_token,
+        debug,
+    })
+}
+
+/// The part of a listen filter the negotiated protocol allows: a class whose capability is not
+/// enabled is dropped, so it can neither be acknowledged nor sent.
+pub fn subscription_filter(
+    protocol: &ProtocolPolicy,
+    requested: &SubscriptionFilter,
+) -> SubscriptionFilter {
+    let mut allowed = requested.clone();
+    if !protocol.enabled(Capability::Tools) {
+        allowed.tools_list_changed = None;
+    }
+    if !protocol.enabled(Capability::Prompts) {
+        allowed.prompts_list_changed = None;
+    }
+    if !protocol.enabled(Capability::Resources) {
+        allowed.resources_list_changed = None;
+        allowed.resource_subscriptions = None;
+    }
+    allowed
+}
+
+/// A listen that names resources needs the resources capability, as `resources/subscribe` does.
+pub fn check_listen(
+    protocol: &ProtocolPolicy,
+    accepted: &SubscriptionFilter,
+) -> Result<(), ErrorData> {
+    let names_resources = accepted
+        .resource_subscriptions
+        .as_ref()
+        .is_some_and(|uris| !uris.is_empty());
+    if names_resources && !protocol.enabled(Capability::Resources) {
+        return Err(method_not_found());
+    }
+    Ok(())
+}
+
+/// What the session features need of this request: the session it belongs to, the authenticated
+/// caller, its route and address, and the client to notify. A request outside a stateful session
+/// has nothing to subscribe on.
+fn session_of(
+    caller: &Authenticated,
+    context: &RequestContext<RoleServer>,
+) -> Result<SessionCtx, ErrorData> {
+    let sid = caller
+        .principal
+        .headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(SessionId::new)
+        .ok_or_else(|| invalid_params("this needs a session"))?;
+    Ok(SessionCtx {
+        sid,
+        principal: caller.principal.clone(),
+        scope: caller.scope.clone(),
+        client_ip: caller.client_ip,
+        peer: Arc::new(RmcpPeer::new(context.peer.clone())),
+    })
+}
+
+fn session_error(error: &SessionFeatureError) -> ErrorData {
+    match error {
+        SessionFeatureError::UnknownResource => invalid_params("the resource is unknown"),
+        SessionFeatureError::Subscribe(SubscribeError::NotVisible) => {
+            invalid_params("the server is not available")
+        }
+        SessionFeatureError::Subscribe(SubscribeError::InvalidUri) => {
+            invalid_params("the resource uri is too long")
+        }
+        SessionFeatureError::Subscribe(SubscribeError::TooMany) => {
+            error_with(-32000, "the session holds as many subscriptions as it may")
+        }
+        SessionFeatureError::Subscribe(SubscribeError::Refused(failure)) => {
+            call_error(&McpCallError::Admission(failure.clone()))
+        }
+        SessionFeatureError::Logging(_) => invalid_params("the log level is not valid"),
+        SessionFeatureError::Subscribe(SubscribeError::Unavailable)
+        | SessionFeatureError::Store(_) => internal("the subscription is unavailable"),
+    }
+}
+
 fn call_error(error: &McpCallError) -> ErrorData {
     let mapping = error.mapping();
     self::error(mapping.rpc_code, mapping.kind)
@@ -123,6 +289,42 @@ fn page_result(
 }
 
 impl<F: McpFlows> GatewayHandler<F> {
+    /// The caller of the request behind `context`; on a legacy SSE session its session id is the
+    /// stream's own, set here over anything the client sent.
+    fn authenticated(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<Authenticated, ErrorData> {
+        let mut authenticated = caller(context)?;
+        if let Some(id) = &self.legacy_session {
+            let value = http::HeaderValue::from_str(id)
+                .map_err(|_| internal("the session id is not valid"))?;
+            authenticated
+                .principal
+                .headers
+                .insert(http::HeaderName::from_static(SESSION_HEADER), value);
+        }
+        Ok(authenticated)
+    }
+
+    /// Registers the client of this request's session for as long as the call runs, so that a
+    /// server working for the call can reach it. Only the session the ownership layer admitted
+    /// for this caller is ever used: the id is read from the request that was authenticated.
+    fn lease_peer(
+        &self,
+        caller: &Authenticated,
+        context: &RequestContext<RoleServer>,
+    ) -> Option<PeerLease> {
+        let peers = self.peers.as_ref()?;
+        let session = caller
+            .principal
+            .headers
+            .get(SESSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())?;
+        Some(peers.register(session, Arc::new(RmcpPeer::new(context.peer.clone()))))
+    }
+
     fn require(&self, capability: Capability) -> Result<(), ErrorData> {
         if self.protocol.enabled(capability) {
             Ok(())
@@ -144,8 +346,19 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
             (Capability::Completions, "completions"),
         ] {
             if self.protocol.enabled(capability) {
-                capabilities.insert(name.to_owned(), json!({}));
+                let wired = self.sessions.is_some();
+                let value = match capability {
+                    Capability::Resources if wired => {
+                        json!({ "subscribe": true, "listChanged": true })
+                    }
+                    Capability::Prompts if wired => json!({ "listChanged": true }),
+                    _ => json!({}),
+                };
+                capabilities.insert(name.to_owned(), value);
             }
+        }
+        if self.sessions.is_some() {
+            capabilities.insert("logging".to_owned(), json!({}));
         }
         let capabilities: ServerCapabilities =
             serde_json::from_value(Value::Object(capabilities)).unwrap_or_default();
@@ -168,7 +381,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         self.require(Capability::Tools)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let cursor = request.and_then(|params| params.cursor);
         let listed = self
             .flows
@@ -189,12 +402,14 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         self.require(Capability::Tools)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let resume = resume_of(&request)?;
+        let meta = call_meta(&request, &context, &caller);
+        let _lease = self.lease_peer(&caller, &context);
         let call = ToolCallRequest {
             name: request.name.into_owned(),
             arguments: request.arguments.unwrap_or_default(),
-            meta: None::<RequestMeta>,
+            meta,
             source: CallSource::JsonRpc,
             tags: Vec::new(),
             resume,
@@ -230,7 +445,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
         self.require(Capability::Prompts)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let cursor = request.and_then(|params| params.cursor);
         let page = self
             .flows
@@ -246,7 +461,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         self.require(Capability::Resources)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let cursor = request.and_then(|params| params.cursor);
         let page = self
             .flows
@@ -262,7 +477,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         self.require(Capability::Resources)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let cursor = request.and_then(|params| params.cursor);
         let page = self
             .flows
@@ -275,6 +490,93 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
             page.next_cursor,
             None,
         ))
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        // What a caller may hear is decided in `listen`, with the caller in hand; here only the
+        // classes the negotiated capabilities enable stay.
+        self.sessions
+            .as_ref()
+            .map(|_| subscription_filter(&self.protocol, requested))
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
+        let request = context.request_context();
+        let caller = self.authenticated(request)?;
+        check_listen(&self.protocol, context.requested())?;
+        let uris = context
+            .accepted()
+            .resource_subscriptions
+            .clone()
+            .unwrap_or_default();
+        let session = ListenCtx {
+            principal: caller.principal.clone(),
+            scope: caller.scope.clone(),
+            client_ip: caller.client_ip,
+            peer: Arc::new(ListenPeer::new(context.sink().clone())),
+        };
+        sessions
+            .listen(session, uris, request.ct.clone())
+            .await
+            .map_err(|error| session_error(&error))
+    }
+
+    #[allow(
+        deprecated,
+        reason = "resources/subscribe is the protocol of the versions before 2026-07-28"
+    )]
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
+        self.require(Capability::Resources)?;
+        let session = session_of(&self.authenticated(&context)?, &context)?;
+        sessions
+            .subscribe(session, &request.uri)
+            .await
+            .map_err(|error| session_error(&error))
+    }
+
+    #[allow(
+        deprecated,
+        reason = "resources/unsubscribe is the protocol of the versions before 2026-07-28"
+    )]
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
+        self.require(Capability::Resources)?;
+        let session = session_of(&self.authenticated(&context)?, &context)?;
+        sessions
+            .unsubscribe(session, &request.uri)
+            .await
+            .map_err(|error| session_error(&error))
+    }
+
+    #[allow(deprecated, reason = "logging is deprecated in the newest protocol")]
+    async fn set_level(
+        &self,
+        request: SetLevelRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
+        let session = session_of(&self.authenticated(&context)?, &context)?;
+        let level = serde_json::to_value(request.level)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .ok_or_else(|| invalid_params("the log level is not valid"))?;
+        sessions
+            .set_level(session, &level)
+            .await
+            .map_err(|error| session_error(&error))
     }
 
     async fn complete(

@@ -200,6 +200,7 @@ fn setup(
         timeout: Duration::from_secs(5),
         rpm: None,
         max_concurrent_requests: None,
+        features: Default::default(),
         version: 1,
     };
     let vars = users
@@ -245,6 +246,7 @@ fn ctx(caller: CallerScope) -> CallContext {
         deadline: Duration::from_secs(5),
         cancel: CancellationToken::new(),
         caller,
+        server_requests: None,
     }
 }
 

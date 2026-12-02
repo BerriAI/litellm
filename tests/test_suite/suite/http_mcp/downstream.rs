@@ -588,3 +588,468 @@ async fn resume_with_an_invalid_continuation_is_32602_and_never_reaches_the_pipe
         good.messages
     );
 }
+
+#[tokio::test]
+async fn cancel_propagates_and_releases_permit() {
+    let rig = rig();
+    let sid = open_session(&rig, "/mcp", "good-a").await;
+    let headers = [
+        ("mcp-session-id", sid.as_str()),
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    let hold = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some("good-a"),
+            &headers,
+            Some(&rpc_body(9, "tools/call", json!({"name": "hold"}))),
+        ),
+    );
+    let cancel = async {
+        let started = std::time::Instant::now();
+        while rig.flows.held.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the call never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let notice = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 9, "reason": "user"},
+        });
+        let reply = send(
+            &rig,
+            request("POST", "/mcp", Some("good-a"), &headers, Some(&notice)),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED);
+        let started = std::time::Instant::now();
+        while rig
+            .flows
+            .cancelled
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the cancel never reached the call"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let (_answered, ()) = tokio::join!(
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), hold)
+                .await
+                .ok()
+        },
+        cancel
+    );
+    // The call ended by cancellation and the slot it held is free again.
+    assert_eq!(
+        rig.flows
+            .cancelled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(rig.flows.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+async fn call_with_debug_header(token: &str, debug: Option<&str>) -> super::StubFlowsMeta {
+    let rig = rig();
+    let sid = open_session(&rig, "/mcp", token).await;
+    let mut headers = vec![
+        ("mcp-session-id", sid.as_str()),
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    if let Some(value) = debug {
+        headers.push(("x-litellm-mcp-debug", value));
+    }
+    let reply = send(
+        &rig,
+        request(
+            "POST",
+            "/mcp",
+            Some(token),
+            &headers,
+            Some(&rpc_body(
+                3,
+                "tools/call",
+                json!({
+                    "name": "echo",
+                    "arguments": {"text": "hi"},
+                    "_meta": {"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"},
+                }),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.result()["content"][0]["text"], "hi");
+    let meta = rig
+        .flows
+        .seen
+        .metas
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last()
+        .cloned()
+        .flatten();
+    super::StubFlowsMeta {
+        debug: meta.as_ref().is_some_and(|m| m.debug),
+        traced: meta.as_ref().is_some_and(|m| m.trace.is_some()),
+        body: reply.messages,
+    }
+}
+
+#[tokio::test]
+async fn debug_header_is_honoured_only_with_admin_read() {
+    let admin = call_with_debug_header("good-admin-1", Some("true")).await;
+    assert!(admin.debug);
+    // The client's trace context reaches the pipeline either way.
+    assert!(admin.traced);
+    let plain = call_with_debug_header("good-a", Some("true")).await;
+    assert!(!plain.debug);
+    assert!(plain.traced);
+    let unasked = call_with_debug_header("good-admin-2", None).await;
+    assert!(!unasked.debug);
+    let off = call_with_debug_header("good-admin-3", Some("false")).await;
+    assert!(!off.debug);
+}
+
+#[tokio::test]
+async fn debug_header_without_permission_is_ignored_not_an_error_leak() {
+    let without = call_with_debug_header("good-a", Some("true")).await;
+    let without_header = call_with_debug_header("good-b", None).await;
+    // Same answer with and without the header: nothing says the header was seen.
+    assert_eq!(
+        without.body.iter().find_map(|m| m.get("result")),
+        without_header.body.iter().find_map(|m| m.get("result"))
+    );
+    assert!(!without.debug && !without_header.debug);
+}
+
+mod session_features {
+    //! `resources/subscribe`, `logging/setLevel` and a pushed update through the real handler, the
+    //! real rmcp services and the real streamable HTTP routes. The use case behind the three is a
+    //! recording `SessionFlows`: what is under test is that the handler advertises the
+    //! capabilities only when the flows are wired, hands them the session, the route and the
+    //! client of the request, and that a notification sent through that client reaches the
+    //! client's stream.
+
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use futures_util::future::BoxFuture;
+    use http_body_util::BodyExt;
+    use litellm_app::mcp::features::{
+        DownstreamPeer, ListenCtx, RESOURCE_UPDATED, SessionCtx, SessionFeatureError, SessionFlows,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+    use tower::layer::util::Identity;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct Recording {
+        subscribed: Mutex<Vec<(String, String)>>,
+        levels: Mutex<Vec<String>>,
+        peer: Mutex<Option<Arc<dyn DownstreamPeer>>>,
+    }
+
+    fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl SessionFlows for Recording {
+        fn subscribe<'a>(
+            &'a self,
+            session: SessionCtx,
+            uri: &'a str,
+        ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+            Box::pin(async move {
+                held(&self.subscribed).push((session.sid.as_str().to_owned(), uri.to_owned()));
+                *held(&self.peer) = Some(session.peer);
+                Ok(())
+            })
+        }
+
+        fn unsubscribe<'a>(
+            &'a self,
+            _session: SessionCtx,
+            _uri: &'a str,
+        ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn set_level<'a>(
+            &'a self,
+            _session: SessionCtx,
+            level: &'a str,
+        ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+            Box::pin(async move {
+                held(&self.levels).push(level.to_owned());
+                Ok(())
+            })
+        }
+
+        fn listen<'a>(
+            &'a self,
+            _session: ListenCtx,
+            _uris: Vec<String>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Ok(())
+            })
+        }
+    }
+
+    fn rig_with_sessions(flows: &Arc<Recording>) -> super::super::Rig {
+        let mut config = config();
+        config.sessions = Some(flows.clone());
+        rig_with(config, Identity::new())
+    }
+
+    async fn initialized(rig: &super::super::Rig) -> (String, Value) {
+        let reply = send(
+            rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &[],
+                Some(&initialize_body("2025-06-18")),
+            ),
+        )
+        .await;
+        let sid = reply
+            .headers
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let capabilities = reply.result()["capabilities"].clone();
+        let acknowledged = send(
+            rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &[
+                    ("mcp-session-id", &sid),
+                    ("mcp-protocol-version", "2025-06-18"),
+                ],
+                Some(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+            ),
+        )
+        .await;
+        assert_eq!(acknowledged.status, StatusCode::ACCEPTED);
+        (sid, capabilities)
+    }
+
+    #[tokio::test]
+    async fn the_methods_exist_and_are_advertised_only_when_the_flows_are_wired() {
+        let rig = rig();
+        let (sid, capabilities) = initialized(&rig).await;
+        assert!(capabilities.get("logging").is_none());
+        assert!(capabilities["resources"].get("subscribe").is_none());
+        let headers = [
+            ("mcp-session-id", sid.as_str()),
+            ("mcp-protocol-version", "2025-06-18"),
+        ];
+        for (id, method, params) in [
+            (2, "resources/subscribe", json!({"uri": "file:///a"})),
+            (3, "logging/setLevel", json!({"level": "warning"})),
+        ] {
+            let reply = send(
+                &rig,
+                request(
+                    "POST",
+                    "/mcp",
+                    Some("good-a"),
+                    &headers,
+                    Some(&rpc_body(id, method, params)),
+                ),
+            )
+            .await;
+            assert_eq!(reply.error_code(), Some(-32601), "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_set_level_and_a_pushed_update_reach_the_use_case_and_the_clients_stream() {
+        let flows = Arc::new(Recording::default());
+        let rig = rig_with_sessions(&flows);
+        let (sid, capabilities) = initialized(&rig).await;
+        assert_eq!(capabilities["resources"]["subscribe"], true);
+        assert!(capabilities.get("logging").is_some());
+        let headers = [
+            ("mcp-session-id", sid.as_str()),
+            ("mcp-protocol-version", "2025-06-18"),
+        ];
+        // The client's stream is open before anything is pushed.
+        let stream = rig
+            .router
+            .clone()
+            .oneshot(request("GET", "/mcp", Some("good-a"), &headers, None))
+            .await
+            .unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        let mut body = stream.into_body();
+
+        let subscribed = send(
+            &rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &headers,
+                Some(&rpc_body(
+                    2,
+                    "resources/subscribe",
+                    json!({"uri": "file:///a"}),
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(
+            subscribed.status,
+            StatusCode::OK,
+            "{:?}",
+            subscribed.messages
+        );
+        assert_eq!(subscribed.error_code(), None);
+        let level = send(
+            &rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &headers,
+                Some(&rpc_body(
+                    3,
+                    "logging/setLevel",
+                    json!({"level": "warning"}),
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(level.error_code(), None, "{:?}", level.messages);
+        assert_eq!(
+            *held(&flows.subscribed),
+            vec![(sid.clone(), "file:///a".to_owned())]
+        );
+        assert_eq!(*held(&flows.levels), vec!["warning".to_owned()]);
+
+        // An update pushed through the client the handler gave the use case arrives on the stream.
+        let peer = held(&flows.peer)
+            .clone()
+            .expect("the subscribe carried the client");
+        peer.notify(RESOURCE_UPDATED, json!({"uri": "file:///a"}))
+            .await
+            .unwrap();
+        let mut seen = String::new();
+        let arrived = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                if let Some(data) = frame.unwrap().data_ref() {
+                    seen.push_str(&String::from_utf8_lossy(data));
+                    if seen.contains("notifications/resources/updated") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(arrived, "{seen}");
+        assert!(seen.contains("file:///a"));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_log_level_is_refused_before_the_use_case() {
+        let flows = Arc::new(Recording::default());
+        let rig = rig_with_sessions(&flows);
+        let (sid, _) = initialized(&rig).await;
+        let headers = [
+            ("mcp-session-id", sid.as_str()),
+            ("mcp-protocol-version", "2025-06-18"),
+        ];
+        let reply = send(
+            &rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &headers,
+                Some(&rpc_body(2, "logging/setLevel", json!({"level": "loud"}))),
+            ),
+        )
+        .await;
+        assert!(reply.error_code().is_some());
+        assert!(held(&flows.levels).is_empty());
+    }
+    fn wide_filter() -> rmcp::model::SubscriptionFilter {
+        let mut filter = rmcp::model::SubscriptionFilter::default();
+        filter.tools_list_changed = Some(true);
+        filter.prompts_list_changed = Some(true);
+        filter.resources_list_changed = Some(true);
+        filter.resource_subscriptions = Some(vec!["file:///a".to_owned()]);
+        filter
+    }
+
+    fn without(capabilities: &[Capability]) -> ProtocolPolicy {
+        ProtocolPolicy {
+            disabled_capabilities: capabilities.iter().copied().collect(),
+            ..ProtocolPolicy::default()
+        }
+    }
+
+    #[test]
+    fn listen_filter_drops_every_class_whose_capability_is_off() {
+        use litellm_api_http::mcp::handler::subscription_filter;
+        let requested = wide_filter();
+        // Everything enabled: nothing is dropped.
+        assert_eq!(
+            subscription_filter(&ProtocolPolicy::default(), &requested),
+            requested
+        );
+        let filtered = subscription_filter(&without(&[Capability::Resources]), &requested);
+        assert_eq!(filtered.tools_list_changed, Some(true));
+        assert_eq!(filtered.prompts_list_changed, Some(true));
+        assert_eq!(filtered.resources_list_changed, None);
+        assert_eq!(filtered.resource_subscriptions, None);
+        let filtered = subscription_filter(
+            &without(&[Capability::Tools, Capability::Prompts]),
+            &requested,
+        );
+        assert_eq!(filtered.tools_list_changed, None);
+        assert_eq!(filtered.prompts_list_changed, None);
+        assert_eq!(filtered.resources_list_changed, Some(true));
+        assert_eq!(
+            filtered.resource_subscriptions,
+            Some(vec!["file:///a".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_listen_naming_resources_is_refused_without_the_resources_capability() {
+        use litellm_api_http::mcp::handler::check_listen;
+        let requested = wide_filter();
+        assert!(check_listen(&without(&[Capability::Resources]), &requested).is_err());
+        assert!(check_listen(&ProtocolPolicy::default(), &requested).is_ok());
+        // Naming no resource needs no resources capability: the list classes are filtered instead.
+        let mut only_tools = rmcp::model::SubscriptionFilter::default();
+        only_tools.tools_list_changed = Some(true);
+        assert!(check_listen(&without(&[Capability::Resources]), &only_tools).is_ok());
+    }
+}

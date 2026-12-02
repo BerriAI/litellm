@@ -5,14 +5,16 @@
 //! reach, until an administrator of the organization approves it.
 
 use std::future::Future;
+use std::time::Duration;
 
 use litellm_domain::authz::{Action, AdminResource, Decision, Role, RoleScope, Target, authorize};
-use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
+use litellm_domain::ids::{EventId, McpServerId, ModelGroupId, OrgId, UserId};
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, ServerInvalid, ServerWriteContext, validate_server,
 };
 use litellm_ports::clock::IdGen;
 pub use litellm_ports::config::McpServerRow;
+use litellm_ports::config::{ServerFeatures, ServerSettings};
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
 use litellm_ports::mcp::{McpServerRepo, ServerRepoError};
 use litellm_ports::tenancy::Actor;
@@ -35,6 +37,8 @@ pub enum ServerAdminError {
     PrefixTaken,
     #[error("the server changed since it was read")]
     VersionConflict,
+    #[error("the settings are not valid: {0}")]
+    InvalidSettings(&'static str),
     #[error("the server is not waiting for a decision")]
     NotReviewable,
     #[error("a stdio server cannot be submitted")]
@@ -67,6 +71,10 @@ impl From<ServerRepoError> for ServerAdminError {
             ServerRepoError::PrefixTaken => ServerAdminError::PrefixTaken,
             ServerRepoError::VersionConflict => ServerAdminError::VersionConflict,
             ServerRepoError::OauthClientExists => ServerAdminError::OauthClientExists,
+
+            ServerRepoError::InvalidSettings => {
+                ServerAdminError::InvalidSettings("sampling_default_model_group")
+            }
             ServerRepoError::NotReviewable => ServerAdminError::NotReviewable,
             ServerRepoError::IdempotencyMismatch => ServerAdminError::IdempotencyMismatch,
             ServerRepoError::Db(detail) => {
@@ -87,6 +95,61 @@ pub(crate) fn idempotency_key(
         key: request.key,
         request_sha256: request.request_sha256,
     })
+}
+
+/// The settings of a server a write changes; a field that is absent keeps its value. `rpm` and
+/// `max_concurrent_requests` take `Some(None)` to remove the limit, and the default model group
+/// takes `Some(None)` to clear it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerSettingsPatch {
+    pub allow_sampling: Option<bool>,
+    pub allow_elicitation: Option<bool>,
+    pub sampling_default_model_group: Option<Option<ModelGroupId>>,
+    pub retry_read_only: Option<bool>,
+    pub timeout: Option<Duration>,
+    pub rpm: Option<Option<u64>>,
+    pub max_concurrent_requests: Option<Option<u32>>,
+}
+
+/// The longest call timeout an administrator may set.
+const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
+
+impl ServerSettingsPatch {
+    /// `current` with this patch applied, or why the result is not acceptable.
+    pub fn apply(&self, current: &ServerSettings) -> Result<ServerSettings, ServerAdminError> {
+        let features = ServerFeatures {
+            allow_sampling: self
+                .allow_sampling
+                .unwrap_or(current.features.allow_sampling),
+            allow_elicitation: self
+                .allow_elicitation
+                .unwrap_or(current.features.allow_elicitation),
+            sampling_default_model_group: self
+                .sampling_default_model_group
+                .unwrap_or(current.features.sampling_default_model_group),
+            retry_read_only: self
+                .retry_read_only
+                .unwrap_or(current.features.retry_read_only),
+        };
+        let settings = ServerSettings {
+            features,
+            timeout: self.timeout.unwrap_or(current.timeout),
+            rpm: self.rpm.unwrap_or(current.rpm),
+            max_concurrent_requests: self
+                .max_concurrent_requests
+                .unwrap_or(current.max_concurrent_requests),
+        };
+        if settings.timeout.is_zero() || settings.timeout > MAX_TIMEOUT {
+            return Err(ServerAdminError::InvalidSettings("timeout_ms"));
+        }
+        if settings.rpm == Some(0) {
+            return Err(ServerAdminError::InvalidSettings("rpm"));
+        }
+        if settings.max_concurrent_requests == Some(0) {
+            return Err(ServerAdminError::InvalidSettings("max_concurrent_requests"));
+        }
+        Ok(settings)
+    }
 }
 
 pub trait ServerFlows: Send + Sync + 'static {
@@ -126,6 +189,7 @@ pub trait ServerFlows: Send + Sync + 'static {
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
+        patch: ServerSettingsPatch,
         expected_version: u64,
     ) -> impl Future<Output = Result<McpServerRow, ServerAdminError>> + Send;
 
@@ -297,6 +361,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
         actor: &Actor,
         id: McpServerId,
         def: McpServerDef,
+        patch: ServerSettingsPatch,
         expected_version: u64,
     ) -> Result<McpServerRow, ServerAdminError> {
         let current = visible(&self.repo, actor, id).await?;
@@ -318,11 +383,12 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             network_exposure: def.network_exposure,
             ..current.def
         };
+        let settings = patch.apply(&current.settings())?;
         validate(actor, &merged)?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self
             .repo
-            .update(&audit, id, &merged, expected_version, by)
+            .update(&audit, id, &merged, &settings, expected_version, by)
             .await?)
     }
 

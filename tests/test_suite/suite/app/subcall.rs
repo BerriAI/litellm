@@ -669,3 +669,160 @@ async fn system_parent_without_a_usable_system_team_is_refused() {
     })
     .await;
 }
+
+mod sampling {
+    //! A sampling request of an MCP server through the real inference pipeline (plan P7 Task 23,
+    //! design §8.10.10): the model call is admitted and budgeted as the caller's, and booked as a
+    //! child of the tool call that triggered it. The upstream model is the rig's typed stub (D2).
+
+    use std::collections::HashSet;
+
+    use futures_util::future::BoxFuture;
+    use http::HeaderMap;
+    use litellm_app::mcp::McpPrincipal;
+    use litellm_app::mcp::features::{
+        ModelCandidate, SamplingCall, SamplingError, SamplingModels, SamplingService,
+    };
+    use litellm_domain::mcp::permission::Effective;
+    use litellm_ports::config::ServerFeatures;
+    use serde_json::Value;
+
+    use super::*;
+
+    struct Listed;
+
+    impl SamplingModels for Listed {
+        fn candidates<'a>(
+            &'a self,
+            _principal: &'a McpPrincipal,
+        ) -> BoxFuture<'a, Result<Vec<ModelCandidate>, SamplingError>> {
+            Box::pin(async {
+                Ok(vec![ModelCandidate {
+                    name: "chat".to_owned(),
+                    cost_per_mtok: Some(1.0),
+                    max_output_tokens: Some(1000),
+                }])
+            })
+        }
+
+        fn group_name<'a>(
+            &'a self,
+            _principal: &'a McpPrincipal,
+            _group: ModelGroupId,
+        ) -> BoxFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+    }
+
+    fn caller(parent: &SubCallParent) -> McpPrincipal {
+        McpPrincipal {
+            principal: Arc::clone(&parent.principal),
+            access: Effective::default(),
+            upstream_credential: None,
+            consumed: HashSet::new(),
+            headers: HeaderMap::new(),
+        }
+    }
+
+    fn params() -> Value {
+        json!({
+            "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}],
+            "maxTokens": 50,
+            "modelPreferences": {"hints": [{"name": "chat"}]},
+        })
+    }
+
+    fn features() -> ServerFeatures {
+        ServerFeatures {
+            allow_sampling: true,
+            ..ServerFeatures::default()
+        }
+    }
+
+    async fn sample(rig: &Rig, parent: &SubCallParent) -> Result<Value, SamplingError> {
+        let service = SamplingService::new(
+            Arc::new(Listed),
+            Arc::new(runner(rig)),
+            Duration::from_secs(30),
+        );
+        let features = features();
+        let principal = caller(parent);
+        service
+            .handle(
+                SamplingCall {
+                    principal: Some(&principal),
+                    features: &features,
+                    parent: parent.request_id.unwrap(),
+                    peer: None,
+                    cancel: CancellationToken::new(),
+                    deadline: Instant::now() + Duration::from_secs(60),
+                },
+                params(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn sampling_is_booked_as_a_child_of_the_tool_call_and_to_the_callers_team() {
+        bounded(async {
+            let rig = stocked("sampling_billing", Setup::default()).await;
+            let parent = parent_of(&rig, UsageOrigin::User).await;
+            let result = sample(&rig, &parent).await.unwrap();
+            assert_eq!(result["content"]["text"], "original");
+            assert_eq!(result["role"], "assistant");
+            let rows = sqlx::query!(
+                "SELECT origin, request_id, team_id, key_id FROM spend_events WHERE parent_request_id = $1",
+                to_uuid(parent.request_id.unwrap().ulid())
+            )
+            .fetch_all(rig.pg())
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 1, "one model call, one usage event");
+            assert_eq!(rows[0].origin, "user");
+            assert_ne!(rows[0].request_id, to_uuid(parent.request_id.unwrap().ulid()));
+            assert_eq!(rows[0].team_id, to_uuid(parent.principal.team.ulid()));
+            assert_eq!(
+                rows[0].key_id,
+                parent.principal.key.map(|key| to_uuid(key.ulid()))
+            );
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_spent_hard_budget_refuses_sampling_and_nothing_reaches_the_model() {
+        bounded(async {
+            let rig = stocked(
+                "sampling_budget",
+                Setup {
+                    team_policy: Some(policy(Some(monthly("100.00")), None)),
+                    ..Setup::default()
+                },
+            )
+            .await;
+            let parent = parent_of(&rig, UsageOrigin::User).await;
+            sqlx::query!(
+                "UPDATE budget_accounts SET hard_limit = settled WHERE scope_kind = 'team'"
+            )
+            .execute(rig.pg())
+            .await
+            .unwrap();
+            let error = sample(&rig, &parent).await.unwrap_err();
+            assert_eq!(error.admission_status(), Some(402), "{error:?}");
+            assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+            let rows = sqlx::query!(
+                r#"SELECT count(*) AS "n!" FROM spend_events WHERE parent_request_id = $1"#,
+                to_uuid(parent.request_id.unwrap().ulid())
+            )
+            .fetch_one(rig.pg())
+            .await
+            .unwrap();
+            assert_eq!(rows.n, 0);
+            rig.close().await;
+        })
+        .await;
+    }
+}

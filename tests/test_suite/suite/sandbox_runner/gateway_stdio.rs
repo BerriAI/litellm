@@ -109,6 +109,7 @@ fn ctx(principal: &str) -> CallContext {
         deadline: Duration::from_secs(20),
         cancel: CancellationToken::new(),
         caller: CallerScope::default(),
+        server_requests: None,
     }
 }
 

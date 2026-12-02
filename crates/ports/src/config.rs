@@ -344,6 +344,26 @@ pub struct GrantRow {
     pub grantee: Grantee,
 }
 
+/// What a server may ask of the gateway beyond tool calls (design 8.10.10) and whether a read only
+/// tool may retry a failed connect (8.10.8). Everything is off unless an administrator turned it on.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerFeatures {
+    pub allow_sampling: bool,
+    pub allow_elicitation: bool,
+    pub sampling_default_model_group: Option<ModelGroupId>,
+    pub retry_read_only: bool,
+}
+
+/// What an administrator may tune on a server beyond its definition: the features, the call timeout
+/// and the server's own limits. A write replaces all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSettings {
+    pub features: ServerFeatures,
+    pub timeout: Duration,
+    pub rpm: Option<u64>,
+    pub max_concurrent_requests: Option<u32>,
+}
+
 /// A live MCP server as the snapshot carries it. Secrets never live in this table, so the row
 /// holds no credential material.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,7 +379,19 @@ pub struct McpServerRow {
     pub timeout: Duration,
     pub rpm: Option<u64>,
     pub max_concurrent_requests: Option<u32>,
+    pub features: ServerFeatures,
     pub version: u64,
+}
+
+impl McpServerRow {
+    pub fn settings(&self) -> ServerSettings {
+        ServerSettings {
+            features: self.features.clone(),
+            timeout: self.timeout,
+            rpm: self.rpm,
+            max_concurrent_requests: self.max_concurrent_requests,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -131,6 +131,7 @@ fn echo_tool() -> ToolDef {
         name: "echo".to_owned(),
         description: Some("echoes".to_owned()),
         input_schema: json!({"type": "object"}),
+        read_only: false,
     }
 }
 

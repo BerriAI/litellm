@@ -25,7 +25,7 @@ use litellm_domain::mcp::session::RouteScope;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{
-    CallContext, CallerScope, McpCatalogRepo, ResolvedCredential, UpstreamConnector,
+    CallContext, CallerScope, McpCatalogRepo, ResolvedCredential, UpstreamClient, UpstreamConnector,
 };
 use litellm_ports::mcp_catalog::ToolPolicy;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
@@ -292,6 +292,51 @@ where
         self.credentials.resolve(principal, row).await
     }
 
+    /// A connection to one server for a caller that reaches it (subscriptions and log levels): the
+    /// server must be live in the caller's own scope or global, the credential is the one a listing
+    /// would use, and the connection is the pool's, so nothing is opened for a server the caller
+    /// cannot reach.
+    pub async fn upstream_client(
+        &self,
+        principal: &McpPrincipal,
+        server: McpServerId,
+    ) -> Option<Arc<dyn UpstreamClient>> {
+        if !principal.access.servers.contains(&server) {
+            return None;
+        }
+        let snapshot = self.snapshot.load();
+        let own = snapshot
+            .orgs
+            .get(&principal.principal.org)
+            .map(|org| org.mcp.servers.as_slice())
+            .unwrap_or_default();
+        let row = snapshot
+            .global
+            .mcp
+            .servers
+            .iter()
+            .chain(own)
+            .find(|row| row.id == server)?;
+        let access = self.credentials.resolve(principal, row).await.ok()?;
+        let cancel = CancellationToken::new();
+        let ctx = CallContext {
+            request_id: self.ids.ulid().to_string(),
+            principal_ref: None,
+            deadline: row.timeout,
+            cancel,
+            caller: principal.caller_scope(),
+            server_requests: None,
+        };
+        tokio::time::timeout(
+            row.timeout,
+            self.connector
+                .connect(&row.def, &access.credential, None, &ctx),
+        )
+        .await
+        .ok()?
+        .ok()
+    }
+
     pub fn hooks(&self) -> &H {
         self.discovery.hooks()
     }
@@ -411,6 +456,56 @@ where
             },
         )
         .await
+    }
+
+    /// The server a resource uri belongs to, for the uri of a resource the caller is shown in
+    /// `scope`: only servers the caller reaches are looked at, and a uri that no listing shows, that
+    /// two servers show, or whose server cannot be read is refused alike, so the answer never says
+    /// which servers exist beyond the caller's reach.
+    pub async fn resource_server(
+        &self,
+        principal: &McpPrincipal,
+        scope: &RouteScope,
+        uri: &str,
+    ) -> Result<McpServerId, ResourceUriError> {
+        let sep = self.config.separator;
+        let snapshot = self.snapshot.load();
+        let plan = self
+            .plan(&snapshot, principal, scope)
+            .map_err(|_| ResourceUriError::Refused)?;
+        let kind = Kind::Items(ItemKind::Resources);
+        let views: Vec<&ServerView<'_>> = plan
+            .servers
+            .iter()
+            .filter(|view| kind.enabled(view.row))
+            .collect();
+        let loaded = join_all(
+            views
+                .iter()
+                .map(|view| self.loaded(principal, view.row, kind)),
+        )
+        .await;
+        let mut owners = views
+            .iter()
+            .zip(loaded)
+            .filter_map(|(view, result)| Some((view, result.ok()?)))
+            .filter(|(view, loaded)| {
+                loaded
+                    .pages
+                    .iter()
+                    .filter_map(|page| match &page.entries {
+                        Entries::Items(items) => Some(items),
+                        Entries::Tools(_) => None,
+                    })
+                    .flatten()
+                    .filter_map(|item| rewrite_name(item, view, sep))
+                    .any(|item| item.get("uri").and_then(Value::as_str) == Some(uri))
+            })
+            .map(|(view, _)| view.row.id);
+        match (owners.next(), owners.next()) {
+            (Some(server), None) => Ok(server),
+            _ => Err(ResourceUriError::Refused),
+        }
     }
 
     /// Decodes a client visible name to its server and the name the server knows, over the
@@ -799,6 +894,7 @@ where
             deadline: row.timeout,
             cancel: cancel.clone(),
             caller,
+            server_requests: None,
         };
         let work = async {
             let client = self
@@ -948,3 +1044,10 @@ fn scope_mcp(
 /// A tool policy could not be read from the snapshot.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PolicyUnreadable;
+
+/// Why a resource uri maps to no server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ResourceUriError {
+    #[error("the resource is unknown or ambiguous")]
+    Refused,
+}

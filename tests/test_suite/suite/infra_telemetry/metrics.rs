@@ -561,3 +561,51 @@ fn request_log_drops_are_read_back_from_the_counter_over_every_reason() {
         "{text}"
     );
 }
+
+#[test]
+fn mcp_families_are_exposed_by_the_registry_with_bounded_labels() {
+    use litellm_ports::telemetry::McpMetrics;
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.upstream_latency("files", Duration::from_millis(120));
+    registry.upstream_latency("files", Duration::from_millis(3));
+    registry.upstream_latency("org_private", Duration::from_millis(40));
+    registry.tool_call("files", "ok");
+    registry.tool_call("files", "error");
+    registry.tool_call("org_private", "ok");
+    registry.session_opened();
+    registry.session_opened();
+    registry.session_closed();
+    registry.stream_handoff();
+    registry.replay_gap();
+    registry.replay_gap();
+    registry.oauth_refresh("ok");
+    registry.oauth_refresh("failed");
+    let text = registry.render();
+    // The latency histogram counts every observation of a server and buckets them.
+    assert!(
+        text.contains(r#"litellm_mcp_upstream_latency_seconds_count{server="files"} 2"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#"litellm_mcp_upstream_latency_seconds_bucket{server="files",le="0.005"} 1"#
+        )
+    );
+    assert!(
+        text.contains(r#"litellm_mcp_upstream_latency_seconds_bucket{server="files",le="0.25"} 2"#)
+    );
+    assert!(text.contains(r#"litellm_mcp_upstream_latency_seconds_count{server="org_private"} 1"#));
+    assert!(text.contains(r#"litellm_mcp_tool_calls_total{outcome="ok",server="files"} 1"#));
+    assert!(text.contains("litellm_mcp_sessions_active 1"));
+    assert!(text.contains("litellm_mcp_stream_handoffs_total 1"));
+    assert!(text.contains("litellm_mcp_replay_gap_total 2"));
+    assert!(text.contains(r#"litellm_mcp_oauth_refresh_total{result="failed"} 1"#));
+    // Series by server are the servers that were reported, nothing else.
+    let servers: BTreeSet<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("litellm_mcp_tool_calls_total{"))
+        .filter_map(|line| line.split("server=\"").nth(1))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert_eq!(servers, BTreeSet::from(["files", "org_private"]));
+}

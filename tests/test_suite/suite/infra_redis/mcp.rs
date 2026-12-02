@@ -1312,7 +1312,13 @@ async fn embedding_index_upserts_by_key_and_returns_top_k_best_first_within_scop
     let top = index.top_k(&[1.0, 0.0], 1, "m1").await.unwrap();
     assert_eq!(top[0].0, "m1/b", "an upsert replaces the vector of its key");
 
-    assert!(index.top_k(&[1.0, 0.0], 5, "empty").await.unwrap().is_empty());
+    assert!(
+        index
+            .top_k(&[1.0, 0.0], 5, "empty")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         index
             .top_k(&[1.0, 0.0, 0.0], 5, "m1")
@@ -1328,5 +1334,44 @@ async fn embedding_index_upserts_by_key_and_returns_top_k_best_first_within_scop
     assert_eq!(
         index.upsert("m1/x", &[f32::NAN]).await,
         Err(EmbeddingIndexError::InvalidVector)
+    );
+}
+
+#[tokio::test]
+async fn subscription_set_is_kept_with_the_session_and_is_gone_with_it() {
+    use litellm_ports::mcp::McpSubscriptions;
+    let r = rig("mcp_subscriptions", cfg()).await;
+    let s = sid();
+    let other = sid();
+    create(&r, &s, &record("key_1", None, now_ms())).await;
+    create(&r, &other, &record("key_2", None, now_ms())).await;
+    let (a, b) = (McpServerId::new(Ulid::new()), McpServerId::new(Ulid::new()));
+    r.sessions.add(&s, a, "file:///one").await.unwrap();
+    r.sessions.add(&s, a, "file:///one").await.unwrap();
+    r.sessions
+        .add(&s, b, "file:///two|with|bars")
+        .await
+        .unwrap();
+    let mut held = r.sessions.list(&s).await.unwrap();
+    held.sort();
+    let mut expected = vec![
+        (a, "file:///one".to_owned()),
+        (b, "file:///two|with|bars".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(held, expected);
+    // Another session never sees them.
+    assert!(r.sessions.list(&other).await.unwrap().is_empty());
+    r.sessions.remove(&s, a, "file:///one").await.unwrap();
+    assert_eq!(
+        r.sessions.list(&s).await.unwrap(),
+        vec![(b, "file:///two|with|bars".to_owned())]
+    );
+    // The set outlives nothing: a terminated session lists none and takes none.
+    r.sessions.terminate(&s).await.unwrap();
+    assert!(r.sessions.list(&s).await.unwrap().is_empty());
+    assert_eq!(
+        r.sessions.add(&s, a, "file:///three").await,
+        Err(McpStoreError::Fenced)
     );
 }
