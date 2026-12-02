@@ -71,6 +71,8 @@ impl SystemProbe for Probe {
                 configured: true,
                 reachable: test.then_some(true),
                 latency_ms: None,
+                error_class: None,
+                basis: "configuration_only",
             }]
         })
     }
@@ -82,6 +84,8 @@ impl SystemProbe for Probe {
                 configured: true,
                 reachable: test.then_some(true),
                 latency_ms: None,
+                error_class: None,
+                basis: "configuration_only",
             }]
         })
     }
@@ -208,7 +212,10 @@ async fn connectivity_tests_ignore_a_url_in_the_body_and_status_has_fixed_fields
     let item = body["items"][0].as_object().unwrap();
     let mut names: Vec<&str> = item.keys().map(String::as_str).collect();
     names.sort_unstable();
-    assert_eq!(names, ["configured", "latency_ms", "name", "reachable"]);
+    assert_eq!(
+        names,
+        ["basis", "configured", "error_class", "latency_ms", "name", "reachable"]
+    );
     let plain = rig.browser_with("plain@example.test", None, false).await;
     let egress = body_json(
         plain

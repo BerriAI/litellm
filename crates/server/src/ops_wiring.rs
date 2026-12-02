@@ -14,7 +14,9 @@ use litellm_api_http::admin::{cache, health, provider_connections, system};
 use litellm_app::admin::cache::CacheAdminService;
 use litellm_app::admin::health::{HealthAdmin, HealthParts, PodLookup};
 use litellm_app::admin::provider_connections::ProviderConnections;
-use litellm_app::admin::system::{DropWindow, SystemService};
+use litellm_app::admin::system::{
+    DropWindow, SecretBackendTarget, SystemService, probe_secret_backends,
+};
 use litellm_app::config::SnapshotHandle;
 use litellm_app::inference::CredentialResolver;
 use litellm_app::jobs::{ActiveProbe, ProbeServices};
@@ -43,7 +45,7 @@ use litellm_infra_postgres::system_admin::PgSystemRepo;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_redis::RedisPersonalTokens;
 use litellm_infra_redis::{KeySpace, RedisCacheAdmin, RedisClient, RedisManualCheckGate};
-use litellm_infra_secrets::KeyRing;
+use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::health::HealthStore;
 use litellm_ports::provider::ProviderRegistry;
 use litellm_ports::provider_connections::{
@@ -80,6 +82,8 @@ pub(crate) struct OpsParts<'a> {
     pub(crate) team_sealer: Arc<PgTeamSealer>,
     /// The service metrics whose request log drop counter the system warning reads.
     pub(crate) metrics: Arc<dyn ServiceMetrics>,
+    /// The secret resolver whose backends the connection test asks for their canary.
+    pub(crate) secrets: Arc<Resolver>,
 }
 
 /// K8s pod discovery of the outbound clients, asked afresh.
@@ -112,7 +116,8 @@ struct ServerProbe {
     kek_ids: Vec<KekId>,
     egress_ips: Vec<String>,
     otlp_configured: bool,
-    secret_backends: Vec<&'static str>,
+    secret_backends: Vec<SecretBackendTarget>,
+    secrets: Arc<Resolver>,
     heartbeat_ttl: Duration,
     metrics: Arc<dyn ServiceMetrics>,
     drops: Mutex<DropWindow>,
@@ -175,57 +180,42 @@ impl SystemProbe for ServerProbe {
                     configured: true,
                     reachable: postgres,
                     latency_ms: postgres_ms,
+                    error_class: None,
+                    basis: "live",
                 },
                 DependencyStatus {
                     name: "redis",
                     configured: true,
                     reachable: redis,
                     latency_ms: redis_ms,
+                    error_class: None,
+                    basis: "live",
                 },
                 DependencyStatus {
                     name: "otel",
                     configured: self.otlp_configured,
                     reachable: None,
                     latency_ms: None,
+                    error_class: None,
+                    basis: "configuration_only",
                 },
             ]
         })
     }
 
-    fn secret_backends(&self, _test: bool) -> BoxFuture<'_, Vec<DependencyStatus>> {
-        // No backend offers a connectivity probe without resolving a reference, and a reference
-        // is never taken from a request; the status reports what is configured.
-        Box::pin(async move {
-            self.secret_backends
-                .iter()
-                .map(|name| DependencyStatus {
-                    name,
-                    configured: true,
-                    reachable: None,
-                    latency_ms: None,
-                })
-                .collect()
-        })
+    fn secret_backends(&self, test: bool) -> BoxFuture<'_, Vec<DependencyStatus>> {
+        // The only reference a test resolves is the canary the operator named in the backend's
+        // own section; a backend without one reports its configuration and says so.
+        Box::pin(probe_secret_backends(
+            &*self.secrets,
+            &self.secret_backends,
+            test,
+        ))
     }
 
     fn heartbeat_ttl(&self) -> Duration {
         self.heartbeat_ttl
     }
-}
-
-/// The names of the secret backends the bootstrap configuration sets up.
-fn configured_backends(cfg: &BootstrapConfig) -> Vec<&'static str> {
-    let secrets = cfg.secrets.secrets_config();
-    [
-        ("aws", secrets.aws.is_some()),
-        ("gcp", secrets.gcp.is_some()),
-        ("azure", secrets.azure.is_some()),
-        ("vault", secrets.vault.is_some()),
-        ("cyberark", secrets.cyberark.is_some()),
-    ]
-    .into_iter()
-    .filter_map(|(name, configured)| configured.then_some(name))
-    .collect()
 }
 
 pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
@@ -247,6 +237,7 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
         credential_service,
         team_sealer,
         metrics,
+        secrets,
     } = parts;
     let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).map_err(fail(
         OPS_ROUTES,
@@ -299,7 +290,8 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
                 kek_ids: kek_ids.into_iter().collect(),
                 egress_ips: cfg.system.egress_ips.clone(),
                 otlp_configured: cfg.telemetry.otlp.configured(),
-                secret_backends: configured_backends(cfg),
+                secret_backends: cfg.secrets.backend_targets(),
+                secrets,
                 heartbeat_ttl: cfg.heartbeat.ttl,
                 drops: Mutex::new(DropWindow::new(
                     cfg.request_log.drop_warning_window,
