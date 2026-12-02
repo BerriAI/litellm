@@ -891,14 +891,33 @@ async def test_a_rejected_realtime_attempt_does_not_free_a_slot_it_never_took():
 SHARED_SLOT_TEAM: Final = "team-sharing-one-slot"
 
 
-async def _admit_on_the_shared_slot_team(handler: PROXY_MaxParallelRequestsHandler, api_key: str) -> None:
+async def _admit_on_the_shared_slot_team(
+    handler: PROXY_MaxParallelRequestsHandler, api_key: str, key_max_parallel_requests: int | None = None
+) -> None:
     await handler.async_pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key=api_key, team_id=SHARED_SLOT_TEAM, team_max_parallel_requests=1),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key=api_key,
+            max_parallel_requests=key_max_parallel_requests,
+            team_id=SHARED_SLOT_TEAM,
+            team_max_parallel_requests=1,
+        ),
         cache=DualCache(),
         data={"model": "gpt-5.6"},
         call_type=CallTypes.acompletion.value,
     )
     await asyncio.sleep(0)
+
+
+async def _fail_on_the_shared_slot_team(handler: PROXY_MaxParallelRequestsHandler, api_key: str) -> None:
+    await handler.async_log_failure_event(
+        kwargs={
+            "litellm_params": {"metadata": {"user_api_key": api_key, "user_api_key_team_id": SHARED_SLOT_TEAM}},
+            "exception": Exception("upstream boom"),
+        },
+        response_obj=None,
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
 
 
 @pytest.mark.asyncio
@@ -913,13 +932,21 @@ async def test_a_teams_parallel_limit_is_shared_by_its_keys_and_freed_by_a_faile
     with pytest.raises(ProxyRateLimitError, match="rate limit type = team"):
         await _admit_on_the_shared_slot_team(handler, waiter)
 
-    await handler.async_log_failure_event(
-        kwargs={
-            "litellm_params": {"metadata": {"user_api_key": holder, "user_api_key_team_id": SHARED_SLOT_TEAM}},
-            "exception": Exception("upstream boom"),
-        },
-        response_obj=None,
-        start_time=FROZEN_INSTANT,
-        end_time=FROZEN_INSTANT,
-    )
+    await _fail_on_the_shared_slot_team(handler, holder)
     await _admit_on_the_shared_slot_team(handler, waiter)
+
+
+@pytest.mark.asyncio
+async def test_a_team_refusal_does_not_use_up_the_refused_keys_own_parallel_limit():
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    holder: Final = hash_token("sk-team-slot-holder")
+    waiter: Final = hash_token("sk-team-slot-waiter-with-its-own-limit")
+    await _admit_on_the_shared_slot_team(handler, holder)
+
+    with pytest.raises(ProxyRateLimitError, match="rate limit type = team"):
+        await _admit_on_the_shared_slot_team(handler, waiter, key_max_parallel_requests=1)
+
+    await _fail_on_the_shared_slot_team(handler, holder)
+    await _admit_on_the_shared_slot_team(handler, waiter, key_max_parallel_requests=1)

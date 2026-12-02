@@ -1,6 +1,6 @@
 import asyncio
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -155,6 +155,10 @@ def _reached_limit(scope: _RateLimitScope) -> RateLimitType | None:
         (limit_type for limit_type, counter, limit in dimensions if _limit_reached(scope.current, counter, limit)),
         None,
     )
+
+
+def _first_refusal(scopes: Iterable[_RateLimitScope]) -> tuple[_RateLimitScope, RateLimitType] | None:
+    return next(((scope, reached) for scope in scopes if (reached := _reached_limit(scope)) is not None), None)
 
 
 def _token_limit_reached(scope: _RateLimitScope) -> bool:
@@ -516,7 +520,12 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         _model: Final = data.get("model", None)
         model_limits: Final = _key_model_limits(user_api_key_dict, _model)
 
-        for scope in await self._rate_limit_scopes(user_api_key_dict, _model, model_limits):
+        scopes: Final = await self._rate_limit_scopes(user_api_key_dict, _model, model_limits)
+        refusal: Final = _first_refusal(scopes)
+        if refusal is not None:
+            refused_scope, reached = refusal
+            self._raise_limit_reached(refused_scope, reached, _model if isinstance(_model, str) else None)
+        for scope in scopes:
             await self._admit_scope(
                 user_api_key_dict, cache, data, call_type, scope, model_limits, values_to_update_in_cache
             )
