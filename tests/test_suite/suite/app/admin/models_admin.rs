@@ -897,3 +897,31 @@ async fn lar1_type_is_validated_stored_patched_and_cleared() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_stored_routing_policy_that_no_longer_validates_blocks_group_edits_with_the_routing_path() {
+    let rig = Rig::new("models_routing_check", false).await;
+    let group = rig.group(&rig.root, None, "global-routing").await;
+    // A policy stored by an earlier version: the lar1 strategy with thresholds out of order.
+    let stored = json!({
+        "strategy": "lar1",
+        "strategy_args": {"confidence_threshold_low": 0.8, "confidence_threshold_medium": 0.5}
+    });
+    sqlx::query!(
+        "UPDATE model_groups SET routing_policy = $2 WHERE id = $1",
+        litellm_infra_postgres::ids::to_uuid(group.id.ulid()),
+        stored
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    let failure = rig
+        .models
+        .update_group(&rig.root, group.id, 1, rename("global-routing-2"))
+        .await
+        .unwrap_err();
+    assert_eq!(paths(&failure), ["routing"]);
+    assert!(
+        matches!(&failure, AdminFailure::Validation { fields } if fields[0].reason.contains("lar1 thresholds"))
+    );
+}
