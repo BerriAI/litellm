@@ -3,6 +3,7 @@ mod anthropic;
 mod azure_ai;
 mod azure_ai_doc_intelligence;
 mod bedrock;
+mod codestral_fim;
 mod cohere;
 mod compat;
 mod compat_response;

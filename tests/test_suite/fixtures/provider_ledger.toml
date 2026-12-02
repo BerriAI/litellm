@@ -2233,10 +2233,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "the FIM endpoint answers a chat-shaped body for a completion and the completions protocol has no response mapper for it"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "text-completion-inception"
