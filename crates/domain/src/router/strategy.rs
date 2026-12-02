@@ -23,6 +23,7 @@ pub enum Strategy {
     UsageBased,
     UsageBasedV2,
     LowestCost,
+    Lar1,
 }
 
 persisted_names!(Strategy, name, {
@@ -32,6 +33,7 @@ persisted_names!(Strategy, name, {
     UsageBased => "usage_based",
     UsageBasedV2 => "usage_based_v2",
     LowestCost => "lowest_cost",
+    Lar1 => "lar1",
 });
 
 impl Strategy {
@@ -45,13 +47,19 @@ impl Strategy {
             Strategy::WeightedRandom
             | Strategy::LeastBusy
             | Strategy::LowestLatency
-            | Strategy::LowestCost => true,
+            | Strategy::LowestCost
+            | Strategy::Lar1 => true,
         }
     }
 
     /// Pick from a pool every member of which [`Strategy::admits`]; `None` only for an empty pool.
     /// An unknown latency counts as 0 so new deployments get explored; an unknown cost ranks last.
-    pub(crate) fn pick(self, pool: &[&CandidateFacts], draw: u64) -> Option<DeploymentId> {
+    pub(crate) fn pick(
+        self,
+        pool: &[&CandidateFacts],
+        draw: u64,
+        lar1_target: Option<&str>,
+    ) -> Option<DeploymentId> {
         let remaining_tpm = |c: &CandidateFacts| Reverse(c.remaining_tpm.unwrap_or(u64::MAX));
         match self {
             Strategy::WeightedRandom => weighted(pool, draw),
@@ -65,6 +73,11 @@ impl Strategy {
             Strategy::LowestCost => among_min(pool, draw, |c| {
                 (c.unit_cost.is_none(), c.unit_cost, Reverse(c.weight))
             }),
+            Strategy::Lar1 => pool
+                .iter()
+                .find(|c| lar1_target.is_some() && c.lar1_type.as_deref() == lar1_target)
+                .or_else(|| pool.first())
+                .map(|c| c.deployment),
         }
     }
 }

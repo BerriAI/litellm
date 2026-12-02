@@ -443,6 +443,7 @@ impl ModelAdminRepo for PgModelAdminRepo {
             "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
              d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, \
              d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+             d.lar1_type, \
              mg.kind AS group_kind \
              FROM deployments d \
              JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \
@@ -469,6 +470,7 @@ impl ModelAdminRepo for PgModelAdminRepo {
             "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
              d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, \
              d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+             d.lar1_type, \
              mg.kind AS group_kind \
              FROM deployments d \
              JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \

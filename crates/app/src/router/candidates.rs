@@ -208,6 +208,7 @@ fn candidate<'a>(
         remaining_rpm: None,
         remaining_tpm: None,
         unit_cost: entry.and_then(unit_cost),
+        lar1_type: row.lar1_type.clone(),
     };
     Candidate {
         facts,
