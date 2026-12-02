@@ -6,6 +6,23 @@
     "version": "1"
   },
   "paths": {
+    "/.well-known/agent-skills/index.json": {
+      "get": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "GET /.well-known/agent-skills/index.json",
+        "operationId": "get_well_known_agent_skills_index_json",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
     "/.well-known/jwks.json": {
       "get": {
         "tags": [
@@ -1200,6 +1217,115 @@
         "security": []
       }
     },
+    "/authorize/mcp-session": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "Start an authorization code flow",
+        "operationId": "get_authorize_mcp_session",
+        "parameters": [
+          {
+            "name": "response_type",
+            "in": "query",
+            "description": "`code`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "client_id",
+            "in": "query",
+            "description": "a registered client or the URL of a client metadata document",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "redirect_uri",
+            "in": "query",
+            "description": "one of the client's registered redirect URIs",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "returned unchanged to the redirect URI",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code_challenge",
+            "in": "query",
+            "description": "the PKCE challenge (RFC 7636); the request is refused without one",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code_challenge_method",
+            "in": "query",
+            "description": "`S256`, the only method served",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "the scopes asked for, separated by spaces",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource",
+            "in": "query",
+            "description": "the MCP resource the token is for (RFC 8707)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "An HTML page",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "See Other",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error"
+          }
+        },
+        "security": []
+      }
+    },
     "/batches": {
       "get": {
         "tags": [
@@ -1375,6 +1501,300 @@
           }
         },
         "security": []
+      }
+    },
+    "/claude_code_gateway/.well-known/oauth-authorization-server": {
+      "get": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "GET /claude_code_gateway/.well-known/oauth-authorization-server",
+        "operationId": "get_claude_code_gateway_well_known_oauth_authorization_server",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/claude_code_gateway/oauth/device_authorization": {
+      "post": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "POST /claude_code_gateway/oauth/device_authorization",
+        "operationId": "post_claude_code_gateway_oauth_device_authorization",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/claude_code_gateway/oauth/revoke": {
+      "post": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "POST /claude_code_gateway/oauth/revoke",
+        "operationId": "post_claude_code_gateway_oauth_revoke",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/claude_code_gateway/oauth/token": {
+      "post": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "POST /claude_code_gateway/oauth/token",
+        "operationId": "post_claude_code_gateway_oauth_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/claude_code_gateway/v1/logs": {
+      "post": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "POST /claude_code_gateway/v1/logs",
+        "operationId": "post_claude_code_gateway_v1_logs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/claude_code_gateway/v1/messages": {
+      "post": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "POST /claude_code_gateway/v1/messages",
+        "operationId": "post_claude_code_gateway_v1_messages",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/claude_code_gateway/v1/messages/count_tokens": {
+      "post": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "POST /claude_code_gateway/v1/messages/count_tokens",
+        "operationId": "post_claude_code_gateway_v1_messages_count_tokens",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/claude_code_gateway/v1/metrics": {
+      "post": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "POST /claude_code_gateway/v1/metrics",
+        "operationId": "post_claude_code_gateway_v1_metrics",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/claude_code_gateway/v1/models": {
+      "get": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "GET /claude_code_gateway/v1/models",
+        "operationId": "get_claude_code_gateway_v1_models",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/claude_code_gateway/v1/traces": {
+      "post": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "POST /claude_code_gateway/v1/traces",
+        "operationId": "post_claude_code_gateway_v1_traces",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/compliance/eu-ai-act": {
+      "post": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "POST /compliance/eu-ai-act",
+        "operationId": "post_compliance_eu_ai_act",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/compliance/gdpr": {
+      "post": {
+        "tags": [
+          "compliance"
+        ],
+        "summary": "POST /compliance/gdpr",
+        "operationId": "post_compliance_gdpr",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
       }
     },
     "/containers": {
@@ -6918,6 +7338,58 @@
         "security": []
       }
     },
+    "/rag/ingest": {
+      "post": {
+        "tags": [
+          "media"
+        ],
+        "summary": "POST /rag/ingest",
+        "operationId": "post_rag_ingest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/rag/query": {
+      "post": {
+        "tags": [
+          "media"
+        ],
+        "summary": "POST /rag/query",
+        "operationId": "post_rag_query",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
     "/register": {
       "post": {
         "tags": [
@@ -10175,6 +10647,32 @@
         }
       }
     },
+    "/v1/logs": {
+      "post": {
+        "tags": [
+          "claude-code-gateway"
+        ],
+        "summary": "POST /v1/logs",
+        "operationId": "post_v1_logs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
     "/v1/mcp/oauth/authorize": {
       "get": {
         "tags": [
@@ -10639,6 +11137,58 @@
         ],
         "summary": "POST /v1/ocr",
         "operationId": "post_v1_ocr",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/rag/ingest": {
+      "post": {
+        "tags": [
+          "media"
+        ],
+        "summary": "POST /v1/rag/ingest",
+        "operationId": "post_v1_rag_ingest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/rag/query": {
+      "post": {
+        "tags": [
+          "media"
+        ],
+        "summary": "POST /v1/rag/query",
+        "operationId": "post_v1_rag_query",
         "requestBody": {
           "content": {
             "application/json": {
@@ -11741,6 +12291,30 @@
             "description": "Error"
           }
         }
+      },
+      "post": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "POST /v1/traces",
+        "operationId": "post_v1_traces",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
       }
     },
     "/v1/traces/agents": {
@@ -12223,6 +12797,59 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/videos/characters": {
+      "post": {
+        "tags": [
+          "videos"
+        ],
+        "summary": "POST /v1/videos/characters",
+        "operationId": "post_v1_videos_characters",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/videos/characters/{id}": {
+      "get": {
+        "tags": [
+          "videos"
+        ],
+        "summary": "GET /v1/videos/characters/{id}",
+        "operationId": "get_v1_videos_characters_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Success"
@@ -13140,6 +13767,59 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/videos/characters": {
+      "post": {
+        "tags": [
+          "videos"
+        ],
+        "summary": "POST /videos/characters",
+        "operationId": "post_videos_characters",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/videos/characters/{id}": {
+      "get": {
+        "tags": [
+          "videos"
+        ],
+        "summary": "GET /videos/characters/{id}",
+        "operationId": "get_videos_characters_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Success"
@@ -14910,6 +15590,17 @@
               "null"
             ]
           },
+          "settings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SettingsBody",
+                "description": "Written by an update only; a create, submission or import that carries it is refused."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "short_prefix": {
             "type": [
               "string",
@@ -15068,6 +15759,61 @@
             "type": "string"
           }
         }
+      },
+      "SettingsBody": {
+        "type": "object",
+        "description": "The settings of a server an update changes; an absent field keeps its value and a `null` limit\nremoves it.",
+        "properties": {
+          "allow_elicitation": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "allow_sampling": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_concurrent_requests": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "retry_read_only": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "rpm": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "sampling_default_model_group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "TokenIntrospectionForm": {
         "type": "object",
@@ -15280,10 +16026,16 @@
       "name": "memory"
     },
     {
+      "name": "claude-code-gateway"
+    },
+    {
       "name": "traces"
     },
     {
       "name": "workflows"
+    },
+    {
+      "name": "compliance"
     },
     {
       "name": "harness"
