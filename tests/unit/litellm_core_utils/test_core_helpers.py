@@ -298,20 +298,39 @@ def test_filter_internal_params_drops_only_the_mcp_handler_keys() -> None:
     assert filtered == rest_of_the_call
 
 
-def test_filter_exceptions_from_params_keeps_none_values_and_drops_exceptions() -> None:
-    nullable_field: Final = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}
+def test_filter_exceptions_from_params_keeps_none_only_inside_named_schema_values() -> None:
+    note: Final = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}
+    schema: Final = {"properties": {"note": note, "status": {"enum": ["open", None]}}}
+    params: Final = {
+        "tools": [
+            {"function": {"name": "file_ticket", "description": None, "parameters": schema}},
+            {"function": {"name": "get_server_time", "parameters": None}},
+        ],
+        "metadata": None,
+        "leaked_error": ValueError("must not survive"),
+        "leaked_callback": print,
+    }
 
-    filtered: Final = filter_exceptions_from_params(
-        {
-            "tools": [{"properties": {"note": nullable_field, "status": {"enum": ["open", None]}}}],
-            "leaked_error": ValueError("must not survive"),
-            "leaked_callback": print,
-        }
-    )
+    kept: Final = filter_exceptions_from_params(params, keep_none_under=frozenset({"parameters"}))
+    dropped: Final = filter_exceptions_from_params(params)
 
-    assert filtered == {"tools": [{"properties": {"note": nullable_field, "status": {"enum": ["open", None]}}}]}, (
-        f"None values must be kept and only exceptions/callables dropped, got {filtered!r}"
-    )
+    assert kept == {
+        "tools": [
+            {"function": {"name": "file_ticket", "parameters": schema}},
+            {"function": {"name": "get_server_time"}},
+        ]
+    }, f"only nulls inside a named schema value may survive, got {kept!r}"
+    assert dropped == {
+        "tools": [
+            {
+                "function": {
+                    "name": "file_ticket",
+                    "parameters": {"properties": {"note": {"anyOf": note["anyOf"]}, "status": {"enum": ["open"]}}},
+                }
+            },
+            {"function": {"name": "get_server_time"}},
+        ]
+    }, f"callers that pass no keys must keep dropping every null, got {dropped!r}"
 
 
 def test_reconstruct_model_name_prefers_deployment_value():

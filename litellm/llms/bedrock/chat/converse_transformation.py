@@ -194,6 +194,7 @@ _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _TOOLS_AS_RECEIVED: Final = TypeAdapter(list[object])
+_TOOL_SCHEMA_KEYS: Final = frozenset({"parameters", "input_schema"})
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -294,6 +295,16 @@ def _with_the_response_format_tool(
 
 def _bad_request(message: str) -> litellm.exceptions.BadRequestError:
     return litellm.exceptions.BadRequestError(message=message, model="bedrock", llm_provider="bedrock")
+
+
+def _params_without_exceptions(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = _JSON_OBJECT.validate_python(
+        filter_exceptions_from_params({k: v for k, v in optional_params.items() if k != "tools"})
+    )
+    tools: Final = optional_params.get("tools")
+    if tools is None:
+        return params
+    return {**params, "tools": filter_exceptions_from_params(tools, keep_none_under=_TOOL_SCHEMA_KEYS)}
 
 
 def _tools_field(value: object) -> list[Mapping[str, object]]:
@@ -2284,7 +2295,7 @@ class AmazonConverseConfig(BaseConfig):
         anthropic_output_config_already_normalized = optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, False) is True
         # Filter out exception objects before deepcopy to prevent deepcopy failures
         # Exceptions should not be stored in optional_params (this is a defensive fix)
-        cleaned_params: Final = _JSON_VALUE.validate_python(filter_exceptions_from_params(optional_params))
+        cleaned_params: Final = _JSON_VALUE.validate_python(_params_without_exceptions(optional_params))
         inference_params = safe_deep_copy(cleaned_params)
         supported_converse_params: Final = list(AmazonConverseConfig.__annotations__.keys()) + ["top_k"]
         supported_tool_call_params: Final = ["tools", "tool_choice"]

@@ -13697,3 +13697,31 @@ def test_bedrock_converse_tool_schema_keeps_null_defaults_and_null_enum_values()
     assert sent_schema["properties"] == parameters["properties"], (
         f"null values in the tool schema must reach Bedrock unchanged, got {sent_schema!r}"
     )
+
+
+def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "What time is it?"}],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "get_server_time", "description": None, "parameters": None, "strict": None},
+                }
+            ],
+            "metadata": None,
+            "foo": None,
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    sent_tool: Final = request["toolConfig"]["tools"][0]["toolSpec"]
+    assert sent_tool["name"] == "get_server_time"
+    assert None not in sent_tool["inputSchema"]["json"].values(), (
+        f"a null tool field must fall back to the default schema, got {sent_tool!r}"
+    )
+    assert "foo" not in request.get("additionalModelRequestFields", {}), (
+        f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
+    )
