@@ -457,9 +457,25 @@ def _inlined(node: JsonValue, defs: Mapping[str, JsonValue], depth: int = 0) -> 
     return {key: _inlined(value, defs, depth + 1) for key, value in node.items() if key != "$defs"}
 
 
-def inline_request_body(model_class: type, example: Mapping[str, object]) -> JsonObject:
+def _form_with_json_part(part: str, json_schema: JsonValue) -> JsonObject:
+    return {
+        "schema": {
+            "type": "object",
+            "required": [part],
+            "properties": {part: json_schema},
+            "additionalProperties": {"type": "string", "format": "binary"},
+        },
+        "encoding": {part: {"contentType": "application/json"}},
+    }
+
+
+def inline_request_body(
+    model_class: type, example: Mapping[str, object], form_json_part: str | None = None
+) -> JsonObject:
     """
     Build an ``openapi_extra["requestBody"]`` for a route that reads its body with ``request.body()``.
+    With ``form_json_part`` the route also takes a multipart form whose part of that name holds the same JSON,
+    every other part being a file.
 
     Swagger UI resolves ``$ref`` against the whole document, so a schema placed inline in an operation
     cannot keep Pydantic's ``#/$defs/...`` references. Every reference is expanded in place instead,
@@ -471,7 +487,11 @@ def inline_request_body(model_class: type, example: Mapping[str, object]) -> Jso
         return {"required": True, "content": {"application/json": media}}
     raw_defs: Final = schema.get("$defs")
     defs: Final[Mapping[str, JsonValue]] = raw_defs if isinstance(raw_defs, dict) else MappingProxyType({})
+    json_schema: Final = _inlined(schema, defs)
+    form: Final[JsonObject] = (
+        {} if form_json_part is None else {"multipart/form-data": _form_with_json_part(form_json_part, json_schema)}
+    )
     return {
         "required": True,
-        "content": {"application/json": {"schema": _inlined(schema, defs), **media}},
+        "content": {"application/json": {"schema": json_schema, **media}, **form},
     }

@@ -1822,6 +1822,20 @@ def test_swagger_documents_the_request_format_and_response_of_each_decisions_rou
     assert "answers" in decisions_openapi["components"]["schemas"][response_schema]["properties"]
 
 
+@pytest.mark.parametrize("path", ("/v1/systemone", "/systemone"))
+def test_swagger_documents_the_multipart_form_only_on_the_system_one_routes(
+    decisions_openapi: dict[str, object], path: str
+) -> None:
+    content = decisions_openapi["paths"][path]["post"]["requestBody"]["content"]
+    form = content["multipart/form-data"]
+
+    assert form["schema"]["required"] == ["request"]
+    assert form["schema"]["properties"]["request"] == content["application/json"]["schema"]
+    assert form["encoding"]["request"]["contentType"] == "application/json"
+    assert form["schema"]["additionalProperties"] == {"type": "string", "format": "binary"}
+    assert "multipart/form-data" not in decisions_openapi["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]
+
+
 def test_the_two_decisions_routes_document_different_request_formats(decisions_openapi: dict[str, object]) -> None:
     def properties(path: str) -> set[str]:
         operation = decisions_openapi["paths"][path]["post"]
@@ -2280,6 +2294,30 @@ def test_a_multipart_systemone_request_reaches_typesafe_with_its_image_inline(
     }
 
 
+@pytest.mark.parametrize(
+    "image",
+    (_PNG, _JPEG, _PNG + bytes(range(256))),
+    ids=("png", "jpeg", "png-with-every-byte"),
+)
+def test_an_image_part_sent_without_a_filename_reaches_typesafe_byte_for_byte(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    image: bytes,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+
+    response: Final = client.post(
+        "/v1/systemone",
+        files={**_multipart(_IMAGE_REQUEST), "asset-0": (None, image, "image/png")},
+        headers=_IMAGES_HEADER,
+    )
+
+    assert response.status_code == 200, response.text
+    sent_asset: Final = json.loads(upstream.calls[0].request.content)["assets"]["photo-1"]
+    assert base64.b64decode(sent_asset["data_base64"]) == image
+
+
 def test_a_multipart_systemone_request_with_no_asset_parts_reaches_typesafe_as_sent(
     client: TestClient,
     typesafe_router: None,
@@ -2353,7 +2391,6 @@ def test_an_inline_asset_next_to_a_multipart_asset_reaches_typesafe_unchanged(
             },
             ("asset-0", _PNG, "image/png"),
         ),
-        {**_multipart(_IMAGE_REQUEST), "asset-0": (None, _PNG, "image/png")},
         {"asset-0": ("asset-0", _PNG, "image/png")},
         {"request": (None, b"{not json", "application/json"), "asset-0": ("asset-0", _PNG, "image/png")},
         _multipart({**_IMAGE_REQUEST, "assets": ["asset-0"]}, ("asset-0", _PNG, "image/png")),
@@ -2362,7 +2399,6 @@ def test_an_inline_asset_next_to_a_multipart_asset_reaches_typesafe_unchanged(
         "missing-part",
         "unclaimed-part",
         "part-claimed-twice",
-        "text-part",
         "no-request-part",
         "request-not-json",
         "assets-not-an-object",

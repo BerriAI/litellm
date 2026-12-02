@@ -83715,6 +83715,190 @@ export interface operations {
                 } & {
                     [key: string]: unknown;
                 };
+                "multipart/form-data": {
+                    /** DecisionsRequest */
+                    request: {
+                        /**
+                         * Assets
+                         * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                         */
+                        assets?: {
+                            [key: string]: {
+                                /**
+                                 * Data Base64
+                                 * @description Base64-encoded image bytes, no data: prefix
+                                 */
+                                data_base64: string;
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase
+                                 * @enum {string}
+                                 */
+                                format: "png" | "jpg" | "jpeg";
+                                /** Type */
+                                type?: "image" | null;
+                            };
+                        } | null;
+                        /**
+                         * Audio
+                         * @description Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        audio?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded audio bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Images
+                         * @description Images as data URLs or content_type plus base64, for providers that look at images
+                         */
+                        images?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded image bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An image/* media type, such as image/png
+                             */
+                            content_type: string;
+                        })[] | null;
+                        /**
+                         * Model
+                         * @description A decision model from the proxy model_list
+                         */
+                        model: string;
+                        /**
+                         * Questions
+                         * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                         */
+                        questions: {
+                            [key: string]: ({
+                                /**
+                                 * Criteria
+                                 * @description Optional descriptions of what makes the answer true and what makes it false
+                                 */
+                                criteria?: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                } | null;
+                                /**
+                                 * Instructions
+                                 * @description The yes/no question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "noul";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Candidate labels mapped to an optional description of each
+                                 */
+                                criteria: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                };
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "choice";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Scale levels from lowest to highest. The score is a level index
+                                 */
+                                criteria: (string | {
+                                    [key: string]: unknown;
+                                } | unknown[])[];
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "score";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Instructions
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 */
+                                instructions: string | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "box";
+                            } & {
+                                [key: string]: unknown;
+                            });
+                        };
+                        /**
+                         * State
+                         * @description The thing being judged, such as a support ticket, a document or a chat transcript
+                         */
+                        state: string | {
+                            [key: string]: unknown;
+                        } | unknown[];
+                        /**
+                         * Videos
+                         * @description Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        videos?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded video bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A video/* media type, such as video/mp4
+                             */
+                            content_type: string;
+                        })[];
+                    } & {
+                        [key: string]: unknown;
+                    };
+                } & {
+                    [key: string]: string;
+                };
             };
         };
         responses: {
@@ -93171,6 +93355,190 @@ export interface operations {
                     })[];
                 } & {
                     [key: string]: unknown;
+                };
+                "multipart/form-data": {
+                    /** DecisionsRequest */
+                    request: {
+                        /**
+                         * Assets
+                         * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                         */
+                        assets?: {
+                            [key: string]: {
+                                /**
+                                 * Data Base64
+                                 * @description Base64-encoded image bytes, no data: prefix
+                                 */
+                                data_base64: string;
+                                /**
+                                 * Format
+                                 * @description The image's format, in lowercase
+                                 * @enum {string}
+                                 */
+                                format: "png" | "jpg" | "jpeg";
+                                /** Type */
+                                type?: "image" | null;
+                            };
+                        } | null;
+                        /**
+                         * Audio
+                         * @description Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        audio?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded audio bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Images
+                         * @description Images as data URLs or content_type plus base64, for providers that look at images
+                         */
+                        images?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded image bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description An image/* media type, such as image/png
+                             */
+                            content_type: string;
+                        })[] | null;
+                        /**
+                         * Model
+                         * @description A decision model from the proxy model_list
+                         */
+                        model: string;
+                        /**
+                         * Questions
+                         * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                         */
+                        questions: {
+                            [key: string]: ({
+                                /**
+                                 * Criteria
+                                 * @description Optional descriptions of what makes the answer true and what makes it false
+                                 */
+                                criteria?: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                } | null;
+                                /**
+                                 * Instructions
+                                 * @description The yes/no question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "noul";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Candidate labels mapped to an optional description of each
+                                 */
+                                criteria: {
+                                    [key: string]: string | {
+                                        [key: string]: unknown;
+                                    } | unknown[] | null;
+                                };
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "choice";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Criteria
+                                 * @description Scale levels from lowest to highest. The score is a level index
+                                 */
+                                criteria: (string | {
+                                    [key: string]: unknown;
+                                } | unknown[])[];
+                                /**
+                                 * Instructions
+                                 * @description The question to ask about the state
+                                 */
+                                instructions?: string | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "score";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /**
+                                 * Instructions
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'
+                                 */
+                                instructions: string | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "box";
+                            } & {
+                                [key: string]: unknown;
+                            });
+                        };
+                        /**
+                         * State
+                         * @description The thing being judged, such as a support ticket, a document or a chat transcript
+                         */
+                        state: string | {
+                            [key: string]: unknown;
+                        } | unknown[];
+                        /**
+                         * Videos
+                         * @description Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}
+                         * @default []
+                         */
+                        videos?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded video bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A video/* media type, such as video/mp4
+                             */
+                            content_type: string;
+                        })[];
+                    } & {
+                        [key: string]: unknown;
+                    };
+                } & {
+                    [key: string]: string;
                 };
             };
         };

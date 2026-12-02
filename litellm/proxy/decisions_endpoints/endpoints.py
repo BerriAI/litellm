@@ -25,6 +25,7 @@ from litellm.proxy.auth.user_api_key_auth import (
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.http_parsing_utils import (
+    FORM_JSON_PART,
     cache_form_as_served_body,
     is_form_content_type,
     is_multipart_content_type,
@@ -72,6 +73,7 @@ _SYSTEMONE_REQUEST_BODY: Final = inline_request_body(
             },
         },
     },
+    form_json_part=FORM_JSON_PART,
 )
 _DECISIONS_REQUEST_BODY: Final = inline_request_body(
     OpenAIDecisionRequest,
@@ -155,7 +157,6 @@ def _fields_checked_before_routing(data: Mapping[str, object], route_type: _Rout
 
 _DEPLOYMENT_ONLY_FIELDS: Final = frozenset({"model_info", "use_litellm_proxy"})
 _FALLBACK_FIELDS: Final = frozenset({"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"})
-_FORM_REQUEST_PART: Final = "request"
 
 
 def _without_deployment_only_fields(params: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
@@ -195,7 +196,7 @@ def _fallback_entry_without_deployment_only_fields(entry: JsonValue) -> JsonValu
 @dataclass(frozen=True, slots=True)
 class _FormBody:
     data: Mapping[str, JsonValue]
-    files: Mapping[str, UploadFile]
+    files: Mapping[str, UploadFile | str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +213,29 @@ async def _part_bytes(part: UploadFile | str) -> bytes:
     return await part.read()
 
 
+def _latin1_bytes(text: str) -> bytes | None:
+    try:
+        return text.encode("latin-1")
+    except UnicodeEncodeError:
+        return None
+
+
+def _is_utf8(data: bytes) -> bool:
+    try:
+        data.decode()
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+async def _asset_bytes(part: UploadFile | str) -> bytes:
+    if isinstance(part, UploadFile):
+        return await part.read()
+    # Starlette decodes a part sent without a filename as UTF-8, or as Latin-1 when its bytes are not UTF-8
+    latin1: Final = _latin1_bytes(part)
+    return latin1 if latin1 is not None and not _is_utf8(latin1) else part.encode()
+
+
 def _claimed_part(asset: Mapping[str, JsonValue]) -> str | None:
     part: Final = asset.get("part")
     return part if isinstance(part, str) else None
@@ -224,11 +248,13 @@ def _form_assets(assets: JsonValue) -> Mapping[str, Mapping[str, JsonValue]]:
         return {}
 
 
-async def _inline_asset(asset: Mapping[str, JsonValue], files: Mapping[str, UploadFile]) -> Mapping[str, JsonValue]:
+async def _inline_asset(
+    asset: Mapping[str, JsonValue], files: Mapping[str, UploadFile | str]
+) -> Mapping[str, JsonValue]:
     part: Final = _claimed_part(asset)
     if part is None:
         return asset
-    image: Final = await files[part].read()
+    image: Final = await _asset_bytes(files[part])
     detected_format: Final = get_image_type(image)
     return {
         **{key: value for key, value in asset.items() if key != "part"},
@@ -237,7 +263,9 @@ async def _inline_asset(asset: Mapping[str, JsonValue], files: Mapping[str, Uplo
     }
 
 
-async def _inlined_form_data(data: Mapping[str, JsonValue], files: Mapping[str, UploadFile]) -> Mapping[str, JsonValue]:
+async def _inlined_form_data(
+    data: Mapping[str, JsonValue], files: Mapping[str, UploadFile | str]
+) -> Mapping[str, JsonValue]:
     if len(files) == 0:
         return data
     assets: Final = _form_assets(data.get("assets"))
@@ -252,30 +280,27 @@ def _paired_form_body(
 ) -> _FormBody | _InvalidFormBody:
     repeated: Final = sorted(name for name, count in Counter(name for name, _ in parts).items() if count > 1)
     if len(repeated) > 0:
-        return _InvalidFormBody(f"every part after `{_FORM_REQUEST_PART}` needs its own name, but {repeated} repeat")
+        return _InvalidFormBody(f"every part after `{FORM_JSON_PART}` needs its own name, but {repeated} repeat")
     assets: Final = _form_assets(body.get("assets"))
     claimed: Final = tuple(part for asset in assets.values() if (part := _claimed_part(asset)) is not None)
     if Counter(claimed) != Counter(name for name, _ in parts):
         return _InvalidFormBody(
-            f"every part after `{_FORM_REQUEST_PART}` must be named by exactly one asset's `part`, but the parts are "
+            f"every part after `{FORM_JSON_PART}` must be named by exactly one asset's `part`, but the parts are "
             + f"{sorted(name for name, _ in parts)} and the assets name {sorted(claimed)}"
         )
-    text_parts: Final = sorted(name for name, value in parts if isinstance(value, str))
-    if len(text_parts) > 0:
-        return _InvalidFormBody(f"the asset parts {text_parts} must be sent as files, with a filename")
-    return _FormBody(body, {name: value for name, value in parts if isinstance(value, UploadFile)})
+    return _FormBody(body, MappingProxyType(dict(parts)))
 
 
 async def _form_body(form: FormData) -> _FormBody | _InvalidFormBody:
     items: Final = form.multi_items()
-    request_parts: Final = tuple(value for name, value in items if name == _FORM_REQUEST_PART)
+    request_parts: Final = tuple(value for name, value in items if name == FORM_JSON_PART)
     if len(request_parts) != 1:
-        return _InvalidFormBody(f"a multipart body needs exactly one `{_FORM_REQUEST_PART}` part holding the JSON")
+        return _InvalidFormBody(f"a multipart body needs exactly one `{FORM_JSON_PART}` part holding the JSON")
     try:
         body: Final = _REQUEST_DATA_ADAPTER.validate_json(await _part_bytes(request_parts[0]))
     except ValidationError as error:
-        return _InvalidFormBody(f"the `{_FORM_REQUEST_PART}` part must be a JSON object: {error}")
-    return _paired_form_body(body, tuple((name, value) for name, value in items if name != _FORM_REQUEST_PART))
+        return _InvalidFormBody(f"the `{FORM_JSON_PART}` part must be a JSON object: {error}")
+    return _paired_form_body(body, tuple((name, value) for name, value in items if name != FORM_JSON_PART))
 
 
 async def _systemone_form_body(

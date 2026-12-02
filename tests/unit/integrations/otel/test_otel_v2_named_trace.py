@@ -119,7 +119,7 @@ async def _spend_session(request: fastapi.Request):
     }
 
 
-def _instrumented(monkeypatch, route=None, **instrument_kwargs):
+def _instrumented(monkeypatch, route=None, paths=PATHS, **instrument_kwargs):
     monkeypatch.setenv("LITELLM_OTEL_V2", "1")
     is_otel_v2_enabled.cache_clear()
     logger, exported = _logger()
@@ -133,7 +133,7 @@ def _instrumented(monkeypatch, route=None, **instrument_kwargs):
         tracer.start_span("detached", context=trace.set_span_in_context(trace.INVALID_SPAN)).end()
         return fastapi.Response(content=body, media_type=request.headers.get("content-type"))
 
-    for path in PATHS:
+    for path in paths:
         app.add_api_route(path, route or llm_route, methods=["POST"])
     instrument_fastapi_app(app, tracer_provider=provider, **instrument_kwargs)
     return _Proxy(TestClient(app), exported.langfuse, exported.otel)
@@ -614,6 +614,25 @@ def test_a_body_the_proxy_parses_as_json_or_as_a_form_names_its_trace(proxy, req
 
     assert [response.content for response in responses] == [request.read() for request in requests]
     assert _trace_ids(proxy.langfuse) == [UUID_HEX, UUID_HEX]
+
+
+@pytest.mark.parametrize("request_filename", [None, "request.json"], ids=["request-field", "request-file"])
+def test_only_a_route_reading_its_json_from_the_request_part_joins_the_trace_that_part_names(
+    monkeypatch, request_filename
+):
+    proxy: Final = _instrumented(monkeypatch, paths=("/v1/systemone", PATHS[0]))
+    request_part: Final = json.dumps({"model": "jev", "metadata": {"trace_id": UUID}}).encode()
+    files: Final = {
+        "request": (request_filename, request_part, "application/json"),
+        "asset-0": ("cat.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 64, "image/png"),
+    }
+
+    responses: Final = [proxy.client.post(path, files=files) for path in ("/v1/systemone", PATHS[0])]
+
+    assert [response.status_code for response in responses] == [200, 200]
+    systemone_trace, chat_trace = _trace_ids(proxy.langfuse)
+    assert systemone_trace == UUID_HEX
+    assert chat_trace != UUID_HEX
 
 
 @pytest.mark.parametrize(

@@ -35,6 +35,8 @@ _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-
 # Binary bodies (e.g. OTLP trace exports on POST /v1/traces) are not JSON: arbitrary bytes used to
 # hit the JSON surrogate-repair path and fail auth with a 400. JSON under these types still parses.
 _BINARY_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-protobuf", "application/protobuf"})
+FORM_JSON_PART: Final = "request"
+_FORM_JSON_PART_ROUTES: Final[frozenset[str]] = frozenset({"/v1/systemone", "/systemone"})
 
 _ANNOTATION_QUALIFIERS: Final[frozenset[object]] = frozenset({Annotated, NotRequired, ReadOnly, Required})
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -299,6 +301,11 @@ async def _receive_body(request: Request) -> bytes:
     _record_body_sent(request, len(body) > 0)
     _mark_body_received(len(body))
     return body
+
+
+def route_takes_form_json_part(route: str) -> bool:
+    """True iff the route reads a multipart body's JSON from its ``FORM_JSON_PART`` part."""
+    return route in _FORM_JSON_PART_ROUTES
 
 
 def is_otlp_trace_request(request: HTTPConnection) -> bool:
