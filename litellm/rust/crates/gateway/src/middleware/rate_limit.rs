@@ -13,7 +13,7 @@ use litellm_python_compat::repr::float_repr;
 
 use crate::{
     callbacks::parallel_request_limiter::{Caller, KeyLimiter, rate_limited},
-    host::NativeRows,
+    host::RustRows,
 };
 
 const KEY_RPM_LIMIT: HeaderName = HeaderName::from_static("x-litellm-key-rpm-limit");
@@ -26,7 +26,7 @@ const KEY_MAX_BUDGET: HeaderName = HeaderName::from_static("x-litellm-key-max-bu
 fn with_key_headers(
     mut response: Response,
     caller: &Caller,
-    identity: &Authenticated<NativeRows>,
+    identity: &Authenticated<RustRows>,
 ) -> Response {
     let max_budget = match &identity.credential {
         Credential::Key { key, .. } => key.budget().max,
@@ -67,7 +67,7 @@ pub(super) struct Limits {
 /// gateway never does.
 pub(super) async fn before_body(
     State(limits): State<Arc<Limits>>,
-    identity: Authenticated<NativeRows>,
+    identity: Authenticated<RustRows>,
     path: MatchedPath,
     request: Request,
     next: Next,
@@ -103,10 +103,10 @@ mod tests {
     use super::*;
     use crate::host::Key;
 
-    fn holding(max: Option<f64>) -> Authenticated<NativeRows> {
+    fn holding(max: Option<f64>) -> Authenticated<RustRows> {
         Authenticated::from(litellm_gateway_auth_core::Caller {
             credential: Credential::Key {
-                key: Key::stored("hash", None).with_budget(Budget { max, spend: 3.0 }),
+                key: Key::from_hash("hash", None).with_budget(Budget { max, spend: 3.0 }),
                 via: Via::OwnToken,
             },
             affiliation: Affiliation::nobody(),
@@ -123,7 +123,7 @@ mod tests {
     #[case::no_budget(holding(None), None)]
     #[case::the_master_key(crate::test_support::master(), None)]
     fn an_answer_names_the_keys_max_budget_as_python_prints_it(
-        #[case] identity: Authenticated<NativeRows>,
+        #[case] identity: Authenticated<RustRows>,
         #[case] expected: Option<&str>,
     ) {
         let response = with_key_headers(Response::default(), &Caller::of(&identity), &identity);

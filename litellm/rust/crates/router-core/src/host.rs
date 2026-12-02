@@ -61,7 +61,7 @@ pub struct RouterRequest {
     /// filters keep it (`_narrow_to_video_deployment`).
     pub pinned_deployment_id: Option<String>,
     /// A per-request `routing_strategy` override, as Python normalizes it.
-    pub routing_strategy: Option<String>,
+    pub routing_strategy: Option<RoutingStrategy>,
     /// Whether tag routing may apply to this request (router, request or model setting), so the
     /// host's tag stage runs.
     pub filter_tags: bool,
@@ -102,7 +102,7 @@ pub struct RouterRequest {
     /// the input (`deployments_admitting_embedding_batch`).
     pub embedding_batch: bool,
     /// `f"{provider}/{model}"` for a lookup that cannot ask the host
-    /// (`_core_get_routable_deployments`); a pick asks [`RouterHost::provider_request`].
+    /// (`_core_get_routable_deployments`); a pick asks [`RouterHost::infer_provider_request`].
     pub wildcard_request: Option<String>,
     /// The request carries an image (`_request_carries_image`), so deployments that declare no
     /// vision are skipped while any other remains.
@@ -733,7 +733,7 @@ pub trait RouterHost: Send + Sync {
 
     /// Run the routing plugins for `ctx.name` when `run` (the async pick's pre-routing hook), and
     /// report the candidate models they left on the request, if any.
-    fn routing_plugin_models(
+    fn run_routing_plugins(
         &self,
         ctx: &RoutingContext<'_>,
         run: bool,
@@ -745,7 +745,7 @@ pub trait RouterHost: Send + Sync {
     /// The facts the `enable_pre_call_checks` filter decides by (token count, context windows,
     /// param support), for `candidates` and the deployments in `ctx.pool`. A host without them
     /// reports no input, so nothing is checked.
-    fn pre_call_facts(
+    fn find_pre_call_facts(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: &[Arc<Deployment>],
@@ -757,7 +757,7 @@ pub trait RouterHost: Send + Sync {
     /// `f"{provider}/{model}"` for `ctx.name`, which `PatternMatchRouter.get_pattern` tries when
     /// no pattern matches the name itself: only the host can infer a provider. `None` from a
     /// host that infers none.
-    fn provider_request(
+    fn infer_provider_request(
         &self,
         ctx: &RoutingContext<'_>,
     ) -> impl Future<Output = Result<Option<String>, Error>> + Send {
@@ -770,7 +770,7 @@ pub trait RouterHost: Send + Sync {
     /// after the callbacks keep it. A filter that raises fails the try with [`Error::Attempt`],
     /// which the call retries and falls back from like any attempt failure. A host without
     /// filters keeps every candidate and prefers none.
-    fn callback_filters(
+    fn filter_deployments_by_callbacks(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
@@ -826,7 +826,7 @@ pub trait RegistryHost: Send + Sync {
     /// The values of `refs`, one per ref, in order: what the deployment build substitutes for
     /// each `os.environ/` reference it found in entry `index`. Asked once per deployment, as the
     /// build reaches it. A host without secrets leaves every reference as written.
-    fn secrets(
+    fn resolve_secrets(
         &self,
         index: usize,
         refs: &[SecretRef],
@@ -850,7 +850,7 @@ pub trait RegistryHost: Send + Sync {
     /// The provider that serves one validated deployment (`get_llm_provider`), `None` for one
     /// served without a provider (a prompt-management model), or [`Provided::Invalid`]. A host
     /// without provider resolution answers `None`, so [`Deployment::provider`] reads the model.
-    fn provider(
+    fn resolve_provider(
         &self,
         call: &DeploymentBuildCall<'_>,
     ) -> impl Future<Output = Result<Provided, Error>> + Send {
@@ -860,7 +860,7 @@ pub trait RegistryHost: Send + Sync {
 
     /// Run the host's side effects for an accepted deployment and answer the entry as the
     /// registry stores it. A host without side effects stores the entry it validated.
-    fn added(
+    fn add_deployment(
         &self,
         call: &DeploymentBuildCall<'_>,
         provider: Option<&str>,
@@ -873,7 +873,7 @@ pub trait RegistryHost: Send + Sync {
     // TODO: one named method per lookup
     /// Answer one model-info lookup ([`ModelInfoLookup`]). A host without a cost map answers
     /// `None` to everything, so no deployment has model info.
-    fn model_info(
+    fn find_model_info(
         &self,
         lookup: &ModelInfoLookup,
     ) -> impl Future<Output = Result<Value, Error>> + Send {

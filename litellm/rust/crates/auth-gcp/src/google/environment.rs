@@ -330,13 +330,13 @@ impl GoogleEnvironment for OnGce {
         struct Granted(&'static str);
 
         impl GcpTokenSource for Granted {
-            fn project_id(&self) -> crate::GcpAuthFuture<'_, String> {
+            fn fetch_project_id(&self) -> crate::GcpAuthFuture<'_, String> {
                 Box::pin(async {
                     unreachable!("a GCE login names its project from the metadata server")
                 })
             }
 
-            fn token(&self) -> crate::GcpAuthFuture<'_, SecretValue> {
+            fn fetch_token(&self) -> crate::GcpAuthFuture<'_, SecretValue> {
                 Box::pin(async { Ok(SecretValue::new(self.0)) })
             }
         }

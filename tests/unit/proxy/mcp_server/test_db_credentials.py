@@ -936,17 +936,66 @@ async def test_concurrent_refusals_preserve_each_missing_permission(
     assert (grant["access_token"], grant["refresh_token"]) == ("at-1", "rt-1")
 
 
+async def _drop_grant_generation(prisma: SimpleNamespace) -> None:
+    grant: Final = await _saved_grant(prisma)
+    legacy: Final = {key: value for key, value in grant.items() if key not in ("grant_id", "connected_at")}
+    encoded: Final = encrypt_value_helper(json.dumps(legacy))
+    await prisma.db.litellm_mcpusercredentials.upsert(
+        where={"user_id_server_id": {"user_id": "alice", "server_id": "srv-1"}},
+        data={
+            "create": {"user_id": "alice", "server_id": "srv-1", "credential_b64": encoded},
+            "update": {"credential_b64": encoded},
+        },
+    )
+    saved: Final = await _saved_grant(prisma)
+    assert "grant_id" not in saved and "connected_at" not in saved
+
+
 @pytest.mark.asyncio
-async def test_refusal_never_overwrites_a_grant_saved_after_it_was_read(credentials_prisma: SimpleNamespace) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    ("save", "expected"),
+    [
+        ("signin", ("at-new", None)),
+        ("refresh", ("at-new", ["gist"])),
+        ("invalidate", ("", ["gist"])),
+        ("byok", "byok-secret"),
+        ("delete", None),
+    ],
+)
+async def test_refusal_read_before_a_save_lands_only_on_the_same_grant(
+    credentials_prisma: SimpleNamespace,
+    legacy: bool,
+    save: str,
+    expected: tuple[str, list[str] | None] | str | None,
+) -> None:
     rows: Final = credentials_prisma.db.litellm_mcpusercredentials
-    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-old")
+    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-old", refresh_token="rt-old")
+    if legacy:
+        await _drop_grant_generation(credentials_prisma)
     read_before_the_save: Final = rows.rows[("alice", "srv-1")]
-    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new")
-    rows.find_unique = AsyncMock(side_effect=[read_before_the_save, rows.rows[("alice", "srv-1")]])
+    if save == "signin":
+        await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refresh_token="rt-new")
+    elif save == "refresh":
+        await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refreshed_from="rt-old")
+    elif save == "invalidate":
+        await invalidate_user_oauth_credential_if_grant_matches(
+            credentials_prisma, "alice", "srv-1", "at-old", "rt-old"
+        )
+    elif save == "byok":
+        await store_user_credential(credentials_prisma, "alice", "srv-1", "byok-secret")
+    else:
+        rows.rows = {}
+    rows.find_unique = AsyncMock(side_effect=[read_before_the_save, rows.rows.get(("alice", "srv-1"))])
     await record_oauth_scope_refusal(credentials_prisma, "alice", "srv-1", "gist")
     del rows.find_unique
-    grant: Final = await _saved_grant(credentials_prisma)
-    assert (grant["access_token"], grant.get("needs_scopes")) == ("at-new", None)
+    grant: Final = await get_user_oauth_credential(credentials_prisma, "alice", "srv-1", include_invalidated=True)
+    state: Final = (
+        (grant["access_token"], grant.get("needs_scopes"))
+        if grant is not None
+        else await get_user_credential(credentials_prisma, "alice", "srv-1")
+    )
+    assert state == expected
 
 
 @pytest.mark.asyncio

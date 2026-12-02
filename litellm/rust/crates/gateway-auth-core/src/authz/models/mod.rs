@@ -54,7 +54,7 @@ pub fn authorize<'a>(
 }
 
 #[cfg(test)]
-pub(crate) fn owned(names: &[&str]) -> Vec<String> {
+pub(crate) fn to_strings(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 
@@ -81,7 +81,7 @@ mod tests {
         #[case] access_groups: &[&str],
         #[case] allowed: bool,
     ) {
-        let (models, access_groups) = (owned(models), owned(access_groups));
+        let (models, access_groups) = (to_strings(models), to_strings(access_groups));
         let requested = RequestedModel {
             name: candidates[0],
             candidates,
@@ -112,7 +112,7 @@ mod tests {
         };
 
         let refused = authorize(
-            [Layer::Key(ModelList::read(&owned(&["claude"])))],
+            [Layer::Key(ModelList::read(&to_strings(&["claude"])))],
             &requested,
         )
         .unwrap_err();
@@ -131,7 +131,7 @@ mod tests {
         #[case] team: &[&str],
         #[case] denied: DeniedList,
     ) {
-        let (key, team) = (owned(key), owned(team));
+        let (key, team) = (to_strings(key), to_strings(team));
         let requested = RequestedModel {
             name: "claude",
             candidates: &["claude"],

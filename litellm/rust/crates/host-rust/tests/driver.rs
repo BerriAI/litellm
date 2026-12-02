@@ -15,7 +15,7 @@ use litellm_host::{
     machine::{CallMachine, HostFailure, Interrupted, Machine, MachineFault, Step},
     protocol::{Protocol, Reply},
 };
-use litellm_host_native::{
+use litellm_host_rust::{
     Boundary, Driver,
     in_process::{Host, StreamConsumer, run, run_hosted},
     services::HostCallHandler,

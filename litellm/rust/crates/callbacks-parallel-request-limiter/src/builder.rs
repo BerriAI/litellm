@@ -205,22 +205,22 @@ fn identity(descriptor: &Value) -> (Value, Value) {
     (descriptor["key"].clone(), descriptor["value"].clone())
 }
 
-fn raised(exception: &str, message: impl Into<String>) -> BuildError {
+fn python_build_error(exception: &str, message: impl Into<String>) -> BuildError {
     BuildError::Python {
         exception: exception.to_owned(),
         message: message.into(),
     }
 }
 
-fn hashed(values: &[&Value]) -> Result<(), BuildError> {
+fn check_hashable(values: &[&Value]) -> Result<(), BuildError> {
     match values.iter().find_map(|value| hash_error(value)) {
-        Some(message) => Err(raised("TypeError", message)),
+        Some(message) => Err(python_build_error("TypeError", message)),
         None => Ok(()),
     }
 }
 
 pub fn coalesce(descriptors: Vec<Value>) -> Result<Vec<Value>, BuildError> {
-    hashed(
+    check_hashable(
         &descriptors
             .iter()
             .map(|descriptor| &descriptor["value"])
@@ -635,11 +635,11 @@ impl Request<'_> {
 
     fn agents(&self) -> Result<Vec<Value>, BuildError> {
         if let Some((exception, message)) = &self.request.resolved_agent_error {
-            return Err(raised(exception, message.clone()));
+            return Err(python_build_error(exception, message.clone()));
         }
         let resolved = self.request.resolved_agent_id.clone();
         let invoked = self.attribute("invoked_agent_id").clone();
-        hashed(&[&resolved, &invoked])?;
+        check_hashable(&[&resolved, &invoked])?;
         let ids: Vec<Value> = if resolved == invoked {
             vec![resolved]
         } else {
@@ -669,7 +669,7 @@ impl Request<'_> {
         let session_limited =
             !policy.session_rpm_limit.is_null() || !policy.session_tpm_limit.is_null();
         if session_limited && let Some((exception, message)) = &self.request.session_error {
-            return Err(raised(exception, message.clone()));
+            return Err(python_build_error(exception, message.clone()));
         }
         if session_limited && let Some(session) = &self.request.session_id {
             descriptors.push(descriptor(
@@ -955,7 +955,7 @@ fn member(limits: &Value, name: &str) -> Result<Value, BuildError> {
     match limits {
         Value::Null => Ok(Value::Null),
         Value::Object(limits) => Ok(limits.get(name).cloned().unwrap_or(Value::Null)),
-        other => Err(raised(
+        other => Err(python_build_error(
             "AttributeError",
             format!("'{}' object has no attribute 'get'", value_type_name(other)),
         )),
@@ -969,7 +969,7 @@ fn rate_limit_member(descriptor: &Value, name: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn keyed(descriptor: &Value, keys: &[&str]) -> bool {
+fn is_keyed_by(descriptor: &Value, keys: &[&str]) -> bool {
     descriptor["key"]
         .as_str()
         .is_some_and(|key| keys.contains(&key))
@@ -996,7 +996,7 @@ pub fn socket_turn_tpm_windows(
                 .iter()
                 .filter(|window| !built_scopes.contains(&identity(window))),
         )
-        .filter(|descriptor| !keyed(descriptor, &uncounted))
+        .filter(|descriptor| !is_keyed_by(descriptor, &uncounted))
         .filter_map(|descriptor| {
             let tokens = rate_limit_member(descriptor, "tokens_per_unit");
             (!tokens.is_null()).then(|| {
@@ -1057,7 +1057,7 @@ pub fn batch_descriptors(descriptors: Vec<Value>, tpd_limits: &[TpdLimit]) -> Ve
     let keys: Vec<&str> = limited.iter().map(|&tpd| tpd.key.as_str()).collect();
     descriptors
         .into_iter()
-        .filter(|descriptor| !keyed(descriptor, &keys))
+        .filter(|descriptor| !is_keyed_by(descriptor, &keys))
         .chain(limited.into_iter().map(|tpd| {
             json!({
                 "key": format!("{}{}", tpd.key, crate::batch::TPD_SUFFIX),
@@ -1187,7 +1187,7 @@ impl Request<'_> {
                 .build()?
                 .descriptors
                 .into_iter()
-                .filter(|descriptor| keyed(descriptor, &FALLBACK_TARGET_KEYS))
+                .filter(|descriptor| is_keyed_by(descriptor, &FALLBACK_TARGET_KEYS))
                 .collect()),
             Selection::SocketTurn {
                 agent_windows,
