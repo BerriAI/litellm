@@ -34,21 +34,39 @@ local charge = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local limit = tonumber(ARGV[3])
 local now = tonumber(ARGV[4])
+local function charge_of(member)
+    return tonumber(string.match(member, '^(%d+):'))
+end
+local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+local total = redis.call('GET', KEYS[2])
 local current = 0
-for _, member in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
-    current = current + tonumber(string.match(member, '^(%d+):'))
+if total and redis.call('EXISTS', KEYS[1]) == 1 then
+    current = tonumber(total)
+    for _, member in ipairs(expired) do
+        current = current - charge_of(member)
+    end
+else
+    for _, member in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+        current = current + charge_of(member)
+    end
 end
 if current + charge > limit then
+    redis.call('SET', KEYS[2], current, 'EX', ttl)
     return {0, current}
 end
 redis.call('ZADD', KEYS[1], now + ttl, ARGV[5])
 redis.call('EXPIRE', KEYS[1], ttl)
+redis.call('SET', KEYS[2], current + charge, 'EX', ttl)
 return {1, current + charge}
 "#;
 
 const RELEASE_ENQUEUED_TOKENS: &str = r#"
-redis.call('ZREM', KEYS[1], ARGV[1])
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 and redis.call('EXISTS', KEYS[2]) == 1 then
+    if redis.call('DECRBY', KEYS[2], tonumber(string.match(ARGV[1], '^(%d+):'))) <= 0 then
+        redis.call('DEL', KEYS[2])
+    end
+end
 return 1
 "#;
 
@@ -105,7 +123,7 @@ impl RateLimits {
 
     pub fn enqueued_reserve_expiring(
         &self,
-        key: &str,
+        keys: [&str; 2],
         charge: i64,
         ttl_seconds: i64,
         limit: i64,
@@ -120,13 +138,13 @@ impl RateLimits {
             member.to_owned(),
         ];
         Some(pending(self.batch(Send::Now)?.add(
-            commands::eval::<Value>(&RESERVE_EXPIRING, &[key], args).map(enqueued_reply),
+            commands::eval::<Value>(&RESERVE_EXPIRING, &keys, args).map(enqueued_reply),
         )))
     }
 
-    pub fn enqueued_release(&self, key: &str, member: &str) -> Option<Pending<()>> {
+    pub fn enqueued_release(&self, keys: [&str; 2], member: &str) -> Option<Pending<()>> {
         Some(pending(self.batch(Send::Now)?.add(
-            commands::eval::<Value>(&RELEASE, &[key], vec![member.to_owned()]).map(ignore_reply),
+            commands::eval::<Value>(&RELEASE, &keys, vec![member.to_owned()]).map(ignore_reply),
         )))
     }
 

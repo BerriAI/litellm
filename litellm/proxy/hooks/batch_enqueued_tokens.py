@@ -81,21 +81,39 @@ local charge = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local limit = tonumber(ARGV[3])
 local now = tonumber(ARGV[4])
+local function charge_of(member)
+    return tonumber(string.match(member, '^(%d+):'))
+end
+local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+local total = redis.call('GET', KEYS[2])
 local current = 0
-for _, member in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
-    current = current + tonumber(string.match(member, '^(%d+):'))
+if total and redis.call('EXISTS', KEYS[1]) == 1 then
+    current = tonumber(total)
+    for _, member in ipairs(expired) do
+        current = current - charge_of(member)
+    end
+else
+    for _, member in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+        current = current + charge_of(member)
+    end
 end
 if current + charge > limit then
+    redis.call('SET', KEYS[2], current, 'EX', ttl)
     return {0, current}
 end
 redis.call('ZADD', KEYS[1], now + ttl, ARGV[5])
 redis.call('EXPIRE', KEYS[1], ttl)
+redis.call('SET', KEYS[2], current + charge, 'EX', ttl)
 return {1, current + charge}
 """
 
 RELEASE_ENQUEUED_TOKENS_SCRIPT: Final = """
-redis.call('ZREM', KEYS[1], ARGV[1])
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 and redis.call('EXISTS', KEYS[2]) == 1 then
+    if redis.call('DECRBY', KEYS[2], tonumber(string.match(ARGV[1], '^(%d+):'))) <= 0 then
+        redis.call('DEL', KEYS[2])
+    end
+end
 return 1
 """
 
@@ -604,19 +622,22 @@ def batch_response_view(response: object) -> _BatchResponseView | None:
 class BatchEnqueuedTokenStore:
     """Tracks enqueued batch tokens per scope, plus per-batch reservation records for refunds.
 
-    Allowances and records live in Redis when Redis is configured, through
-    single-key Lua scripts issued one scope at a time (Redis Cluster safe: no
-    cross-slot commands), with an over-limit or failing scope rolling back the
-    scopes reserved before it; otherwise a single-process in-memory fallback
-    guarded by one asyncio lock is used. Reservations remember which backend
-    granted them, and in-memory grants also remember the granting worker, so a
-    refund never debits allowances the grant did not charge.
+    Allowances and records live in Redis when Redis is configured, through Lua
+    scripts issued one scope at a time whose keys share one hash slot (Redis
+    Cluster safe: no cross-slot commands), with an over-limit or failing scope
+    rolling back the scopes reserved before it; otherwise a single-process
+    in-memory fallback guarded by one asyncio lock is used. Reservations
+    remember which backend granted them, and in-memory grants also remember the
+    granting worker, so a refund never debits allowances the grant did not
+    charge.
 
     Each reservation on a model pool or a team allocation expires on its own
     ``BATCH_ENQUEUED_TOKEN_TTL_SECONDS`` after it was made, however many later
     batches reserve on that scope, so a crash between submission and the
     terminal-state refund can never leak those tokens forever, and refunding a
-    reservation twice releases only its own tokens. Key, team and project
+    reservation twice releases only its own tokens. A running total beside each
+    scope's reservations keeps a reserve from reading every open reservation,
+    and is rebuilt from them when Redis evicts it. Key, team and project
     allowances keep one counter per scope, shared with pods that predate
     per-reservation expiry, which expires that long after its latest reserve, so
     tokens a missed refund leaves there come back once the scope goes that long
@@ -660,7 +681,11 @@ class BatchEnqueuedTokenStore:
 
     @staticmethod
     def _reservations_key(scope: BatchEnqueuedTokenScope) -> str:
-        return f"batch_enqueued_reservations:{scope.key}:{scope.value}"
+        return f"batch_enqueued_reservations:{{{scope.key}:{scope.value}}}"
+
+    @staticmethod
+    def _reserved_tokens_key(scope: BatchEnqueuedTokenScope) -> str:
+        return f"batch_enqueued_reserved_tokens:{{{scope.key}:{scope.value}}}"
 
     @staticmethod
     def _record_key(batch_id: str) -> str:
@@ -714,7 +739,7 @@ class BatchEnqueuedTokenStore:
         try:
             raw_result: Final = await (
                 scripts.reserve_expiring(
-                    (self._reservations_key(scope),),
+                    (self._reservations_key(scope), self._reserved_tokens_key(scope)),
                     (
                         charge,
                         BATCH_ENQUEUED_TOKEN_TTL_SECONDS,
@@ -756,7 +781,7 @@ class BatchEnqueuedTokenStore:
         for scope in scopes:
             await (
                 scripts.release(
-                    (self._reservations_key(scope),),
+                    (self._reservations_key(scope), self._reserved_tokens_key(scope)),
                     (_reservation_member(scope, reservation.tokens, reservation.reservation_id),),
                 )
                 if _expires_one_by_one(scope)

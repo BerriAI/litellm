@@ -160,7 +160,17 @@ fn counter_key(scope: &EnqueuedScope) -> String {
 }
 
 fn reservations_key(scope: &EnqueuedScope) -> String {
-    format!("batch_enqueued_reservations:{}:{}", scope.key, scope.value)
+    format!(
+        "batch_enqueued_reservations:{{{}:{}}}",
+        scope.key, scope.value
+    )
+}
+
+fn reserved_tokens_key(scope: &EnqueuedScope) -> String {
+    format!(
+        "batch_enqueued_reserved_tokens:{{{}:{}}}",
+        scope.key, scope.value
+    )
 }
 
 fn record_key(batch_id: &str) -> String {
@@ -266,7 +276,7 @@ impl EnqueuedTokens {
     ) -> Option<Pending<EnqueuedReply>> {
         if scope.expires_one_by_one() {
             return self.store.enqueued_reserve_expiring(
-                &reservations_key(scope),
+                [&reservations_key(scope), &reserved_tokens_key(scope)],
                 scope.charge(pending.tokens),
                 ENQUEUED_TTL_SECONDS,
                 scope.limit,
@@ -298,7 +308,7 @@ impl EnqueuedTokens {
         for scope in scopes {
             let released = if scope.expires_one_by_one() {
                 self.store.enqueued_release(
-                    &reservations_key(scope),
+                    [&reservations_key(scope), &reserved_tokens_key(scope)],
                     &scope.member(reservation.tokens, &reservation.reservation_id),
                 )
             } else {

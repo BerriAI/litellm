@@ -1659,6 +1659,53 @@ async def test_refunding_a_pool_reservation_twice_leaves_another_live_reservatio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("model", "team_model"))
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_refunding_a_pool_reservation_after_it_expired_frees_nothing_a_live_one_holds(
+    engine: Literal["python", "rust"], key: Literal["model", "team_model"], backend: int | None
+) -> None:
+    clock: Final = _clock(backend)
+    store: Final = _enqueued_store(_side(clock, port=backend), clock, engine)
+    scope: Final = BatchEnqueuedTokenScope(key=key, value="team-1:gpt-5.5", limit=2000)
+
+    expired: Final = await store.reserve(1224, (scope,))
+    assert isinstance(expired, BatchEnqueuedTokenReservation)
+    clock.advance(BATCH_ENQUEUED_TOKEN_TTL_SECONDS - 1)
+    assert isinstance(await store.reserve(300, (scope,)), BatchEnqueuedTokenReservation)
+    clock.advance(2)
+    assert await store.reserve(1701, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=300)
+    assert isinstance(await store.reserve(1500, (scope,)), BatchEnqueuedTokenReservation)
+    await store.refund(expired)
+
+    assert await store.reserve(201, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1800)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_a_pool_keeps_counting_its_open_reservations_when_redis_evicts_its_running_total(
+    engine: Literal["python", "rust"],
+) -> None:
+    if shutil.which("redis-server") is None:
+        _GOLDEN.skip_case()
+        pytest.skip("redis-server is not installed")
+    with _redis_server() as port:
+        clock: Final = _clock(port)
+        side: Final = _side(clock, port=port)
+        store: Final = _enqueued_store(side, clock, engine)
+        scope: Final = BatchEnqueuedTokenScope(key="model", value="gpt-5.5", limit=2000)
+        remote: Final = side.remote
+        assert remote is not None
+
+        assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+        totals: Final = list(remote.scan_iter("batch_enqueued_reserved_tokens:*"))
+        assert len(totals) == 1
+        remote.delete(*totals)
+
+        assert await store.reserve(1000, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1224)
+        assert isinstance(await store.reserve(776, (scope,)), BatchEnqueuedTokenReservation)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("key", ("api_key", "team"))
 @pytest.mark.parametrize("engine", ("python", "rust"))
 async def test_key_and_team_reservations_keep_the_one_counter_older_pods_charge_and_refund(
