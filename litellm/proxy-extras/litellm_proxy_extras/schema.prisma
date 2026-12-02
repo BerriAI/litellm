@@ -414,6 +414,7 @@ model LiteLLM_TeamTable {
     litellm_model_table LiteLLM_ModelTable? @relation(fields: [model_id], references: [id])
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
     projects LiteLLM_ProjectTable[]
+    ai_tool_spend LiteLLM_TeamAIToolSpend[]
 
     @@index([organization_id])
     @@index([team_alias])
@@ -1017,7 +1018,34 @@ model LiteLLM_TeamMembership {
   total_spend Float @default(0.0)
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
+  ai_tool_spend LiteLLM_TeamMemberAIToolSpend[]
   @@id([user_id, team_id])
+}
+
+model LiteLLM_TeamAIToolSpend {
+  team_id    String
+  tool_id    String
+  spend      Float @default(0)
+  max_budget Float?
+  default_member_max_budget Float?
+  budget_duration String?
+  window_spend Float @default(0)
+  window_end DateTime?
+  team       LiteLLM_TeamTable @relation(fields: [team_id], references: [team_id], onDelete: Cascade)
+  @@id([team_id, tool_id])
+}
+
+model LiteLLM_TeamMemberAIToolSpend {
+  team_id    String
+  user_id    String
+  tool_id    String
+  spend      Float @default(0)
+  max_budget Float?
+  budget_duration String?
+  window_spend Float @default(0)
+  window_end DateTime?
+  membership LiteLLM_TeamMembership @relation(fields: [user_id, team_id], references: [user_id, team_id], onDelete: Cascade)
+  @@id([team_id, user_id, tool_id])
 }
 
 model LiteLLM_OrganizationMembership {
@@ -1111,6 +1139,16 @@ model LiteLLM_DailyUserSpend {
   @@index([model])
   @@index([mcp_namespaced_tool_name])
   @@index([endpoint])
+}
+
+model LiteLLM_ProviderDailyBilledSpend {
+  provider     String
+  date         String
+  billed_spend Float
+  scope        String
+  fetched_at   DateTime @default(now())
+
+  @@id([provider, date])
 }
 
 // Key-free daily rollup of LiteLLM_DailyUserSpend, read by the global usage view
