@@ -489,6 +489,7 @@ where
                     client_id: client.client_id.clone(),
                     redirect_uris: redirect_uris.clone(),
                     expires_at: client.secret_expires_at,
+                    token_endpoint_auth_method: client.token_endpoint_auth_method.clone(),
                     client_secret: client
                         .client_secret
                         .clone()

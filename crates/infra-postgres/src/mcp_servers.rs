@@ -408,21 +408,27 @@ async fn link_oauth_client(
 ) -> Result<(), ServerRepoError> {
     let client_row = to_uuid(ulid::Ulid::new());
     let expires_micros = client.expires_at.map(|at| at.as_microsecond());
+    let auth_method = client
+        .auth_method
+        .registered_name()
+        .ok_or_else(|| db("a registered client cannot authenticate with a key"))?;
     let credential = match &client.credential {
         Some(promoted) => Some(to_uuid(store_client_credential(tx, promoted).await?.ulid())),
         None => None,
     };
     sqlx::query!(
         "INSERT INTO mcp_oauth_clients
-           (id, server_id, issuer, client_id, credential_id, redirect_uris, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::bigint::double precision / 1000000.0))",
+           (id, server_id, issuer, client_id, credential_id, redirect_uris, expires_at,
+            token_endpoint_auth_method)
+         VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::bigint::double precision / 1000000.0), $8)",
         client_row,
         to_uuid(server.ulid()),
         client.issuer,
         client.client_id,
         credential,
         &client.redirect_uris,
-        expires_micros
+        expires_micros,
+        auth_method
     )
     .execute(&mut *tx)
     .await

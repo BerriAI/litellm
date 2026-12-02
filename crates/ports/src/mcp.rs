@@ -1550,6 +1550,8 @@ pub struct UpstreamOAuthClient {
     pub client_id: String,
     pub credential_id: Option<litellm_domain::ids::CredentialId>,
     pub redirect_uris: Vec<String>,
+    /// How the client authenticates at the token endpoint, as registered.
+    pub auth_method: litellm_domain::mcp::auth::ClientAuthMethod,
 }
 
 /// Reads the registered upstream OAuth client of a server.

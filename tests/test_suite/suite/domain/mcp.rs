@@ -1713,3 +1713,18 @@ fn the_client_id_is_optional_in_the_stored_parameters_and_never_written_when_abs
     let round = UpstreamAuth::from_json(&serde_json::to_value(&with_id).unwrap()).unwrap();
     assert_eq!(round, with_id);
 }
+
+#[test]
+fn a_registered_client_can_only_have_the_three_rfc_7591_secret_methods() {
+    for method in [
+        ClientAuthMethod::None,
+        ClientAuthMethod::ClientSecretBasic,
+        ClientAuthMethod::ClientSecretPost,
+    ] {
+        let name = method.registered_name().unwrap();
+        assert_eq!(ClientAuthMethod::registered(name), Some(method));
+    }
+    assert_eq!(ClientAuthMethod::PrivateKeyJwt.registered_name(), None);
+    assert_eq!(ClientAuthMethod::registered("private_key_jwt"), None);
+    assert_eq!(ClientAuthMethod::registered(""), None);
+}
