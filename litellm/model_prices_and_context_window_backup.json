@@ -18065,6 +18065,7 @@
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_per_turn_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_thinking_cache_preservation": true,
@@ -56610,6 +56611,7 @@
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_per_turn_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -56650,6 +56652,7 @@
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_per_turn_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -69579,6 +69582,15 @@
                 "description": "Claude at version 4.5 or higher, with the same id shapes and version boundaries as claude-tool-search. On 2026-11-05 Bedrock InvokeModel answered 200 with the per-turn-control-2026-07-01 beta on every Claude 4.5 and newer model a QA account reached across 13 regions, and 400 invalid beta flag on Claude 3 Haiku in ca-central-1. The jp., au. and in. profiles answered 200 too, AWS lists no apac. profile for Claude 4.5 or newer, and GovCloud was not tested. Claude 3.5, 3.7, Sonnet 4, Opus 4 and Opus 4.1 were unreachable, so they keep the beta dropped as before. The flag means Bedrock accepts the beta name on the model, as supports_tool_search does for the tool search beta, and Bedrock Invoke forwards the beta only where it is set. It does not promise per-turn output_config works, since on 2026-11-05 Opus 4.8, Opus 5, Sonnet 5 and Fable 5 rejected it with or without the beta. A deployment turns the forward off with model_info supports_per_turn_control false.",
                 "model_info": {
                     "supports_per_turn_control": true
+                }
+            },
+            {
+                "name": "claude-per-turn-effort",
+                "pattern": "claude-[a-z]+-(?:5[-._](?:[1-9]|[1-9]\\d)(?!\\d)|[6-9](?!\\d)(?:[-._]\\d{1,2}(?!\\d))?)",
+                "fill_missing_for_providers": ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "vertex_ai-anthropic_models"],
+                "description": "Claude at version 5.1 or higher, in any id shape that contains claude-<family>-<major>-<minor>. The flag means the model accepts output_config on a message inside messages, which is how Claude Code sets effort per turn. On 2026-12-02 Haiku 5.5, Sonnet 5.5, Opus 5.5, Fable 5.1 and Fable 5.2 answered 200 to such a message with the per-turn-control-2026-07-01 and mid-conversation-output-config-2026-07-01 betas on the Anthropic API, Bedrock InvokeModel (us-east-1) and Azure AI Foundry, and the three 5.5 models did on Vertex AI. Haiku 4.5, Opus 4.5 through 4.8, Sonnet 4.6, Sonnet 5 and Fable 5 answered 400 on every provider that served them. Opus 5 answered 200 on the Anthropic API and Vertex AI and 400 on Bedrock, so it is flagged on its own Anthropic and Vertex rows instead of here. A model without the flag has output_config removed from its messages when drop_params is on. A deployment overrides the flag with model_info supports_per_turn_effort.",
+                "model_info": {
+                    "supports_per_turn_effort": true
                 }
             },
             {
