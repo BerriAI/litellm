@@ -384,6 +384,7 @@ impl BootstrapConfig {
                 "must be at least 1",
             ));
         }
+        self.cache.check()?;
         self.request_log.check()?;
         self.license.check()?;
         self.uploads.body_limits()?;
@@ -2523,13 +2524,18 @@ fn de_results_retention_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::
 
 const MAX_OUTPUT_CHARS_PER_TOKEN: u64 = 4096;
 
-/// `[cache]` (plan Task 26): the in-process L1 and the bound on a lookup.
+/// `[cache]` (plan Task 26, Tasks 36 and 37): the in-process L1, the bound on a lookup, and the
+/// optional semantic layer and object store L2.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct CacheSection {
     pub(crate) l1_capacity_bytes: NonZeroU64,
     #[serde(deserialize_with = "de_duration")]
     pub(crate) lookup_timeout: Duration,
+    /// Absent: no semantic layer.
+    pub(crate) semantic: Option<CacheSemanticSection>,
+    /// Absent: Redis is the L2.
+    pub(crate) object: Option<CacheObjectSection>,
 }
 
 impl Default for CacheSection {
@@ -2537,6 +2543,287 @@ impl Default for CacheSection {
         CacheSection {
             l1_capacity_bytes: NonZeroU64::new(268_435_456).unwrap_or(NonZeroU64::MIN),
             lookup_timeout: Duration::from_millis(200),
+            semantic: None,
+            object: None,
+        }
+    }
+}
+
+impl CacheSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        if let Some(semantic) = &self.semantic {
+            semantic.check()?;
+        }
+        if let Some(object) = &self.object {
+            object.check()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SemanticBackendKind {
+    Redis,
+    Qdrant,
+}
+
+/// `[cache.semantic]` (plan Task 36): which backend holds the vectors and the bounds of the layer.
+/// The similarity threshold is per model group (`cache_policy.semantic`), never here.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheSemanticSection {
+    pub(crate) backend: SemanticBackendKind,
+    #[serde(default = "default_semantic_entries")]
+    pub(crate) max_entries_per_namespace: NonZeroUsize,
+    #[serde(default = "default_semantic_query_bytes")]
+    pub(crate) max_query_bytes: NonZeroUsize,
+    #[serde(default = "default_semantic_payload_bytes")]
+    pub(crate) max_payload_bytes: NonZeroUsize,
+    #[serde(default = "default_semantic_candidates")]
+    pub(crate) candidates: NonZeroUsize,
+    #[serde(
+        default = "default_semantic_embed_timeout",
+        deserialize_with = "de_duration"
+    )]
+    pub(crate) embed_timeout: Duration,
+    /// Required with `backend = "qdrant"`, refused otherwise.
+    pub(crate) qdrant: Option<CacheQdrantSection>,
+}
+
+fn nz(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).unwrap_or(NonZeroUsize::MIN)
+}
+
+fn default_semantic_entries() -> NonZeroUsize {
+    nz(1000)
+}
+
+fn default_semantic_query_bytes() -> NonZeroUsize {
+    nz(8192)
+}
+
+/// Three entries of this size stay under the 1 MiB answer limit of the destination egress.
+fn default_semantic_payload_bytes() -> NonZeroUsize {
+    nz(196_608)
+}
+
+fn default_semantic_candidates() -> NonZeroUsize {
+    nz(3)
+}
+
+fn default_semantic_embed_timeout() -> Duration {
+    Duration::from_secs(3)
+}
+
+/// `[cache.semantic.qdrant]`: the server (an origin, no path), the collection and the API key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheQdrantSection {
+    #[serde(deserialize_with = "de_url")]
+    pub(crate) url: Url,
+    pub(crate) collection: String,
+    #[serde(default, deserialize_with = "de_opt_secret_ref")]
+    pub(crate) api_key: Option<SecretRef>,
+}
+
+/// An origin without credentials, path, query or fragment.
+fn check_origin(key: &str, url: &Url) -> Result<(), ConfigError> {
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(invalid(key, "must be an http or https URL with a host"));
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid(
+            key,
+            "must name a server only: no credentials, path, query or fragment",
+        ));
+    }
+    Ok(())
+}
+
+fn is_name(text: &str, min: usize, max: usize, allowed: impl Fn(char) -> bool) -> bool {
+    (min..=max).contains(&text.len()) && text.chars().all(allowed)
+}
+
+impl CacheSemanticSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.embed_timeout.is_zero() {
+            return Err(invalid("cache.semantic.embed_timeout", "must not be zero"));
+        }
+        match (self.backend, &self.qdrant) {
+            (SemanticBackendKind::Qdrant, Some(qdrant)) => {
+                check_origin("cache.semantic.qdrant.url", &qdrant.url)?;
+                let name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+                if !is_name(&qdrant.collection, 1, 64, name) {
+                    return Err(invalid(
+                        "cache.semantic.qdrant.collection",
+                        "must be 1 to 64 letters, digits, `_` or `-`",
+                    ));
+                }
+                Ok(())
+            }
+            (SemanticBackendKind::Qdrant, None) => Err(invalid(
+                "cache.semantic.qdrant",
+                "is required with backend = \"qdrant\"",
+            )),
+            (SemanticBackendKind::Redis, Some(_)) => Err(invalid(
+                "cache.semantic.qdrant",
+                "is only valid with backend = \"qdrant\"",
+            )),
+            (SemanticBackendKind::Redis, None) => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ObjectBackendKind {
+    S3,
+    Gcs,
+    AzureBlob,
+}
+
+/// `[cache.object]` (plan Task 37): an object store as the L2 in place of Redis. Bucket, host and
+/// credentials live here and nowhere else: no request or tenant value reaches them. Credentials
+/// are `secret://` references; with none given the host's cloud credential chain is used.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CacheObjectSection {
+    pub(crate) backend: ObjectBackendKind,
+    /// The storage endpoint: an origin, no path.
+    #[serde(deserialize_with = "de_url")]
+    pub(crate) endpoint: Url,
+    /// The bucket (s3, gcs) or the container (azure_blob).
+    pub(crate) bucket: String,
+    /// s3 only: the region requests are signed for.
+    pub(crate) region: Option<String>,
+    /// The largest payload stored; at most the 1 MiB answer limit of the destination egress.
+    #[serde(default = "default_object_bytes")]
+    pub(crate) max_object_bytes: NonZeroUsize,
+    #[serde(default, deserialize_with = "de_opt_secret_ref")]
+    pub(crate) access_key_id: Option<SecretRef>,
+    #[serde(default, deserialize_with = "de_opt_secret_ref")]
+    pub(crate) secret_access_key: Option<SecretRef>,
+    #[serde(default, deserialize_with = "de_opt_secret_ref")]
+    pub(crate) session_token: Option<SecretRef>,
+    #[serde(default, deserialize_with = "de_opt_secret_ref")]
+    pub(crate) service_account_json: Option<SecretRef>,
+    pub(crate) tenant_id: Option<String>,
+    pub(crate) client_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_secret_ref")]
+    pub(crate) client_secret: Option<SecretRef>,
+}
+
+fn default_object_bytes() -> NonZeroUsize {
+    nz(1_048_576)
+}
+
+impl CacheObjectSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        check_origin("cache.object.endpoint", &self.endpoint)?;
+        let name = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.';
+        if !is_name(&self.bucket, 3, 63, name) {
+            return Err(invalid(
+                "cache.object.bucket",
+                "must be 3 to 63 lowercase letters, digits, `-` or `.`",
+            ));
+        }
+        if self.max_object_bytes.get() > litellm_infra_integrations_core::RESPONSE_LIMIT {
+            return Err(invalid(
+                "cache.object.max_object_bytes",
+                "must not exceed the 1 MiB answer limit of the destination egress",
+            ));
+        }
+        let s3_keys = [&self.access_key_id, &self.secret_access_key];
+        let azure_fields = [
+            self.tenant_id.is_some(),
+            self.client_id.is_some(),
+            self.client_secret.is_some(),
+        ];
+        let foreign = |present: bool, key: &str, backend: &str| {
+            if present {
+                Err(invalid(
+                    key,
+                    format!("is not valid with backend = \"{backend}\""),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        match self.backend {
+            ObjectBackendKind::S3 => {
+                match self.region.as_deref() {
+                    Some(region) if litellm_infra_cloud_auth::aws::is_valid_region(region) => {}
+                    _ => {
+                        return Err(invalid(
+                            "cache.object.region",
+                            "is required with backend = \"s3\" and must be a region name",
+                        ));
+                    }
+                }
+                if s3_keys.iter().any(|key| key.is_some())
+                    != s3_keys.iter().all(|key| key.is_some())
+                {
+                    return Err(invalid(
+                        "cache.object.access_key_id",
+                        "and secret_access_key are given together or not at all",
+                    ));
+                }
+                if self.session_token.is_some() && self.access_key_id.is_none() {
+                    return Err(invalid(
+                        "cache.object.session_token",
+                        "needs access_key_id and secret_access_key",
+                    ));
+                }
+                foreign(
+                    self.service_account_json.is_some(),
+                    "cache.object.service_account_json",
+                    "s3",
+                )?;
+                foreign(
+                    azure_fields.iter().any(|set| *set),
+                    "cache.object.tenant_id",
+                    "s3",
+                )
+            }
+            ObjectBackendKind::Gcs => {
+                foreign(self.region.is_some(), "cache.object.region", "gcs")?;
+                foreign(
+                    self.access_key_id.is_some()
+                        || self.secret_access_key.is_some()
+                        || self.session_token.is_some(),
+                    "cache.object.access_key_id",
+                    "gcs",
+                )?;
+                foreign(
+                    azure_fields.iter().any(|set| *set),
+                    "cache.object.tenant_id",
+                    "gcs",
+                )
+            }
+            ObjectBackendKind::AzureBlob => {
+                foreign(self.region.is_some(), "cache.object.region", "azure_blob")?;
+                foreign(
+                    self.access_key_id.is_some()
+                        || self.secret_access_key.is_some()
+                        || self.session_token.is_some()
+                        || self.service_account_json.is_some(),
+                    "cache.object.access_key_id",
+                    "azure_blob",
+                )?;
+                if azure_fields.iter().any(|set| *set) != azure_fields.iter().all(|set| *set) {
+                    return Err(invalid(
+                        "cache.object.tenant_id",
+                        "tenant_id, client_id and client_secret are given together or not at all",
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 }

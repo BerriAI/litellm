@@ -994,6 +994,7 @@ impl Rig {
                 slot: Arc::clone(&cache_slot),
                 reuse: Arc::clone(&cache_reuse),
             }),
+            semantic: Arc::new(litellm_app::cache::semantic::NoSemantic),
             plugins: Arc::from(plugins),
             guardrails: Arc::clone(&guardrails) as Arc<dyn GuardrailBinder>,
             prompts: Arc::new(RepoPromptExpander::new(

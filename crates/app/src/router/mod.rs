@@ -553,6 +553,25 @@ pub fn group_cache_ttl(
         .and_then(|view| view.row.settings.as_ref()?.cache.ttl())
 }
 
+/// The semantic cache policy of `group` for `p`; `None` when `p` may not use the group, its
+/// settings are unavailable, or the group has no semantic layer (§8.5).
+pub fn group_semantic_policy(
+    snapshot: &Snapshot,
+    p: &Principal,
+    group: ModelGroupId,
+) -> Option<litellm_domain::cache::SemanticPolicy> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .and_then(|view| view.row.settings.as_ref()?.cache.semantic())
+}
+
+/// The name of `group` when `p` may use it: what a request names to reach the group.
+pub fn group_name(snapshot: &Snapshot, p: &Principal, group: ModelGroupId) -> Option<String> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .map(|view| view.row.name.clone())
+}
+
 /// Where a cached result came from: the groups its path needed, the group that served it and
 /// the deployment that produced it.
 #[derive(Debug, Clone, Copy)]

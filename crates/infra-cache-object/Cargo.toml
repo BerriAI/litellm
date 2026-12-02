@@ -1,0 +1,23 @@
+[package]
+name = "litellm-infra-cache-object"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-util.workspace = true
+litellm-infra-cloud-auth.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+url.workspace = true

@@ -269,11 +269,22 @@ pub struct RoutingPolicyReply {
     pub version: u64,
 }
 
-/// The cache settings of a model group: whether it caches and for how long.
+/// The cache settings of a model group: whether it caches and for how long, and the optional
+/// semantic layer (a group without one never uses it).
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct CachePolicyBody {
     pub enabled: bool,
     pub ttl_s: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<SemanticPolicyBody>,
+}
+
+/// The semantic cache layer of a model group: the similarity a question must reach, in
+/// thousandths (1 to 1000), and the id of the embedding model group it is embedded with.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct SemanticPolicyBody {
+    pub threshold_milli: u16,
+    pub embedding_group: String,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]

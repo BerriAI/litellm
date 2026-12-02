@@ -123,7 +123,7 @@ use litellm_infra_providers_google::GoogleNativeDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
-    KeySpace, RedisCache, RedisClient, RedisEventWake, RedisHealthStore, RedisLimiter, RedisMode,
+    KeySpace, RedisClient, RedisEventWake, RedisHealthStore, RedisLimiter, RedisMode,
     RedisOauthTokens, RedisSessionSummaries, RedisStatus,
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
@@ -846,6 +846,14 @@ async fn start(
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
+            let cache_backends = p9_wiring::cache_backends(p9_wiring::CacheParts {
+                cfg,
+                http: &boot.http,
+                resolver: &secrets.resolver,
+                redis: &redis,
+                keys: &keys,
+            })
+            .await?;
             let mut inference = inference(InferenceParts {
                 boot: &boot,
                 pools: &pools,
@@ -873,6 +881,7 @@ async fn start(
                 request_log: request_log.clone(),
                 identity: &identity,
                 credential_service: &credential_service,
+                cache_backends,
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -1135,6 +1144,7 @@ struct InferenceParts<'a> {
     request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
     identity: &'a Identity,
     credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    cache_backends: p9_wiring::CacheBackends,
 }
 
 /// The sealer of team data keys over the PostgreSQL key store.
@@ -1386,6 +1396,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         request_log,
         identity,
         credential_service,
+        cache_backends,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1439,7 +1450,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let cache = BoundedCache::new(
         ResponseCache::new(
             Arc::new(MemoryCache::new(cfg.cache.l1_capacity_bytes.get())),
-            Arc::new(RedisCache::new(redis.clone(), keys.clone())),
+            Arc::new(cache_backends.l2),
             Arc::clone(&team_sealer),
             snapshot.clone(),
             Arc::clone(&clock),
@@ -1453,6 +1464,25 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ),
         cfg.cache.lookup_timeout,
     );
+    let semantic: Arc<dyn litellm_app::cache::semantic::SemanticLayer> = match cache_backends
+        .semantic
+    {
+        Some((store, semantic_cfg)) => Arc::new(litellm_app::cache::semantic::SemanticCache::new(
+            store,
+            Arc::clone(&team_sealer),
+            snapshot.clone(),
+            Arc::clone(&clock),
+            Arc::new(SnapshotRetention::new(
+                snapshot.clone(),
+                RetentionDefaults {
+                    request_log_days: cfg.retention.request_log_days,
+                    body_days: cfg.retention.body_days,
+                },
+            )),
+            semantic_cfg,
+        )),
+        None => Arc::new(litellm_app::cache::semantic::NoSemantic),
+    };
     let gate: Arc<dyn RuntimeGate> = Arc::new(gate);
     let admission = AdmissionService::new(
         AdmissionParts {
@@ -1550,6 +1580,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         admission,
         router,
         cache: Arc::new(cache),
+        semantic,
         plugins: Arc::from(Vec::new()),
         guardrails: p8.guardrails(),
         prompts: p9_wiring::prompt_expander(pools, gate, cfg.prompts.engine_limits()),
