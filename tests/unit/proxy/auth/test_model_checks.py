@@ -2129,7 +2129,7 @@ def test_wildcard_over_an_org_the_catalog_lacks_lists_no_catalog_id(provider: st
     assert listed_under_unknown_org == []
 
 
-@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini", "fireworks_ai", "deepseek"])
+@pytest.mark.parametrize("provider", ["anthropic", "gemini", "fireworks_ai", "deepseek"])
 def test_wildcard_over_a_namespace_behind_a_custom_api_base_lists_the_bare_wildcard_ids(provider: str) -> None:
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
     from litellm.types.router import LiteLLM_Params
@@ -2152,8 +2152,6 @@ def test_wildcard_over_a_namespace_behind_a_custom_api_base_lists_the_bare_wildc
 @pytest.mark.parametrize(
     ("provider", "env_var"),
     [
-        ("openai", "OPENAI_BASE_URL"),
-        ("openai", "OPENAI_API_BASE"),
         ("anthropic", "ANTHROPIC_BASE_URL"),
         ("fireworks_ai", "FIREWORKS_API_BASE"),
         ("deepseek", "DEEPSEEK_API_BASE"),
@@ -2194,22 +2192,41 @@ def test_wildcard_over_a_namespace_behind_a_gateway_set_in_the_env_lists_the_bar
     assert sorted(behind_a_gateway) == sorted(bare_listing)
 
 
-def test_wildcard_over_a_namespace_behind_the_global_api_base_lists_the_bare_wildcard_ids(
+_OPENAI_GATEWAY: Final = "https://gateway.example.test/v1"
+
+
+@pytest.mark.parametrize(
+    ("deployment_api_base", "env_var", "global_api_base"),
+    [
+        pytest.param(_OPENAI_GATEWAY, None, None, id="deployment-api-base"),
+        pytest.param(None, "OPENAI_BASE_URL", None, id="OPENAI_BASE_URL"),
+        pytest.param(None, "OPENAI_API_BASE", None, id="OPENAI_API_BASE"),
+        pytest.param(None, None, _OPENAI_GATEWAY, id="litellm-api-base"),
+    ],
+)
+def test_openai_wildcard_over_a_namespace_behind_a_gateway_lists_no_openai_catalog_id(
+    deployment_api_base: str | None,
+    env_var: str | None,
+    global_api_base: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import litellm
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
     from litellm.types.router import LiteLLM_Params
 
-    with _registered_chat_models({"openai/global-gateway-namespace-model-g": "openai"}):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    with _registered_chat_models({"openai/gateway-namespace-model-g": "openai"}):
         bare_listing: Final = get_known_models_from_wildcard("openai/*", LiteLLM_Params(model="openai/*"))
-        monkeypatch.setattr(litellm, "api_base", "https://gateway.example.test/v1")
+        if env_var is not None:
+            monkeypatch.setenv(env_var, _OPENAI_GATEWAY)
+        monkeypatch.setattr(litellm, "api_base", global_api_base)
         behind_a_gateway: Final = get_known_models_from_wildcard(
-            "openai/*", LiteLLM_Params(model="openai/global-gateway-namespace/*")
+            "openai/*", LiteLLM_Params(model="openai/gateway-namespace/*", api_base=deployment_api_base)
         )
 
-    assert "openai/global-gateway-namespace-model-g" in bare_listing
-    assert sorted(behind_a_gateway) == sorted(bare_listing)
+    assert "openai/gateway-namespace-model-g" in bare_listing
+    assert behind_a_gateway == []
 
 
 @pytest.mark.parametrize("provider", ["together_ai", "azure_ai", "watsonx"])
