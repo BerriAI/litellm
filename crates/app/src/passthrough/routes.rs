@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use litellm_domain::ids::OrgId;
-use litellm_domain::passthrough::provider::{handler_of_prefix, route_of};
+use litellm_domain::passthrough::provider::{exact_path, handler_of_prefix, route_of};
 use litellm_domain::passthrough::route::{
     HttpMethod, PassthroughRoute, Resolution, RouteWarning, builtin_winner, resolve, warnings,
     with_registry,
@@ -140,7 +140,9 @@ impl RouteTable {
         if winner.include_subpath {
             handler_of_prefix(&winner.path)
         } else {
-            route_of(&winner.path).map(|(handler, _)| handler)
+            route_of(&winner.path)
+                .filter(|(handler, _)| exact_path(*handler).is_some())
+                .map(|(handler, _)| handler)
         }
     }
 
