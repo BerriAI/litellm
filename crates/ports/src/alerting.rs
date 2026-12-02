@@ -334,6 +334,16 @@ pub struct SpendRank {
     pub cost: rust_decimal::Decimal,
 }
 
+/// One deployment's requests of a UTC day from `request_rollups`: what `daily_reports` ranks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentDay {
+    pub deployment: litellm_domain::ids::DeploymentId,
+    pub requests: u64,
+    pub errors: u64,
+    pub duration_ms_sum: u64,
+    pub output_tokens: u64,
+}
+
 /// Requests that left their requested model group, per requested and served group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackStat {
@@ -375,6 +385,12 @@ pub trait SpendAlertSource: Send + Sync {
         &self,
         day: jiff::civil::Date,
     ) -> BoxFuture<'_, Result<Vec<FallbackStat>, RepoError>>;
+
+    /// The per-deployment totals of `day` from `request_rollups`; only deployments with requests.
+    fn deployment_days(
+        &self,
+        day: jiff::civil::Date,
+    ) -> BoxFuture<'_, Result<Vec<DeploymentDay>, RepoError>>;
 
     fn price_missing_since(&self, since: Timestamp) -> BoxFuture<'_, Result<u64, RepoError>>;
 
