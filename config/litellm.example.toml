@@ -602,6 +602,18 @@ default_timeout = "10s"
 # pdf_worker_memory_mib = 1024
 # pdf_worker_cpu_seconds = 30
 
+[compression]
+# The `compression_interception` plugin (not mounted by the server yet: true is refused).
+# enabled = false
+# Input tokens above which a /v1/messages request is compressed.
+# trigger_tokens = 200000
+# Tokens to keep; seven tenths of the trigger when unset.
+# target_tokens = 140000
+# How long the sealed originals are kept at most.
+# originals_ttl = "15m"
+# How many times the model may ask for dropped content within one request.
+# max_reruns = 5
+
 [prompts]
 # The bounds of one prompt template render. A render that needs more instructions (1000 to
 # 10000000) or writes more bytes (1024 to 16 MiB) than these is refused.

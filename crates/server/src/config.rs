@@ -253,6 +253,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) harness: HarnessSection,
     #[serde(default)]
+    pub(crate) compression: CompressionSection,
+    #[serde(default)]
     pub(crate) sandbox_client: SandboxClientSection,
     #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
@@ -391,6 +393,7 @@ impl BootstrapConfig {
         self.prompts.check()?;
         self.a2a.check()?;
         self.harness.check(self.server.public_base_url())?;
+        self.compression.check()?;
         self.sandbox_client.check()?;
         self.mcp.check()?;
         self.oauth.check()?;
@@ -3078,6 +3081,55 @@ fn within<T: PartialOrd + fmt::Display + Copy>(
         ));
     }
     Ok(())
+}
+
+/// `[compression]` (design §8.23.10): the `compression_interception` plugin. The plugin needs the
+/// pipeline's rerun path, which the server does not mount yet, so `enabled = true` is refused at
+/// startup instead of being ignored.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct CompressionSection {
+    pub(crate) enabled: bool,
+    /// Input tokens above which a `/v1/messages` request is compressed.
+    pub(crate) trigger_tokens: u64,
+    /// Tokens to keep; seven tenths of the trigger when unset.
+    pub(crate) target_tokens: Option<u64>,
+    /// How long the sealed originals are kept at most.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) originals_ttl: Duration,
+    /// How many times the model may ask for dropped content within one request.
+    pub(crate) max_reruns: u32,
+}
+
+impl Default for CompressionSection {
+    fn default() -> Self {
+        CompressionSection {
+            enabled: false,
+            trigger_tokens: litellm_app::platform::compression::DEFAULT_TRIGGER_TOKENS,
+            target_tokens: None,
+            originals_ttl: litellm_app::platform::compression::DEFAULT_ORIGINALS_TTL,
+            max_reruns: litellm_app::platform::compression::DEFAULT_MAX_RERUNS,
+        }
+    }
+}
+
+impl CompressionSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        litellm_app::platform::compression::CompressionConfig::new(
+            self.trigger_tokens,
+            self.target_tokens,
+            self.originals_ttl,
+            self.max_reruns,
+        )
+        .map_err(|error| invalid("compression", error))?;
+        if self.enabled {
+            return Err(invalid(
+                "compression.enabled",
+                "the plugin is not mounted by this server yet",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `[telemetry]`: the dedicated metrics port (plan Task 32, D2, D30).

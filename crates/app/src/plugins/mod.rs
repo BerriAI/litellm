@@ -5,6 +5,8 @@
 //! `pre_call` instead of trusting the plugin's self-report, and hands out only values the whole
 //! chain accepted. Neither errors nor logs carry plugin detail or request content.
 
+pub mod rerun;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
