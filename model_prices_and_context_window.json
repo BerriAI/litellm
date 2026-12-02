@@ -52867,7 +52867,7 @@
     },
     "together_ai/MiniMaxAI/MiniMax-M3": {
         "cache_read_input_token_cost": 6e-08,
-        "deprecation_date": "2026-11-06",
+        "deprecation_date": "2026-11-07",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_token": 3e-07,
         "litellm_provider": "together_ai",
