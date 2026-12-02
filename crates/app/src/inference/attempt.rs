@@ -388,6 +388,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     )
                     .await?
             };
+            if decision.prioritized {
+                f.prioritized
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             if decision.bridge.is_none_or(E::serves_bridge) {
                 return Ok(decision);
             }

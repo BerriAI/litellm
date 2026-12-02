@@ -667,6 +667,12 @@ impl RequestLogContext {
         CURRENT.try_with(Arc::clone).ok()
     }
 
+    /// The User-Agent of the request being served, when it is logged and sent one. Tag routing
+    /// matches its regex fallback against it.
+    pub fn current_user_agent() -> Option<String> {
+        CURRENT.try_with(|current| current.user_agent.clone()).ok().flatten()
+    }
+
     /// Calls `f` with the current context; nothing happens outside a request that is logged.
     pub fn with_current(f: impl FnOnce(&RequestLogContext)) {
         CURRENT.try_with(|current| f(current)).ok();

@@ -221,3 +221,168 @@ async fn org_private_group_queue_contains_only_that_orgs_requests() {
     })
     .await;
 }
+
+/// A queue whose wake-up never arrives, so only the waiter's poll can move it.
+struct Mute(RedisPriorityQueue);
+
+impl litellm_ports::priority_queue::PriorityQueue for Mute {
+    fn enqueue<'a>(
+        &'a self,
+        entry: &'a litellm_ports::priority_queue::QueueEntry,
+        score: u64,
+        limits: &'a QueueLimits,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            Result<(), litellm_domain::router::priority_queue::Refusal>,
+            litellm_ports::priority_queue::QueueError,
+        >,
+    > {
+        self.0.enqueue(entry, score, limits)
+    }
+
+    fn rank<'a>(
+        &'a self,
+        entry: &'a litellm_ports::priority_queue::QueueEntry,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<u64>, litellm_ports::priority_queue::QueueError>,
+    > {
+        self.0.rank(entry)
+    }
+
+    fn remove<'a>(
+        &'a self,
+        entry: &'a litellm_ports::priority_queue::QueueEntry,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), litellm_ports::priority_queue::QueueError>>
+    {
+        self.0.remove(entry)
+    }
+
+    fn notify<'a>(&'a self, _: ModelGroupId) -> futures_util::future::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn subscribe<'a>(
+        &'a self,
+        _: ModelGroupId,
+    ) -> futures_util::future::BoxFuture<'a, futures_util::stream::BoxStream<'static, ()>> {
+        use futures_util::StreamExt;
+        Box::pin(async { futures_util::stream::pending().boxed() })
+    }
+}
+
+#[tokio::test]
+async fn polling_is_the_50ms_fallback_when_no_wake_notification_arrives() {
+    bounded(async {
+        let mut w = World::new();
+        let g = w.group("gpt", Default::default());
+        let only = w.deployment(g, "openai");
+        let mut fx = w.start("router_queue_poll_fallback").await;
+        let inner =
+            RedisPriorityQueue::new(connect(&fx.redis).await, KeySpace::new(fx.redis.prefix()));
+        fx.router = fx.router.with_priority_queue(QueueRuntime::new(
+            Arc::new(Mute(inner)),
+            limits(10, 10),
+            "test".to_owned(),
+        ));
+        fx.cool(only, 500).await;
+        let started = Instant::now();
+        let served = wait(&fx, g, 4_000, None, false).await;
+        let elapsed = started.elapsed();
+        assert!(served.is_ok(), "served once the cooldown ended");
+        // No notification, so the wait ended on a poll: shortly after the cooldown, far before
+        // the request budget.
+        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_head_blocked_by_its_own_constraints_does_not_stall_a_satisfiable_waiter() {
+    bounded(async {
+        let mut w = World::new();
+        let g = w.group("gpt", Default::default());
+        let gold = w.deployment_with(g, "openai", |row| row.tags = vec!["gold".to_owned()]);
+        let silver = w.deployment_with(g, "openai", |row| row.tags = vec!["silver".to_owned()]);
+        let fx = Arc::new(queued(w.start("router_queue_blocked_head").await, limits(10, 10)).await);
+        fx.cool(gold, 60_000).await;
+        fx.cool(silver, 600).await;
+        let tagged = |fx: Arc<Fx>, tag: &'static str, priority: &'static str| {
+            tokio::spawn(async move {
+                let request = ask(g);
+                let outcome = fx
+                    .router
+                    .route_queued(
+                        &RouteRequest {
+                            principal: &fx.principal,
+                            group: request.group.clone(),
+                            protocol: request.protocol,
+                            controls: &request.controls,
+                            continuity: None,
+                            affinity: None,
+                            estimated_tokens: 1,
+                            budget: within(5_000),
+                            tags: vec![tag.to_owned()],
+                            region: None,
+                            excluded: &request.excluded,
+                            resources: &request.resources,
+                        },
+                        None,
+                        Some(priority),
+                        false,
+                    )
+                    .await;
+                outcome.map(|decision| decision.deployment.id)
+            })
+        };
+        // The gold request has the better priority and heads the queue, but only the cooling
+        // gold deployment can serve it.
+        let blocked = tagged(Arc::clone(&fx), "gold", "0");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let satisfiable = tagged(Arc::clone(&fx), "silver", "200");
+        let served = tokio::time::timeout(Duration::from_secs(3), satisfiable)
+            .await
+            .expect("the satisfiable waiter is not stalled behind the blocked head")
+            .unwrap();
+        assert_eq!(served.unwrap(), silver);
+        // The blocked head left with the 429 of its own constraints.
+        let left = blocked.await.unwrap();
+        assert!(matches!(left, Err(RouterError::Unavailable(u)) if u.status == 429));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_entry_left_by_a_crashed_instance_expires_and_does_not_hold_the_head() {
+    bounded(async {
+        let mut w = World::new();
+        let g = w.group("gpt", Default::default());
+        let only = w.deployment(g, "openai");
+        let fx = Arc::new(queued(w.start("router_queue_stale_head").await, limits(10, 10)).await);
+        fx.cool(only, 800).await;
+        // A crashed instance left a head entry with a short time to live.
+        let stale_queue =
+            RedisPriorityQueue::new(connect(&fx.redis).await, KeySpace::new(fx.redis.prefix()));
+        let stale = litellm_ports::priority_queue::QueueEntry {
+            group: g,
+            member: "crashed.instance".to_owned(),
+            principal: "ghost".to_owned(),
+        };
+        let short = QueueLimits {
+            member_ttl: Duration::from_millis(300),
+            ..limits(10, 10)
+        };
+        use litellm_ports::priority_queue::PriorityQueue;
+        stale_queue
+            .enqueue(&stale, litellm_domain::router::priority_queue::score(0, 1), &short)
+            .await
+            .unwrap()
+            .unwrap();
+        // A live waiter with a worse priority sits behind it until it expires.
+        let served = wait(&fx, g, 4_000, Some("200"), false).await;
+        assert!(served.is_ok(), "the expired entry did not hold the head");
+    })
+    .await;
+}

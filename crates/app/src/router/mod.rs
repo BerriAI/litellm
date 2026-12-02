@@ -842,7 +842,7 @@ impl Router {
             inherited: inherited_tags(snapshot, req.principal),
             // A request that names tags asks for tag filtering; it has no separate flag.
             enable_tag_filtering: (!req.tags.is_empty()).then_some(true),
-            user_agent: None,
+            user_agent: crate::request_log::RequestLogContext::current_user_agent(),
         };
         let by_tag = tag_filter::select(&facts, &request, &self.tag_cfg)
             .map_err(|_| RouterError::NoDeploymentsWithTagRouting)?;
@@ -940,6 +940,14 @@ impl Router {
                         return Ok(decision);
                     }
                     Err(RouterError::Unavailable(again)) if again.status == 429 => {
+                        // A head that only its own constraints (tags, region, pin, resources)
+                        // keep without a deployment must not hold the places behind it while
+                        // the group has an open deployment: it leaves with its 429.
+                        if self.open_for_others(req).await {
+                            drop(place);
+                            runtime.wake(group).await;
+                            return Err(RouterError::Unavailable(again));
+                        }
                         let left = Duration::from_millis(
                             req.budget.deadline_ms.saturating_sub(self.now_ms()),
                         );
@@ -965,4 +973,51 @@ fn principal_id(principal: &Principal) -> String {
         .map(|key| key.to_string())
         .or_else(|| principal.user.map(|user| user.to_string()))
         .unwrap_or_else(|| principal.org.to_string())
+}
+
+impl Router {
+    /// Whether the request's group has a deployment that selection would take for a request
+    /// without constraints of its own (no tags, region, pinned deployment, referenced resources
+    /// or excluded deployments). Nothing is taken: no probe right, no in-flight count.
+    async fn open_for_others(&self, req: &RouteRequest<'_>) -> bool {
+        let snapshot = self.snapshot.load();
+        let controls = RoutingControls::default();
+        let excluded = BTreeSet::new();
+        let resources = ResourceRefSet::default();
+        let mut neutral: RouteRequest<'_> = req.clone();
+        neutral.tags = Vec::new();
+        neutral.region = None;
+        neutral.continuity = None;
+        neutral.affinity = None;
+        neutral.controls = &controls;
+        neutral.excluded = &excluded;
+        neutral.resources = &resources;
+        let Some(group) = find_group(&snapshot, req.principal.org, req.group.group)
+            .filter(|group| authorized(&snapshot, req.principal, group.row))
+        else {
+            return false;
+        };
+        let Some(settings) = group.row.settings.as_ref() else {
+            return false;
+        };
+        let built = build(&snapshot, &neutral, &group, &self.providers, |deployment| {
+            self.load.stats(deployment)
+        });
+        let Ok(candidates) = self.apply_controls(&snapshot, &neutral, built) else {
+            return false;
+        };
+        let ctx = Context {
+            req: &neutral,
+            settings,
+            candidates: &candidates,
+            affinity_target: None,
+        };
+        let attempt = Attempt {
+            continuity: None,
+            stripped: false,
+            lost_probe: BTreeSet::new(),
+        };
+        let input = self.selection_input(&ctx, &attempt, self.now_ms()).await;
+        matches!(select(&input, self.rng.draw()), Selection::Chosen { .. })
+    }
 }

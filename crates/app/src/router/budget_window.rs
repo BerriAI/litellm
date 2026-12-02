@@ -84,6 +84,7 @@ impl BudgetWindows {
 
     /// The counters of `row`: its own budget and the provider budget of its scope.
     fn applicable(
+        snapshot: &Snapshot,
         budgets: &[StoredProviderBudget],
         row: &DeploymentRow,
         now: Timestamp,
@@ -124,6 +125,24 @@ impl BudgetWindows {
                 budget.period,
             );
         }
+        // The tags of an organization's own deployment may carry a routing budget of that
+        // organization's tag of the same name; a global deployment has no tag rows.
+        let tags = row
+            .owner_org
+            .and_then(|org| snapshot.orgs.get(&org))
+            .into_iter()
+            .flat_map(|config| config.tags.iter())
+            .filter(|tag| row.tags.contains(&tag.name));
+        for tag in tags {
+            if let Some(budget) = tag.limit_policy.as_ref().and_then(|policy| policy.routing_budget.as_ref()) {
+                push(
+                    BudgetKind::Tag,
+                    tag.id.to_string(),
+                    Some(budget.max_budget),
+                    budget.period,
+                );
+            }
+        }
         out
     }
 
@@ -134,7 +153,8 @@ impl BudgetWindows {
         if !state.readable {
             return false;
         }
-        Self::applicable(&state.budgets, row, self.now())
+        let snapshot = self.inner.snapshot.load();
+        Self::applicable(&snapshot, &state.budgets, row, self.now())
             .iter()
             .any(|counter| {
                 let spent = state.spent.get(&counter.key).copied().unwrap_or_default();
@@ -155,7 +175,7 @@ impl BudgetWindows {
         let now = self.now();
         let mut keys: BTreeMap<CounterKey, ()> = BTreeMap::new();
         for row in all_deployments(&snapshot) {
-            for counter in Self::applicable(&budgets, row, now) {
+            for counter in Self::applicable(&snapshot, &budgets, row, now) {
                 keys.insert(counter.key, ());
             }
         }
@@ -206,7 +226,7 @@ impl SettledSpend for BudgetWindows {
                 else {
                     continue;
                 };
-                for counter in Self::applicable(&state.budgets, row, now) {
+                for counter in Self::applicable(&snapshot, &state.budgets, row, now) {
                     let ttl = Duration::from_secs(
                         u64::try_from(counter.period.max_secs()).unwrap_or(u64::MAX),
                     );

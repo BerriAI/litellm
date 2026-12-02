@@ -72,3 +72,27 @@ fn a_deployment_budget_must_be_positive() {
     assert!(!budget(0).is_valid());
     assert!(!budget(-5).is_valid());
 }
+
+#[test]
+fn only_a_tag_policy_may_carry_a_routing_budget_and_it_must_be_positive() {
+    use litellm_domain::limits::{LimitPolicy, LimitPolicyError};
+    let policy = |amount: i64| LimitPolicy {
+        routing_budget: Some(RoutingBudget {
+            max_budget: Decimal::new(amount, 0),
+            period: BudgetPeriod::from_str("1mo").unwrap(),
+        }),
+        ..LimitPolicy::default()
+    };
+    assert_eq!(policy(5).validate_for_tag(), Ok(()));
+    assert_eq!(
+        policy(0).validate_for_tag(),
+        Err(LimitPolicyError::RoutingBudget)
+    );
+    assert_eq!(
+        policy(5).validate(),
+        Err(LimitPolicyError::RoutingBudgetNotForThisScope)
+    );
+    // Unset, nothing changes: the policy serializes as before.
+    let plain = serde_json::to_value(LimitPolicy::default()).unwrap();
+    assert!(plain.get("routing_budget").is_none());
+}

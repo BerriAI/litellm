@@ -212,3 +212,50 @@ async fn only_the_organization_administrator_writes_its_tags() {
     );
     rig.users.delete_tag(&boss_a, tag).await.unwrap();
 }
+
+fn routing_budget_policy() -> litellm_domain::limits::LimitPolicy {
+    litellm_domain::limits::LimitPolicy {
+        routing_budget: Some(litellm_domain::router::budget_window::RoutingBudget {
+            max_budget: rust_decimal::Decimal::new(10, 0),
+            period: "1d".parse().unwrap(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_tag_may_carry_a_routing_budget_and_no_other_scope_may() {
+    let rig = rig("tags_routing_budget").await;
+    let tag = rig
+        .tenancy
+        .create_tag(
+            &rig.root,
+            NewTag {
+                org: rig.org_a,
+                name: "gold".into(),
+                policy: Some(routing_budget_policy()),
+            },
+        )
+        .await
+        .unwrap();
+    let stored = sqlx::query!(
+        "SELECT limit_policy FROM tags WHERE id = $1",
+        to_uuid(tag.ulid())
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert!(stored.limit_policy.unwrap().get("routing_budget").is_some());
+
+    // The same policy on a team is refused.
+    let refused = rig
+        .tenancy
+        .set_limit_policy(
+            &rig.root,
+            litellm_ports::tenancy::LimitTarget::Team(rig.team_a),
+            Some(routing_budget_policy()),
+            1,
+        )
+        .await;
+    assert!(matches!(refused, Err(TenancyError::Validation(_))), "{refused:?}");
+}

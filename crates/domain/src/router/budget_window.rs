@@ -169,11 +169,12 @@ impl RoutingBudget {
     }
 }
 
-/// What a counter counts: a provider budget (scope-qualified), or one deployment.
+/// What a counter counts: a provider budget (scope-qualified), one deployment, or one tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BudgetKind {
     Provider,
     Deployment,
+    Tag,
 }
 
 impl BudgetKind {
@@ -181,6 +182,7 @@ impl BudgetKind {
         match self {
             BudgetKind::Provider => "provider",
             BudgetKind::Deployment => "deployment",
+            BudgetKind::Tag => "tag",
         }
     }
 }

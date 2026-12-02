@@ -364,6 +364,7 @@ pub(crate) struct World {
     pub(crate) kek: Option<KekState>,
     pub(crate) mcp_global: McpConfig,
     pub(crate) mcp_org: McpConfig,
+    pub(crate) org_tags: Vec<litellm_ports::config::TagRow>,
 }
 
 impl World {
@@ -392,6 +393,7 @@ impl World {
             kek: None,
             mcp_global: McpConfig::default(),
             mcp_org: McpConfig::default(),
+            org_tags: Vec::new(),
         }
     }
 
@@ -621,7 +623,7 @@ impl World {
             deployments: self.org_deployments.clone(),
             credentials: self.org_credentials.clone(),
             projects: Vec::new(),
-            tags: Vec::new(),
+            tags: self.org_tags.clone(),
             grants: self.grants.clone(),
             mcp: self.mcp_org.clone(),
             guardrails: Default::default(),
