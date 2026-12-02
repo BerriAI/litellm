@@ -692,257 +692,61 @@ impl<T: litellm_ports::sessions::ReplayGuard> litellm_ports::sessions::ReplayGua
     }
 }
 
-/// The actor of a logged in user as the credential administration sees them: the user and the
-/// roles the user holds now.
-pub(crate) struct UserActors<R>(pub(crate) R);
-
-impl<R: litellm_ports::mcp::UserRoles> UserActors<R> {
-    async fn actor(
-        &self,
-        user: litellm_domain::ids::UserId,
-    ) -> Result<litellm_ports::tenancy::Actor, litellm_app::oauth::OAuthError> {
-        let held = self.0.held(&[user]).await.map_err(|error| {
-            tracing::error!(%error, "oauth_user_roles_unavailable");
-            litellm_app::oauth::OAuthError::unavailable()
-        })?;
-        let grants = held
-            .get(&user)
-            .map(|rows| rows.iter().map(|(grant, _)| *grant).collect())
-            .unwrap_or_default();
-        Ok(litellm_ports::tenancy::Actor {
-            subject: litellm_domain::authz::Subject {
-                caller: litellm_domain::authz::Caller::Session { user },
-                grants,
-            },
-            audit_id: format!("user:{user}"),
-        })
-    }
-}
-
-/// The actor a server draft's callback acts as: the creator, with the roles held now.
-impl<R: litellm_ports::mcp::UserRoles> litellm_app::mcp::draft_oauth::UserActor for UserActors<R> {
-    async fn actor(
-        &self,
-        user: litellm_domain::ids::UserId,
-    ) -> Option<litellm_ports::tenancy::Actor> {
-        UserActors::actor(self, user).await.ok()
-    }
-}
-
-fn credential_failure(
-    error: &litellm_app::mcp::me::CredentialAdminError,
-) -> litellm_app::oauth::OAuthError {
-    use litellm_app::mcp::me::CredentialAdminError;
-    match error {
-        CredentialAdminError::Unavailable => litellm_app::oauth::OAuthError::unavailable(),
-        _ => litellm_app::oauth::OAuthError::access_denied("the server does not take a user key"),
-    }
-}
-
-/// `ByokServers` over the credential administration: the user's own visible servers and the
-/// user's own audited key write.
-pub(crate) struct CredentialByok<C, R> {
-    pub(crate) credentials: Arc<C>,
-    pub(crate) actors: UserActors<R>,
-}
-
-impl<C, R> litellm_app::oauth::byok::ByokServers for CredentialByok<C, R>
+impl<F, V, S, L, C, Sec> litellm_app::oauth::adapters::UpstreamUserOAuth
+    for UserOAuthAdapter<F, V, S, L, C, Sec>
 where
-    C: litellm_app::mcp::me::CredentialAdminFlows,
-    R: litellm_ports::mcp::UserRoles,
-{
-    async fn target(
-        &self,
-        user: litellm_domain::ids::UserId,
-        server: McpServerId,
-    ) -> Result<Option<litellm_app::oauth::byok::ByokTarget>, litellm_app::oauth::OAuthError> {
-        let actor = self.actors.actor(user).await?;
-        let visible = self
-            .credentials
-            .visible_servers(&actor)
-            .await
-            .map_err(|error| credential_failure(&error))?;
-        Ok(visible
-            .into_iter()
-            .find(|row| row.server == server && row.auth == "byok")
-            .map(|row| litellm_app::oauth::byok::ByokTarget { name: row.name }))
-    }
-
-    async fn store_key(
-        &self,
-        user: litellm_domain::ids::UserId,
-        server: McpServerId,
-        key: SecretValue,
-    ) -> Result<(), litellm_app::oauth::OAuthError> {
-        let actor = self.actors.actor(user).await?;
-        self.credentials
-            .store_key(&actor, server, key)
-            .await
-            .map_err(|error| credential_failure(&error))
-    }
-}
-
-/// `UpstreamAuthorizer` over the credential administration and the upstream OAuth adapter: which
-/// visible servers want the user's own authorization, where to send the user, and the callback.
-pub(crate) struct UpstreamConnect<C, R, U, F, V, S, L, Cl, Sec> {
-    pub(crate) credentials: Arc<C>,
-    pub(crate) actors: UserActors<R>,
-    pub(crate) users: U,
-    pub(crate) upstream: Arc<UserOAuthAdapter<F, V, S, L, Cl, Sec>>,
-}
-
-impl<C, R, U, F, V, S, L, Cl, Sec> UpstreamConnect<C, R, U, F, V, S, L, Cl, Sec>
-where
-    U: litellm_ports::mcp::CredentialUsers,
-{
-    async fn user(
-        &self,
-        user: litellm_domain::ids::UserId,
-    ) -> Result<CredentialUser, litellm_app::oauth::authorize::UpstreamAuthError> {
-        use litellm_app::oauth::authorize::UpstreamAuthError;
-        self.users
-            .resolve(user)
-            .await
-            .map_err(|_| UpstreamAuthError::Unavailable)?
-            .ok_or(UpstreamAuthError::Unknown)
-    }
-}
-
-fn upstream_failure(error: UserOAuthError) -> litellm_app::oauth::authorize::UpstreamAuthError {
-    use litellm_app::oauth::authorize::UpstreamAuthError;
-    match error {
-        UserOAuthError::Unavailable => UpstreamAuthError::Unavailable,
-        _ => UpstreamAuthError::Failed,
-    }
-}
-
-impl<C, R, U, F, V, S, L, Cl, Sec> litellm_app::oauth::authorize::UpstreamAuthorizer
-    for UpstreamConnect<C, R, U, F, V, S, L, Cl, Sec>
-where
-    C: litellm_app::mcp::me::CredentialAdminFlows,
-    R: litellm_ports::mcp::UserRoles,
-    U: litellm_ports::mcp::CredentialUsers,
     F: FlowStore,
     V: IdTokenVerifier,
     S: UpstreamCredentialStore,
     L: TokenLock,
-    Cl: UpstreamOAuthClients,
+    C: UpstreamOAuthClients,
     Sec: ServerSecrets,
 {
-    async fn pending(
+    fn start(
         &self,
-        user: litellm_domain::ids::UserId,
-        scope: &litellm_domain::mcp::session::RouteScope,
-    ) -> Result<
-        Vec<litellm_app::oauth::authorize::ConnectServer>,
-        litellm_app::oauth::authorize::UpstreamAuthError,
-    > {
-        use litellm_app::oauth::authorize::{ConnectServer, UpstreamAuthError};
-        use litellm_domain::mcp::session::RouteScope;
-        let actor = self
-            .actors
-            .actor(user)
-            .await
-            .map_err(|_| UpstreamAuthError::Unavailable)?;
-        let visible = self
-            .credentials
-            .visible_servers(&actor)
-            .await
-            .map_err(|_| UpstreamAuthError::Unavailable)?;
-        Ok(visible
-            .into_iter()
-            .filter(|row| row.auth == "oauth")
-            .filter(|row| match scope {
-                RouteScope::Aggregate | RouteScope::Proxy => true,
-                RouteScope::Server(name) => *name == row.name,
-                RouteScope::Toolset(_) => false,
-            })
-            .map(|row| ConnectServer {
-                id: row.server,
-                name: row.name,
-                connected: row.credential.is_some(),
-            })
-            .collect())
-    }
-
-    async fn start(
-        &self,
-        user: litellm_domain::ids::UserId,
+        user: &CredentialUser,
         server: McpServerId,
         redirect: &url::Url,
-    ) -> Result<url::Url, litellm_app::oauth::authorize::UpstreamAuthError> {
-        let user = self.user(user).await?;
-        self.upstream
-            .start(&user, server, redirect)
-            .await
-            .map_err(upstream_failure)
+    ) -> impl Future<Output = Result<url::Url, UserOAuthError>> + Send {
+        UserOAuthAdapter::start(self, user, server, redirect)
     }
 
-    async fn complete(
+    fn complete(
         &self,
-        user: litellm_domain::ids::UserId,
+        user: &CredentialUser,
         server: McpServerId,
         code: &str,
         state: &str,
         issuer: Option<&str>,
-    ) -> Result<(), litellm_app::oauth::authorize::UpstreamAuthError> {
-        let user = self.user(user).await?;
-        self.upstream
-            .complete(&user, server, code, state, issuer)
-            .await
-            .map_err(upstream_failure)
+    ) -> impl Future<Output = Result<(), UserOAuthError>> + Send {
+        UserOAuthAdapter::complete(self, user, server, code, state, issuer)
     }
 
-    async fn bridged(
+    fn redeem(
         &self,
-        user: litellm_domain::ids::UserId,
-        name: &str,
-    ) -> Result<Option<McpServerId>, UpstreamAuthError> {
-        let actor = self
-            .actors
-            .actor(user)
-            .await
-            .map_err(|_| UpstreamAuthError::Unavailable)?;
-        let visible = self
-            .credentials
-            .visible_servers(&actor)
-            .await
-            .map_err(|_| UpstreamAuthError::Unavailable)?;
-        Ok(visible
-            .into_iter()
-            .find(|row| row.auth == "bridge" && row.name == name)
-            .map(|row| row.server))
-    }
-
-    async fn redeem(
-        &self,
-        user: litellm_domain::ids::UserId,
+        user: &CredentialUser,
         server: McpServerId,
         code: &str,
         state: &str,
         issuer: Option<&str>,
-    ) -> Result<BridgedGrant, UpstreamAuthError> {
-        let user = self.user(user).await?;
-        self.upstream
-            .redeem(&user, server, code, state, issuer)
-            .await
+    ) -> impl Future<Output = Result<BridgedGrant, UpstreamAuthError>> + Send {
+        UserOAuthAdapter::redeem(self, user, server, code, state, issuer)
     }
 
-    async fn renew(
+    fn renew(
         &self,
-        user: litellm_domain::ids::UserId,
+        user: &CredentialUser,
         server: McpServerId,
         refresh: &SecretValue,
-    ) -> Result<BridgedGrant, UpstreamAuthError> {
-        let user = self.user(user).await?;
-        self.upstream.renew(&user, server, refresh).await
+    ) -> impl Future<Output = Result<BridgedGrant, UpstreamAuthError>> + Send {
+        UserOAuthAdapter::renew(self, user, server, refresh)
     }
 
-    async fn confidential_client(&self, name: &str) -> Result<bool, UpstreamAuthError> {
-        self.upstream
-            .confidential_client(name)
-            .await
-            .map_err(upstream_failure)
+    fn confidential_client(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, UserOAuthError>> + Send {
+        UserOAuthAdapter::confidential_client(self, name)
     }
 }
 

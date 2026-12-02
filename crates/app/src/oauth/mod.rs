@@ -5,6 +5,7 @@
 //! PostgreSQL, where only hashes are stored. A secret never appears in a log, a span or a `Debug`
 //! rendering: tokens are `SecretValue`, records that hold one are sealed before they are parked.
 
+pub mod adapters;
 pub mod authorize;
 pub mod bridge;
 pub mod byok;
