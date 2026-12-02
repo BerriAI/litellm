@@ -14,7 +14,7 @@ use rmcp::model::{
     CreateMessageRequestParams, ElicitRequestParams, LoggingMessageNotificationParam,
     ProgressNotificationParam, ResourceUpdatedNotificationParam,
 };
-use rmcp::service::{Peer, RoleServer, ServiceError};
+use rmcp::service::{Peer, RoleServer, ServiceError, SubscriptionSendError, SubscriptionSink};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -155,5 +155,67 @@ impl DownstreamPeer for RmcpPeer {
         params: Value,
     ) -> BoxFuture<'a, Result<(), PeerError>> {
         Box::pin(self.tell(method, params))
+    }
+}
+
+/// The stream of one `subscriptions/listen` (2026-07-28) as the client the manager notifies. The
+/// sink only lets through what the listen asked for and tags it with the listen's id; anything else
+/// is `Unsupported` and dropped.
+#[derive(Clone)]
+pub struct ListenPeer {
+    sink: SubscriptionSink,
+}
+
+impl ListenPeer {
+    pub fn new(sink: SubscriptionSink) -> ListenPeer {
+        ListenPeer { sink }
+    }
+}
+
+fn listen_error(error: SubscriptionSendError) -> PeerError {
+    match error {
+        SubscriptionSendError::NotificationNotAccepted(_)
+        | SubscriptionSendError::UnsupportedNotification(_) => PeerError::Unsupported,
+        SubscriptionSendError::SubscriptionClosed | SubscriptionSendError::Service(_) => {
+            PeerError::Disconnected
+        }
+    }
+}
+
+pub const PROMPTS_LIST_CHANGED: &str = "notifications/prompts/list_changed";
+
+impl DownstreamPeer for ListenPeer {
+    fn caps(&self) -> ClientCaps {
+        ClientCaps::default()
+    }
+
+    fn request<'a>(
+        &'a self,
+        _method: &'a str,
+        _params: Value,
+        _timeout: Duration,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, PeerError>> {
+        Box::pin(async { Err(PeerError::Unsupported) })
+    }
+
+    fn notify<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<(), PeerError>> {
+        Box::pin(async move {
+            let sent = match method {
+                TOOLS_LIST_CHANGED => self.sink.notify_tool_list_changed().await,
+                PROMPTS_LIST_CHANGED => self.sink.notify_prompt_list_changed().await,
+                RESOURCES_LIST_CHANGED => self.sink.notify_resource_list_changed().await,
+                RESOURCE_UPDATED => match params.get("uri").and_then(Value::as_str) {
+                    Some(uri) => self.sink.notify_resource_updated(uri).await,
+                    None => return Err(PeerError::Unsupported),
+                },
+                _ => return Err(PeerError::Unsupported),
+            };
+            sent.map_err(listen_error)
+        })
     }
 }

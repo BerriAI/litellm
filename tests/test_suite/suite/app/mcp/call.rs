@@ -106,6 +106,7 @@ struct Upstream {
     saw_cancel: Mutex<bool>,
     credential_headers: Mutex<Vec<(String, String)>>,
     handler_on_connect: Mutex<Vec<bool>>,
+    resources: Mutex<Vec<Value>>,
 }
 
 impl Upstream {
@@ -123,6 +124,7 @@ impl Upstream {
             saw_cancel: Mutex::new(false),
             credential_headers: Mutex::new(Vec::new()),
             handler_on_connect: Mutex::new(Vec::new()),
+            resources: Mutex::new(Vec::new()),
         })
     }
 
@@ -319,7 +321,12 @@ impl UpstreamClient for FakeClient {
         _: Option<&'a str>,
         _: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ItemPage, UpstreamError>> {
-        unused()
+        Box::pin(async move {
+            Ok(ItemPage {
+                items: self.0.resources.lock().unwrap().clone(),
+                next_cursor: None,
+            })
+        })
     }
 
     fn list_resource_templates<'a>(
@@ -2174,6 +2181,48 @@ async fn concurrent_calls_get_only_their_own_upstream_progress_under_their_own_t
                 "notifications/progress".to_owned(),
                 json!({"progressToken": 7, "progress": 1.0})
             )]
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_resource_uri_maps_only_to_the_server_that_shows_it_to_a_caller_that_reaches_it() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_resource_uri", e2e::Setup::default(), priced()).await;
+        *rig.up.resources.lock().unwrap() = vec![
+            json!({"uri": "file:///seen", "name": "seen"}),
+            json!({"uri": "file:///also", "name": "also"}),
+        ];
+        let server = rig.stack.server;
+        let found = rig
+            .catalog
+            .resource_server(&rig.principal, &RouteScope::Aggregate, "file:///seen")
+            .await;
+        assert_eq!(found, Ok(server));
+        // A uri no listing shows is refused.
+        let unseen = rig
+            .catalog
+            .resource_server(&rig.principal, &RouteScope::Aggregate, "file:///hidden")
+            .await;
+        assert!(unseen.is_err());
+        // A caller that does not reach the server gets the same refusal for a uri it shows, so the
+        // answer says nothing of a server beyond the caller's reach.
+        let blind = McpPrincipal {
+            access: Effective::default(),
+            ..rig.principal.clone()
+        };
+        let refused = rig
+            .catalog
+            .resource_server(&blind, &RouteScope::Aggregate, "file:///seen")
+            .await;
+        assert_eq!(refused, unseen);
+        assert_eq!(
+            rig.up.calls().len(),
+            0,
+            "nothing was called for a caller that cannot reach it"
         );
         rig.close().await;
     })

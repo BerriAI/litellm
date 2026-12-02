@@ -46,9 +46,10 @@ use litellm_app::mcp::draft_oauth::{DraftCallbacks, DraftOAuth, DraftOAuthConfig
 use litellm_app::mcp::embedded_catalog::EmbeddedCatalogs;
 use litellm_app::mcp::features::{
     CallServices, ElicitationRelay, EndHooks, GatewayListenAdmission, ListChangedRouter,
-    ListedSamplingModels, LoggingRelay, NoticeRouter, PeerRegistry, PortSubscriptions, ProxyIds,
-    RootsRelay, SamplingChat, SamplingService, SessionCleanup, SessionFlows, SessionNotices,
-    SessionServices, SubscriptionManager, ToolSearch, UpstreamOps,
+    ListedSamplingModels, LoggingRelay, MemorySubscriptions, NoticeRouter, PeerRegistry,
+    PortSubscriptions, ProxyIds, ResourceUpdates, RootsRelay, SamplingChat, SamplingService,
+    SessionCleanup, SessionFlows, SessionNotices, SessionServices, SubscriptionManager, ToolSearch,
+    UpstreamOps,
 };
 use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::openapi_specs::OpenApiSpecService;
@@ -716,9 +717,18 @@ pub(crate) async fn gateway(
         Arc::clone(&upstream_ops),
     ));
     let changes = Arc::new(ListChangedRouter::new(Arc::clone(&catalog)));
+    let listens = Arc::new(SubscriptionManager::new(
+        Arc::new(MemorySubscriptions::default()),
+        Arc::new(GatewayListenAdmission::new(Arc::clone(&admission))),
+        Arc::clone(&upstream_ops),
+    ));
     let logging = Arc::new(LoggingRelay::new(upstream_ops));
+    let updates: Vec<Arc<dyn ResourceUpdates>> = vec![
+        Arc::clone(&subscriptions) as Arc<dyn ResourceUpdates>,
+        Arc::clone(&listens) as Arc<dyn ResourceUpdates>,
+    ];
     notices.bind(Arc::new(SessionNotices::new(
-        Arc::clone(&subscriptions),
+        updates,
         Arc::clone(&changes),
         Arc::clone(&logging),
     )));
@@ -732,6 +742,7 @@ pub(crate) async fn gateway(
         logging,
         changes,
         Arc::clone(&catalog),
+        listens,
     ));
     let events = Arc::new(
         RedisMcpEvents::new(redis.clone(), keys.clone(), session_config, tag_key)
