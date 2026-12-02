@@ -931,7 +931,11 @@ class _ContentPolicyErrorRewriter(CustomLogger):
         traceback_str: str | None = None,
     ) -> HTTPException | None:
         if isinstance(original_exception, litellm.ContentPolicyViolationError):
-            return HTTPException(status_code=422, detail="Blocked by content policy, please rephrase your prompt")
+            return HTTPException(
+                status_code=422,
+                detail="Blocked by content policy, please rephrase your prompt",
+                headers={"Retry-After": "7"},
+            )
         return None
 
 
@@ -953,6 +957,8 @@ def test_failed_image_request_answers_with_the_error_a_failure_hook_returns(
 
     assert response.status_code == 422, response.text
     assert response.json()["error"]["message"] == "Blocked by content policy, please rephrase your prompt"
+    assert response.headers["retry-after"] == "7"
+    assert "x-litellm-call-id" in response.headers
 
 
 def test_failed_image_generation_that_billed_nothing_sends_no_cost_header(monkeypatch: pytest.MonkeyPatch) -> None:
