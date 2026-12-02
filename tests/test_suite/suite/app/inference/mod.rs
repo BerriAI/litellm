@@ -36,4 +36,5 @@ pub(crate) mod rig;
 mod spans;
 pub(crate) mod stream;
 pub(crate) mod success;
+mod prompt_cache_hook;
 mod priority_queue;
