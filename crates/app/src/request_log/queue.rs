@@ -19,7 +19,7 @@ impl RequestLogQueue {
     /// A queue of `capacity` records (at least one); the sink end is cloned into the request
     /// path, the receiver end belongs to the writer. `rollups` is counted by the sink before the
     /// queue is tried, so a full queue never makes a count inexact.
-    pub fn new(
+    pub fn channel(
         capacity: usize,
         metrics: Arc<dyn RequestLogMetrics>,
         rollups: Arc<RollupAccumulator>,

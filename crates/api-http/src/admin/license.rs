@@ -104,10 +104,10 @@ fn view_json(view: &LicenseView) -> Value {
             .map(|feature| feature.id().to_owned())
             .collect(),
         limits: LicenseLimitsView {
-            max_users: view.limits.max_users.map(u64::from),
-            max_orgs: view.limits.max_orgs.map(u64::from),
-            max_teams: view.limits.max_teams.map(u64::from),
-            max_idp_users: view.limits.max_idp_users.map(u64::from),
+            max_users: view.limits.max_users,
+            max_orgs: view.limits.max_orgs,
+            max_teams: view.limits.max_teams,
+            max_idp_users: view.limits.max_idp_users,
         },
         usage: view.usage.clone(),
         t_eval: view.t_eval.to_string(),

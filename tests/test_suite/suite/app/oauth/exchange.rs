@@ -174,7 +174,7 @@ fn claims(client: &str, jti: &str) -> Map<String, Value> {
         "jti": jti,
         "client_id": client,
     }) else {
-        unreachable!("an object literal")
+        panic!("an object literal")
     };
     map
 }

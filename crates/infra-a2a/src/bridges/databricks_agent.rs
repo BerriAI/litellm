@@ -113,8 +113,8 @@ impl DatabricksAgentBridge {
         let mut body = json!({
             "input": [{"role": "user", "content": request.text}],
         });
-        if let Some(model) = &target.body_model {
-            body["model"] = json!(model);
+        if let (Some(model), Some(fields)) = (&target.body_model, body.as_object_mut()) {
+            fields.insert("model".to_owned(), json!(model));
         }
         let headers = credential_headers(request.backend)?;
         let answer = self

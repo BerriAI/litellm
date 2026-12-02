@@ -11,7 +11,7 @@ use super::{CountingMetrics, record};
 fn queue_full_drops_and_counts_without_blocking() {
     let metrics = Arc::new(CountingMetrics::default());
     let rollups = Arc::new(RollupAccumulator::new());
-    let (sink, mut rx) = RequestLogQueue::new(2, metrics.clone(), rollups.clone());
+    let (sink, mut rx) = RequestLogQueue::channel(2, metrics.clone(), rollups.clone());
     // Called from a plain thread with no runtime: it must return at once whatever the state.
     for _ in 0..5 {
         sink.try_record(record(Outcome::Success, 200), None);
@@ -29,7 +29,7 @@ fn queue_full_drops_and_counts_without_blocking() {
 async fn order_is_preserved_per_producer_and_metrics_track_depth() {
     let metrics = Arc::new(CountingMetrics::default());
     let (sink, mut rx) =
-        RequestLogQueue::new(10, metrics.clone(), Arc::new(RollupAccumulator::new()));
+        RequestLogQueue::channel(10, metrics.clone(), Arc::new(RollupAccumulator::new()));
     let sent: Vec<_> = (0..4)
         .map(|_| {
             let r = record(Outcome::Success, 200);
@@ -52,7 +52,7 @@ async fn order_is_preserved_per_producer_and_metrics_track_depth() {
 fn a_record_with_zero_weight_only_counts() {
     let metrics = Arc::new(CountingMetrics::default());
     let rollups = Arc::new(RollupAccumulator::new());
-    let (sink, rx) = RequestLogQueue::new(10, metrics, rollups.clone());
+    let (sink, rx) = RequestLogQueue::channel(10, metrics, rollups.clone());
     let mut r = record(Outcome::RejectedAuth, 401);
     r.sample_weight = 0;
     sink.try_record(r, None);
@@ -70,7 +70,8 @@ fn a_record_with_zero_weight_only_counts() {
 #[test]
 fn a_stream_body_over_the_bound_is_counted_through_the_queue_sink() {
     let metrics = Arc::new(CountingMetrics::default());
-    let (sink, _rx) = RequestLogQueue::new(2, metrics.clone(), Arc::new(RollupAccumulator::new()));
+    let (sink, _rx) =
+        RequestLogQueue::channel(2, metrics.clone(), Arc::new(RollupAccumulator::new()));
     sink.stream_body_over_bound();
     sink.stream_body_over_bound();
     assert_eq!(metrics.over_bound.load(Ordering::SeqCst), 2);

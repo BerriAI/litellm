@@ -78,10 +78,10 @@ pub fn truncate_body(body: &[u8], max: usize) -> (Vec<u8>, bool) {
     }
     let mut end = max;
     // A continuation byte is 0b10xxxxxx; step back to the start of the character it belongs to.
-    while end > 0 && (body[end] & 0xC0) == 0x80 {
+    while end > 0 && body.get(end).is_some_and(|byte| byte & 0xC0 == 0x80) {
         end -= 1;
     }
-    (body[..end].to_vec(), true)
+    (body.get(..end).unwrap_or_default().to_vec(), true)
 }
 
 /// The error message of a record: secrets and internal paths and addresses redacted, at most

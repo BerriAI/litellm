@@ -224,7 +224,7 @@ async fn import_is_idempotent_by_operation_and_event_id() {
         let l = &rig.l;
         let first = record(l, Timestamp::now(), 1000);
         assert_eq!(
-            rig.statuses(&[first.clone()]).await,
+            rig.statuses(std::slice::from_ref(&first)).await,
             vec![ImportItemStatus::Imported]
         );
         let rollups_after_first = rollups(l).await;
@@ -250,7 +250,7 @@ async fn same_id_with_different_content_is_conflict_and_not_overwritten() {
         let at = Timestamp::now();
         let first = record(l, at, 1000);
         assert_eq!(
-            rig.statuses(&[first.clone()]).await,
+            rig.statuses(std::slice::from_ref(&first)).await,
             vec![ImportItemStatus::Imported]
         );
         let stored = stored_amount(l, first.operation_id).await;
@@ -821,7 +821,7 @@ async fn a_repeat_with_different_extra_scopes_is_a_conflict_and_writes_nothing()
             id: l.group.to_string(),
         }];
         assert_eq!(
-            rig.statuses(&[first.clone()]).await,
+            rig.statuses(std::slice::from_ref(&first)).await,
             vec![ImportItemStatus::Imported]
         );
         let rollups_after_first = rollups(l).await;

@@ -175,7 +175,10 @@ where
             Ok(IdemOutcome::Replay {
                 body: Some(body), ..
             }) => {
-                let removed = body["removed"].as_u64().ok_or(AdminFailure::Persistence)?;
+                let removed = body
+                    .get("removed")
+                    .and_then(Value::as_u64)
+                    .ok_or(AdminFailure::Persistence)?;
                 return Ok((FlushReply { namespace, removed }, true));
             }
             Ok(IdemOutcome::Replay { body: None, .. }) => return Err(AdminFailure::Persistence),

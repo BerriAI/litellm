@@ -1,5 +1,8 @@
 //! Request log, rollup and health check tables (plan P10 Task 2, design §8.26.2, §8.26.6): the
 //! partitioning, the constraints and the indexes the list filters rely on.
+// The statements here are the case under test: DDL, partition probes and EXPLAINs built from the
+// window or the filter being checked. They cannot be compile-time-checked macros.
+#![allow(clippy::disallowed_methods)]
 
 use litellm_test_suite::pg::{TestDb, sqlstate};
 use sqlx::{Executor, PgPool};

@@ -794,7 +794,7 @@ impl<R: litellm_ports::mcp::UserRoles> UserActors<R> {
         })?;
         let grants = held
             .get(&user)
-            .map(|rows| rows.iter().map(|(grant, _)| grant.clone()).collect())
+            .map(|rows| rows.iter().map(|(grant, _)| *grant).collect())
             .unwrap_or_default();
         Ok(litellm_ports::tenancy::Actor {
             subject: litellm_domain::authz::Subject {

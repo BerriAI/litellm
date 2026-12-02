@@ -57,7 +57,7 @@ fn bridged_server(rig: &Rig) -> McpServerId {
     id
 }
 
-fn pair<'a>(url: &'a Url, name: &str) -> Option<String> {
+fn pair(url: &Url, name: &str) -> Option<String> {
     url.query_pairs()
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.into_owned())

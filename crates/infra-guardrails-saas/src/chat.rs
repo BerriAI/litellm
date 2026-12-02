@@ -437,7 +437,10 @@ impl AidrGuard {
         if Self::blocked_by(&answer)? {
             return Ok(blocked(self.name, self.name));
         }
-        let transformed = match answer["result"].get("transformed") {
+        let transformed = match answer
+            .get("result")
+            .and_then(|result| result.get("transformed"))
+        {
             None | Some(Value::Null) => false,
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err(DriverFailure::Error),

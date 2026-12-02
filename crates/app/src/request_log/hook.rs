@@ -422,7 +422,7 @@ impl RequestLogContext {
         let p = self.with(|f| f.principal)?;
         let policy = self.hook.policies.resolve(p.org, p.team);
         (policy.body_mode != litellm_domain::request_log::retention::BodyMode::None)
-            .then(|| policy.max_body_bytes as usize)
+            .then_some(policy.max_body_bytes as usize)
     }
 
     pub fn set_bodies(&self, request: Option<Bytes>, response: Option<Bytes>) {
@@ -542,7 +542,7 @@ impl RequestLogContext {
         let request = part(request_source);
         let response = part(facts.response_body.as_ref());
         let upstream = include_upstream
-            .then(|| facts.upstream_request.as_ref())
+            .then_some(facts.upstream_request.as_ref())
             .flatten()
             .map(|b| part(Some(b)));
         if request.is_empty() && response.is_empty() {

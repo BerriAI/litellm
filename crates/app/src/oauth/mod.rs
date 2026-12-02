@@ -567,25 +567,23 @@ where
         self.registration.register(req)
     }
 
-    fn authorize_start(
+    async fn authorize_start(
         &self,
         req: AuthorizeRequest,
         user: Option<UserId>,
-    ) -> impl Future<Output = Result<AuthorizeStep, AuthorizeFailure>> + Send {
-        async move {
-            if let Some(user) = user {
-                let bridged = self
-                    .bridge
-                    .bridged(&req.route, user)
-                    .await
-                    .map_err(AuthorizeFailure::Page)?;
-                if let Some(server) = bridged {
-                    let to = self.bridge.start(req, user, server).await?;
-                    return Ok(AuthorizeStep::Upstream { to });
-                }
+    ) -> Result<AuthorizeStep, AuthorizeFailure> {
+        if let Some(user) = user {
+            let bridged = self
+                .bridge
+                .bridged(&req.route, user)
+                .await
+                .map_err(AuthorizeFailure::Page)?;
+            if let Some(server) = bridged {
+                let to = self.bridge.start(req, user, server).await?;
+                return Ok(AuthorizeStep::Upstream { to });
             }
-            self.authorize.start(req, user).await
         }
+        self.authorize.start(req, user).await
     }
 
     fn flow_page(
@@ -712,49 +710,43 @@ where
         self.jwks.clone()
     }
 
-    fn draft_callback(
+    async fn draft_callback(
         &self,
         user: UserId,
         result: UpstreamResult<'_>,
-    ) -> impl Future<Output = Result<Option<String>, OAuthError>> + Send {
-        async move {
-            match &self.drafts {
-                Some(drafts) => drafts.callback(user, result).await,
-                None => Ok(None),
-            }
+    ) -> Result<Option<String>, OAuthError> {
+        match &self.drafts {
+            Some(drafts) => drafts.callback(user, result).await,
+            None => Ok(None),
         }
     }
 
-    fn jwt_bearer(
+    async fn jwt_bearer(
         &self,
         client: ClientAuth<'_>,
         assertion: &Secret,
         scope: Option<&str>,
-    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send {
-        async move {
-            match &self.exchange {
-                Some(exchange) => exchange.jwt_bearer(client, assertion, scope).await,
-                None => Err(unsupported_grant()),
-            }
+    ) -> Result<IssuedTokens, OAuthError> {
+        match &self.exchange {
+            Some(exchange) => exchange.jwt_bearer(client, assertion, scope).await,
+            None => Err(unsupported_grant()),
         }
     }
 
-    fn token_exchange(
+    async fn token_exchange(
         &self,
         client: ClientAuth<'_>,
         subject_token: &Secret,
         subject_token_type: Option<&str>,
         scope: Option<&str>,
-    ) -> impl Future<Output = Result<IssuedTokens, OAuthError>> + Send {
-        async move {
-            match &self.exchange {
-                Some(exchange) => {
-                    exchange
-                        .token_exchange(client, subject_token, subject_token_type, scope)
-                        .await
-                }
-                None => Err(unsupported_grant()),
+    ) -> Result<IssuedTokens, OAuthError> {
+        match &self.exchange {
+            Some(exchange) => {
+                exchange
+                    .token_exchange(client, subject_token, subject_token_type, scope)
+                    .await
             }
+            None => Err(unsupported_grant()),
         }
     }
 

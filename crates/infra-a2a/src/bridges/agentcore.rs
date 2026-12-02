@@ -173,8 +173,8 @@ impl AgentCoreBridge {
             "parts": [{"kind": "text", "text": request.text}],
             "messageId": request.request_id,
         });
-        if let Some(context) = request.session {
-            message["contextId"] = json!(context);
+        if let (Some(context), Some(fields)) = (request.session, message.as_object_mut()) {
+            fields.insert("contextId".to_owned(), json!(context));
         }
         let body = json!({
             "jsonrpc": "2.0",

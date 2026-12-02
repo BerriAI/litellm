@@ -1456,7 +1456,7 @@ mod a3_a4_tables {
         let a4: Vec<&Row> = rows.iter().filter(|r| r.id.0.starts_with("A4:")).collect();
         assert_eq!(
             a4.len(),
-            stated_count(&body_of(&sections(&design), "A.4").to_vec()).unwrap()
+            stated_count(body_of(&sections(&design), "A.4")).unwrap()
         );
         let sdk = a4
             .iter()

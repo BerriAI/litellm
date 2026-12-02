@@ -1174,7 +1174,7 @@ fn assertion_claims(client: &str, jti: &str) -> serde_json::Map<String, Value> {
         "iss": "https://idp.example.test", "sub": "alice", "aud": BASE, "exp": 1_900_000_000,
         "iat": 1_799_999_000, "jti": jti, "client_id": client,
     }) else {
-        unreachable!()
+        panic!()
     };
     claims
 }

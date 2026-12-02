@@ -86,10 +86,10 @@ where
 /// request log reads the id from there.
 async fn stamp_request_id(req: Request, next: Next) -> Response {
     let mut response = next.run(req).await;
-    if !response.headers().contains_key(X_REQUEST_ID) {
-        if let Ok(value) = HeaderValue::from_str(&RequestId::from_ulid(Ulid::new()).to_string()) {
-            response.headers_mut().insert(X_REQUEST_ID, value);
-        }
+    if !response.headers().contains_key(X_REQUEST_ID)
+        && let Ok(value) = HeaderValue::from_str(&RequestId::from_ulid(Ulid::new()).to_string())
+    {
+        response.headers_mut().insert(X_REQUEST_ID, value);
     }
     response
 }

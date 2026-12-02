@@ -316,7 +316,7 @@ fn body_redactor_applies_the_extra_patterns() {
 fn user_agent_and_requested_model_are_truncated_on_char_boundaries() {
     let ua = "é".repeat(200);
     let cut = truncate_text(&ua, 256);
-    assert!(cut.len() <= 256 && cut.len() % 2 == 0);
+    assert!(cut.len() <= 256 && cut.len().is_multiple_of(2));
     assert_eq!(truncate_text("short", 256), "short");
 }
 

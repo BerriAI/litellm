@@ -171,7 +171,7 @@ async fn a_full_queue_never_fails_or_delays_the_request() {
         site.stub_group("alpha").await;
         let metrics = Arc::new(Counting::default());
         let (sink, _rx) =
-            RequestLogQueue::new(1, metrics.clone(), Arc::new(RollupAccumulator::new()));
+            RequestLogQueue::channel(1, metrics.clone(), Arc::new(RollupAccumulator::new()));
         let app = site.app_with_request_log(hook(Arc::new(sink), 20));
         for _ in 0..4 {
             let resp = app
@@ -455,7 +455,8 @@ async fn the_real_team_sealer_seals_a_served_calls_bodies_and_opens_them_again()
             16,
         ));
         let rollups = Arc::new(RollupAccumulator::new());
-        let (sink, rx) = RequestLogQueue::new(100, Arc::new(Counting::default()), rollups.clone());
+        let (sink, rx) =
+            RequestLogQueue::channel(100, Arc::new(Counting::default()), rollups.clone());
         let writer = RequestLogWriter::new(
             site.rig.pools().logging().clone(),
             sealer.clone(),
@@ -660,7 +661,7 @@ async fn the_record_is_enqueued_after_the_ledger_settled_the_call() {
         .await
         .unwrap();
         assert!(
-            i64::try_from(enqueued_at.as_microsecond()).unwrap() >= settled_us,
+            enqueued_at.as_microsecond() >= settled_us,
             "step 10 comes after settlement: the ledger line is older than the enqueue"
         );
         assert!(record.ended_at >= record.started_at);

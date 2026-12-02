@@ -35,8 +35,8 @@ impl LangflowBridge {
             "input_type": "chat",
             "output_type": "chat",
         });
-        if let Some(session) = request.session {
-            body["session_id"] = json!(session);
+        if let (Some(session), Some(fields)) = (request.session, body.as_object_mut()) {
+            fields.insert("session_id".to_owned(), json!(session));
         }
         let headers = credential_headers(request.backend)?;
         let answer = self

@@ -34,8 +34,11 @@ impl LanggraphBridge {
             "input": {"messages": [{"role": "human", "content": request.text}]},
         });
         for key in ["config", "metadata", "thread_id"] {
-            if let Some(value) = request.params.get(key).filter(|value| !value.is_null()) {
-                body[key] = value.clone();
+            if let (Some(value), Some(fields)) = (
+                request.params.get(key).filter(|value| !value.is_null()),
+                body.as_object_mut(),
+            ) {
+                fields.insert(key.to_owned(), value.clone());
             }
         }
         let headers = credential_headers(request.backend)?;

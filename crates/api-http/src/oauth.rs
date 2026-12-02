@@ -517,6 +517,8 @@ fn redirect(to: &str) -> Response {
 }
 
 /// Every route needs the configured external base; without it the answer is 503.
+// The error is the reply itself, built once on the way out of the request.
+#[allow(clippy::result_large_err)]
 fn configured<S: OAuthFlows>(service: &S) -> Result<(), Response> {
     if service.config().public_base.host_str().is_some() {
         Ok(())
@@ -914,6 +916,8 @@ async fn flow_page<S: OAuthFlows, A: SessionFlows>(
     page(StatusCode::OK, "Authorize", &body)
 }
 
+// The error is the reply itself, built once on the way out of the request.
+#[allow(clippy::result_large_err)]
 async fn form_of(request: Request) -> Result<(Parts, Vec<(String, String)>), Response> {
     let (parts, body) = request.into_parts();
     let bytes = crate::session::read_body(body, BODY_LIMIT)
