@@ -1123,7 +1123,10 @@ def independent_snapshot(
 
 
 def filter_exceptions_from_params(
-    data: object, max_depth: int = 20, keep_none_under: frozenset[str] = frozenset()
+    data: object,
+    max_depth: int = 20,
+    keep_none_under: frozenset[str] = frozenset(),
+    keep_none_at: frozenset[str] = frozenset(),
 ) -> object:
     """
     Recursively filter out Exception objects and callable objects from dicts/lists.
@@ -1136,14 +1139,17 @@ def filter_exceptions_from_params(
     Args:
         data: The data structure to filter (dict, list, or any other type)
         max_depth: Maximum recursion depth to prevent infinite loops
-        keep_none_under: Keys that keep a None value, and None entries inside a list value, such as the
-            enum and default keywords of a JSON schema where null is data
+        keep_none_under: Keys whose list value keeps its None entries, such as the enum keyword of a JSON schema
+        keep_none_at: Keys that keep a None value of their own as well as None entries in a list value, such as
+            the const and default keywords
 
     Returns:
         Filtered data structure with Exception and callable objects removed, or None if the
         entire input was an Exception or callable
     """
-    return _filter_exceptions_from_params(data, max_depth, keep_none_under, keep_none=False)
+    return _filter_exceptions_from_params(
+        data, max_depth, keep_none_under | keep_none_at, keep_none_at, keep_none=False
+    )
 
 
 def _is_unserializable(value: object) -> bool:
@@ -1155,7 +1161,7 @@ def _is_unserializable(value: object) -> bool:
 
 
 def _filter_exceptions_from_params(
-    data: object, max_depth: int, keep_none_under: frozenset[str], keep_none: bool
+    data: object, max_depth: int, keep_none_under: frozenset[str], keep_none_at: frozenset[str], keep_none: bool
 ) -> object:
     if max_depth <= 0:
         return data
@@ -1170,11 +1176,15 @@ def _filter_exceptions_from_params(
                 continue
             try:
                 filtered = _filter_exceptions_from_params(
-                    v, max_depth - 1, keep_none_under, keep_none or (k in keep_none_under and not isinstance(v, dict))
+                    v,
+                    max_depth - 1,
+                    keep_none_under,
+                    keep_none_at,
+                    keep_none or (k in keep_none_under and not isinstance(v, dict)),
                 )
                 if filtered is not None:
                     result[k] = filtered
-                elif v is None and (keep_none or k in keep_none_under):
+                elif v is None and (keep_none or k in keep_none_at):
                     result[k] = None
             except Exception:
                 # Skip values that cause errors during filtering
@@ -1187,7 +1197,7 @@ def _filter_exceptions_from_params(
             if isinstance(item, Exception) or (callable(item) and not isinstance(item, type)):
                 continue
             try:
-                filtered = _filter_exceptions_from_params(item, max_depth - 1, keep_none_under, keep_none)
+                filtered = _filter_exceptions_from_params(item, max_depth - 1, keep_none_under, keep_none_at, keep_none)
                 if filtered is not None or (keep_none and item is None):
                     result_list.append(filtered)
             except Exception:
