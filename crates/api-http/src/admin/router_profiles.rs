@@ -10,11 +10,10 @@ use axum::routing::{get, post};
 use http::HeaderValue;
 use http::header::ETAG;
 use litellm_app::router::smart::admin::{
-    Created, ProfilePatch, ProfileSpec, RouterProfileFlows, issues_json, profile_json,
+    Created, ProfilePatch, ProfileRow, ProfileSpec, RouterProfileFlows, issues_json, profile_json,
 };
 use litellm_domain::ids::OrgId;
 use litellm_domain::smart_routing::profile::RouterKind;
-use litellm_ports::router_profiles::ProfileRow;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
@@ -36,7 +35,10 @@ where
             "/admin/v1/router-profiles",
             get(list::<Au, S>).post(create::<Au, S>),
         )
-        .route("/admin/v1/router-profiles/validate", post(validate::<Au, S>))
+        .route(
+            "/admin/v1/router-profiles/validate",
+            post(validate::<Au, S>),
+        )
         .route(
             "/admin/v1/router-profiles/{id}",
             get(read::<Au, S>)
@@ -238,7 +240,11 @@ async fn create<Au: AdminAuthority, S: RouterProfileFlows>(
     let idem = idem.require()?;
     let (parts, body) = req.into_parts();
     let body: RouterProfileCreateBody = json_body(&parts.headers, body).await?;
-    match st.service.create(&caller.actor, &idem, body.spec()?).await? {
+    match st
+        .service
+        .create(&caller.actor, &idem, body.spec()?)
+        .await?
+    {
         Created::New(row) => Ok(with_etag(created(&profile_json(&row)), row.version)),
         Created::Replay(original) => Ok(ok(&original)),
     }

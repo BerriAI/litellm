@@ -12,14 +12,15 @@ use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::ids::{EventId, OrgId, RouterProfileId};
+use litellm_domain::smart_routing::ConfigIssue;
 use litellm_domain::smart_routing::profile::{
     GroupKinds, RouterKind, RouterProfileConfig, ValidateCtx, validate,
 };
-use litellm_domain::smart_routing::ConfigIssue;
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger};
+pub use litellm_ports::router_profiles::ProfileRow;
 use litellm_ports::router_profiles::{
-    ProfileDraft, ProfileRow, ProfileVisibility, RouterProfileAdminRepo, RouterProfileStoreError,
+    ProfileDraft, ProfileVisibility, RouterProfileAdminRepo, RouterProfileStoreError,
 };
 use litellm_ports::tenancy::Actor;
 use serde_json::{Value, json};
@@ -279,7 +280,12 @@ where
             return Err(AdminFailure::Forbidden);
         }
         let (_, issues) = self
-            .issues(spec.org, spec.kind, spec.config, spec.default_target.as_deref())
+            .issues(
+                spec.org,
+                spec.kind,
+                spec.config,
+                spec.default_target.as_deref(),
+            )
             .await?;
         Ok(issues)
     }

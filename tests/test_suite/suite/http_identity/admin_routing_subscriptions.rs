@@ -212,7 +212,12 @@ async fn org_admin_profile_is_org_private_and_a_global_profile_is_platform_only(
     let resp = oa
         .write(Method::POST, PROFILES)
         .header("idempotency-key", "p1")
-        .json(&semantic(Some(org), "org-router", "org-embed", "org-default"))
+        .json(&semantic(
+            Some(org),
+            "org-router",
+            "org-embed",
+            "org-default",
+        ))
         .send(&rig.app)
         .await;
     let status = resp.status();
@@ -548,8 +553,14 @@ async fn an_org_admin_account_is_org_private_and_a_global_account_is_platform_on
     assert_eq!(mine["org_id"], json!(org.to_string()));
     assert_eq!(mine["monthly_fee"], "20.00");
     assert_eq!(mine["currency"], "EUR");
-    let (status, denied) =
-        post(&rig, &oa, ACCOUNTS, "a2", &account(None, "global", "acct-2")).await;
+    let (status, denied) = post(
+        &rig,
+        &oa,
+        ACCOUNTS,
+        "a2",
+        &account(None, "global", "acct-2"),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(code(&denied), "forbidden");
     let (status, _) = post(
@@ -803,12 +814,21 @@ async fn an_account_names_a_subscription_provider_and_is_unique_per_owner() {
     let (status, stale) = patch(&rig, &admin, &uri, Some("\"1\""), &json!({"name": "late"})).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(code(&stale), "version_conflict");
-    assert_eq!(audit_count(&rig, "subscription_account.create", id).await, 1);
-    assert_eq!(audit_count(&rig, "subscription_account.update", id).await, 1);
+    assert_eq!(
+        audit_count(&rig, "subscription_account.create", id).await,
+        1
+    );
+    assert_eq!(
+        audit_count(&rig, "subscription_account.update", id).await,
+        1
+    );
 
     let (status, _) = delete(&rig, &admin, &uri).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(audit_count(&rig, "subscription_account.delete", id).await, 1);
+    assert_eq!(
+        audit_count(&rig, "subscription_account.delete", id).await,
+        1
+    );
     let (status, _, _) = get(&rig, &admin, &uri).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     // The freed name and provider account are usable again.
@@ -867,7 +887,14 @@ async fn agent_spend_counts_each_call_once_and_is_read_as_its_owners() {
     let global = agent(&rig, None, "global-agent").await;
     // One call is booked in every scope it counts for; only its `org_team` row is summed.
     agent_rollup(&rig, "org_team", &format!("{org}:{team}"), private, "1.50").await;
-    agent_rollup(&rig, "org_team", &format!("{org}:{}", Ulid::new()), private, "2.25").await;
+    agent_rollup(
+        &rig,
+        "org_team",
+        &format!("{org}:{}", Ulid::new()),
+        private,
+        "2.25",
+    )
+    .await;
     agent_rollup(&rig, "org", &org.to_string(), private, "3.75").await;
     agent_rollup(&rig, "team", &team.to_string(), private, "3.75").await;
     agent_rollup(&rig, "org_team", &format!("{org}:{team}"), global, "9").await;
@@ -962,7 +989,8 @@ async fn an_agent_key_acts_as_its_agent_shows_its_secret_once_and_keeps_the_agen
 
     // The keys of the agent are the ones listed with its id, and the key shows the agent.
     let plain = {
-        let (status, made) = post(&rig, &oa, "/admin/v1/keys", "k2", &agent_key(team, "plain")).await;
+        let (status, made) =
+            post(&rig, &oa, "/admin/v1/keys", "k2", &agent_key(team, "plain")).await;
         assert_eq!(status, StatusCode::CREATED);
         made["key_id"].as_str().unwrap().to_owned()
     };
@@ -983,14 +1011,20 @@ async fn an_agent_key_acts_as_its_agent_shows_its_secret_once_and_keeps_the_agen
     assert_eq!(key_agent(&rig, &plain).await, None);
 
     // A rotation is the same agent's key: the successor never loses the agent.
-    let (status, rotated) = post_plain_idem(&rig, &oa, &format!("/admin/v1/keys/{key}/rotate"), "k3").await;
+    let (status, rotated) =
+        post_plain_idem(&rig, &oa, &format!("/admin/v1/keys/{key}/rotate"), "k3").await;
     assert_eq!(status, StatusCode::CREATED);
     let successor = rotated["key_id"].as_str().unwrap();
     assert_ne!(successor, key);
     assert_eq!(key_agent(&rig, successor).await, Some(mine));
 }
 
-async fn post_plain_idem(rig: &AdminRig, who: &Browser, uri: &str, idem: &str) -> (StatusCode, Value) {
+async fn post_plain_idem(
+    rig: &AdminRig,
+    who: &Browser,
+    uri: &str,
+    idem: &str,
+) -> (StatusCode, Value) {
     let resp = who
         .write(Method::POST, uri)
         .header("idempotency-key", idem)

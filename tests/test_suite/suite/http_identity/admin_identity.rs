@@ -603,8 +603,11 @@ impl AdminRig {
             super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
         let passthrough_routes =
             super::admin_passthrough::routes(&base, admin_auth.clone(), public_edge.clone());
-        let routing_subscription_routes =
-            super::admin_routing_subscriptions::routes(&base, admin_auth.clone(), public_edge.clone());
+        let routing_subscription_routes = super::admin_routing_subscriptions::routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
         let app = admin_router(state)
             .merge(me_routes)
             .merge(ops_routes)

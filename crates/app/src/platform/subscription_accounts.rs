@@ -16,8 +16,9 @@ use litellm_domain::platform::subscription::{
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger};
+pub use litellm_ports::subscription::{AccountDraft, AccountRow};
 use litellm_ports::subscription::{
-    AccountDraft, AccountRow, AccountVisibility, SubscriptionAdminRepo, SubscriptionStoreError,
+    AccountVisibility, SubscriptionAdminRepo, SubscriptionStoreError,
 };
 use litellm_ports::tenancy::Actor;
 use rust_decimal::Decimal;
@@ -201,7 +202,11 @@ where
     /// A write to a missing account and to one the caller cannot see are both refused alike,
     /// except for a caller who may write everywhere (D3).
     fn write_denied(actor: &Actor) -> AdminFailure {
-        if allowed(actor, Action::Write(AdminResource::SubscriptionAccounts), None) {
+        if allowed(
+            actor,
+            Action::Write(AdminResource::SubscriptionAccounts),
+            None,
+        ) {
             AdminFailure::NotFound
         } else {
             AdminFailure::Forbidden
