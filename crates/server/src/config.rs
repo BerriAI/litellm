@@ -2134,6 +2134,9 @@ pub(crate) struct ProvidersSection {
     pub(crate) anthropic: AnthropicSection,
     /// Refresh the model lists of the deployments whose spec declares `remote_model_info`.
     pub(crate) model_info_refresh: bool,
+    /// Directories of `*.toml` provider specs appended to the built-in ones (design §7.4.6); read
+    /// at startup and re-read while running.
+    pub(crate) spec_dirs: Vec<PathBuf>,
 }
 
 impl Default for ProvidersSection {
@@ -2141,6 +2144,7 @@ impl Default for ProvidersSection {
         ProvidersSection {
             anthropic: AnthropicSection::default(),
             model_info_refresh: true,
+            spec_dirs: Vec::new(),
         }
     }
 }

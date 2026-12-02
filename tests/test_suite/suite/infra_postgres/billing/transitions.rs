@@ -737,14 +737,17 @@ async fn soft_budget_alert_on_threshold_crossing() {
         spend(&l, budget(), "4.90").await;
         assert!(alerts(&l).await.is_empty());
         spend(&l, budget(), "0.20").await;
-        let dedup = sqlx::query_scalar!(
-            "SELECT dedup_key FROM event_outbox WHERE kind = 'budget_alert'"
-        )
-        .fetch_all(&l.pool)
-        .await
-        .unwrap();
+        let dedup =
+            sqlx::query_scalar!("SELECT dedup_key FROM event_outbox WHERE kind = 'budget_alert'")
+                .fetch_all(&l.pool)
+                .await
+                .unwrap();
         assert_eq!(dedup.len(), 1);
-        assert!(dedup[0].as_deref().is_some_and(|key| key.starts_with("budget_alerts:")));
+        assert!(
+            dedup[0]
+                .as_deref()
+                .is_some_and(|key| key.starts_with("budget_alerts:"))
+        );
         spend(&l, budget(), "3.50").await;
         assert_eq!(
             alerts(&l).await,
@@ -1463,8 +1466,15 @@ async fn contract_overage_pauses_hard_budget_admission_and_flags_the_attestation
         let bystander =
             crate::infra_providers::wire::Target::new("other_ai", "https://api.acme.test/v1", "m");
         let attested = |name: &str| (name == "acme_ai").then(|| ("acme_ai".to_owned(), hash));
+        let review = litellm_ports::jobs::LeaderLease {
+            job: litellm_ports::jobs::JobName("provider_spec_review"),
+            epoch: litellm_ports::jobs::LeaderEpoch(0),
+            instance: litellm_domain::ids::InstanceId::new(ulid::Ulid::new()),
+            last_started: None,
+        };
         let flagged = flag_breached_attestations(
             &attestations,
+            &review,
             &paused,
             &[running.row, bystander.row],
             &attested,

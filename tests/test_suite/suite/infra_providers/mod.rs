@@ -1,7 +1,10 @@
 mod a2a;
 mod anthropic;
+mod appended_specs;
 mod azure_ai;
+mod azure_ai_doc_intelligence;
 mod bedrock;
+mod codestral_fim;
 mod cohere;
 mod compat;
 mod compat_response;
@@ -32,5 +35,6 @@ pub(crate) mod p5_services;
 mod p5_services_media;
 mod p5_services_text;
 mod p5_spec_loader;
+mod reducto;
 mod spec;
 pub(crate) mod wire;

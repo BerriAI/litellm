@@ -3,13 +3,20 @@
 
 use std::collections::BTreeSet;
 
-use litellm_domain::ids::DeploymentId;
-use litellm_ports::spec_attestation::{AttestationError, NewAttestation, SpecAttestationRepo};
+use litellm_domain::ids::{DeploymentId, OrgId};
+use litellm_ports::config::ConfigScope;
+use litellm_ports::jobs::{JobError, LeaderLease};
+use litellm_ports::spec_attestation::{
+    AttestationError, NewAttestation, SpecAttestationRepo, SpecDependents,
+};
 use sqlx::PgPool;
 use ulid::Ulid;
+use uuid::Uuid;
 
-use crate::ids::to_uuid;
+use crate::ids::{from_uuid, to_uuid};
+use crate::jobs::fence;
 use crate::pools::PgPools;
+use crate::revision::bump;
 
 const FOREIGN_KEY_VIOLATION: &str = "23503";
 
@@ -108,11 +115,13 @@ impl SpecAttestationRepo for PgSpecAttestationRepo {
 
     async fn flag_breach(
         &self,
+        lease: &LeaderLease,
         spec_id: &str,
         spec_hash: &[u8; 32],
         deployment: DeploymentId,
     ) -> Result<bool, AttestationError> {
         let mut tx = self.pool.begin().await.map_err(persistence)?;
+        fence(&mut tx, lease).await.map_err(fenced)?;
         let flagged = sqlx::query!(
             "UPDATE provider_spec_attestations SET breach_flagged_at = clock_timestamp()
               WHERE spec_id = $1 AND spec_hash = $2 AND breach_flagged_at IS NULL",
@@ -163,5 +172,63 @@ impl litellm_ports::spec_attestation::AttestationStates for PgSpecAttestationRep
                     })
             })
             .collect()
+    }
+}
+
+impl SpecDependents for PgSpecAttestationRepo {
+    async fn disable(
+        &self,
+        lease: &LeaderLease,
+        deployments: &[DeploymentId],
+    ) -> Result<Vec<DeploymentId>, AttestationError> {
+        if deployments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = deployments.iter().map(|d| to_uuid(d.ulid())).collect();
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        fence(&mut tx, lease).await.map_err(fenced)?;
+        let changed = sqlx::query!(
+            "UPDATE deployments SET admin_state = 'disabled', version = version + 1, updated_at = now()
+              WHERE id = ANY($1) AND deleted_at IS NULL AND admin_state = 'enabled'
+              RETURNING id, owner_org",
+            &ids,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        let scopes: BTreeSet<Option<Uuid>> = changed.iter().map(|row| row.owner_org).collect();
+        for owner in scopes {
+            let scope = owner.map_or(ConfigScope::Global, |org| {
+                ConfigScope::Org(OrgId::new(from_uuid(org)))
+            });
+            bump(&mut tx, &scope)
+                .await
+                .map_err(|error| AttestationError::Persistence(error.to_string()))?;
+        }
+        for row in &changed {
+            let id = DeploymentId::new(from_uuid(row.id));
+            sqlx::query!(
+                "INSERT INTO audit_log (id, actor_kind, actor_id, action, target_kind, target_id, details)
+                 VALUES ($1, 'system', 'provider_spec_removed', 'deployment.disable', 'deployment', $2, $3)",
+                to_uuid(Ulid::new()),
+                id.to_string(),
+                serde_json::json!({ "reason": "provider_spec_unavailable" }),
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+        }
+        tx.commit().await.map_err(persistence)?;
+        Ok(changed
+            .into_iter()
+            .map(|row| DeploymentId::new(from_uuid(row.id)))
+            .collect())
+    }
+}
+
+fn fenced(error: JobError) -> AttestationError {
+    match error {
+        JobError::Fenced { mine, current } => AttestationError::Fenced { mine, current },
+        other => AttestationError::Persistence(other.to_string()),
     }
 }

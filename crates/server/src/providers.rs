@@ -5,6 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use futures_util::future::BoxFuture;
 use http::HeaderName;
 use litellm_app::config::SnapshotHandle;
@@ -23,13 +25,16 @@ use litellm_infra_cloud_auth::ibm_iam::IBM_IAM_ENDPOINT;
 use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_providers_agents::a2a::A2aDeps;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{
-    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, TEXTRACT_ID,
+    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, SAGEMAKER_CHAT_ID,
+    SAGEMAKER_NOVA_ID, TEXTRACT_ID,
 };
 use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
+use litellm_infra_providers_compat::appended::AppendedSpecs;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
@@ -44,7 +49,10 @@ use litellm_ports::provider::{
     ProviderId, ProviderRegistry, RegistryError, ResolvedCredentials, TokenSource, TokenSourceError,
 };
 use litellm_ports::secrets::SecretResolver;
+use litellm_ports::spec_attestation::SpecAttestationRepo;
 use litellm_util::secret::SecretValue;
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 
 const AWS_REGION_PARAM: &str = "region";
 const GDC_ID: &str = "gdc";
@@ -72,13 +80,30 @@ pub(crate) enum ProvidersError {
 }
 
 /// The alias table of the built-in adapters and the specs, built once at startup.
-pub(crate) fn alias_table(specs: &SpecSet) -> Result<AliasTable, AliasError> {
+pub(crate) fn alias_table(
+    specs: &SpecSet,
+    appended: &AppendedSpecs,
+) -> Result<AliasTable, AliasError> {
     let spec_names = specs.iter().map(|spec| Declared {
         provider: ProviderId(spec.spec().id.clone()),
         aliases: spec.spec().aliases.clone(),
         variants: BTreeMap::new(),
     });
-    AliasTable::from_adapters(builtin_aliases().into_iter().chain(spec_names))
+    AliasTable::from_adapters(
+        builtin_aliases()
+            .into_iter()
+            .chain(spec_names)
+            .chain(
+                appended
+                    .aliases()
+                    .into_iter()
+                    .map(|(id, aliases)| Declared {
+                        provider: ProviderId(id),
+                        aliases,
+                        variants: BTreeMap::new(),
+                    }),
+            ),
+    )
 }
 
 /// What the native and family adapters are built from.
@@ -163,6 +188,7 @@ fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps 
 /// consumed by its ports, so the one that formats credentials is a second instance.
 pub(crate) fn build(
     specs: &SpecSet,
+    appended: &AppendedSpecs,
     aliases: &AliasTable,
     deps: &CompatDeps,
     native: NativeDeps,
@@ -187,6 +213,7 @@ pub(crate) fn build(
         litellm_infra_providers_aws::all(bedrock)?,
         litellm_infra_providers_azure_ai::all(deps)?,
         litellm_infra_providers_compat::all(deps, specs)?,
+        litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
     ]
     .concat();
     Ok(Providers {
@@ -367,7 +394,15 @@ impl TokenSource for AwsSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if ![BEDROCK_ID, SAGEMAKER_ID, POLLY_ID, TEXTRACT_ID].contains(&d.provider.as_str()) {
+            let aws_providers = [
+                BEDROCK_ID,
+                SAGEMAKER_ID,
+                SAGEMAKER_CHAT_ID,
+                SAGEMAKER_NOVA_ID,
+                POLLY_ID,
+                TEXTRACT_ID,
+            ];
+            if !aws_providers.contains(&d.provider.as_str()) {
                 return Err(refused(row));
             }
             let CredentialPayload::Aws(payload) = self.store.open(row).await.map_err(failed)?
@@ -868,5 +903,45 @@ impl PassthroughCredentials for ProductionCredentials {
                 }),
             }
         })
+    }
+}
+
+/// How often the appended spec directories are read again.
+const SPEC_RELOAD_PERIOD: Duration = Duration::from_secs(10);
+
+/// Reads the attestations and the appended spec directories every [`SPEC_RELOAD_PERIOD`] until
+/// `stop`, so every instance serves the same view of the appended specs.
+pub(crate) async fn reload_appended_specs(
+    specs: Arc<AppendedSpecs>,
+    attestations: PgSpecAttestationRepo,
+    stop: CancellationToken,
+) {
+    let mut ticker =
+        tokio::time::interval_at(Instant::now() + SPEC_RELOAD_PERIOD, SPEC_RELOAD_PERIOD);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = ticker.tick() => reload_once(&specs, &attestations).await,
+        }
+    }
+}
+
+async fn reload_once(specs: &AppendedSpecs, attestations: &PgSpecAttestationRepo) {
+    let attested = match attestations.attested_hashes().await {
+        Ok(attested) => attested,
+        Err(error) => {
+            tracing::error!(event = "spec_attestations_unreadable", %error);
+            return;
+        }
+    };
+    let report = specs.refresh(&attested);
+    if !report.loaded.is_empty() || !report.unavailable.is_empty() {
+        tracing::warn!(
+            event = "appended_provider_specs_changed",
+            loaded = ?report.loaded,
+            unavailable = ?report.unavailable,
+            "the adapter of a loaded spec is rebuilt at the next start"
+        );
     }
 }

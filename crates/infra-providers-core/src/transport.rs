@@ -17,6 +17,7 @@ use litellm_ports::provider::{Call, DeploymentView, UpstreamError};
 use crate::error::transport_error;
 
 const PURPOSE: &str = "provider";
+const VENDOR_PURPOSE: &str = "provider_vendor_url";
 
 /// What picks the pod of a K8s Service endpoint for one attempt: the caller's session id (never
 /// a generated one) and the attempt's index, which walks the rendezvous ranking on retries.
@@ -164,6 +165,45 @@ impl Transport {
             egress,
         };
         Ok(Transport { http, route })
+    }
+
+    /// The outbound path to `url`, an address the upstream named (a presigned upload, a result
+    /// location): the deployment's URL policy and egress apply to its origin, and its pool is its
+    /// own and carries no deployment credential, so nothing of the deployment is sent to it.
+    pub fn for_vendor_url(
+        http: HttpClients,
+        global_policy: UrlPolicy,
+        d: &DeploymentView<'_>,
+        url: &url::Url,
+    ) -> Result<Transport, UpstreamError> {
+        let origin = PoolKey::origin_of(url).ok_or(UpstreamError {
+            class: UpstreamErrorClass::Server,
+            status: None,
+            provider_code: None,
+            retry_after: None,
+            sent: false,
+        })?;
+        let (policy, egress) = match d.row.owner_org {
+            None => (global_policy, Egress::Configured),
+            Some(_) => {
+                let egress = http.org_egress(url).map_err(|err| transport_error(&err))?;
+                (UrlPolicy::public_only(), egress)
+            }
+        };
+        let key = PoolKey {
+            purpose: VENDOR_PURPOSE.to_owned(),
+            origin,
+            tls: TlsProfile::Default,
+            credential: None,
+        };
+        Ok(Transport {
+            http,
+            route: Route::Url {
+                key,
+                policy,
+                egress,
+            },
+        })
     }
 
     /// This transport with `tls` for its origin. A K8s route keeps its pod clients.

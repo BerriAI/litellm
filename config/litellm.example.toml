@@ -573,6 +573,11 @@ default_timeout = "10s"
 # Refresh, every 300 seconds on each serving instance, the model lists of the deployments whose
 # provider spec declares `[model_listing] remote_model_info = true`. The lists stay in memory.
 # model_info_refresh = true
+# Directories of `*.toml` provider specs appended to the built-in ones (design 7.4.6). An appended
+# spec is `unverified` or `attested`, cannot take a built-in id or alias, and cannot name a hook.
+# The directories are read at startup and every 10 seconds; a spec whose file is removed disables
+# the deployments that use it, and a changed or new spec gets its adapter at the next start.
+# spec_dirs = ["/etc/litellm/provider-specs"]
 
 [oauth]
 # Renew, on the elected leader once a minute, the access tokens of provider OAuth credentials

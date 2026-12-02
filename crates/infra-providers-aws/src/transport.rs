@@ -114,6 +114,7 @@ pub(crate) enum Host {
     Polly,
     Textract,
     AgentCore,
+    SageMaker,
 }
 
 impl Host {
@@ -123,6 +124,7 @@ impl Host {
             Host::Polly => ["polly", "polly-fips"],
             Host::Textract => ["textract", "textract-fips"],
             Host::AgentCore => ["bedrock-agentcore", "bedrock-agentcore-fips"],
+            Host::SageMaker => ["runtime", "runtime-fips"],
         }
     }
 
@@ -132,6 +134,10 @@ impl Host {
         let service = labels.next()?;
         if !self.service_labels().contains(&service) {
             return None;
+        }
+        if self == Host::SageMaker {
+            // The label after `runtime[-fips]` is `sagemaker`: `runtime.sagemaker.<region>`.
+            labels.next().filter(|label| *label == "sagemaker")?;
         }
         let region = labels.next().filter(|region| is_valid_region(region))?;
         let rest: Vec<&str> = labels.collect();
@@ -186,6 +192,7 @@ pub(crate) fn region_in(host: Host, d: &DeploymentView<'_>, model: &str) -> Opti
         .or_else(|| match host {
             Host::AgentCore => runtime_arn_region(model),
             Host::BedrockRuntime | Host::Polly | Host::Textract => region_of_arn(model),
+            Host::SageMaker => None,
         })
         .filter(|region| is_valid_region(region))
         .map(str::to_owned)

@@ -6,6 +6,7 @@
 
 pub use litellm_infra_providers_core::{adapter, bound, params, spec};
 
+pub mod appended;
 pub mod quirks;
 pub mod services;
 pub mod spec_loader;
@@ -165,6 +166,10 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("nvidia_nim", include_str!("../specs/nvidia_nim.toml")),
     ("sail", include_str!("../specs/sail.toml")),
     ("codestral", include_str!("../specs/codestral.toml")),
+    (
+        "text-completion-codestral",
+        include_str!("../specs/text-completion-codestral.toml"),
+    ),
     ("infinity", include_str!("../specs/infinity.toml")),
     ("serper", include_str!("../specs/serper.toml")),
     ("nimble", include_str!("../specs/nimble.toml")),
@@ -194,6 +199,20 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
         include_str!("../../infra-providers-openai/specs/azure.toml"),
     ),
 ];
+
+/// One adapter per appended spec being served (§7.4.6).
+pub fn appended(
+    deps: &adapter::CompatDeps,
+    loaded: &spec_loader::LoadedSpecs,
+) -> Result<Vec<litellm_ports::provider::ProviderPorts>, adapter::UnregisteredQuirk> {
+    loaded
+        .iter()
+        .map(|spec| {
+            adapter::CompatAdapter::new(deps.clone(), std::sync::Arc::clone(spec))
+                .map(adapter::CompatAdapter::ports)
+        })
+        .collect()
+}
 
 /// One adapter per spec of the set.
 pub fn all(
