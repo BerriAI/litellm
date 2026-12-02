@@ -6427,6 +6427,18 @@ _SHUTDOWN_RECONNECT_WAIT_SECONDS: Final = 5.0
 _SHUTDOWN_ENGINE_EXIT_WAIT_SECONDS: Final = 5.0
 
 
+class _DynamicAttributes(Protocol):
+    def __getattr__(self, name: str, /) -> object: ...
+
+
+class _FindFirstTable(Protocol):
+    async def find_first(self, *, where: Mapping[str, object]) -> object: ...
+
+
+async def _find_spend_row(database: _DynamicAttributes, where: Mapping[str, object]) -> object:
+    return await require_attributes(database.l, _FindFirstTable, "find_first").find_first(where=where)
+
+
 class _ForcedRecreateDeclined(Exception):
     """A forced recreate was declined by the engine-generation guard.
 
@@ -6911,7 +6923,7 @@ class PrismaClient:
                 )
                 return await config_table.find_first(where={key: value})
             elif table_name == "spend":
-                return await self.db.l.find_first(where={key: value})
+                return await _find_spend_row(self.db, {key: value})
             return None
 
         try:
