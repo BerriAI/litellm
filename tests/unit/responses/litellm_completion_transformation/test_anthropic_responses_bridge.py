@@ -1661,6 +1661,28 @@ async def test_previous_response_id_sends_a_stored_interleaved_turn_back_in_its_
     ]
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.asyncio
+async def test_previous_response_id_sends_a_stored_refused_interleaved_turn_back_in_its_original_order(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    content: Final = (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT)
+    route: Final = _story_output(respx_mock, content, stream, refused=True)
+    stored_turn: Final = _stored_story_turn(content, stream)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-story-turn",
+            input=list(_STORY_FOLLOW_UP),
+            tools=[_STORY_WEATHER_TOOL],
+            api_key="mock_api_key",
+            client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
+        )
+
+    assert _sent_assistant_content(route) == list(content)
+
+
 def test_streamed_interleaved_thinking_that_stays_merged_completes_with_the_items_it_streamed(
     respx_mock: respx.MockRouter,
 ) -> None:
