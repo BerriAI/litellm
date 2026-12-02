@@ -12,7 +12,7 @@ import pytest
 from fakeredis import FakeRedis as FakeSyncRedis
 from fakeredis import FakeServer
 from fakeredis.aioredis import FakeRedis
-from prisma.errors import DataError
+from prisma.errors import DataError, TransactionExpiredError
 from pydantic import TypeAdapter
 
 from litellm import in_memory_llm_clients_cache
@@ -288,3 +288,17 @@ async def test_a_retried_delivery_backs_off_instead_of_parking_when_its_lock_tim
     result: Final = await repository.apply_pending(apply, max_attempts=2, retry_only=True)
 
     assert (result.failed, result.parked, ledger.attempts) == (1, (), 2)
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_delivery_whose_transaction_expired_waits_for_the_next_flush_instead_of_the_retry_queue() -> None:
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger))
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+        raise TransactionExpiredError("Transaction already closed: the timeout for this transaction was 60000 ms")
+
+    result: Final = await repository.apply_pending(apply, retry_only=False)
+
+    assert (result.deferred, result.failed, result.error) == (1, 0, "TransactionExpiredError")
+    assert (ledger.pending, ledger.attempts) == (True, 0)
