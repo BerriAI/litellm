@@ -593,6 +593,17 @@ def _system_string_after_guardrail(system: str, guardrail_response: str) -> str:
     return guardrail_response if billing_header is None else f"{billing_header}\n{guardrail_response}"
 
 
+def _string_system_keeping_billing_header(
+    system: object, converted_rows: Sequence[Mapping[str, object] | None]
+) -> str | None:
+    if not isinstance(system, str) or claude_code_billing_header_text(system, only_claude_code_fields=True) is None:
+        return None
+    contents: Final = tuple(row["content"] for row in converted_rows if row is not None)
+    if len(contents) != 1 or not isinstance(only_content := contents[0], str):
+        return None
+    return _system_string_after_guardrail(system, only_content)
+
+
 def _write_back_message_text(message: _WritableMessage, target: MessageTextTarget, response: str) -> None:
     content: Final = message.get("content", None)
     if content is None:
@@ -1349,6 +1360,12 @@ class AnthropicMessagesHandler(BaseTranslation):
             for message in leading_systems
             if isinstance(message, dict)
         )
+        string_system: Final = (
+            None if include_existing_system else _string_system_keeping_billing_header(system, converted_rows)
+        )
+        if string_system is not None:
+            data["system"] = string_system  # rebind-ok: write-back mutates the request payload in place
+            return
         folded: Final[list[object]] = existing_blocks + [  # mutable-ok: API message payload
             block
             for row in converted_rows
