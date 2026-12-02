@@ -344,15 +344,54 @@ def test_rows_rewritten_to_the_deployments_model_draw_from_the_pool_of_the_model
     assert plan.scopes == (BatchEnqueuedTokenScope(key="model", value="batch-gpt", limit=2000, tokens=30),)
 
 
+def _named_snapshot_beside_openai_wildcard(name: str) -> str:
+    return name if name == "openai/gpt-5.5-2026-04-23" else _openai_wildcard(name)
+
+
 @pytest.mark.parametrize(
-    ("team_limits", "lifts_all"),
-    [({"gpt-5.5": 1000, "gpt-5.4-nano": 1000}, True), ({"gpt-5.5": 1000}, False)],
-    ids=["every model the batch runs", "only some models the batch runs"],
+    ("named_pools", "expected"),
+    [
+        ({}, ()),
+        (
+            {"openai/gpt-5.5-2026-04-23": 3000},
+            (BatchEnqueuedTokenScope(key="model", value="openai/gpt-5.5-2026-04-23", limit=3000, tokens=30),),
+        ),
+    ],
+    ids=["named entry without a pool", "named entry with its own pool"],
 )
-def test_only_a_team_allocation_on_every_model_lifts_the_per_minute_counters(team_limits, lifts_all):
+def test_a_batch_a_named_snapshot_entry_serves_never_draws_from_the_wildcard_pool_its_short_name_falls_under(
+    named_pools, expected
+):
+    plan: Final = plan_batch_enqueued_tokens(
+        UserAPIKeyAuth(api_key="k"),
+        BatchEnqueuedTokenLimits((), MappingProxyType({"openai/*": 2000, **named_pools})),
+        row_tokens_by_model={"openai/gpt-5.5-2026-04-23": 30},
+        row_tokens_by_serving_model={"openai/gpt-5.5-2026-04-23": 30},
+        routing_model="openai/gpt-5.5-2026-04-23",
+        batch_tokens=30,
+        model_group_of=str,
+        pool_group_of=_named_snapshot_beside_openai_wildcard,
+    )
+    assert plan.scopes == expected
+
+
+@pytest.mark.parametrize(
+    ("team_limits", "pools", "lifts_all"),
+    [
+        ({"gpt-5.5": 1000, "gpt-5.4-nano": 1000}, {"gpt-5.5": 2000, "gpt-5.4-nano": 2000}, True),
+        ({"gpt-5.5": 1000}, {"gpt-5.5": 2000, "gpt-5.4-nano": 2000}, False),
+        ({"gpt-5.5": 1000, "gpt-5.4-nano": 10**12}, {"gpt-5.5": 2000}, False),
+    ],
+    ids=[
+        "every model the batch runs, each with a pool",
+        "only some models the batch runs",
+        "every model the batch runs, one without a pool",
+    ],
+)
+def test_only_a_team_allocation_on_every_pooled_model_lifts_the_per_minute_counters(team_limits, pools, lifts_all):
     plan: Final = plan_batch_enqueued_tokens(
         _team_user("team-1", team_limits),
-        BatchEnqueuedTokenLimits((), MappingProxyType({"gpt-5.5": 2000})),
+        BatchEnqueuedTokenLimits((), MappingProxyType(pools)),
         row_tokens_by_model={"gpt-5.4-nano": 20},
         row_tokens_by_serving_model={"gpt-5.4-nano": 20},
         routing_model="gpt-5.5",
@@ -362,6 +401,20 @@ def test_only_a_team_allocation_on_every_model_lifts_the_per_minute_counters(tea
     )
     assert plan.lifts_all is lifts_all
     assert plan.project_covers_batch is False
+
+
+def test_a_team_allocation_lifts_the_per_minute_counters_when_a_model_routed_upload_rewrote_its_rows():
+    plan: Final = plan_batch_enqueued_tokens(
+        _team_user("team-1", {"batch-pool-gpt": 1000}),
+        BatchEnqueuedTokenLimits((), MappingProxyType({"batch-pool-gpt": 2000})),
+        row_tokens_by_model={"gpt-5.4-mini": 30},
+        row_tokens_by_serving_model={"batch-pool-gpt": 30},
+        routing_model="batch-pool-gpt",
+        batch_tokens=30,
+        model_group_of=str,
+        pool_group_of=str,
+    )
+    assert plan.lifts_all is True
 
 
 def test_a_model_pool_alone_never_lifts_the_per_minute_counters():

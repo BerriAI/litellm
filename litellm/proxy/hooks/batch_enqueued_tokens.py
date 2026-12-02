@@ -11,6 +11,7 @@ cancelled).
 """
 
 import asyncio
+import functools
 import itertools
 import logging
 import math
@@ -329,18 +330,19 @@ def _model_groups(model: str, model_group_of: Callable[[str], str]) -> frozenset
     return frozenset(model_group_of(candidate) for candidate in names)
 
 
+def _serving_group(model: str, pool_group_of: Callable[[str], str]) -> frozenset[str]:
+    return frozenset((pool_group_of(model),))
+
+
 def _limited_model_charges(
     limits: Mapping[str, int],
     tokens_by_model: Mapping[str, int],
     model_group_of: Callable[[str], str],
+    groups_of: Callable[[str], frozenset[str]],
 ) -> Iterator[tuple[str, int, int]]:
     group_limits: Final = _tightest_limit_by_group(limits, model_group_of)
     return itertools.chain.from_iterable(
-        (
-            (group, group_limits[group], tokens)
-            for group in _model_groups(model, model_group_of)
-            if group in group_limits
-        )
+        ((group, group_limits[group], tokens) for group in groups_of(model) if group in group_limits)
         for model, tokens in tokens_by_model.items()
     )
 
@@ -374,6 +376,7 @@ def resolve_model_batch_enqueued_token_scopes(
     routing_model: str | None,
     batch_tokens: int,
     model_group_of: Callable[[str], str],
+    groups_of: Callable[[str], frozenset[str]],
 ) -> tuple[BatchEnqueuedTokenScope, ...]:
     """One scope per limited model group a batch touches, under the tightest limit keyed by any of its names.
 
@@ -381,12 +384,13 @@ def resolve_model_batch_enqueued_token_scopes(
     every other model a row names is charged that row's tokens, so neither can hide behind the other.
     A scope is the owner's share of the group, or the group's own pool when there is no owner.
     """
-    row_charges: Final = tuple(_limited_model_charges(limits, row_tokens_by_model, model_group_of))
+    row_charges: Final = tuple(_limited_model_charges(limits, row_tokens_by_model, model_group_of, groups_of))
     routing_charges: Final = tuple(
         _limited_model_charges(
             limits,
             MappingProxyType({routing_model: batch_tokens}) if routing_model else _NO_MODEL_LIMITS,
             model_group_of,
+            groups_of,
         )
     )
     charges: Final = (*row_charges, *routing_charges)
@@ -420,6 +424,7 @@ def resolve_project_model_batch_enqueued_token_scopes(
         routing_model=routing_model,
         batch_tokens=batch_tokens,
         model_group_of=model_group_of,
+        groups_of=functools.partial(_model_groups, model_group_of=model_group_of),
     )
 
 
@@ -435,17 +440,23 @@ def plan_batch_enqueued_tokens(
 ) -> BatchEnqueuedTokenPlan:
     """The scopes a batch reserves, and which per-minute counters they stand in for.
 
-    A key or team limit, or a team allocation on every model the batch runs, replaces every per-minute
-    counter. A project allocation on every model replaces the per-minute ones but keeps the daily ones,
-    and a model group's pool replaces nothing, since it is shared by every caller of the group. Rows draw
-    from the pool of the model that serves them, which differs from the model a row names once a model-routed
-    upload rewrote it to the deployment's model, and a model only a wildcard route serves draws from that
-    route's pool.
+    A key or team limit, or a team allocation on every model serving the batch where each of those models has a
+    pool, replaces every per-minute counter, so an allocation stored on a model without a pool only ever caps the
+    team. A project allocation on every model serving the batch replaces the per-minute ones but keeps the daily
+    ones, and a model group's pool replaces nothing, since it is shared by every caller of the group. Rows draw from
+    the pool of the model that serves them, which differs from the model a row names once a model-routed upload
+    rewrote it to the deployment's model, and a model only a wildcard route serves draws from that route's pool. A
+    row draws only from the pool of the one group serving it, never from a pool its date-stripped or latest-alias
+    name would resolve to, since a named entry wins over a wildcard route.
     """
     team_limits: Final = _read_team_model_limits(user_api_key_dict)
-    models: Final = () if routing_model is None else (routing_model, *row_tokens_by_model)
+    pooled_groups: Final = _tightest_limit_by_group(limits.pools, pool_group_of).keys()
+    pooled_team_limits: Final = MappingProxyType(
+        {model: limit for model, limit in team_limits.items() if pool_group_of(model) in pooled_groups}
+    )
+    models: Final = () if routing_model is None else (routing_model, *row_tokens_by_serving_model)
     lifts_all: Final = bool(limits.key_and_team_scopes) or (
-        bool(models) and _limits_every_model(team_limits, models, model_group_of)
+        bool(models) and _limits_every_model(pooled_team_limits, models, model_group_of)
     )
     return BatchEnqueuedTokenPlan(
         scopes=(
@@ -465,6 +476,7 @@ def plan_batch_enqueued_tokens(
                 routing_model=routing_model,
                 batch_tokens=batch_tokens,
                 model_group_of=model_group_of,
+                groups_of=functools.partial(_model_groups, model_group_of=model_group_of),
             ),
             *resolve_model_batch_enqueued_token_scopes(
                 "model",
@@ -474,6 +486,7 @@ def plan_batch_enqueued_tokens(
                 routing_model=routing_model,
                 batch_tokens=batch_tokens,
                 model_group_of=pool_group_of,
+                groups_of=functools.partial(_serving_group, pool_group_of=pool_group_of),
             ),
         ),
         lifts_all=lifts_all,

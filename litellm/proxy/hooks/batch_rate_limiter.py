@@ -289,6 +289,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         self._model_batch_enqueued_token_pools: Final = model_batch_enqueued_token_pools
         self._wildcard_route: Final = wildcard_route
         self._warned_unsupported_model_skip = False
+        self._warned_opt_out_skips_pools = False
 
     def _get_file_bound_batch_model(self, data: Mapping[str, object]) -> str | None:
         """Resolve the model bound to the batch input file ID.
@@ -554,6 +555,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             return False, None
 
         if general_settings.get("disable_batch_input_file_rate_limiting") is True:
+            self._warn_once_that_an_opt_out_skips_pools("disable_batch_input_file_rate_limiting")
             return True, None
 
         skip_providers: Final = general_settings.get("skip_batch_input_file_rate_limiting_for_providers") or []
@@ -561,6 +563,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             batch_provider: Final = self._resolve_batch_provider(self._get_batch_routing_model(data))
             if batch_provider and batch_provider in skip_providers:
                 verbose_proxy_logger.debug("Skipping batch input file processing for provider=%s", batch_provider)
+                self._warn_once_that_an_opt_out_skips_pools("skip_batch_input_file_rate_limiting_for_providers")
                 return True, None
 
         descriptors: Final = await self._create_batch_rate_limit_descriptors(
@@ -576,6 +579,16 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             return True, None
 
         return False, descriptors
+
+    def _warn_once_that_an_opt_out_skips_pools(self, setting: str) -> None:
+        if self._warned_opt_out_skips_pools or not self._model_batch_enqueued_token_pools():
+            return
+        self._warned_opt_out_skips_pools = True
+        verbose_proxy_logger.warning(
+            "general_settings.%s skips reading batch input files, so the batches it skips are not counted "
+            "against any model_info.batch_enqueued_token_limit pool.",
+            setting,
+        )
 
     def _warn_if_unsupported_model_skip_configured(self, general_settings: Mapping[str, object]) -> None:
         """Warn once that ``skip_batch_input_file_rate_limiting_for_models`` is a no-op.

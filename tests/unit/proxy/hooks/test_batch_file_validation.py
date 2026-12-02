@@ -7,6 +7,7 @@ VERIA-39 regression tests:
   models the caller is not authorized to use.
 """
 
+import logging
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
@@ -599,6 +600,42 @@ async def test_pre_call_skips_file_fetch_when_disabled_in_general_settings():
 
     assert result == {"input_file_id": "file-abc123"}
     rate_limiter.parallel_request_limiter.batch_rate_limit_descriptors.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pools", "expected_warnings"),
+    [(MappingProxyType({"gpt-4o-mini": 2000}), 1), (MappingProxyType({}), 0)],
+    ids=["a pool is configured", "no pool is configured"],
+)
+async def test_disabling_batch_input_file_reads_warns_once_that_the_pools_go_unenforced(
+    caplog: pytest.LogCaptureFixture, pools: Mapping[str, int], expected_warnings: int
+):
+    from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
+
+    rate_limiter = PROXY_BatchRateLimiter(
+        internal_usage_cache=MagicMock(),
+        parallel_request_limiter=_mock_parallel_request_limiter(),
+        model_batch_enqueued_token_pools=lambda: pools,
+    )
+    user = UserAPIKeyAuth(api_key="sk-ok", user_id="alice", models=["*"])
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"disable_batch_input_file_rate_limiting": True}),
+        caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"),
+    ):
+        for _ in range(2):
+            await rate_limiter.async_pre_call_hook(
+                user_api_key_dict=user, cache=MagicMock(), data={"input_file_id": "file-abc123"}, call_type="acreate_batch"
+            )
+
+    pool_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "disable_batch_input_file_rate_limiting" in record.getMessage()
+        and "batch_enqueued_token_limit pool" in record.getMessage()
+    ]
+    assert len(pool_warnings) == expected_warnings
 
 
 @pytest.mark.asyncio
@@ -2754,13 +2791,27 @@ def _capped_team_user(team_limits: Mapping[str, int]) -> UserAPIKeyAuth:
 @pytest.mark.asyncio
 async def test_a_team_allocation_on_every_model_the_batch_runs_lifts_the_per_minute_and_daily_counters():
     rate_limiter, local_cache = _enqueued_rate_limiter(
-        model_batch_enqueued_token_pools=MappingProxyType({"gpt-4o-mini": 10**7})
+        model_batch_enqueued_token_pools=MappingProxyType({"gpt-4o-mini": 10**7, "gpt-5.5": 10**7})
     )
     capped: Final = _capped_team_user({"gpt-4o-mini": 10**6, "gpt-5.5": 10**6})
 
     data: Final = await _submit_batch(rate_limiter, local_cache, capped, _MIXED_MODEL_BATCH_FILE_CONTENT)
 
     assert data["_batch_token_count"] > 10
+
+
+@pytest.mark.asyncio
+async def test_a_team_allocation_stored_on_a_model_without_a_pool_keeps_the_per_minute_counters():
+    rate_limiter, local_cache = _enqueued_rate_limiter(
+        model_batch_enqueued_token_pools=MappingProxyType({"gpt-4o-mini": 10**7})
+    )
+    capped: Final = _capped_team_user({"gpt-4o-mini": 10**6, "gpt-5.5": 10**12})
+
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(rate_limiter, local_cache, capped, _MIXED_MODEL_BATCH_FILE_CONTENT)
+
+    assert exc.value.status_code == 429
+    assert "Batch enqueued token limit" not in str(exc.value.detail)
 
 
 @pytest.mark.asyncio

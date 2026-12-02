@@ -1,6 +1,7 @@
 """Refuses team or project per-model batch allocations that would add up past a model group's shared pool."""
 
 from collections.abc import Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias
 
 from fastapi import HTTPException
@@ -37,29 +38,25 @@ class _AllocationRow(BaseModel):
 
 
 _ALLOCATION_ROWS: Final = TypeAdapter(tuple[_AllocationRow, ...])
-_OTHER_TEAM_ALLOCATIONS_SQL: Final = (
-    'SELECT (metadata -> $1::text)::text AS allocations FROM "LiteLLM_TeamTable" '
-    "WHERE metadata -> $1::text IS NOT NULL AND team_id <> $2"
+_OTHER_ALLOCATIONS_SQL: Final[Mapping[AllocationOwner, str]] = MappingProxyType(
+    {
+        "team": (
+            'SELECT (metadata -> $1::text)::text AS allocations FROM "LiteLLM_TeamTable" '
+            "WHERE metadata -> $1::text IS NOT NULL AND team_id <> $2"
+        ),
+        "project": (
+            'SELECT (metadata -> $1::text)::text AS allocations FROM "LiteLLM_ProjectTable" '
+            "WHERE metadata -> $1::text IS NOT NULL AND project_id <> $2"
+        ),
+    }
 )
-_OTHER_PROJECT_ALLOCATIONS_SQL: Final = (
-    'SELECT (metadata -> $1::text)::text AS allocations FROM "LiteLLM_ProjectTable" '
-    "WHERE metadata -> $1::text IS NOT NULL AND project_id <> $2"
-)
-
-
-def _other_allocations_sql(owner: AllocationOwner) -> str:
-    match owner:
-        case "team":
-            return _OTHER_TEAM_ALLOCATIONS_SQL
-        case "project":
-            return _OTHER_PROJECT_ALLOCATIONS_SQL
 
 
 async def _other_allocations(
     db: RawQueryDatabase, owner: AllocationOwner, owner_id: str | None
 ) -> tuple[Mapping[str, int], ...]:
     rows: Final = _ALLOCATION_ROWS.validate_python(
-        await db.query_raw(_other_allocations_sql(owner), MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY, owner_id or "")
+        await db.query_raw(_OTHER_ALLOCATIONS_SQL[owner], MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY, owner_id or "")
     )
     return tuple(parse_model_batch_enqueued_token_limits(row.allocations) for row in rows)
 
