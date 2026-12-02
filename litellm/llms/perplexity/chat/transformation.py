@@ -4,7 +4,7 @@ Translate from OpenAI's `/v1/chat/completions` to Perplexity's `/v1/chat/complet
 
 from collections.abc import Coroutine, Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Final, Literal, overload
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -18,7 +18,13 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionAnnotation, ChatCompletionAnnotationURLCitation
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionAnnotation,
+    ChatCompletionAnnotationURLCitation,
+    ChatCompletionAssistantMessage,
+    ChatCompletionTextObject,
+)
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 from litellm.utils import declared_value_factory, is_explicitly_disabled_factory
 
@@ -52,14 +58,13 @@ def _accepts_tools(model: str, provider: str | None) -> bool:
     )
 
 
-def _send_empty_assistant_content_as_text_part(messages: list[AllMessageValues]) -> list[AllMessageValues]:
+def _with_empty_content_as_text_part(message: AllMessageValues) -> AllMessageValues:
     """Perplexity rejects an assistant message whose content is "" but accepts one empty text part"""
-    return [
-        cast(AllMessageValues, {**message, "content": [{"type": "text", "text": ""}]})
-        if message.get("role") == "assistant" and message.get("content") == ""
-        else message
-        for message in messages
-    ]
+    if message["role"] != "assistant" or message.get("content") != "":
+        return message
+    text_part: Final[ChatCompletionTextObject] = {"type": "text", "text": ""}
+    accepted: Final[ChatCompletionAssistantMessage] = {**message, "content": [text_part]}
+    return accepted
 
 
 class PerplexityChatConfig(OpenAIGPTConfig):
@@ -84,31 +89,35 @@ class PerplexityChatConfig(OpenAIGPTConfig):
     ) -> tuple[str | None, str | None]:
         return self._get_openai_compatible_provider_info(api_base, api_key)
 
-    # fmt: off
+    @overload
+    def _transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: overrides the parent signature
+        model: str,
+        is_async: Literal[True],
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...  # mutable-ok: overrides the parent signature
 
     @overload
     def _transform_messages(
-        self, messages: list[AllMessageValues], model: str, is_async: Literal[True]
-    ) -> Coroutine[object, object, list[AllMessageValues]]:
-        ...
-
-    @overload
-    def _transform_messages(
-        self, messages: list[AllMessageValues], model: str, is_async: Literal[False] = False
-    ) -> list[AllMessageValues]:
-        ...
-
-    # fmt: on
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: overrides the parent signature
+        model: str,
+        is_async: Literal[False] = False,
+    ) -> list[AllMessageValues]: ...  # mutable-ok: overrides the parent signature
 
     def _transform_messages(
-        self, messages: list[AllMessageValues], model: str, is_async: bool = False
-    ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
-        accepted_messages: Final = _send_empty_assistant_content_as_text_part(
-            fill_empty_content_on_reasoning_only_assistant_messages(messages)
-        )
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: overrides the parent signature
+        model: str,
+        is_async: bool = False,
+    ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:  # mutable-ok: parent signature
+        accepted_messages: Final = [
+            _with_empty_content_as_text_part(message)
+            for message in fill_empty_content_on_reasoning_only_assistant_messages(messages)
+        ]
         if is_async:
-            return super()._transform_messages(accepted_messages, model, True)
-        return super()._transform_messages(accepted_messages, model, False)
+            return super()._transform_messages(accepted_messages, model, is_async=True)
+        return super()._transform_messages(accepted_messages, model, is_async=False)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """Ref: https://docs.perplexity.ai/api-reference/chat-completions"""
