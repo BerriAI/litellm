@@ -17,6 +17,7 @@ const CHECK_CONFIG: &str = "config";
 const CHECK_POSTGRES: &str = "postgres";
 const CHECK_REDIS: &str = "redis";
 const CHECK_KEK: &str = "kek";
+const CHECK_TASKS: &str = "tasks";
 
 const OK: &str = "ok";
 
@@ -89,6 +90,8 @@ struct State {
     redis: RedisHealth,
     /// The guarded re-registration of this instance was refused (D42).
     registration_refused: bool,
+    /// Supervised background loops that ended or panicked before shutdown.
+    ended_tasks: BTreeSet<&'static str>,
 }
 
 struct Inner {
@@ -132,6 +135,7 @@ impl Readiness {
                 // Not confirmed up until the server reports it.
                 redis: RedisHealth::Down,
                 registration_refused: false,
+                ended_tasks: BTreeSet::new(),
             }),
             changed: Notify::new(),
             ready,
@@ -196,6 +200,13 @@ impl ReadinessWriter {
         self.inner.changed.notify_one();
     }
 
+    /// Records that the supervised loop `task` ended or panicked before shutdown; irreversible,
+    /// the instance reports not ready until it is replaced.
+    pub fn set_task_ended(&self, task: &'static str) {
+        self.inner.state().ended_tasks.insert(task);
+        self.inner.changed.notify_one();
+    }
+
     /// Records Redis reachability.
     pub fn set_redis(&self, health: RedisHealth) {
         self.inner.state().redis = health;
@@ -228,7 +239,15 @@ impl ReadinessHandle {
     fn evaluate(&self) -> Evaluation {
         let inner = &self.inner;
         let now = inner.clock.now();
-        let (started, shutting_down, maintenance, postgres, redis, registration_refused) = {
+        let (
+            started,
+            shutting_down,
+            maintenance,
+            postgres,
+            redis,
+            registration_refused,
+            ended_tasks,
+        ) = {
             let state = inner.state();
             (
                 state.started,
@@ -237,6 +256,7 @@ impl ReadinessHandle {
                 state.postgres.clone(),
                 state.redis,
                 state.registration_refused,
+                state.ended_tasks.clone(),
             )
         };
         let config = if inner.snapshot.is_admissible(now, inner.cfg.config_deadline) {
@@ -267,26 +287,38 @@ impl ReadinessHandle {
             RedisHealth::Up => OK,
             RedisHealth::Down => "degraded",
         };
+        let tasks = if ended_tasks.is_empty() {
+            OK
+        } else {
+            "task_ended"
+        };
         let status = if shutting_down {
             ReadyStatus::ShuttingDown
         } else if !started {
             ReadyStatus::Starting
         } else if maintenance {
             ReadyStatus::Maintenance
-        } else if [config, postgres, kek].iter().all(|check| *check == OK) {
+        } else if [config, postgres, kek, tasks]
+            .iter()
+            .all(|check| *check == OK)
+        {
             ReadyStatus::Ready
         } else {
             ReadyStatus::NotReady
         };
+        let mut checks = BTreeMap::from([
+            (CHECK_CONFIG, config),
+            (CHECK_POSTGRES, postgres),
+            (CHECK_REDIS, redis),
+            (CHECK_KEK, kek),
+        ]);
+        if !ended_tasks.is_empty() {
+            checks.insert(CHECK_TASKS, tasks);
+        }
         Evaluation {
             report: ReadinessReport {
                 status,
-                checks: BTreeMap::from([
-                    (CHECK_CONFIG, config),
-                    (CHECK_POSTGRES, postgres),
-                    (CHECK_REDIS, redis),
-                    (CHECK_KEK, kek),
-                ]),
+                checks,
             },
             missing_kek,
         }

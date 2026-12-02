@@ -17,6 +17,7 @@ mod p9_wiring;
 mod roles;
 mod seed;
 mod startup;
+mod task_supervision;
 
 use std::time::Duration;
 
