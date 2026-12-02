@@ -48,7 +48,9 @@ use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::openapi_specs::OpenApiSpecService;
 use litellm_app::mcp::public_registry::PublicRegistryService;
 use litellm_app::mcp::sandbox_instances::SandboxInstanceService;
-use litellm_app::mcp::server_credentials::{CredentialServerSecrets, ServerCredentialResolver};
+use litellm_app::mcp::server_credentials::{
+    CredentialServerSecrets, ServerCredentialResolver, SignerJwks,
+};
 use litellm_app::mcp::server_ops::{
     ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig, ServerOpsFlows,
 };
@@ -72,8 +74,8 @@ use litellm_infra_mcp::oauth::{
 };
 use litellm_infra_mcp::{
     ConnectorConfig, GatewaySessionConfig, GatewaySessionManager, GatewaySessionStore,
-    InstanceChannel, McpUpstreamConnector, McpUpstreamHeaders, McpUpstreamTokens, OwnershipConfig,
-    OwnershipLayer, RedisLegacyRelay, RoutedConnector, StdioConnectorConfig,
+    InstanceChannel, JwtSigner, McpUpstreamConnector, McpUpstreamHeaders, McpUpstreamTokens,
+    OwnershipConfig, OwnershipLayer, RedisLegacyRelay, RoutedConnector, StdioConnectorConfig,
     StdioUpstreamConnector, spawn_listener,
 };
 use litellm_infra_postgres::audit::PgAuditSink;
@@ -465,6 +467,7 @@ macro_rules! user_stack {
                 Arc::clone(&$ids),
                 token_config,
             ),
+            JwtSigner::new(Arc::clone(&$clock), Arc::clone(&$ids)),
         ));
         let authorization_code = AuthorizationCodeClient::new(
             oauth_http.clone(),
@@ -1342,6 +1345,14 @@ where
         fetcher,
         gateway_keys.jwks().clone(),
     );
+    let server = server.with_upstream_signing_keys(Arc::new(SignerJwks::new(
+        CredentialServerSecrets::new(
+            Arc::clone(credential_service),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
+        snapshot.clone(),
+    )));
     let server = Arc::new(match drafts {
         Some(drafts) => server.with_draft_callbacks(drafts),
         None => server,

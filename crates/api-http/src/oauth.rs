@@ -676,7 +676,7 @@ async fn jwks<S: OAuthFlows, A: SessionFlows>(
     State(st): State<OAuthState<S, A>>,
     _admitted: Admitted,
 ) -> Response {
-    json_ok(&st.service.jwks())
+    json_ok(&st.service.jwks().await)
 }
 
 async fn cli_contract<S: OAuthFlows, A: SessionFlows>(

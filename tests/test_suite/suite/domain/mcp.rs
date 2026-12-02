@@ -9,8 +9,9 @@ use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, McpStdioSpecId, McpToolsetId, OrgId};
 use litellm_domain::mcp::auth::{
     AuthInvalid, AuthWriteContext, ClientAuthMethod, CredentialFacts, DcrMode, DiscoveryMode,
-    ExchangeProfile, IdentityBinding, ResourceClient, StaticScheme, SubjectSource, TokenRule,
-    UpstreamAuth, reject_secret_keys, token_response_valid, validate_auth,
+    ExchangeProfile, IdentityBinding, JWT_SIGNER_MAX_TTL_SECS, ResourceClient, StaticScheme,
+    SubjectSource, TokenRule, UpstreamAuth, reject_secret_keys, token_response_valid,
+    validate_auth,
 };
 use litellm_domain::mcp::exposure::{
     AllowedClient, ClientAllowlist, ClientDenied, client_allowed, visible_by_network,
@@ -1712,4 +1713,134 @@ fn the_client_id_is_optional_in_the_stored_parameters_and_never_written_when_abs
     let with_id = client_credentials_auth(ClientAuthMethod::PrivateKeyJwt, Some("c"));
     let round = UpstreamAuth::from_json(&serde_json::to_value(&with_id).unwrap()).unwrap();
     assert_eq!(round, with_id);
+}
+
+fn jwt_signer(issuer: &str, audience: &str, ttl_secs: u32) -> UpstreamAuth {
+    UpstreamAuth::JwtSigner {
+        issuer: issuer.to_owned(),
+        audience: audience.to_owned(),
+        ttl_secs,
+    }
+}
+
+#[test]
+fn a_jwt_signer_parses_from_its_stored_json_and_round_trips() {
+    let stored = json!({
+        "kind": "jwt_signer",
+        "issuer": "https://gateway.example.test",
+        "audience": "https://mcp.example.test",
+        "ttl_secs": 60,
+    });
+    let parsed = UpstreamAuth::from_json(&stored).unwrap();
+    assert_eq!(
+        parsed,
+        jwt_signer(
+            "https://gateway.example.test",
+            "https://mcp.example.test",
+            60
+        )
+    );
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), stored);
+    for missing in ["issuer", "audience", "ttl_secs"] {
+        let mut broken = stored.clone();
+        broken.as_object_mut().unwrap().remove(missing);
+        assert_eq!(
+            UpstreamAuth::from_json(&broken),
+            Err(AuthInvalid::Malformed),
+            "{missing} has no default: the server states it"
+        );
+    }
+    let mut extra = stored;
+    extra["private_key"] = json!("-----BEGIN PRIVATE KEY-----");
+    assert!(matches!(
+        UpstreamAuth::from_json(&extra),
+        Err(AuthInvalid::SecretField(_))
+    ));
+}
+
+#[test]
+fn a_jwt_signer_needs_a_private_key_credential_of_its_own_owner() {
+    let auth = jwt_signer("https://gw.example.test", "https://mcp.example.test", 60);
+    assert_eq!(
+        validate_auth(&auth, &auth_ctx(None, None)),
+        Err(AuthInvalid::CredentialRequired)
+    );
+    for kind in [
+        CredentialKind::ApiKey,
+        CredentialKind::Aws,
+        CredentialKind::OauthClientCredentials,
+    ] {
+        assert!(matches!(
+            validate_auth(&auth, &auth_ctx(None, facts(kind, None))),
+            Err(AuthInvalid::CredentialKindMismatch(_))
+        ));
+    }
+    assert_eq!(
+        validate_auth(
+            &auth,
+            &auth_ctx(None, facts(CredentialKind::OauthPrivateKey, None))
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_auth(
+            &auth,
+            &auth_ctx(
+                Some(org(1)),
+                facts(CredentialKind::OauthPrivateKey, Some(org(1)))
+            )
+        ),
+        Ok(())
+    );
+    for credential_owner in [None, Some(org(2))] {
+        assert_eq!(
+            validate_auth(
+                &auth,
+                &auth_ctx(
+                    Some(org(1)),
+                    facts(CredentialKind::OauthPrivateKey, credential_owner)
+                )
+            ),
+            Err(AuthInvalid::CredentialOrgMismatch)
+        );
+    }
+    assert_eq!(
+        validate_auth(
+            &auth,
+            &auth_ctx(None, facts(CredentialKind::OauthPrivateKey, Some(org(1))))
+        ),
+        Err(AuthInvalid::CredentialOrgMismatch)
+    );
+}
+
+#[test]
+fn a_jwt_signer_states_issuer_audience_and_a_short_lifetime() {
+    let credential = || auth_ctx(None, facts(CredentialKind::OauthPrivateKey, None));
+    assert_eq!(
+        validate_auth(&jwt_signer("", "aud", 60), &credential()),
+        Err(AuthInvalid::Empty("issuer"))
+    );
+    assert_eq!(
+        validate_auth(&jwt_signer("iss", "  ", 60), &credential()),
+        Err(AuthInvalid::Empty("audience"))
+    );
+    for ttl in [0, JWT_SIGNER_MAX_TTL_SECS + 1, u32::MAX] {
+        assert_eq!(
+            validate_auth(&jwt_signer("iss", "aud", ttl), &credential()),
+            Err(AuthInvalid::TtlOutOfRange)
+        );
+    }
+    for ttl in [1, JWT_SIGNER_MAX_TTL_SECS] {
+        assert_eq!(
+            validate_auth(&jwt_signer("iss", "aud", ttl), &credential()),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn a_jwt_signer_never_forwards_a_caller_credential_and_is_aggregatable() {
+    let auth = jwt_signer("iss", "aud", 60);
+    assert!(!auth.forwards_caller_credential());
+    assert!(auth.aggregatable());
 }

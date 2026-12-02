@@ -31,7 +31,7 @@ use litellm_app::oauth::exchange::{
     AssertionRefusal, AssertionVerifier, ExchangeApp, ExchangeService, IdentityExchange, Principal,
     PrincipalDirectory, VerifiedAssertion,
 };
-use litellm_app::oauth::{OAuthConfig, OAuthError, OAuthServer};
+use litellm_app::oauth::{OAuthConfig, OAuthError, OAuthServer, UpstreamSigningKeys};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{McpServerId, OrgId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
@@ -222,12 +222,12 @@ fn config(base: &str) -> Arc<OAuthConfig> {
     ))
 }
 
-fn server(
+fn bare_server(
     rig: &Rig,
     cfg: Arc<OAuthConfig>,
     exchange: Option<Arc<dyn IdentityExchange>>,
-) -> Arc<Server> {
-    Arc::new(OAuthServer::new(
+) -> Server {
+    OAuthServer::new(
         cfg,
         Arc::clone(&rig.registration),
         Arc::clone(&rig.grants),
@@ -243,7 +243,15 @@ fn server(
         Arc::new(rig.clock.clone()),
         Arc::new(UpstreamDocs),
         rig.keys.jwks().clone(),
-    ))
+    )
+}
+
+fn server(
+    rig: &Rig,
+    cfg: Arc<OAuthConfig>,
+    exchange: Option<Arc<dyn IdentityExchange>>,
+) -> Arc<Server> {
+    Arc::new(bare_server(rig, cfg, exchange))
 }
 
 fn app_for(base: &str, limit: u32, trusted: &[&str]) -> (Router, Rig) {
@@ -268,6 +276,16 @@ fn app_over<A: SessionFlows>(
     exchange: Option<Arc<dyn IdentityExchange>>,
 ) -> (Router, Rig) {
     let service = server(&rig, config(base), exchange);
+    app_around(service, rig, limit, trusted, sessions)
+}
+
+fn app_around<A: SessionFlows>(
+    service: Arc<Server>,
+    rig: Rig,
+    limit: u32,
+    trusted: &[&str],
+    sessions: A,
+) -> (Router, Rig) {
     let proxies = TrustedProxies {
         cidrs: trusted.iter().map(|c| c.parse().unwrap()).collect(),
         xff_hops: 1,
@@ -763,6 +781,35 @@ async fn jwks_endpoint_publishes_only_public_keys() {
     let text = reply.body.to_string();
     assert!(!text.contains("\"d\""), "{text}");
     assert_eq!(reply.body["keys"][0]["kty"], "OKP");
+}
+
+struct SigningKeys(Vec<Value>);
+
+impl UpstreamSigningKeys for SigningKeys {
+    fn keys(&self) -> BoxFuture<'_, Vec<Value>> {
+        Box::pin(async move { self.0.clone() })
+    }
+}
+
+#[tokio::test]
+async fn jwks_endpoint_publishes_the_upstream_signing_keys_beside_the_gateway_keys() {
+    let rig = rig();
+    let upstream_key = json!({"kty": "RSA", "n": "AQAB", "e": "AQAB", "kid": "upstream-1", "alg": "RS256", "use": "sig"});
+    let shadowing =
+        json!({"kty": "RSA", "n": "AQAB", "e": "AQAB", "kid": "k1", "alg": "RS256", "use": "sig"});
+    let service = Arc::new(
+        bare_server(&rig, config(BASE), None).with_upstream_signing_keys(Arc::new(SigningKeys(
+            vec![upstream_key.clone(), shadowing],
+        ))),
+    );
+    let (app, rig) = app_around(service, rig, 100, &[], NoSessions);
+    let reply = get(&app, "/.well-known/jwks.json").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.body,
+        json!({"keys": [rig.keys.jwks()["keys"][0].clone(), upstream_key]}),
+        "the gateway key keeps its place and the signing key named k1 is not published"
+    );
 }
 
 #[tokio::test]

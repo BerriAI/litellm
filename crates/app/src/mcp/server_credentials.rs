@@ -8,9 +8,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use litellm_domain::credential::CredentialPayload;
-use litellm_domain::ids::UserId;
+use litellm_domain::ids::{ServiceAccountId, UserId};
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
-use litellm_domain::mcp::server::{McpServerDef, UpstreamTransport};
+use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, UpstreamTransport};
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_ports::config::McpServerRow;
@@ -21,6 +21,7 @@ use litellm_ports::mcp::{
     UpstreamHeaders, UpstreamSecret, UpstreamTokenError, UpstreamTokens,
 };
 use litellm_ports::secrets::{Envelope, SecretError, SecretResolver};
+use litellm_util::jws::SigningKey;
 use litellm_util::secret::SecretValue;
 
 use super::McpPrincipal;
@@ -30,7 +31,9 @@ use super::credentials::{
     UserUpstream,
 };
 use super::server_ops::{CredentialIssue, ProbeCredentials};
+use crate::config::SnapshotHandle;
 use crate::integrations::CredentialRows;
+use crate::oauth::UpstreamSigningKeys;
 use crate::secrets::CredentialService;
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName};
@@ -212,6 +215,7 @@ fn owner_source(def: &McpServerDef) -> CredentialSource {
 /// Who a credential is resolved for: a gateway caller, or an administrator probing a saved server.
 pub(crate) struct Caller<'a> {
     user: Option<UserId>,
+    service_account: Option<ServiceAccountId>,
     idp: Option<IdentityProviderId>,
     downstream: Option<&'a SecretValue>,
     headers: &'a HeaderMap,
@@ -223,6 +227,7 @@ impl<'a> Caller<'a> {
     fn of(principal: &'a McpPrincipal) -> Caller<'a> {
         Caller {
             user: principal.principal.user,
+            service_account: principal.principal.service_account,
             idp: idp_of(&principal.principal.via),
             downstream: principal.upstream_credential.as_ref(),
             headers: &principal.headers,
@@ -243,6 +248,7 @@ impl<'a> Caller<'a> {
         hasher.update(user.to_string().as_bytes());
         Caller {
             user: Some(user),
+            service_account: None,
             idp: None,
             downstream: None,
             headers,
@@ -490,6 +496,31 @@ where
         Ok(UpstreamSecret::Value(token))
     }
 
+    /// The JWT the gateway signs for the caller. The subject is the authenticated principal, the
+    /// user or else the service account; a caller with neither has no identity to sign for.
+    async fn jwt_signer(
+        &self,
+        principal: &Caller<'_>,
+        row: &McpServerRow,
+    ) -> Result<UpstreamSecret, AccessIssue> {
+        let ServerSecret::Key(key) = self.server_secret(row).await? else {
+            return Err(internal(
+                row,
+                "the jwt signer server has no signing key credential",
+            ));
+        };
+        let sub = principal
+            .user
+            .map(|user| user.to_string())
+            .or_else(|| principal.service_account.map(|account| account.to_string()))
+            .ok_or_else(|| internal(row, "the caller has no identity to sign for"))?;
+        let token = self
+            .tokens
+            .jwt_signer(&row.def, &key, &sub)
+            .map_err(|error| token_issue(row, error))?;
+        Ok(UpstreamSecret::Value(token))
+    }
+
     async fn exchange(
         &self,
         principal: &Caller<'_>,
@@ -601,6 +632,10 @@ where
                     source: user_source,
                 })
             }
+            UpstreamAuth::JwtSigner { .. } => Ok(Prepared {
+                secret: self.jwt_signer(principal, row).await?,
+                source: owned,
+            }),
             UpstreamAuth::TruePassthrough
             | UpstreamAuth::OauthDelegate { .. }
             | UpstreamAuth::OauthPassthrough => Ok(Prepared {
@@ -729,6 +764,7 @@ fn scope_of(principal: &Caller<'_>, row: &McpServerRow, user: Option<UserId>) ->
             | UpstreamAuth::Oauth2AuthorizationCode { .. }
             | UpstreamAuth::Oauth2IdJag { .. }
             | UpstreamAuth::Oauth2TokenExchange { .. }
+            | UpstreamAuth::JwtSigner { .. }
     ) || row.variables.iter().any(|var| var.scope == VarScope::User)
         // A stdio launch depends on the caller (per user and per session specs, request headers),
         // and the spec that decides is not known here: a catalog is never shared across callers.
@@ -788,6 +824,69 @@ where
                 Err(AccessIssue::AuthRequired) => Err(CredentialIssue::Missing),
                 Err(AccessIssue::Internal) => Err(CredentialIssue::Internal),
             }
+        })
+    }
+}
+
+/// The public keys of the active platform `jwt_signer` servers among `servers`, the keys an upstream
+/// verifies the gateway's JWTs with (design §8.10.9). A server whose key cannot be read, is not RSA
+/// or has no `kid` is left out and logged; so is a second key under a `kid` another server already
+/// published with different key material.
+pub async fn published_signing_keys<Sec: ServerSecrets>(
+    secrets: &Sec,
+    servers: &[McpServerRow],
+) -> Vec<serde_json::Value> {
+    let mut published: Vec<serde_json::Value> = Vec::new();
+    for row in servers.iter().filter(|row| {
+        row.def.owner_org.is_none()
+            && matches!(row.def.auth, UpstreamAuth::JwtSigner { .. })
+            && row.def.approval_status == ApprovalStatus::Active
+    }) {
+        let Some(jwk) = public_jwk(secrets, row).await else {
+            tracing::error!(server = %row.id, "mcp_jwt_signer_key_unpublishable");
+            continue;
+        };
+        match published
+            .iter()
+            .find(|have| have.get("kid") == jwk.get("kid"))
+        {
+            Some(have) if *have == jwk => {}
+            Some(_) => tracing::error!(server = %row.id, "mcp_jwt_signer_kid_collision"),
+            None => published.push(jwk),
+        }
+    }
+    published
+}
+
+async fn public_jwk<Sec: ServerSecrets>(
+    secrets: &Sec,
+    row: &McpServerRow,
+) -> Option<serde_json::Value> {
+    let ServerSecret::Key(key) = secrets.open(row).await.ok()? else {
+        return None;
+    };
+    let kid = key.kid.as_deref().filter(|kid| !kid.is_empty())?;
+    SigningKey::from_pem(key.pem.expose())?.rsa_public_jwk(kid)
+}
+
+/// The keys the gateway publishes for the platform's `jwt_signer` servers. Only platform servers
+/// are published: an organization's key is not exposed on the gateway's shared origin.
+pub struct SignerJwks<Sec> {
+    secrets: Sec,
+    snapshot: SnapshotHandle,
+}
+
+impl<Sec: ServerSecrets> SignerJwks<Sec> {
+    pub fn new(secrets: Sec, snapshot: SnapshotHandle) -> SignerJwks<Sec> {
+        SignerJwks { secrets, snapshot }
+    }
+}
+
+impl<Sec: ServerSecrets> UpstreamSigningKeys for SignerJwks<Sec> {
+    fn keys(&self) -> BoxFuture<'_, Vec<serde_json::Value>> {
+        Box::pin(async move {
+            let snapshot = self.snapshot.load();
+            published_signing_keys(&self.secrets, &snapshot.global.mcp.servers).await
         })
     }
 }
