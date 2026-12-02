@@ -3,13 +3,47 @@ from typing import Final
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
+from litellm.proxy.control_plane.auth.jwt import master_key_principal
 from litellm.proxy.control_plane.auth.rbac import Principal, Scope
-from litellm.proxy.control_plane.common.exceptions import ControlPlaneException, forbidden
+from litellm.proxy.control_plane.common.exceptions import ControlPlaneException, forbidden, service_unavailable
+from litellm.proxy.control_plane.common.fanout import Failure
+from litellm.proxy.control_plane.dataplanes.client import CallResult, DataplaneReply, DataplaneUnreachable
+from litellm.proxy.control_plane.dataplanes.credentials import Caller
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
 from litellm.proxy.control_plane.fleet.team_dataplanes import BudgetUnreachable, service_dataplane
-from litellm.proxy.control_plane.store.state import Snapshot
+from litellm.proxy.control_plane.store.postgres import PostgresStore, PostgresTransaction
+from litellm.proxy.control_plane.store.runtime import NOT_CONFIGURED, RuntimeConfig
+from litellm.proxy.control_plane.store.state import InvalidSnapshot, Snapshot
+from litellm.proxy.control_plane.store.stream import ConfigStream
 
 STORE_ERRORS: Final = (SQLAlchemyError, RedisError, OSError)
+SERVICE_CALLER: Final = Caller(master_key_principal(), "")
+
+
+class RegionalUnreachable(Failure):
+    pass
+
+
+def regional_failure(result: CallResult) -> Failure:
+    if isinstance(result, DataplaneUnreachable):
+        return RegionalUnreachable("Dataplane could not be reached.")
+    if isinstance(result, DataplaneReply):
+        return Failure(f"Dataplane returned HTTP {result.status}.")
+    return Failure("Dataplane credential or response was unavailable.")
+
+
+def runtime_storage(runtime: RuntimeConfig) -> tuple[PostgresStore, ConfigStream]:
+    store, stream = runtime.store, runtime.stream
+    if not runtime.ready or not isinstance(store, PostgresStore) or stream is None:
+        raise ControlPlaneException(service_unavailable(NOT_CONFIGURED))
+    return store, stream
+
+
+async def committed_snapshot(runtime: RuntimeConfig, transaction: PostgresTransaction) -> Snapshot:
+    snapshot: Final = runtime.state.build_committed(await transaction.load(), {})
+    if isinstance(snapshot, InvalidSnapshot):
+        raise ControlPlaneException(service_unavailable("Runtime config snapshot is invalid."))
+    return snapshot
 
 
 def require_scope(snapshot: Snapshot, principal: Principal, scope: Scope) -> None:
