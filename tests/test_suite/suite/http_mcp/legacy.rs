@@ -585,3 +585,49 @@ mod across_instances {
         );
     }
 }
+
+#[tokio::test]
+async fn trailing_slash_sse_routes_open_a_stream_and_accept_messages() {
+    let rig = rig();
+    let response = rig
+        .router
+        .clone()
+        .oneshot(request("GET", "/mcp/sse/", Some("good-a"), &[], None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut stream = response.into_body();
+    let mut buffer = String::new();
+    let (event, endpoint) = next_frame(&mut stream, &mut buffer).await;
+    assert_eq!(event, "endpoint");
+    let slashed = endpoint.replacen("/mcp/sse/messages?", "/mcp/sse/messages/?", 1);
+    assert_ne!(slashed, endpoint, "{endpoint}");
+    assert_eq!(
+        post(&rig, &slashed, "good-a", &initialize_body("2024-11-05")).await,
+        StatusCode::ACCEPTED
+    );
+    let (event, data) = next_frame(&mut stream, &mut buffer).await;
+    assert_eq!(event, "message");
+    let init: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    // The slashed forms refuse like the plain ones: no credential, and another owner's session.
+    let anonymous = send(&rig, request("GET", "/mcp/sse/", None, &[], None)).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        post(&rig, &slashed, "good-b", &initialize_body("2024-11-05")).await,
+        StatusCode::NOT_FOUND
+    );
+    let unauthenticated = send(
+        &rig,
+        request(
+            "POST",
+            &slashed,
+            None,
+            &[],
+            Some(&initialize_body("2024-11-05")),
+        ),
+    )
+    .await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+}
