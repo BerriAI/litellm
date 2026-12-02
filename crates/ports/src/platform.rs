@@ -10,6 +10,9 @@ use litellm_domain::ids::{
     SandboxToolId, SearchToolId, TeamId, UserId, WorkflowRunId,
 };
 use litellm_domain::platform::agent::record::{Agent, AgentSpec};
+use litellm_domain::platform::traces::{
+    AgentTraceSummary, SpanSummary, TraceCursor, TraceScope, TraceSummary, Window,
+};
 use litellm_domain::platform::workflow::RunStatus;
 use litellm_util::secret::SecretValue;
 use url::Url;
@@ -1798,4 +1801,56 @@ pub trait HarnessSessionRepo: Send + Sync {
             HarnessRepoError,
         >,
     > + Send;
+}
+
+/// Why a trace read failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TraceReadError {
+    /// No request log is configured behind the routes.
+    #[error("traces are not configured")]
+    NotConfigured,
+    /// The statement ran past its timeout.
+    #[error("the trace query timed out")]
+    Timeout,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Reads agent traces out of the request log (design §8.23.13, §8.26): a trace is the rows that
+/// share a `trace_id`, a span one row. Every read applies `scope` in the query itself and returns
+/// metadata only, never a body.
+pub trait TraceReadRepo: Send + Sync {
+    /// Traces that began inside `window`, newest first, after `after` when given.
+    fn traces<'a>(
+        &'a self,
+        scope: &'a TraceScope,
+        window: Window,
+        after: Option<&'a TraceCursor>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<TraceSummary>, TraceReadError>>;
+
+    /// The spans of each agent inside `window`.
+    fn agents<'a>(
+        &'a self,
+        scope: &'a TraceScope,
+        window: Window,
+    ) -> BoxFuture<'a, Result<Vec<AgentTraceSummary>, TraceReadError>>;
+
+    /// At most `limit` spans of one trace, oldest first.
+    fn spans<'a>(
+        &'a self,
+        scope: &'a TraceScope,
+        window: Window,
+        trace_id: &'a str,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<SpanSummary>, TraceReadError>>;
+
+    /// One span of one trace.
+    fn span<'a>(
+        &'a self,
+        scope: &'a TraceScope,
+        window: Window,
+        trace_id: &'a str,
+        span_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SpanSummary>, TraceReadError>>;
 }

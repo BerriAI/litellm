@@ -401,6 +401,8 @@ health_check_days = 90
 # records were dropped within the last drop_warning_window.
 drop_warning_window = "5m"
 drop_warning_threshold = 0
+# Most spans one GET /v1/traces/{trace_id} returns.
+trace_max_spans = 1000
 
 [telemetry.metrics]
 # The dedicated metrics port: GET /metrics, plus /health/live and /health/ready over the same

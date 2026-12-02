@@ -459,6 +459,19 @@ const FAMILIES: &[Family] = &[
         ],
     },
     Family {
+        tag: "traces",
+        prefixes: &["/v1/traces"],
+        operations: &[
+            ("GET", ""),
+            ("GET", "/agents"),
+            ("POST", "/query"),
+            ("GET", "/query/help"),
+            ("GET", "/{trace_id}"),
+            ("GET", "/{trace_id}/spans/{span_id}"),
+            ("GET", "/{trace_id}/spans/{span_id}/error"),
+        ],
+    },
+    Family {
         tag: "workflows",
         prefixes: &["/v1/workflows/runs"],
         operations: &[

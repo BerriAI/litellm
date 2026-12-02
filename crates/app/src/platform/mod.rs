@@ -4,6 +4,7 @@ pub mod decisions;
 pub mod error;
 pub mod memory;
 pub mod skills;
+pub mod traces;
 pub mod workflows;
 
 use litellm_domain::authz::{

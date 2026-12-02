@@ -65,6 +65,7 @@ mod request_log_mw;
 mod resources_routes;
 mod responses_routes;
 mod search_routes;
+mod traces_routes;
 mod session_summary;
 mod skills_routes;
 mod workflows_routes;

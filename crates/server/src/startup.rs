@@ -996,6 +996,16 @@ async fn start(
             &inference.edge,
             search_providers,
         )
+        .merge(p9_wiring::trace_routes(
+            &pools,
+            &inference.services,
+            &inference.edge,
+            litellm_app::platform::traces::TraceConfig {
+                retention_days: cfg.retention.request_log_days,
+                max_spans: cfg.request_log.trace_max_spans,
+            },
+            cfg.request_log.query_statement_timeout,
+        ))
     });
     let loops = Loops {
         heartbeat,
