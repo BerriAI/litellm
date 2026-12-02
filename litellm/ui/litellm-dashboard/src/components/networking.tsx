@@ -5883,6 +5883,7 @@ export const applyGuardrail = async (
   language?: string | null,
   entities?: string[] | null,
   metadata?: Record<string, unknown> | null,
+  images?: readonly string[] | null,
 ) => {
   try {
     const url = proxyBaseUrl ? `${proxyBaseUrl}/guardrails/apply_guardrail` : `/guardrails/apply_guardrail`;
@@ -5902,6 +5903,10 @@ export const applyGuardrail = async (
 
     if (metadata != null) {
       requestBody.metadata = metadata;
+    }
+
+    if (images && images.length > 0) {
+      requestBody.images = images;
     }
 
     const response = await fetch(url, {
