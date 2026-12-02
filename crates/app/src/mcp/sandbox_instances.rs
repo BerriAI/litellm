@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::ids::{EventId, InstanceId, OrgId};
+use litellm_domain::sandbox::instance::InstanceState;
 use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::clock::IdGen;
 pub use litellm_ports::sandbox::InstanceViewRow;
 use litellm_ports::sandbox::{RunnerError, SandboxInstanceView, SandboxRunner};
+use litellm_ports::telemetry::{GaugeSample, ScrapeSource};
 use litellm_ports::tenancy::Actor;
 use serde_json::json;
 
@@ -139,5 +141,48 @@ where
             tracing::error!(event = "sandbox_instance_recycle_audit_failed", instance = %id);
         }
         Ok(())
+    }
+}
+
+/// `litellm_sandbox_instances{state}`: the instances the database view holds in each lifecycle
+/// state, read at scrape time. Every state is reported, so a state that empties reads zero. The
+/// view carries no tenant or server identifier into a label.
+pub struct SandboxInstanceSource<V> {
+    view: V,
+}
+
+impl<V> SandboxInstanceSource<V> {
+    pub fn new(view: V) -> SandboxInstanceSource<V> {
+        SandboxInstanceSource { view }
+    }
+}
+
+const INSTANCE_STATES: [InstanceState; 5] = [
+    InstanceState::Starting,
+    InstanceState::Running,
+    InstanceState::Failed,
+    InstanceState::Recycling,
+    InstanceState::Gone,
+];
+
+impl<V: SandboxInstanceView + 'static> ScrapeSource for SandboxInstanceSource<V> {
+    fn collect(&self) -> futures_util::future::BoxFuture<'_, Vec<GaugeSample>> {
+        Box::pin(async move {
+            let rows = match self.view.list(None).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::warn!(event = "sandbox_instances_scrape_failed", %error);
+                    return Vec::new();
+                }
+            };
+            INSTANCE_STATES
+                .iter()
+                .map(|state| GaugeSample {
+                    name: "litellm_sandbox_instances",
+                    labels: vec![("state", state.name().to_owned())],
+                    value: rows.iter().filter(|row| row.state == *state).count() as f64,
+                })
+                .collect()
+        })
     }
 }

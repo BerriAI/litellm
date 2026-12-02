@@ -501,9 +501,6 @@ pub trait McpMetrics: Send + Sync {
 
     /// An upstream OAuth token refresh finished with `result` (`ok`, `failed`, `rejected`).
     fn oauth_refresh(&self, result: &'static str);
-
-    /// The sandbox instances the runner reports in `state`.
-    fn sandbox_instances(&self, state: &'static str, count: u64);
 }
 
 /// Discards every measurement.
@@ -524,6 +521,4 @@ impl McpMetrics for NoopMcpMetrics {
     fn replay_gap(&self) {}
 
     fn oauth_refresh(&self, _result: &'static str) {}
-
-    fn sandbox_instances(&self, _state: &'static str, _count: u64) {}
 }

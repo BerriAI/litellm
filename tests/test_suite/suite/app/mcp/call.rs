@@ -1410,8 +1410,6 @@ impl McpMetrics for RecordingMetrics {
     fn replay_gap(&self) {}
 
     fn oauth_refresh(&self, _result: &'static str) {}
-
-    fn sandbox_instances(&self, _state: &'static str, _count: u64) {}
 }
 
 fn trace_of(traceparent: &str) -> litellm_domain::usage::event::TraceRef {
