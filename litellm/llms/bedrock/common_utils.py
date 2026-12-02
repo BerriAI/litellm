@@ -1768,7 +1768,19 @@ def _declared_marker_support(model: str, model_info: Mapping[str, object] | None
 
 
 def _documents_cache_checkpoints(model: str) -> bool:
-    return _is_claude(model) or get_bedrock_base_model(model).startswith("amazon.nova")
+    return _is_claude(model) or _is_nova(model)
+
+
+def _is_nova(model: str) -> bool:
+    return get_bedrock_base_model(model).startswith("amazon.nova")
+
+
+def bedrock_model_accepts_tool_cache_points(
+    model: str | None, deployment_model: str | None = None, model_info: Mapping[str, object] | None = None
+) -> bool:
+    return bedrock_model_accepts_cache_points(model, deployment_model, model_info) and not any(
+        _is_nova(candidate) for candidate in (model, deployment_model) if candidate is not None
+    )
 
 
 _CACHE_POINT_FLAG: Final = "supports_bedrock_converse_cache_point"

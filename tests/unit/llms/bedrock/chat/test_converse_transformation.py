@@ -2397,6 +2397,12 @@ def test_get_supported_openai_params_bedrock_converse():
             None,
             id="openai-family-implicit-caching-only",
         ),
+        pytest.param(
+            [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}],
+            "us.amazon.nova-2-lite-v1:0",
+            None,
+            id="nova-rejects-cachepoints-in-tool-config",
+        ),
     ],
 )
 def test_tool_config_cachepoint_is_credited_only_where_it_is_placed(tools, model, expected_marker):
@@ -7860,6 +7866,35 @@ def test_cache_control_injection_tool_config():
     assert tools[-1] == {"cachePoint": {"type": "default"}}
     # First element should be the actual tool
     assert "toolSpec" in tools[0]
+
+
+@pytest.mark.parametrize(
+    "model", ["amazon.nova-lite-v1:0", "us.amazon.nova-2-lite-v1:0", "us-east-1/amazon.nova-pro-v1:0"]
+)
+def test_nova_caches_marked_system_and_messages_but_never_tools(model):
+    cache_control = {"type": "ephemeral"}
+    request = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "notes", "cache_control": cache_control}]},
+            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]},
+        ],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+                    "cache_control": cache_control,
+                }
+            ]
+        },
+        litellm_params={},
+    )
+
+    cache_point = {"cachePoint": {"type": "default"}}
+    assert request["system"] == [{"text": "notes"}, cache_point]
+    assert request["messages"] == [{"role": "user", "content": [{"text": "hi"}, cache_point]}]
+    assert [tuple(tool) for tool in request["toolConfig"]["tools"]] == [("toolSpec",)]
 
 
 def test_cache_control_injection_tool_config_no_tools():

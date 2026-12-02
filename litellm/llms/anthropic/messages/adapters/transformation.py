@@ -872,7 +872,13 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @classmethod
     def target_consumes_cache_control(cls, model: str) -> bool:
-        return cls.is_anthropic_claude_model(model) or cls.is_bedrock_arn_model(model) or "gemini" in model.lower()
+        model_lower: Final = model.lower()
+        return (
+            cls.is_anthropic_claude_model(model)
+            or cls.is_bedrock_arn_model(model)
+            or "gemini" in model_lower
+            or "amazon.nova" in model_lower
+        )
 
     @staticmethod
     def translate_thinking_for_model(
