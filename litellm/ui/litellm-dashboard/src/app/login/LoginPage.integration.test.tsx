@@ -77,7 +77,15 @@ const originalLocation = window.location;
 describe("LoginPage submit payload", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
     WORKERS = [];
+    mockSelectWorker.mockImplementation((id: string) => {
+      const worker = WORKERS.find((entry) => entry.worker_id === id);
+      if (!worker) return;
+      sessionStorage.setItem("litellm_selected_worker_id", id);
+      sessionStorage.setItem("litellm_worker_url", worker.url);
+      switchToWorkerUrl(worker.url);
+    });
     setSearch("");
     (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
       data: {

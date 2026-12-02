@@ -22,6 +22,7 @@ import { revokeSessionAndClearClientState } from "./useLogout";
 describe("revokeSessionAndClearClientState", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
     sessionLogoutCall.mockResolvedValue({ message: "Session revoked." });
     localStorage.setItem("litellm_selected_worker_id", "w1");
     localStorage.setItem("litellm_worker_url", "https://worker.example");
@@ -68,5 +69,42 @@ describe("revokeSessionAndClearClientState", () => {
 
     expect(sessionLogoutCall).not.toHaveBeenCalled();
     expect(clearTokenCookies).toHaveBeenCalled();
+  });
+
+  it("revokes each retained session and the active session only at their issuing workers", async () => {
+    const jwt = (key: string) => `eyJhbGciOiJIUzI1NiJ9.${btoa(JSON.stringify({ key }))}.signature`;
+    sessionStorage.setItem("litellm_selected_worker_id", "b");
+    sessionStorage.setItem("litellm_worker_url", "https://b.example");
+    sessionStorage.setItem(
+      "litellm_worker_sessions",
+      JSON.stringify({
+        a: { url: "https://a.example", token: jwt("key-a") },
+        b: { url: "https://b.example", token: jwt("key-b") },
+      }),
+    );
+    const fetchWorker = vi.fn(async (url: string, _options: RequestInit) =>
+      Response.json({}, { status: url.includes("a.example") ? 200 : 503 }),
+    );
+    vi.stubGlobal("fetch", fetchWorker);
+    try {
+      await revokeSessionAndClearClientState("key-b");
+      expect(
+        fetchWorker.mock.calls.map(([url, options]) => [
+          url,
+          options.method,
+          new Headers(options.headers).get("authorization"),
+        ]),
+      ).toEqual([
+        ["https://a.example/session/logout", "POST", "Bearer key-a"],
+        ["https://b.example/session/logout", "POST", "Bearer key-b"],
+      ]);
+      expect(sessionLogoutCall).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem("litellm_worker_sessions")).toBeNull();
+      expect(sessionStorage.getItem("litellm_selected_worker_id")).toBeNull();
+      expect(sessionStorage.getItem("litellm_worker_url")).toBeNull();
+      expect(clearTokenCookies).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -6,7 +6,7 @@ import { renderWithProviders } from "../../../tests/test-utils";
 import { EmbeddedLens } from "./EmbeddedLens";
 import { GatewayLensNavigation, GatewayLensNavigationProvider } from "./GatewayLensNavigation";
 import { SidebarProvider } from "@/components/ui/sidebar";
-import { setGlobalLitellmHeaderName, switchToWorkerUrl } from "@/components/networking";
+import { getUiConfig, setGlobalLitellmHeaderName, switchToWorkerUrl } from "@/components/networking";
 import { setServerRootPath } from "@/lib/serverRootPath";
 import { clearTokenCookies, getCookie } from "@/utils/cookieUtils";
 
@@ -442,7 +442,13 @@ it("does not frame a capability response redirected to another origin", async ()
 it.each([404, 200])(
   "preserves the split-origin standalone fallback without handing off credentials (UI %s)",
   async (status) => {
-    switchToWorkerUrl("https://api.example.test");
+    network.mockImplementation(async (input) =>
+      String(input).endsWith("/ui/litellm-runtime-config.json")
+        ? Response.json({ backend_url: "https://api.example.test" })
+        : Response.json({ proxy_base_url: "https://api.example.test", server_root_path: "/" }),
+    );
+    await getUiConfig();
+    network.mockReset();
     network
       .mockResolvedValueOnce(new Response(null, { status, headers: { "X-Lens-UI-Auth": "bearer-v1" } }))
       .mockResolvedValueOnce(connection());
