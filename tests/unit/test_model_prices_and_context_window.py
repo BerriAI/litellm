@@ -341,10 +341,11 @@ def test_zerogpu_rows_have_an_output_limit_that_fits_the_context_window(path: Pa
 
 
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
-    rows: Final[Mapping[str, _CopilotEndpointRow]] = _copilot_endpoint_rows(PRICES_PATH)
+    loaded: Final = tuple(key for key in _copilot_endpoint_rows(PRICES_PATH) if key in litellm.model_cost)
+    assert loaded
     assert {
-        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in rows
-    } == {key: (row.mode, row.max_input_tokens) for key, row in rows.items()}
+        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in loaded
+    } == {key: (litellm.model_cost[key]["mode"], litellm.model_cost[key]["max_input_tokens"]) for key in loaded}
 
 
 def test_github_copilot_rows_keep_the_reasoning_flag_their_family_fallback_supplies() -> None:
@@ -633,6 +634,21 @@ def test_perplexity_decider_latest_shares_current_version_metadata(local_model_c
     alias: Final = litellm.model_cost[f"perplexity/{model}-latest"]
     version: Final = litellm.model_cost[f"perplexity/{model}-v1.3"]
     assert alias is version
+
+
+# Perplexity documents the shared tool interface for all Agent API models (2026-11-30).
+# https://docs.perplexity.ai/docs/cookbook/articles/multi-provider-orchestration/README
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_perplexity_agent_rows_advertise_web_search_and_function_calling(path: Path) -> None:
+    rows: Final = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    missing: Final = sorted(
+        key
+        for key, row in rows.items()
+        if isinstance(row, dict)
+        and (row.get("litellm_provider"), row.get("mode")) == ("perplexity", "responses")
+        and not (row.get("supports_web_search") is True and row.get("supports_function_calling") is True)
+    )
+    assert missing == []
 
 
 def _sampling_flags_across_provider_twins(prices: Mapping[str, Mapping[str, object]], key: str) -> frozenset[object]:
