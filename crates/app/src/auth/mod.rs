@@ -1270,6 +1270,25 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
     })
 }
 
+/// The principal of a managed agent identity the gateway has verified: the system principal of
+/// the agent's owner organization, naming the agent and holding only `scope`.
+pub fn agent_system_principal(
+    snap: &Snapshot,
+    owner: OrgId,
+    agent: AgentId,
+    scope: KeyScope,
+) -> Result<Principal, AuthError> {
+    let mut principal = system_principal(snap, Some(owner))?;
+    principal.agent = Some(agent);
+    principal.scopes = BTreeSet::from([scope]);
+    principal.subject.caller = Caller::External {
+        user: None,
+        method: AuthMethod::System,
+        scopes: principal.scopes.clone(),
+    };
+    Ok(principal)
+}
+
 /// The principal of a request that has already run, built from the billing scope its main
 /// operation recorded (§8.20.5): the organization, team and project limits come from `snap`, and
 /// the operation is attributed to the recorded key and user, with the limits of the key's lineage

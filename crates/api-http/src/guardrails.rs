@@ -193,7 +193,7 @@ pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Res
 }
 
 pub(crate) fn parse_id<T: FromStr>(raw: &str) -> Result<T, Fault> {
-    raw.parse().map_err(|_| not_found())
+    raw.parse().map_err(|_| bad_request())
 }
 
 fn if_match(parts: &Parts) -> Result<Option<u64>, Fault> {
