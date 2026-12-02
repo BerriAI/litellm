@@ -2,6 +2,7 @@
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
+use litellm_domain::admin::VisibleScope;
 use litellm_domain::ids::{
     ApiKeyId, DeploymentId, ModelGroupId, OrgId, ServiceAccountId, TeamId, UserId,
 };
@@ -338,6 +339,63 @@ impl ResourceRepo for PgResourceRepo {
                     ORDER BY r.id LIMIT $4"#,
                 ulid_uuid(team.ulid()),
                 kind,
+                after.map(ManagedId::as_str),
+                limit(max)
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+            rows(raw)
+        })
+    }
+
+    fn list_in_scope<'a>(
+        &'a self,
+        scope: &'a VisibleScope,
+        kind: &'a str,
+        after: Option<&'a ManagedId>,
+        max: u32,
+    ) -> BoxFuture<'a, Result<Vec<ResourceRow>, ResourceStoreError>> {
+        Box::pin(async move {
+            let (platform, orgs, teams) = match scope {
+                VisibleScope::Platform => (true, Vec::new(), Vec::new()),
+                VisibleScope::Orgs(orgs) => (
+                    false,
+                    orgs.iter().map(|o| to_uuid(o.ulid())).collect(),
+                    Vec::new(),
+                ),
+                VisibleScope::Teams(teams) => (
+                    false,
+                    Vec::new(),
+                    teams.iter().map(|t| to_uuid(t.ulid())).collect(),
+                ),
+                VisibleScope::Scoped { orgs, teams, .. } => (
+                    false,
+                    orgs.iter().map(|o| to_uuid(o.ulid())).collect(),
+                    teams.iter().map(|t| to_uuid(t.ulid())).collect(),
+                ),
+                VisibleScope::Projects(_) | VisibleScope::Own { .. } | VisibleScope::Nothing => {
+                    return Ok(Vec::new());
+                }
+            };
+            let raw = sqlx::query_as!(
+                RawResource,
+                r#"SELECT r.id, r.internal_id, r.kind, r.parent_id, r.team_id, t.org_id,
+                          r.owner_user_id, r.owner_service_account_id, r.key_id, r.state,
+                          r.placement, r.min_bindings, r.min_bindings_any, r.purpose, r.metadata,
+                          r.bytes, r.version,
+                          (extract(epoch from r.created_at) * 1000000)::bigint AS "created_us!",
+                          (extract(epoch from r.expires_at) * 1000000)::bigint AS "expires_us",
+                          (extract(epoch from r.deleted_at) * 1000000)::bigint AS "deleted_us"
+                     FROM managed_resources r JOIN teams t ON t.id = r.team_id
+                    WHERE r.kind = $1 AND r.state IN ('creating', 'active')
+                      AND ($2 OR t.org_id = ANY($3) OR r.team_id = ANY($4))
+                      AND ($5::text IS NULL OR r.id > $5)
+                    ORDER BY r.id LIMIT $6"#,
+                kind,
+                platform,
+                &orgs,
+                &teams,
                 after.map(ManagedId::as_str),
                 limit(max)
             )

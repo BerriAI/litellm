@@ -514,6 +514,18 @@ CREATE TABLE prompt_versions (
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (prompt_id, environment, version_no)
 );
+-- 外部源 prompt 最近一次同步的结果：一源一行，每次同步覆盖写（P9 Task 54，设计 §8.23.1 与 §8.11.7 prompts/sync-status）。
+-- error_summary 只取固定词表，不含厂商文本、URL 或凭证；last_success_at 在失败时保留上次成功时间。
+CREATE TABLE prompt_sync_runs (
+  prompt_id uuid PRIMARY KEY REFERENCES prompts (id),
+  started_at timestamptz NOT NULL, finished_at timestamptz NOT NULL CHECK (finished_at >= started_at),
+  outcome text NOT NULL CHECK (outcome IN ('success','failed')),
+  refs integer NOT NULL CHECK (refs >= 1), failed_refs integer NOT NULL CHECK (failed_refs >= 0 AND failed_refs <= refs),
+  error_summary text CHECK (error_summary IS NULL OR length(error_summary) <= 200),
+  last_success_at timestamptz,
+  CHECK ((outcome = 'success') = (failed_refs = 0)),
+  CHECK ((outcome = 'failed') = (error_summary IS NOT NULL))
+);
 CREATE TABLE policies (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
   version_no integer NOT NULL CHECK (version_no >= 1), status text NOT NULL CHECK (status IN ('draft','published','production')),

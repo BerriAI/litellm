@@ -772,6 +772,14 @@ async fn start(
     for job in identity.jobs(&pools)? {
         jobs.register(job);
     }
+    jobs.register(p9_wiring::prompt_sync_job(p9_wiring::PromptSyncParts {
+        cfg,
+        pools: &pools,
+        http: &boot.http,
+        credentials: &credential_service,
+        resolver: &secrets.resolver,
+        snapshot: &snapshot,
+    }));
     let request_log = request_log_services(
         cfg,
         &pools,
@@ -1639,7 +1647,10 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             resolver: &secrets.resolver,
         },
         Arc::clone(&services),
-    );
+    )
+    .merge(p9_wiring::vector_store_admin_routes(
+        identity, pools, &services,
+    ));
     let surface = p4_wiring::surface(
         &services,
         SurfaceParts {

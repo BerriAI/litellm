@@ -10,10 +10,12 @@ use litellm_domain::platform::prompt::select::{VersionKey, pick};
 use litellm_domain::platform::prompt::template::{PromptTemplate, SourceKind, VersionOrigin};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::idempotency::IdempotencyKey;
+use litellm_ports::jobs::{JobError, LeaderLease};
 use litellm_ports::platform::{
     AgentScope, CreatedPrompt, NewPrompt, NewSourcedPrompt, NewVersion, PatchedVersion, Prompt,
-    PromptBindingRepo, PromptRepo, PromptRepoError, PromptSourceRepo, PromptVersion,
-    SourcedPlacement, SourcedPrompt, SourcedWrite, TeamBinding,
+    PromptBindingRepo, PromptRepo, PromptRepoError, PromptSourceRepo, PromptSyncRepo,
+    PromptSyncRun, PromptSyncStanding, PromptSyncState, PromptVersion, SourcedPlacement,
+    SourcedPrompt, SourcedWrite, TeamBinding,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::{Value, json};
@@ -21,6 +23,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::jobs::fence;
 use crate::pools::PgPools;
 use crate::revision::bump;
 use crate::tenancy::{Audited, write_audit_details};
@@ -984,4 +987,101 @@ impl PromptSourceRepo for PgPromptRepo {
         tx.commit().await.map_err(db)?;
         Ok(SourcedWrite::Inserted(version))
     }
+}
+
+struct SyncRow {
+    prompt_id: Uuid,
+    started_us: i64,
+    finished_us: i64,
+    refs: i32,
+    failed_refs: i32,
+    error_summary: Option<String>,
+    last_success_us: Option<i64>,
+}
+
+impl SyncRow {
+    fn into_standing(self) -> Result<PromptSyncStanding, PromptRepoError> {
+        let count = |value: i32| u32::try_from(value).map_err(db);
+        Ok(PromptSyncStanding {
+            prompt: PromptId::new(from_uuid(self.prompt_id)),
+            state: PromptSyncState {
+                started_at: ts_from_micros(self.started_us).map_err(db)?,
+                finished_at: ts_from_micros(self.finished_us).map_err(db)?,
+                refs: count(self.refs)?,
+                failed_refs: count(self.failed_refs)?,
+                error_summary: self.error_summary,
+                last_success_at: self
+                    .last_success_us
+                    .map(ts_from_micros)
+                    .transpose()
+                    .map_err(db)?,
+            },
+        })
+    }
+}
+
+impl PromptSyncRepo for PgPromptRepo {
+    async fn record_run(&self, lease: &LeaderLease, run: &PromptSyncRun) -> Result<(), JobError> {
+        let count = |value: u32| i32::try_from(value).map_err(job_db);
+        let outcome = if run.failed_refs == 0 {
+            "success"
+        } else {
+            "failed"
+        };
+        let mut tx = self.pool.begin().await.map_err(job_db)?;
+        fence(&mut tx, lease).await?;
+        sqlx::query!(
+            "INSERT INTO prompt_sync_runs
+               (prompt_id, started_at, finished_at, outcome, refs, failed_refs, error_summary,
+                last_success_at)
+             VALUES ($1, timestamptz 'epoch' + $2::bigint * interval '1 microsecond',
+                     timestamptz 'epoch' + $3::bigint * interval '1 microsecond', $4::text,
+                     $5, $6, $7,
+                     CASE WHEN $4::text = 'success'
+                          THEN timestamptz 'epoch' + $3::bigint * interval '1 microsecond' END)
+             ON CONFLICT (prompt_id) DO UPDATE SET
+               started_at = EXCLUDED.started_at, finished_at = EXCLUDED.finished_at,
+               outcome = EXCLUDED.outcome, refs = EXCLUDED.refs,
+               failed_refs = EXCLUDED.failed_refs, error_summary = EXCLUDED.error_summary,
+               last_success_at = COALESCE(EXCLUDED.last_success_at,
+                                          prompt_sync_runs.last_success_at)",
+            to_uuid(run.prompt.ulid()),
+            run.started_at.as_microsecond(),
+            run.finished_at.as_microsecond(),
+            outcome,
+            count(run.refs)?,
+            count(run.failed_refs)?,
+            run.cause
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(job_db)?;
+        tx.commit().await.map_err(job_db)
+    }
+
+    async fn standings(
+        &self,
+        prompts: &[PromptId],
+    ) -> Result<Vec<PromptSyncStanding>, PromptRepoError> {
+        let ids: Vec<Uuid> = prompts.iter().map(|id| to_uuid(id.ulid())).collect();
+        let rows = sqlx::query_as!(
+            SyncRow,
+            r#"SELECT prompt_id,
+                      (extract(epoch from started_at) * 1000000)::bigint AS "started_us!",
+                      (extract(epoch from finished_at) * 1000000)::bigint AS "finished_us!",
+                      refs, failed_refs, error_summary,
+                      (extract(epoch from last_success_at) * 1000000)::bigint AS "last_success_us"
+                 FROM prompt_sync_runs
+                WHERE prompt_id = ANY($1)"#,
+            &ids
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter().map(SyncRow::into_standing).collect()
+    }
+}
+
+fn job_db(error: impl std::fmt::Display) -> JobError {
+    JobError::Db(error.to_string())
 }

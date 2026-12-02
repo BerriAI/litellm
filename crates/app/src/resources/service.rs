@@ -402,7 +402,12 @@ impl ManagedResourceService {
 
     /// The resource `raw` names when `viewer` may see it. Every refusal is one `NotFound`.
     pub async fn get(&self, raw: &str, principal: &Principal) -> Result<ResourceRow, AppError> {
-        let row = self.visible_row(raw, &viewer_of(principal)).await?;
+        self.get_as(raw, &viewer_of(principal)).await
+    }
+
+    /// [`get`](Self::get) for a caller already reduced to a viewer.
+    pub async fn get_as(&self, raw: &str, viewer: &Viewer) -> Result<ResourceRow, AppError> {
+        let row = self.visible_row(raw, viewer).await?;
         if !client_visible(row.state) {
             return Err(AppError::NotFound);
         }
@@ -498,7 +503,16 @@ impl ManagedResourceService {
         raw: &str,
         principal: &Principal,
     ) -> Result<ResourceRow, AppError> {
-        let row = self.visible_row(raw, &viewer_of(principal)).await?;
+        self.authorize_delete_as(raw, &viewer_of(principal)).await
+    }
+
+    /// [`authorize_delete`](Self::authorize_delete) for a caller already reduced to a viewer.
+    pub async fn authorize_delete_as(
+        &self,
+        raw: &str,
+        viewer: &Viewer,
+    ) -> Result<ResourceRow, AppError> {
+        let row = self.visible_row(raw, viewer).await?;
         if !client_visible(row.state) {
             return Err(AppError::NotFound);
         }
@@ -511,7 +525,12 @@ impl ManagedResourceService {
     /// Deletes the resource: it is hidden at once, then every binding is deleted on its provider.
     /// A binding that fails is retried by the compensation.
     pub async fn delete(&self, raw: &str, principal: &Principal) -> Result<(), AppError> {
-        let row = self.authorize_delete(raw, principal).await?;
+        self.delete_as(raw, &viewer_of(principal)).await
+    }
+
+    /// [`delete`](Self::delete) for a caller already reduced to a viewer.
+    pub async fn delete_as(&self, raw: &str, viewer: &Viewer) -> Result<(), AppError> {
+        let row = self.authorize_delete_as(raw, viewer).await?;
         if !self.move_to(&row, ResourceEvent::Delete).await? {
             return Err(AppError::NotFound);
         }
