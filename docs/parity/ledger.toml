@@ -2631,7 +2631,7 @@ rows = [
 ]
 tests = [
   "infra_providers::p5_c1::lm_studio_and_xinference_run_without_a_key_and_the_other_c6_specs_refuse_the_call",
-  "infra_providers::p5_c1::lm_studio_declares_chat_and_embeddings_and_no_decision_service",
+  "infra_providers::p5_c1::lm_studio_declares_chat_and_embeddings_and_the_decision_service_only",
   "infra_providers::p5_c1::lm_studio_takes_a_json_schema_response_format_and_refuses_json_object",
   "infra_providers::compat::spec_matrix_parameterized",
   "infra_providers::compat::builtin_specs_validate",
