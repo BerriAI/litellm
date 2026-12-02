@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::extract::ConnectInfo;
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
@@ -76,8 +77,8 @@ use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
 use litellm_domain::ids::{
-    ApiKeyId, CredentialId, EventId, GrantId, InstanceId, McpServerId, MembershipId, OrgId,
-    ProjectId, PromptId, TeamId,
+    AgentId, ApiKeyId, CredentialId, DeploymentId, EventId, GrantId, InstanceId, McpServerId,
+    MembershipId, ModelGroupId, OrgId, ProjectId, PromptId, SearchToolId, TeamId,
 };
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
@@ -91,6 +92,8 @@ use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
 use litellm_infra_http::{Egress, HttpClients, SystemResolver};
 use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
+use litellm_infra_postgres::admin_models::PgModelAdminRepo;
+use litellm_infra_postgres::agents::PgAgentRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
@@ -118,6 +121,7 @@ use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate, Resource, ResourceState};
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
+use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::spend_exports::PgSpendExports;
@@ -147,9 +151,11 @@ use litellm_infra_telemetry::otlp::{
 use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_hook};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
+use litellm_ports::admin::ModelAdminRepo;
 use litellm_ports::alerting::{DbFailureClass, OpsAlertWriter};
 use litellm_ports::audit::{AuditActorKind, AuditEntry};
 use litellm_ports::billing_import::BillingImportRepo;
+use litellm_ports::blob::SealFailure;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::{IdGen, RandomDraw};
@@ -160,7 +166,7 @@ use litellm_ports::keys::{KeyRepo, KeyWrite};
 use litellm_ports::mcp::McpServerRepo;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
 use litellm_ports::passthrough::PassthroughCredentials;
-use litellm_ports::platform::PromptRepo;
+use litellm_ports::platform::{AgentRepo, AgentSealer, PromptRepo, SearchToolRepo};
 use litellm_ports::provider::{PriceLookup, ProviderId, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
@@ -3307,6 +3313,14 @@ enum GateRecord {
     GrantRevoked { grant_id: GrantId },
     /// A membership the original timeline removed (narrowing of a role).
     MembershipRemoved { membership_id: MembershipId },
+    /// A model group the original timeline deleted (its deployments are deleted with it).
+    ModelGroupDeleted { group_id: ModelGroupId },
+    /// A deployment the original timeline deleted.
+    DeploymentDeleted { deployment_id: DeploymentId },
+    /// A search tool the original timeline deleted (its grants are deleted with it).
+    SearchToolDeleted { search_tool_id: SearchToolId },
+    /// An agent the original timeline deleted (its grants and identity are removed with it).
+    AgentDeleted { agent_id: AgentId },
 }
 
 /// `restore-gate --file <jsonl> --actor <email>`: re-applies the revocations and deletions the
@@ -3554,16 +3568,34 @@ fn gate_audit(actor_id: &str) -> AuditEntry {
     }
 }
 
-/// Removes the resource a record names through the resource's own repository (its cascade, its
-/// revision bump and its audit row), unless the restored database no longer has it alive. A
-/// credential, grant or membership is deleted for good, so a missing row is `Absent`.
-async fn remove_resource(
-    gate: &PgRestoreGate,
-    pools: &PgPools,
-    actor_id: &str,
-    record: &GateRecord,
-) -> Result<(&'static str, String, Applied), String> {
-    let (kind, resource, id): (&'static str, Resource, ulid::Ulid) = match record {
+/// The sealer the gate hands the agent repository. Deleting an agent seals and opens nothing, so a
+/// call here is a bug and answers `Failed`.
+struct NoSealer;
+
+impl AgentSealer for NoSealer {
+    fn seal<'a>(
+        &'a self,
+        _owner: Option<OrgId>,
+        _aad: &'a [u8],
+        _plain: &'a [u8],
+    ) -> BoxFuture<'a, Result<(TeamId, Vec<u8>), SealFailure>> {
+        Box::pin(std::future::ready(Err(SealFailure::Failed)))
+    }
+
+    fn open<'a>(
+        &'a self,
+        _team: TeamId,
+        _aad: &'a [u8],
+        _sealed: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, SealFailure>> {
+        Box::pin(std::future::ready(Err(SealFailure::Failed)))
+    }
+}
+
+/// The kind name, table and id of the resource a record names; `None` for the records of keys and
+/// responses, which have their own handlers.
+fn resource_of(record: &GateRecord) -> Option<(&'static str, Resource, ulid::Ulid)> {
+    Some(match record {
         GateRecord::TeamDeleted { team_id } => ("team_deleted", Resource::Team, team_id.ulid()),
         GateRecord::ProjectDeleted { project_id } => {
             ("project_deleted", Resource::Project, project_id.ulid())
@@ -3587,10 +3619,36 @@ async fn remove_resource(
             Resource::Membership,
             membership_id.ulid(),
         ),
-        GateRecord::KeyRevoked { .. } | GateRecord::ResponseDeleted { .. } => {
-            return Err("not a resource record".to_owned());
+        GateRecord::ModelGroupDeleted { group_id } => {
+            ("model_group_deleted", Resource::ModelGroup, group_id.ulid())
         }
-    };
+        GateRecord::DeploymentDeleted { deployment_id } => (
+            "deployment_deleted",
+            Resource::Deployment,
+            deployment_id.ulid(),
+        ),
+        GateRecord::SearchToolDeleted { search_tool_id } => (
+            "search_tool_deleted",
+            Resource::SearchTool,
+            search_tool_id.ulid(),
+        ),
+        GateRecord::AgentDeleted { agent_id } => {
+            ("agent_deleted", Resource::Agent, agent_id.ulid())
+        }
+        GateRecord::KeyRevoked { .. } | GateRecord::ResponseDeleted { .. } => return None,
+    })
+}
+
+/// Removes the resource a record names through the resource's own repository (its cascade, its
+/// revision bump and its audit row), unless the restored database no longer has it alive. A
+/// credential, grant or membership is deleted for good, so a missing row is `Absent`.
+async fn remove_resource(
+    gate: &PgRestoreGate,
+    pools: &PgPools,
+    actor_id: &str,
+    record: &GateRecord,
+) -> Result<(&'static str, String, Applied), String> {
+    let (kind, resource, id) = resource_of(record).ok_or("not a resource record")?;
     let state = gate
         .resource_state(resource, to_uuid(id))
         .await
@@ -3601,43 +3659,78 @@ async fn remove_resource(
         ResourceState::Alive => {}
     }
     let audit = gate_audit(actor_id);
+    delete_through_repo(gate, pools, &audit, record).await?;
+    Ok((kind, id.to_string(), Applied::Reapplied))
+}
+
+/// The delete or narrowing call of the repository that owns the resource `record` names.
+async fn delete_through_repo(
+    gate: &PgRestoreGate,
+    pools: &PgPools,
+    audit: &AuditEntry,
+    record: &GateRecord,
+) -> Result<(), String> {
     let tenancy = PgTenancyRepo::new(pools);
-    let removed = match record {
+    match record {
         GateRecord::TeamDeleted { team_id } => tenancy
-            .delete_team(&audit, *team_id, CascadeMode::Revoke, None)
+            .delete_team(audit, *team_id, CascadeMode::Revoke, None)
             .await
             .map(drop)
             .map_err(|error| error.to_string()),
         GateRecord::ProjectDeleted { project_id } => tenancy
-            .delete_project(&audit, *project_id)
+            .delete_project(audit, *project_id)
             .await
             .map(drop)
             .map_err(|error| error.to_string()),
         GateRecord::CredentialDeleted { credential_id } => tenancy
-            .delete_credential(&audit, *credential_id)
+            .delete_credential(audit, *credential_id)
             .await
             .map(drop)
             .map_err(|error| error.to_string()),
         GateRecord::GrantRevoked { grant_id } => tenancy
-            .revoke_grant(&audit, *grant_id)
+            .revoke_grant(audit, *grant_id)
             .await
             .map_err(|error| error.to_string()),
         GateRecord::MembershipRemoved { membership_id } => tenancy
-            .remove_member(&audit, *membership_id)
+            .remove_member(audit, *membership_id)
             .await
             .map(drop)
             .map_err(|error| error.to_string()),
+        GateRecord::ModelGroupDeleted { group_id } => tenancy
+            .delete_model_group(audit, *group_id)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::DeploymentDeleted { deployment_id } => {
+            let version = gate
+                .deployment_version(to_uuid(deployment_id.ulid()))
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or("the deployment vanished between the state read and the delete")?;
+            let version = u64::try_from(version).map_err(|error| error.to_string())?;
+            PgModelAdminRepo::new(pools)
+                .delete_deployment(audit, *deployment_id, version)
+                .await
+                .map_err(|error| error.to_string())
+        }
         GateRecord::McpServerDeleted { server_id } => PgMcpServerRepo::new(pools)
-            .delete(&audit, *server_id)
+            .delete(audit, *server_id)
             .await
             .map_err(|error| error.to_string()),
         GateRecord::PromptDeleted { prompt_id } => PgPromptRepo::new(pools)
-            .soft_delete(&audit, *prompt_id)
+            .soft_delete(audit, *prompt_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::SearchToolDeleted { search_tool_id } => PgSearchToolRepo::new(pools)
+            .delete(audit, *search_tool_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::AgentDeleted { agent_id } => PgAgentRepo::new(pools, NoSealer)
+            .delete(audit, *agent_id)
             .await
             .map_err(|error| error.to_string()),
         GateRecord::KeyRevoked { .. } | GateRecord::ResponseDeleted { .. } => {
             Err("not a resource record".to_owned())
         }
-    };
-    removed.map(|()| (kind, id.to_string(), Applied::Reapplied))
+    }
 }

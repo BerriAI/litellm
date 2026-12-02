@@ -191,6 +191,10 @@ The gate accepts these JSON lines, applied in file order (list the key revocatio
 | `prompt_deleted` | `prompt_id` | `PromptRepo::soft_delete` |
 | `grant_revoked` | `grant_id` | `TenancyRepo::revoke_grant` |
 | `membership_removed` | `membership_id` | `TenancyRepo::remove_member` |
+| `model_group_deleted` | `group_id` | `TenancyRepo::delete_model_group` (its deployments are soft-deleted with it; a global group with grants is refused, so list its `grant_revoked` records first) |
+| `deployment_deleted` | `deployment_id` | `ModelAdminRepo::delete_deployment` (the gate reads the live version itself; list it before its group, or after: a group delete already marks it, and the record is then `AlreadyApplied`) |
+| `search_tool_deleted` | `search_tool_id` | `SearchToolRepo::delete` (its grants are deleted with it) |
+| `agent_deleted` | `agent_id` | `AgentRepo::delete` (its grants and identity go with it) |
 
 Extraction on the isolated replica of the original timeline (`:t` is the restore point). Soft-deleted rows come from their tables, rows deleted for good from the audit log:
 
@@ -199,12 +203,16 @@ SELECT json_build_object('kind','team_deleted','team_id',id) FROM teams WHERE de
 SELECT json_build_object('kind','project_deleted','project_id',id) FROM projects WHERE deleted_at > :t;
 SELECT json_build_object('kind','mcp_server_deleted','server_id',id) FROM mcp_servers WHERE deleted_at > :t;
 SELECT json_build_object('kind','prompt_deleted','prompt_id',id) FROM prompts WHERE deleted_at > :t;
+SELECT json_build_object('kind','deployment_deleted','deployment_id',id) FROM deployments WHERE deleted_at > :t;
+SELECT json_build_object('kind','model_group_deleted','group_id',id) FROM model_groups WHERE deleted_at > :t;
+SELECT json_build_object('kind','search_tool_deleted','search_tool_id',id) FROM search_tools WHERE deleted_at > :t;
+SELECT json_build_object('kind','agent_deleted','agent_id',id) FROM agents WHERE deleted_at > :t;
 SELECT json_build_object('kind','credential_deleted','credential_id',target_id) FROM audit_log WHERE action='credential.delete' AND at > :t;
 SELECT json_build_object('kind','grant_revoked','grant_id',target_id) FROM audit_log WHERE action='grant.revoke' AND at > :t;
 SELECT json_build_object('kind','membership_removed','membership_id',target_id) FROM audit_log WHERE action='membership.remove' AND at > :t;
 ```
 
-Not covered: model groups and deployments, search tools, agents and other resources the gate has no record type for yet (add a kind per resource through its repository). Case: `e2e::drills::restore_gate_reapplies_the_deletions_and_narrowing_of_the_other_resources`.
+Not covered: resources the gate has no record type for yet (add a kind per resource through its repository). Every resource of this table has a delete in its repository, so no DESIGN-GAP is open for them. Cases: `e2e::drills::restore_gate_reapplies_the_deletions_and_narrowing_of_the_other_resources`, `restore_gate_reapplies_the_deletions_of_model_groups_deployments_search_tools_and_agents`.
 
 ## Rolling drill classes
 

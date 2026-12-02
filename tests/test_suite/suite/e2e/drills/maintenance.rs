@@ -7,14 +7,19 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::ids::OrgId;
+use litellm_domain::router::policy::{DeploymentParams, Endpoint};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_test_suite::dist_dir;
 use litellm_test_suite::pg::TestDb;
 use litellm_test_suite::server::run;
+use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use serde_json::Value;
 use serial_test::serial;
 use sqlx::PgPool;
 use ulid::Ulid;
+use url::Url;
 
 use super::support::{chat, require_binary};
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
@@ -508,4 +513,160 @@ fn run_gate_on(gateway: &Gateway, case: &str, file: &Path) -> Output {
         &env,
     )
     .unwrap()
+}
+
+/// Design 13.1: a model group, a deployment, a search tool and an agent that the original timeline
+/// deleted after the restore point are deleted again, each through its own repository. The group
+/// record soft-deletes its deployments, so a later record of such a deployment is already in
+/// force; a record for a group the database never had is `Absent`; a second run changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn restore_gate_reapplies_the_deletions_of_model_groups_deployments_search_tools_and_agents()
+{
+    let upstream = Upstream::start(Duration::ZERO).await;
+    let gateway = Gateway::open_configured(
+        "e2e_drills_gate_catalog",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    let pool = gateway.pool();
+    let ids = gateway.ids();
+    sqlx::query!(
+        "INSERT INTO users (id, email, platform_role) VALUES ($1, $2, 'platform_admin')",
+        to_uuid(Ulid::new()),
+        ADMIN_EMAIL
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let org = OrgId::new(ids.org);
+    let endpoint = Endpoint::Url {
+        base_url: Url::parse("https://example.invalid/v1").unwrap(),
+    };
+    let (params, policy) = (DeploymentParams::default(), GroupPolicy::default());
+    let doomed_group = ModelFixture::group(
+        pool,
+        Some(org),
+        "drill-doomed-group",
+        ModelGroupKind::Exact,
+        &policy,
+    )
+    .await
+    .unwrap();
+    let cascaded = ModelFixture::deployment(pool, doomed_group, "openai", &endpoint, "m1", &params)
+        .await
+        .unwrap();
+    let kept_group = ModelFixture::group(
+        pool,
+        Some(org),
+        "drill-kept-group",
+        ModelGroupKind::Exact,
+        &policy,
+    )
+    .await
+    .unwrap();
+    let lone = ModelFixture::deployment(pool, kept_group, "openai", &endpoint, "m2", &params)
+        .await
+        .unwrap();
+    let tool = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO search_tools (id, owner_org, name, provider) VALUES ($1, $2, 'web', 'brave')",
+        to_uuid(tool),
+        to_uuid(ids.org)
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let agent = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url)
+             VALUES ($1, $2, 'private', '{}', '1.0', 'a2a', 'https://agent.example.com/')",
+        to_uuid(agent),
+        to_uuid(ids.org)
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let file = write_records(
+        "e2e_drills_gate_catalog_file",
+        &[
+            format!(
+                r#"{{"kind":"deployment_deleted","deployment_id":"{}"}}"#,
+                lone.ulid()
+            ),
+            format!(
+                r#"{{"kind":"model_group_deleted","group_id":"{}"}}"#,
+                doomed_group.ulid()
+            ),
+            format!(
+                r#"{{"kind":"deployment_deleted","deployment_id":"{}"}}"#,
+                cascaded.ulid()
+            ),
+            format!(r#"{{"kind":"search_tool_deleted","search_tool_id":"{tool}"}}"#),
+            format!(r#"{{"kind":"agent_deleted","agent_id":"{agent}"}}"#),
+            format!(
+                r#"{{"kind":"model_group_deleted","group_id":"{}"}}"#,
+                Ulid::new()
+            ),
+        ],
+    );
+    let out = run_gate_on(&gateway, "e2e_drills_gate_catalog_run", &file);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for (status, expected) in [("Reapplied", 4), ("AlreadyApplied", 1), ("Absent", 1)] {
+        assert_eq!(
+            stdout.matches(&format!(r#""status":"{status}""#)).count(),
+            expected,
+            "{status}: {stdout}"
+        );
+    }
+
+    let deleted = sqlx::query_scalar!(
+        r#"SELECT (SELECT deleted_at IS NOT NULL FROM model_groups WHERE id = $1)
+              AND (SELECT deleted_at IS NOT NULL FROM deployments WHERE id = $2)
+              AND (SELECT deleted_at IS NOT NULL FROM deployments WHERE id = $3)
+              AND (SELECT deleted_at IS NOT NULL FROM search_tools WHERE id = $4)
+              AND (SELECT deleted_at IS NOT NULL FROM agents WHERE id = $5) AS "all_deleted!""#,
+        to_uuid(doomed_group.ulid()),
+        to_uuid(lone.ulid()),
+        to_uuid(cascaded.ulid()),
+        to_uuid(tool),
+        to_uuid(agent)
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(deleted, "a record was not applied");
+    let kept = sqlx::query_scalar!(
+        r#"SELECT deleted_at IS NULL AS "live!" FROM model_groups WHERE id = $1"#,
+        to_uuid(kept_group.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(kept, "the deployment record deleted its group");
+    let audited = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action IN ('deployment.delete', 'agent.delete')"#
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        audited >= 2,
+        "the repositories audit their own removals, found {audited}"
+    );
+
+    let again = run_gate_on(&gateway, "e2e_drills_gate_catalog_rerun", &file);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again));
+    let stdout = String::from_utf8_lossy(&again.stdout);
+    for (status, expected) in [("AlreadyApplied", 5), ("Absent", 1), ("Reapplied", 0)] {
+        assert_eq!(
+            stdout.matches(&format!(r#""status":"{status}""#)).count(),
+            expected,
+            "{status}: {stdout}"
+        );
+    }
 }
