@@ -91,6 +91,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
+from litellm.proxy.auth.key_scope import check_allowed_scope_change
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
@@ -1687,6 +1688,13 @@ async def _common_key_generation_helper(
     )
 
     validated_customer_key_metadata(data.metadata, None, user_api_key_dict)
+    check_allowed_scope_change(
+        user_api_key_dict,
+        "allowed_scope" in data.model_fields_set,
+        data.allowed_scope,
+        data.user_id,
+        data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
+    )
 
     acting_as_team_admin: Final = _team_admin_requests_member_key(
         data=data,
@@ -3488,6 +3496,13 @@ async def prepare_key_update_data(
         await _check_key_semantic_cache_update(data, existing_key_row, user_api_key_dict, prisma_client)
         raise_on_logging_credential_change(data.metadata, existing_key_row, user_api_key_dict)
         await _check_customer_header_team_change(data, existing_key_row, user_api_key_dict, prisma_client)
+        check_allowed_scope_change(
+            user_api_key_dict,
+            "allowed_scope" in data.model_fields_set,
+            data.allowed_scope if "allowed_scope" in data.model_fields_set else existing_key_row.allowed_scope,
+            data.user_id if "user_id" in data.model_fields_set else existing_key_row.user_id,
+            data.metadata if "metadata" in data.model_fields_set else existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request and row models declare `metadata` as bare dict
+        )
     if data.router_settings is not None or (
         "router_settings" not in data.model_fields_set
         and "team_id" in data.model_fields_set
@@ -6112,6 +6127,7 @@ async def generate_key_helper_fn(
     updated_by: str | None = None,
     allowed_routes: list | None = None,
     key_type: str | None = None,
+    allowed_scope: str | None = None,
     sso_user_id: str | None = None,
     object_permission_id: str | None = None,  # object_permission_id <-> LiteLLM_ObjectPermissionTable
     object_permission: LiteLLM_ObjectPermissionBase | None = None,
@@ -6260,6 +6276,7 @@ async def generate_key_helper_fn(
             "updated_by": updated_by,
             "allowed_routes": allowed_routes or [],
             "key_type": key_type,
+            "allowed_scope": allowed_scope,
             "object_permission_id": object_permission_id,
             "router_settings": router_settings_json,
             "access_group_ids": access_group_ids or [],

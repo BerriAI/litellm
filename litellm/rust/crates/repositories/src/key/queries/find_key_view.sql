@@ -27,6 +27,7 @@ SELECT v.token,
        v.allowed_cache_controls,
        v.allowed_routes,
        v.key_type,
+       v.allowed_scope,
        v.access_group_ids,
        v.model_spend AS "model_spend: RawJson",
        CASE WHEN v.model_max_budget = '{}'::jsonb

@@ -3244,12 +3244,12 @@ async def ui_view_users(
 def resolve_user_daily_activity_entity_ids(
     *, user_id: str | None, user_api_key_dict: UserAPIKeyAuth
 ) -> tuple[str, ...] | None | ScopeDenied:
-    if user_api_key_has_admin_view(user_api_key_dict):
+    if user_api_key_dict.allowed_scope is None and user_api_key_has_admin_view(user_api_key_dict):
         return (user_id,) if user_id is not None else None
 
     caller_user_id: Final = require_caller_user_id_for_non_admin(user_api_key_dict)
     if user_id is not None and user_id != caller_user_id:
-        return ScopeDenied(403, "Non-admin users can only view their own spend data.")
+        return ScopeDenied(403, "Non-admin users and personal keys can only view their own spend data.")
     return (caller_user_id,)
 
 

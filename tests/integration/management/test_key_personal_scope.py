@@ -1,0 +1,195 @@
+import uuid
+from hashlib import sha256
+from typing import Final
+
+import httpx
+import pytest
+
+from tests.integration._support.client import Gateway, eventually, object_value
+from tests.integration._support.daily_activity import DAY, USER_SPEND, DailyRow, delete_daily_rows, insert_daily_rows
+from tests.integration._support.database import read_rows
+
+
+def _denied_by_scope(response: httpx.Response) -> bool:
+    return response.status_code == 403 and "personal key" in response.text
+
+
+def _daily_row(user_id: str, spend: float) -> DailyRow:
+    return DailyRow(
+        table=USER_SPEND,
+        entity_column="user_id",
+        entity=user_id,
+        api_key=f"integration-scope-{uuid.uuid4().hex}",
+        date=DAY,
+        model="scope-model",
+        provider="openai",
+        prompt_tokens=1,
+        completion_tokens=1,
+        spend=spend,
+        successful_requests=1,
+        failed_requests=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    (
+        ("POST", "/key/generate"),
+        ("POST", "/v2/key/info"),
+        ("GET", "/key/list"),
+        ("GET", "/user/list"),
+        ("GET", "/user/info"),
+        ("GET", "/team/list"),
+        ("GET", "/spend/logs"),
+        ("GET", "/user/daily/activity/aggregated"),
+        ("GET", "/v1/files"),
+        ("POST", "/v1/batches"),
+        ("POST", "/guardrails/apply_guardrail"),
+        ("GET", "/v1/mcp/server"),
+        ("POST", "/mcp/"),
+        ("POST", "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/m:generateContent"),
+        ("GET", "/model_group/info"),
+        ("POST", "/model/new"),
+    ),
+)
+def test_personal_key_is_refused_every_route_outside_models_and_self_reads(
+    gateway: Gateway, method: str, path: str
+) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="proxy_admin")
+        personal: Final = scenario.key(user_id=owner, allowed_scope="personal")
+        response: Final = gateway.request(method, path, {} if method == "POST" else None, key=personal)
+        assert _denied_by_scope(response), f"{method} {path}: {response.status_code} {response.text}"
+
+
+def test_personal_key_calls_and_lists_models_and_spend_stays_with_its_owner(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        owner: Final = scenario.user(user_role="internal_user")
+        personal: Final = scenario.key(user_id=owner, models=[model], allowed_scope="personal")
+        hashed: Final = sha256(personal.encode()).hexdigest()
+
+        completion: Final = gateway.chat(model, key=personal)
+        listed: Final = gateway.request("GET", "/v1/models", key=personal)
+        assert listed.status_code == 200, listed.text
+        assert [entry["id"] for entry in listed.json()["data"]] == [model]
+        assert gateway.request("GET", "/v1/model/info", key=personal).status_code == 200
+        rows: Final = eventually(
+            lambda: read_rows(
+                'SELECT "user", api_key FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (completion["id"],)
+            ),
+            lambda values: len(values) == 1,
+            seconds=70,
+        )
+        assert rows == [{"user": owner, "api_key": hashed}]
+
+
+def test_personal_key_keeps_its_narrower_allowed_routes(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        owner: Final = scenario.user(user_role="internal_user")
+        personal: Final = scenario.key(
+            user_id=owner, models=[model], allowed_routes=["/v1/models"], allowed_scope="personal"
+        )
+        assert gateway.request("GET", "/v1/models", key=personal).status_code == 200
+        refused: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": "outside allowed_routes"}]},
+            key=personal,
+        )
+        assert refused.status_code in (401, 403), refused.text
+        assert not _denied_by_scope(refused), refused.text
+
+
+def test_personal_key_reads_only_its_owners_daily_activity(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="proxy_admin")
+        other: Final = scenario.user(user_role="internal_user")
+        personal: Final = scenario.key(user_id=owner, allowed_scope="personal")
+        uncapped: Final = scenario.key(user_id=owner)
+        seeded: Final = (_daily_row(owner, 1.25), _daily_row(other, 4.5))
+        insert_daily_rows(seeded, database_url=gateway.database_url)
+        scenario.cleanups.callback(delete_daily_rows, seeded, database_url=gateway.database_url)
+        window: Final = {"start_date": DAY, "end_date": DAY}
+
+        def total_spend(key: str, **filters: str) -> float:
+            response: Final = gateway.request("GET", "/user/daily/activity", params={**window, **filters}, key=key)
+            assert response.status_code == 200, response.text
+            return float(object_value(response.json()["metadata"])["total_spend"])
+
+        assert total_spend(uncapped, user_id=other) == pytest.approx(4.5)
+        assert total_spend(personal) == pytest.approx(1.25)
+        assert total_spend(personal, user_id=owner) == pytest.approx(1.25)
+        assert _denied_by_scope(
+            gateway.request("GET", "/user/daily/activity", params={**window, "user_id": other}, key=personal)
+        )
+
+
+@pytest.mark.parametrize(("promoted", "demoted"), (("proxy_admin", "internal_user"), ("internal_user", "proxy_admin")))
+def test_personal_scope_survives_owner_role_changes(gateway: Gateway, promoted: str, demoted: str) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role=demoted)
+        personal: Final = scenario.key(user_id=owner, allowed_scope="personal")
+        assert gateway.request("GET", "/key/info", key=personal).is_success
+        gateway.post("/user/update", {"user_id": owner, "user_role": promoted})
+        assert _denied_by_scope(gateway.request("GET", "/user/list", key=personal))
+        own: Final = gateway.request("GET", "/key/info", key=personal)
+        assert own.is_success, own.text
+        assert object_value(own.json()["info"])["allowed_scope"] == "personal"
+
+
+def test_only_an_uncapped_proxy_admin_grants_or_clears_personal_scope(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        admin: Final = scenario.user(user_role="proxy_admin")
+        admin_key: Final = scenario.key(user_id=admin)
+        viewer: Final = scenario.user(user_role="proxy_admin_viewer")
+        viewer_key: Final = scenario.key(user_id=viewer)
+        member: Final = scenario.user(user_role="internal_user")
+        member_key: Final = scenario.key(user_id=member)
+        team: Final = scenario.team()
+
+        for caller in (viewer_key, member_key):
+            minted: Final = gateway.request("POST", "/key/generate", {"allowed_scope": "personal"}, key=caller)
+            assert minted.status_code == 403, minted.text
+        applied: Final = gateway.request(
+            "POST", "/key/update", {"key": member_key, "allowed_scope": "personal"}, key=member_key
+        )
+        assert applied.status_code == 403, applied.text
+        assert gateway.request("GET", "/key/list", key=member_key).is_success
+
+        ownerless: Final = gateway.request("POST", "/key/generate", {"allowed_scope": "personal"})
+        assert ownerless.status_code == 400, ownerless.text
+        service_account: Final = gateway.request(
+            "POST", "/key/service-account/generate", {"team_id": team, "allowed_scope": "personal"}
+        )
+        assert service_account.status_code == 400, service_account.text
+        unknown: Final = gateway.request("POST", "/key/generate", {"user_id": member, "allowed_scope": "team"})
+        assert unknown.status_code == 422, unknown.text
+
+        gateway.post("/key/update", {"key": member_key, "allowed_scope": "personal"}, key=admin_key)
+        assert _denied_by_scope(gateway.request("GET", "/key/list", key=member_key))
+        gateway.post("/key/update", {"key": member_key, "allowed_scope": None}, key=admin_key)
+        assert gateway.request("GET", "/key/list", key=member_key).is_success
+
+
+def test_personal_key_cannot_impersonate(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="proxy_admin")
+        subject: Final = scenario.user(user_role="internal_user")
+        personal: Final = scenario.key(user_id=owner, permissions={"impersonate": True}, allowed_scope="personal")
+        response: Final = gateway.request(
+            "GET", "/key/info", key=personal, headers={"X-LiteLLM-Impersonate-User": subject}
+        )
+        assert _denied_by_scope(response), response.text
+
+
+def test_regenerated_personal_key_stays_personal(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="proxy_admin")
+        personal: Final = str(gateway.post("/key/generate", {"user_id": owner, "allowed_scope": "personal"})["key"])
+        rotated: Final = str(gateway.post(f"/key/{personal}/regenerate", {})["key"])
+        scenario.cleanups.callback(scenario.delete_key, rotated)
+        assert _denied_by_scope(gateway.request("GET", "/user/list", key=rotated))
+        info: Final = gateway.request("GET", "/key/info", key=rotated)
+        assert object_value(info.json()["info"])["allowed_scope"] == "personal"

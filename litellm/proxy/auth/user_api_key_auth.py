@@ -88,6 +88,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_user_role,
     is_model_cost_zero,
     is_user_proxy_admin,
+    load_key_object,
     is_valid_fallback_model,
     is_video_retrieval_request,
     key_access_group_grants_model,
@@ -141,6 +142,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
 )
 from litellm.proxy.auth.customer_provisioning import registration_refusal, resolve_registered_customer
 from litellm.proxy.auth.host import identity as auth_identity
+from litellm.proxy.auth.key_scope import enforce_key_scope
 from litellm.proxy.auth.impersonation import (
     IMPERSONATE_USER_HEADER,
     ImpersonatedUserNotFound,
@@ -2164,8 +2166,11 @@ async def user_api_key_auth_builder(
         actor_is_master_key: Final = _impersonation_actor_is_master_key(outcome, api_key, master_key)
         if actor_is_master_key is None:
             return authenticated
+        actor: Final = (
+            authenticated if actor_is_master_key else await _within_key_scope(authenticated, request, route, rust_host)
+        )
         return await _apply_impersonation_if_requested(
-            actor=authenticated,
+            actor=actor,
             request=request,
             request_data=request_data,
             route=route,
@@ -2191,6 +2196,35 @@ async def user_api_key_auth_builder(
 
 
 _user_api_key_auth_builder: Final = user_api_key_auth_builder
+
+
+async def _within_key_scope(
+    key: UserAPIKeyAuth, request: Request, route: str, host: "PythonAuthHost"
+) -> UserAPIKeyAuth:
+    prisma_client: Final = host.prisma_client
+
+    async def stored_scope(hashed_token: str) -> str | None:
+        if prisma_client is None:
+            return key.allowed_scope
+        stored: Final = await load_key_object(
+            hashed_token=hashed_token,
+            prisma_client=prisma_client,
+            parent_otel_span=host.parent_otel_span,
+            proxy_logging_obj=host.proxy_logging_obj,
+            user_api_key_cache=host.user_api_key_cache,
+            check_db_only=True,
+        )
+        return None if stored is None else stored.allowed_scope
+
+    headers: Final = Headers(scope=request.scope) if "headers" in request.scope else Headers()
+    return await enforce_key_scope(
+        key,
+        route,
+        RouteChecks.get_request_method(request=request),
+        request.query_params,
+        read_impersonation_request(headers) is not None,
+        stored_scope,
+    )
 
 
 def _impersonation_actor_is_master_key(outcome: "RustAuthOutcome", api_key: str, master_key: str | None) -> bool | None:
