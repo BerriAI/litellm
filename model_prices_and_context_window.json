@@ -16104,6 +16104,7 @@
         "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -75505,6 +75506,7 @@
         "source": "https://azure.microsoft.com/en-us/pricing/details/ai-foundry-models/mistral-ai/"
     },
     "anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -75553,6 +75555,7 @@
         "supports_tool_schema_defs": true
     },
     "apac.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "litellm_provider": "bedrock_converse",
         "supports_tool_search": true,
@@ -75591,6 +75594,7 @@
         "supports_tool_schema_defs": true
     },
     "au.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "token_count_model": {
             "model": "au.anthropic.claude-opus-5-5",
             "litellm_provider": "bedrock_mantle",
@@ -75639,6 +75643,7 @@
         "supports_tool_schema_defs": true
     },
     "azure_ai/claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "supports_mid_conversation_system": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -75675,6 +75680,7 @@
         "source": "https://management.azure.com/subscriptions/c873328e-b572-4770-8dff-aaeb6f1f0e79/providers/Microsoft.CognitiveServices/locations/eastus2/models?api-version=2024-10-01"
     },
     "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 3e-06,
@@ -75713,6 +75719,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/us-gov-west-1/anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 3e-06,
@@ -75756,6 +75763,7 @@
         "supports_tool_schema_defs": true
     },
     "eu.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -75799,6 +75807,7 @@
         "supports_tool_schema_defs": true
     },
     "global.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -75847,6 +75856,7 @@
         "supports_tool_schema_defs": true
     },
     "jp.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -77317,6 +77327,7 @@
         "supports_tool_choice": true
     },
     "us-gov.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 3e-06,
@@ -77360,6 +77371,7 @@
         "supports_tool_schema_defs": true
     },
     "us.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -77408,6 +77420,7 @@
         "supports_tool_schema_defs": true
     },
     "vertex_ai/claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_mid_conversation_system": true,
         "cache_creation_input_token_cost": 2.5e-06,
@@ -77448,6 +77461,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
     },
     "vertex_ai/claude-sonnet-5-5@default": {
+        "supports_between_tools_thinking": true,
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_mid_conversation_system": true,
         "cache_creation_input_token_cost": 2.5e-06,
@@ -80652,6 +80666,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/claude_platform/claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
