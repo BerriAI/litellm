@@ -6097,19 +6097,17 @@ def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call
     ("response_cost", "status_id"),
     [
         (0.42, "video_abc_video_cost"),
-        (0.0, "video_abc"),
-        (None, "video_abc"),
-        (float("nan"), "video_abc"),
+        (0.0, "video_abc_video_status"),
+        (None, "video_abc_video_status"),
+        (float("nan"), "video_abc_video_status"),
     ],
     ids=["charged", "free", "unpriced", "non_finite"],
 )
-def test_get_logging_payload_gives_only_a_charged_video_poll_a_row_of_its_own(
-    status_call_type, response_cost, status_id
-):
-    """A custom provider charges the video on the poll that sees it completed, so that poll needs
-    a row apart from the create row, which answers with the same video id and would drop it on the
-    skip_duplicates insert. A poll that charges nothing keeps the bare id, so it still lands on the
-    create row and adds no row of its own."""
+def test_get_logging_payload_separates_video_create_and_status_rows(status_call_type, response_cost, status_id):
+    """Video creates and status polls share a response id. Keep their spend-log ids distinct
+    so a status row flushed before the create cannot suppress the priced create row on the
+    skip_duplicates insert. Repeated free polls share one status-row id, while a charged
+    completed poll uses a separate cost-row id (#55740)."""
     from litellm.types.videos.main import VideoObject
 
     video = VideoObject(id="video_abc", object="video", status="completed")
@@ -6134,6 +6132,26 @@ def test_get_logging_payload_gives_only_a_charged_video_poll_a_row_of_its_own(
 
     assert create["request_id"] == "video_abc"
     assert status["request_id"] == status_id
+
+
+@pytest.mark.parametrize("status_call_type", ["avideo_status", "video_status"])
+def test_get_spend_logs_id_gives_repeated_free_video_polls_one_shared_row(status_call_type):
+    """Repeated free status polls for one video share a single status-row id, so spend-log
+    storage grows with the number of videos, not the number of polls (#55740)."""
+    ids = {
+        get_spend_logs_id(
+            status_call_type,
+            {"id": "video_abc", "object": "video", "status": "in_progress"},
+            {
+                "litellm_call_id": call_id,
+                "response_cost": 0.0,
+                "polled_video_status": "in_progress",
+            },
+        )
+        for call_id in ("call-1", "call-2", "call-3")
+    }
+
+    assert ids == {"video_abc_video_status"}
 
 
 @pytest.mark.parametrize(("response_cost", "pays_the_job"), [(0.01, False), (0.43, True)])

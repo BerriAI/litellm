@@ -95,7 +95,11 @@ from litellm.types.utils import (
     VectorStoreSearchResponse,
 )
 from litellm.types.vector_stores import VectorStoreResultContent, VectorStoreSearchResult
-from litellm.types.videos.utils import VIDEO_COST_REQUEST_ID_SUFFIX
+from litellm.types.videos.utils import (
+    VIDEO_COST_REQUEST_ID_SUFFIX,
+    VIDEO_STATUS_REQUEST_ID_SUFFIX,
+    is_video_status_call_type,
+)
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -439,6 +443,11 @@ def get_spend_logs_id(
     call_id: Final = kwargs.get("litellm_call_id")
     if pays_only_its_guardrail(call_type, kwargs, response_cost) and isinstance(call_id, str) and call_id:
         return f"{call_id}{JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX}"
+    if is_video_status_call_type(call_type):
+        # A video's create and each of its status polls echo the same video id, so a
+        # status row on the bare id can drop the priced create row on the
+        # skip_duplicates insert. Keep status polls on their own id (#55740).
+        return f"{resolved_id}{VIDEO_STATUS_REQUEST_ID_SUFFIX}"
     return f"{resolved_id}{_cost_row_request_id_suffix(call_type, metadata, kwargs)}"
 
 
