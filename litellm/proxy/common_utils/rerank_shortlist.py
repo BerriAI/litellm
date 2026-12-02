@@ -154,10 +154,10 @@ def _model_budget_metadata(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, ob
     }
 
 
-def _caller_logging_metadata(
+def _caller_request_metadata(
     user_api_key_dict: UserAPIKeyAuth, request_headers: Mapping[str, str]
 ) -> Mapping[str, object]:
-    """The key, team and project tags and the redaction opt-in a direct /rerank call logs with.
+    """The key, team and project tags and the redaction opt-in a direct /rerank call routes and logs with.
 
     Only the enable headers pass, as on every MCP path, so a client cannot turn off redaction an admin configured."""
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
@@ -170,6 +170,7 @@ def _caller_logging_metadata(
     }
     return {
         **({"tags": list(tags)} if tags else {}),
+        "inherited_tags": list(tags),
         **({"headers": redaction_headers} if redaction_headers else {}),
     }
 
@@ -199,7 +200,7 @@ def router_reranker(
             "metadata": {
                 **embedding_spend_metadata(user_api_key_dict),
                 **_model_budget_metadata(user_api_key_dict),
-                **_caller_logging_metadata(user_api_key_dict, request_headers),
+                **_caller_request_metadata(user_api_key_dict, request_headers),
             },
         }
         await move_guardrails_to_metadata(

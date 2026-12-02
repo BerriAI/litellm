@@ -330,6 +330,7 @@ async def test_the_rerank_call_logs_with_the_callers_tags_and_redaction_opt_in()
 
     sent_metadata: Final = route.await_args.args[0]["metadata"]
     assert sent_metadata["tags"] == ["key-tag", "shared", "team-tag", "project-tag"]
+    assert sent_metadata["inherited_tags"] == ["key-tag", "shared", "team-tag", "project-tag"]
     assert sent_metadata["headers"] == {"litellm-enable-message-redaction": "true"}
 
 
@@ -341,6 +342,7 @@ async def test_a_caller_without_tags_or_redaction_headers_adds_neither() -> None
 
     sent_metadata: Final = route.await_args.args[0]["metadata"]
     assert "tags" not in sent_metadata
+    assert sent_metadata["inherited_tags"] == []
     assert "headers" not in sent_metadata
 
 
@@ -402,6 +404,50 @@ async def test_the_proxy_route_sends_the_rerank_call_to_the_configured_deploymen
     sent: Final = json.loads(provider.calls.last.request.content)
     assert sent["query"] == QUERY
     assert sent["documents"] == list(DOCUMENTS)
+
+
+@pytest.mark.asyncio
+async def test_an_unprefixed_key_tag_routes_the_rerank_call_under_a_tag_routing_prefix(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    rerank_body: Final = {
+        "id": "rerank-1",
+        "results": [{"index": 0, "relevance_score": 0.9}],
+        "meta": {"billed_units": {"search_units": 1}},
+    }
+    eu: Final = respx_mock.post(host="eu.rerank.test").respond(json=rerank_body)
+    fallback: Final = respx_mock.post(host="default.rerank.test").respond(json=rerank_body)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-rerank",
+                "litellm_params": {
+                    "model": "cohere/rerank-v3.5",
+                    "api_key": "test-key",
+                    "api_base": f"https://{host}",
+                    "tags": [tag],
+                },
+            }
+            for host, tag in (("eu.rerank.test", "region-eu"), ("default.rerank.test", "default"))
+        ],
+        enable_tag_filtering=True,
+        tag_routing_prefix="route:",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", metadata={"tags": ["region-eu"]})
+    reranker: Final = router_reranker(
+        proxy_rerank_route(router, caller),
+        _allow_every_model,
+        "team-rerank",
+        caller,
+        _pass_through_key_limits(),
+        {},
+    )
+
+    await rerank_order(QUERY, DOCUMENTS, reranker)
+
+    assert eu.call_count == 1
+    assert fallback.call_count == 0
 
 
 @pytest.mark.asyncio
