@@ -289,6 +289,10 @@ pub struct InternalCall {
     /// The `part_index` of the call's operations: the round of a tool loop whose rounds share one
     /// request id. Zero for every other call.
     pub part_index: u32,
+    /// Whether the guardrails of the request run on the call: the rounds of a tool loop carry the
+    /// caller's own guardrails, so every round is checked as the request is. Every other internal
+    /// call skips them.
+    pub guarded: bool,
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -604,7 +608,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
-        let guardrails = if origin.4.is_some() {
+        let guardrails = if origin.4.is_some_and(|call| !call.guarded) {
             BoundGuardrails::none()
         } else {
             let ids = identities::<E>(&req, &controls);
