@@ -52,8 +52,6 @@ pub(crate) struct RequestFacts {
     #[pyo3(attribute)]
     model: Option<String>,
     #[pyo3(attribute)]
-    model_resolves_later: bool,
-    #[pyo3(attribute)]
     end_user_id: Option<String>,
     #[pyo3(attribute)]
     team_header: Option<String>,
@@ -81,10 +79,7 @@ impl RequestFacts {
             route: &self.route,
             method: self.method.as_ref(),
             token: self.token.as_ref(),
-            model: match (self.model_resolves_later, self.model.as_deref()) {
-                (true, Some(model)) => Model::ResolvedLater(model),
-                (_, model) => Model::Named(model),
-            },
+            model: Model::Named(self.model.as_deref()),
             end_user_id: self.end_user_id.as_deref(),
             team_header: self.team_header.as_deref(),
             is_llm_api_route: self.is_llm_api_route,
@@ -1362,23 +1357,6 @@ impl AuthCall {
     #[staticmethod]
     fn is_public_route(route: &str, settings: &AuthSettings) -> bool {
         core::is_public_route(route, &settings.0)
-    }
-
-    /// Why a JWT with these verified claims may not call `model`, the name the host resolved its
-    /// request to after authentication, by its role's models and the scope mappings.
-    #[staticmethod]
-    fn jwt_resolved_model_denial(
-        claims: &Bound<'_, PyAny>,
-        model: &str,
-        settings: &AuthSettings,
-    ) -> PyResult<Option<DenialView>> {
-        let claims = jwt::Claims(from_py(claims)?);
-        Ok(
-            core::authz::check_resolved_model(&claims, model, &settings.0.jwt)
-                .err()
-                .and_then(|error| error.public())
-                .map(DenialView::from),
-        )
     }
 
     #[staticmethod]

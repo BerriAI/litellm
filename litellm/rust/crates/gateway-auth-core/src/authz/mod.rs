@@ -9,9 +9,7 @@ mod principal;
 mod requested_model;
 mod team;
 
-pub use credential::{
-    check_admin_route, check_rbac_role, check_resolved_model, check_scope_based_access,
-};
+pub use credential::{check_admin_route, check_rbac_role, check_scope_based_access};
 pub(crate) use eligibility::{TeamEligibility, Verdict};
 pub use models::{Layer, ModelList, authorize, candidates};
 pub(crate) use policy::{RoutePolicy, Target};

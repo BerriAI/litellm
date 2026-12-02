@@ -12,6 +12,7 @@ import base64
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial, reduce
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
@@ -159,7 +160,6 @@ from litellm.proxy.auth.impersonation import (
 from litellm.proxy.auth.impersonation import (
     UserLookup as ImpersonationUserLookup,
 )
-from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_network_context
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
@@ -527,6 +527,44 @@ def _warn_once_of_settings_on_latest_alias(key: str | None, team_id: str | None,
     )
 
 
+async def _latest_alias_candidates(
+    request_data: Mapping[str, object], request: Request | None, route: str, team_id: str | None
+) -> tuple[str, Sequence[str], str | None] | None:
+    """The requested latest alias, the versioned models that serve it and the model the path names, or None
+    when the request is not rewritten.
+    """
+    from litellm.proxy.proxy_server import llm_router
+
+    if request is None or llm_router is None or not RouteChecks.is_llm_api_route(route=route):
+        return None
+    if request_dispatched_to_pass_through_endpoint(request) or request_dispatched_to_provider_pass_through(request):
+        return None
+    path_model: Final = google_native_path_model(request, route)
+    requested: Final = path_model or request_data.get("model")
+    if not isinstance(requested, str) or request_data.get("user_config") is not None:
+        return None
+    if path_model is not None and (
+        get_model_from_request_context(dict(request_data), route, request, llm_router, team_id) != path_model
+    ):
+        return None
+    candidates: Final = latest_alias_versioned_models(requested, llm_router, team_id)
+    if not candidates or await read_raw_json_body(request=request) is None:
+        return None
+    return requested, candidates, path_model
+
+
+def _rewrite_latest_alias(
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    request: Request,
+    requested: str,
+    target: str,
+    path_model: str | None,
+) -> None:
+    _rewrite_model_keeping_client_name(request_data, request, requested, target)
+    if path_model is not None:
+        request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
+
+
 async def _resolve_latest_alias_model(
     request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
     valid_token: UserAPIKeyAuth,
@@ -539,70 +577,32 @@ async def _resolve_latest_alias_model(
     """
     from litellm.proxy.proxy_server import llm_router
 
-    if request is None or llm_router is None or not RouteChecks.is_llm_api_route(route=route):
+    resolved: Final = await _latest_alias_candidates(request_data, request, route, valid_token.team_id)
+    if resolved is None or request is None or llm_router is None:
         return
-    if request_dispatched_to_pass_through_endpoint(request) or request_dispatched_to_provider_pass_through(request):
-        return
-    path_model: Final = google_native_path_model(request, route)
-    requested: Final = path_model or request_data.get("model")
-    if not isinstance(requested, str) or request_data.get("user_config") is not None:
-        return
-    if path_model is not None and (
-        get_model_from_request_context(request_data, route, request, llm_router, valid_token.team_id) != path_model
-    ):
-        return
-    candidates: Final = latest_alias_versioned_models(requested, llm_router, valid_token.team_id)
-    if not candidates or await read_raw_json_body(request=request) is None:
-        return
+    requested, candidates, path_model = resolved
     target: Final = await _first_callable_model(candidates, valid_token, llm_router)
-    if not _jwt_model_check_follows_rewrite(request):
-        _raise_if_jwt_may_not_call_resolved_model(target, valid_token)
     if _sets_something_on(valid_token, requested):
         _warn_once_of_settings_on_latest_alias(
             valid_token.key_alias or valid_token.key_name, valid_token.team_id, requested, target
         )
-    _rewrite_model_keeping_client_name(request_data, request, requested, target)
-    if path_model is not None:
-        request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
+    _rewrite_latest_alias(request_data, request, requested, target, path_model)
 
 
-_JWT_MODEL_CHECK_FOLLOWS_REWRITE_SCOPE_KEY: Final = "litellm_jwt_model_check_follows_rewrite"
-
-
-def _jwt_model_check_follows_rewrite(request: Request) -> bool:
-    return request.scope.get(_JWT_MODEL_CHECK_FOLLOWS_REWRITE_SCOPE_KEY) is True
-
-
-def _raise_if_jwt_may_not_call_resolved_model(model: str, valid_token: UserAPIKeyAuth) -> None:
-    """A JWT's role and scope models are checked on the model a latest alias resolves to. A JWT that maps
-    to a virtual key and an autonomous managed agent are never held to them.
-    """
-    claims: Final = valid_token.jwt_claims
-    agent: Final = valid_token.managed_agent_context
-    if claims is None or valid_token.token is not None:
-        return
-    if agent is not None and agent.mode == "autonomous":
-        return
-    denial: Final = RustAuth.jwt_resolved_model_denial(claims, model, core.proxy_settings())
-    if denial is not None:
-        raise auth_denial.denial_error(denial)
-
-
-def _raise_if_jwt_may_not_call_rewritten_model(
-    request_data: dict[str, object],  # mutable-ok: the request body the normalizers rewrote in place
-    valid_token: UserAPIKeyAuth,
+async def _resolve_latest_alias_before_jwt_auth(
+    auth_request: core.AuthRequest,
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
     request: Request,
-    route: str,
-) -> None:
-    from litellm.proxy.proxy_server import llm_router
-
-    if not _jwt_model_check_follows_rewrite(request):
-        return
-    model: Final = get_model_from_request_context(
-        request_data, route, request, llm_router=llm_router, team_id=valid_token.team_id
-    )
-    if isinstance(model, str):
-        _raise_if_jwt_may_not_call_resolved_model(model, valid_token)
+) -> core.AuthRequest:
+    """A JWT's role, scope and team models are checked on the versioned model, so the latest alias is rewritten
+    before the JWT is authenticated. The caller is not known yet, so the first versioned config model serves.
+    """
+    resolved: Final = await _latest_alias_candidates(request_data, request, auth_request.route, None)
+    if resolved is None:
+        return auth_request
+    requested, candidates, path_model = resolved
+    _rewrite_latest_alias(request_data, request, requested, candidates[0], path_model)
+    return replace(auth_request, model=candidates[0])
 
 
 async def _first_callable_model(
@@ -612,7 +612,6 @@ async def _first_callable_model(
 
     for candidate in candidates[:-1]:
         try:
-            _raise_if_jwt_may_not_call_resolved_model(candidate, valid_token)
             await can_key_call_resolved_model(candidate, None, valid_token, llm_router)
             await can_agent_call_model(
                 candidate, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
@@ -1438,21 +1437,12 @@ def _auth_request(
     *,
     pass_through_open: bool,
     from_custom_auth: bool,
-    model_checks_follow: bool,
 ) -> core.AuthRequest:
     from litellm.proxy.proxy_server import llm_router  # noqa: PLC0415  # runtime globals
 
     model: Final = get_model_from_request_context(
         request_data=dict(request_data), route=route, request=request, llm_router=llm_router
     )
-    model_resolves_later: Final = (
-        model_checks_follow
-        and isinstance(model, str)
-        and llm_router is not None
-        and bool(latest_alias_versioned_models(model, llm_router))
-    )
-    if model_resolves_later:
-        request.scope.update({_JWT_MODEL_CHECK_FOLLOWS_REWRITE_SCOPE_KEY: True})
     headers: Final = safe_get_request_headers(request)
     return core.request(
         api_key,
@@ -1463,7 +1453,6 @@ def _auth_request(
         end_user_id=get_end_user_id_from_request_body(request_data, headers),
         pass_through_open=pass_through_open,
         from_custom_auth=from_custom_auth,
-        model_resolves_later=model_resolves_later,
     )
 
 
@@ -2234,6 +2223,7 @@ async def _core_outcome(
     settings: "RustAuthSettings",
     host: "PythonAuthHost",
     request: Request,
+    request_data: dict[str, object],  # mutable-ok: a latest alias is rewritten in place before a JWT is authenticated
     pass_through_endpoints: Sequence[object] | None,
 ) -> "RustAuthOutcome":
     match path:
@@ -2246,7 +2236,8 @@ async def _core_outcome(
                 )
             return await core.drive(RustAuth.authenticate_key(auth_request, key, settings), host)
         case RustPlan.Jwt | RustPlan.JwtWithOperatorCode:
-            return await core.drive(RustAuth.authenticate_jwt(auth_request, settings), host)
+            resolved: Final = await _resolve_latest_alias_before_jwt_auth(auth_request, request_data, request)
+            return await core.drive(RustAuth.authenticate_jwt(resolved, settings), host)
         case _:
             raise ValueError(f"no credential path for auth plan {path!r}")
 
@@ -2329,7 +2320,6 @@ async def user_api_key_auth_builder(
             request_data,
             pass_through_open=pass_through_auth_off(route, pass_through_endpoints),
             from_custom_auth=handed_key,
-            model_checks_follow=defer_team_checks,
         )
         match RustAuth.plan(auth_request, settings):
             case RustDenial() as denial:
@@ -2347,7 +2337,7 @@ async def user_api_key_auth_builder(
                 return UserAPIKeyAuth()
             case plan:
                 outcome: Final = await _core_outcome(
-                    plan, auth_request, api_key, settings, rust_host, request, pass_through_endpoints
+                    plan, auth_request, api_key, settings, rust_host, request, request_data, pass_through_endpoints
                 )
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
@@ -3395,19 +3385,7 @@ async def _authorize_authenticated_request(
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
-    try:
-        await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
-        _raise_if_jwt_may_not_call_rewritten_model(request_data, user_api_key_auth_obj, request, route)
-    except ModelAccessDeniedHTTPException as denied:
-        return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
-            e=denied,
-            request=request,
-            request_data=request_data,
-            route=route,
-            parent_otel_span=user_api_key_auth_obj.parent_otel_span,
-            api_key=api_key,
-            resolved_identity=user_api_key_auth_obj,
-        )
+    await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
     from litellm.proxy.proxy_server import llm_router as billing_router

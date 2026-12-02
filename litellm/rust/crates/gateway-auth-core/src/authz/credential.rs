@@ -3,10 +3,10 @@ use litellm_config::{RbacRole, RolePermissions, ScopeMapping};
 use super::{RoutePolicy, Target};
 use crate::{
     Error, JwtDenial, RbacDenial, Rows,
-    authn::jwt::{Claims, JwtSettings, managed_issuer_is_trusted},
+    authn::jwt::{JwtSettings, managed_issuer_is_trusted},
     identity::{
         Caller, CallerKind,
-        jwt::{AgentMode, UserInfo, claims},
+        jwt::{AgentMode, UserInfo},
     },
     routes::RouteAllowlist,
 };
@@ -153,25 +153,6 @@ pub fn check_rbac_role(
     can_role_call_route(role, route, settings)
 }
 
-/// The role's models and the scope mappings on the model the host resolved the request to, for a
-/// request whose name [`RoutePolicy::credential`] left to the host as `Model::ResolvedLater`. A
-/// token that maps to no role was refused there.
-pub fn check_resolved_model(
-    claims: &Claims,
-    model: &str,
-    settings: &JwtSettings,
-) -> Result<(), Error> {
-    if settings.config.enforce_rbac
-        && let Some(role) = claims::rbac_role(claims, settings)?
-    {
-        can_role_call_model(role, Some(model), settings)?;
-    }
-    if let Some(mappings) = settings.enforced_scope_mappings() {
-        check_scope_based_access(mappings, &claims::scopes(claims)?, Some(model))?;
-    }
-    Ok(())
-}
-
 /// The route half of `JWTAuthManager.check_admin_access`, for a token that has the admin scope.
 pub fn check_admin_route(route: &str, settings: &JwtSettings) -> Result<(), RbacDenial> {
     let allowed = settings.admin_routes();
@@ -209,7 +190,7 @@ impl RoutePolicy<'_> {
         }
         let mappings = self.jwt.enforced_scope_mappings();
         let model = match self.jwt.config.enforce_rbac || mappings.is_some() {
-            true => target.model.checked_on_credential()?,
+            true => target.model.read()?,
             false => None,
         };
         check_rbac_role(caller.rbac_role, model, target.route, self.jwt)?;
@@ -251,7 +232,6 @@ impl RoutePolicy<'_> {
 mod tests {
     use litellm_config::{JwtAuthSettings, RolePermissions, ScopeMapping};
     use rstest::rstest;
-    use serde_json::{Value, json};
 
     use super::*;
     use crate::{
@@ -389,121 +369,6 @@ mod tests {
         let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
         assert_eq!(
             check_scope_based_access(&scope_mappings(), &scopes, model),
-            expected
-        );
-    }
-
-    fn resolved_model_settings(
-        enforce_rbac: bool,
-        enforce_scope_based_access: bool,
-    ) -> JwtSettings {
-        JwtSettings {
-            config: JwtAuthSettings {
-                enforce_rbac,
-                enforce_scope_based_access,
-                scope_mappings: Some(scope_mappings()),
-                team_id_jwt_field: Some("team".into()),
-                ..JwtAuthSettings::default()
-            },
-            ..settings()
-        }
-    }
-
-    #[rstest]
-    #[case::role_and_scope_allow(true, true, json!({"team": "t", "scope": "read"}), "gpt-a", Ok(()))]
-    #[case::role_denies(
-        true,
-        false,
-        json!({"team": "t"}),
-        "gpt-b",
-        Err(RbacDenial::RoleModel { role: RbacRole::Team, model: "gpt-b".to_owned(), allowed: strings(&["gpt-a"]) }.into())
-    )]
-    #[case::role_not_enforced(false, false, json!({"team": "t"}), "gpt-b", Ok(()))]
-    #[case::no_role_is_left_to_the_first_check(true, false, json!({}), "gpt-b", Ok(()))]
-    #[case::scope_denies(
-        false,
-        true,
-        json!({"scope": "read"}),
-        "gpt-b",
-        Err(RbacDenial::ScopeModel { model: "gpt-b".to_owned(), allowed: vec!["gpt-a".to_owned()] }.into())
-    )]
-    #[case::scope_not_enforced(false, false, json!({"scope": "read"}), "gpt-b", Ok(()))]
-    #[case::role_allows_scope_denies(
-        true,
-        true,
-        json!({"team": "t", "scope": "write"}),
-        "gpt-a",
-        Err(RbacDenial::ScopeModel { model: "gpt-a".to_owned(), allowed: vec!["gpt-b".to_owned()] }.into())
-    )]
-    fn resolved_model_is_checked_against_role_and_scope_models(
-        #[case] enforce_rbac: bool,
-        #[case] enforce_scope_based_access: bool,
-        #[case] token: Value,
-        #[case] model: &str,
-        #[case] expected: Result<(), Error>,
-    ) {
-        let Value::Object(token) = token else {
-            panic!("claims are an object")
-        };
-        assert_eq!(
-            check_resolved_model(
-                &Claims(token),
-                model,
-                &resolved_model_settings(enforce_rbac, enforce_scope_based_access)
-            ),
-            expected
-        );
-    }
-
-    #[rstest]
-    #[case::named_role_denies(
-        true,
-        Some(RbacRole::Team),
-        Model::Named(Some("gpt-b")),
-        Err(RbacDenial::RoleModel { role: RbacRole::Team, model: "gpt-b".to_owned(), allowed: strings(&["gpt-a"]) }.into())
-    )]
-    #[case::resolved_later_role_is_left_to_the_host(true, Some(RbacRole::Team), Model::ResolvedLater("gpt-b"), Ok(()))]
-    #[case::named_scope_denies(
-        false,
-        None,
-        Model::Named(Some("gpt-b")),
-        Err(RbacDenial::ScopeModel { model: "gpt-b".to_owned(), allowed: vec!["gpt-a".to_owned()] }.into())
-    )]
-    #[case::resolved_later_scope_is_left_to_the_host(false, None, Model::ResolvedLater("gpt-b"), Ok(()))]
-    #[case::resolved_later_still_needs_a_role(
-        true,
-        None,
-        Model::ResolvedLater("gpt-a"),
-        Err(RbacDenial::UnmatchedRole.into())
-    )]
-    fn a_model_the_host_resolves_later_skips_only_the_role_and_scope_models(
-        #[case] enforce_rbac: bool,
-        #[case] rbac_role: Option<RbacRole>,
-        #[case] model: Model<'_>,
-        #[case] expected: Result<(), Error>,
-    ) {
-        let (key, jwt) = (
-            KeySettings::default(),
-            resolved_model_settings(enforce_rbac, !enforce_rbac),
-        );
-        let caller = Caller::<Labels> {
-            kind: CallerKind::Jwt,
-            rbac_role,
-            scopes: vec!["read".to_owned()],
-            agent: None,
-            agent_id: None,
-            issuer: serde_json::Value::Null,
-        };
-        let target = Target {
-            route: "/chat/completions",
-            method: None,
-            model,
-            forwarded_routes: ForwardedRoutes::default(),
-            auth_enforced_pass_through: false,
-        };
-
-        assert_eq!(
-            RoutePolicy::new(&key, &jwt).credential(&caller, &target),
             expected
         );
     }
