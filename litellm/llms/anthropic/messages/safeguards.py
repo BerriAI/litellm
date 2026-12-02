@@ -425,13 +425,18 @@ def _lines_within_budget(
     )
     newest_start: Final = len(later) - sum(1 for size in accumulate(rest_sizes) if size <= budget_for_rest)
     kept: Final = tuple(index for index in range(len(later)) if index >= newest_start or index in kept_user)
-    previous: Final = (-1, *kept[:-1])
+    opening_or_first_turns_dropped: Final = len(kept_opening) < len(opening) or kept[:1] != (0,)
+    leading_marker: Final = (_TRANSCRIPT_OMISSION_MARKER,) if opening_or_first_turns_dropped else ()
     kept_later: Final = chain.from_iterable(
         (later[index].text,) if index == before + 1 else (_TRANSCRIPT_OMISSION_MARKER, later[index].text)
-        for before, index in zip(previous, kept)
+        for before, index in zip(kept, kept[1:])
     )
-    dropped_tail: Final = () if kept else (_TRANSCRIPT_OMISSION_MARKER,)
-    return (*(line.text for line in kept_opening), *kept_later, *dropped_tail)
+    return (
+        *(line.text for line in kept_opening),
+        *leading_marker,
+        *(later[index].text for index in kept[:1]),
+        *kept_later,
+    )
 
 
 def _newest_lines_within(lines: Sequence[_TranscriptLine], budget: int) -> Sequence[_TranscriptLine]:

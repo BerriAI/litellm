@@ -797,6 +797,24 @@ def test_render_transcript_past_the_budget_spends_the_user_share_on_messages_not
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
+def test_render_transcript_marks_an_opening_message_cut_from_its_start_when_every_later_turn_fits() -> None:
+    pasted_blocks: Final = [{"type": "text", "text": f"block {index} " + "p" * 1900} for index in range(14)]
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": [*pasted_blocks, {"type": "text", "text": "Summarize the files above"}]},
+            {"role": "assistant", "content": "on it"},
+            {"role": "user", "content": "thanks"},
+        ]
+    )
+    assert transcript.splitlines()[-4:] == [
+        '{"user": "Summarize the files above"}',
+        '{"meta": "earlier turns omitted"}',
+        '{"assistant": "on it"}',
+        '{"user": "thanks"}',
+    ]
+    assert transcript.count('{"meta": "earlier turns omitted"}') == 1
+
+
 def test_render_transcript_never_exceeds_the_budget_when_user_messages_alone_overflow_it() -> None:
     turns: Final = [{"role": "user", "content": f"turn {index} " + "x" * 1500} for index in range(60)]
     transcript: Final = render_transcript(turns)
