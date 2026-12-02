@@ -11072,6 +11072,28 @@ async def test_stream_wrapper_response_cost_updated_after_exhaustion(async_mode:
 
 
 @pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_wrapper_prices_the_recovered_usage_when_the_stream_build_fails(async_mode: bool) -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    request: Final = {
+        "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "sk-test",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        **_CUSTOM_PRICING_RATES,
+    }
+
+    with patch.object(litellm, "stream_chunk_builder", side_effect=Exception("assembly failed")):
+        stream: Final = await litellm.acompletion(**request) if async_mode else litellm.completion(**request)
+        _ = [chunk async for chunk in stream] if async_mode else list(stream)
+
+    assert stream._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
 @pytest.mark.asyncio
 @respx.mock
 async def test_stream_wrapper_unpriced_model_leaves_response_cost_none() -> None:

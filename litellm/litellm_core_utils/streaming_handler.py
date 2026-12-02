@@ -43,6 +43,7 @@ from litellm.constants import (
 from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
+    PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
     FinishEvidence,
     as_str_mapping,
@@ -2720,10 +2721,14 @@ class CustomStreamWrapper:
             return False
         self._response_cost_pending = False
         built_cost: Final = (get_hidden_params(complete_streaming_response) or {}).get("response_cost")
-        if built_cost is None:
-            return True
-        self._hidden_params["response_cost"] = built_cost
-        return False
+        if built_cost is not None:
+            self._hidden_params["response_cost"] = built_cost
+            return False
+        return (
+            not isinstance(complete_streaming_response, ModelResponse)
+            or self.logging_obj.model_call_details.get("custom_llm_provider")
+            in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS
+        )
 
     def _record_final_response_cost(
         self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
