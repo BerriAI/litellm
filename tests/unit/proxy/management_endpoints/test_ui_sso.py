@@ -11471,7 +11471,9 @@ async def test_cli_login_on_a_password_login_proxy_sends_a_session_that_must_res
     )
 
     assert response.status_code == 303
-    assert response.headers["location"] == "http://localhost:4000/ui/change-password/"
+    location: Final = urlparse(response.headers["location"])
+    assert f"{location.scheme}://{location.netloc}{location.path}" == "http://localhost:4000/ui/change-password/"
+    assert parse_qs(location.query)["redirect_to"] == [f"/sso/key/generate?source=litellm-cli&key={_CLI_LOGIN_ID}"]
     assert _stored_cli_flow(cli_cache)["sso_complete"] is False
 
 
@@ -11539,6 +11541,29 @@ async def test_cli_login_with_a_custom_ui_sso_handler_reaches_the_cli_code_check
     stored: Final = _stored_cli_flow(cli_cache)
     assert stored["sso_complete"] is True
     assert stored["session_data"]["user_id"] == "header-user"
+
+
+@pytest.mark.asyncio
+async def test_cli_login_with_a_custom_ui_sso_handler_signs_a_user_with_no_role_in_as_a_viewer():
+    cli_cache: Final = _cli_flow_cache()
+    roleless_header_user: Final = user_row("header-user", "header-user@example.com").model_copy(
+        update={"user_role": None}
+    )
+
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
+        AsyncMock(return_value=roleless_header_user),
+    ):
+        response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+            cli_cache=cli_cache,
+            cookies={},
+            users=UserTable(roleless_header_user),
+            general_settings={"trusted_proxy_ranges": ["127.0.0.1/32"]},
+            custom_ui_sso_handler=_HeaderSSOHandler(),
+        )
+
+    assert response.status_code == 200
+    assert _stored_cli_flow(cli_cache)["session_data"]["user_role"] == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
 
 
 @pytest.mark.asyncio

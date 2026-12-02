@@ -2805,8 +2805,13 @@ async def _complete_cli_sso_from_browser_session(
     cli_sso_session_cache: DualCache,
 ) -> HTMLResponse | RedirectResponse:
     if RouteChecks.password_reset_required(session_key):
+        cli_return_path: Final = _cli_sso_sign_in_return_path(
+            request=request, key=key, prefill_user_code=prefill_user_code
+        )
         return RedirectResponse(
-            url=f"{get_custom_url(str(request.base_url)).rstrip('/')}/ui/change-password/", status_code=303
+            url=f"{get_custom_url(str(request.base_url)).rstrip('/')}/ui/change-password/?"
+            f"{urlencode({'redirect_to': cli_return_path})}",
+            status_code=303,
         )
     user_row: Final = await UserRepository(prisma_client).table.find_unique(
         where={"user_id": _require_sso_user_id(session_key.user_id)}
@@ -2819,7 +2824,7 @@ async def _complete_cli_sso_from_browser_session(
         key=key,
         flow=flow,
         user_id=user_row.user_id,
-        user_role=user_row.user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+        user_role=user_row.user_role,
         models=user_row.models,
         user_email=user_row.user_email,
         team_details=team_details,
@@ -2853,7 +2858,7 @@ def _store_cli_sso_session(
             **flow,
             "session_data": {
                 "user_id": user_id,
-                "user_role": user_role,
+                "user_role": user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
                 "models": models,
                 "user_email": user_email,
                 "teams": resolved_teams,
