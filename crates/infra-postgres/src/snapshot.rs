@@ -16,8 +16,8 @@ use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, RouterProfileId, TagId,
-    TeamId, UserId,
+    CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, RouterProfileId,
+    SubscriptionAccountId, TagId, TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
@@ -775,7 +775,7 @@ async fn fetch_deployments(
         DeploymentRecord,
         "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
          d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, \
-         d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+         d.subscription_account_id, d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
          mg.kind AS group_kind \
          FROM deployments d \
          JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \
@@ -807,6 +807,7 @@ pub(crate) struct DeploymentRecord {
     pub(crate) tpm: Option<i64>,
     pub(crate) ptu_count: Option<i32>,
     pub(crate) cost_per_ptu_per_hour: Option<Decimal>,
+    pub(crate) subscription_account_id: Option<Uuid>,
     pub(crate) upstream_model: String,
     pub(crate) protocol: Option<String>,
     pub(crate) weight: i32,
@@ -853,6 +854,9 @@ pub(crate) fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, Snaps
         tpm: unsigned_opt(TABLE, r.id, "tpm", r.tpm)?,
         ptu_count: unsigned_opt(TABLE, r.id, "ptu_count", r.ptu_count)?,
         cost_per_ptu_per_hour: r.cost_per_ptu_per_hour,
+        subscription_account: r
+            .subscription_account_id
+            .map(|a| SubscriptionAccountId::new(from_uuid(a))),
     })
 }
 
