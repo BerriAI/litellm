@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.model_response_utils import (
 )
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject
 from litellm.litellm_core_utils.thread_pool_executor import executor
+from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import OpenAIChatCompletionChunk
@@ -97,6 +98,11 @@ def _stamp_served_service_tier(response: ModelResponseStream, complete_streaming
     served_tier: Final = complete_streaming_response.model_dump().get("service_tier")
     if isinstance(served_tier, str) and served_tier:
         setattr(response, "service_tier", served_tier)  # noqa: B010  # pydantic extra, not a declared field
+
+
+def _served_service_tier_update(upstream_chunk: object) -> Mapping[str, str]:
+    served_tier: Final = getattr(upstream_chunk, "service_tier", None)
+    return MappingProxyType({"service_tier": served_tier} if isinstance(served_tier, str) and served_tier else {})
 
 
 def _apply_provider_fields(response: ModelResponseStream, fields: Mapping[str, object]) -> None:
@@ -208,6 +214,11 @@ class _TextCompletionChoiceLike(Protocol):
     finish_reason: str | None
 
 
+def _raise_on_text_completion_abort(choices: Sequence[_TextCompletionChoiceLike]) -> None:
+    if any(choice.finish_reason == "abort" for choice in choices):
+        raise upstream_abort_error()
+
+
 class _VertexFunctionCallLike(Protocol):
     name: str
     args: Mapping[str, Iterable[object]]
@@ -241,7 +252,8 @@ class _ParsedChunkHiddenParams(LiteLLMBaseModel):
 
 
 def _provider_response_model(chunk: object) -> str | None:
-    model: Final[object] = chunk.get("model") if isinstance(chunk, Mapping) else getattr(chunk, "model", None)
+    mapping: Final = as_str_mapping(chunk)
+    model: Final[object] = mapping.get("model") if mapping is not None else getattr(chunk, "model", None)
     return model if isinstance(model, str) and model else None
 
 
@@ -770,12 +782,13 @@ class CustomStreamWrapper:
         except Exception as e:
             raise e
 
-    def handle_azure_text_completion_chunk(self, chunk):
+    def handle_azure_text_completion_chunk(self, chunk: object):
         try:
             text = ""
             is_finished = False
             finish_reason = None
             choices: Final[Sequence[_TextCompletionChoiceLike]] = getattr(chunk, "choices", [])
+            _raise_on_text_completion_abort(choices)
             if len(choices) > 0:
                 text = choices[0].text
                 if choices[0].finish_reason is not None:
@@ -790,13 +803,21 @@ class CustomStreamWrapper:
         except Exception as e:
             raise e
 
-    def handle_openai_text_completion_chunk(self, chunk):
+    def _surfaced_error(self, error: Exception) -> Exception:
+        if not isinstance(error, UpstreamAbortError):
+            return error
+        return litellm.InternalServerError(
+            message=error.message, model=self.logging_obj.model, llm_provider=self.custom_llm_provider
+        )
+
+    def handle_openai_text_completion_chunk(self, chunk: object):
         try:
             text = ""
             is_finished = False
             finish_reason = None
             usage = None
             choices: Final[Sequence[_TextCompletionChoiceLike]] = getattr(chunk, "choices", [])
+            _raise_on_text_completion_abort(choices)
             if len(choices) > 0:
                 text = choices[0].text
                 if choices[0].finish_reason is not None:
@@ -985,6 +1006,7 @@ class CustomStreamWrapper:
             )
             or (getattr(model_response.choices[0].delta, "reasoning_items", None) is not None)
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
+            or bool(getattr(model_response.choices[0].delta, "reasoning_details", None))
         ):
             return True
         else:
@@ -1157,7 +1179,10 @@ class CustomStreamWrapper:
 
                 if getattr(model_response, "usage", None) is not None:
                     return model_response.model_copy(
-                        update={"choices": [choice for choice in model_response.choices if _carries_payload(choice)]}
+                        update={
+                            "choices": [choice for choice in model_response.choices if _carries_payload(choice)],
+                            **_served_service_tier_update(response_obj.get("original_chunk")),
+                        }
                     )
                 return
             # flush any remaining holding chunk
@@ -1497,6 +1522,14 @@ class CustomStreamWrapper:
             if response_obj["is_finished"]:
                 self.received_finish_reason = response_obj["finish_reason"]
         else:  # openai / azure chat model
+            if isinstance(chunk, ChatCompletionChunk) and any(
+                str(choice.finish_reason) == "abort" for choice in chunk.choices or ()
+            ):
+                raise litellm.InternalServerError(
+                    message="Upstream generation aborted (finish_reason=abort)",
+                    model=chunk.model,
+                    llm_provider=self.custom_llm_provider,
+                )
             if self.custom_llm_provider in [
                 LlmProviders.AZURE.value,
                 LlmProviders.AZURE_AI.value,
@@ -1685,6 +1718,8 @@ class CustomStreamWrapper:
 
         except StopIteration:
             raise StopIteration
+        except UpstreamAbortError:
+            raise
         except Exception as e:
             traceback.format_exc()
             setattr(e, "message", str(e))
@@ -2190,11 +2225,15 @@ class CustomStreamWrapper:
                 # __del__ guard instead.
                 return processed_chunk
         except Exception as e:
+            surfaced_error: Final = self._surfaced_error(e)
             traceback_exception: Final = traceback.format_exc()
+            self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
-            threading.Thread(target=self.logging_obj.failure_handler, args=(e, traceback_exception)).start()
+            threading.Thread(
+                target=self.logging_obj.failure_handler, args=(surfaced_error, traceback_exception)
+            ).start()
             self.close()
-            self._handle_stream_fallback_error(e)
+            self._handle_stream_fallback_error(surfaced_error)
 
     def fetch_sync_stream(self):
         if self.completion_stream is None and self.make_call is not None:
@@ -2451,14 +2490,17 @@ class CustomStreamWrapper:
             return processed_chunk
 
     def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
+        surfaced_error: Final = self._surfaced_error(e)
         traceback_exception: Final = traceback.format_exc()
         if self.logging_obj is not None:
             self._record_partial_usage_for_failure()
             ## LOGGING
             asyncio.create_task(
-                self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
+                self.logging_obj.dispatch_failure_handlers(
+                    surfaced_error, traceback_exception, prefer_async_handlers=True
+                )
             )
-        self._handle_stream_fallback_error(e)
+        self._handle_stream_fallback_error(surfaced_error)
 
     def _record_partial_usage_for_failure(self) -> None:
         """

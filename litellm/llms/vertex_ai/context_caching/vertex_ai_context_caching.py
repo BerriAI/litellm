@@ -32,6 +32,7 @@ from litellm.utils import is_prompt_caching_valid_prompt
 from ..common_utils import (
     GEMINI_FILES_API_URI_PREFIXES,
     VertexAIError,
+    gemini_creates_explicit_context_caches,
     get_supports_system_message,
     get_vertex_base_url,
 )
@@ -479,6 +480,13 @@ class ContextCachingEndpoints(VertexBase):
         if len(cached_messages) == 0 or _cached_turns_link_web_media(cached_messages, model, custom_llm_provider):
             return messages, optional_params, None
 
+        if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
+            verbose_logger.debug(
+                "Vertex AI context caching: %s caches implicitly and rejects cachedContents. Skipping context caching.",
+                model,
+            )
+            return messages, optional_params, None
+
         if not cached_messages_end_on_supported_turn(cached_messages):
             verbose_logger.debug(
                 "Vertex AI context caching: cached message block ends on a model turn once "
@@ -651,6 +659,13 @@ class ContextCachingEndpoints(VertexBase):
         )
 
         if len(cached_messages) == 0 or _cached_turns_link_web_media(cached_messages, model, custom_llm_provider):
+            return messages, optional_params, None
+
+        if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
+            verbose_logger.debug(
+                "Vertex AI context caching: %s caches implicitly and rejects cachedContents. Skipping context caching.",
+                model,
+            )
             return messages, optional_params, None
 
         if not cached_messages_end_on_supported_turn(cached_messages):
