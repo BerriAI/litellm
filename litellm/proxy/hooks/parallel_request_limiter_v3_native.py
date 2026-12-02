@@ -712,7 +712,13 @@ async def _lookups(
     model: Final = ctx.call.target.model if ctx.call is not None else ""
     candidates: Final = expand_model_latest_alias(model)
     named: Final = tuple(candidate for candidate in candidates if candidate)
-    groups: Final = {candidate: limiter.model_group_resolver(candidate) for candidate in named}
+    alias_groups: Final = {candidate: limiter.model_group_resolver(candidate) for candidate in named}
+    deployment_groups: Final = {
+        candidate: group
+        for candidate in named
+        if not alias_groups[candidate] and (group := limiter.deployment_id_group_resolver(candidate))
+    }
+    groups: Final = {**alias_groups, **deployment_groups}
     resolved: Final = tuple(dict.fromkeys(group or candidate for candidate, group in groups.items()))
     settings: Final = litellm.priority_reservation_settings
     borrowers: Final[frozenset[str]] = frozenset() if settings is None else settings.model_limit_borrowing_entities
@@ -739,6 +745,7 @@ async def _lookups(
     return {
         "candidates": list(candidates),
         "groups": groups,
+        "deployment_ids": list(deployment_groups),
         "deployment_limits": {
             group: {
                 "rpm": _get_deployment_default_limit(group, "default_api_key_rpm_limit"),

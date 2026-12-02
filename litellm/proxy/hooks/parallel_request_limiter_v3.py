@@ -143,12 +143,18 @@ _MCP_KEY_RPM_LIMITS: Final[TypeAdapter[dict[str, int] | None]] = TypeAdapter(dic
 class RateLimitedModel:
     requested: str
     group: str
+    names_deployment_id: bool = False
 
     def limit_in(self, limits: Mapping[str, int] | None) -> int | None:
         if limits is None:
             return None
         requested_limit: Final = limits.get(self.requested)
-        return requested_limit if requested_limit is not None else limits.get(self.group)
+        group_limit: Final = limits.get(self.group)
+        if requested_limit is None:
+            return group_limit
+        if self.names_deployment_id and group_limit is not None:
+            return min(requested_limit, group_limit)
+        return requested_limit
 
 
 def native_rate_limit_store(cache: DualCache) -> RateLimitStore:
@@ -368,6 +374,23 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     from litellm.proxy.proxy_server import llm_router
 
     return _resolve_media_models(llm_router, model, team_id)
+
+
+def resolve_deployment_id_group(router: "Router | None", model: str) -> str | None:
+    """The model group of the deployment ``model`` names by id, or None when ``model`` is a group name or unknown."""
+    if router is None:
+        return None
+    registry: Final = router.registry()
+    if model in registry.names(kind="group_set") or not registry.has_deployment(model):
+        return None
+    deployment: Final = registry.deployment(model)
+    return None if deployment is None else deployment.model_name
+
+
+def _resolve_deployment_id_group_via_proxy_router(model: str) -> str | None:
+    from litellm.proxy.proxy_server import llm_router
+
+    return resolve_deployment_id_group(llm_router, model)
 
 
 def _resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
@@ -1189,6 +1212,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         time_provider: Callable[[], datetime] | None = None,
         tag_rate_limit_resolver: TagRateLimitResolver = resolve_tag_rate_limits_from_db,
         model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+        deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
         counted_models_resolver: Callable[[str, str | None], Sequence[str]] = _resolve_counted_models_via_proxy_router,
         media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
         ptu_team_ceiling_resolver: Callable[
@@ -1202,6 +1226,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         self.time_provider = time_provider or datetime.now
         self.tag_rate_limit_resolver = tag_rate_limit_resolver
         self.model_group_resolver = model_group_resolver
+        self.deployment_id_group_resolver = deployment_id_group_resolver
         self.counted_models_resolver = counted_models_resolver
         self.media_model_resolver = media_model_resolver
         self.ptu_team_ceiling_resolver = ptu_team_ceiling_resolver
@@ -1924,7 +1949,9 @@ async def atomic_check_and_increment_by_n(
 def rate_limited_model(limiter: ParallelRequestLimiterHook, requested_model: str | None) -> RateLimitedModel | None:
     """The requested name and the model group it resolves to, so limits keyed by either name are found."""
     return resolve_rate_limited_model(
-        requested_model=requested_model, model_group_resolver=limiter.model_group_resolver
+        requested_model=requested_model,
+        model_group_resolver=limiter.model_group_resolver,
+        deployment_id_group_resolver=limiter.deployment_id_group_resolver,
     )
 
 
@@ -2996,13 +3023,17 @@ def token_rate_limit_type() -> Literal["output", "input", "total"]:
 def resolve_rate_limited_model(
     requested_model: str | None,
     model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+    deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
 ) -> RateLimitedModel | None:
     if not requested_model:
         return None
-    return RateLimitedModel(
-        requested=requested_model,
-        group=model_group_resolver(requested_model) or requested_model,
-    )
+    alias_group: Final = model_group_resolver(requested_model)
+    if alias_group:
+        return RateLimitedModel(requested=requested_model, group=alias_group)
+    deployment_group: Final = deployment_id_group_resolver(requested_model)
+    if deployment_group:
+        return RateLimitedModel(requested=requested_model, group=deployment_group, names_deployment_id=True)
+    return RateLimitedModel(requested=requested_model, group=requested_model)
 
 
 @dataclass(frozen=True)
