@@ -39895,10 +39895,10 @@
         ]
     },
     "gradium/stt-translate": {
-        "input_cost_per_second": 0.00011,
+        "input_cost_per_second": 0.00022,
         "litellm_provider": "gradium",
         "metadata": {
-            "calculation": "STT: 2 credits per second of audio; $5.5 per 100k add-on credits (XS plan) = $0.00011/s. Larger plans are cheaper.",
+            "calculation": "STT with translation: 4 credits per second of audio; $5.5 per 100k add-on credits (XS plan) = $0.00022/s. Larger plans are cheaper.",
             "notes": "Gradium translating STT model. It transcribes into the target_language set in json_config."
         },
         "mode": "audio_transcription",
