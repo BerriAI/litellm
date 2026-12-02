@@ -194,7 +194,8 @@ _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _TOOLS_AS_RECEIVED: Final = TypeAdapter(list[object])
-_TOOL_SCHEMA_KEYS: Final = frozenset({"parameters", "input_schema"})
+_SCHEMA_PARAMS: Final = frozenset({"tools", "output_config"})
+_SCHEMA_VALUE_KEYS: Final = frozenset({"enum", "const", "default", "examples"})
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -299,12 +300,14 @@ def _bad_request(message: str) -> litellm.exceptions.BadRequestError:
 
 def _params_without_exceptions(optional_params: Mapping[str, object]) -> Mapping[str, object]:
     params: Final = _JSON_OBJECT.validate_python(
-        filter_exceptions_from_params({k: v for k, v in optional_params.items() if k != "tools"})
+        filter_exceptions_from_params({k: v for k, v in optional_params.items() if k not in _SCHEMA_PARAMS})
     )
-    tools: Final = optional_params.get("tools")
-    if tools is None:
-        return params
-    return {**params, "tools": filter_exceptions_from_params(tools, keep_none_under=_TOOL_SCHEMA_KEYS)}
+    schema_params: Final = _JSON_OBJECT.validate_python(
+        filter_exceptions_from_params(
+            {k: v for k, v in optional_params.items() if k in _SCHEMA_PARAMS}, keep_none_under=_SCHEMA_VALUE_KEYS
+        )
+    )
+    return {**params, **schema_params}
 
 
 def _tools_field(value: object) -> list[Mapping[str, object]]:

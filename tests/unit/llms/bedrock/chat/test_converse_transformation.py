@@ -13671,32 +13671,65 @@ def test_converse_never_blames_thinking_blocks_for_another_fields_type_error(
         _thinking_blocks_request(messages, optional_params={"tools": [_CONVERSE_WEATHER_TOOL]})
 
 
-def test_bedrock_converse_tool_schema_keeps_null_defaults_and_null_enum_values() -> None:
-    parameters: Final = {
-        "type": "object",
-        "properties": {
-            "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
-            "status": {"enum": ["open", "closed", None]},
-        },
-        "required": ["status"],
-    }
+_SCHEMA_WITH_NULLS: Final = {
+    "type": "object",
+    "title": None,
+    "required": None,
+    "properties": {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "description": None},
+        "status": {"enum": ["open", "closed", None]},
+        "removed": None,
+    },
+}
 
+
+def _sent_tool_schema(request: RequestObject) -> Mapping[str, object]:
+    return request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+
+
+def _sent_output_schema(request: RequestObject) -> Mapping[str, object]:
+    return json.loads(request["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"])
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "sent_schema"),
+    [
+        pytest.param(
+            {"tools": [{"type": "function", "function": {"name": "file_ticket", "parameters": _SCHEMA_WITH_NULLS}}]},
+            _sent_tool_schema,
+            id="openai_function_tool",
+        ),
+        pytest.param(
+            {"tools": [{"toolSpec": {"name": "file_ticket", "inputSchema": {"json": _SCHEMA_WITH_NULLS}}}]},
+            _sent_tool_schema,
+            id="bedrock_tool_spec",
+        ),
+        pytest.param(
+            {"output_config": {"format": {"type": "json_schema", "schema": _SCHEMA_WITH_NULLS}}},
+            _sent_output_schema,
+            id="output_config_format",
+        ),
+    ],
+)
+def test_bedrock_converse_schema_keeps_null_values_and_drops_null_keywords(
+    local_model_cost_map,
+    optional_params: Mapping[str, object],
+    sent_schema: Callable[[RequestObject], Mapping[str, object]],
+) -> None:
     request: Final = AmazonConverseConfig()._transform_request(
         model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
         messages=[{"role": "user", "content": "File the ticket"}],
-        optional_params={
-            "tools": [
-                {"type": "function", "function": {"name": "file_ticket", "parameters": copy.deepcopy(parameters)}}
-            ]
-        },
+        optional_params=copy.deepcopy(dict(optional_params)),
         litellm_params={},
         headers={},
     )
 
-    sent_schema: Final = request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
-    assert sent_schema["properties"] == parameters["properties"], (
-        f"null values in the tool schema must reach Bedrock unchanged, got {sent_schema!r}"
-    )
+    schema: Final = sent_schema(request)
+    assert schema["properties"] == {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "status": {"enum": ["open", "closed", None]},
+    }, f"null enum and default values must reach Bedrock while null keywords are dropped, got {schema!r}"
+    assert None not in schema.values(), f"a null schema keyword must not reach Bedrock, got {schema!r}"
 
 
 def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
