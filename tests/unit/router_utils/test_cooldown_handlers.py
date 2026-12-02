@@ -1303,6 +1303,36 @@ async def test_router_cooldown_event_callback_no_deployment():
     ctx.registry().deployment.assert_called_once_with("test-deployment")
 
 
+async def fire_cooldown_event_with_the_router_cooldown_stored(
+    router: Router,
+    monkeypatch: pytest.MonkeyPatch,
+    exception_status: int,
+    cooldown_time: float | None,
+    stored_length: float,
+) -> None:
+    """
+    Fires dep-1's cooldown event as ``set_cooldown_deployments`` does, with a router cooldown of ``stored_length``
+    stored for the event to read, then lifts that cooldown so requests still reach the group's only deployment.
+    """
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started)
+    store: Final = RoutingContext(router).health().cooldowns.cooldown_store
+    stored: Final = CooldownCacheValue(
+        exception_received=str(exception_status),
+        status_code=str(exception_status),
+        timestamp=started,
+        cooldown_time=stored_length,
+    )
+    store.put("dep-1", stored, stored_length)
+    await router_cooldown_event_callback(
+        ctx=RoutingContext(router),
+        deployment_id="dep-1",
+        exception_status=exception_status,
+        cooldown_time=cooldown_time,
+    )
+    store.evict_local("dep-1")
+
+
 async def await_scheduled_success_logging() -> None:
     await asyncio.sleep(0)
     await GLOBAL_LOGGING_WORKER.flush()
@@ -1354,8 +1384,8 @@ async def test_deployment_state_returns_to_healthy_after_cooldown_when_group_nam
     await await_scheduled_success_logging()
     assert deployment_state_values("dep-1") == [0.0]
 
-    await router_cooldown_event_callback(
-        ctx=RoutingContext(router), deployment_id="dep-1", exception_status=404, cooldown_time=5.0
+    await fire_cooldown_event_with_the_router_cooldown_stored(
+        router, monkeypatch, exception_status=404, cooldown_time=5.0, stored_length=5.0
     )
     assert deployment_state_values("dep-1") == [2.0]
 
@@ -1456,8 +1486,8 @@ async def test_a_provider_error_reads_as_a_partial_outage_once_the_router_cooldo
     )
     await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
     await await_scheduled_success_logging()
-    await router_cooldown_event_callback(
-        ctx=RoutingContext(router), deployment_id="dep-1", exception_status=401, cooldown_time=None
+    await fire_cooldown_event_with_the_router_cooldown_stored(
+        router, monkeypatch, exception_status=401, cooldown_time=None, stored_length=5.0
     )
 
     clock.now = 4.9
