@@ -978,6 +978,18 @@ class _FirstClaimHeld(_SettlementTable):
         self.release.set()
 
 
+class _FirstClaimUnrecorded(_SettlementTable):
+    def __init__(self) -> None:
+        super().__init__()
+        self.refused: Final[list[str]] = []
+
+    async def create_many(self, data: Sequence[Mapping[str, str]], *, skip_duplicates: bool) -> int:
+        if not self.refused:
+            self.refused.extend(row["response_id"] for row in data)
+            raise ConnectionResetError("server closed the connection unexpectedly")
+        return await super().create_many(data, skip_duplicates=skip_duplicates)
+
+
 @dataclass(frozen=True, slots=True)
 class _CreatorRow:
     response_id: str
@@ -1300,6 +1312,25 @@ class TestVertexBackgroundInteractionCreatorBilling:
                 await _bounded(reader)
 
         _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+
+    @pytest.mark.asyncio
+    async def test_a_read_whose_claim_cannot_be_recorded_defers_the_creator_bill_to_a_later_read(
+        self, local_model_cost_map
+    ):
+        claims: Final = _FirstClaimUnrecorded()
+        interactions: Final = _background_interactions(polls=False, settlements=claims)
+        await _created(interactions)
+
+        await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+
+        assert claims.refused == [_INTERACTION_ID]
+        assert interactions.rows.billed() == ()
+        assert set(interactions.creators.rows) == {_INTERACTION_ID}
+
+        await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+
+        _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+        assert interactions.creators.rows == {}
 
     @pytest.mark.asyncio
     async def test_a_background_interaction_nobody_reads_is_billed_once_by_its_poll(self, local_model_cost_map):

@@ -531,6 +531,7 @@ async def _streamed_background_create(
     create_url: str = RESPONSES_URL,
     request_body: Mapping[str, object] = BACKGROUND_STREAM_REQUEST,
     endpoint_type: EndpointType = EndpointType.OPENAI,
+    status_code: int = 200,
 ) -> PassThroughEndpointLogging:
     passthrough_logging: Final = PassThroughEndpointLogging(
         background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
@@ -545,7 +546,7 @@ async def _streamed_background_create(
         "POST", create_url, headers={"authorization": "Bearer upstream-openai-key"}, json=request_body
     )
     stream: Final = PassThroughStreamingHandler.chunk_processor(
-        response=httpx.Response(200, request=create_request, stream=_UpstreamStream(chunks)),
+        response=httpx.Response(status_code, request=create_request, stream=_UpstreamStream(chunks)),
         request_body=dict(request_body),
         litellm_logging_obj=_background_create_logging_obj(custom_llm_provider),
         endpoint_type=endpoint_type,
@@ -715,6 +716,31 @@ async def test_a_streamed_foreground_interaction_the_client_leaves_early_records
         create_url=f"{VERTEX_INTERACTIONS_URL}?alt=sse",
         request_body={**VERTEX_BACKGROUND_STREAM_REQUEST, "background": False},
         endpoint_type=EndpointType.GENERIC,
+    )
+
+    assert passthrough_logging.background_response_poller.active == {}
+    assert creators.rows == {}
+    assert not fetch.request.done()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_background_interaction_stream_records_no_creator():
+    creators: Final = _CreatorRows()
+    fetch: Final = _FirstPoll()
+    chunks: Final = (
+        _interaction_event("interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}),
+    )
+
+    passthrough_logging: Final = await _streamed_background_create(
+        chunks,
+        creators,
+        fetch,
+        client_disconnects=True,
+        custom_llm_provider=None,
+        create_url=f"{VERTEX_INTERACTIONS_URL}?alt=sse",
+        request_body=VERTEX_BACKGROUND_STREAM_REQUEST,
+        endpoint_type=EndpointType.GENERIC,
+        status_code=429,
     )
 
     assert passthrough_logging.background_response_poller.active == {}
