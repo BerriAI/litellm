@@ -674,3 +674,43 @@ async fn beta_headers_private_networks_are_empty_by_default_and_never_metadata_r
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn price_catalog_private_networks_never_overlap_metadata_ranges() {
+    let fx = Fixture::new("server_catalog_cidrs");
+    let enabled = |ranges: &[&str]| {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "catalog.refresh_enabled",
+            toml::Value::Boolean(true),
+        );
+        set(
+            &mut config,
+            "catalog.refresh_url",
+            toml::Value::String("https://example.com/prices.json".to_owned()),
+        );
+        set(
+            &mut config,
+            "catalog.allow_private_cidrs",
+            toml::Value::Array(
+                ranges
+                    .iter()
+                    .map(|range| toml::Value::String((*range).to_owned()))
+                    .collect(),
+            ),
+        );
+        toml::to_string(&config).unwrap()
+    };
+    let (code, stderr) = check_config("server_catalog_cidrs_internal", &enabled(&["10.0.0.0/8"]));
+    assert_eq!(code, Some(0), "{stderr}");
+    for range in ["169.254.0.0/16", "100.100.100.200/32", "224.0.0.0/4"] {
+        let (code, stderr) = check_config("server_catalog_cidrs_forbidden", &enabled(&[range]));
+        assert_eq!(code, Some(2), "{range}: {stderr}");
+        assert!(
+            stderr.contains("catalog.allow_private_cidrs"),
+            "{range}: {stderr}"
+        );
+    }
+}
