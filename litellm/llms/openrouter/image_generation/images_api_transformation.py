@@ -4,8 +4,9 @@ OpenRouter image generation through its dedicated Image API (POST /api/v1/images
 https://openrouter.ai/docs/guides/overview/multimodal/image-generation
 """
 
-from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Final
+from collections.abc import Callable, Iterable, Mapping
+from itertools import chain
+from typing import TYPE_CHECKING, Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -19,8 +20,6 @@ from litellm.types.utils import ImageObject, ImageResponse
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
-else:
-    LiteLLMLoggingObj = Any
 
 # Every model on GET https://openrouter.ai/api/v1/images/models was called on /chat/completions on 2026-12-01.
 # These answered 404 "... cannot be used with the chat/completions endpoint. Use the /api/v1/images endpoint instead."
@@ -53,7 +52,9 @@ IMAGES_API_ONLY_MODELS: Final = frozenset(
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
 _IMAGES: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
-_OPTIONAL_STR: Final = TypeAdapter(str | None, config=ConfigDict(strict=True, hide_input_in_errors=True))
+_OPTIONAL_STR: Final[TypeAdapter[str | None]] = TypeAdapter(
+    str | None, config=ConfigDict(strict=True, hide_input_in_errors=True)
+)
 _DALLE_QUALITY_ALIASES: Final[Mapping[str, str]] = {"standard": "medium", "hd": "high"}
 
 
@@ -67,15 +68,20 @@ def images_api_url(api_base: str | None) -> str:
     )
 
 
-def map_images_api_param(key: str, value: object, config: OpenRouterImageGenerationConfig) -> dict[str, object]:
+def images_api_param(
+    key: str,
+    value: object,
+    to_aspect_ratio: Callable[[str], str],
+    to_resolution: Callable[[str], str | None],
+) -> Mapping[str, object]:
     """
     `quality` reaches the models with a quality knob (GPT Image) and `resolution` reaches the ones
     with resolution tiers (Flux, Qwen). A model ignores the one it does not support.
     """
     if key == "size":
-        return {"aspect_ratio": config._map_size_to_aspect_ratio(str(value))}
+        return {"aspect_ratio": to_aspect_ratio(str(value))}
     if key == "quality":
-        resolution: Final = config._map_quality_to_image_size(str(value))
+        resolution: Final = to_resolution(str(value))
         return {
             "quality": _DALLE_QUALITY_ALIASES.get(str(value), value),
             **({"resolution": resolution} if resolution else {}),
@@ -83,34 +89,41 @@ def map_images_api_param(key: str, value: object, config: OpenRouterImageGenerat
     return {key: value}
 
 
-def images_api_objects(data: object) -> list[ImageObject]:
-    return [
-        ImageObject(b64_json=b64_json, url=url, revised_prompt=None)
-        for image in _IMAGES.validate_python(data)
-        for b64_json, url in [
-            (_OPTIONAL_STR.validate_python(image.get("b64_json")), _OPTIONAL_STR.validate_python(image.get("url")))
-        ]
-        if b64_json or url
-    ]
+def _image_object(image: Mapping[str, object]) -> ImageObject:
+    return ImageObject(
+        b64_json=_OPTIONAL_STR.validate_python(image.get("b64_json")),
+        url=_OPTIONAL_STR.validate_python(image.get("url")),
+        revised_prompt=None,
+    )
+
+
+def images_api_objects(data: object) -> tuple[ImageObject, ...]:
+    images: Final = tuple(_image_object(image) for image in _IMAGES.validate_python(data))
+    return tuple(image for image in images if image.b64_json or image.url)
 
 
 class OpenRouterImagesAPIGenerationConfig(OpenRouterImageGenerationConfig):
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: Mapping[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
-        supported_params: Final = self.get_supported_openai_params(model)
+    ) -> dict[str, object]:  # mutable-ok: inherited contract
+        supported_params: Final = frozenset[str](self.get_supported_openai_params(model))
+        sent_params: Final = tuple(
+            (key, value) for key, value in non_default_params.items() if key in supported_params or not drop_params
+        )
         return {
             **optional_params,
-            **{
-                mapped_key: mapped_value
-                for key, value in non_default_params.items()
-                if key in supported_params or not drop_params
-                for mapped_key, mapped_value in map_images_api_param(key, value, self).items()
-            },
+            **dict(
+                chain.from_iterable(
+                    images_api_param(
+                        key, value, self._map_size_to_aspect_ratio, self._map_quality_to_image_size
+                    ).items()
+                    for key, value in sent_params
+                )
+            ),
         }
 
     def get_complete_url(
@@ -131,7 +144,7 @@ class OpenRouterImagesAPIGenerationConfig(OpenRouterImageGenerationConfig):
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
         headers: Mapping[str, object],
-    ) -> dict[str, object]:
+    ) -> dict[str, object]:  # mutable-ok: inherited contract
         return {**optional_params, "model": model, "prompt": prompt}
 
     def transform_image_generation_response(
@@ -139,7 +152,7 @@ class OpenRouterImagesAPIGenerationConfig(OpenRouterImageGenerationConfig):
         model: str,
         raw_response: httpx.Response,
         model_response: ImageResponse,
-        logging_obj: LiteLLMLoggingObj,
+        logging_obj: "LiteLLMLoggingObj",
         request_data: Mapping[str, object],
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
@@ -149,7 +162,7 @@ class OpenRouterImagesAPIGenerationConfig(OpenRouterImageGenerationConfig):
     ) -> ImageResponse:
         try:
             response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception as e:
+        except ValueError as e:
             raise OpenRouterException(
                 message=f"Error parsing OpenRouter response: {e}",
                 status_code=raw_response.status_code,
@@ -158,12 +171,19 @@ class OpenRouterImagesAPIGenerationConfig(OpenRouterImageGenerationConfig):
 
         try:
             response_object: Final = _JSON_DICT.validate_python(response_json)
-            model_response.data = [*(model_response.data or []), *images_api_objects(response_object.get("data") or [])]
-            self._set_usage_and_cost(model_response, response_object, model)
-            return model_response
-        except Exception as e:
+            images: Final = images_api_objects(response_object.get("data") or [])
+            model_response.data = [  # rebind-ok: the handler passes in the response object to fill
+                *(model_response.data or []),
+                *images,
+            ]
+            self._set_usage_and_cost(  # pyright: ignore[reportUnknownMemberType]  # the parent takes a bare dict
+                model_response, response_object, model
+            )
+        except (ValueError, TypeError, AttributeError) as e:
             raise OpenRouterException(
                 message=f"Error transforming OpenRouter image generation response: {e}",
                 status_code=500,
                 headers={},
             )
+
+        return model_response
