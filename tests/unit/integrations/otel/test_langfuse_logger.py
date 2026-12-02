@@ -22,7 +22,12 @@ import litellm  # noqa: E402
 from litellm.constants import REDACTED_BY_LITELLM  # noqa: E402
 from litellm.caching.dual_cache import DualCache  # noqa: E402
 from litellm.integrations.otel.logger import OpenTelemetryV2, build_otel_v2_logger  # noqa: E402
-from litellm.integrations.otel.model.config import OpenTelemetryV2Config, is_otel_v2_enabled  # noqa: E402
+from litellm.integrations.otel.model.config import (  # noqa: E402
+    ExporterOwner,
+    ExporterSpec,
+    OpenTelemetryV2Config,
+    is_otel_v2_enabled,
+)
 from litellm.integrations.otel.model.destination import OtelDestination  # noqa: E402
 from litellm.integrations.otel.model.spans import LITELLM_PROXY_REQUEST_SPAN_NAME, SpanRole  # noqa: E402
 from litellm.integrations.otel.plumbing import context as otel_context  # noqa: E402
@@ -434,8 +439,8 @@ def test_the_request_redaction_headers_decide_the_root_observation_content(
                 "metadata": {"mask_input": True, "mask_output": True},
                 "proxy_server_request": {"headers": {"langfuse_mask_input": "false", "langfuse_mask_output": "False"}},
             },
-            (False, False),
-            id="false-headers-over-body",
+            (True, True),
+            id="false-headers-cannot-unmask-body",
         ),
     ],
 )
@@ -527,6 +532,49 @@ def _run_named_request(
         span for span in exporter.get_finished_spans() if span.name != LITELLM_PROXY_REQUEST_SPAN_NAME
     )
     return _root_attrs(exporter), dict(generation.attributes or {})
+
+
+def _langfuse_and_collector_logger() -> tuple[OpenTelemetryV2, InMemorySpanExporter, InMemorySpanExporter]:
+    exporters: Final = {}
+    providers.register_exporter_factory(
+        "langfuse_masked_view", lambda spec: exporters.setdefault(spec.owner, InMemorySpanExporter())
+    )
+    cfg: Final = OpenTelemetryV2Config(
+        exporters=[
+            ExporterSpec(
+                kind="langfuse_masked_view",
+                endpoint="http://langfuse.local",
+                owner=ExporterOwner.LANGFUSE_OTEL,
+                use_simple_processor=True,
+            ),
+            ExporterSpec(kind="langfuse_masked_view", endpoint="http://collector.local", use_simple_processor=True),
+        ],
+        mapper_names=["genai", "langfuse"],
+        capture_message_content="span_only",
+    )
+    return build_otel_v2_logger(config=cfg), exporters[ExporterOwner.LANGFUSE_OTEL], exporters[None]
+
+
+def _sent_text(attributes: Mapping[str, object]) -> str:
+    return " ".join(str(value) for value in attributes.values())
+
+
+@pytest.mark.parametrize(
+    ("mask", "hidden", "shown"),
+    [("mask_input", "ping", "pong"), ("mask_output", "pong", "ping")],
+    ids=["input", "output"],
+)
+def test_langfuse_gets_no_raw_copy_of_a_masked_generation_input_or_output(mask: str, hidden: str, shown: str) -> None:
+    logger, langfuse, collector = _langfuse_and_collector_logger()
+
+    _, to_langfuse = _run_named_request(logger, langfuse, {"metadata": {mask: True}})
+    to_collector: Final = next(
+        span.attributes or {} for span in collector.get_finished_spans() if span.name != LITELLM_PROXY_REQUEST_SPAN_NAME
+    )
+
+    assert hidden not in _sent_text(to_langfuse)
+    assert shown in _sent_text(to_langfuse)
+    assert hidden in _sent_text(to_collector)
 
 
 @pytest.mark.parametrize("capture", ["span_only", "no_content"])

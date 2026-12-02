@@ -42,6 +42,7 @@ from opentelemetry.util.types import Attributes, AttributeValue
 
 from litellm._logging import verbose_logger
 from litellm._version import version as litellm_version
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel.mappers.langfuse import (
     LANGFUSE_OBSERVATION_INPUT,
     LANGFUSE_OBSERVATION_OUTPUT,
@@ -411,23 +412,34 @@ _URL_QUERY_KEY: Final = "url.query"
 # Prompt and response content, in every vocabulary the mappers write it in once the
 # global capture policy collects it: GenAI semconv (MCP tool-call arguments and results
 # included), Langfuse, OpenInference's blobs and per-index messages, Langtrace, Weave.
-_MESSAGE_CONTENT_KEYS: Final = frozenset(
+_INPUT_CONTENT_KEYS: Final = frozenset(
     {
         GenAI.INPUT_MESSAGES,
-        GenAI.OUTPUT_MESSAGES,
         GenAI.SYSTEM_INSTRUCTIONS,
         GenAI.TOOL_CALL_ARGUMENTS,
-        GenAI.TOOL_CALL_RESULT,
         LANGFUSE_OBSERVATION_INPUT,
-        LANGFUSE_OBSERVATION_OUTPUT,
         "input.value",
-        "output.value",
         "llm.prompts",
+    }
+)
+_OUTPUT_CONTENT_KEYS: Final = frozenset(
+    {
+        GenAI.OUTPUT_MESSAGES,
+        GenAI.TOOL_CALL_RESULT,
+        LANGFUSE_OBSERVATION_OUTPUT,
+        "output.value",
         "llm.completions",
         "weave.output",
     }
 )
-_INDEXED_MESSAGE_PREFIXES: Final = ("llm.input_messages.", "llm.output_messages.")
+_MESSAGE_CONTENT_KEYS: Final = _INPUT_CONTENT_KEYS | _OUTPUT_CONTENT_KEYS
+_INDEXED_INPUT_PREFIX: Final = "llm.input_messages."
+_INDEXED_OUTPUT_PREFIX: Final = "llm.output_messages."
+_INDEXED_MESSAGE_PREFIXES: Final = (_INDEXED_INPUT_PREFIX, _INDEXED_OUTPUT_PREFIX)
+_MASKABLE_CONTENT: Final = (
+    (LANGFUSE_OBSERVATION_INPUT, _INPUT_CONTENT_KEYS - {LANGFUSE_OBSERVATION_INPUT}, _INDEXED_INPUT_PREFIX),
+    (LANGFUSE_OBSERVATION_OUTPUT, _OUTPUT_CONTENT_KEYS - {LANGFUSE_OBSERVATION_OUTPUT}, _INDEXED_OUTPUT_PREFIX),
+)
 
 
 class _SpanView(ReadableSpan):
@@ -559,8 +571,30 @@ def without_named_trace_marks(span: ReadableSpan) -> ReadableSpan:
     )
 
 
+def without_masked_content(span: ReadableSpan) -> ReadableSpan:
+    """``span`` without the other copies of an input or output its Langfuse observation masks."""
+    attributes: Final = span.attributes or _NO_ATTRIBUTES
+    masked: Final = tuple(
+        (keys, prefix)
+        for observation, keys, prefix in _MASKABLE_CONTENT
+        if attributes.get(observation) == REDACTED_BY_LITELLM
+    )
+    if not masked:
+        return span
+    return _CountedSpanView(
+        span,
+        MappingProxyType(
+            {
+                key: value
+                for key, value in attributes.items()
+                if not any(key in keys or key.startswith(prefix) for keys, prefix in masked)
+            }
+        ),
+    )
+
+
 def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
-    return in_named_trace(span) if langfuse else without_named_trace_marks(span)
+    return in_named_trace(without_masked_content(span)) if langfuse else without_named_trace_marks(span)
 
 
 class _NamedTraceFilter(SpanProcessor):

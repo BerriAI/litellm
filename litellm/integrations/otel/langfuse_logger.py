@@ -103,11 +103,16 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
             async for chunk in response:
                 yield chunk
             return
+        masked: Final = caller_trace_controls(_call_details(request_data)).mask_output
         relayed: Final[list[ModelResponseStream]] = []  # mutable-ok: relayed as they arrive, assembled at end of stream
         async for chunk in response:
-            relayed.append(chunk)
+            if not masked:
+                relayed.append(chunk)
             yield chunk
-        self._stamp_root_io(request_data, lambda: stream_output(tuple(relayed), request_data))
+        self._stamp_root_io(
+            request_data,
+            (lambda: REDACTED_BY_LITELLM) if masked else (lambda: stream_output(tuple(relayed), request_data)),
+        )
 
     def _stamps_root_io(self, data: Mapping[str, object]) -> bool:
         root: Final = request_root_span()

@@ -19,8 +19,9 @@ class TraceControls:
     """The caller's trace-level Langfuse controls: ``metadata.trace_name`` / ``trace_user_id`` / ``session_id`` /
     ``tags`` / ``trace_release`` / ``trace_version`` (else ``version``) / ``mask_input`` / ``mask_output`` on the
     request (SDK or proxy body), with the proxy's ``langfuse_<control>`` headers winning over the body for all but
-    ``tags``. ``existing_trace_id`` and ``update_trace_keys`` are deliberately not carried, and ``trace_id`` is not
-    an attribute: it picks the trace a Langfuse exporter exports the call in (``plumbing.named_trace``)."""
+    ``tags`` and the masks, which are on when any of them turns them on. ``existing_trace_id`` and
+    ``update_trace_keys`` are deliberately not carried, and ``trace_id`` is not an attribute: it picks the trace a
+    Langfuse exporter exports the call in (``plumbing.named_trace``)."""
 
     name: str | None = None
     user_id: str | None = None
@@ -52,9 +53,7 @@ def caller_trace_controls(kwargs: Mapping[str, object]) -> TraceControls:
 
     def flag(control: str) -> bool:
         from_header: Final = headers.get(f"{LANGFUSE_HEADER_PREFIX}{control}") if headers is not None else None
-        if from_header is not None:
-            return _is_set(from_header)
-        return next((_is_set(value) for body in bodies if (value := body.get(control)) is not None), False)
+        return any(_is_set(value) for value in (from_header, *(body.get(control) for body in bodies)))
 
     return TraceControls(
         name=scalar("trace_name"),

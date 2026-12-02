@@ -587,8 +587,8 @@ def test_otel_v2_message_redaction_header_keeps_the_prompt_and_reply_off_the_roo
         pytest.param(
             {"mask_input": True, "mask_output": True},
             {"langfuse_mask_input": "false", "langfuse_mask_output": "false"},
-            False,
-            id="false-headers-over-body",
+            True,
+            id="false-headers-cannot-unmask-body",
         ),
     ],
 )
@@ -605,6 +605,8 @@ def test_otel_v2_mask_flags_redact_the_root_and_generation_io(
     )
     assert all((pair == (REDACTED, REDACTED)) is masked for pair in io), observations
     assert all((marker in str(pair[0])) is not masked for pair in io), observations
+    raw_copies: Final = {"gen_ai.input.messages", "gen_ai.output.messages"} & set(generation.attributes)
+    assert not (masked and raw_copies), generation.attributes
 
 
 @pytest.mark.parametrize(
