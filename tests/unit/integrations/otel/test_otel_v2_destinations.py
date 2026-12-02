@@ -971,7 +971,7 @@ class TestFanOut:
         assert dict(tenant["execute_guardrail pii"].attributes) == {
             "litellm.guardrail.name": "pii",
             "litellm.guardrail.status": failure_status,
-            LANGFUSE_OBSERVATION_TYPE: "span",
+            LANGFUSE_OBSERVATION_TYPE: "guardrail",
         }
         assert "guardrail.internal.example" not in tenant["execute_guardrail pii"].to_json()
         assert tenant["execute_guardrail toxicity"].attributes["litellm.guardrail.response"] == verdict

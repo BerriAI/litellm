@@ -568,16 +568,17 @@ _LITELLM_WRITTEN_SCOPES: Final = frozenset((LITELLM_TRACER_NAME, "opentelemetry.
 
 
 def _typed_for_langfuse(span: ReadableSpan) -> ReadableSpan:
-    """``span`` typed as a plain span when LiteLLM wrote it and nothing else types it, since Langfuse calls any span
-    carrying a model (which baggage puts on every span of a request) a generation. Application and third-party spans
-    keep whatever type Langfuse gives them."""
+    """``span`` typed as a guardrail or a plain span when LiteLLM wrote it and nothing else types it, since Langfuse
+    calls any span carrying a model (which baggage puts on every span of a request) a generation. Application and
+    third-party spans keep whatever type Langfuse gives them."""
     scope: Final = span.instrumentation_scope
     if scope is None or scope.name not in _LITELLM_WRITTEN_SCOPES:
         return span
     attributes: Final = span.attributes or _NO_ATTRIBUTES
     if not attributes.keys().isdisjoint(_LANGFUSE_TYPED_BY):
         return span
-    return _CountedSpanView(span, MappingProxyType({**attributes, LANGFUSE_OBSERVATION_TYPE: "span"}))
+    observation_type: Final = "guardrail" if LiteLLM.GUARDRAIL_NAME in attributes else "span"
+    return _CountedSpanView(span, MappingProxyType({**attributes, LANGFUSE_OBSERVATION_TYPE: observation_type}))
 
 
 def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:

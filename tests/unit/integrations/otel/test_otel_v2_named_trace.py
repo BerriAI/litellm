@@ -297,6 +297,18 @@ def test_langfuse_gets_a_span_something_else_types_or_litellm_did_not_write_as_i
     assert [dict(span.attributes) for span in exported.langfuse.get_finished_spans()] == [attributes]
 
 
+def test_langfuse_gets_a_litellm_guardrail_span_as_a_guardrail():
+    logger, exported = _logger()
+
+    logger._tracer_provider.get_tracer(LITELLM_TRACER_NAME).start_span(
+        "execute_guardrail pii", attributes={LiteLLM.GUARDRAIL_NAME: "pii", GenAI.REQUEST_MODEL: "m"}
+    ).end()
+
+    assert [span.attributes.get(LANGFUSE_OBSERVATION_TYPE) for span in exported.langfuse.get_finished_spans()] == [
+        "guardrail"
+    ]
+
+
 def test_langfuse_gets_a_trace_agent_span_as_the_agent_it_is(monkeypatch):
     logger, exported = _logger()
     monkeypatch.setattr(litellm, "callbacks", [logger])
