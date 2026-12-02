@@ -22,6 +22,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     EndpointType,
     PassthroughStandardLoggingPayload,
 )
+from litellm.types.utils import ModelResponse
 
 
 class TestOpenAIPassthroughLoggingHandler:
@@ -663,6 +664,27 @@ class TestOpenAIPassthroughLoggingHandler:
             custom_llm_provider="openai",
             call_type="responses",
         )
+
+    @patch(f"{OpenAIPassthroughLoggingHandler.__module__}.get_standard_logging_object_payload")
+    @patch("litellm.completion_cost", return_value=0.0)
+    def test_streaming_chat_error_only_stream_still_logs_a_reply(self, mock_completion_cost, mock_get_standard_logging):
+        error_event = {"error": {"message": "Context size has been exceeded.", "type": "server_error", "code": 500}}
+
+        result = OpenAIPassthroughLoggingHandler._handle_logging_openai_collected_chunks(
+            litellm_logging_obj=self._create_mock_logging_obj(),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="https://api.openai.com/v1/chat/completions",
+            request_body={"model": "gpt-4o-mini", "stream": True},
+            endpoint_type=MagicMock(),
+            start_time=self.start_time,
+            all_chunks=[f"data: {json.dumps(error_event)}", "data: [DONE]"],
+            end_time=self.end_time,
+        )
+
+        assert isinstance(result["result"], ModelResponse)
+        assert not result["result"].choices[0].message.content
+        assert result["kwargs"]["model"] == "gpt-4o-mini"
+        assert result["kwargs"]["standard_logging_object"] is mock_get_standard_logging.return_value
 
     @patch(f"{OpenAIPassthroughLoggingHandler.__module__}.get_standard_logging_object_payload", return_value=None)
     @patch("litellm.completion_cost", return_value=3.3e-06)
