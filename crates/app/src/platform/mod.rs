@@ -3,6 +3,7 @@
 pub mod claude_code_marketplace;
 pub mod compliance;
 pub mod beta_headers;
+pub mod compression;
 pub mod decisions;
 pub mod error;
 pub mod memory;

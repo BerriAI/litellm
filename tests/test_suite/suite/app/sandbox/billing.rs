@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use litellm_app::SystemClock;
 use litellm_app::sandbox::{
-    BillingScope, PriceVersionSource, SandboxBilling, SandboxBillingError, SandboxTerms,
-    SessionBilling, SessionEnd, TurnReport, TurnSettlement,
+    BillingScope, ExecutionCharge, ExecutionScope, PriceVersionSource, SandboxBilling,
+    SandboxBillingError, SandboxTerms, SessionBilling, SessionEnd, TurnReport, TurnSettlement,
 };
 use litellm_domain::cost::backfill::parse_model_prices;
 use litellm_domain::cost::catalog::{Capabilities, CatalogEntry};
 use litellm_domain::cost::price::Markup;
 use litellm_domain::cost::version::PriceVersion;
-use litellm_domain::ids::{HarnessSessionId, OperationId, SandboxProfileId};
+use litellm_domain::ids::{HarnessSessionId, OperationId, RequestId, SandboxProfileId};
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::sandbox::harness::Harness;
 use litellm_domain::sandbox::profile::{SandboxPrice, price_entry_name};
@@ -738,6 +738,120 @@ async fn a_turn_settles_at_the_instant_its_operation_was_priced_not_when_it_sett
             "the settlement uses the recorded pricing instant, so no margin"
         );
         f.ledger.close().await;
+    })
+    .await;
+}
+
+fn execution_of(f: &Fixture, session: HarnessSessionId) -> ExecutionScope {
+    ExecutionScope {
+        request: RequestId::from_ulid(session.ulid()),
+        scope: f.scope.clone(),
+        profile: f.profile,
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_code_execution_reserves_its_bound_next_to_the_model_call_and_settles_the_seconds_run() {
+    bounded(async {
+        let f = fixture(
+            "sandbox_billing_execution",
+            Some(priced("0.01", "0.50")),
+            "10.00",
+        )
+        .await;
+        let id = HarnessSessionId::new(Ulid::new());
+        f.reserve(id).await;
+        let target = execution_of(&f, id);
+        let state = f.billing.reserve_execution(&target, 1, 100).await.unwrap();
+        assert_eq!(
+            f.reserved().await,
+            dec("2.50"),
+            "1.50 of the anchor and 1.00 of the execution"
+        );
+        f.billing
+            .settle_execution(&target, 100, &state, ExecutionCharge::Seconds(30))
+            .await
+            .unwrap();
+        assert_eq!(f.settled().await, dec("0.30"));
+        assert_eq!(f.reserved().await, dec("1.50"));
+        assert_eq!(
+            f.parts().await,
+            vec![(0, "dispatched".to_owned()), (1, "settled".to_owned())]
+        );
+        assert_eq!(f.basis(state.op).await.as_deref(), Some("authoritative"));
+        f.ledger.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn seconds_above_the_reservation_are_clamped_and_a_run_that_never_started_costs_nothing() {
+    bounded(async {
+        let f = fixture(
+            "sandbox_billing_execution_clamp",
+            Some(priced("0.01", "0.50")),
+            "10.00",
+        )
+        .await;
+        let id = HarnessSessionId::new(Ulid::new());
+        f.reserve(id).await;
+        let target = execution_of(&f, id);
+        let state = f.billing.reserve_execution(&target, 1, 10).await.unwrap();
+        f.billing
+            .settle_execution(&target, 10, &state, ExecutionCharge::Seconds(500))
+            .await
+            .unwrap();
+        assert_eq!(f.settled().await, dec("0.10"));
+        let unrun = f.billing.reserve_execution(&target, 2, 10).await.unwrap();
+        f.billing
+            .settle_execution(&target, 10, &unrun, ExecutionCharge::NotRun)
+            .await
+            .unwrap();
+        assert_eq!(f.settled().await, dec("0.10"));
+        f.ledger.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_execution_the_hard_budget_cannot_hold_or_a_profile_without_a_price_is_refused() {
+    bounded(async {
+        let f = fixture(
+            "sandbox_billing_execution_budget",
+            Some(priced("0.01", "0.50")),
+            "2.00",
+        )
+        .await;
+        let id = HarnessSessionId::new(Ulid::new());
+        f.reserve(id).await;
+        let refused = f
+            .billing
+            .reserve_execution(&execution_of(&f, id), 1, 100)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, SandboxBillingError::BudgetExceeded);
+        assert_eq!(f.ledger.count(Table::Operations).await, 1);
+        f.ledger.close().await;
+
+        let unpriced = fixture("sandbox_billing_execution_unpriced", None, "10.00").await;
+        let refused = unpriced
+            .billing
+            .reserve_execution(
+                &execution_of(&unpriced, HarnessSessionId::new(Ulid::new())),
+                1,
+                10,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, SandboxBillingError::Unpriced(_)),
+            "{refused:?}"
+        );
+        assert_eq!(unpriced.ledger.count(Table::Operations).await, 0);
+        unpriced.ledger.close().await;
     })
     .await;
 }

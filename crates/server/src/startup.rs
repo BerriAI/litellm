@@ -955,6 +955,7 @@ async fn start(
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
+            let code_runner = p9_wiring::code_exec_runner(cfg, &secrets.resolver).await?;
             let mut inference = inference(InferenceParts {
                 boot: &boot,
                 pools: &pools,
@@ -978,6 +979,7 @@ async fn start(
                 readiness: readiness.handle.clone(),
                 metrics: Arc::clone(&metrics),
                 harness,
+                code_runner,
                 p8: &p8,
                 request_log: request_log.clone(),
                 identity: &identity,
@@ -1307,6 +1309,7 @@ struct InferenceParts<'a> {
     readiness: ReadinessHandle,
     metrics: Arc<MetricsRegistry>,
     harness: Option<Arc<p9_wiring::PgSessionService>>,
+    code_runner: Option<Arc<litellm_infra_sandbox_client::client::SandboxClient>>,
     p8: &'a P8,
     request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
     identity: &'a Identity,
@@ -1562,6 +1565,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         readiness,
         metrics,
         harness,
+        code_runner,
         p8,
         request_log,
         identity,
@@ -1794,13 +1798,25 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         attached,
         cfg.rag.query_limits(),
     ));
+    let loaded_tokenizers = Arc::new(tokenizers(cfg)?);
+    let gateway_plugins = p9_wiring::gateway_plugins(p9_wiring::PluginParts {
+        cfg,
+        redis: &redis,
+        keys: &keys,
+        snapshot: &snapshot,
+        sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+        tokenizers: &loaded_tokenizers,
+        estimate_tokenizer: ESTIMATE_TOKENIZER,
+        billing: &billing,
+        runner: code_runner,
+    })?;
     let services = Arc::new(PipelineServices {
         auth: api,
         admission,
         router,
         cache: Arc::new(cache),
         semantic,
-        plugins: Arc::from(Vec::new()),
+        plugins: gateway_plugins.bindings(),
         guardrails: p8.guardrails(),
         attached: Arc::clone(&rag_attached) as Arc<dyn AttachedRuntime>,
         prompts: p9_wiring::prompt_expander(p9_wiring::PromptExpanderParts {
@@ -1814,7 +1830,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         }),
         providers: registry,
         snapshot: snapshot.clone(),
-        tokenizers: Arc::new(tokenizers(cfg)?),
+        tokenizers: Arc::clone(&loaded_tokenizers),
         sealer: Arc::new(sealer),
         metrics: Arc::clone(&metrics) as Arc<dyn litellm_ports::telemetry::Metrics>,
         service_metrics,
@@ -1841,6 +1857,11 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     // The embedder runs through the services the filter sits in, so it exists only now. The services
     // and the filter then hold each other for the life of the process.
     filter_embedder.set(Arc::new(UnbookedEmbedder::new(Arc::clone(&services))));
+    gateway_plugins.bind(
+        &services,
+        pools,
+        Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
+    );
     let drain = DrainState::new();
     let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(
         Arc::clone(&limiter),

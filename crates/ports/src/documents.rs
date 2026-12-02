@@ -78,6 +78,14 @@ pub trait ArchiveInspector: Send + Sync {
         path: &'a str,
         limits: ZipLimits,
     ) -> BoxFuture<'a, Result<Bytes, ZipError>>;
+
+    /// The paths of the regular files of an archive that passes [`ArchiveInspector::inspect_zip`],
+    /// in archive order. Nothing is decompressed.
+    fn list_files<'a>(
+        &'a self,
+        body: BoxStream<'a, Result<Bytes, BlobError>>,
+        limits: ZipLimits,
+    ) -> BoxFuture<'a, Result<Vec<String>, ZipError>>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

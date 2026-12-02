@@ -670,6 +670,47 @@ default_timeout = "10s"
 # pdf_worker_memory_mib = 1024
 # pdf_worker_cpu_seconds = 30
 
+[compression]
+# The `compression_interception` plugin: an over-long /v1/messages request is shortened by
+# relevance and the dropped messages are kept sealed in Redis for the model to read back.
+# Streamed requests are left alone.
+# enabled = false
+# Input tokens above which a /v1/messages request is compressed.
+# trigger_tokens = 200000
+# Tokens to keep; seven tenths of the trigger when unset.
+# target_tokens = 140000
+# How long the sealed originals are kept at most.
+# originals_ttl = "15m"
+# How many times the model may ask for dropped content within one request.
+# max_reruns = 5
+# The model group that embeds messages for relevance next to BM25 (booked as a sub call of the
+# request, origin compaction). Unset scores by BM25 only.
+# embedding_model = "text-embedding"
+# embed_timeout = "10s"
+# How long the plugin may hold one call, reruns included.
+# timeout = "10m"
+
+[code_exec]
+# Code the model writes runs in the sandbox runner of [sandbox_client], never in the gateway.
+# `skills` turns on the litellm_skills plugin (container.skills of /v1/messages and chat requests),
+# `code_interpreter` the interception of the Responses code_interpreter tool. Streamed requests
+# that use either are refused with 400. Each needs [sandbox_client] and a sandbox profile that
+# carries the price per second.
+# skills = false
+# code_interpreter = false
+# The runner's code execution backend: local, e2b or opensandbox.
+# backend = "local"
+# The sandbox profile (id) executions are priced and budgeted under.
+# profile = "01J00000000000000000000000"
+# Model rounds that may answer a call to the code tool, and the time one execution may take.
+# max_rounds = 10
+# round_timeout = "120s"
+# Whether the code may reach the network.
+# allow_network = false
+# What one execution may hand back: a file over the size, or beyond the count, is refused by name.
+# max_files = 64
+# max_file_bytes = 10485760
+
 [prompts]
 # The bounds of one prompt template render. A render that needs more instructions (1000 to
 # 10000000) or writes more bytes (1024 to 16 MiB) than these is refused.

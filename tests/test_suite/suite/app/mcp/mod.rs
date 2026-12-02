@@ -1,3 +1,4 @@
+mod agent_skill_search;
 mod authz;
 mod bridge;
 mod call;

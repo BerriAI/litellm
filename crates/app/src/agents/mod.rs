@@ -7,6 +7,7 @@ pub mod identity;
 pub mod managed_auth;
 pub mod kill_switch;
 pub mod sealer;
+pub mod search_tool;
 pub mod service;
 pub mod session;
 

@@ -187,6 +187,7 @@ impl<A: ApiAuthentication + 'static, E: LoopWire> PipelineRoundModel<A, E> {
             single_attempt: false,
             part_index: round,
             guarded: self.client.is_some(),
+            run_gateway_plugins: true,
         };
         let CallResponse { body, .. } = self
             .pipeline

@@ -1538,4 +1538,266 @@ pub(crate) fn policy_assist_without_pipeline(
     tasks: Tasks<'_>,
 ) -> Router {
     policy_assist_routes(parts, NoPipelineAssist, tasks)
+} 
+use std::time::Duration;
+
+use litellm_app::cache::retention::{RetentionDefaults, SnapshotRetention};
+use litellm_app::inference::Tokenizers;
+use litellm_app::platform::compression::{CompressionDeps, ScoreEmbedder};
+use litellm_app::platform::skills::{ServiceSkills, SkillSource};
+use litellm_app::plugins::PluginBinding;
+use litellm_app::plugins::assemble::{
+    CompressionParts, GatewayPluginParts, InterceptionParts, SkillsParts, gateway_bindings,
+};
+use litellm_app::plugins::rerun::RerunModel;
+use litellm_app::plugins::runtime::{
+    ControlsSavings, Late, PipelineRerun, ScopedCaller, ScopedEmbedder, ScopedExecutionScopes,
+};
+use litellm_app::sandbox::code_exec::{
+    CodeExecLoop, ExecutionMeter, SandboxExecutionMeter, SharedRunner,
+};
+use litellm_infra_documents::ZipInspector;
+use litellm_infra_postgres::blobs::PgBlobStore;
+use litellm_infra_postgres::skills::PgSkillRepo;
+use litellm_infra_redis::{KeySpace, RedisClient, RedisOriginals, RedisSandboxCache};
+
+const PLUGIN_STEP: &str = "gateway_plugins";
+const SKILL_EMBED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The sealer of team data keys behind a handle, for the stores that take one by value.
+struct ArcSealer(Arc<dyn ChunkSealer>);
+
+impl ChunkSealer for ArcSealer {
+    fn seal<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        aad: &'a [u8],
+        plain: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>> {
+        self.0.seal(team, aad, plain)
+    }
+
+    fn open<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        aad: &'a [u8],
+        sealed: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>> {
+        self.0.open(team, aad, sealed)
+    }
+}
+
+/// What the built-in plugins are assembled from.
+pub(crate) struct PluginParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) redis: &'a RedisClient,
+    pub(crate) keys: &'a KeySpace,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) sealer: Arc<dyn ChunkSealer>,
+    pub(crate) tokenizers: &'a Tokenizers,
+    pub(crate) estimate_tokenizer: &'static str,
+    pub(crate) billing: &'a PgBillingRepo,
+    /// The runner connection of `[sandbox_client]`, when one is configured.
+    pub(crate) runner: Option<Arc<SandboxClient>>,
+}
+
+/// The built-in plugins that are on, and the collaborators that exist only once the pipeline
+/// services do: [`GatewayPlugins::bind`] gives them those services.
+pub(crate) struct GatewayPlugins {
+    bindings: Vec<PluginBinding>,
+    rerun: Late<dyn RerunModel>,
+    embedder: Late<dyn Embedder>,
+    skills: Late<dyn SkillSource>,
+    skills_on: bool,
+}
+
+impl GatewayPlugins {
+    pub(crate) fn bindings(&self) -> Arc<[PluginBinding]> {
+        Arc::from(self.bindings.clone())
+    }
+
+    /// Gives the plugins the pipeline they ask the model through. Until it is called they refuse.
+    pub(crate) fn bind<A>(
+        &self,
+        services: &Arc<PipelineServices<A>>,
+        pools: &PgPools,
+        sealer: Arc<dyn ChunkSealer>,
+    ) where
+        A: ApiAuthentication + 'static,
+    {
+        self.rerun
+            .bind(Arc::new(PipelineRerun::new(Arc::clone(services))));
+        self.embedder
+            .bind(Arc::new(SubCallRunner::new(Arc::clone(services))));
+        if self.skills_on {
+            let service = Arc::new(SkillService::new(
+                SkillDeps {
+                    repo: PgSkillRepo::new(pools),
+                    blobs: PgBlobStore::new(pools, ArcSealer(sealer)),
+                    inspector: ZipInspector,
+                    embedder: SubCallRunner::new(Arc::clone(services)),
+                    models: PgSearchModels::new(pools),
+                    ids: UlidGen,
+                },
+                services.snapshot.clone(),
+                SKILL_EMBED_TIMEOUT,
+            ));
+            self.skills.bind(Arc::new(ServiceSkills::new(
+                service,
+                Arc::new(ZipInspector),
+                ScopedCaller,
+            )));
+        }
+    }
+}
+
+/// The plugins `[compression]` and `[code_exec]` turn on. A plugin that is off has no binding.
+pub(crate) fn gateway_plugins(parts: PluginParts<'_>) -> Result<GatewayPlugins, StartupError> {
+    let PluginParts {
+        cfg,
+        redis,
+        keys,
+        snapshot,
+        sealer,
+        tokenizers,
+        estimate_tokenizer,
+        billing,
+        runner,
+    } = parts;
+    let rerun: Late<dyn RerunModel> = Late::default();
+    let embedder: Late<dyn Embedder> = Late::default();
+    let skills: Late<dyn SkillSource> = Late::default();
+    let compression = if cfg.compression.enabled {
+        let tokenizer = tokenizers
+            .get(estimate_tokenizer)
+            .cloned()
+            .ok_or("the tokenizer that counts compression input is not available")
+            .map_err(fail(
+                PLUGIN_STEP,
+                Exit::Config,
+                "compression_tokenizer_missing",
+            ))?;
+        let config = cfg.compression.settings().map_err(fail(
+            PLUGIN_STEP,
+            Exit::Config,
+            "compression_config_invalid",
+        ))?;
+        let scoring = cfg.compression.embedding_model.clone().map(|model| {
+            Arc::new(ScopedEmbedder::new(
+                Arc::new(embedder.clone()),
+                model,
+                cfg.compression.embed_timeout,
+            )) as Arc<dyn ScoreEmbedder>
+        });
+        Some(CompressionParts {
+            deps: CompressionDeps {
+                store: Arc::new(RedisOriginals::new(redis.clone(), keys.clone())),
+                sealer: Arc::clone(&sealer),
+                retention: Arc::new(SnapshotRetention::new(
+                    snapshot.clone(),
+                    RetentionDefaults {
+                        request_log_days: cfg.retention.request_log_days,
+                        body_days: cfg.retention.body_days,
+                    },
+                )),
+                tokenizer,
+                embedder: scoring,
+                rerun: Arc::new(rerun.clone()),
+                savings: Arc::new(ControlsSavings),
+                ids: Arc::new(UlidGen),
+            },
+            config,
+            timeout: cfg.compression.timeout,
+        })
+    } else {
+        None
+    };
+    let (mut skills_parts, mut interception) = (None, None);
+    if cfg.code_exec.enabled() {
+        let runner = runner
+            .ok_or("code_exec needs the runner connection of [sandbox_client]")
+            .map_err(fail(PLUGIN_STEP, Exit::Config, "code_exec_runner_missing"))?;
+        let profile = cfg
+            .code_exec
+            .profile()
+            .map_err(fail(PLUGIN_STEP, Exit::Config, "code_exec_profile_invalid"))?
+            .ok_or("code_exec.profile is unset")
+            .map_err(fail(PLUGIN_STEP, Exit::Config, "code_exec_profile_missing"))?;
+        let settings = cfg.code_exec.settings().map_err(fail(
+            PLUGIN_STEP,
+            Exit::Config,
+            "code_exec_config_invalid",
+        ))?;
+        let meter: Arc<dyn ExecutionMeter> = Arc::new(SandboxExecutionMeter::new(
+            Arc::new(SandboxBilling::new(
+                billing.clone(),
+                Arc::new(SnapshotPrices::new(snapshot.clone())),
+                Arc::new(snapshot.clone()),
+                SystemClock,
+            )),
+            ScopedExecutionScopes::new(profile),
+        ));
+        let timeout = cfg.code_exec.plugin_timeout();
+        let make = || {
+            CodeExecLoop::new(
+                SharedRunner(Arc::clone(&runner)),
+                Arc::clone(&meter),
+                Arc::new(rerun.clone()),
+                Arc::new(UlidGen),
+                settings.clone(),
+            )
+        };
+        if cfg.code_exec.skills {
+            skills_parts = Some(SkillsParts {
+                source: Arc::new(skills.clone()),
+                code: make(),
+                timeout,
+            });
+        }
+        if cfg.code_exec.code_interpreter {
+            interception = Some(InterceptionParts {
+                code: make(),
+                cache: Arc::new(RedisSandboxCache::new(redis.clone(), keys.clone())),
+                ids: Arc::new(UlidGen),
+                timeout,
+            });
+        }
+    }
+    let bindings = gateway_bindings(GatewayPluginParts {
+        compression,
+        skills: skills_parts,
+        interception,
+    });
+    tracing::info!(
+        event = "gateway_plugins_registered",
+        plugins = ?bindings.iter().map(|b| b.plugin.id().to_owned()).collect::<Vec<_>>(),
+    );
+    Ok(GatewayPlugins {
+        bindings,
+        rerun,
+        embedder,
+        skills,
+        skills_on: cfg.code_exec.skills,
+    })
+}
+
+use litellm_app::platform::skills::{SkillDeps, SkillService};
+
+/// The runner connection code execution uses: the one of `[sandbox_client]`, built only when a
+/// plugin that runs code is on.
+pub(crate) async fn code_exec_runner(
+    cfg: &BootstrapConfig,
+    resolver: &Resolver,
+) -> Result<Option<Arc<SandboxClient>>, StartupError> {
+    if !cfg.code_exec.enabled() {
+        return Ok(None);
+    }
+    let settings = cfg
+        .sandbox_client
+        .runner()
+        .ok_or("code_exec needs the runner connection of [sandbox_client]")
+        .map_err(fail(PLUGIN_STEP, Exit::Config, "code_exec_runner_missing"))?;
+    Ok(Some(Arc::new(
+        runner_client(settings, resolver, Arc::new(NoStdioSpecs)).await?,
+    )))
 }

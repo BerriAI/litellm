@@ -196,6 +196,7 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
             single_attempt: true,
             part_index,
             guarded: false,
+            run_gateway_plugins: false,
         }
     }
 
