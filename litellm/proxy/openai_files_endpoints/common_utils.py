@@ -2079,12 +2079,17 @@ def _active_batch_cost_poller() -> object | None:
 
 @runtime_checkable
 class _UnmanagedBatchCostPoller(Protocol):
+    @property
+    def tracks_unmanaged_batch_cost(self) -> bool: ...
+
     def owns_unmanaged_batch_cost(self, job: "LiteLLM_ManagedObjectTable", /) -> bool: ...
 
 
 async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
     poller: Final = _active_batch_cost_poller()
     if prisma_client is None or not isinstance(poller, _UnmanagedBatchCostPoller):
+        return False
+    if not poller.tracks_unmanaged_batch_cost:
         return False
     try:
         batch_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(

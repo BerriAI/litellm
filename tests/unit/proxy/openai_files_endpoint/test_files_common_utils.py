@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
@@ -235,7 +235,7 @@ _GEMINI_BATCH_INPUT: Final = "gs://bucket/batches/publishers/google/models/gemin
 
 
 def _unmanaged_batch_poller_setup(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     track_unmanaged_batch_cost: bool,
     input_file_id: str,
@@ -275,7 +275,7 @@ def _unmanaged_batch_poller_setup(
     ("track_unmanaged_batch_cost", "input_file_id", "batch_processed", "status", "deployed_model", "poller_owns_it"),
     (
         (True, _GEMINI_BATCH_INPUT, False, "validating", "gemini-3.5-flash-lite", True),
-        (True, _GEMINI_BATCH_INPUT, True, "complete", "gemini-3.5-flash-lite", True),
+        (True, _GEMINI_BATCH_INPUT, True, "complete", "gemini-3.5-flash-lite", False),
         (False, _GEMINI_BATCH_INPUT, False, "validating", "gemini-3.5-flash-lite", False),
         (True, _GEMINI_BATCH_INPUT, False, "stale_expired", "gemini-3.5-flash-lite", False),
         (True, _GEMINI_BATCH_INPUT, False, "validating", "gemini-3.5-pro", False),
@@ -283,15 +283,21 @@ def _unmanaged_batch_poller_setup(
     ),
     ids=(
         "tracked_and_routable",
-        "already_settled_by_the_poller",
+        "already_retired_by_the_poller",
         "unmanaged_tracking_off",
         "given_up_by_the_poller",
         "no_deployment_for_its_model",
         "no_model_in_its_input_file",
     ),
 )
-async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_given_up_on(
-    monkeypatch, track_unmanaged_batch_cost, input_file_id, batch_processed, status, deployed_model, poller_owns_it
+async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_retired_or_given_up_on(
+    monkeypatch: pytest.MonkeyPatch,
+    track_unmanaged_batch_cost: bool,
+    input_file_id: str,
+    batch_processed: bool,
+    status: str,
+    deployed_model: str,
+    poller_owns_it: bool,
 ):
     from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
 
@@ -321,7 +327,9 @@ def _unreadable_row(table: _OneUnmanagedBatchRowTable) -> None:
     (_row_without_a_stored_batch, _unreadable_row),
     ids=("row_without_a_stored_batch", "unreadable_row"),
 )
-async def test_no_cost_poller_owns_an_unmanaged_batch_whose_row_it_cannot_read(monkeypatch, break_the_row):
+async def test_no_cost_poller_owns_an_unmanaged_batch_whose_row_it_cannot_read(
+    monkeypatch: pytest.MonkeyPatch, break_the_row: Callable[[_OneUnmanagedBatchRowTable], None]
+):
     from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
 
     prisma_client, table = _unmanaged_batch_poller_setup(
@@ -337,7 +345,24 @@ async def test_no_cost_poller_owns_an_unmanaged_batch_whose_row_it_cannot_read(m
 
 
 @pytest.mark.asyncio
-async def test_no_cost_poller_owns_an_unmanaged_batch_when_polling_is_off(monkeypatch):
+async def test_a_retrieve_reads_no_batch_row_when_unmanaged_tracking_is_off(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    prisma_client, table = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=False,
+        input_file_id=_GEMINI_BATCH_INPUT,
+        batch_processed=False,
+        deployed_model="gemini-3.5-flash-lite",
+    )
+    table.find_first = AsyncMock(side_effect=table.find_first)
+
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is False
+    table.find_first.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_cost_poller_owns_an_unmanaged_batch_when_polling_is_off(monkeypatch: pytest.MonkeyPatch):
     import litellm.constants
     from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
 

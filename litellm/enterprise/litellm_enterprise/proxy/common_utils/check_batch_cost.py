@@ -126,7 +126,7 @@ class CheckBatchCost:
         self.proxy_logging_obj: ProxyLogging = proxy_logging_obj
         self.prisma_client: PrismaClient = prisma_client
         self.llm_router: Router = llm_router
-        self._track_unmanaged_batch_cost = track_unmanaged_batch_cost
+        self.tracks_unmanaged_batch_cost: Final = track_unmanaged_batch_cost
         self._clock: Final = clock
         self._creator_attribution: Final = ManagedObjectCreatorAttribution(prisma_client, "CheckBatchCost")
         # Cached after the first poll cycle. Once we know the column is absent we skip
@@ -520,7 +520,7 @@ class CheckBatchCost:
                 return None
             return model_id, get_batch_id_from_unified_batch_id(decoded)
 
-        if not self._track_unmanaged_batch_cost:
+        if not self.tracks_unmanaged_batch_cost:
             verbose_proxy_logger.info(
                 f"Skipping job {unified_object_id} because it is not a valid unified object id"
             )
@@ -548,13 +548,13 @@ class CheckBatchCost:
         return deployment_id, unified_object_id
 
     def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
-        if not self._track_unmanaged_batch_cost or job.status in UNPOLLED_BATCH_STATUSES:
+        if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
             return False
         unmanaged_model: Final = self._unmanaged_batch_model(job)
         return unmanaged_model is not None and self._unmanaged_batch_deployment_id(job, unmanaged_model) is not None
 
     def _never_costs_unmanaged_batch(self, job: "ManagedObjectRow") -> bool:
-        return not self._track_unmanaged_batch_cost or self._unmanaged_batch_model(job) is None
+        return not self.tracks_unmanaged_batch_cost or self._unmanaged_batch_model(job) is None
 
     @classmethod
     def _unmanaged_batch_model(cls, job: "ManagedObjectRow") -> _UnmanagedBatchModel | None:
