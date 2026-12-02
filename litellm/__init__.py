@@ -732,6 +732,7 @@ gigachat_models: Set = set()
 llamagate_models: Set = set()
 coralbricks_models: Set[str] = set()
 perplexity_orchestrator_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 reducto_models: Set = set()
 bedrock_mantle_models: Set = set()
 
@@ -1048,6 +1049,8 @@ def _populate_provider_model_sets(model_cost_map: Mapping[str, Mapping[str, obje
             coralbricks_models.add(key)
         elif value.get("litellm_provider") == "perplexity_orchestrator":
             perplexity_orchestrator_models.add(key)
+        elif value.get("litellm_provider") == "lyceum":
+            lyceum_models.add(key)
         elif value.get("litellm_provider") == "reducto":
             reducto_models.add(key)
         elif value.get("litellm_provider") == "bedrock_mantle":
@@ -1187,6 +1190,7 @@ model_list = list(
     | bedrock_mantle_models
     | coralbricks_models
     | perplexity_orchestrator_models
+    | lyceum_models
     | set(clarifai_models)
 )
 
@@ -1311,6 +1315,7 @@ def _build_models_by_provider() -> dict:
         "llamagate": llamagate_models,
         "coralbricks": coralbricks_models,
         "perplexity_orchestrator": perplexity_orchestrator_models,
+        "lyceum": lyceum_models,
         "reducto": reducto_models,
         "bedrock_mantle": bedrock_mantle_models,
     }
