@@ -918,14 +918,28 @@ async def update_project(
             )
 
         # Prepare update data
-        await validate_scalar_budget_attachment(prisma_client, data.budget_id)
+        reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_project.budget_id else None
+        if reassigned_budget_id is not None:
+            if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": "Only proxy admins can assign a different budget_id to a project"},
+                )
+            if await validate_scalar_budget_attachment(prisma_client, reassigned_budget_id) is None:
+                raise ProxyException(
+                    message=f"Budget not found, budget_id={reassigned_budget_id}",
+                    type="bad_request",
+                    code=400,
+                    param="budget_id",
+                )
+        target_budget_id: Final = reassigned_budget_id or existing_project.budget_id
         update_data = _jsonified(prisma_client, merged_request.model_dump(exclude_none=True, exclude={"project_id"}))
         update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
 
         # Handle budget updates
         budget_fields = LiteLLM_BudgetTable.model_fields.keys()
         budget_updates = {
-            **{k: v for k, v in update_data.items() if k in budget_fields},
+            **{k: v for k, v in update_data.items() if k in budget_fields and k != "budget_id"},
             **({"max_budget": None} if "max_budget" in data.model_fields_set and data.max_budget is None else {}),
         }
 
@@ -961,10 +975,9 @@ async def update_project(
                         param="team_id",
                     )
 
-        if budget_updates and existing_project.budget_id:
-            # Update existing budget
+        if budget_updates and target_budget_id:
             await _budget_table(prisma_client).update(
-                where={"budget_id": existing_project.budget_id},
+                where={"budget_id": target_budget_id},
                 data={
                     **budget_updates,
                     "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
