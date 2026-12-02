@@ -271,3 +271,41 @@ async fn startup_logs_the_effective_public_catalog_limit() {
     assert_eq!(fields["rate_limit_window_secs"], 90, "{line}");
     assert_eq!(fields["tracked_addresses"], 5, "{line}");
 }
+
+/// The configured address limit reaches the running binary: with two requests allowed per window
+/// the third catalog request from the same address is refused with `429` and `Retry-After`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn public_catalog_rate_limit_from_the_config_file_refuses_the_third_request() {
+    let fx = Fixture::new("server_public_catalog_limit");
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "public_catalog.rate_limit_per_window",
+        2.into(),
+    );
+    set(&mut config, "public_catalog.rate_limit_window", "1h".into());
+    let server = fx.spawn("server_public_catalog_limit", &config, &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    // Switch the hub on in the database the server reads; the two requests below are the whole
+    // budget of the window.
+    let pool = fx.db.pool().await.unwrap();
+    sqlx::query!(
+        "INSERT INTO settings (namespace, value)
+         VALUES ('hub', '{\"public_catalog\": true, \"introduction\": null, \"useful_links\": []}'::jsonb)"
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for n in 1..=2 {
+        let (status, _, body) = server.get_with_head("/public/model_hub").await.unwrap();
+        assert_eq!(status, 200, "request {n}: {body}");
+    }
+    let (status, head, body) = server.get_with_head("/public/model_hub").await.unwrap();
+    assert_eq!(status, 429, "{body}");
+    let head = head.to_lowercase();
+    assert!(head.contains("retry-after: 3600"), "{head}");
+    // The window is the address's, shared by the other catalog routes.
+    let (status, _, _) = server.get_with_head("/public/agent_hub").await.unwrap();
+    assert_eq!(status, 429);
+}

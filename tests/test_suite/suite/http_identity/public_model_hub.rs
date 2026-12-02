@@ -12,6 +12,7 @@ use litellm_app::admin::model_hub::PublicModelHub;
 use litellm_infra_postgres::admin_models::{PgPublicAgents, PgPublicModelGroups};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::settings::PgSettingsRepo;
+use litellm_ports::admin::ModelInfo;
 use serde_json::{Value, json};
 use ulid::Ulid;
 use uuid::Uuid;
@@ -22,12 +23,39 @@ use super::{Req, body_json, edge, header};
 const ENDPOINT_SECRET: &str = "https://upstream.internal.example/secret-path";
 const PROBE_DETAIL: &str = "probe-detail-that-must-not-leak";
 
+/// The catalog the hub is asked about the models of a group. It knows prices too, which no reply may show.
+fn fake_catalog(
+    owner: Option<litellm_domain::ids::OrgId>,
+    provider: &str,
+    model: &str,
+) -> Option<ModelInfo> {
+    assert!(
+        owner.is_none(),
+        "the public catalog asks only for global deployments"
+    );
+    let info = |mode: &str, supports: &[&str]| ModelInfo {
+        mode: Some(mode.to_owned()),
+        input_cost_per_token: Some("0.0001234".to_owned()),
+        output_cost_per_token: Some("0.0005678".to_owned()),
+        max_input_tokens: Some(128_000),
+        max_output_tokens: Some(4096),
+        supports: supports.iter().map(|s| (*s).to_owned()).collect(),
+        deprecation_date: None,
+    };
+    match (provider, model) {
+        ("openai", "chat-model") => Some(info("chat", &["function_calling", "supports_vision"])),
+        ("azure", "embed-model") => Some(info("embedding", &[])),
+        _ => None,
+    }
+}
+
 fn hub(rig: &AdminRig, requests: u32) -> Router {
     litellm_api_http::model_hub::router(
         Arc::new(PublicModelHub::new(
             PgPublicModelGroups::new(&rig.base.pools),
             PgPublicAgents::new(&rig.base.pools),
             PgSettingsRepo::new(&rig.base.pools),
+            Arc::new(fake_catalog),
             url::Url::parse("https://gateway.example.test/").unwrap(),
         )),
         Arc::new(IpLimiter::new(
@@ -193,7 +221,16 @@ async fn catalog_lists_only_global_public_groups_with_provider_and_status() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["health", "model_group", "providers"]);
+    assert_eq!(
+        keys,
+        ["features", "health", "model_group", "modes", "providers"]
+    );
+    assert_eq!(
+        items[0]["modes"],
+        json!([]),
+        "a model without a catalog entry adds nothing"
+    );
+    assert_eq!(items[0]["features"], json!([]));
 }
 
 #[tokio::test]
@@ -354,7 +391,7 @@ async fn v1_refuses_unknown_repeated_and_malformed_parameters_with_problem_docum
             .any(|n| n == "sort")
     );
     // A facet the catalog does not have looks like a missing route.
-    let (status, _, _) = v1(&app, "/public/v1/model_hub/modes").await;
+    let (status, _, _) = v1(&app, "/public/v1/model_hub/prices").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -488,4 +525,115 @@ async fn v1_and_agent_routes_share_the_configured_address_limit() {
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
         assert!(header(&resp, "retry-after").is_some());
     }
+}
+
+async fn serving(rig: &AdminRig, group: Uuid, provider: &str, model: &str, state: &str) {
+    sqlx::query!(
+        "INSERT INTO deployments (id, model_group_id, provider, endpoint, upstream_model, admin_state)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        to_uuid(Ulid::new()),
+        group,
+        provider,
+        json!({"base_url": ENDPOINT_SECRET}),
+        model,
+        state
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn modes_and_features_are_the_union_of_the_catalog_entries_of_the_groups_models() {
+    let rig = AdminRig::new("public_hub_modes_features").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    set_catalog(&rig, &admin, true, None).await;
+    // `mixed` serves a chat model and an embedding model; `chat` only the chat one; `plain` a
+    // model the catalog does not know; `dormant` a disabled deployment of a known model.
+    let mixed = group(&rig, "mixed", None, true).await;
+    serving(&rig, mixed, "openai", "chat-model", "enabled").await;
+    serving(&rig, mixed, "azure", "embed-model", "enabled").await;
+    let chat = group(&rig, "chat", None, true).await;
+    serving(&rig, chat, "openai", "chat-model", "enabled").await;
+    let plain = group(&rig, "plain", None, true).await;
+    serving(&rig, plain, "openai", "no-such-model", "enabled").await;
+    let dormant = group(&rig, "dormant", None, true).await;
+    serving(&rig, dormant, "openai", "chat-model", "disabled").await;
+    let app = hub(&rig, 1000);
+    let (status, all, _) = v1(&app, "/public/v1/model_hub").await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let by_name = |name: &str| {
+        all["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["model_group"] == name)
+            .unwrap_or_else(|| panic!("{name} is listed: {all}"))
+            .clone()
+    };
+    assert_eq!(by_name("mixed")["modes"], json!(["chat", "embedding"]));
+    assert_eq!(
+        by_name("mixed")["features"],
+        json!(["function_calling", "vision"])
+    );
+    assert_eq!(by_name("chat")["modes"], json!(["chat"]));
+    assert_eq!(by_name("plain")["modes"], json!([]));
+    assert_eq!(
+        by_name("dormant")["modes"],
+        json!([]),
+        "a disabled deployment adds nothing"
+    );
+    // Neither a price, a token limit, an endpoint nor an upstream model name is in the reply.
+    let text = all.to_string();
+    for secret in [
+        "0.0001234",
+        "0.0005678",
+        "128000",
+        ENDPOINT_SECRET,
+        "chat-model",
+        "embed-model",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    // Facets.
+    let (_, modes, _) = v1(&app, "/public/v1/model_hub/modes").await;
+    assert_eq!(modes["data"], json!(["chat", "embedding"]));
+    let (_, features, _) = v1(&app, "/public/v1/model_hub/features").await;
+    assert_eq!(features["data"], json!(["function_calling", "vision"]));
+    let (_, embedding_providers, _) = v1(
+        &app,
+        "/public/v1/model_hub/providers?filter%5Bmode%5D=embedding",
+    )
+    .await;
+    assert_eq!(embedding_providers["data"], json!(["azure", "openai"]));
+    // Filters: mode (one value and a list) and features (any of the named).
+    let (_, embedding, _) = v1(&app, "/public/v1/model_hub?filter%5Bmode%5D=embedding").await;
+    assert_eq!(names(&embedding), ["mixed"]);
+    let (_, chat_modes, _) = v1(
+        &app,
+        "/public/v1/model_hub?filter%5Bmode%5D%5Bin%5D=chat,rerank",
+    )
+    .await;
+    assert_eq!(names(&chat_modes), ["chat", "mixed"]);
+    let (_, vision, _) = v1(
+        &app,
+        "/public/v1/model_hub?filter%5Bfeatures%5D%5Bin%5D=vision,audio",
+    )
+    .await;
+    assert_eq!(names(&vision), ["chat", "mixed"]);
+    let (_, none, _) = v1(
+        &app,
+        "/public/v1/model_hub?filter%5Bfeatures%5D%5Bin%5D=audio",
+    )
+    .await;
+    assert!(names(&none).is_empty());
+    // Sorting by mode and by features: the lists compare element by element, empty first.
+    let (_, by_mode, _) = v1(&app, "/public/v1/model_hub?sort=-mode,model_group").await;
+    assert_eq!(names(&by_mode), ["mixed", "chat", "dormant", "plain"]);
+    let (_, by_features, _) = v1(&app, "/public/v1/model_hub?sort=features").await;
+    assert_eq!(names(&by_features), ["dormant", "plain", "chat", "mixed"]);
+    // `features` takes only the list form, as the legacy hub did.
+    let (status, body, _) = v1(&app, "/public/v1/model_hub?filter%5Bfeatures%5D=vision").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }

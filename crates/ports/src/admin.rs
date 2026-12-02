@@ -370,6 +370,9 @@ pub struct PublicGroupHealth {
 pub struct PublicModelGroup {
     pub name: String,
     pub providers: Vec<String>,
+    /// `(provider, upstream model)` of the enabled deployments, distinct: what the catalog is asked
+    /// about to derive a group's modes and features. Never part of a reply.
+    pub upstream: Vec<(String, String)>,
     pub health: Option<PublicGroupHealth>,
 }
 
