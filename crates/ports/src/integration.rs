@@ -789,3 +789,13 @@ pub trait ExportRowSource: Send + Sync {
         orgs: Option<&'a BTreeSet<OrgId>>,
     ) -> BoxFuture<'a, Result<Vec<ExportRow>, ExportStoreError>>;
 }
+
+/// Records the end of a request whose attempts all failed upstream, after the request is over.
+/// Best effort like every usage record: a write that fails is reported to the caller, which logs
+/// it and goes on, since the request itself already has its outcome.
+pub trait RequestEndWriter: Send + Sync {
+    fn write<'a>(
+        &'a self,
+        end: &'a litellm_domain::usage::event::RequestEnd,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+}

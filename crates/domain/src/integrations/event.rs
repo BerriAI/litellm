@@ -25,6 +25,9 @@ pub enum EventKind {
     License,
     Identity,
     Mcp,
+    /// The end of a request whose attempts all failed upstream (design §8.19.4): no usage, only
+    /// what a trace needs to close the request's root span.
+    RequestEnd,
 }
 
 persisted_names!(EventKind, as_str, {
@@ -43,10 +46,11 @@ persisted_names!(EventKind, as_str, {
     License => "license",
     Identity => "identity",
     Mcp => "mcp",
+    RequestEnd => "request_end",
 });
 
 impl EventKind {
-    pub const ALL: [EventKind; 15] = [
+    pub const ALL: [EventKind; 16] = [
         EventKind::Usage,
         EventKind::UsageFailed,
         EventKind::BudgetAlert,
@@ -62,6 +66,7 @@ impl EventKind {
         EventKind::License,
         EventKind::Identity,
         EventKind::Mcp,
+        EventKind::RequestEnd,
     ];
 }
 

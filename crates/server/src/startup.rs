@@ -1562,6 +1562,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         sealer: Arc::new(sealer),
         metrics: Arc::clone(&metrics) as Arc<dyn litellm_ports::telemetry::Metrics>,
         service_metrics,
+        request_end: Arc::new(litellm_infra_postgres::integrations::PgRequestEndWriter::new(pools)),
         clock: Arc::clone(&clock),
         ids,
         rng,
