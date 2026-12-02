@@ -2400,6 +2400,13 @@ async def refresh_user_oauth_token(
     return await get_user_oauth_credential(prisma_client, user_id, server_id, use_writer=True)
 
 
+async def credential_satisfies_binding(user_id: str, server: "MCPServer", cred: OAuthCredentialPayload) -> bool:
+    binding: Final = server.oauth_identity_binding
+    if binding is None or binding.mode != "enforce":
+        return True
+    return await credential_binding_matches(binding, user_id, server.server_id, cred)
+
+
 async def resolve_valid_user_oauth_token(
     user_id: str,
     server: "MCPServer",
@@ -2422,10 +2429,8 @@ async def resolve_valid_user_oauth_token(
     grant: Final = oauth_grant_state(cred)
     if cred is None or grant == "absent":
         return None
-    binding: Final = server.oauth_identity_binding
-    if binding is not None and binding.mode == "enforce":
-        if not await credential_binding_matches(binding, user_id, server.server_id, cred):
-            return None
+    if not await credential_satisfies_binding(user_id, server, cred):
+        return None
     if grant == "valid":
         return cred
     if prisma_client is None:

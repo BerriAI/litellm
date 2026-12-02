@@ -218,6 +218,7 @@ if MCP_AVAILABLE:
         approve_mcp_server,
         create_draft_mcp_server,
         create_mcp_server_if_identifier_free,
+        credential_satisfies_binding,
         delete_mcp_server,
         delete_user_credential,
         delete_user_env_vars,
@@ -2842,6 +2843,7 @@ if MCP_AVAILABLE:
         response_model=MCPOAuthUserCredentialStatus,
     )
     @management_endpoint_wrapper
+    @public_catalog_operation
     async def get_mcp_oauth_user_credential_status(
         server_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -2855,7 +2857,8 @@ if MCP_AVAILABLE:
                 detail={"error": "User ID not found in token"},
             )
         cred: Final = await get_user_oauth_credential(prisma_client, user_id, server_id)
-        if cred is None:
+        server: Final = global_mcp_server_manager.get_registry().get(server_id)
+        if cred is None or (server is not None and not await credential_satisfies_binding(user_id, server, cred)):
             return MCPOAuthUserCredentialStatus(server_id=server_id, has_credential=False, is_expired=False)
         expires_at: Final[str | None] = cred.get("expires_at")
         is_expired = False

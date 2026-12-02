@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     from litellm.proxy._types import LiteLLM_JWTAuth, UserAPIKeyAuth
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+    from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer
 
 
 class _BridgeRegistrationPayload(TypedDict, total=False):
@@ -80,7 +80,7 @@ async def test_vendor_credential_state_agrees_with_egress_token_resolution(monke
     monkeypatch.setattr(mcp_db, "get_user_oauth_credential", read)
     monkeypatch.setattr(mcp_db, "refresh_user_oauth_token", refresh)
 
-    connect = await discoverable_endpoints._vendor_credential_state("user-1", "server-1")
+    connect = await discoverable_endpoints._vendor_credential_state("user-1", _connect_server("server-1"))
     read.assert_awaited_once_with(prisma, "user-1", "server-1")
     refresh.assert_not_awaited()
     egress = await mcp_db.resolve_valid_user_oauth_token(
@@ -89,6 +89,74 @@ async def test_vendor_credential_state_agrees_with_egress_token_resolution(monke
 
     assert (egress is not None) is egress_has_token
     assert connect == ("present" if egress_has_token else "absent")
+
+
+def _connect_server(server_id: str, binding: "MCPOAuthIdentityBinding | None" = None) -> "MCPServer":
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    return MCPServer.model_validate(
+        {
+            "server_id": server_id,
+            "name": server_id,
+            "url": "https://mcp.example.com/mcp",
+            "transport": "http",
+            "auth_type": "oauth2",
+            "oauth2_flow": "authorization_code",
+            "authorization_url": "https://idp.example.com/authorize",
+            "token_url": "https://idp.example.com/token",
+            "oauth_identity_binding": binding.model_dump() if binding is not None else None,
+        }
+    )
+
+
+def _identity_binding(mode: str, principal_claim: str = "sub") -> "MCPOAuthIdentityBinding":
+    from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding
+
+    return MCPOAuthIdentityBinding(
+        mode=mode,
+        issuer="https://idp.example.com",
+        audiences=["litellm"],
+        principal_claim=principal_claim,
+        caller_field="user_id",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current_mode", "proof_from", "connected"),
+    [
+        ("enforce", "current", True),
+        ("enforce", None, False),
+        ("enforce", "previous", False),
+        ("audit", None, True),
+        ("audit", "previous", True),
+        ("disabled", None, True),
+    ],
+)
+async def test_connect_readiness_agrees_with_egress_under_the_current_identity_binding(
+    credentials_prisma: SimpleNamespace, current_mode: str, proof_from: str | None, connected: bool
+) -> None:
+    from litellm.proxy.mcp_server import db
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+    from litellm.proxy.mcp_server.oauth_identity_binding import current_binding_proof
+
+    current: Final = _identity_binding(current_mode)
+    proof_binding: Final = {"current": current, "previous": _identity_binding("enforce", "email")}.get(proof_from or "")
+    proof: Final = (
+        await current_binding_proof(proof_binding, "owner", "server") if proof_binding is not None else None
+    )
+    await db.store_user_oauth_credential(
+        credentials_prisma, "owner", "server", "vendor-token", expires_in=3600, identity_binding_proof=proof
+    )
+    server: Final = _connect_server("server", current)
+
+    connect: Final = await endpoints._vendor_credential_state("owner", server)
+    egress: Final = await db.resolve_valid_user_oauth_token(
+        "owner", server, await db.get_user_oauth_credential(credentials_prisma, "owner", "server")
+    )
+
+    assert connect == ("present" if connected else "absent")
+    assert (egress is not None) is connected
 
 
 # Fixture to mock IP address check for all MCP tests
@@ -13191,6 +13259,7 @@ def _oauth_identity_jwt(
 @pytest.mark.parametrize("server_allowed", [False, True])
 @pytest.mark.parametrize("admin", [False, True])
 @pytest.mark.parametrize("owner_state", ["active", "missing", "inactive", "database_error"])
+@pytest.mark.parametrize("write_fails", [False, True])
 async def test_oauth_exchange_stores_token_for_validated_jwt_user(
     jwt_oauth_identity: tuple[_JwtOAuthConfig, "RSAPrivateKey"],
     header: str,
@@ -13198,6 +13267,7 @@ async def test_oauth_exchange_stores_token_for_validated_jwt_user(
     server_allowed: bool,
     admin: bool,
     owner_state: str,
+    write_fails: bool,
     monkeypatch: pytest.MonkeyPatch,
     rust_auth_stores: RustAuthStores,
 ) -> None:
@@ -13254,7 +13324,7 @@ async def test_oauth_exchange_stores_token_for_validated_jwt_user(
         )
     table: Final = database.db.litellm_mcpusercredentials
     table.find_unique = AsyncMock(return_value=None)
-    table.upsert = AsyncMock()
+    table.upsert = AsyncMock(side_effect=RuntimeError("write failed") if write_fails else None)
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setenv("LITELLM_SALT_KEY", "oauth-jwt-test-encryption-key")
     clients: Final = LLMClientCache()
@@ -13275,8 +13345,10 @@ async def test_oauth_exchange_stores_token_for_validated_jwt_user(
             code_verifier=None,
         )
     assert response.status_code == 200
-    assert json.loads(response.body)["access_token"] == "upstream-token"
+    body: Final = json.loads(response.body)
+    assert body["access_token"] == "upstream-token"
     users.create.assert_not_awaited()
+    assert body.get("litellm_credential_stored") is (True if table.upsert.await_count and not write_fails else None)
     if (
         not server_allowed
         or not policy_allowed
@@ -15526,7 +15598,7 @@ async def test_connect_is_present_for_a_usable_grant_whatever_scopes_the_provide
     from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
 
     await db.store_user_oauth_credential(credentials_prisma, "owner", "server", "vendor-token", scopes=reply_scopes)
-    assert await endpoints._vendor_credential_state("owner", "server") == "present"
+    assert await endpoints._vendor_credential_state("owner", _connect_server("server")) == "present"
 
 
 @pytest.mark.asyncio
@@ -15540,11 +15612,11 @@ async def test_connect_is_absent_while_a_refused_scope_waits_until_the_grant_is_
     for user_id, server_id in (("owner", "server"), ("other", "server"), ("owner", "other-server")):
         await db.store_user_oauth_credential(credentials_prisma, user_id, server_id, "vendor-token", scopes=["repo"])
     await db.record_oauth_scope_refusal(credentials_prisma, "owner", "server", refused_scope)
-    assert await endpoints._vendor_credential_state("owner", "server") == "absent"
-    assert await endpoints._vendor_credential_state("other", "server") == "present"
-    assert await endpoints._vendor_credential_state("owner", "other-server") == "present"
+    assert await endpoints._vendor_credential_state("owner", _connect_server("server")) == "absent"
+    assert await endpoints._vendor_credential_state("other", _connect_server("server")) == "present"
+    assert await endpoints._vendor_credential_state("owner", _connect_server("other-server")) == "present"
     await db.store_user_oauth_credential(credentials_prisma, "owner", "server", "new-token", scopes=["repo"])
-    assert await endpoints._vendor_credential_state("owner", "server") == "present"
+    assert await endpoints._vendor_credential_state("owner", _connect_server("server")) == "present"
 
 
 @pytest.mark.parametrize(

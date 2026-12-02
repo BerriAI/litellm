@@ -10520,6 +10520,54 @@ class TestMCPServerResolutionCharacterization:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mode", "proof_matches", "has_credential"),
+        [("enforce", True, True), ("enforce", False, False), ("audit", False, True)],
+    )
+    async def test_oauth_credential_status_reports_a_stale_identity_proof_as_disconnected(
+        self, mode: Literal["audit", "enforce"], proof_matches: bool, has_credential: bool
+    ) -> None:
+        from litellm.proxy.mcp_server.oauth_identity_binding import current_binding_proof
+
+        server_id: Final = "bound_oauth_status"
+        binding: Final = MCPOAuthIdentityBinding(
+            mode=mode, issuer="https://idp.example.com", audiences=["litellm"], principal_claim="sub", caller_field="user_id"
+        )
+        server: Final = MCPServer(
+            server_id=server_id,
+            name=server_id,
+            url="https://mcp.example.com/mcp",
+            transport="http",
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+            authorization_url="https://idp.example.com/authorize",
+            token_url="https://idp.example.com/token",
+            oauth_identity_binding=binding,
+        )
+        auth: Final = UserAPIKeyAuth(user_id="status_owner", user_role=LitellmUserRoles.INTERNAL_USER)
+        proof: Final = await current_binding_proof(binding, auth.user_id or "", server_id) if proof_matches else None
+        stored: Final = {
+            "type": "oauth2",
+            "access_token": "vendor-token",
+            "expires_at": (datetime.now() + timedelta(hours=1)).isoformat(),
+            "identity_binding_proof": proof,
+        }
+        manager: Final = MagicMock()
+        manager.get_registry.return_value = {server_id: server}
+
+        with (
+            patch.object(mgmt_endpoints, "get_prisma_client_or_throw", return_value=MagicMock()),
+            patch.object(mgmt_endpoints, "global_mcp_server_manager", manager),
+            patch.object(mgmt_endpoints, "get_user_oauth_credential", AsyncMock(return_value=stored)),
+            patch("litellm.proxy.proxy_server.prisma_client", None),
+        ):
+            result: Final = await mgmt_endpoints.get_mcp_oauth_user_credential_status(
+                server_id=server_id, user_api_key_dict=auth
+            )
+
+        assert result.has_credential is has_credential
+
+    @pytest.mark.asyncio
     async def test_oauth_credential_status_does_not_resolve_server_access(self) -> None:
         server_id: Final = "lit3974_missing_oauth_status"
         prisma, manager, auth = await self._resolution_case("missing", "denied", server_id)
