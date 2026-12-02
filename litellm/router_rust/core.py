@@ -93,7 +93,7 @@ from litellm.router_api import (
     RoutingContext,
     RoutingObservers,
 )
-from litellm.router_attempt import request_from_call
+from litellm.router_attempt import for_requested_model, request_from_call
 from litellm.router_config import RouterConfig, RouterDynamicConfig, detached
 from litellm.router_python_host import PythonHost
 from litellm.router_rust.invoke.cache_controls import (
@@ -3470,7 +3470,7 @@ class RustCore(
                 else specific_deployment,
             )
             chosen: Final[object] = await answer if inspect.isawaitable(answer) else answer
-            return _custom_pick(chosen)
+            return _custom_pick(chosen, str(step.get("model")))
         custom: Final = None if pass_through else self._custom_strategy
         if custom is not None:
             picked: Final[object] = await custom.async_get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
@@ -3482,7 +3482,7 @@ class RustCore(
                 else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
                 request_kwargs=request,  # pyright: ignore[reportArgumentType]  # the request kwargs, as given
             )
-            return _custom_pick(picked)
+            return _custom_pick(picked, str(step.get("model")))
         if not isinstance(request, dict):
             return None
         depth: Final = step.get("fallback_depth")
@@ -3553,7 +3553,7 @@ class RustCore(
             else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
             request_kwargs=request,  # pyright: ignore[reportArgumentType]  # same
         )
-        return _custom_pick(picked)
+        return _custom_pick(picked, str(step.get("model")))
 
     # -- select steps ----------------------------------------------------------------------------
 
@@ -4555,12 +4555,13 @@ def _validate_deployment_guardrails(deployment: Mapping[str, object]) -> None:
         reject_unregistered_deployment_guardrails(guardrails)
 
 
-def _custom_pick(picked: object) -> Mapping[str, object]:
-    """A custom strategy's answer as the deployment document the Rust core serves."""
+def _custom_pick(picked: object, requested: str) -> Mapping[str, object]:
+    """A custom strategy's answer as the deployment document the Rust core serves as is, a wildcard
+    deployment's model filled in from ``requested`` as the core fills the deployments it routes."""
     document: Final = as_str_mapping(picked)
     if document is None:
         raise TypeError(f"the custom routing strategy returned {type(picked).__name__}, not a deployment")
-    return _document(document)
+    return _document(for_requested_model(document, requested))
 
 
 def _with_target_order(kwargs: Mapping[str, object], order: object) -> Mapping[str, object]:
