@@ -314,6 +314,12 @@ impl MarketplaceRepo for PgClaudeCodePluginRepo {
                   AND (p.enabled
                        OR EXISTS (SELECT 1 FROM grants g
                                    WHERE g.claude_code_plugin_id = p.id
+                                     AND (g.org_id = $1 OR g.team_id = $2 OR g.project_id = $3))
+                       OR EXISTS (SELECT 1 FROM grants g
+                                    JOIN access_groups ag ON ag.id = g.access_group_id
+                                    JOIN access_group_members m ON m.access_group_id = ag.id
+                                   WHERE m.claude_code_plugin_id = p.id
+                                     AND (ag.owner_org IS NULL OR ag.owner_org = $1)
                                      AND (g.org_id = $1 OR g.team_id = $2 OR g.project_id = $3)))
                 ORDER BY p.name, p.id"#,
             to_uuid(reader.org.ulid()),

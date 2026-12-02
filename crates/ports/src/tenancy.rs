@@ -1109,12 +1109,13 @@ pub struct AccessGroupRow {
     pub version: u64,
 }
 
-/// One member of an access group; exactly one of the three ids is set.
+/// One member of an access group; exactly one of the four ids is set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessGroupMember {
     pub model_group: Option<ModelGroupId>,
     pub mcp_server: Option<litellm_domain::ids::McpServerId>,
     pub agent: Option<litellm_domain::ids::AgentId>,
+    pub claude_code_plugin: Option<litellm_domain::ids::ClaudeCodePluginId>,
 }
 
 /// The members an access group write replaces: a kind that is `None` is left as it is.
@@ -1122,6 +1123,7 @@ pub struct AccessGroupMember {
 pub struct MemberSet {
     pub model_groups: Option<Vec<ModelGroupId>>,
     pub mcp_servers: Option<Vec<litellm_domain::ids::McpServerId>>,
+    pub claude_code_plugins: Option<Vec<litellm_domain::ids::ClaudeCodePluginId>>,
 }
 
 /// Grants (reads) and access groups with their members.
@@ -1206,4 +1208,16 @@ pub trait GrantAdminRepo: Send + Sync {
         &self,
         ids: &[ModelGroupId],
     ) -> impl Future<Output = Result<Vec<(ModelGroupId, Option<OrgId>)>, TenancyError>> + Send;
+
+    /// The owner of each live Claude Code plugin in `ids` (`None` = global); a plugin that is
+    /// missing or deleted is absent from the answer.
+    fn claude_code_plugin_owners(
+        &self,
+        ids: &[litellm_domain::ids::ClaudeCodePluginId],
+    ) -> impl Future<
+        Output = Result<
+            Vec<(litellm_domain::ids::ClaudeCodePluginId, Option<OrgId>)>,
+            TenancyError,
+        >,
+    > + Send;
 }
