@@ -91,8 +91,6 @@ pub struct DeploymentLimits {
 pub struct Lookups {
     pub candidates: Vec<String>,
     pub groups: BTreeMap<String, Option<String>>,
-    /// The candidates that name a deployment by its id instead of naming its model group.
-    pub deployment_ids: BTreeSet<String>,
     pub deployment_limits: BTreeMap<String, DeploymentLimits>,
     pub borrows: bool,
     pub borrows_key: bool,
@@ -137,6 +135,23 @@ pub struct Built {
 
 fn text(value: &Value) -> String {
     python_text(value).unwrap_or_else(|| value.to_string())
+}
+
+fn limit_in(limits: &Value, model: &RateLimitedModel) -> Result<Value, BuildError> {
+    let limits = match limits {
+        Value::Null => return Ok(Value::Null),
+        Value::Object(limits) => limits,
+        other => {
+            return Err(BuildError::Python {
+                exception: "AttributeError".to_owned(),
+                message: format!("'{}' object has no attribute 'get'", value_type_name(other)),
+            });
+        }
+    };
+    Ok(match limits.get(&model.requested) {
+        Some(found) if !found.is_null() => found.clone(),
+        _ => limits.get(&model.group).cloned().unwrap_or(Value::Null),
+    })
 }
 
 fn descriptor(key: &str, value: Value, requests: Value, tokens: Value, window_size: i64) -> Value {
@@ -247,36 +262,6 @@ pub fn coalesce(descriptors: Vec<Value>) -> Result<Vec<Value>, BuildError> {
 }
 
 impl Lookups {
-    /// The limit `limits` holds for `model`: the one keyed by the requested name, else the one
-    /// keyed by its group. A deployment called by its id takes the lower of the two, so the id
-    /// never raises the limit its model group is held to.
-    fn limit_in(&self, limits: &Value, model: &RateLimitedModel) -> Result<Value, BuildError> {
-        let limits = match limits {
-            Value::Null => return Ok(Value::Null),
-            Value::Object(limits) => limits,
-            other => {
-                return Err(BuildError::Python {
-                    exception: "AttributeError".to_owned(),
-                    message: format!("'{}' object has no attribute 'get'", value_type_name(other)),
-                });
-            }
-        };
-        let requested = limits
-            .get(&model.requested)
-            .filter(|found| !found.is_null());
-        let group = limits.get(&model.group).filter(|found| !found.is_null());
-        Ok(match (requested, group) {
-            (Some(requested), Some(group))
-                if self.deployment_ids.contains(&model.requested)
-                    && compare(group, requested) == Some(Ordering::Less) =>
-            {
-                group.clone()
-            }
-            (Some(requested), _) => requested.clone(),
-            (None, group) => group.cloned().unwrap_or(Value::Null),
-        })
-    }
-
     pub fn rate_limited_model(&self, requested: Option<&str>) -> Option<RateLimitedModel> {
         let requested = requested.filter(|requested| !requested.is_empty())?;
         let group = self
@@ -352,8 +337,8 @@ impl Request<'_> {
         team: &Value,
         own: Value,
     ) -> Result<Value, BuildError> {
-        let team_limit = self.lookups.limit_in(team, model)?;
-        if team_limit.is_null() || !self.lookups.limit_in(&own, model)?.is_null() {
+        let team_limit = limit_in(team, model)?;
+        if team_limit.is_null() || !limit_in(&own, model)?.is_null() {
             return Ok(Value::Null);
         }
         Ok(team_limit)
@@ -393,8 +378,8 @@ impl Request<'_> {
         if !self.lookups.borrows_key || self.attribute("api_key").is_null() {
             return Ok((false, false));
         }
-        let rpm = !self.lookups.limit_in(&self.key_own_rpm(), model)?.is_null();
-        let tpm = !self.lookups.limit_in(&self.key_own_tpm(), model)?.is_null();
+        let rpm = !limit_in(&self.key_own_rpm(), model)?.is_null();
+        let tpm = !limit_in(&self.key_own_tpm(), model)?.is_null();
         if (!rpm && !tpm) || !self.lookups.dynamic_covered.contains(&model.group) {
             return Ok((false, false));
         }
@@ -417,7 +402,7 @@ impl Request<'_> {
         let tokens = if borrows_tpm {
             Value::Null
         } else {
-            self.lookups.limit_in(
+            limit_in(
                 &self.key_model_limit(
                     self.key_own_tpm(),
                     &self.metadata.team_model_tpm_limit,
@@ -430,7 +415,7 @@ impl Request<'_> {
         let requests = if borrows_rpm {
             Value::Null
         } else {
-            self.lookups.limit_in(
+            limit_in(
                 &self.key_model_limit(
                     self.key_own_rpm(),
                     &self.metadata.team_model_rpm_limit,
@@ -464,12 +449,8 @@ impl Request<'_> {
         if !truthy(end_user) {
             return Ok(None);
         }
-        let tokens = self
-            .lookups
-            .limit_in(&self.metadata.end_user_model_tpm_limit, &model)?;
-        let requests = self
-            .lookups
-            .limit_in(&self.metadata.end_user_model_rpm_limit, &model)?;
+        let tokens = limit_in(&self.metadata.end_user_model_tpm_limit, &model)?;
+        let requests = limit_in(&self.metadata.end_user_model_rpm_limit, &model)?;
         if tokens.is_null() && requests.is_null() {
             return Ok(None);
         }
@@ -508,8 +489,8 @@ impl Request<'_> {
         let covered = self.lookups.dynamic_covered.contains(&model.group);
         let mut found = Vec::new();
         for scope in scopes {
-            let mut tokens = self.lookups.limit_in(&scope.model_tpm_limit, &model)?;
-            let mut requests = self.lookups.limit_in(&scope.model_rpm_limit, &model)?;
+            let mut tokens = limit_in(&scope.model_tpm_limit, &model)?;
+            let mut requests = limit_in(&scope.model_rpm_limit, &model)?;
             // A borrowing customer organization's per-model limits are shares the dynamic limiter enforces at
             // saturation (`borrowing_customer_org_model_limits`).
             if covered && scope.borrows {
@@ -719,12 +700,8 @@ impl Request<'_> {
             self.scoped_models()
                 .iter()
                 .map(|model| {
-                    let tokens = self
-                        .lookups
-                        .limit_in(&self.metadata.project_model_tpm_limit, model)?;
-                    let requests = self
-                        .lookups
-                        .limit_in(&self.metadata.project_model_rpm_limit, model)?;
+                    let tokens = limit_in(&self.metadata.project_model_tpm_limit, model)?;
+                    let requests = limit_in(&self.metadata.project_model_rpm_limit, model)?;
                     Ok((!tokens.is_null() || !requests.is_null()).then(|| {
                         descriptor(
                             "model_per_project",
@@ -813,12 +790,8 @@ impl Request<'_> {
             self.scoped_models()
                 .iter()
                 .map(|model| {
-                    let tokens = self
-                        .lookups
-                        .limit_in(&self.metadata.organization_model_tpm_limit, model)?;
-                    let requests = self
-                        .lookups
-                        .limit_in(&self.metadata.organization_model_rpm_limit, model)?;
+                    let tokens = limit_in(&self.metadata.organization_model_tpm_limit, model)?;
+                    let requests = limit_in(&self.metadata.organization_model_rpm_limit, model)?;
                     Ok((!tokens.is_null() || !requests.is_null()).then(|| {
                         descriptor(
                             "model_per_organization",
@@ -1475,43 +1448,6 @@ mod tests {
                 json!({"key": "model_per_key", "value": "k:g", "rate_limit": {
                 "requests_per_unit": 3, "tokens_per_unit": null,
                 "max_parallel_requests": null, "window_size": 60}})
-            ]
-        );
-    }
-
-    #[rstest]
-    #[case::the_group_limit_is_lower(json!({"g": 2, "id": 5}), true, json!(2))]
-    #[case::the_id_limit_is_lower(json!({"g": 5, "id": 2}), true, json!(2))]
-    #[case::only_the_group_is_limited(json!({"g": 5}), true, json!(5))]
-    #[case::only_the_id_is_limited(json!({"id": 5}), true, json!(5))]
-    #[case::an_alias_keeps_its_own_limit(json!({"g": 2, "id": 5}), false, json!(5))]
-    fn a_deployment_id_is_held_to_the_lower_of_its_own_and_its_group_limit(
-        #[case] limits: Value,
-        #[case] names_deployment_id: bool,
-        #[case] expected: Value,
-    ) {
-        let descriptors = built(
-            json!({"api_key": "k"}),
-            AuthMetadata {
-                key_model_rpm_limit: limits,
-                ..AuthMetadata::default()
-            },
-            &Lookups {
-                groups: BTreeMap::from([("id".to_owned(), Some("g".to_owned()))]),
-                deployment_ids: names_deployment_id
-                    .then(|| "id".to_owned())
-                    .into_iter()
-                    .collect(),
-                ..lookups(&["id"])
-            },
-            "id",
-        );
-        assert_eq!(
-            descriptors,
-            vec![
-                json!({"key": "model_per_key", "value": "k:g", "rate_limit": {
-                "requests_per_unit": expected, "tokens_per_unit": null,
-                "window_size": 60}})
             ]
         );
     }

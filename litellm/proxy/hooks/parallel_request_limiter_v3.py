@@ -143,18 +143,12 @@ _MCP_KEY_RPM_LIMITS: Final[TypeAdapter[dict[str, int] | None]] = TypeAdapter(dic
 class RateLimitedModel:
     requested: str
     group: str
-    names_deployment_id: bool = False
 
     def limit_in(self, limits: Mapping[str, int] | None) -> int | None:
         if limits is None:
             return None
         requested_limit: Final = limits.get(self.requested)
-        group_limit: Final = limits.get(self.group)
-        if requested_limit is None:
-            return group_limit
-        if self.names_deployment_id and group_limit is not None:
-            return min(requested_limit, group_limit)
-        return requested_limit
+        return requested_limit if requested_limit is not None else limits.get(self.group)
 
 
 def native_rate_limit_store(cache: DualCache) -> RateLimitStore:
@@ -1949,10 +1943,15 @@ async def atomic_check_and_increment_by_n(
 def rate_limited_model(limiter: ParallelRequestLimiterHook, requested_model: str | None) -> RateLimitedModel | None:
     """The requested name and the model group it resolves to, so limits keyed by either name are found."""
     return resolve_rate_limited_model(
-        requested_model=requested_model,
-        model_group_resolver=limiter.model_group_resolver,
-        deployment_id_group_resolver=limiter.deployment_id_group_resolver,
+        requested_model=requested_model, model_group_resolver=limiter.model_group_resolver
     )
+
+
+def rate_limit_candidates(limiter: ParallelRequestLimiterHook, model: str) -> tuple[str, ...]:
+    """Every name ``model`` is rate limited under: itself, its ``-latest`` target, and its model group when it is a deployment id."""
+    latest: Final = expand_model_latest_alias(model)
+    group: Final = limiter.deployment_id_group_resolver(model) if model else None
+    return latest if not group or group in latest else (*latest, group)
 
 
 def _rate_limited_models(
@@ -1964,7 +1963,7 @@ def _rate_limited_models(
         model,
         *(
             target
-            for candidate in expand_model_latest_alias(model.requested)[1:]
+            for candidate in rate_limit_candidates(limiter, model.requested)[1:]
             if (target := rate_limited_model(limiter, candidate)) is not None
         ),
     )
@@ -3023,17 +3022,13 @@ def token_rate_limit_type() -> Literal["output", "input", "total"]:
 def resolve_rate_limited_model(
     requested_model: str | None,
     model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
-    deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
 ) -> RateLimitedModel | None:
     if not requested_model:
         return None
-    alias_group: Final = model_group_resolver(requested_model)
-    if alias_group:
-        return RateLimitedModel(requested=requested_model, group=alias_group)
-    deployment_group: Final = deployment_id_group_resolver(requested_model)
-    if deployment_group:
-        return RateLimitedModel(requested=requested_model, group=deployment_group, names_deployment_id=True)
-    return RateLimitedModel(requested=requested_model, group=requested_model)
+    return RateLimitedModel(
+        requested=requested_model,
+        group=model_group_resolver(requested_model) or requested_model,
+    )
 
 
 @dataclass(frozen=True)

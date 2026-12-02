@@ -7434,8 +7434,9 @@ def _deployment_id_handler(cache: DualCache) -> _PROXY_MaxParallelRequestsHandle
             {
                 "model_name": "group",
                 "litellm_params": {"model": "openai/gpt-5", "api_key": "sk-unused"},
-                "model_info": {"id": "deployment-id"},
+                "model_info": {"id": deployment_id},
             }
+            for deployment_id in ("deployment-id", "other-deployment-id")
         ]
     )
     return _PROXY_MaxParallelRequestsHandler(
@@ -8942,3 +8943,22 @@ async def test_a_responses_websocket_whose_relay_crashed_refunds_its_whole_reser
     await socket.close("relay_failed")
 
     assert socket.key_and_ptu_tokens() == key_and_ptu_tokens_after_close
+
+
+@pytest.mark.asyncio
+async def test_deployment_ids_of_one_model_group_keep_separate_buckets_for_their_own_rpm_limits() -> None:
+    cache: Final = DualCache()
+    handler: Final = _deployment_id_handler(cache)
+    auth: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-deployment-id-separate"),
+        metadata={"model_rpm_limit": {"deployment-id": 1, "other-deployment-id": 1}},
+    )
+
+    await _rpm_request(handler, cache, auth, "deployment-id")
+    await _rpm_request(handler, cache, auth, "group")
+    await _rpm_request(handler, cache, auth, "other-deployment-id")
+    with pytest.raises(HTTPException) as exc:
+        await _rpm_request(handler, cache, auth, "other-deployment-id")
+
+    assert exc.value.status_code == 429
+    assert ":other-deployment-id" in str(exc.value.detail)
