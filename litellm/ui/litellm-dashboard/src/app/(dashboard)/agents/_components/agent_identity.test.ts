@@ -100,20 +100,16 @@ describe("agent identity configuration", () => {
 
     it("round trips an existing Okta binding", () => {
       expect(buildIdentityParams(parseIdentityForForm({ identity: stored }))).toEqual({ identity: okta });
-      const commaScopes = { ...okta, required_scopes: ["agents:invoke", "agents:read,write"] };
-      expect(buildIdentityParams(parseIdentityForForm({ identity: { ...stored, ...commaScopes } }))).toEqual({
-        identity: commaScopes,
-      });
     });
     it("keeps the client ID's case and trims what the admin typed", () => {
       const values = {
         identity_provider: "okta",
         identity_okta_issuer: ` ${okta.issuer} `,
         identity_okta_client_id: " 0oa1AgentClient ",
-        identity_okta_required_scopes: " agents:invoke  agents:read   agents:write ",
+        identity_okta_required_scopes: " agents:invoke  agents:read,write ",
       };
       expect(buildIdentityParams(values)).toEqual({
-        identity: { ...okta, required_scopes: ["agents:invoke", "agents:read", "agents:write"] },
+        identity: { ...okta, required_scopes: ["agents:invoke", "agents:read,write"] },
       });
     });
     it("allows an empty scope list", () => {
@@ -123,6 +119,8 @@ describe("agent identity configuration", () => {
         identity_okta_client_id: okta.client_id,
       };
       expect(buildIdentityParams(values)).toEqual({ identity: { ...okta, required_scopes: [] } });
+      const commaScopes = { ...okta, required_scopes: ["agents:invoke", "agents:read,write"] };
+      expect(buildIdentityParams(parseIdentityForForm({ identity: commaScopes }))).toEqual({ identity: commaScopes });
     });
     it("accepts an org authorization server issuer", () => {
       const values = {
@@ -162,6 +160,19 @@ describe("agent identity configuration", () => {
     });
     it("clears an Okta binding when the admin picks no provider", () => {
       expect(buildIdentityParams({ identity_provider: "none" }, stored)).toEqual({ identity: null });
+    });
+    it("preserves an existing workload_principal_id across dashboard edits", () => {
+      const boundWithWlp = { ...stored, workload_principal_id: "wlp1realagentid" };
+      const formValues = parseIdentityForForm({ identity: boundWithWlp, execution_mode: "delegated", enabled: true });
+      const payload = withAgentIdentity({ agent_name: "okta-agent" }, formValues, { identity: boundWithWlp });
+      expect(payload).toMatchObject({
+        identity: {
+          provider: "okta",
+          issuer: okta.issuer,
+          client_id: okta.client_id,
+          workload_principal_id: "wlp1realagentid",
+        },
+      });
     });
   });
 });
