@@ -2397,6 +2397,12 @@ def test_get_supported_openai_params_bedrock_converse():
             None,
             id="openai-family-implicit-caching-only",
         ),
+        pytest.param(
+            [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}],
+            "us.amazon.nova-2-lite-v1:0",
+            None,
+            id="nova-rejects-cachepoints-in-tool-config",
+        ),
     ],
 )
 def test_tool_config_cachepoint_is_credited_only_where_it_is_placed(tools, model, expected_marker):
@@ -7860,6 +7866,84 @@ def test_cache_control_injection_tool_config():
     assert tools[-1] == {"cachePoint": {"type": "default"}}
     # First element should be the actual tool
     assert "toolSpec" in tools[0]
+
+
+@pytest.mark.parametrize(
+    "model", ["amazon.nova-lite-v1:0", "us.amazon.nova-2-lite-v1:0", "us-east-1/amazon.nova-pro-v1:0"]
+)
+def test_nova_caches_marked_system_and_messages_but_never_tools(model):
+    cache_control = {"type": "ephemeral"}
+    request = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "notes", "cache_control": cache_control}]},
+            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]},
+        ],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+                    "cache_control": cache_control,
+                }
+            ]
+        },
+        litellm_params={},
+    )
+
+    cache_point = {"cachePoint": {"type": "default"}}
+    assert request["system"] == [{"text": "notes"}, cache_point]
+    assert request["messages"] == [{"role": "user", "content": [{"text": "hi"}, cache_point]}]
+    assert [tuple(tool) for tool in request["toolConfig"]["tools"]] == [("toolSpec",)]
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info", "expected_tool_keys"),
+    [
+        pytest.param("xx.amazon.nova-9-test-v1:0", None, [("toolSpec",)], id="nova-missing-from-the-cost-map"),
+        pytest.param(
+            "nova/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc",
+            None,
+            [("toolSpec",)],
+            id="custom-nova-route",
+        ),
+        pytest.param(
+            "nova-2/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc",
+            None,
+            [("toolSpec",)],
+            id="custom-nova-2-route",
+        ),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+            {"supports_bedrock_tool_cache_point": False},
+            [("toolSpec",)],
+            id="deployment-declares-no-tool-cache-points",
+        ),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+            None,
+            [("toolSpec",), ("cachePoint",)],
+            id="undeclared-profile-keeps-tool-cache-points",
+        ),
+    ],
+)
+def test_tool_cache_point_follows_the_declared_flag_before_the_model_name(model, model_info, expected_tool_keys):
+    request = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        },
+        litellm_params={} if model_info is None else {"model_info": model_info},
+    )
+
+    assert [tuple(tool) for tool in request["toolConfig"]["tools"]] == expected_tool_keys
 
 
 def test_cache_control_injection_tool_config_no_tools():
@@ -13669,3 +13753,112 @@ def test_converse_never_blames_thinking_blocks_for_another_fields_type_error(
 ):
     with pytest.raises(TypeError):
         _thinking_blocks_request(messages, optional_params={"tools": [_CONVERSE_WEATHER_TOOL]})
+
+
+_SCHEMA_WITH_NULLS: Final = {
+    "type": "object",
+    "title": None,
+    "required": None,
+    "properties": {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "description": None},
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None, "enum": None, "examples": None},
+        "assignee": {"type": "string", "default": None},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low", None], "examples": [None]},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "default": None,
+        "const": {"type": "string", "description": None},
+        "label": {"anyOf": [{"type": "string"}, None]},
+        "removed": None,
+    },
+}
+
+
+def _sent_tool_schema(request: RequestObject) -> Mapping[str, object]:
+    return request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+
+
+def _sent_output_schema(request: RequestObject) -> Mapping[str, object]:
+    return json.loads(request["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"])
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "sent_schema"),
+    [
+        pytest.param(
+            {"tools": [{"type": "function", "function": {"name": "file_ticket", "parameters": _SCHEMA_WITH_NULLS}}]},
+            _sent_tool_schema,
+            id="openai_function_tool",
+        ),
+        pytest.param(
+            {"tools": [{"toolSpec": {"name": "file_ticket", "inputSchema": {"json": _SCHEMA_WITH_NULLS}}}]},
+            _sent_tool_schema,
+            id="bedrock_tool_spec",
+        ),
+        pytest.param(
+            {"output_config": {"format": {"type": "json_schema", "schema": _SCHEMA_WITH_NULLS}}},
+            _sent_output_schema,
+            id="output_config_format",
+        ),
+    ],
+)
+def test_bedrock_converse_schema_keeps_null_values_and_drops_null_keywords(
+    local_model_cost_map,
+    optional_params: Mapping[str, object],
+    sent_schema: Callable[[RequestObject], Mapping[str, object]],
+) -> None:
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "File the ticket"}],
+        optional_params=copy.deepcopy(dict(optional_params)),
+        litellm_params={},
+        headers={},
+    )
+
+    schema: Final = sent_schema(request)
+    assert schema["properties"] == {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None},
+        "assignee": {"type": "string"},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low"], "examples": []},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "const": {"type": "string"},
+        "label": {"anyOf": [{"type": "string"}]},
+    }, (
+        "null values must reach Bedrock only where the schema's type allows null, while null keywords "
+        f"and null properties are dropped, got {schema!r}"
+    )
+    assert None not in schema.values(), f"a null schema keyword must not reach Bedrock, got {schema!r}"
+
+
+def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "What time is it?"}],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "get_server_time", "description": None, "parameters": None, "strict": None},
+                }
+            ],
+            "metadata": None,
+            "foo": None,
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    sent_tool: Final = request["toolConfig"]["tools"][0]["toolSpec"]
+    assert sent_tool["name"] == "get_server_time"
+    assert None not in sent_tool["inputSchema"]["json"].values(), (
+        f"a null tool field must fall back to the default schema, got {sent_tool!r}"
+    )
+    assert "foo" not in request.get("additionalModelRequestFields", {}), (
+        f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
+    )

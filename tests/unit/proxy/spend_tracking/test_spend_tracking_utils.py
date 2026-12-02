@@ -6092,24 +6092,19 @@ def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call
     assert get_spend_logs_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"}) == expected
 
 
-@pytest.mark.parametrize("status_call_type", ["avideo_status", "video_status"])
 @pytest.mark.parametrize(
-    ("response_cost", "status_id"),
+    ("status_call_type", "response_cost", "status_id"),
     [
-        (0.42, "video_abc_video_cost"),
-        (0.0, "video_abc"),
-        (None, "video_abc"),
-        (float("nan"), "video_abc"),
+        ("avideo_status", 0.42, "video_abc_video_cost"),
+        ("video_status", 0.42, "video_abc_video_cost"),
+        ("avideo_status", 0.0, "video_abc_video_status"),
+        ("video_status", None, "video_abc_video_status"),
+        ("avideo_status", float("nan"), "video_abc_video_status"),
     ],
-    ids=["charged", "free", "unpriced", "non_finite"],
 )
-def test_get_logging_payload_gives_only_a_charged_video_poll_a_row_of_its_own(
-    status_call_type, response_cost, status_id
-):
-    """A custom provider charges the video on the poll that sees it completed, so that poll needs
-    a row apart from the create row, which answers with the same video id and would drop it on the
-    skip_duplicates insert. A poll that charges nothing keeps the bare id, so it still lands on the
-    create row and adds no row of its own."""
+def test_get_logging_payload_keeps_every_video_poll_off_the_create_row(status_call_type, response_cost, status_id):
+    """A poll answers with the create's video id, and the skip_duplicates insert keeps whichever row
+    lands first, so a poll sharing the create's id drops the create row and its spend (#55740)."""
     from litellm.types.videos.main import VideoObject
 
     video = VideoObject(id="video_abc", object="video", status="completed")

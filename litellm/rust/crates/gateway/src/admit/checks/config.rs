@@ -4,8 +4,8 @@
 
 use axum::http::request::Parts;
 use litellm_config::{
-    Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
-    RouterSettings,
+    CacheSettings, Config, Environment, GeneralSettings, LiteLlmSettings,
+    PriorityReservationSettings, RouterSettings, Unread,
     db::switches::{DbObject, SupportedDbObjects},
 };
 
@@ -315,7 +315,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             max_parallel_requests,
             global_max_parallel_requests,
             max_response_size_mb,
-            proxy_batch_write_at,
             disable_error_logs,
             maximum_spend_logs_retention_period,
             maximum_spend_logs_retention_interval,
@@ -341,7 +340,10 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ],
-        by: [store_prompts_in_spend_logs => stores_prompts]
+        by: [
+            proxy_batch_write_at => unschedulable,
+            store_prompts_in_spend_logs => stores_prompts,
+        ]
     )
     .chain(other(
         "general_settings.",
@@ -349,6 +351,12 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
+}
+
+/// A `proxy_batch_write_at` Python cannot schedule: `null`, which fails its startup, or a negative
+/// or non-finite number of seconds.
+fn unschedulable(set: &Option<Option<f64>>) -> bool {
+    set.is_some_and(|seconds| seconds.and_then(crate::periodic::schedulable).is_none())
 }
 
 /// Python stores prompts only for a `general_settings` value of `True` or `"true"` in any case, which
@@ -460,6 +468,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
+        return_response_headers: _,
         blog_posts_url: _,
         autorouter_presets_url: _,
         priority_reservation: _,
@@ -483,23 +492,39 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         "litellm_settings.",
         [
             num_retries,
-            cache_params,
             anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
         ],
-        on: [cache, modify_params, enable_anthropic_prompt_caching],
+        on: [modify_params, enable_anthropic_prompt_caching],
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
             model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config)
         ]
     )
+    .chain(response_cache(*cache, cache_params.as_ref()))
     .chain(other(
         "litellm_settings.",
         additional_fields.keys(),
         &[s3_log::PARAMS],
     ))
     .map(|key| to_origin_name(config, key))
+}
+
+/// A `type: redis` `cache_params` is served from its Redis (see `redis::response_caching`), with
+/// `cache: true` or alone, unless a value in it is not read as `litellm.Cache` reads it. Any other
+/// cache type, and `cache: true` with no `cache_params`, which Python points at `REDIS_*`, is
+/// Python's.
+fn response_cache(cache: Option<bool>, params: Option<&CacheSettings>) -> Option<Box<str>> {
+    match (cache, params) {
+        (_, Some(CacheSettings::Redis(redis))) => redis
+            .response_cache()
+            .err()
+            .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into()),
+        (_, Some(CacheSettings::Other(_))) => Some("litellm_settings.cache_params".into()),
+        (Some(true), None) => Some("litellm_settings.cache".into()),
+        (_, None) => None,
+    }
 }
 
 fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
@@ -621,12 +646,16 @@ mod tests {
         "general_settings:\n  required_customer_headers: [X-Tenant-ID]\n",
         "general_settings.required_customer_headers"
     )]
-    #[case::proxy_batch_write_at_is_zero(
-        "general_settings:\n  proxy_batch_write_at: 0\n",
+    #[case::proxy_batch_write_at_is_null(
+        "general_settings:\n  proxy_batch_write_at: null\n",
         "general_settings.proxy_batch_write_at"
     )]
-    #[case::proxy_batch_write_at_is_fractional(
-        "general_settings:\n  proxy_batch_write_at: 60.5\n",
+    #[case::proxy_batch_write_at_is_negative(
+        "general_settings:\n  proxy_batch_write_at: -1\n",
+        "general_settings.proxy_batch_write_at"
+    )]
+    #[case::proxy_batch_write_at_is_infinite(
+        "general_settings:\n  proxy_batch_write_at: .inf\n",
         "general_settings.proxy_batch_write_at"
     )]
     #[case::disable_error_logs_is_false(
@@ -765,6 +794,12 @@ mod tests {
     #[case::a_request_timeout_beside_the_routers_timeout(
         "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  timeout: 10\n"
     )]
+    #[case::response_headers_on("litellm_settings:\n  return_response_headers: true\n")]
+    #[case::response_headers_off("litellm_settings:\n  return_response_headers: false\n")]
+    #[case::response_headers_on_as_text("litellm_settings:\n  return_response_headers: \"True\"\n")]
+    #[case::response_headers_off_as_text(
+        "litellm_settings:\n  return_response_headers: \"false\"\n"
+    )]
     #[case::s3_v2_alone("litellm_settings:\n  callbacks: [s3_v2]\n")]
     #[case::s3_v2_beside_the_dynamic_rate_limiter(
         "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, s3_v2]\n"
@@ -774,6 +809,19 @@ mod tests {
     )]
     fn a_messages_setting_the_rust_call_reads_as_python_does_is_not_named(#[case] yaml: &str) {
         assert_eq!(written(yaml), Vec::<String>::new());
+    }
+
+    #[rstest]
+    #[case::whole_seconds("60")]
+    #[case::fractional_seconds("0.5")]
+    #[case::zero("0")]
+    fn a_batch_write_interval_python_schedules_is_not_named(#[case] seconds: &str) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  proxy_batch_write_at: {seconds}\n"
+            )),
+            Vec::<String>::new()
+        );
     }
 
     #[rstest]
@@ -818,7 +866,7 @@ mod tests {
             Config::from_yaml("general_settings:\n  store_prompts_in_spend_logs: false\n").unwrap();
 
         assert_eq!(
-            unhonored(&config, &Environment::read(&lookup).unwrap())
+            unhonored_settings(&config, &Environment::read(&lookup).unwrap())
                 .map(String::from)
                 .collect::<Vec<_>>(),
             named

@@ -3342,3 +3342,14 @@ def refusal_params(message: Mapping[str, object]) -> RefusalParams:
         return {}
     explanation: Final = _REFUSAL_STOP_DETAILS.validate_python(message.get("stop_details")).get("explanation")
     return {"refusal": explanation} if isinstance(explanation, str) and explanation else {}
+
+
+def supports_per_turn_effort(model: str, custom_llm_provider: str, litellm_params: object) -> bool:
+    """Whether ``model`` takes ``output_config`` on a message. The deployment's ``model_info`` wins over the cost map."""
+    from litellm.utils import deployment_model_info
+
+    match deployment_model_info(litellm_params):
+        case {"supports_per_turn_effort": bool(declared)}:
+            return declared
+        case _:
+            return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_effort", custom_llm_provider)
