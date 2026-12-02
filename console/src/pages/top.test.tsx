@@ -60,7 +60,7 @@ async function ask(user: ReturnType<typeof userEvent.setup>, text: string) {
 }
 
 describe('top', () => {
-  for (const id of ['chat-api-keys', 'chat-usage', 'chat-integrations', 'chat-logs', 'chat-credentials', 'mcp-oauth-callback']) {
+  for (const id of ['chat-api-keys', 'chat-usage', 'chat-integrations', 'chat-logs', 'chat-credentials']) {
     describe(id, () => definePageCases(id));
   }
   // The credentials are a user's own inside an organization: a user without one has none to show.
@@ -327,6 +327,38 @@ describe('top', () => {
     await user.click(within(section).getByRole('button', { name: say('actions.store_key') }));
     await within(section).findByRole('alert');
     expect(document.body.textContent).not.toContain(typed);
+  });
+
+  it('connect::client_config_is_built_from_the_server_list_with_a_key_placeholder_and_never_a_secret', async () => {
+    const gateway = wire();
+    await signIn(gateway.member);
+    stubVisibleServers(['docs', 'my server']);
+    const asked: string[] = [];
+    const stubbed = runtime.fetch;
+    runtime.fetch = async (input, init) => {
+      asked.push(new URL(String(input)).pathname);
+      return stubbed(input, init);
+    };
+    renderApp('/connect');
+    const section = await sectionOf('connect', 'client_config');
+    const shown = await within(section).findByLabelText(say('widgets.client_config'));
+    const config = JSON.parse(shown.textContent ?? '') as {
+      mcpServers: Record<string, { url: string; headers: { Authorization: string } }>;
+    };
+    expect(Object.keys(config.mcpServers)).toEqual(['docs', 'my server']);
+    const base = (await request<{ data_plane_base_url: string }>('GET', '/ui/v1/config')).data.data_plane_base_url;
+    expect(config.mcpServers['docs']?.url).toBe(`${base}/docs/mcp`);
+    expect(config.mcpServers['my server']?.url).toBe(`${base}/my%20server/mcp`);
+    for (const server of Object.values(config.mcpServers)) {
+      expect(server.headers.Authorization).toBe('Bearer <YOUR_LITELLM_KEY>');
+    }
+    // No key is minted or read to fill the snippet, and nothing but the placeholder follows Bearer.
+    expect(asked.filter((path) => path.includes('playground-keys') || path.endsWith('/keys'))).toEqual([]);
+    expect(document.body.textContent).not.toMatch(/Bearer (?!<YOUR_LITELLM_KEY>)\S/);
+    expect(document.body.textContent).not.toMatch(/\bsk-[A-Za-z0-9]/);
+    const user = userEvent.setup();
+    await user.click(within(section).getByRole('button', { name: say('actions.copy') }));
+    expect(await navigator.clipboard.readText()).toBe(shown.textContent);
   });
 
   it('chat::mcp_attach_says_when_no_server_is_visible', async () => {

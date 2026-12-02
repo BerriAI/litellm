@@ -6602,18 +6602,22 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 |---|---|---|---|---|
 | `/login` | 本地密码登录，OIDC/SAML SSO 跳转，未初始化时进入 bootstrap 向导 | `GET /ui/v1/config`；`GET /auth/v1/providers`；`POST /auth/v1/local/login`；`GET /auth/v1/oidc/{provider_id}/login`、`/auth/v1/saml/{provider_id}/login`（§8.21.14）；`POST /admin/v1/bootstrap` | SAML：`saml_sso`；组织级 IdP：`org_idp`；受控 IdP 通道计入 limit `max_idp_users`（§8.17.9）；平台级 OIDC 与本地登录：—（核心） | `/v2/login`、`/fallback/login`、`/litellm/.well-known/litellm-ui-config`、`/sso/get/ui_settings` |
 | `/onboarding` | 受邀用户打开邀请链接，设置密码或绑定 SSO，然后进入控制台 | `GET /onboarding/get_token?invite_link=`；`POST /onboarding/claim_token`（P6 已交付的实际路径，§8.23.23；OD-10）；已登录的现有账户：`POST /admin/v1/me/invitations/accept` | — | `/onboarding/get_token`（ENT）、`/onboarding/claim_token` |
-| `/chat` | 面向普通用户的对话工作台：选择模型、多轮对话、挂接 MCP server、附件 | `POST me/playground-keys`；数据面 `/v1/chat/completions`、`/v1/responses`、`GET /v1/models`；`/mcp`；`GET me/mcp-servers` | — | `/model_group/info`、`/v1/mcp/server`、`/mcp-rest/tools/*` |
+| `/chat` | 面向普通用户的对话工作台：选择模型、多轮对话、挂接 MCP server、附件 | `POST me/playground-keys`；数据面 `/v1/chat/completions`、`/v1/responses`、`GET /v1/models`；`GET /mcp-rest/tools/list`、`POST /mcp-rest/tools/call`（带 `x-mcp-servers`，只收窄）；`GET me/mcp-servers` | — | `/model_group/info`、`/v1/mcp/server`、`/mcp-rest/tools/*` |
 | `/chat/api-keys` | 我的 key：列表、创建、吊销 | `keys?owner=me`、`POST keys`、`POST keys/{id}/revoke` | — | `/key/list`、`/key/generate` |
 | `/chat/usage` | 我的用量与预算余量 | `spend?scope_type=user&scope_id=me`、`budget-balances?scope=me` | — | `/user/daily/activity` |
 | `/chat/models` | 我可用的模型及其价格、上下文窗口 | 数据面 `GET /v1/models`（含 `x_litellm` 扩展字段，§8.27.2） | — | `/model_group/info` |
 | `/chat/integrations` | Claude Code、Codex、VS Code、CLI 的接入说明，以及一键生成专用 key | `POST keys`（名称前缀 `integration:`）；`GET /ui/v1/config`（取 base URL） | — | 静态内容加 `/key/generate` |
 | `/chat/logs` | 我的请求日志 | `request-logs?user_id=me`、`request-logs/{id}` | — | `/spend/logs/ui` |
 | `/chat/credentials` | 我的个人 provider 连接（个人 BYOK/OAuth 连接） | `me/provider-connections`（list/start/poll/delete） | —（核心，旧服务端无授权判定） | `/credentials/user_connections`、`userConnectionStartCall/PollCall` |
-| `/connect` | MCP 接入流程：选择 server，逐个完成 OAuth 或填写个人凭证，生成客户端连接配置 | `me/mcp-credentials`、`me/mcp-servers/{id}/{credential,oauth-credential,variables}`、`me/mcp-variables/status`（§8.10.23）；上游授权经 §8.10.12 的 `/authorize/flow` | — | `/authorize/flow`、`/v1/mcp/server/{x}/oauth-user-credential(/status)` |
-| `/mcp/oauth/callback` | MCP 上游 OAuth 回调落地页 | §8.10.12 的 `/callback` | — | `exchangeMcpOAuthToken` |
+| `/connect` | MCP 接入流程：选择 server，逐个完成 OAuth 或填写个人凭证，生成客户端连接配置（控制台本地生成，无服务端路由，见本节写回） | `me/mcp-credentials`、`me/mcp-servers/{id}/{credential,oauth-credential,variables}`、`me/mcp-variables/status`（§8.10.23）；上游授权经 §8.10.12 的 `/authorize/flow` | — | `/authorize/flow`、`/v1/mcp/server/{x}/oauth-user-credential(/status)` |
 | `/model_hub` | 公开模型目录（平台开启后无需登录）：模型、agent、MCP server、skill 的卡片与说明 | §8.23.17 的 `/public/model_hub(/info)`、`/public/v1/model_hub*`、`/public/{agent,mcp,skill}_hub` | — | `/public/model_hub(/info)`、`/public/agent_hub`、`/public/mcp_hub`、`/public/skill_hub` |
 | `/model_hub_table` | 公开目录的表格视图 | 同上 | — | 同上 |
 | `/moyai` | Moyai（BerriAI 外部产品）一次性连接码换 virtual key | 是否实现见附录 A.4（§16.1）；实现时为 §8.23.24 的 `connected-apps` | — | `/moyai/connect/start` |
+
+**实现期回写（console-mcp-pages，2026-12-02，协调方裁定，取推荐项）**
+- **`/mcp/oauth/callback` 页面取消**：每用户的上游 OAuth 流在服务端 §8.10.12 的 `/callback` 完成，落点是 `/authorize/flow`，或草稿的 `return_to` 加 `mcp_draft_oauth=<outcome>`；console 永远收不到 `code` 与 `state`，也没有授权码交换的管理路由，所以没有回调落地页。A.3.11 表、`pages.json`、页面规格与 `p10_closure` 的页面矩阵同步去掉该页（顶层页 13 个，控制台页 39 个，共 52 个；A.3.11 为 54 项）。
+- **`/chat` 挂接 MCP**：选 server 来自 `GET me/mcp-servers`；工具经 `GET /mcp-rest/tools/list` 与 `POST /mcp-rest/tools/call` 取得与调用，凭证是 playground key（Bearer，无 cookie），`x-mcp-servers` 只收窄、不扩大授权集合（§8.10.7）；浏览器里没有 JSON-RPC 会话。挂接了工具时对话不流式：模型的 `tool_calls` 经上述路由执行，结果回给模型，至多 8 轮。
+- **`/connect` 客户端配置**：不新增路由，由 console 用 `GET /ui/v1/config` 的 `data_plane_base_url` 与 `GET me/mcp-servers` 的 server 列表本地生成通用 MCP 客户端 JSON：`{"mcpServers": {"<server 名>": {"url": "<data_plane_base_url>/<server 名>/mcp", "headers": {"Authorization": "Bearer <YOUR_LITELLM_KEY>"}}}}`（路径取 §8.10.5 的 `/{server}/mcp`，名字按路径段转义）。key 永远是占位符，不取、不显示任何真实密钥；页面提供复制按钮。
 
 **B. 控制台页面（`app/(dashboard)/*`，39 个）**
 
@@ -9684,7 +9688,6 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | chat/integrations | 顶层子页 | 未开始 |
 | chat/logs | 顶层子页 | 未开始 |
 | chat/credentials | 顶层子页 | 未开始 |
-| mcp/oauth/callback | 顶层子页 | 未开始 |
 | access-groups | 控制台页 | 未开始 |
 | admin-panel | 控制台页 | 未开始 |
 | agents | 控制台页 | 未开始 |

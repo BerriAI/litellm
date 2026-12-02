@@ -174,7 +174,7 @@ async fn index_is_no_cache_with_etag_and_304_and_assets_are_immutable() {
 async fn spa_fallback_serves_index_for_deep_links_but_not_for_missing_assets() {
     let app = app(ConsoleConfig::default());
     let index = text(get(&app, "/ui").await).await;
-    for deep in ["/ui/teams", "/ui/chat/api-keys", "/ui/mcp/oauth/callback"] {
+    for deep in ["/ui/teams", "/ui/chat/api-keys", "/ui/connect"] {
         let resp = get(&app, deep).await;
         assert_eq!(resp.status(), StatusCode::OK, "{deep}");
         assert_eq!(text(resp).await, index);
