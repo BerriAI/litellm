@@ -480,6 +480,16 @@ impl Gateway {
         &self.pool
     }
 
+    /// The configuration the gateway's servers start with, edited by `configure`, and the
+    /// environment they get: what a command line run against the same database needs.
+    pub(crate) fn config_with(&self, configure: impl FnOnce(&mut toml::Table)) -> toml::Table {
+        self.peer_config(configure)
+    }
+
+    pub(crate) fn env(&self) -> Vec<(&'static str, String)> {
+        self.fx.env()
+    }
+
     /// The base64 key material of the KEK `k1` of this gateway (test only).
     pub(crate) fn kek_material(&self) -> &str {
         self.fx.kek_material()

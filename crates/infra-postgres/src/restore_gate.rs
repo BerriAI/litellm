@@ -184,3 +184,98 @@ impl PgRestoreGate {
         Ok(())
     }
 }
+
+/// A resource a gate record can name besides keys and responses (design 13.1: deletions and
+/// narrowing of permissions after the restore point).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resource {
+    Team,
+    Project,
+    Credential,
+    McpServer,
+    Prompt,
+    Grant,
+    Membership,
+}
+
+/// Whether the restored database still has a resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceState {
+    /// No row: never existed in the restored database, or removed for good (credentials, grants and
+    /// memberships are deleted, not marked).
+    Gone,
+    /// A row marked deleted.
+    Deleted,
+    /// A live row, which the gate must remove through the resource's own repository.
+    Alive,
+}
+
+impl PgRestoreGate {
+    /// The state of `id` in the table of `resource`.
+    pub async fn resource_state(
+        &self,
+        resource: Resource,
+        id: uuid::Uuid,
+    ) -> Result<ResourceState, sqlx::Error> {
+        let deleted: Option<bool> =
+            match resource {
+                Resource::Team => {
+                    sqlx::query_scalar!(
+                        r#"SELECT deleted_at IS NOT NULL AS "deleted!" FROM teams WHERE id = $1"#,
+                        id
+                    )
+                    .fetch_optional(&self.pool)
+                    .await?
+                }
+                Resource::Project => sqlx::query_scalar!(
+                    r#"SELECT deleted_at IS NOT NULL AS "deleted!" FROM projects WHERE id = $1"#,
+                    id
+                )
+                .fetch_optional(&self.pool)
+                .await?,
+                Resource::McpServer => sqlx::query_scalar!(
+                    r#"SELECT deleted_at IS NOT NULL AS "deleted!" FROM mcp_servers WHERE id = $1"#,
+                    id
+                )
+                .fetch_optional(&self.pool)
+                .await?,
+                Resource::Prompt => {
+                    sqlx::query_scalar!(
+                        r#"SELECT deleted_at IS NOT NULL AS "deleted!" FROM prompts WHERE id = $1"#,
+                        id
+                    )
+                    .fetch_optional(&self.pool)
+                    .await?
+                }
+                Resource::Credential => {
+                    sqlx::query_scalar!(
+                        r#"SELECT false AS "deleted!" FROM credentials WHERE id = $1"#,
+                        id
+                    )
+                    .fetch_optional(&self.pool)
+                    .await?
+                }
+                Resource::Grant => {
+                    sqlx::query_scalar!(
+                        r#"SELECT false AS "deleted!" FROM grants WHERE id = $1"#,
+                        id
+                    )
+                    .fetch_optional(&self.pool)
+                    .await?
+                }
+                Resource::Membership => {
+                    sqlx::query_scalar!(
+                        r#"SELECT false AS "deleted!" FROM memberships WHERE id = $1"#,
+                        id
+                    )
+                    .fetch_optional(&self.pool)
+                    .await?
+                }
+            };
+        Ok(match deleted {
+            None => ResourceState::Gone,
+            Some(true) => ResourceState::Deleted,
+            Some(false) => ResourceState::Alive,
+        })
+    }
+}

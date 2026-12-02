@@ -21,7 +21,7 @@ use litellm_test_suite::server::run;
 use litellm_test_suite::sql_checks::backlog;
 use serial_test::serial;
 
-use super::support::{chat, ledger_totals};
+use super::support::{call, chat, ledger_totals};
 use crate::infra_postgres::billing::pools_config;
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
 use crate::server::p6_wiring::{ADMIN_EMAIL, MASTER, http, with_master_key};
@@ -294,4 +294,168 @@ async fn config_rollback_through_catalog_version_rollback_restores_the_previous_
         "activation and rollback are audited, found {audited} rows"
     );
     pool.close().await;
+}
+
+fn chat_off(config: &mut toml::Table) {
+    set(
+        config,
+        "endpoints.disabled",
+        toml::Value::Array(vec![toml::Value::String("chat".to_owned())]),
+    );
+}
+
+fn embeddings_off(config: &mut toml::Table) {
+    set(
+        config,
+        "endpoints.disabled",
+        toml::Value::Array(vec![toml::Value::String("embeddings".to_owned())]),
+    );
+}
+
+fn provider_off(config: &mut toml::Table) {
+    set(
+        config,
+        "providers.disabled",
+        toml::Value::Array(vec![toml::Value::String("mistral".to_owned())]),
+    );
+}
+
+fn guardrails_and_smart_routing_off(config: &mut toml::Table) {
+    set(config, "guardrails.enabled", toml::Value::Boolean(false));
+    set(config, "routing.smart_enabled", toml::Value::Boolean(false));
+}
+
+const EMBEDDING_BODY: &str = r#"{"model":"chat-main","input":"hi"}"#;
+
+/// Design 13 ("功能开关"): an endpoint family is switched off on its own. A call to it is refused
+/// with 503 `capability_disabled` before admission (nothing reserved, nothing billed, no upstream
+/// call), and the other families keep serving.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn switching_one_endpoint_family_off_refuses_it_before_admission_and_leaves_the_others() {
+    let upstream = Upstream::start(Duration::ZERO).await;
+    let mut gateway = Gateway::open_configured(
+        "e2e_drills_endpoint_switch",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    let key = gateway.key().to_owned();
+    let (status, _, body) = chat(gateway.port(), &key).await;
+    assert_eq!(status, 200, "{body}");
+    let totals = ledger_totals(gateway.pool()).await;
+    let calls = upstream.calls();
+
+    gateway
+        .restart("e2e_drills_endpoint_switch_chat_off", chat_off)
+        .await;
+    let (status, _, body) = chat(gateway.port(), &key).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("capability_disabled"), "{body}");
+    assert_eq!(
+        upstream.calls(),
+        calls,
+        "a refused call reached the upstream"
+    );
+    let after = ledger_totals(gateway.pool()).await;
+    assert_eq!(
+        after.operations, totals.operations,
+        "a refused call was admitted"
+    );
+    let (_, _, body) = call(gateway.port(), &key, "/v1/embeddings", EMBEDDING_BODY).await;
+    assert!(
+        !body.contains("capability_disabled"),
+        "embeddings are not switched off: {body}"
+    );
+
+    gateway
+        .restart("e2e_drills_endpoint_switch_embeddings_off", embeddings_off)
+        .await;
+    let (status, _, body) = call(gateway.port(), &key, "/v1/embeddings", EMBEDDING_BODY).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("capability_disabled"), "{body}");
+    let (status, _, body) = chat(gateway.port(), &key).await;
+    assert_eq!(status, 200, "chat is not switched off: {body}");
+}
+
+/// Design 13: a provider family is switched off on its own. Its deployments are left out of the
+/// snapshot, so a call to a group only it serves is refused before dispatch and nothing is billed;
+/// a name that is not a provider of this build refuses the start.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn switching_a_provider_family_off_refuses_its_calls_and_an_unknown_name_refuses_the_start() {
+    let upstream = Upstream::start(Duration::ZERO).await;
+    let mut gateway = Gateway::open_configured(
+        "e2e_drills_provider_switch",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    let key = gateway.key().to_owned();
+    let (status, _, body) = chat(gateway.port(), &key).await;
+    assert_eq!(status, 200, "{body}");
+    let totals = ledger_totals(gateway.pool()).await;
+    let calls = upstream.calls();
+
+    gateway
+        .restart("e2e_drills_provider_switch_off", provider_off)
+        .await;
+    let (status, _, body) = chat(gateway.port(), &key).await;
+    assert_ne!(status, 200, "a switched-off provider served a call: {body}");
+    assert_eq!(
+        upstream.calls(),
+        calls,
+        "a refused call reached the upstream"
+    );
+    let after = ledger_totals(gateway.pool()).await;
+    assert_eq!(
+        after.spend_events, totals.spend_events,
+        "something was billed"
+    );
+    assert_eq!(after.settled, totals.settled);
+    gateway.server().wait_ready(STARTUP).await.unwrap();
+
+    let mut typo = gateway.spawn_peer("e2e_drills_provider_switch_typo", |config| {
+        set(
+            config,
+            "providers.disabled",
+            toml::Value::Array(vec![toml::Value::String("no_such_provider".to_owned())]),
+        );
+    });
+    let exit = typo.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(exit.code(), Some(2), "{}", typo.output_text());
+    assert!(
+        typo.output_text().contains("providers_disabled_unknown"),
+        "{}",
+        typo.output_text()
+    );
+}
+
+/// Design 13: the guardrail and smart routing switches. The effect on the snapshot is covered by
+/// `app::providers::p5_aliases`; here the instance must accept them and keep serving.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn the_guardrail_and_smart_routing_switches_are_accepted_and_inference_keeps_serving() {
+    let upstream = Upstream::start(Duration::ZERO).await;
+    let mut gateway = Gateway::open_configured(
+        "e2e_drills_guardrail_switch",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    let key = gateway.key().to_owned();
+    gateway
+        .restart(
+            "e2e_drills_guardrail_switch_off",
+            guardrails_and_smart_routing_off,
+        )
+        .await;
+    let (status, _, body) = chat(gateway.port(), &key).await;
+    assert_eq!(status, 200, "{body}");
 }

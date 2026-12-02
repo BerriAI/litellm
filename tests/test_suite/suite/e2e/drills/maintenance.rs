@@ -344,3 +344,168 @@ async fn restore_never_resurrects_revoked_keys_or_deleted_resources() {
     );
     pool.close().await;
 }
+
+/// The other record kinds of the gate (design 13.1: deletions and narrowing after the restore
+/// point) go through the resource's own repository: a project and a prompt are soft-deleted, a
+/// membership and a grant are removed, each audited. A second run finds everything in force, a
+/// record for a row the database never had is `Absent`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn restore_gate_reapplies_the_deletions_and_narrowing_of_the_other_resources() {
+    let upstream = Upstream::start(Duration::ZERO).await;
+    let gateway = Gateway::open_configured(
+        "e2e_drills_gate_resources",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    let pool = gateway.pool();
+    let ids = gateway.ids();
+    sqlx::query!(
+        "INSERT INTO users (id, email, platform_role) VALUES ($1, $2, 'platform_admin')",
+        to_uuid(Ulid::new()),
+        ADMIN_EMAIL
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let project = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO projects (id, org_id, team_id, name) VALUES ($1, $2, $3, 'drill-project')",
+        to_uuid(project),
+        to_uuid(ids.org),
+        to_uuid(ids.team)
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let prompt = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO prompts (id, owner_org, name, source_kind) VALUES ($1, $2, 'drill-prompt', 'inline')",
+        to_uuid(prompt),
+        to_uuid(ids.org)
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let membership = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO memberships (id, user_id, org_id, team_id, role) VALUES ($1, $2, $3, $4, 'member')",
+        to_uuid(membership),
+        to_uuid(ids.user),
+        to_uuid(ids.org),
+        to_uuid(ids.team)
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let grant = sqlx::query_scalar!(
+        r#"SELECT id AS "id!" FROM grants WHERE org_id = $1 AND model_group_id IS NOT NULL LIMIT 1"#,
+        to_uuid(ids.org)
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let file = write_records(
+        "e2e_drills_gate_resources_file",
+        &[
+            format!(r#"{{"kind":"project_deleted","project_id":"{project}"}}"#),
+            format!(r#"{{"kind":"prompt_deleted","prompt_id":"{prompt}"}}"#),
+            format!(r#"{{"kind":"membership_removed","membership_id":"{membership}"}}"#),
+            format!(
+                r#"{{"kind":"grant_revoked","grant_id":"{}"}}"#,
+                Ulid::from(grant)
+            ),
+            format!(r#"{{"kind":"team_deleted","team_id":"{}"}}"#, Ulid::new()),
+        ],
+    );
+    let out = run_gate_on(&gateway, "e2e_drills_gate_resources_run", &file);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.matches(r#""status":"Reapplied""#).count(),
+        4,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout.matches(r#""status":"Absent""#).count(),
+        1,
+        "{stdout}"
+    );
+
+    let project_deleted = sqlx::query_scalar!(
+        r#"SELECT deleted_at IS NOT NULL AS "d!" FROM projects WHERE id = $1"#,
+        to_uuid(project)
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let prompt_deleted = sqlx::query_scalar!(
+        r#"SELECT deleted_at IS NOT NULL AS "d!" FROM prompts WHERE id = $1"#,
+        to_uuid(prompt)
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(project_deleted && prompt_deleted);
+    let left = sqlx::query_scalar!(
+        r#"SELECT (SELECT count(*) FROM memberships WHERE id = $1)
+                + (SELECT count(*) FROM grants WHERE id = $2) AS "n!""#,
+        to_uuid(membership),
+        grant
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0, "the membership and the grant are removed");
+    let audited = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action IN ('project.delete', 'prompt.delete')"#
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        audited >= 2,
+        "each removal is audited by its own repository, found {audited}"
+    );
+
+    let again = run_gate_on(&gateway, "e2e_drills_gate_resources_rerun", &file);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again));
+    let stdout = String::from_utf8_lossy(&again.stdout);
+    assert_eq!(
+        stdout.matches(r#""status":"AlreadyApplied""#).count(),
+        2,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout.matches(r#""status":"Absent""#).count(),
+        3,
+        "{stdout}"
+    );
+}
+
+/// `run_gate` for a gateway fixture: its servers' configuration and environment, maintenance on.
+fn run_gate_on(gateway: &Gateway, case: &str, file: &Path) -> Output {
+    let config = dist_dir(case).unwrap().join("litellm.toml");
+    let table = gateway.config_with(|config| {
+        set(config, "billing.maintenance", toml::Value::Boolean(true));
+    });
+    std::fs::write(&config, toml::to_string(&table).unwrap()).unwrap();
+    let env = gateway.env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    run(
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "restore-gate",
+            "--file",
+            file.to_str().unwrap(),
+            "--actor",
+            ADMIN_EMAIL,
+        ],
+        &env,
+    )
+    .unwrap()
+}
