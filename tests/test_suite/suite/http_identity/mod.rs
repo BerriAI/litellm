@@ -11,6 +11,7 @@ mod admin_conventions;
 mod admin_diagnostics;
 mod admin_identity;
 mod admin_invitations;
+mod admin_legacy_login_license;
 mod admin_keys;
 pub(crate) mod admin_license;
 mod admin_mcp_stdio;
