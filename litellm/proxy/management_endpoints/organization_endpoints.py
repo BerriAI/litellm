@@ -847,9 +847,7 @@ async def update_organization(
         if k in _BUDGET_SETTABLE_FIELDS and k in data.model_fields_set
     }
 
-    reassigned_budget_id: Final = (
-        data.budget_id if data.budget_id != existing_organization_row.budget_id else None
-    )
+    reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
     if reassigned_budget_id is not None:
         await _require_assignable_budget(prisma_client, user_api_key_dict, reassigned_budget_id)
 
