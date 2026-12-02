@@ -1426,6 +1426,9 @@ async fn tool_logs_return_that_tools_calls_inside_the_visible_scope_and_the_wind
     let mine = w.tool_call_log(w.org_a, &alpha, "search").await;
     let _other_tool = w.tool_call_log(w.org_a, &alpha, "other").await;
     let _foreign = w.tool_call_log(w.org_b, &beta, "search").await;
+    // A call of the same tool name on the same server that another organization logged is not a call
+    // of this organization's tool, even to a caller that sees every organization.
+    let _crossed = w.tool_call_log(w.org_b, &alpha, "search").await;
     let tool_of = |tools: Value| -> String { tools["items"][0]["id"].as_str().unwrap().to_owned() };
     let (_, a_tools) = w
         .call(
@@ -1457,6 +1460,16 @@ async fn tool_logs_return_that_tools_calls_inside_the_visible_scope_and_the_wind
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(request_ids(&page), [mine.clone()]);
     assert_eq!(page["items"][0]["tool_name"], "search");
+    let (status, wide) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{a_tool}/logs?{}", window()),
+            "platform",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{wide}");
+    assert_eq!(request_ids(&wide), [mine.clone()]);
     // Another organization's administrator cannot read the tool, so it has no logs to read, and
     // its own tool of the same name shows only its own calls.
     let (status, _) = w
