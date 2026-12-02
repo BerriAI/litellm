@@ -62,11 +62,16 @@ def _reset_request_root_span():
     otel_context._request_root_span.set(None)
 
 
-def _logger(*, capture: str = "span_only", mappers: Sequence[str] = ("genai", "langfuse")):
+def _logger(
+    *,
+    capture: str = "span_only",
+    mappers: Sequence[str] = ("genai", "langfuse"),
+    settings: Mapping[str, object] | None = None,
+):
     cfg = OpenTelemetryV2Config(exporter="in_memory", mapper_names=list(mappers), capture_message_content=capture)
     exporter = InMemorySpanExporter()
     tracer_provider = providers.build_tracer_provider(cfg, exporter=exporter)
-    return build_otel_v2_logger(config=cfg, tracer_provider=tracer_provider), exporter
+    return build_otel_v2_logger(config=cfg, tracer_provider=tracer_provider, settings=settings or {}), exporter
 
 
 def _start_root(logger: OpenTelemetryV2, parent_context: Context | None = None):
@@ -358,11 +363,19 @@ def _chat_data_with_redaction_headers(headers: Mapping[str, str]) -> dict[str, o
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("global_redaction", "callback_settings"),
+    [
+        (True, {}),
+        (False, {"message_logging": False}),
+        (False, {"turn_off_message_logging": True}),
+    ],
+)
 def test_turn_off_message_logging_keeps_the_prompt_and_reply_off_the_root_observation(
-    monkeypatch: pytest.MonkeyPatch, stream: bool
+    monkeypatch: pytest.MonkeyPatch, stream: bool, global_redaction: bool, callback_settings: Mapping[str, bool]
 ) -> None:
-    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
-    logger, exporter = _logger()
+    monkeypatch.setattr(litellm, "turn_off_message_logging", global_redaction)
+    logger, exporter = _logger(settings=callback_settings)
     chunks: Final = (_chat_chunk("po"), _chat_chunk("ng"), _chat_chunk(None, finish_reason="stop"))
 
     if stream:

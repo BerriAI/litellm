@@ -108,7 +108,12 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
         self._stamp_root_io(request_data, lambda: stream_output(tuple(relayed), request_data))
 
     def _stamps_root_io(self, data: Mapping[str, object]) -> bool:
-        return self._capture_span_content() and not _redacts_messages(data)
+        return (
+            self._capture_span_content()
+            and self.message_logging is True
+            and not self.turn_off_message_logging
+            and not _redacts_messages(data)
+        )
 
     def _stamp_root_io(self, data: Mapping[str, object], render_output: Callable[[], str | None]) -> None:
         if not self._stamps_root_io(data):
