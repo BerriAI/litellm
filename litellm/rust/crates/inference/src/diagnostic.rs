@@ -160,7 +160,7 @@ mod tests {
     struct Capture(mpsc::Sender<Value>);
 
     impl Sink for Capture {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &Metadata<'_>) -> bool {
             *metadata.level() <= tracing::Level::INFO
         }
         fn emit(&self, record: &Record) {

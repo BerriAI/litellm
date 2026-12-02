@@ -35,7 +35,7 @@ enum Seen {
 struct TraceSink(mpsc::Sender<(String, Value)>);
 
 impl Sink for TraceSink {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.target().starts_with("litellm_inference_messages")
     }
 

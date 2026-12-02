@@ -330,7 +330,7 @@ async def _admit(side: Side, index: int, request: Request) -> object:
             stash = get_request_stash()
             owner = (stash.native_state if stash is not None else None) if request.nested else state.handle
             assert owner is not None or request.nested
-            assert owner is None or side.native.bridge.owned(owner)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
+            assert owner is None or side.native.bridge.is_owned(owner)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
             if isinstance(outcome, Abort):
                 assert outcome.exception is not None
                 raise outcome.exception
@@ -2184,7 +2184,7 @@ async def test_fail_closed_refuses_in_a_request_batch_with_the_breaker_open_like
         health = redis_cache._health  # pyright: ignore[reportPrivateUsage]  # the breaker every client on this Redis shares
         assert health is not None
         for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD):
-            health.breaker.failed(False)
+            health.breaker.record_failure(False)
         assert health.breaker.state == "open"
         with request_redis_batch_scope():
             outcomes.append(await _run(side, 0, _admit, request))

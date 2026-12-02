@@ -133,6 +133,7 @@ from litellm.types.router import (
     validate_litellm_params_strictly,
 )
 from litellm.types.utils import (
+    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
@@ -492,14 +493,14 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     """The ``model_info`` a deployment contributes to ``litellm.model_cost``
     (``_deployment_model_cost_payload``): its model_info, its custom pricing, then the inherited rates."""
     declared: Final = dict(_MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True)))
+    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     custom_pricing: Final = {
         field: value
-        for field in CustomPricingLiteLLMParams.model_fields
-        if (value := deployment.litellm_params.get(field)) is not None
+        for field, value in params.items()
+        if field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field)
     }
     backend_model: Final = cost_map_backend_model(deployment)
     provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider
-    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     priced: Final = {**declared, **custom_pricing}
     profile_backend: Final = bool(
         params.get("model_id")
@@ -821,6 +822,16 @@ def _duplicate_of(step: Mapping[str, object], entry: _BuildEntry) -> bool:
     """Whether the entry's declared id is declared twice in its list: a retried entry keeps the
     answer its first build had."""
     return entry.duplicate if entry.duplicate is not None else step.get("duplicate_id") is True
+
+
+def escaped_lone_surrogate_name(name: object) -> str | None:
+    if not isinstance(name, str) or name.isascii():
+        return None
+    try:
+        _ = name.encode()
+    except UnicodeEncodeError:
+        return name.encode(errors="backslashreplace").decode()
+    return None
 
 
 def _index_key(value: object) -> str | None:
@@ -2165,6 +2176,8 @@ class HostRegistry(HostModelInfo):
     def _core_get_model_list(
         self, model_name: str | None = None, team_id: str | None = None
     ) -> list[UntypedEntry] | None:  # mutable-ok: a fresh list, as get_model_list returns
+        if escaped_lone_surrogate_name(model_name) is not None:
+            return []
         with self._deployment_index_lock:
             if model_name is not None and _index_key(model_name) is None:
                 # No index holds it, so `_get_wildcard_deployments` reads it: what the pattern routers raise.

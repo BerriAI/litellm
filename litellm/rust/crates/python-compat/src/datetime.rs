@@ -149,17 +149,17 @@ impl IsoDateTime {
     /// What pydantic's JSON mode writes: `isoformat()` with a fraction only when there is one,
     /// `Z` for a zero offset and none for a naive `datetime`.
     pub fn isoformat(self) -> String {
-        self.written("Z")
+        self.isoformat_with("Z")
     }
 
     /// `datetime.isoformat()`: a fraction only when there is one, `+00:00` for a zero offset and
     /// none for a naive `datetime`.
     pub fn datetime_isoformat(self) -> String {
-        self.written("+00:00")
+        self.isoformat_with("+00:00")
     }
 
     /// `isoformat()` with `zero` written for a zero offset.
-    fn written(self, zero: &str) -> String {
+    fn isoformat_with(self, zero: &str) -> String {
         let (local, offset) = match self {
             Self::Naive(local) => (local, None),
             Self::Aware { utc, offset } => (utc + offset, Some(offset)),

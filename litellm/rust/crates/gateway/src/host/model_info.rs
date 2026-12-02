@@ -49,7 +49,7 @@ impl RustModelInfoHost<'_> {
 }
 
 impl RegistryHost for RustModelInfoHost<'_> {
-    async fn model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
+    async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
         Ok(match lookup {
             ModelInfoLookup::ModelInfo {
                 model,

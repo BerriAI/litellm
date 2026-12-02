@@ -37,7 +37,7 @@ pub(crate) struct RustCall<'py> {
 
 impl<'py> RustCall<'py> {
     /// The call before any hook ran, for the reads that admit or decline it.
-    fn resolved(&self) -> PyResult<Bound<'py, PyDict>> {
+    fn effective_args(&self) -> PyResult<Bound<'py, PyDict>> {
         effective_py_args(&self.base, &self.kwargs)
     }
 

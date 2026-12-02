@@ -506,7 +506,7 @@ impl PyAuthCache {
         let request = request.map(|request| request.0.clone());
         redis_async(py, "async_get_cache", kind_error, async move {
             Ok(store
-                .team_snapshot(request.as_ref(), &key.0)
+                .get_team_snapshot(request.as_ref(), &key.0)
                 .await?
                 .map(|(value, roster)| (PyValue(value), roster.map(RustTeamRoster))))
         })
@@ -525,7 +525,7 @@ impl PyAuthCache {
         let request = request.map(|request| request.0.clone());
         redis_async(py, "async_get_cache", kind_error, async move {
             Ok(store
-                .team_fields(
+                .get_team_fields(
                     request.as_ref(),
                     &key.0,
                     fields.as_deref(),

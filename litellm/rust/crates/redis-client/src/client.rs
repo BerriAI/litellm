@@ -77,7 +77,7 @@ impl RedisClient {
     }
 
     pub async fn ping(&self) -> Result<(), Error> {
-        self.guarded(Operation::Command("PING"), async {
+        self.run_guarded(Operation::Command("PING"), async {
             commands::ping()
                 .query_async(&mut self.0.connection.clone())
                 .await
@@ -95,7 +95,7 @@ impl RedisClient {
         let Op {
             operation, plan, ..
         } = op;
-        self.guarded(operation, async {
+        self.run_guarded(operation, async {
             let mut connection = self.0.connection.clone();
             match plan {
                 Plan::Reply(value) => Ok(value),
@@ -249,7 +249,7 @@ impl RedisClient {
         results
     }
 
-    async fn guarded<T>(
+    async fn run_guarded<T>(
         &self,
         operation: Operation,
         call: impl Future<Output = Result<T, RedisError>>,

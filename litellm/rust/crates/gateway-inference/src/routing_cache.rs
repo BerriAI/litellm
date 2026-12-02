@@ -117,7 +117,7 @@ fn limit_counter(counter: &LimitCounter) -> Counter {
 }
 
 impl RouterCache for RoutingCache {
-    async fn cooldowns(
+    async fn get_cooldowns(
         &self,
         ids: &[String],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
@@ -188,7 +188,7 @@ impl RouterCache for RoutingCache {
         Ok(())
     }
 
-    async fn usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
+    async fn get_usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
         let read = self
             .usage
             .get_many(&[counter(window, Kind::Tpm), counter(window, Kind::Rpm)])
@@ -258,7 +258,7 @@ impl RouterCache for RoutingCache {
             .map(|counts| counts.into_iter().map(Number::as_f64).collect()))
     }
 
-    async fn outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
         Ok(self.outcomes.of(id))
     }
 

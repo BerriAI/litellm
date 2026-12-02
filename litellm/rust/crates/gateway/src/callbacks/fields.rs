@@ -16,7 +16,7 @@ use litellm_gateway_auth_core::{
 };
 use litellm_gateway_inference::{
     CallType,
-    record::{CallState, Charged, Ended, HeadSent, unix},
+    record::{AttemptRecord, CallState, Charged, Ended, HeadSent, unix},
 };
 use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
@@ -187,7 +187,10 @@ fn deployment(entries: &CallState) -> Option<&litellm_router_core::Deployment> {
 /// The provider the served deployment was called through, as Python's `custom_llm_provider`
 /// names it.
 fn provider(entries: &CallState) -> Option<String> {
-    deployment(entries)?.served().provider.map(str::to_owned)
+    deployment(entries)?
+        .served_model()
+        .provider
+        .map(str::to_owned)
 }
 
 fn id(label: Option<&Label>) -> Option<Scalar> {
@@ -339,6 +342,7 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
         user_agent: entries.user_agent.as_deref(),
         deployment_tags: &deployment_tags,
         call: entries.served_call()?,
+        cache_key: entries.attempt.as_ref().and_then(AttemptRecord::cache_key),
     })
 }
 

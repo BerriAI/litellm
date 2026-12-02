@@ -92,7 +92,7 @@ impl SpendReader {
     /// lock, so concurrent seeds in this process read the row once.
     async fn seed(&self, counter: &SpendCounter) -> Seed {
         let locks = self.store.lock_seeds(std::slice::from_ref(counter)).await;
-        if locks.waited()
+        if locks.has_waited()
             && let Some(current) = self.read_cached_spend(counter).await
         {
             return Seed::Warm(current);

@@ -28,27 +28,27 @@ impl Connection {
     }
 
     /// On the shared runtime's pooled client, for workers after the fork
-    pub(super) fn pooled(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
+    pub(super) fn pooled_source(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
         let client = crate::http::pool()
             .client(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
         Ok(RemoteSource::new(
             self.url.clone(),
             client,
-            access(),
+            access_from_env(),
             policy,
         ))
     }
 
     /// With a client of its own, so an importing process can still fork
-    pub(super) fn unpooled(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
+    pub(super) fn unpooled_source(&self, policy: RetryPolicy) -> PyResult<RemoteSource> {
         let client = crate::http::pool()
             .build_unpooled(&self.http, ClientVariant::Provider)
             .map_err(crate::http::client_error)?;
         Ok(RemoteSource::new(
             self.url.clone(),
             client,
-            access(),
+            access_from_env(),
             policy,
         ))
     }
@@ -97,7 +97,7 @@ impl CostMapSource {
         let logger = crate::logger::capture(py);
         let fetched = litellm_host_python::release_gil(py, move || {
             logger.scope(|| {
-                let source = remote.unpooled(policy)?;
+                let source = remote.unpooled_source(policy)?;
                 litellm_host_python::run_isolated(source.fetch()).map_err(PyErr::from)
             })
         })?;
@@ -105,7 +105,7 @@ impl CostMapSource {
     }
 }
 
-fn access() -> Access {
+fn access_from_env() -> Access {
     Access {
         s3: S3Access::Environment {
             region: std::env::var("AWS_REGION_NAME").ok(),

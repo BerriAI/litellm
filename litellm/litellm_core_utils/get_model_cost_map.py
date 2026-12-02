@@ -66,7 +66,7 @@ RESERVED_TOP_LEVEL_KEYS: Final = frozenset({"sample_spec", FALLBACK_GENERALIZATI
 RETRYABLE_FETCH_STATUS_CODES: Final = frozenset({429, 500, 502, 503, 504})
 _litellm_import_complete = threading.Event()
 
-model_cost_inputs: Final = ModelCostMap.bundled(
+model_cost_inputs: Final = ModelCostMap.from_bundled(
     min_model_count=get_env_int_or_none("MODEL_COST_MAP_MIN_MODEL_COUNT"),
     max_shrink_ratio=get_env_float_or_none("MODEL_COST_MAP_MAX_SHRINK_RATIO"),
 )
@@ -100,7 +100,7 @@ class _LoadedSnapshot:
 
 @lru_cache(maxsize=1)
 def _loaded_snapshot(revision: str) -> _LoadedSnapshot:
-    raw: Final = _CATALOG_ADAPTER.validate_python(model_cost_inputs.loaded())
+    raw: Final = _CATALOG_ADAPTER.validate_python(model_cost_inputs.installed_table())
     return _LoadedSnapshot(
         rows=MappingProxyType({key: MappingProxyType(entry) for key, entry in raw.items()}),
         fields=frozenset(chain.from_iterable(entry.keys() for entry in raw.values())),
@@ -206,7 +206,7 @@ class ModelCostMapReloaded:
     @property
     def model_cost_map(self) -> dict[str, dict[str, object]]:
         """Compat for main's callers. Use ``GetModelCostMap.loaded_model_cost_map()``."""
-        return model_cost_inputs.loaded()
+        return model_cost_inputs.installed_table()
 
     @property
     def revision(self) -> str:

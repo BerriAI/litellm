@@ -2390,6 +2390,52 @@ def test_bedrock_deployment_with_its_profile_as_unpriced_base_model_bills_served
     assert response._hidden_params["response_cost"] == pytest.approx(100 * 0.03 + 3 * 0.04)
 
 
+@respx.mock
+def test_a_custom_rate_at_a_threshold_no_pricing_field_declares_is_billed_and_stays_off_the_wire() -> None:
+    rates: Final = {
+        "input_cost_per_token": 0.01,
+        "output_cost_per_token": 0.02,
+        "input_cost_per_token_above_256k_tokens": 0.03,
+        "output_cost_per_token_above_256k_tokens": 0.04,
+    }
+    upstream: Final = respx.post("https://tiered.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "tiered",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 300_000, "completion_tokens": 10, "total_tokens": 300_010},
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "tiered",
+                "litellm_params": {
+                    "model": "openai/tiered",
+                    "api_key": "sk-test",
+                    "api_base": "https://tiered.example/v1",
+                    **rates,
+                },
+                "model_info": {"id": "undeclared-threshold-deployment"},
+            }
+        ]
+    )
+
+    response: Final = router.completion(model="tiered", messages=[{"role": "user", "content": "hi"}])
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert response._hidden_params["response_cost"] == pytest.approx(300_000 * 0.03 + 10 * 0.04)
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "tiered",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+
 @pytest.mark.parametrize("arn_deployment", ("listed first", "listed last", "absent"))
 def test_bedrock_profile_row_keyed_by_the_bare_arn_prices_model_id_and_base_model_deployments_in_any_load_order(
     monkeypatch: pytest.MonkeyPatch, arn_deployment: str

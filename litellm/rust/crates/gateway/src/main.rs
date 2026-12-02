@@ -33,7 +33,7 @@ struct StderrSink {
 }
 
 impl Sink for StderrSink {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &Metadata<'_>) -> bool {
         *metadata.level() <= self.level && metadata.target().starts_with("litellm")
     }
 
@@ -825,7 +825,7 @@ mod tests {
     struct Lines(std::sync::mpsc::Sender<String>);
 
     impl Sink for Lines {
-        fn enabled(&self, _: &Metadata<'_>) -> bool {
+        fn is_enabled(&self, _: &Metadata<'_>) -> bool {
             true
         }
 

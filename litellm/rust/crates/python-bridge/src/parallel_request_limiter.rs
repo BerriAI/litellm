@@ -101,7 +101,7 @@ fn decoded<T: serde::de::DeserializeOwned>(py: Python<'_>, text: &str) -> PyResu
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-fn encoded<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<Py<PyAny>> {
+fn to_py_value<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<Py<PyAny>> {
     let value =
         serde_json::to_value(value).map_err(|error| PyValueError::new_err(error.to_string()))?;
     to_py(py, &value)
@@ -257,7 +257,7 @@ impl Callback for Hosted {
     }
 }
 
-fn exported(stash: &mut Stash) -> Value {
+fn stash_view(stash: &mut Stash) -> Value {
     json!({
         "rate_limit_response": stash.rate_limit_response.as_ref().map(|response| json!({
             "overall_code": response.overall,
@@ -666,7 +666,7 @@ impl PyParallelRequestLimiter {
         py: Python<'_>,
         state: PyRef<'_, ParallelRequestLimiterState>,
     ) -> PyResult<Py<PyAny>> {
-        to_py(py, &exported(&mut state.0.snapshot()))
+        to_py(py, &stash_view(&mut state.0.snapshot()))
     }
 
     fn enqueued_reserve<'py>(
@@ -723,7 +723,7 @@ impl PyParallelRequestLimiter {
         })
     }
 
-    fn owned(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> bool {
+    fn is_owned(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> bool {
         state.0.stash().owned
     }
 
@@ -789,7 +789,7 @@ impl PyParallelRequestLimiter {
         py: Python<'_>,
         state: PyRef<'_, ParallelRequestLimiterState>,
     ) -> PyResult<Py<PyAny>> {
-        encoded(py, &self.limiter.descriptors(&state.0))
+        to_py_value(py, &self.limiter.descriptors(&state.0))
     }
 
     fn take_parallel_slot<'py>(
@@ -834,7 +834,7 @@ impl PyParallelRequestLimiter {
         let mut call = logged::logged_call(kwargs, Some(response))?;
         call.ended_before_slot_reuse =
             logged::ended_before_slot_reuse(kwargs, end_time, reused_at)?;
-        let resolved = logged::resolved(resolved)?;
+        let resolved = logged::parse_resolved(resolved)?;
         let kind = TokenRateLimitType::from_setting(&Value::String(rate_limit_type.to_owned()));
         let state = state.map(|state| Arc::clone(&state.0));
         let request = request.map(|request| request.0.clone());
@@ -873,7 +873,7 @@ impl PyParallelRequestLimiter {
             provider_billed,
             ..logged::logged_call(kwargs, None)?
         };
-        let resolved = logged::resolved(resolved)?;
+        let resolved = logged::parse_resolved(resolved)?;
         let kind = TokenRateLimitType::from_setting(&Value::String(rate_limit_type.to_owned()));
         let state = state.map(|state| Arc::clone(&state.0));
         let request = request.map(|request| request.0.clone());
@@ -973,7 +973,7 @@ impl PyParallelRequestLimiter {
     /// builder, then read, charge or reserve them. `inputs` carries the typed key records, the
     /// Python-side lookups, the selection, the action and the policy.
     #[pyo3(signature = (inputs, /, state = None, request = None))]
-    fn scoped<'py>(
+    fn run_scoped<'py>(
         &self,
         py: Python<'py>,
         inputs: &Bound<'py, PyAny>,

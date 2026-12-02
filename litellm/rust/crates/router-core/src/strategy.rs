@@ -32,7 +32,7 @@ impl StrategyScope {
 
 /// Whether router-core picks by `strategy` itself. Every other strategy is a
 /// [`crate::RouterHost::select`] step until router-core implements it.
-pub fn implemented(strategy: &RoutingStrategy) -> bool {
+pub fn is_implemented(strategy: &RoutingStrategy) -> bool {
     matches!(
         strategy,
         RoutingStrategy::SimpleShuffle | RoutingStrategy::Unset

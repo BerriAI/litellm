@@ -772,7 +772,7 @@ async fn ensure_warmed_counters(
     let fallback = {
         let seeding = store.lock_seeds(&cold).await;
         let reread;
-        let reads = if seeding.waited() {
+        let reads = if seeding.has_waited() {
             reread = read_counters(store, &cold).await;
             for (unit, warmed) in units.iter().zip(warmed.iter_mut()) {
                 if warmed.is_none()

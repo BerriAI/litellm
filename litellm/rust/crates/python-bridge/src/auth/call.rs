@@ -164,7 +164,7 @@ impl From<BudgetFacts> for BudgetExceeded {
     }
 }
 
-fn keyed(facts: KeyFacts, row: Py<PyAny>) -> Keyed<PyRow> {
+fn to_keyed(facts: KeyFacts, row: Py<PyAny>) -> Keyed<PyRow> {
     Keyed {
         record: facts.into(),
         row: PyRow::new(row),
@@ -179,7 +179,7 @@ fn rows(py: Python<'_>, row: Option<&PyRow>) -> Option<Py<PyAny>> {
     row.map(|row| row.object(py))
 }
 
-fn stored(py: Python<'_>, named: Option<&core::Named<PyRow>>) -> Option<Py<PyAny>> {
+fn stored_row(py: Python<'_>, named: Option<&core::Named<PyRow>>) -> Option<Py<PyAny>> {
     rows(py, named.and_then(core::Named::as_stored))
 }
 
@@ -603,9 +603,9 @@ impl KeyContextView {
             Self {
                 key: row(py, &context.key),
                 end_user: row(py, &context.end_user),
-                owner: stored(py, affiliation.holder.user()),
+                owner: stored_row(py, affiliation.holder.user()),
                 team: team.into_pyobject(py)?.into_any().unbind(),
-                project: stored(py, affiliation.project.as_ref()),
+                project: stored_row(py, affiliation.project.as_ref()),
             },
         )
     }
@@ -701,18 +701,18 @@ impl IdentityView {
             end_user_id: jwt.end_user_id.clone(),
             agent_id: jwt.agent_id.clone(),
             managed_agent: jwt.managed_agent.as_ref().map(|agent| row(py, &agent.row)),
-            user: stored(py, jwt.affiliation.holder.user()),
+            user: stored_row(py, jwt.affiliation.holder.user()),
             team: match jwt.affiliation.holder.team() {
                 Some(core::Team::Row(team)) => Some(row(py, team)),
                 Some(core::Team::Unstored(_) | core::Team::KeyCopy(_)) | None => None,
             },
             membership: rows(py, jwt.affiliation.holder.membership()),
-            org: stored(py, jwt.affiliation.org.as_ref()),
+            org: stored_row(py, jwt.affiliation.org.as_ref()),
             end_user: rows(py, jwt.end_user.as_ref()),
         })
     }
 
-    fn mapped(
+    fn mapped_jwt(
         py: Python<'_>,
         mapped: &MappedJwt<PyRow>,
         context: &KeyContext<PyRows>,
@@ -756,7 +756,7 @@ impl IdentityView {
             Identity::Key(KeyIdentity::VirtualKey(context)) => Self::VirtualKey {
                 context: KeyContextView::new(py, context)?,
             },
-            Identity::MappedJwtKey(mapped, context) => Self::mapped(py, mapped, context)?,
+            Identity::MappedJwtKey(mapped, context) => Self::mapped_jwt(py, mapped, context)?,
             Identity::Jwt(jwt) => Self::jwt(py, jwt)?,
             Identity::AutoRegisteredJwt(registered) => Self::AutoRegisteredJwt {
                 claims: to_py(py, &registered.jwt.claims)?,
@@ -902,7 +902,7 @@ impl From<PublicDenial> for DenialView {
 #[pymethods]
 impl AuthOutcome {
     #[getter]
-    fn denied(&self) -> bool {
+    fn is_denied(&self) -> bool {
         self.public_denial().is_some()
     }
 
@@ -1277,7 +1277,7 @@ type Called = Result<AuthOutcome, Error>;
 
 /// A denial ends the call with an outcome. A host failure makes `resume` raise instead, so
 /// `core.drive` re-raises the host's own exception.
-fn ended<T>(result: Result<T, Error>, end: impl FnOnce(Result<T, Error>) -> Ended) -> Called {
+fn to_outcome<T>(result: Result<T, Error>, end: impl FnOnce(Result<T, Error>) -> Ended) -> Called {
     match result {
         Err(error) if error.is_host_failure() => Err(error),
         result => Ok(AuthOutcome(end(result))),
@@ -1402,7 +1402,7 @@ impl AuthCall {
         let settings = settings.0.clone();
         let provisioning = provisioning.then(|| Provisioning::from(&settings.jwt));
         call(move |host| async move {
-            ended(
+            to_outcome(
                 core::authorize_jwt(&host, &request.request(), &settings, provisioning)
                     .await
                     .map(Box::new),
@@ -1415,7 +1415,7 @@ impl AuthCall {
     fn resolve_jwt_identity(request: RequestFacts, settings: &AuthSettings) -> AuthCall {
         let settings = settings.0.clone();
         call(move |host| async move {
-            ended(
+            to_outcome(
                 core::resolve_jwt_identity(&host, &request.request(), &settings).await,
                 Ended::Resolved,
             )
@@ -1426,7 +1426,7 @@ impl AuthCall {
     fn resolve_jwt_mapping(request: RequestFacts, settings: &AuthSettings) -> AuthCall {
         let settings = settings.0.clone();
         call(move |host| async move {
-            ended(
+            to_outcome(
                 core::resolve_jwt_mapping(&host, &request.request(), &settings).await,
                 Ended::Mapped,
             )
@@ -1437,7 +1437,7 @@ impl AuthCall {
     fn verify_jwt(token: String, now: f64, settings: &AuthSettings) -> AuthCall {
         let (jwt, token) = (settings.0.jwt.clone(), Token::new(token));
         call(move |host| async move {
-            ended(
+            to_outcome(
                 jwt::verify(&host, &token, &jwt, timestamp(now)).await,
                 Ended::Verified,
             )
@@ -1459,7 +1459,7 @@ impl AuthCall {
             required_claims,
         };
         call(move |host| async move {
-            ended(
+            to_outcome(
                 jwt::verify_assertion(&host, &token, &expected, &jwt, timestamp(now)).await,
                 Ended::Verified,
             )
@@ -1488,7 +1488,7 @@ impl AuthCall {
         })
     }
 
-    fn done(&self) -> PyResult<()> {
+    fn reply_done(&self) -> PyResult<()> {
         self.stepper
             .respond("a completed step", |host_call| match host_call {
                 AuthHostCall::EvictKey { reply, .. }
@@ -1533,7 +1533,7 @@ impl AuthCall {
             })
     }
 
-    fn found(&self, found: bool) -> PyResult<()> {
+    fn reply_bool(&self, found: bool) -> PyResult<()> {
         self.stepper
             .respond("a yes or no", |host_call| match host_call {
                 AuthHostCall::CustomValidate { reply, .. }
@@ -1586,7 +1586,7 @@ impl AuthCall {
     #[pyo3(signature = (facts = None, row = None))]
     fn key(&self, facts: Option<KeyFacts>, row: Option<Py<PyAny>>) -> PyResult<()> {
         let key = match (facts, row) {
-            (Some(facts), Some(row)) => Some(keyed(facts, row)),
+            (Some(facts), Some(row)) => Some(to_keyed(facts, row)),
             (None, None) => None,
             _ => {
                 return Err(PyValueError::new_err(
@@ -1807,7 +1807,7 @@ impl AuthCall {
     ) -> PyResult<()> {
         let mapped = match (facts, row) {
             (Some(facts), Some(row)) => Some(MappedKey {
-                key: keyed(facts, row),
+                key: to_keyed(facts, row),
                 user_email,
             }),
             (None, None) => None,
