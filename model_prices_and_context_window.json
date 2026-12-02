@@ -50045,7 +50045,7 @@
         "supports_native_structured_output": true
     },
     "qwen.qwen3-next-80b-a3b": {
-        "input_cost_per_token": 1.5e-07,
+        "input_cost_per_token": 1.4e-07,
         "input_cost_per_token_flex": 7e-08,
         "input_cost_per_token_priority": 2.6e-07,
         "litellm_provider": "bedrock_converse",
