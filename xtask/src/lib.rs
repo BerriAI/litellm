@@ -10,6 +10,7 @@ pub mod console;
 pub mod coverage_gate;
 pub mod db;
 pub mod deps;
+pub mod drill;
 pub mod gates;
 pub mod gen_integrations;
 pub mod host_probe;
@@ -86,4 +87,7 @@ pub enum XtaskError {
     Release(String),
     #[error("parity error: {0}")]
     Parity(String),
+    /// A drill target, attestation or timeline was refused or malformed.
+    #[error("drill error: {0}")]
+    Drill(String),
 }
