@@ -55,12 +55,12 @@ fn priced(call: MessagesCall, base: String, identity: Option<PricingIdentity>) -
     MessagesCall {
         api_key: Some("sk-ant".into()),
         api_base: Some(base),
-        shaping: MessagesShaping {
+        call_config: MessagesCallConfig {
             settings: MessagesSettings {
                 pricing: identity,
                 ..MessagesSettings::default()
             },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         },
         ..call
     }

@@ -26,7 +26,7 @@ pub struct MessagesCall {
     pub extra_headers: Option<Map<String, Value>>,
     pub provider_specific_header: Option<ProviderSpecificHeaders>,
     pub timeout: Option<Duration>,
-    pub shaping: MessagesShaping,
+    pub call_config: MessagesCallConfig,
 }
 
 pub fn messages_body(body: Map<String, Value>) -> Result<MessagesRequest, Error> {
@@ -58,7 +58,7 @@ pub enum MessagesBody {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct MessagesShaping {
+pub struct MessagesCallConfig {
     #[serde(default)]
     pub capabilities: MessagesModelCapabilities,
     #[serde(default)]
@@ -166,39 +166,39 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::nothing_projected(json!({}), MessagesShaping::default())]
+    #[case::nothing_projected(json!({}), MessagesCallConfig::default())]
     #[case::only_drop_params(
         json!({"drop_params": true}),
-        MessagesShaping {
+        MessagesCallConfig {
             settings: MessagesSettings { drop_params: true, ..MessagesSettings::default() },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         },
     )]
     #[case::only_reasoning_auto_summary(
         json!({"reasoning_auto_summary": true}),
-        MessagesShaping {
+        MessagesCallConfig {
             settings: MessagesSettings { reasoning_auto_summary: true, ..MessagesSettings::default() },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         },
     )]
     #[case::only_additional_drop_params(
         json!({"additional_drop_params": ["tools[*].input_examples"]}),
-        MessagesShaping {
+        MessagesCallConfig {
             settings: MessagesSettings {
                 additional_drop_params: vec!["tools[*].input_examples".to_string()],
                 ..MessagesSettings::default()
             },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         },
     )]
     #[case::partial_capabilities(
         json!({"capabilities": {"supports_reasoning": true}}),
-        MessagesShaping {
+        MessagesCallConfig {
             capabilities: MessagesModelCapabilities {
                 supports_reasoning: true,
                 ..MessagesModelCapabilities::default()
             },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         },
     )]
     #[case::everything_the_python_host_projects(
@@ -220,7 +220,7 @@ mod tests {
             "request_timeout": 1800.0,
             "drops_unsupported_params": true
         }),
-        MessagesShaping {
+        MessagesCallConfig {
             vertex: VertexShaping::default(),
             settings: MessagesSettings {
                 drop_params: true,
@@ -254,13 +254,13 @@ mod tests {
             },
         },
     )]
-    fn shaping_deserializes_with_defaults_for_absent_fields(
+    fn call_config_deserializes_with_defaults_for_absent_fields(
         #[case] projected: Value,
-        #[case] expected: MessagesShaping,
+        #[case] expected: MessagesCallConfig,
     ) {
-        let shaping: MessagesShaping = serde_json::from_value(projected).unwrap();
-        assert_eq!(shaping, expected);
-        let serialized = serde_json::to_value(&shaping).unwrap();
+        let call_config: MessagesCallConfig = serde_json::from_value(projected).unwrap();
+        assert_eq!(call_config, expected);
+        let serialized = serde_json::to_value(&call_config).unwrap();
         assert_eq!(
             serialized["drop_params"],
             json!(expected.settings.drop_params)

@@ -118,7 +118,7 @@ async fn reasoning_effort_becomes_model_appropriate_thinking(
     run_message(with_fields(
         MessagesCall {
             api_base: Some(upstream.uri()),
-            shaping: MessagesShaping {
+            call_config: MessagesCallConfig {
                 capabilities: MessagesModelCapabilities {
                     supports_reasoning: true,
                     supports_adaptive_thinking: adaptive,

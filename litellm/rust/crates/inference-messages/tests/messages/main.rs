@@ -5,7 +5,7 @@ use std::{
 
 use litellm_http::{HttpSettings, Resolution};
 use litellm_inference_messages::{
-    Error, MessagesBody, MessagesCall, MessagesSettings, MessagesShaping,
+    Error, MessagesBody, MessagesCall, MessagesCallConfig, MessagesSettings,
     route::{Messages, MessagesMachine, MessagesOutput},
 };
 use litellm_inference_testing::RecordingSecrets;
@@ -92,7 +92,7 @@ fn call() -> MessagesCall {
         extra_headers: None,
         provider_specific_header: None,
         timeout: Some(Duration::from_secs(5)),
-        shaping: MessagesShaping::default(),
+        call_config: MessagesCallConfig::default(),
     }
 }
 
