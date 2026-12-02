@@ -1,6 +1,10 @@
+import fnmatch
+import importlib.util
 import os
 import re
 import sys
+import tomllib
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Final, cast
 
@@ -211,6 +215,73 @@ def test_typo_of_a_gateway_only_general_setting_suggests_that_setting(tmp_path: 
     assert _lint(tmp_path, "general_settings:\n  database_statment_timeout: 5\n") == [
         'config.yaml:2: warning: general_settings.database_statment_timeout: unknown key, '
         'did you mean "database_statement_timeout"?'
+    ]
+
+
+_WHEEL_EXCLUDES_WHILE_LINTING: Final[ContextVar[tuple[str, ...]]] = ContextVar("wheel_excludes", default=())
+
+
+class _ReadAFileTheWheelLeavesOut(Exception):
+    pass
+
+
+def _wheel_excludes() -> tuple[str, ...]:
+    maturin: Final = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["maturin"]
+    return tuple(
+        entry if isinstance(entry, str) else entry["path"]
+        for entry in maturin["exclude"]
+        if isinstance(entry, str) or entry.get("format") == "wheel"
+    )
+
+
+def _left_out_of_the_wheel(path: Path, excludes: tuple[str, ...]) -> bool:
+    return path.is_relative_to(REPO) and any(
+        fnmatch.fnmatchcase(path.relative_to(REPO).as_posix(), glob) for glob in excludes
+    )
+
+
+def _refuse_data_files_the_wheel_leaves_out(event: str, args: tuple[object, ...]) -> None:
+    excludes: Final = _WHEEL_EXCLUDES_WHILE_LINTING.get()
+    opened: Final = args[0] if event == "open" and args else None
+    if not excludes or not isinstance(opened, (str, bytes, os.PathLike)):
+        return
+    path: Final = Path(os.fsdecode(opened)).resolve()
+    if path.suffix not in (".py", ".pyc") and _left_out_of_the_wheel(path, excludes):
+        raise _ReadAFileTheWheelLeavesOut(path)
+
+
+sys.addaudithook(_refuse_data_files_the_wheel_leaves_out)
+
+
+def test_the_linter_and_the_data_files_it_reads_ship_in_the_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    excludes: Final = _wheel_excludes()
+    shipped: Final = importlib.util.find_spec("litellm.proxy.lint_config")
+    assert shipped is not None and shipped.origin is not None
+    assert not _left_out_of_the_wheel(Path(shipped.origin).resolve(), excludes)
+    spec: Final = importlib.util.spec_from_file_location("lint_config_with_empty_caches", shipped.origin)
+    assert spec is not None and spec.loader is not None
+    fresh_linter: Final = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, fresh_linter)
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(
+        "litellm_settings:\n  drop_paramz: true\ngeneral_settings:\n  database_statment_timeout: 5\n",
+        encoding="utf-8",
+    )
+    token: Final = _WHEEL_EXCLUDES_WHILE_LINTING.set(excludes)
+    try:
+        spec.loader.exec_module(fresh_linter)
+        findings: Final = [
+            fresh_linter.format_finding(Path("config.yaml"), finding)
+            for finding in fresh_linter.lint_file(config_path, ENVIRON)
+        ]
+    finally:
+        _WHEEL_EXCLUDES_WHILE_LINTING.reset(token)
+    assert findings == [
+        'config.yaml:2: warning: litellm_settings.drop_paramz: unknown key, did you mean "drop_params"?',
+        "config.yaml:4: warning: general_settings.database_statment_timeout: unknown key, "
+        'did you mean "database_statement_timeout"?',
     ]
 
 
