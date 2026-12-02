@@ -86,6 +86,11 @@ class TestTeamParallelRequestLimit:
         assert statuses == [200, 429], (
             f"one key must hold the team's only slot and the other be refused, got {statuses}"
         )
+        admitted = next(outcome for outcome in outcomes if outcome.status_code == 200)
+        assert admitted.stream_error is None and admitted.stream_done, (
+            f"the admitted stream must finish without an error event, got error {admitted.stream_error!r}, "
+            f"done {admitted.stream_done}"
+        )
         refused = next(outcome for outcome in outcomes if outcome.status_code == 429)
         assert f"Rate limit exceeded for team: {team_id}" in refused.body, (
             f"429 body must name the team scope, got: {refused.body[:300]}"
