@@ -4,6 +4,7 @@ mod agents;
 pub(crate) mod alerting;
 mod async_jobs;
 mod auth;
+mod cli_login_keys;
 pub(crate) mod billing;
 mod bridge;
 mod cache;
