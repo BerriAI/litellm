@@ -40,6 +40,7 @@ from litellm.llms.anthropic.messages.utils import (
     thinking_off_switch,
     unset_reasoning_effort,
 )
+from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
 from litellm.responses.utils import auto_reasoning_summary
 
 PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
@@ -1265,6 +1266,17 @@ class LiteLLMAnthropicMessagesAdapter:
         )
 
     @staticmethod
+    def _without_thought_output(
+        reasoning_effort: str, model: str, custom_llm_provider: str | None
+    ) -> str | Mapping[str, object]:
+        return (
+            {"effort": reasoning_effort, "summary": None}
+            if reasoning_effort != REASONING_EFFORT_OFF
+            and chat_target_accepts_reasoning_summary(model, custom_llm_provider)
+            else reasoning_effort
+        )
+
+    @staticmethod
     def _supported_effort_or(
         fallback: str | None,
         requested: object,
@@ -1480,7 +1492,9 @@ class LiteLLMAnthropicMessagesAdapter:
 
         effort_sent: Final = (
             reasoning_effort
-            if is_claude_target or not thinking
+            if is_claude_target
+            else self._without_thought_output(reasoning_effort, model, custom_llm_provider)
+            if not thinking
             else self._apply_reasoning_summary_wrapping(
                 reasoning_effort, cast(dict[str, object], thinking), model, custom_llm_provider
             )

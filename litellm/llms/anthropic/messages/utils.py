@@ -615,6 +615,7 @@ def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, depl
     return (
         model_info is not None
         and model_info.get("default_reasoning_effort") != REASONING_EFFORT_OFF
+        and model_info.get("supports_reasoning") is not False
         and (
             deployment_rounds_reasoning_effort(deployment_model_info)
             or resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) != ()
