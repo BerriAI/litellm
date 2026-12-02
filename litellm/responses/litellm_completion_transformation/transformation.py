@@ -364,7 +364,7 @@ def _previous_response_refused(
 
 
 _TOOL_CALL_ITEM_TYPES: Final = frozenset({"function_call", "custom_tool_call"})
-_TOOL_CALL_OUTPUT_ITEM_TYPES: Final = frozenset(
+TOOL_CALL_OUTPUT_ITEM_TYPES: Final = frozenset(
     {"function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"}
 )
 
@@ -387,7 +387,7 @@ def holds_an_earlier_reply(request_input: str | ResponseInputParam | None) -> bo
 
 def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
     item_type: Final = input_item.get("type")
-    if item_type in _TOOL_CALL_OUTPUT_ITEM_TYPES:
+    if item_type in TOOL_CALL_OUTPUT_ITEM_TYPES:
         return True
     return item_type in (None, "message") and input_item.get("role") != "assistant"
 
