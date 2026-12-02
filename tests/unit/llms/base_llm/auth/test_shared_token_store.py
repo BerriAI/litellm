@@ -287,6 +287,24 @@ def test_a_group_readable_cache_directory_is_refused_and_the_engine_still_mints(
     assert stored_files(loose) == []
 
 
+def test_default_store_without_a_writable_temp_directory_builds_and_the_engine_still_mints(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def no_temp_directory() -> str:
+        raise FileNotFoundError(errno.ENOENT, "No usable temporary directory found")
+
+    monkeypatch.delenv(CACHE_DIR_ENV, raising=False)
+    monkeypatch.setattr("tempfile.gettempdir", no_temp_directory)
+    poster = ScriptedPoster([token_response("first"), token_response("second")])
+
+    store = default_shared_token_store()
+    assert isinstance(store, FileTokenStore)
+    minted(store_engine(poster, store).get_token(make_spec()))
+    later = minted(store_engine(poster, store).get_token(make_spec()))
+
+    assert later.access_token.get_secret_value() == "second"
+
+
 def test_default_store_follows_the_cache_dir_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv(CACHE_DIR_ENV, "")
     assert default_shared_token_store() is None

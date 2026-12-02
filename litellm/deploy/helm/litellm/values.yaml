@@ -600,6 +600,8 @@ gateway:
   # `readOnlyRootFilesystem: true` needs writable scratch space; supply it
   # through `volumes` / `volumeMounts` above rather than expecting the chart
   # to guess the paths your workload writes to.
+  # The `metrics` and `collector` sidecars run under this securityContext too
+  # and get the same `volumeMounts`.
   securityContext: {}
   # Extra sidecar containers appended to the gateway pod, e.g. an auth or
   # egress proxy. Rendered through `tpl`, so entries may reference chart

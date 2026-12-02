@@ -11,7 +11,7 @@ import os
 import sys
 import tempfile
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol
@@ -67,6 +67,15 @@ def _directory_is_private(directory: Path) -> bool:
     return True
 
 
+def _private_directory(locate: Callable[[], Path]) -> Path | None:
+    try:
+        directory: Final = locate()
+    except OSError as e:
+        verbose_logger.warning("Token exchange cache directory cannot be located (%s); caching per process", e)
+        return None
+    return directory if _directory_is_private(directory) else None
+
+
 def _unlink(path: Path) -> None:
     with contextlib.suppress(OSError):
         path.unlink()
@@ -91,26 +100,29 @@ class FileTokenStore:
     """One ``<cache key>.json`` (mode 0600) and one ``<cache key>.lock`` (flock) per identity under a
     directory only the proxy's uid can enter; the directory is checked on first use, not at import."""
 
-    def __init__(self, directory: Path) -> None:
-        self._directory: Final = directory
+    def __init__(self, directory: Path | Callable[[], Path]) -> None:
+        self._locate: Final[Callable[[], Path]] = directory if callable(directory) else lambda: directory
         self._ready_lock: Final = threading.Lock()
-        self._ready: bool | None = None
+        self._checked: bool = False
+        self._usable_directory: Path | None = None
 
     @property
     def directory(self) -> Path:
-        return self._directory
+        return self._locate()
 
-    def _usable(self) -> bool:
+    def _usable(self) -> Path | None:
         with self._ready_lock:
-            if self._ready is None:
-                self._ready = _directory_is_private(self._directory)
-            return self._ready
+            if not self._checked:
+                self._usable_directory = _private_directory(self._locate)
+                self._checked = True
+            return self._usable_directory
 
     def load(self, key: str) -> StoredToken | None:
-        if not self._usable():
+        directory: Final = self._usable()
+        if directory is None:
             return None
         try:
-            raw: Final = (self._directory / f"{key}.json").read_bytes()
+            raw: Final = (directory / f"{key}.json").read_bytes()
             parsed: Final = _StoredTokenFile.model_validate_json(raw)
         except FileNotFoundError:
             return None
@@ -124,7 +136,8 @@ class FileTokenStore:
         )
 
     def save(self, key: str, token: StoredToken) -> None:
-        if not self._usable():
+        directory: Final = self._usable()
+        if directory is None:
             return
         body: Final = (
             _StoredTokenFile(
@@ -136,25 +149,27 @@ class FileTokenStore:
             .encode()
         )
         try:
-            _write_token_file(self._directory, key, body)
+            _write_token_file(directory, key, body)
         except OSError as e:
             verbose_logger.debug("Token exchange cache entry not written: %s", e)
 
     def delete(self, key: str) -> None:
-        if not self._usable():
+        directory: Final = self._usable()
+        if directory is None:
             return
         with contextlib.suppress(FileNotFoundError, OSError):
-            (self._directory / f"{key}.json").unlink()
+            (directory / f"{key}.json").unlink()
 
     @contextlib.contextmanager
     def lock(self, key: str) -> Generator[None]:
-        if sys.platform == "win32" or not self._usable():
+        directory: Final = None if sys.platform == "win32" else self._usable()
+        if directory is None:
             yield
             return
         import fcntl
 
         try:
-            fd: Final = os.open(self._directory / f"{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fd: Final = os.open(directory / f"{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as e:
             verbose_logger.debug("Token exchange cache lock unavailable (%s); minting without it", e)
             yield
@@ -168,6 +183,10 @@ class FileTokenStore:
             os.close(fd)
 
 
+def _default_directory() -> Path:
+    return Path(tempfile.gettempdir()) / f"litellm-token-exchange-{os.getuid()}"
+
+
 def default_shared_token_store() -> SharedTokenStore | None:
     """``LITELLM_TOKEN_EXCHANGE_CACHE_DIR`` relocates the store; setting it empty disables it. Without
     it the store lives under the temp directory, keyed by uid, so the workers of one proxy share it and
@@ -179,4 +198,4 @@ def default_shared_token_store() -> SharedTokenStore | None:
         return None
     if configured is not None:
         return FileTokenStore(Path(configured))
-    return FileTokenStore(Path(tempfile.gettempdir()) / f"litellm-token-exchange-{os.getuid()}")
+    return FileTokenStore(_default_directory)

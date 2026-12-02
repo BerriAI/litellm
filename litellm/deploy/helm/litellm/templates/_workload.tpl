@@ -186,6 +186,9 @@ spec:
           volumeMounts:
             - name: prometheus-multiproc
               mountPath: {{ include "litellm.gateway.prometheusMultiprocDir" . }}
+            {{- with .Values.gateway.volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           readinessProbe:
             tcpSocket: { port: metrics }
             periodSeconds: 10

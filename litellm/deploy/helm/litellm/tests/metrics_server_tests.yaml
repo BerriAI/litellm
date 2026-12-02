@@ -136,6 +136,30 @@ tests:
             app.kubernetes.io/component: gateway
         template: gateway/service-metrics.yaml
 
+  - it: gives the sidecar the gateway's writable mounts so it starts on a read-only root filesystem
+    template: gateway/deployment.yaml
+    set:
+      gateway.metricsServer.enabled: true
+      gateway.securityContext:
+        readOnlyRootFilesystem: true
+      gateway.volumes:
+        - name: tmp
+          emptyDir: {}
+      gateway.volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[1].volumeMounts
+          value:
+            - name: prometheus-multiproc
+              mountPath: /tmp/litellm_prometheus_multiproc
+            - name: tmp
+              mountPath: /tmp
+
   - it: rejects a metrics port equal to the gateway port
     template: gateway/deployment.yaml
     set:
