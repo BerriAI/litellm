@@ -21,6 +21,7 @@ mod admin_parity;
 mod admin_passthrough;
 mod admin_playground;
 mod admin_policies;
+mod admin_policy_templates;
 mod admin_pricing;
 mod admin_prompts;
 mod admin_request_logs;
