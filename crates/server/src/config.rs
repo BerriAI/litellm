@@ -4076,6 +4076,8 @@ pub(crate) struct RequestLogSection {
     #[serde(deserialize_with = "de_duration")]
     pub(crate) drop_warning_window: Duration,
     pub(crate) drop_warning_threshold: u64,
+    /// Most spans one `GET /v1/traces/{trace_id}` returns.
+    pub(crate) trace_max_spans: u32,
 }
 
 impl Default for RequestLogSection {
@@ -4101,6 +4103,7 @@ impl Default for RequestLogSection {
             health_check_days: 90,
             drop_warning_window: Duration::from_secs(300),
             drop_warning_threshold: 0,
+            trace_max_spans: 1_000,
         }
     }
 }
@@ -4133,6 +4136,7 @@ impl RequestLogSection {
                 self.auth_failure_per_ip_per_minute,
             ),
             ("request_log.rollup_days", self.rollup_days),
+            ("request_log.trace_max_spans", self.trace_max_spans),
             ("request_log.health_check_days", self.health_check_days),
         ] {
             if value == 0 {

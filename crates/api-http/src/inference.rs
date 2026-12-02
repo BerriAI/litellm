@@ -6,6 +6,7 @@
 //! the pipeline's answer into a response, and renders every refusal through [`crate::error`].
 
 pub mod harness;
+pub mod traces;
 
 use std::convert::Infallible;
 use std::future::Future;
