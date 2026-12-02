@@ -1196,6 +1196,36 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         URL_SAFE_NO_PAD.encode(iter::once(0).chain(bytes).collect::<Vec<u8>>())
     }
 
+    /// Set in the child process `only_the_fips_build_refuses_a_provider_installed_before_it` runs itself in.
+    const PROVIDER_TEST_CHILD: &str = "LITELLM_JWT_PROVIDER_TEST_CHILD";
+
+    /// The provider is process-wide and the `settings` fixture installs it, so the test reruns itself alone in a child
+    /// process that installs RustCrypto's provider first.
+    #[rstest]
+    fn only_the_fips_build_refuses_a_provider_installed_before_it() {
+        if std::env::var_os(PROVIDER_TEST_CHILD).is_some() {
+            let _ = rust_crypto::DEFAULT_PROVIDER.install_default();
+            let expected = match cfg!(feature = "fips") {
+                true => Err(OtherJwtCryptoProvider),
+                false => Ok(()),
+            };
+            assert_eq!(install_crypto_provider(), expected);
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::only_the_fips_build_refuses_a_provider_installed_before_it"),
+            ])
+            .env(PROVIDER_TEST_CHILD, "1")
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(stdout.contains("test result: ok. 1 passed"), "{stdout}");
+    }
+
     #[rstest]
     #[case::n(zero_prefixed(RSA_A_N), "AQAB")]
     #[case::e(RSA_A_N.to_owned(), "AAEAAQ")]
