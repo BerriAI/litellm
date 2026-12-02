@@ -31,6 +31,7 @@ from litellm.llms.anthropic.pass_through.utils import (
     prompt_cache_key_from_user_id,
     reasoning_off_level,
     thinking_off_switch,
+    unset_reasoning_effort,
 )
 
 PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
@@ -1401,7 +1402,11 @@ class LiteLLMAnthropicMessagesAdapter:
         )
         unset_effort: Final = partial(
             supported_effort_or,
-            ANTHROPIC_DEFAULT_EFFORT if default_effort is None else None,
+            (
+                unset_reasoning_effort(model, custom_llm_provider, deployment_model_info=deployment_model_info)
+                if default_effort is None
+                else None
+            ),
             default_effort,
             param="reasoning_effort",
         )

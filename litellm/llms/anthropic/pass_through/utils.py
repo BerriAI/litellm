@@ -538,13 +538,31 @@ def _cost_map_model(model: str, deployment_model_info: object) -> str:
 
 
 def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> bool:
-    from litellm.router_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+    from litellm.router_utils.reasoning_effort_capability import (
+        deployment_rounds_reasoning_effort,
+        resolve_supported_reasoning_efforts,
+    )
 
     model_info: Final = _deployment_model_info(model, custom_llm_provider, deployment_model_info)
     return (
         model_info is not None
         and model_info.get("default_reasoning_effort") != REASONING_EFFORT_OFF
-        and resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) != ()
+        and (
+            deployment_rounds_reasoning_effort(deployment_model_info)
+            or resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) != ()
+        )
+    )
+
+
+def unset_reasoning_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> str:
+    from litellm.litellm_core_utils.reasoning_effort_utils import ANTHROPIC_DEFAULT_EFFORT
+
+    model_info: Final = _deployment_model_info(model, custom_llm_provider, deployment_model_info)
+    declared: Final = model_info.get("default_reasoning_effort") if model_info is not None else None
+    return (
+        declared
+        if isinstance(declared, str) and declared in KNOWN_REASONING_EFFORTS and declared != REASONING_EFFORT_OFF
+        else ANTHROPIC_DEFAULT_EFFORT
     )
 
 

@@ -125,6 +125,11 @@ REASONING_EFFORT_STRENGTH_RANK: Final = MappingProxyType(
 DEFAULT_REASONING_EFFORT: Final = "default"
 
 
+def deployment_rounds_reasoning_effort(deployment_model_info: object) -> bool:
+    declared: Final = deployment_reasoning_effort_levels(as_str_mapping(deployment_model_info))
+    return declared is not None and any(level in REASONING_EFFORT_STRENGTH_ORDER for level in declared)
+
+
 def nearest_declared_reasoning_effort(requested: str, declared: Sequence[str]) -> str:
     """Rounds a request up to the weakest declared level at least as strong as it, and down to the
     strongest declared level when it asks for more than the model has, so the caller gets no less

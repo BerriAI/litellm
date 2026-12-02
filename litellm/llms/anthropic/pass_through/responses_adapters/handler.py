@@ -69,6 +69,7 @@ from ..utils import (
     normalize_reasoning_effort_value,
     reasoning_off_level,
     thinking_off_switch,
+    unset_reasoning_effort,
 )
 from .streaming_iterator import AnthropicResponsesStreamWrapper
 from .transformation import LiteLLMAnthropicToResponsesAPIAdapter
@@ -502,6 +503,11 @@ def _build_responses_kwargs(
             forwarded_kwargs.get("model_info"), optional_str(forwarded_kwargs.get("custom_llm_provider"))
         ),
         default_effort=deployment_effort,
+        unset_effort=unset_reasoning_effort(
+            model,
+            optional_str(forwarded_kwargs.get("custom_llm_provider")),
+            deployment_model_info=forwarded_kwargs.get("model_info"),
+        ),
     )
     system_instructions: Final = responses_kwargs.get("instructions")
 
