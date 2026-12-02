@@ -31,6 +31,8 @@ use litellm_app::admin::spend::SpendAdmin;
 use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
 use litellm_app::admin::throttle::{AdminRateGate, AdminThrottle, AdminThrottleConfig};
 use litellm_app::admin::users::UserAdmin;
+use litellm_app::agents::identity::ManagedIdentityVerifier;
+use litellm_app::agents::managed_auth::ManagedAuth;
 use litellm_app::auth::bootstrap::Bootstrapper;
 use litellm_app::billing::{HeartbeatWorkerCheck, ManualResolution};
 use litellm_app::config::SnapshotHandle;
@@ -72,6 +74,7 @@ use litellm_infra_postgres::admin_tenancy::PgTenancyAdminRepo;
 use litellm_infra_postgres::admin_users::{
     PgEndUserAdminRepo, PgServiceAccountTagRepo, PgUserAdminRepo,
 };
+use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::billing_ops::PgBillingOpsRepo;
@@ -136,8 +139,12 @@ type External = IdentityAuth<PgIdentityRepo, Webhooks, PgIdentityRepo, SystemClo
 
 /// The authentication chain of every API request (§8.21.8): virtual keys, trusted proxy headers,
 /// JWT, OAuth2 introspection and the custom webhook, in the fixed order.
-pub(crate) type Api =
-    ApiAuthenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen, External, Tokens>;
+pub(crate) type Api = ManagedAuth<
+    ApiAuthenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen, External, Tokens>,
+    IdentityDirectory<PgIdentityRepo>,
+    JwtVerifier,
+    PgAgentIdentityRepo,
+>;
 
 /// The headers the authentication methods read, as the identity directory configures them now.
 pub(crate) struct DirectoryHeaders(IdentityDirectory<PgIdentityRepo>);
@@ -183,7 +190,7 @@ pub(crate) struct Identity {
     edge: PublicEdge,
     /// The one per client address window of every route of the public catalog.
     public_limiter: Arc<litellm_api_http::mcp::public::IpLimiter>,
-    directory: IdentityDirectory<PgIdentityRepo>,
+    pub(crate) directory: IdentityDirectory<PgIdentityRepo>,
     evaluator: Arc<LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>>,
     service: Arc<LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>>,
     license_repo: PgLicenseRepo,
@@ -299,27 +306,36 @@ pub(crate) async fn build(
             ..IntrospectionSettings::default()
         },
     );
-    let api = Arc::new(
-        ApiAuthenticator::with_external(
-            Arc::clone(parts.authenticator),
-            IdentityAuth::new(
-                directory.clone(),
-                webhooks(&parts, &policy),
-                identity_repo.clone(),
-                SystemClock,
-                UlidGen,
-            ),
-        )
-        .with_bearer(TokenAuth::new(
+    let chain = ApiAuthenticator::with_external(
+        Arc::clone(parts.authenticator),
+        IdentityAuth::new(
+            directory.clone(),
+            webhooks(&parts, &policy),
+            identity_repo.clone(),
+            SystemClock,
+            UlidGen,
+        ),
+    )
+    .with_bearer(TokenAuth::new(
+        directory.clone(),
+        jwt.clone(),
+        introspector.clone(),
+        orchestrator(&sessions),
+        secrets(&parts),
+        gate.clone(),
+        SystemClock,
+    ));
+    // A token whose application is bound to an agent is that agent's identity, never a user's
+    // and never an administrator's (§8.23.7).
+    let api = Arc::new(ManagedAuth::new(
+        chain,
+        Arc::new(ManagedIdentityVerifier::new(
             directory.clone(),
             jwt.clone(),
-            introspector.clone(),
-            orchestrator(&sessions),
-            secrets(&parts),
-            gate.clone(),
-            SystemClock,
+            PgAgentIdentityRepo::new(parts.pools),
         )),
-    );
+        parts.snapshot.clone(),
+    ));
     let saml: Arc<dyn SamlVerifier> = Arc::new(BergshamraSamlVerifier::new());
     let providers = Arc::new(ProviderAdmin::new(
         identity_repo.clone(),
@@ -345,7 +361,8 @@ pub(crate) async fn build(
     let sso = match &parts.login_capture {
         Some(sink) => sso.with_login_capture(Arc::clone(sink)),
         None => sso,
-    };
+    }
+    .with_verified_subjects(Arc::new(PgAgentIdentityRepo::admin(parts.pools)));
     let local = Arc::new(LocalLogin::new(
         Argon2Hasher::new(),
         HibpClient::new(parts.http),

@@ -641,6 +641,11 @@ impl AdminRig {
             public_edge.clone(),
             Arc::clone(&api),
         );
+        let routing_subscription_routes = super::admin_routing_subscriptions::routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
         let app = admin_router(state)
             .merge(workflow_routes)
             .merge(compliance_routes)
@@ -669,6 +674,7 @@ impl AdminRig {
             .merge(pricing_routes)
             .merge(passthrough_routes)
             .merge(plugin_routes)
+            .merge(routing_subscription_routes)
             .merge(public);
         AdminRig {
             base,

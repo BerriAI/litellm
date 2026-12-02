@@ -7,7 +7,7 @@ use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    AgentId, CredentialId, DeploymentId, ModelGroupId, OrgId, RouterProfileId,
+    AgentId, CredentialId, DeploymentId, ModelGroupId, OrgId, RouterProfileId, SubscriptionAccountId,
 };
 use litellm_domain::platform::agent::record::CardVersion;
 use litellm_domain::router::fallback::FallbackPolicy;
@@ -446,7 +446,7 @@ impl ModelAdminRepo for PgModelAdminRepo {
             DeploymentRecord,
             "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
              d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, \
-             d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+             d.subscription_account_id, d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
              mg.kind AS group_kind \
              FROM deployments d \
              JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \
@@ -472,7 +472,7 @@ impl ModelAdminRepo for PgModelAdminRepo {
             DeploymentRecord,
             "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
              d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, \
-             d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+             d.subscription_account_id, d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
              mg.kind AS group_kind \
              FROM deployments d \
              JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \
@@ -555,7 +555,8 @@ impl ModelAdminRepo for PgModelAdminRepo {
             "UPDATE deployments SET provider = $3, endpoint = $4, credential_id = $5, \
              admin_state = $6, rpm = $7, tpm = $8, ptu_count = $9, cost_per_ptu_per_hour = $10, \
              upstream_model = $11, protocol = $12, weight = $13, region = $14, tags = $15, \
-             params = $16, version = version + 1, updated_at = now() \
+             params = $16, subscription_account_id = $17, version = version + 1, \
+             updated_at = now() \
              WHERE id = $1 AND version = $2 AND deleted_at IS NULL RETURNING version",
             id,
             signed(expected_version)?,
@@ -575,7 +576,8 @@ impl ModelAdminRepo for PgModelAdminRepo {
             i32::try_from(d.weight).map_err(|_| ModelRepoError::Invalid)?,
             d.region,
             &d.tags,
-            encode("params", &d.params)?
+            encode("params", &d.params)?,
+            d.subscription_account.map(|a| to_uuid(a.ulid()))
         )
         .fetch_optional(&mut *tx)
         .await
@@ -649,6 +651,20 @@ impl ModelAdminRepo for PgModelAdminRepo {
         )
         .await?;
         tx.commit().await.map_err(db)
+    }
+
+    async fn subscription_account_owner(
+        &self,
+        id: SubscriptionAccountId,
+    ) -> Result<Option<Option<OrgId>>, ModelRepoError> {
+        let row = sqlx::query!(
+            "SELECT owner_org FROM subscription_accounts WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|r| r.owner_org.map(org_id)))
     }
 
     async fn credential_binding(

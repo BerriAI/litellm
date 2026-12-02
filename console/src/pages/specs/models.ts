@@ -6,6 +6,7 @@ const DEPLOYMENTS = '/admin/v1/deployments';
 const CREDENTIALS = '/admin/v1/credentials';
 const CATALOG = '/admin/v1/catalog-versions';
 const PASSTHROUGH = '/admin/v1/passthrough-endpoints';
+const ROUTER_PROFILES = '/admin/v1/router-profiles';
 const ADJUSTMENTS = '/admin/v1/cost-adjustments';
 const OVERRIDES = '/admin/v1/price-overrides';
 const KEYS = '/admin/v1/keys';
@@ -155,11 +156,38 @@ export const modelSpecs: Readonly<Record<string, PageSpec>> = {
       setting(`${GROUPS}/{id}/routing-policy`, { value: 'routing_policy', version: 'version', needs: 'routing:write' }),
       setting(`${GROUPS}/{id}/fallbacks`, { version: 'version', omit: ['version'], needs: 'routing:write' }),
     ],
-    smart_router_config_test_validate: unavailable(
-      '/admin/v1/router-profiles',
-      '/admin/v1/router-profiles/{id}/test-routing',
-      '/admin/v1/router-profiles/{id}/validate',
-    ),
+    smart_router_config_test_validate: [
+      list(ROUTER_PROFILES, {
+        columns: ['id', 'name', 'kind', 'default_target', 'tags', 'org_id', 'version'],
+        create: {
+          method: 'POST',
+          path: ROUTER_PROFILES,
+          needs: 'router_profiles:write',
+          fields: [text('name', true), text('kind', true), json('config', true), text('default_target'), names('tags'), text('org_id')],
+        },
+        rowActions: [
+          row('delete', 'DELETE', `${ROUTER_PROFILES}/{id}`, {
+            confirm: true,
+            etagFrom: `${ROUTER_PROFILES}/{id}`,
+            needs: 'router_profiles:write',
+          }),
+        ],
+      }),
+      form('save', {
+        method: 'PATCH',
+        path: `${ROUTER_PROFILES}/{id}`,
+        etagFrom: `${ROUTER_PROFILES}/{id}`,
+        needs: 'router_profiles:write',
+        fields: [id, text('name'), json('config'), text('default_target'), names('tags')],
+      }),
+      form('validate', {
+        method: 'POST',
+        path: `${ROUTER_PROFILES}/validate`,
+        needs: 'router_profiles:write',
+        fields: [text('kind', true), json('config', true), text('default_target'), text('org_id')],
+      }),
+      unavailable('/admin/v1/router-profiles/test-routing'),
+    ],
     passthrough_endpoints: [
       list(PASSTHROUGH, {
         columns: ['id', 'path', 'target', 'auth', 'cost_per_request', 'max_cost_per_request', 'methods', 'org_id', 'version'],

@@ -102,6 +102,31 @@ describe('models', () => {
     expect((await items('/admin/v1/model-groups')).some((item) => item.id === globalGroup)).toBe(true);
   });
 
+
+  it('pages_models::router_profile_validate_itemizes_every_rule_and_an_org_admin_cannot_write_a_global_profile', async () => {
+    const gateway = wire();
+    await signIn(gateway.admin);
+    const report = await request<{ valid: boolean; issues: { path: string; code: string }[] }>(
+      'POST',
+      '/admin/v1/router-profiles/validate',
+      { body: { kind: 'semantic', config: { routes: [], embedding_model: 'no-such-group' }, default_target: 'no-such-group' } },
+    );
+    expect(report.data.valid).toBe(false);
+    expect(report.data.issues.map((issue) => issue.path)).toEqual(expect.arrayContaining(['routes', 'embedding_model', 'default_target']));
+    expect((await items('/admin/v1/router-profiles')).length).toBe(0);
+    cleanup();
+    clearBrowserCookies();
+    await openAs('org_admin', 'models-and-endpoints');
+    const section = await sectionOf('models-and-endpoints', 'smart_router_config_test_validate');
+    await settled(section);
+    expect(within(section).getAllByRole('button', { name: say('actions.create') }).length).toBeGreaterThan(0);
+    const refused = await request('POST', '/admin/v1/router-profiles', {
+      body: { name: 'global-router', kind: 'adaptive', config: {} },
+      idempotencyKey: crypto.randomUUID(),
+    }).catch((error: unknown) => error);
+    expect((refused as { status?: number }).status).toBe(403);
+  });
+
   it('pages_models::api_reference_renders_documents_as_text_with_no_remote_assets', async () => {
     const { view } = await openAs('admin', 'api-reference');
     const section = await sectionOf('api-reference', 'admin_and_data_plane_documents');

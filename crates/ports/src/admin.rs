@@ -9,7 +9,9 @@ use litellm_domain::admission::models::WildcardPolicy;
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
-use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId, RouterProfileId};
+use litellm_domain::ids::{
+    CredentialId, DeploymentId, ModelGroupId, OrgId, RouterProfileId, SubscriptionAccountId,
+};
 use litellm_domain::router::fallback::FallbackPolicy;
 use litellm_domain::router::policy::RoutingPolicy;
 use litellm_domain::usage::detail::EndpointFamily;
@@ -213,6 +215,13 @@ pub trait ModelAdminRepo: Send + Sync {
         &self,
         id: CredentialId,
     ) -> impl Future<Output = Result<Option<CredentialBinding>, ModelRepoError>> + Send;
+
+    /// The owner of a live subscription account: `None` when there is no such account,
+    /// `Some(None)` for a gateway-wide one.
+    fn subscription_account_owner(
+        &self,
+        id: SubscriptionAccountId,
+    ) -> impl Future<Output = Result<Option<Option<OrgId>>, ModelRepoError>> + Send;
 }
 
 /// Credential metadata for the management API; the payload is never read here.

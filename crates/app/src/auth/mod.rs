@@ -42,8 +42,8 @@ use litellm_domain::authz::{
 };
 use litellm_domain::identity::login::normalize_login_name;
 use litellm_domain::ids::{
-    ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TeamId,
-    UserId,
+    AgentId, ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId,
+    TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
@@ -87,6 +87,9 @@ pub const MASTER_KEY_MIN_CHARS: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     pub key: Option<ApiKeyId>,
+    /// The agent the key acts as (§8.23.7): the actor of the calls it makes; `None` for every
+    /// other caller. The agent attribution of settlement reads it.
+    pub agent: Option<AgentId>,
     pub via: AuthMethod,
     pub org: OrgId,
     pub team: TeamId,
@@ -1095,6 +1098,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
     );
     Ok(Principal {
         key: Some(key.id),
+        agent: key.agent,
         via: AuthMethod::VirtualKey,
         org: key.org,
         team: key.team,
@@ -1164,6 +1168,7 @@ fn assemble_keyless(
     );
     let subject = keyless_subject(selection.method, org_id, team_id, owner, &selection.scopes);
     Ok(Principal {
+        agent: None,
         key: None,
         via: selection.method,
         org: org_id,
@@ -1226,6 +1231,7 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
     );
     let scopes = BTreeSet::from([KeyScope::Inference]);
     Ok(Principal {
+        agent: None,
         key: None,
         via: AuthMethod::System,
         org: config.org.id,

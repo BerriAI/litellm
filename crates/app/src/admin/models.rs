@@ -18,7 +18,9 @@ use litellm_domain::admission::models::{
 };
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
-use litellm_domain::ids::{CredentialId, DeploymentId, EventId, ModelGroupId, OrgId};
+use litellm_domain::ids::{
+    CredentialId, DeploymentId, EventId, ModelGroupId, OrgId, SubscriptionAccountId,
+};
 use litellm_domain::integrations::binding::origin_matches;
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
@@ -201,6 +203,9 @@ pub struct DeploymentPatch {
     pub tpm: Option<Option<u64>>,
     pub ptu_count: Option<Option<u32>>,
     pub cost_per_ptu_per_hour: Option<Option<Decimal>>,
+    /// The subscription account that covers the deployment's calls (§8.23.20); `Some(None)`
+    /// ends the coverage.
+    pub subscription_account: Option<Option<SubscriptionAccountId>>,
 }
 
 /// What a connection check is run against.
@@ -710,6 +715,7 @@ where
             tpm: draft.tpm,
             ptu_count: draft.ptu_count,
             cost_per_ptu_per_hour: draft.cost_per_ptu_per_hour,
+            subscription_account: None,
         }
     }
 
@@ -769,6 +775,11 @@ where
         }
         if let Some(cost) = patch.cost_per_ptu_per_hour {
             next.cost_per_ptu_per_hour = cost;
+        }
+        if let Some(account) = patch.subscription_account {
+            self.check_subscription_account(account, next.owner_org)
+                .await?;
+            next.subscription_account = account;
         }
         self.check_deployment(&next, &group).await?;
         next.version = self
@@ -886,6 +897,32 @@ where
 
     pub fn providers(&self) -> Vec<ProviderEntry> {
         self.providers.providers()
+    }
+
+    /// A subscription account may cover only the deployments of its own owner: an account of
+    /// another organization, or a gateway-wide one for an organization's deployment, would mark
+    /// calls as covered by a fee their owner does not pay (there is no usability rule for
+    /// accounts, so the match is exact and fails closed).
+    async fn check_subscription_account(
+        &self,
+        account: Option<SubscriptionAccountId>,
+        deployment_owner: Option<OrgId>,
+    ) -> Result<(), AdminFailure> {
+        let Some(account) = account else {
+            return Ok(());
+        };
+        let owner = self
+            .repo
+            .subscription_account_owner(account)
+            .await
+            .map_err(repo_failure)?;
+        match owner {
+            Some(owner) if owner == deployment_owner => Ok(()),
+            _ => Err(field(
+                "subscription_account_id",
+                "the account does not exist or belongs to another owner",
+            )),
+        }
     }
 
     /// The document rules of a deployment against its group.

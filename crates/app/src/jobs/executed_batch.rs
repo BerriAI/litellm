@@ -21,7 +21,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::billing::{
-    ChargePolicy, OperationRole, SettlementBasis, SettlementContract, Slot, UsageOrigin,
+    OperationRole, SettlementBasis, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::ids::{ModelGroupId, RequestId};
 use litellm_domain::jobs::bounds::{BatchEndpoint, BatchLine, BoundError, MAX_BATCH_LINES};
@@ -488,7 +488,7 @@ fn plan_of(request_id: RequestId, facts: &[LineFacts], range: &Range<usize>) -> 
                 origin: UsageOrigin::User,
                 resource: ResourceRef::ModelGroup(line.group),
                 contract: SettlementContract::Metered,
-                charge: ChargePolicy::Billable,
+                charge: line.charge,
                 bound: line.bound.clone(),
                 priced_at: line.priced_at,
             })

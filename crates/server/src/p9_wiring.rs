@@ -8,8 +8,9 @@ use crate::ops_wiring::{PgTeamSealer, SharedSealer};
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
-    agents, claude_code_plugins, compliance as admin_compliance, mcp_settings, memories, policies,
-    prompts, sandbox, search_tools, skills, vector_stores, workflows as admin_workflows,
+    agent_identity, agents, claude_code_plugins, compliance as admin_compliance, mcp_settings,
+    memories, policies, prompts, router_profiles, sandbox, search_tools, skills,
+    subscription_accounts, vector_stores, workflows as admin_workflows,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
 use litellm_api_http::inference::AgentChatEntry;
@@ -24,6 +25,7 @@ use litellm_api_http::skill_hub;
 use litellm_api_http::skills_local::{self, PublicSkillsApi};
 use litellm_api_http::workflows::{self, WorkflowsApi};
 use litellm_app::admin::spend::SpendAdmin;
+use litellm_app::agents::identity::AgentIdentityAdmin;
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
     SystemTeamSealer,
@@ -42,6 +44,7 @@ use litellm_app::platform::memory::MemoryAdmin;
 use litellm_app::platform::memory::MemoryService;
 use litellm_app::platform::skills::SkillAdmin;
 use litellm_app::platform::skills::{SkillDeps, SkillEdge, SkillService, SkillsThrottle};
+use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
 use litellm_app::platform::traces::TraceService;
 use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
 use litellm_app::resources::vector_stores::{
@@ -51,6 +54,7 @@ use litellm_app::resources::{BindingSealer, Deleters, ManagedResourceService, Re
 use litellm_app::platform::compliance::ComplianceAdmin;
 use litellm_app::platform::workflows::WorkflowService;
 use litellm_app::router::smart::Embedder;
+use litellm_app::router::smart::admin::RouterProfileAdmin;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
 };
@@ -61,6 +65,8 @@ use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_documents::ZipInspector;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
+use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
+use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
@@ -72,6 +78,8 @@ use litellm_infra_postgres::memories::PgMemoryRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::settings::PgSettingsRepo;
 use litellm_infra_postgres::skills::PgSkillRepo;
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
+use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
 use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_redis::RedisLimiter;
 use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
@@ -537,6 +545,35 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         )),
         identity.edge(),
     );
+    let subscription_routes = subscription_accounts::router(
+        identity.admin_auth(),
+        Arc::new(SubscriptionAccountAdmin::new(
+            PgSubscriptionAdminRepo::new(pools),
+            PgIdempotencyRepo::new(pools),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
+    let router_profile_routes = router_profiles::router(
+        identity.admin_auth(),
+        Arc::new(RouterProfileAdmin::new(
+            PgRouterProfileAdminRepo::new(pools),
+            PgIdempotencyRepo::new(pools),
+            UlidGen,
+            identity.gate.clone(),
+        )),
+        identity.edge(),
+    );
+    let identity_routes = agent_identity::router(
+        identity.admin_auth(),
+        Arc::new(AgentIdentityAdmin::new(
+            identity.directory.clone(),
+            PgAgentIdentityRepo::new(pools),
+            PgAgentIdentityRepo::admin(pools),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
     search
         .merge(probe_routes)
         .merge(allowance_routes)
@@ -549,6 +586,9 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(resource_routes)
         .merge(workflow_routes)
         .merge(compliance_routes)
+        .merge(subscription_routes)
+        .merge(router_profile_routes)
+        .merge(identity_routes)
 }
 
 /// What the external prompt sync job is assembled from.

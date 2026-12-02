@@ -977,3 +977,51 @@ async fn executed_batch_belongs_to_its_creator_alone() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn lines_of_a_group_whose_deployments_are_all_covered_settle_metered_only() {
+    crate::support::bounded(async {
+        let mut e = plain("exec_covered", config(1000, 4)).await;
+        let line_deployment = sqlx::query_scalar!(
+            r#"SELECT d.id FROM deployments d JOIN model_groups g ON g.id = d.model_group_id
+               WHERE g.name = $1"#,
+            LINE_MODEL
+        )
+        .fetch_one(e.w.rig.pg())
+        .await
+        .unwrap();
+        crate::app::inference::subscription_coverage::cover(
+            &e.w.rig,
+            litellm_domain::ids::DeploymentId::new(from_uuid(line_deployment)),
+        )
+        .await;
+        e.w.rig.publish().await;
+        let owner = e.w.owner().await;
+        let (made, request) = e.submit(&owner, &numbered(LINE_MODEL, 3)).await;
+        let made = made.unwrap();
+        e.drain().await;
+        e.settle_job(&made.id).await;
+        let lines = sqlx::query!(
+            r#"SELECT charge_policy, settled_amount FROM billing_operations
+               WHERE request_id = $1 AND part_index >= 1"#,
+            to_uuid(request.ulid())
+        )
+        .fetch_all(e.w.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines.iter().all(|l| l.charge_policy == "metered_only"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| l.settled_amount > Some(Decimal::ZERO)));
+        assert_eq!(
+            crate::app::inference::attached::key_account(&e.w.rig).await.0,
+            Decimal::ZERO,
+            "the budget account holds none of it"
+        );
+        e.w.close().await;
+    })
+    .await;
+}

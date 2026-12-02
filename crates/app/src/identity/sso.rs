@@ -21,11 +21,12 @@ use std::time::Duration;
 
 use jiff::SignedDuration;
 use litellm_domain::identity::provider::{
-    ProviderConfig, ProviderKind, SamlConfig, required_features,
+    OidcTemplate, ProviderConfig, ProviderKind, SamlConfig, required_features,
 };
 use litellm_domain::ids::IdentityProviderId;
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{Entitlement, entitled};
+use litellm_ports::agent_identity::{VerifiedSubjectLogin, VerifiedSubjectSink};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::identity::{
     IdentityRepo, IdpError, LoginRepo, OidcClient, OidcCredentials, OidcExchange, ProviderRow,
@@ -183,6 +184,7 @@ pub struct Sso<L, S, C, I, G, W, F, O, K, V, P> {
     saml_base: Url,
     default_return_to: String,
     login_capture: Option<Arc<dyn LoginCaptureSink>>,
+    subjects: Option<Arc<dyn VerifiedSubjectSink>>,
 }
 
 /// A provider the sign-in page may offer.
@@ -235,7 +237,15 @@ where
             saml_base: endpoint(public_base_url, &["auth", "v1", "saml"])?,
             default_return_to: DEFAULT_RETURN_TO.to_owned(),
             login_capture: None,
+            subjects: None,
         })
+    }
+
+    /// Records every person who completes an interactive login at a tenant-pinned Microsoft
+    /// provider as a verified subject, so a delegated token of theirs can be accepted (§8.23.7).
+    pub fn with_verified_subjects(mut self, sink: Arc<dyn VerifiedSubjectSink>) -> Self {
+        self.subjects = Some(sink);
+        self
     }
 
     /// Hands the IdP tokens of every completed OIDC login to `sink`, after the session exists.
@@ -376,10 +386,20 @@ where
             )
             .await
             .map_err(SsoError::Idp)?;
+        let subject = microsoft_subject(cfg, &completed.assertion);
         let (user, session) = self
             .login
             .complete_with_user(completed.assertion, ctx)
             .await?;
+        if let (Some(sink), Some((issuer, tenant_id, oid))) = (&self.subjects, subject) {
+            sink.register(VerifiedSubjectLogin {
+                user,
+                issuer,
+                tenant_id,
+                oid,
+            })
+            .await;
+        }
         if let Some(sink) = &self.login_capture {
             sink.capture(LoginCapture {
                 user,
@@ -734,4 +754,26 @@ where
     ) -> impl Future<Output = Result<String, SsoError>> + Send {
         Sso::saml_metadata(self, provider)
     }
+}
+
+/// The tenant issuer, the tenant and the object id of a person who signed in at a Microsoft
+/// provider pinned to one tenant: only an assertion that carries that tenant and an `oid` counts.
+fn microsoft_subject(
+    cfg: &litellm_domain::identity::provider::OidcConfig,
+    assertion: &litellm_domain::identity::login::VerifiedAssertion,
+) -> Option<(String, String, String)> {
+    let OidcTemplate::Microsoft { tenant_id, .. } = &cfg.template else {
+        return None;
+    };
+    if assertion.tenant.as_deref() != Some(tenant_id.as_str()) {
+        return None;
+    }
+    let oid = assertion.claims.get("oid")?.first()?.clone();
+    (!oid.is_empty()).then(|| {
+        (
+            format!("https://login.microsoftonline.com/{tenant_id}/v2.0"),
+            tenant_id.clone(),
+            oid,
+        )
+    })
 }

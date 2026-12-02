@@ -449,3 +449,24 @@ async fn provider_job_ref_never_in_debug_or_logs() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_job_on_a_covered_deployment_is_admitted_metered_only() {
+    crate::support::bounded(async {
+        let mut w = world("job_covered").await;
+        crate::app::inference::subscription_coverage::cover(&w.rig, w.deployment).await;
+        w.rig.publish().await;
+        let owner = w.owner().await;
+        w.create(&owner).await.unwrap();
+        let policies = sqlx::query_scalar!(
+            r#"SELECT DISTINCT charge_policy AS "charge_policy!" FROM billing_operations"#
+        )
+        .fetch_all(w.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(policies, ["metered_only"]);
+        w.close().await;
+    })
+    .await;
+}

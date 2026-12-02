@@ -913,3 +913,41 @@ async fn a_session_prices_under_the_margin_in_force_when_it_connected() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_window_on_a_covered_deployment_is_admitted_metered_only() {
+    bounded(async {
+        let mut w = open("rt_covered").await;
+        let deployment = sqlx::query_scalar!("SELECT id FROM deployments LIMIT 1")
+            .fetch_one(w.rig.pg())
+            .await
+            .unwrap();
+        crate::app::inference::subscription_coverage::cover(
+            &w.rig,
+            litellm_domain::ids::DeploymentId::new(litellm_infra_postgres::ids::from_uuid(
+                deployment,
+            )),
+        )
+        .await;
+        w.rig.publish().await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| {
+            r.len() == 1 && r[0].state == "dispatched"
+        })
+        .await;
+        let policy = sqlx::query_scalar!(
+            r#"SELECT charge_policy FROM billing_operations
+               WHERE request_id = $1 AND state = 'dispatched' LIMIT 1"#,
+            litellm_infra_postgres::ids::to_uuid(run.request.ulid())
+        )
+        .fetch_one(w.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(policy, "metered_only");
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}

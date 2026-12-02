@@ -135,6 +135,19 @@ impl RouterProfileConfig {
         }
     }
 
+    /// The licensed capabilities the profile uses (§8.17.4 table A, `auto_router`): a complexity
+    /// profile that picks the `heuristic_v2`, `capability` or `llm_v2` classifier (or carries the
+    /// configuration of one) or customizes its keywords or dimensions. A profile that uses none is
+    /// the default and needs no license.
+    pub fn licensed_capabilities(&self) -> BTreeSet<&'static str> {
+        match self {
+            RouterProfileConfig::Complexity(c) => c.licensed_capabilities(),
+            RouterProfileConfig::Semantic(_)
+            | RouterProfileConfig::Adaptive(_)
+            | RouterProfileConfig::Quality(_) => BTreeSet::new(),
+        }
+    }
+
     /// Every model group the profile can send a request or a sub-call to.
     pub fn references(&self) -> Vec<Reference> {
         match self {
@@ -1426,6 +1439,63 @@ impl ComplexityCfg {
         self.tiers
             .get(name)
             .is_some_and(|target| !target.is_empty())
+    }
+
+    /// Whether the router will run the `heuristic_v2` classifier: chosen as the classifier, as
+    /// the local heuristic of `heuristic_first` or `hybrid`, or configured through its own
+    /// knob (the success threshold is read only by it).
+    pub fn runs_heuristic_v2(&self) -> bool {
+        let local_v2 = matches!(
+            self.classifier_type,
+            ClassifierType::HeuristicFirst | ClassifierType::Hybrid
+        ) && self.local_heuristic == Some(LocalHeuristic::HeuristicV2);
+        self.classifier_type == ClassifierType::HeuristicV2
+            || local_v2
+            || self.heuristic_v2_success_threshold.is_some()
+    }
+
+    /// Whether the keywords, weights, boundaries, thresholds, labels, definitions or prompts
+    /// differ from the defaults of the heuristic (a customized router, §8.17.4 table A).
+    pub fn is_customized(&self) -> bool {
+        let keywords = [
+            &self.code_keywords,
+            &self.reasoning_keywords,
+            &self.technical_keywords,
+            &self.custom_technical_keywords,
+            &self.simple_keywords,
+        ];
+        !self.custom_dimensions.is_empty()
+            || keywords.iter().any(|list| list.is_some())
+            || self.dimension_weights != default_dimension_weights()
+            || self.tier_boundaries != TierBoundaries::default()
+            || self.token_thresholds != TokenThresholds::default()
+            || !self.tier_labels.is_empty()
+            || self.tier_definitions.is_some()
+            || self.classification_prompt.is_some()
+            || self.classification_examples.is_some()
+            || self.reasoning_override_min_score.is_some()
+    }
+
+    /// The licensed capabilities the router will use (§8.17.4 table A, `auto_router`): the
+    /// single function the write gate and the runtime ask, so no path to a capability is judged
+    /// by a list of its own. A router that uses none is the default and needs no license.
+    pub fn licensed_capabilities(&self) -> BTreeSet<&'static str> {
+        let mut used = BTreeSet::new();
+        if self.runs_heuristic_v2() {
+            used.insert("heuristic_v2");
+        }
+        if self.classifier_type == ClassifierType::Capability
+            || self.capability_classifier_config.is_some()
+        {
+            used.insert("capability");
+        }
+        if self.classifier_type == ClassifierType::LlmV2 || self.llm_v2_config.is_some() {
+            used.insert("llm_v2");
+        }
+        if self.is_customized() {
+            used.insert("customization");
+        }
+        used
     }
 
     fn local_heuristic_is_v1(&self) -> bool {
