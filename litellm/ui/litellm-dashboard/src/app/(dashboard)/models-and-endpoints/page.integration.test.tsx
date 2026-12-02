@@ -273,12 +273,12 @@ describe("ModelsAndEndpointsPage ?model drill-in", () => {
     expect(forgetConfirmedRouter).toHaveBeenCalledExactlyOnceWith("auto-new");
   });
 
-  it("keeps the router listed when its detail view only saves an edit", async () => {
+  it("drops a router's create-time copy once its detail view saves an edit", async () => {
     const user = userEvent.setup({ delay: null });
     renderWithProviders(<ModelsAndEndpointsPage />, { searchParams: { model: "auto-new" } });
 
     await user.click(await screen.findByRole("button", { name: "Save model" }));
 
-    expect(forgetConfirmedRouter).not.toHaveBeenCalled();
+    expect(forgetConfirmedRouter).toHaveBeenCalledExactlyOnceWith("auto-new");
   });
 });

@@ -176,9 +176,9 @@ export default function ModelsAndEndpointsPage() {
 
   const invalidateModels = () => queryClient.invalidateQueries({ queryKey: ["models", "list"] });
 
-  const handleModelUpdate = (update: { deleted?: boolean; model_info?: { id?: string | null } } | null) => {
-    const deletedId = update?.deleted === true ? update.model_info?.id : null;
-    if (deletedId) autoRouterListCache.forget(deletedId);
+  const handleModelUpdate = (update: { model_info?: { id?: string | null } } | null) => {
+    const updatedId = update?.model_info?.id;
+    if (updatedId) autoRouterListCache.forget(updatedId);
     return invalidateModels();
   };
 

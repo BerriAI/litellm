@@ -1405,6 +1405,26 @@ describe("useAutoRouterModelGroups", () => {
     );
   });
 
+  it("stops adding a router's create-time copy once the router is edited or deleted", async () => {
+    const kept: AutoRouterDeployment = {
+      model_name: "kept-router",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "kept-1", db_model: true },
+    };
+    const created = { ...kept, model_name: "just-created", model_info: { id: "fresh-1", db_model: true } };
+    vi.mocked(modelInfoCall).mockResolvedValue(deploymentsPage([kept]));
+    const { result } = renderHook(() => ({ list: useAutoRouters(), cache: useAutoRouterListCache() }), { wrapper });
+    await waitFor(() => expect(result.current.list.data).toEqual([kept]));
+
+    act(() => result.current.cache.confirmCreated(created));
+    act(() => result.current.cache.forget("fresh-1"));
+    await waitFor(() => expect(result.current.list.data).toEqual([kept, created]));
+
+    await act(() => queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
+
+    await waitFor(() => expect(result.current.list.data).toEqual([kept]));
+  });
+
   it("keeps a router one user just created out of another user's list", async () => {
     const created: AutoRouterDeployment = {
       model_name: "fresh-router",

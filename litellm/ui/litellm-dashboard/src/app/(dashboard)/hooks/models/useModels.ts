@@ -302,9 +302,6 @@ export const useAutoRouterListCache = () => {
       queryClient.setQueryData<ConfirmedAutoRouter[]>(confirmedKey, (previous) =>
         liveConfirmed(previous, Date.now(), id),
       );
-      queryClient.setQueryData<AutoRouterDeployment[]>(listKey, (previous) =>
-        previous?.filter((row) => deploymentId(row) !== id),
-      );
     },
   };
 };
