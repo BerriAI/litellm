@@ -414,3 +414,78 @@ async fn flush_clears_the_exact_object_and_semantic_layers_of_one_team() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn delete_key_reaches_the_configured_object_l2_as_well_as_redis() {
+    use std::sync::Arc;
+
+    use litellm_app::admin::cache::LayeredCacheAdmin;
+    use litellm_infra_cache_object::{ObjectLimits, S3CacheStore, S3Config};
+    use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
+    use litellm_ports::cache_admin::KeyDelete;
+    use litellm_test_suite::fake_s3::{Auth, FakeS3, egress_to};
+    use litellm_util::secret::SecretValue;
+
+    bounded(async {
+        let case = "cache_delete_key_object";
+        let fx = fixture(case).await;
+        let redis = TestRedis::new(case).unwrap();
+        let client = connect(&redis).await;
+        let keys = || KeySpace::new(redis.prefix());
+        let server = FakeS3::start(Auth::None).await.unwrap();
+        let endpoint = server.endpoint();
+        let object = Arc::new(S3CacheStore::new(
+            S3Config {
+                endpoint: endpoint.clone(),
+                region: "eu-west-1".to_owned(),
+                bucket: "delete-bucket".to_owned(),
+            },
+            Arc::new(
+                AwsAuth::new(AwsAuthConfig {
+                    region: "eu-west-1".to_owned(),
+                    static_keys: Some(("AKIDDELETE".to_owned(), SecretValue::new("secret"), None)),
+                    role_arn: None,
+                    external_id: None,
+                })
+                .unwrap(),
+            ),
+            egress_to(&endpoint).unwrap(),
+            crate::app::router::fixture::FixedClock::at_ms(10),
+            ObjectLimits {
+                max_object_bytes: 1 << 20,
+                flush_page_size: 10,
+                flush_max_pages: 10,
+                flush_concurrency: 2,
+            },
+        ));
+        let service = CacheAdminService::new(
+            LayeredCacheAdmin::new(RedisCacheAdmin::new(client.clone(), keys()), Vec::new())
+                .with_key_delete(Arc::clone(&object) as Arc<dyn KeyDelete>),
+            PgIdempotencyRepo::new(&fx.h.pools),
+            PgAuditSink::new(&fx.h.pools),
+            UlidGen,
+        );
+        let (gone, kept) = (key(fx.team, 1), key(fx.team, 2));
+        let entry = CacheEntry {
+            payload: Bytes::from_static(b"sealed"),
+            stored_at_ms: 10,
+            ttl_s: NonZeroU32::new(600).unwrap(),
+        };
+        object.put(&gone, entry.clone()).await.unwrap();
+        object.put(&kept, entry).await.unwrap();
+        assert!(object.get(&gone).await.unwrap().is_some());
+
+        service.delete_key(&fx.h.root, gone).await.unwrap();
+        assert_eq!(
+            object.get(&gone).await.unwrap(),
+            None,
+            "a deleted key no longer hits on the object L2"
+        );
+        assert!(
+            object.get(&kept).await.unwrap().is_some(),
+            "other keys stay"
+        );
+    })
+    .await;
+}

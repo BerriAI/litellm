@@ -852,6 +852,7 @@ async fn start(
     })
     .await?;
     let cache_layers = cache_backends.flush_layers();
+    let cache_l2 = Arc::clone(&cache_backends.l2) as Arc<dyn litellm_ports::cache_admin::KeyDelete>;
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -989,6 +990,7 @@ async fn start(
         team_sealer: ops_sealer,
         metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
         cache_layers,
+        cache_l2,
     })?;
     let model_routes = models_wiring::routes(models_wiring::ModelsParts {
         cfg,

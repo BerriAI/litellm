@@ -902,3 +902,20 @@ impl CacheBackends {
         layers
     }
 }
+
+impl litellm_ports::cache_admin::KeyDelete for L2Store {
+    /// An object store L2 removes the entry here; for a Redis L2 the base cache admin has
+    /// already removed it.
+    fn delete_key<'a>(
+        &'a self,
+        k: &'a litellm_ports::cache::CacheKey,
+    ) -> BoxFuture<'a, Result<(), litellm_ports::cache::CacheError>> {
+        use litellm_ports::cache_admin::KeyDelete;
+        match self {
+            L2Store::Redis(_) => Box::pin(std::future::ready(Ok(()))),
+            L2Store::S3(store) => store.delete_key(k),
+            L2Store::Gcs(store) => store.delete_key(k),
+            L2Store::AzureBlob(store) => store.delete_key(k),
+        }
+    }
+}
