@@ -25,8 +25,7 @@ if TYPE_CHECKING:
 
 
 _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
-_ENTRY_TEXT_KEYS: Final = (("segments", "text"), ("words", "word"))
-_ENTRY_SEPARATOR: Final = "\n"
+_ENTRY_TEXT_KEYS: Final = (("segments", "text", "\n"), ("words", "word", " "))
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -42,7 +41,9 @@ def _field_texts(response: "TranscriptionResponse", field: str, key: str) -> tup
 
 def _joined_entry_texts(response: "TranscriptionResponse") -> Iterator[str]:
     return (
-        _ENTRY_SEPARATOR.join(texts) for field, key in _ENTRY_TEXT_KEYS if (texts := _field_texts(response, field, key))
+        separator.join(texts)
+        for field, key, separator in _ENTRY_TEXT_KEYS
+        if (texts := _field_texts(response, field, key))
     )
 
 
@@ -94,15 +95,15 @@ def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> 
     )
 
 
-def _entry_line_spans(texts: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
-    ends: Final = tuple(accumulate(text.count(_ENTRY_SEPARATOR) + 1 for text in texts))
+def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int, int], ...]:
+    ends: Final = tuple(accumulate(text.count(separator) + 1 for text in texts))
     return tuple(zip((0, *ends[:-1]), ends))
 
 
-def _regrouped_entry_texts(texts: tuple[str, ...], joined: str) -> Iterator[str]:
-    original_lines: Final = tuple(_ENTRY_SEPARATOR.join(texts).split(_ENTRY_SEPARATOR))
-    aligned_lines: Final = _aligned_texts(original_lines, tuple(joined.split(_ENTRY_SEPARATOR)))
-    return (_ENTRY_SEPARATOR.join(aligned_lines[start:end]) for start, end in _entry_line_spans(texts))
+def _regrouped_entry_texts(texts: tuple[str, ...], joined: str, separator: str) -> Iterator[str]:
+    original_lines: Final = tuple(separator.join(texts).split(separator))
+    aligned_lines: Final = _aligned_texts(original_lines, tuple(joined.split(separator)))
+    return (separator.join(aligned_lines[start:end]) for start, end in _entry_line_spans(texts, separator))
 
 
 def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
@@ -116,13 +117,13 @@ def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Itera
 
 
 def _guardrailed_entries(
-    response: "TranscriptionResponse", field: str, key: str, guardrailed: Iterator[str]
+    response: "TranscriptionResponse", field: str, key: str, separator: str, guardrailed: Iterator[str]
 ) -> tuple[tuple[str, object], ...]:
     texts: Final = _field_texts(response, field, key)
     joined: Final = next(guardrailed, None) if texts else None
     if joined is None:
         return ()
-    replacements: Final = _regrouped_entry_texts(texts, joined)
+    replacements: Final = _regrouped_entry_texts(texts, joined, separator)
     entries: Final = _transcript_entries(response, field)
     return ((field, [_guardrailed_entry(entry, key, replacements) for entry in entries]),)
 
@@ -134,7 +135,10 @@ def _guardrailed_fields(
     text: Final = (("text", next(guardrailed, original_text)),)
     polished_field: Final = (("polished_text", next(guardrailed, polished[0])),) if polished else ()
     entry_fields: Final = tuple(
-        chain.from_iterable(_guardrailed_entries(response, field, key, guardrailed) for field, key in _ENTRY_TEXT_KEYS)
+        chain.from_iterable(
+            _guardrailed_entries(response, field, key, separator, guardrailed)
+            for field, key, separator in _ENTRY_TEXT_KEYS
+        )
     )
     return (*text, *polished_field, *entry_fields)
 
