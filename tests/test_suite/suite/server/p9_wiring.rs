@@ -869,7 +869,7 @@ async fn sandbox_client_keys_that_cannot_work_exit_2_with_the_key_path_only() {
 }
 
 /// One request over its own connection, with the key in `Authorization` when given.
-fn raw(method: &str, path: &str, key: Option<&str>, body: &str) -> String {
+pub(crate) fn raw(method: &str, path: &str, key: Option<&str>, body: &str) -> String {
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
     if let Some(key) = key {
         head.push_str(&format!("Authorization: Bearer {key}\r\n"));
@@ -885,7 +885,7 @@ fn raw(method: &str, path: &str, key: Option<&str>, body: &str) -> String {
 
 /// A second organization with its own key, in the database of the running gateway, and a restart so
 /// that the server knows it.
-async fn with_second_org(
+pub(crate) async fn with_second_org(
     live: &mut Live,
     case: &str,
 ) -> (litellm_test_suite::tenant::FixtureIds, String) {
