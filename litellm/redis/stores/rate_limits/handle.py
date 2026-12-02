@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+from collections.abc import Awaitable, Sequence
+from typing import Protocol
+
+from litellm.caching.redis_batch import RustPending
+from litellm.redis.stores.rate_limits.types import (
+    AcquireReply,
+    AtomicCounter,
+    AtomicReply,
+    CounterIncrement,
+    GuardedReply,
+    LocalValue,
+    RateLimitCounter,
+    RateLimitEntry,
+    RateLimitScope,
+    WindowCount,
+)
+from litellm.rust_bridge._rust import RequestRedis, RustSend
+
+
+class RateLimitsHandle(Protocol):
+    @property
+    def has_redis(self) -> bool: ...
+    def slot_groups(self, scopes: Sequence[RateLimitScope], force: bool) -> list[list[int]]: ...
+    def get_local(self, entry: RateLimitEntry) -> LocalValue | None: ...
+    def set_local(self, entry: RateLimitEntry, value: LocalValue, ttl_seconds: float | None) -> None: ...
+    def get(
+        self, entry: RateLimitEntry, *, backfill_ttl_seconds: float | None = None
+    ) -> Awaitable[LocalValue | None]: ...
+    def sliding_window(
+        self, counters: Sequence[RateLimitCounter], now: int, window_size: int, send: RustSend
+    ) -> RustPending[list[WindowCount]] | None: ...
+    def read_counters(
+        self, counters: Sequence[RateLimitCounter], send: RustSend
+    ) -> RustPending[list[str | None]] | None: ...
+    def check_and_increment(
+        self, counters: Sequence[AtomicCounter], send: RustSend
+    ) -> RustPending[AtomicReply] | None: ...
+    def guarded_increment(
+        self,
+        counter: RateLimitCounter,
+        expected_window_start: str,
+        amount: float,
+        ttl_seconds: int | None,
+        send: RustSend,
+    ) -> RustPending[GuardedReply] | None: ...
+    def parallel_acquire(
+        self, gauges: Sequence[tuple[RateLimitScope, int]], slot_ttl_seconds: int, slot_id: str, send: RustSend
+    ) -> RustPending[AcquireReply] | None: ...
+    def parallel_release(
+        self, gauges: Sequence[RateLimitScope], slot_id: str, send: RustSend
+    ) -> RustPending[list[int]] | None: ...
+    def parallel_count(
+        self, gauges: Sequence[RateLimitScope], slot_ttl_seconds: int, send: RustSend
+    ) -> RustPending[list[int]] | None: ...
+    def token_increment(
+        self, increments: Sequence[CounterIncrement], send: RustSend
+    ) -> RustPending[list[float]] | None: ...
+    def token_increment_post_call(self, request: RequestRedis, increments: Sequence[CounterIncrement]) -> bool: ...
+    def parallel_release_post_call(
+        self, request: RequestRedis, gauges: Sequence[RateLimitScope], slot_id: str
+    ) -> bool: ...
+    def increment(self, increment: CounterIncrement) -> Awaitable[int | float]: ...
+    def increment_many(self, increments: Sequence[CounterIncrement]) -> Awaitable[None]: ...
+    def increment_many_post_call(self, request: RequestRedis, increments: Sequence[CounterIncrement]) -> None: ...
+    def flush_local(self) -> None: ...

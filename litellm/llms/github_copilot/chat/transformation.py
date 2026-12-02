@@ -7,6 +7,8 @@ import httpx
 from pydantic import TypeAdapter
 
 from litellm.exceptions import AuthenticationError
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.common_utils import handle_messages_with_text_only_content_lists_as_str
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.llms.openai.openai import OpenAIConfig
@@ -16,8 +18,9 @@ from litellm.types.utils import ModelResponse
 from ..authenticator import Authenticator
 from ..common_utils import (
     DEFAULT_GITHUB_COPILOT_API_BASE,
-    GetAPIKeyError,
+    GetAccessTokenError,
     get_copilot_default_headers,
+    pin_session_authorization,
 )
 from ..per_user_auth import require_github_copilot_user_session
 
@@ -26,6 +29,31 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding
 
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+def _block_cache_control(message: Mapping[str, object]) -> object:
+    if "cache_control" in message:
+        return None
+    parts: Final = as_object_list(message.get("content"))
+    return next(
+        (
+            block["cache_control"]
+            for part in reversed(parts or ())
+            if (block := as_str_mapping(part)) is not None and "cache_control" in block
+        ),
+        None,
+    )
+
+
+def _system_message_for_copilot(message: AllMessageValues, role: str) -> AllMessageValues:
+    (normalized,) = handle_messages_with_text_only_content_lists_as_str((message,))
+    if normalized is message and role == "system":
+        return message
+    cache_control: Final = _block_cache_control(message) if normalized is not message else None
+    return cast(  # cast-ok: keeps the message fields with a valid Copilot role and optional cache marker
+        AllMessageValues,
+        {**normalized, "role": role, **({"cache_control": cache_control} if cache_control is not None else {})},
+    )
 
 
 class GithubCopilotConfig(OpenAIConfig):
@@ -56,7 +84,7 @@ class GithubCopilotConfig(OpenAIConfig):
         dynamic_api_base: Final = self.api_base_without_login(api_base)
         try:
             dynamic_api_key: Final = self.authenticator.get_api_key()
-        except GetAPIKeyError as e:
+        except GetAccessTokenError as e:
             raise AuthenticationError(
                 model=model,
                 llm_provider=custom_llm_provider,
@@ -75,41 +103,28 @@ class GithubCopilotConfig(OpenAIConfig):
 
     def _transform_messages(
         self,
-        messages,
+        messages: list[AllMessageValues],
         model: str,
-    ):
+    ) -> list[AllMessageValues]:
         import litellm
 
-        # Check if system-to-assistant conversion is disabled
-        if litellm.disable_copilot_system_to_assistant:
-            # GitHub Copilot API now supports system prompts for all models (Claude, GPT, etc.)
-            # No conversion needed - just return messages as-is
-            return messages
-
-        # Default behavior: convert system messages to assistant for compatibility
-        transformed_messages: Final = []
-        for message in messages:
-            if message.get("role") == "system":
-                # Convert system message to assistant message
-                transformed_messages.append(
-                    cast(AllMessageValues, {**message, "role": "assistant"})  # cast-ok: dict matches the union
-                )
-            else:
-                transformed_messages.append(message)
-
-        return transformed_messages
+        role: Final = "system" if litellm.disable_copilot_system_to_assistant else "assistant"
+        return [
+            _system_message_for_copilot(message, role) if message.get("role") == "system" else message
+            for message in messages
+        ]
 
     def _copilot_headers(self, session_token: str | None) -> Mapping[str, str]:
         if session_token is not None:
             return get_copilot_default_headers(session_token)
         try:
             return get_copilot_default_headers(self.authenticator.get_api_key())
-        except GetAPIKeyError:
+        except GetAccessTokenError:
             return {}
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
         optional_params: dict,
@@ -126,10 +141,10 @@ class GithubCopilotConfig(OpenAIConfig):
         )
         session_token: Final = user_session.token if user_session is not None else None
         validated_headers: Final = {**self._copilot_headers(session_token), **parent_headers}
-        if session_token is not None:
+        if user_session is not None:
             # the caller's stored session token wins unconditionally, even over a
             # caller-supplied api_key or the parent's placeholder Authorization
-            validated_headers["Authorization"] = f"Bearer {session_token}"
+            pin_session_authorization(validated_headers, user_session.token, user_session.integration_id)
 
         # Add X-Initiator header based on message roles
         initiator: Final = self._determine_initiator(messages)
@@ -141,7 +156,7 @@ class GithubCopilotConfig(OpenAIConfig):
 
         return validated_headers
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get supported OpenAI parameters for GitHub Copilot.
 
@@ -223,7 +238,7 @@ class GithubCopilotConfig(OpenAIConfig):
         return text_content, tool_calls, thinking_blocks
 
     @staticmethod
-    def _normalize_anthropic_usage(usage: dict) -> dict:
+    def _normalize_anthropic_usage(usage: dict) -> dict[str, object]:
         normalized: Final = dict(usage)
         if "input_tokens" in usage and "prompt_tokens" not in usage:
             normalized["prompt_tokens"] = usage["input_tokens"]
@@ -273,7 +288,7 @@ class GithubCopilotConfig(OpenAIConfig):
         else:
             finish_reason = "length"
 
-        message: Final[dict] = {
+        message: Final[dict[str, object]] = {
             "role": "assistant",
             "content": content if content or not tool_calls else None,
         }
@@ -291,7 +306,7 @@ class GithubCopilotConfig(OpenAIConfig):
             synthesized["usage"] = cls._normalize_anthropic_usage(usage)
         return synthesized
 
-    def transform_parsed_response_dict(self, parsed_response: dict) -> dict:
+    def transform_parsed_response_dict(self, parsed_response: dict[str, object]) -> dict[str, object]:
         """
         Repair the OpenAI-SDK-parsed response on the handler path that bypasses
         transform_response. See: https://github.com/BerriAI/litellm/issues/30927
@@ -304,10 +319,10 @@ class GithubCopilotConfig(OpenAIConfig):
         raw_response: httpx.Response,
         model_response: "ModelResponse",
         logging_obj: "LiteLLMLoggingObj",
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Encoding | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
