@@ -718,6 +718,7 @@ async fn draft_promotion_migrates_oauth_state() {
                 redirect_uris: vec!["https://gw.example.com/cb".to_owned()],
                 expires_at: None,
                 client_secret: None,
+                token_endpoint_auth_method: None,
             }),
             Some(DraftOAuthToken {
                 secret: SecretValue::new("access-token-xyz"),
@@ -762,6 +763,13 @@ async fn draft_promotion_migrates_oauth_state() {
         .await
         .unwrap();
     assert_eq!(credentials, 0, "a public client has no secret to store");
+    let method = sqlx::query_scalar!(
+        r#"SELECT token_endpoint_auth_method AS "method!" FROM mcp_oauth_clients"#
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(method, "none", "a client without a secret is public");
     let migrated = lock(&w.tokens.0).clone();
     assert_eq!(migrated.len(), 1);
     assert_eq!(
@@ -804,12 +812,13 @@ impl CredentialRows for StoredRows {
     }
 }
 
-fn confidential_client(secret: &str) -> DraftOAuthClient {
+fn confidential_client(secret: &str, method: Option<&str>) -> DraftOAuthClient {
     DraftOAuthClient {
         issuer: "https://issuer.example.org".to_owned(),
         client_id: "client-2".to_owned(),
         redirect_uris: vec!["https://gw.example.com/cb".to_owned()],
         expires_at: None,
+        token_endpoint_auth_method: method.map(str::to_owned),
         client_secret: Some(DraftClientSecret {
             secret: SecretValue::new(secret),
             token_endpoint: Url::parse("https://issuer.example.org/token").unwrap(),
@@ -835,7 +844,15 @@ async fn a_confidential_clients_secret_is_saved_as_a_credential_of_the_server_ow
     let id = reply["id"].as_str().unwrap().to_owned();
     let actor = w.actor(Role::OrgAdmin, RoleScope::Org(org), w.admin);
     w.ops
-        .attach_draft_oauth(&actor, &id, Some(confidential_client(CLIENT_SECRET)), None)
+        .attach_draft_oauth(
+            &actor,
+            &id,
+            Some(confidential_client(
+                CLIENT_SECRET,
+                Some("client_secret_post"),
+            )),
+            None,
+        )
         .await
         .unwrap();
     // The secret is not shown and the sealed draft record does not hold it in the clear.
@@ -925,6 +942,11 @@ async fn a_confidential_clients_secret_is_saved_as_a_credential_of_the_server_ow
         .unwrap()
         .expect("the saved server has a client");
     assert_eq!(registered.client_id, "client-2");
+    assert_eq!(
+        registered.auth_method,
+        litellm_domain::mcp::auth::ClientAuthMethod::ClientSecretPost,
+        "the registered authentication method is kept"
+    );
     assert_eq!(registered.credential_id, Some(row.id));
     let mut saved = PgMcpServerRepo::new(&w.pools)
         .get(server_id)
@@ -972,7 +994,15 @@ async fn a_platform_drafts_client_secret_becomes_a_platform_credential() {
     let id = reply["id"].as_str().unwrap().to_owned();
     let actor = w.actor(Role::PlatformAdmin, RoleScope::Platform, w.admin);
     w.ops
-        .attach_draft_oauth(&actor, &id, Some(confidential_client(CLIENT_SECRET)), None)
+        .attach_draft_oauth(
+            &actor,
+            &id,
+            Some(confidential_client(
+                CLIENT_SECRET,
+                Some("client_secret_post"),
+            )),
+            None,
+        )
         .await
         .unwrap();
     let (status, reply) = w
@@ -1013,7 +1043,10 @@ async fn a_client_secret_that_is_a_secret_reference_is_refused_and_the_draft_is_
         .attach_draft_oauth(
             &actor,
             &id,
-            Some(confidential_client("secret://env/PLATFORM_SIGNING_KEY")),
+            Some(confidential_client(
+                "secret://env/PLATFORM_SIGNING_KEY",
+                None,
+            )),
             None,
         )
         .await

@@ -274,13 +274,22 @@ fn client_creds(
     secret: ServerSecret,
 ) -> Result<(ClientCreds, ClientAuthMethod), UserOAuthError> {
     let id = registered.client_id.clone();
-    match secret {
-        ServerSecret::None => Ok((ClientCreds::new(id, None), ClientAuthMethod::None)),
-        ServerSecret::Client { secret, .. } => Ok((
-            ClientCreds::new(id, Some(secret)),
-            ClientAuthMethod::ClientSecretBasic,
-        )),
-        ServerSecret::Key(key) => {
+    match (registered.auth_method, secret) {
+        (ClientAuthMethod::None, ServerSecret::None) => {
+            Ok((ClientCreds::new(id, None), ClientAuthMethod::None))
+        }
+        (
+            method @ (ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost),
+            ServerSecret::Client { secret, .. },
+        ) => Ok((ClientCreds::new(id, Some(secret)), method)),
+        (_, ServerSecret::None | ServerSecret::Client { .. }) => {
+            tracing::error!(
+                client = %registered.client_id,
+                "mcp_oauth_client_method_contradicts_secret"
+            );
+            Err(UserOAuthError::Unavailable)
+        }
+        (_, ServerSecret::Key(key)) => {
             let signing = SigningKey::from_pem(key.pem.expose()).ok_or_else(|| {
                 tracing::error!("mcp_oauth_client_key_unreadable");
                 UserOAuthError::Unavailable
@@ -290,7 +299,7 @@ fn client_creds(
                 ClientAuthMethod::PrivateKeyJwt,
             ))
         }
-        ServerSecret::Value(_) | ServerSecret::Aws(_) => Err(UserOAuthError::Unavailable),
+        (_, ServerSecret::Value(_) | ServerSecret::Aws(_)) => Err(UserOAuthError::Unavailable),
     }
 }
 

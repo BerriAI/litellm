@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, OrgId, UserId};
+use litellm_domain::mcp::auth::ClientAuthMethod;
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::McpServerDef;
 use litellm_util::secret::SecretValue;
@@ -119,6 +120,9 @@ pub struct DraftOAuthClient {
     pub redirect_uris: Vec<String>,
     pub expires_at: Option<Timestamp>,
     pub client_secret: Option<DraftClientSecret>,
+    /// The method the registration returned; a client without one is public when it has no
+    /// secret and `client_secret_basic` (the RFC 7591 default) when it has one.
+    pub token_endpoint_auth_method: Option<String>,
 }
 
 /// A credential row of a promoted client's secret, already sealed, with the audit entry written
@@ -138,6 +142,7 @@ pub struct PromotedOAuthClient {
     pub redirect_uris: Vec<String>,
     pub expires_at: Option<Timestamp>,
     pub credential: Option<PromotedCredential>,
+    pub auth_method: ClientAuthMethod,
 }
 
 pub trait ServerOpsRepo: Send + Sync {

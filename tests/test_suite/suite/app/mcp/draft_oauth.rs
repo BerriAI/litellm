@@ -890,3 +890,29 @@ async fn a_draft_that_does_not_exist_is_not_found_and_a_foreign_state_is_not_a_d
         .unwrap();
     assert!(foreign.is_none());
 }
+
+#[test]
+fn a_promoted_client_keeps_its_registered_method_and_never_one_that_contradicts_its_secret() {
+    use litellm_app::mcp::server_ops::promoted_method;
+    use litellm_domain::mcp::auth::ClientAuthMethod as Method;
+    assert_eq!(promoted_method(None, false), Ok(Method::None));
+    assert_eq!(promoted_method(None, true), Ok(Method::ClientSecretBasic));
+    assert_eq!(
+        promoted_method(Some("client_secret_post"), true),
+        Ok(Method::ClientSecretPost)
+    );
+    assert_eq!(promoted_method(Some("none"), false), Ok(Method::None));
+    for (name, has_secret) in [
+        ("none", true),
+        ("client_secret_basic", false),
+        ("client_secret_post", false),
+        ("private_key_jwt", true),
+        ("tls_client_auth", false),
+    ] {
+        assert_eq!(
+            promoted_method(Some(name), has_secret),
+            Err(ServerAdminError::DraftClientUnusable),
+            "{name} with secret {has_secret}"
+        );
+    }
+}

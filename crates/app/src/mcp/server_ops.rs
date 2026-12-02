@@ -19,7 +19,7 @@ use jiff::Timestamp;
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{EventId, McpServerId, OrgId, UserId};
-use litellm_domain::mcp::auth::UpstreamAuth;
+use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::{ApprovalStatus, McpServerDef, ServerInvalid, UpstreamTransport};
 use litellm_domain::mcp::variable::VarScope;
@@ -470,6 +470,29 @@ struct StoredClient {
     expires_micros: Option<i64>,
     #[serde(default)]
     secret: Option<StoredClientSecret>,
+    #[serde(default)]
+    auth_method: Option<String>,
+}
+
+/// The method a promoted client authenticates with: the one its registration returned, or, when
+/// the registration named none, the RFC 7591 default (`client_secret_basic` for a client with a
+/// secret, `none` for one without). A method that does not fit the secret, or that a client
+/// cannot be registered with, is not stored.
+pub fn promoted_method(
+    named: Option<&str>,
+    has_secret: bool,
+) -> Result<ClientAuthMethod, ServerAdminError> {
+    let method = match named {
+        None if has_secret => ClientAuthMethod::ClientSecretBasic,
+        None => ClientAuthMethod::None,
+        Some(name) => {
+            ClientAuthMethod::registered(name).ok_or(ServerAdminError::DraftClientUnusable)?
+        }
+    };
+    if (method == ClientAuthMethod::None) == has_secret {
+        return Err(ServerAdminError::DraftClientUnusable);
+    }
+    Ok(method)
 }
 
 impl StoredClient {
@@ -533,6 +556,7 @@ impl DraftRecord {
                 redirect_uris: client.redirect_uris.clone(),
                 expires_at: client.expires_micros.and_then(micros_to_timestamp),
                 client_secret: None,
+                token_endpoint_auth_method: client.auth_method.clone(),
             }),
             has_oauth_token: self.oauth_token.is_some(),
         })
@@ -843,12 +867,14 @@ where
             }
             None => None,
         };
+        let auth_method = promoted_method(client.auth_method.as_deref(), credential.is_some())?;
         Ok(PromotedOAuthClient {
             issuer: client.issuer.clone(),
             client_id: client.client_id.clone(),
             redirect_uris: client.redirect_uris.clone(),
             expires_at: client.expires_micros.and_then(micros_to_timestamp),
             credential,
+            auth_method,
         })
     }
 
@@ -1185,6 +1211,7 @@ where
                 client_id: client.client_id,
                 redirect_uris: client.redirect_uris,
                 expires_micros: client.expires_at.map(|at| at.as_microsecond()),
+                auth_method: client.token_endpoint_auth_method,
                 secret: client.client_secret.map(|held| StoredClientSecret {
                     secret: held.secret.expose().to_owned(),
                     token_endpoint: held.token_endpoint.to_string(),

@@ -28,6 +28,29 @@ pub enum ClientAuthMethod {
     PrivateKeyJwt,
 }
 
+impl ClientAuthMethod {
+    /// The method a registered client (RFC 7591) can have, by its wire name; a registered client
+    /// never authenticates with a key.
+    pub fn registered(name: &str) -> Option<ClientAuthMethod> {
+        match name {
+            "none" => Some(ClientAuthMethod::None),
+            "client_secret_basic" => Some(ClientAuthMethod::ClientSecretBasic),
+            "client_secret_post" => Some(ClientAuthMethod::ClientSecretPost),
+            _ => None,
+        }
+    }
+
+    /// The wire name of a method a client can be registered with.
+    pub fn registered_name(self) -> Option<&'static str> {
+        match self {
+            ClientAuthMethod::None => Some("none"),
+            ClientAuthMethod::ClientSecretBasic => Some("client_secret_basic"),
+            ClientAuthMethod::ClientSecretPost => Some("client_secret_post"),
+            ClientAuthMethod::PrivateKeyJwt => Option::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveryMode {
