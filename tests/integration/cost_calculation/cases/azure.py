@@ -6312,6 +6312,16 @@ AZURE_GPT_6_1_TERRA_TIERED_CACHE_READ_ABOVE_272K: Final = _azure_gpt_6_1_terra_c
     "azure-gpt-6.1-terra-tiered_cache_read_above_272k",
     ExactExpected(spend=0.423871, input_cost=0.418, output_cost=0.005871, prompt_tokens=300000, completion_tokens=412),
 )
+AZURE_GPT_6_1_TERRA_TIERED_CACHE_WRITE_ABOVE_272K: Final = with_usage(
+    AZURE_GPT_6_1_TERRA_INPUT_TEXT,
+    "azure-gpt-6.1-terra-tiered_cache_write_above_272k",
+    {
+        "prompt_tokens": 300000,
+        "total_tokens": 300412,
+        "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 200000, "cached_tokens": 0},
+    },
+    ExactExpected(spend=1.335871, input_cost=1.33, output_cost=0.005871, prompt_tokens=300000, completion_tokens=412),
+)
 AZURE_GPT_6_1_TERRA_TIERED_AT_272K_BOUNDARY: Final = _azure_gpt_6_1_terra_case(
     AZURE_GPT_6_1_SOL_TIERED_AT_272K_BOUNDARY,
     "azure-gpt-6.1-terra-tiered_at_272k_boundary",
@@ -6396,6 +6406,7 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     AZURE_GPT_6_1_TERRA_CACHE_WRITE_5M,
     AZURE_GPT_6_1_TERRA_TIERED_INPUT_ABOVE_272K,
     AZURE_GPT_6_1_TERRA_TIERED_CACHE_READ_ABOVE_272K,
+    AZURE_GPT_6_1_TERRA_TIERED_CACHE_WRITE_ABOVE_272K,
     AZURE_GPT_6_1_TERRA_TIERED_AT_272K_BOUNDARY,
     AZURE_GPT_6_1_TERRA_MESSAGES_BRIDGED_JSON,
     AZURE_GPT_6_1_TERRA_MESSAGES_BRIDGED_STREAM,
