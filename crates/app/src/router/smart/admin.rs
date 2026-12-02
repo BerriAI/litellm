@@ -11,13 +11,18 @@ use std::collections::BTreeMap;
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::authz::{Action, AdminResource};
+use std::collections::BTreeSet;
+
 use litellm_domain::ids::{EventId, OrgId, RouterProfileId};
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::smart_routing::ConfigIssue;
 use litellm_domain::smart_routing::profile::{
     GroupKinds, RouterKind, RouterProfileConfig, ValidateCtx, validate,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger};
+use litellm_ports::license::LicenseRepo;
 pub use litellm_ports::router_profiles::ProfileRow;
 use litellm_ports::router_profiles::{
     ProfileDraft, ProfileVisibility, RouterProfileAdminRepo, RouterProfileStoreError,
@@ -28,6 +33,7 @@ use serde_json::{Value, json};
 use crate::admin::failure::{AdminFailure, FieldError};
 use crate::admin::idempotent::{principal_id, request_digest};
 use crate::admin::tenancy::audit_entry;
+use crate::license::{Gate, GatedObject, LicenseError};
 use crate::platform::allowed;
 
 const MAX_NAME_CHARS: usize = 128;
@@ -171,24 +177,71 @@ fn digest_of(spec: &ProfileSpec) -> [u8; 32] {
 }
 
 /// The management use cases of the profiles.
-pub struct RouterProfileAdmin<R, I, G> {
+pub struct RouterProfileAdmin<R, I, G, L> {
     repo: R,
     idempotency: I,
     ids: G,
+    gate: Gate<L, G>,
 }
 
-impl<R, I, G> RouterProfileAdmin<R, I, G>
+impl<R, I, G, L> RouterProfileAdmin<R, I, G, L>
 where
     R: RouterProfileAdminRepo,
     I: IdempotencyLedger,
-    G: IdGen,
+    G: IdGen + 'static,
+    L: LicenseRepo + 'static,
 {
-    pub fn new(repo: R, idempotency: I, ids: G) -> Self {
+    pub fn new(repo: R, idempotency: I, ids: G, gate: Gate<L, G>) -> Self {
         Self {
             repo,
             idempotency,
             ids,
+            gate,
         }
+    }
+
+    /// The `auto_router` license gate (§8.17.4 table A): without the license a profile may not
+    /// start using a capability it did not use before; the defaults and a profile that uses fewer
+    /// capabilities pass. `before` is what the stored profile used (nothing for a create).
+    async fn gate_capabilities(
+        &self,
+        actor: &Actor,
+        before: BTreeSet<&'static str>,
+        after: &RouterProfileConfig,
+        name: &str,
+        org: Option<OrgId>,
+    ) -> Result<(), AdminFailure> {
+        let used = after.licensed_capabilities();
+        if used.is_empty() {
+            return Ok(());
+        }
+        let names = |set: BTreeSet<&'static str>| {
+            GatedConfig::Names(set.into_iter().map(str::to_owned).collect())
+        };
+        let object = GatedObject {
+            kind: "router_profile",
+            id: name.to_owned(),
+            org,
+        };
+        self.gate
+            .check_write(
+                actor,
+                FeatureId::AutoRouter,
+                Some(&names(before)),
+                Some(&names(used)),
+                &object,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                LicenseError::LicenseRequired { feature } => AdminFailure::LicenseRequired {
+                    feature: feature.id().to_owned(),
+                },
+                other => {
+                    tracing::error!(error = %other, "the license gate failed");
+                    AdminFailure::Persistence
+                }
+            })
     }
 
     /// A write to a missing profile and to one the caller cannot see are both refused alike,
@@ -355,6 +408,8 @@ where
                 spec.default_target.as_deref(),
             )
             .await?;
+        self.gate_capabilities(actor, BTreeSet::new(), &config, &spec.name, spec.org)
+            .await?;
         let draft = ProfileDraft {
             org: spec.org,
             name: spec.name,
@@ -431,6 +486,14 @@ where
         let config = self
             .checked(current.draft.org, kind, stored, default_target.as_deref())
             .await?;
+        self.gate_capabilities(
+            actor,
+            current.draft.config.licensed_capabilities(),
+            &config,
+            &name,
+            current.draft.org,
+        )
+        .await?;
         let draft = ProfileDraft {
             org: current.draft.org,
             name,
@@ -507,11 +570,12 @@ pub trait RouterProfileFlows: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = Result<(), AdminFailure>> + Send;
 }
 
-impl<R, I, G> RouterProfileFlows for RouterProfileAdmin<R, I, G>
+impl<R, I, G, L> RouterProfileFlows for RouterProfileAdmin<R, I, G, L>
 where
     R: RouterProfileAdminRepo + 'static,
     I: IdempotencyLedger + 'static,
     G: IdGen + 'static,
+    L: LicenseRepo + 'static,
 {
     async fn list(
         &self,

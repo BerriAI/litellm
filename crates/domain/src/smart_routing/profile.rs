@@ -135,6 +135,38 @@ impl RouterProfileConfig {
         }
     }
 
+    /// The licensed capabilities the profile uses (§8.17.4 table A, `auto_router`): a complexity
+    /// profile that picks the `heuristic_v2`, `capability` or `llm_v2` classifier (or carries the
+    /// configuration of one) or customizes its keywords or dimensions. A profile that uses none is
+    /// the default and needs no license.
+    pub fn licensed_capabilities(&self) -> BTreeSet<&'static str> {
+        let RouterProfileConfig::Complexity(c) = self else {
+            return BTreeSet::new();
+        };
+        let mut used = BTreeSet::new();
+        if c.classifier_type == ClassifierType::HeuristicV2 {
+            used.insert("heuristic_v2");
+        }
+        if c.classifier_type == ClassifierType::Capability || c.capability_classifier_config.is_some()
+        {
+            used.insert("capability");
+        }
+        if c.classifier_type == ClassifierType::LlmV2 || c.llm_v2_config.is_some() {
+            used.insert("llm_v2");
+        }
+        let keywords = [
+            &c.code_keywords,
+            &c.reasoning_keywords,
+            &c.technical_keywords,
+            &c.custom_technical_keywords,
+            &c.simple_keywords,
+        ];
+        if !c.custom_dimensions.is_empty() || keywords.iter().any(|list| list.is_some()) {
+            used.insert("customization");
+        }
+        used
+    }
+
     /// Every model group the profile can send a request or a sub-call to.
     pub fn references(&self) -> Vec<Reference> {
         match self {
