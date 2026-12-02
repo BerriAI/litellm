@@ -395,17 +395,19 @@ async fn restore_gate_reapplies_the_deletions_and_narrowing_of_the_other_resourc
     .execute(pool)
     .await
     .unwrap();
-    let membership = Ulid::new();
-    sqlx::query!(
-        "INSERT INTO memberships (id, user_id, org_id, team_id, role) VALUES ($1, $2, $3, $4, 'member')",
-        to_uuid(membership),
-        to_uuid(ids.user),
-        to_uuid(ids.org),
-        to_uuid(ids.team)
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+    // The fixture gave the key's owner its covering membership; the gate removes that one.
+    let membership = Ulid::from(
+        sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM memberships
+                WHERE user_id = $1 AND org_id = $2 AND team_id = $3 AND project_id IS NULL"#,
+            to_uuid(ids.user),
+            to_uuid(ids.org),
+            to_uuid(ids.team)
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+    );
     let grant = sqlx::query_scalar!(
         r#"SELECT id AS "id!" FROM grants WHERE org_id = $1 AND model_group_id IS NOT NULL LIMIT 1"#,
         to_uuid(ids.org)

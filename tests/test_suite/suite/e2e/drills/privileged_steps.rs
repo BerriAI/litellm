@@ -126,6 +126,16 @@ async fn rehearsal_privileged_steps_leave_audit_rows() {
         ),
     )
     .await;
+    // A key's owner must hold a membership that covers the key's team (design §6.1).
+    let (status, member) = master_call(
+        &server,
+        "POST",
+        &format!("/admin/v1/teams/{}/members", team["id"].as_str().unwrap()),
+        &[],
+        &json!({"user_id": admin["user_id"], "role": "member"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{member}");
     let key = audited(
         &pool,
         "key.create",
