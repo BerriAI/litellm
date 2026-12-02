@@ -26,7 +26,7 @@ from pydantic import ConfigDict, SkipValidation, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
-from litellm._internal_context import is_internal_call, post_response_phase
+from litellm._internal_context import logged_by_its_parent, post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.caching.caching import S3Cache, has_per_input_extra_body, kwargs_for_input, response_cache_phase
@@ -742,9 +742,9 @@ class LLMCachingHandler:
                         custom_llm_provider=custom_llm_provider,
                     )
 
-                    if not is_internal_call.get() and not _should_defer_streaming_cache_hit_callbacks(
-                        cached_result=converted_result
-                    ):
+                    if not logged_by_its_parent(
+                        logging_obj.litellm_call_id
+                    ) and not _should_defer_streaming_cache_hit_callbacks(cached_result=converted_result):
                         logging_obj.handle_sync_cache_hit_success_callbacks(
                             result=converted_result,
                             start_time=start_time,
@@ -1079,7 +1079,7 @@ class LLMCachingHandler:
 
         An internal sub-call's hit fires nothing, since the parent call that folds it in logs it.
         """
-        if is_internal_call.get():
+        if logged_by_its_parent(logging_obj.litellm_call_id):
             return
 
         if logging_obj.defer_async_logging and not logging_obj.stream:
