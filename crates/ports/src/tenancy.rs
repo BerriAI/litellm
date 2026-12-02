@@ -477,6 +477,8 @@ pub struct OrgPatch {
     pub end_user_auto_create: Option<bool>,
     pub end_user_cap: Option<i32>,
     pub end_user_default_policy: Option<Option<LimitPolicy>>,
+    /// Replaces the external end-user ids admission treats as blocked (design §8.20.11).
+    pub blocked_end_users: Option<Vec<String>>,
 }
 
 /// Fields of a team an administrator may change; `priority_class` is `Some(None)` to clear it.
@@ -629,6 +631,7 @@ pub struct OrgRow {
     pub allowed_models: Vec<String>,
     pub end_user_auto_create: bool,
     pub end_user_cap: i32,
+    pub blocked_end_users: Vec<String>,
 }
 
 /// A team in full, as `GET /teams/{id}` shows it.
