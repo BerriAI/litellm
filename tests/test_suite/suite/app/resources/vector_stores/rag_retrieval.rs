@@ -986,6 +986,43 @@ async fn answered(rig: &crate::app::inference::rig::Rig, body: Value) {
     }
 }
 
+/// Runs the query `body` for a client that has already gone, through the same bounded wait as
+/// [`answered`]: while the limiter refuses it the cancel was not reached, so it is run again. What
+/// comes back is the first outcome that is not a rate-limit refusal.
+async fn cancelled(rig: &crate::app::inference::rig::Rig, body: Value) -> AppError {
+    let started = std::time::Instant::now();
+    loop {
+        let gone = rig.inbound(body.clone(), &[]);
+        gone.cancel.cancel();
+        match rig.pipe.run(gone).await {
+            Err(AppError::Admission(AdmissionFailure::RateLimited(_)))
+                if started.elapsed() < Duration::from_secs(5) =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => return error,
+            Ok(_) => panic!("a query of a client that has gone was answered"),
+        }
+    }
+}
+
+/// Runs the query `body` and drops it at its first wait. A query that was refused by the limiter
+/// before that is run again through the same bounded wait; one that is answered fails the test.
+async fn dropped(rig: &crate::app::inference::rig::Rig, body: Value) {
+    let started = std::time::Instant::now();
+    loop {
+        match tokio::time::timeout(Duration::ZERO, call(rig, body.clone())).await {
+            Err(_elapsed) => return,
+            Ok((_, Err(AppError::Admission(AdmissionFailure::RateLimited(_)))))
+                if started.elapsed() < Duration::from_secs(5) =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok((_, outcome)) => panic!("the query was not dropped: {:?}", outcome.err()),
+        }
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn the_concurrency_permit_of_a_rag_query_is_released_on_success_cancel_and_drop() {
@@ -1028,13 +1065,13 @@ async fn the_concurrency_permit_of_a_rag_query_is_released_on_success_cancel_and
             answered(rig, body()).await;
         }
         // A query whose client has gone before the call starts.
-        let gone = rig.inbound(body(), &[]);
-        gone.cancel.cancel();
-        let cancelled = rig.pipe.run(gone).await;
-        assert!(cancelled.is_err(), "a cancelled query does not answer");
+        let refusal = cancelled(rig, body()).await;
+        assert!(
+            matches!(refusal, AppError::Cancelled),
+            "a query of a client that has gone ends as cancelled, not as a limiter refusal: {refusal:?}"
+        );
         // A query dropped while it is being admitted.
-        let dropped = tokio::time::timeout(Duration::ZERO, call(rig, body())).await;
-        assert!(dropped.is_err(), "the future was dropped at its first wait");
+        dropped(rig, body()).await;
         for _ in 0..2 {
             answered(rig, body()).await;
         }
