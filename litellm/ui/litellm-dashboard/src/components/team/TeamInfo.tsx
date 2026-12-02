@@ -1973,6 +1973,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           teamAlias={info.team_alias}
           organization={organization}
           initialOwnerFilter={keyOwnerFilter}
+          canManageKeys={canCreateMemberKeys}
         />
       ),
     },
@@ -1988,6 +1989,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}
           onMemberKeysCreated={refreshTeamData}
+          onMembersAdded={refreshTeamData}
           setSelectedEditMember={setSelectedEditMember}
           setIsEditMemberModalVisible={setIsEditMemberModalVisible}
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}

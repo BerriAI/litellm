@@ -11,16 +11,17 @@ import asyncio
 import base64
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial, reduce
+from functools import lru_cache, partial, reduce
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 
 import anyio
 import fastapi
 from fastapi import HTTPException, Request, WebSocket, status
 from fastapi.security.api_key import APIKeyHeader
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from starlette.datastructures import Headers
 from starlette.exceptions import WebSocketException
 from starlette.requests import ClientDisconnect
@@ -41,7 +42,7 @@ from litellm.integrations.otel.runtime import (
     phase_span,
     seed_request_identity,
 )
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.models.end_user import LiteLLM_EndUserTable
@@ -68,11 +69,14 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     _virtual_key_max_budget_check,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _virtual_key_soft_budget_check,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     cache_key_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
+    can_agent_call_model,
     can_customer_access_model,
     can_key_call_model,
+    can_key_call_resolved_model,
     can_object_call_model,
     can_project_access_model,
     can_team_access_model,
+    can_user_call_model,
     check_end_user_budget,
     common_checks,
     delete_cache_key_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
@@ -93,6 +97,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     key_access_group_grants_model,
     key_model_aliases_for_auth_check,
     model_max_budget_of,
+    personal_key_team_model_access_applies,
     request_skips_budget_checks,
     resolve_and_validate_end_user_id,
     resolve_default_end_user_budget,
@@ -112,6 +117,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
     prefetch_auth_objects,
 )
 from litellm.proxy.auth.auth_utils import (
+    GOOGLE_NATIVE_MODEL_PATH_PARAM,
     abbreviate_api_key,
     bearer_credential,
     checks_team_s3_buckets_in_handler,
@@ -120,6 +126,7 @@ from litellm.proxy.auth.auth_utils import (
     get_model_from_request,
     get_request_route,
     get_request_route_template,
+    google_native_path_model,
     is_invalid_virtual_key_error,
     is_request_body_safe,
     iter_request_fallback_targets,
@@ -177,6 +184,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
     safe_set_request_parsed_body,
 )
+from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -449,8 +457,7 @@ async def _resolve_router_settings_model_group_alias(
         requested.replace("\r", "").replace("\n", ""),
         target.replace("\r", "").replace("\n", ""),
     )
-    request.scope.setdefault(CLIENT_REQUESTED_MODEL_SCOPE_KEY, requested)
-    rewrite_request_model(request_data, request, target)
+    _rewrite_model_keeping_client_name(request_data, request, requested, target)
 
 
 def _resolve_codex_native_chatgpt_model(
@@ -470,8 +477,180 @@ def _resolve_codex_native_chatgpt_model(
     target: Final = native_chatgpt_model(requested, llm_router, valid_token)
     if target is None:
         return
+    _rewrite_model_keeping_client_name(request_data, request, requested, target)
+
+
+def _rewrite_model_keeping_client_name(
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    request: Request,
+    requested: str,
+    target: str,
+) -> None:
     request.scope.setdefault(CLIENT_REQUESTED_MODEL_SCOPE_KEY, requested)
     rewrite_request_model(request_data, request, target)
+
+
+class _SettingsByModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    models: object = None
+    team_models: object = None
+    model_max_budget: object = None
+    metadata: object = None
+
+
+def _names(holder: object, model: str) -> bool:
+    return isinstance(holder, Container) and model in holder
+
+
+def _sets_something_on(valid_token: UserAPIKeyAuth, model: str) -> bool:
+    settings: Final = _SettingsByModel.model_validate(valid_token)
+    metadata: Final = as_str_mapping(settings.metadata) or {}
+    return any(
+        _names(holder, model)
+        for holder in (
+            settings.models,
+            settings.team_models,
+            settings.model_max_budget,
+            metadata.get("model_rpm_limit"),
+            metadata.get("model_tpm_limit"),
+        )
+    )
+
+
+@lru_cache(maxsize=1024)
+def _warn_once_of_settings_on_latest_alias(key: str | None, team_id: str | None, requested: str, target: str) -> None:
+    verbose_proxy_logger.warning(
+        "Latest alias: key=%s team_id=%s sets model access, a rate limit or a budget on %s, which no longer "
+        "applies. Requests for it are authorized and counted as %s.",
+        *(str(value).replace("\r", "").replace("\n", "") for value in (key, team_id, requested, target)),
+    )
+
+
+async def _latest_alias_candidates(
+    request_data: Mapping[str, object], request: Request | None, route: str, team_id: str | None
+) -> tuple[str, Sequence[str], str | None] | None:
+    """The requested latest alias, the versioned models that serve it and the model the path names, or None
+    when the request is not rewritten.
+    """
+    from litellm.proxy.proxy_server import llm_router
+
+    if request is None or llm_router is None or not RouteChecks.is_llm_api_route(route=route):
+        return None
+    if request_dispatched_to_pass_through_endpoint(request) or request_dispatched_to_provider_pass_through(request):
+        return None
+    path_model: Final = google_native_path_model(request, route)
+    requested: Final = path_model or request_data.get("model")
+    if not isinstance(requested, str) or request_data.get("user_config") is not None:
+        return None
+    if path_model is not None and (
+        get_model_from_request_context(dict(request_data), route, request, llm_router, team_id) != path_model
+    ):
+        return None
+    candidates: Final = latest_alias_versioned_models(requested, llm_router, team_id)
+    if not candidates or await read_raw_json_body(request=request) is None:
+        return None
+    return requested, candidates, path_model
+
+
+def _rewrite_latest_alias(
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    request: Request,
+    requested: str,
+    target: str,
+    path_model: str | None,
+) -> None:
+    _rewrite_model_keeping_client_name(request_data, request, requested, target)
+    if path_model is not None:
+        request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
+
+
+async def _resolve_latest_alias_model(
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    valid_token: UserAPIKeyAuth,
+    request: Request | None,
+    route: str,
+) -> None:
+    """Rewrite a requested latest alias to its versioned model before the allowlist, rate limit and budget
+    checks, so the request is authorized, counted, priced and reported as the versioned model. Among several
+    config models that point at the versioned model, the first one the caller may call serves the request.
+    """
+    from litellm.proxy.proxy_server import llm_router
+
+    resolved: Final = await _latest_alias_candidates(request_data, request, route, valid_token.team_id)
+    if resolved is None or request is None or llm_router is None:
+        return
+    requested, candidates, path_model = resolved
+    target: Final = await _first_callable_model(candidates, valid_token, llm_router)
+    if _sets_something_on(valid_token, requested):
+        _warn_once_of_settings_on_latest_alias(
+            valid_token.key_alias or valid_token.key_name, valid_token.team_id, requested, target
+        )
+    _rewrite_latest_alias(request_data, request, requested, target, path_model)
+
+
+async def _resolve_latest_alias_before_jwt_auth(
+    auth_request: core.AuthRequest,
+    request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
+    request: Request,
+) -> core.AuthRequest:
+    """A JWT's role, scope and team models are checked on the versioned model, so the latest alias is rewritten
+    before the JWT is authenticated. The caller is not known yet, so the first versioned config model serves.
+    """
+    resolved: Final = await _latest_alias_candidates(request_data, request, auth_request.route, None)
+    if resolved is None:
+        return auth_request
+    requested, candidates, path_model = resolved
+    _rewrite_latest_alias(request_data, request, requested, candidates[0], path_model)
+    return replace(auth_request, model=candidates[0])
+
+
+async def _first_callable_model(
+    candidates: Sequence[str], valid_token: UserAPIKeyAuth, llm_router: litellm.Router
+) -> str:
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    for candidate in candidates[:-1]:
+        try:
+            await can_key_call_resolved_model(candidate, None, valid_token, llm_router)
+            await can_agent_call_model(
+                candidate, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+            )
+            await _can_personal_key_owner_call_model(candidate, valid_token, llm_router)
+        except (ProxyException, HTTPException):
+            continue
+        return candidate
+    return candidates[-1]
+
+
+async def _can_personal_key_owner_call_model(
+    model: str, valid_token: UserAPIKeyAuth, llm_router: litellm.Router
+) -> None:
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if valid_token.team_id is not None or valid_token.user_id is None:
+        return
+    if valid_token.dashboard_session_origin is not None and personal_key_team_model_access_applies(valid_token):
+        return
+    (owner,) = await asyncio.gather(
+        get_user_object(
+            user_id=valid_token.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=valid_token.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        ),
+        return_exceptions=True,
+    )
+    if not isinstance(owner, LiteLLM_UserTable):
+        return
+    await can_user_call_model(
+        model=model,
+        llm_router=llm_router,
+        user_object=owner,
+        key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+    )
 
 
 def get_model_names_for_budget_checks(
@@ -493,6 +672,7 @@ async def normalize_model_for_auth(
     await _normalize_claude_model(request_data, valid_token, request, route)
     await _resolve_router_settings_model_group_alias(request_data, valid_token, request, route)
     _resolve_codex_native_chatgpt_model(request_data, valid_token, request, route)
+    await _resolve_latest_alias_model(request_data, valid_token, request, route)
 
 
 def _budget_fallback_target_model(target: object) -> str | None:
@@ -2043,6 +2223,7 @@ async def _core_outcome(
     settings: "RustAuthSettings",
     host: "PythonAuthHost",
     request: Request,
+    request_data: dict[str, object],  # mutable-ok: a latest alias is rewritten in place before a JWT is authenticated
     pass_through_endpoints: Sequence[object] | None,
 ) -> "RustAuthOutcome":
     match path:
@@ -2055,7 +2236,8 @@ async def _core_outcome(
                 )
             return await core.drive(RustAuth.authenticate_key(auth_request, key, settings), host)
         case RustPlan.Jwt | RustPlan.JwtWithOperatorCode:
-            return await core.drive(RustAuth.authenticate_jwt(auth_request, settings), host)
+            resolved: Final = await _resolve_latest_alias_before_jwt_auth(auth_request, request_data, request)
+            return await core.drive(RustAuth.authenticate_jwt(resolved, settings), host)
         case _:
             raise ValueError(f"no credential path for auth plan {path!r}")
 
@@ -2155,7 +2337,7 @@ async def user_api_key_auth_builder(
                 return UserAPIKeyAuth()
             case plan:
                 outcome: Final = await _core_outcome(
-                    plan, auth_request, api_key, settings, rust_host, request, pass_through_endpoints
+                    plan, auth_request, api_key, settings, rust_host, request, request_data, pass_through_endpoints
                 )
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
@@ -3203,9 +3385,7 @@ async def _authorize_authenticated_request(
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
-    await _normalize_claude_model(request_data, user_api_key_auth_obj, request, route)
-    await _resolve_router_settings_model_group_alias(request_data, user_api_key_auth_obj, request, route)
-    _resolve_codex_native_chatgpt_model(request_data, user_api_key_auth_obj, request, route)
+    await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth
     from litellm.proxy.proxy_server import llm_router as billing_router
@@ -3955,6 +4135,8 @@ async def _run_post_custom_auth_checks(
     if general_settings.get("custom_auth_run_common_checks", False):
         await normalize_model_for_auth(request_data, valid_token, request, route)
         request.state.requires_key_model_check = True  # rebind-ok: defer until central grants
+    else:
+        await _resolve_latest_alias_model(request_data, valid_token, request, route)
 
     current_model = get_model_from_request_context(
         request_data=request_data,

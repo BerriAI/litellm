@@ -12315,7 +12315,7 @@ def test_gateway_authorize_requires_live_browser_session(
     else:
         assert response.status_code == 303, response.text
         assert urlparse(response.headers["location"]).path == (
-            "/ui/connect" if session_state == "valid" else "/sso/key/generate"
+            "/ui/connect/" if session_state == "valid" else "/sso/key/generate"
         )
 
 
@@ -12538,7 +12538,7 @@ def test_root_discovery_origin_authorizes_mcp_session(monkeypatch, redirect_uri,
     )
     assert response.status_code == 303
     target = urlparse(response.headers["location"])
-    assert target.path == ("/ui/connect" if signed_in else "/sso/key/generate")
+    assert target.path == ("/ui/connect/" if signed_in else "/sso/key/generate")
     if signed_in:
         flow = parse_qs(target.query)["connect_flow"][0]
         described = client.get("/authorize/flow", params={"flow": flow})
