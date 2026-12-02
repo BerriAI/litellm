@@ -21,6 +21,7 @@ mod search;
 mod search_allowances;
 mod search_call;
 mod services;
+mod subscription_coverage;
 mod session_summary;
 mod utils;
 

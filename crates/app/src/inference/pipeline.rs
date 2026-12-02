@@ -1285,7 +1285,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 origin: f.internal.map_or(UsageOrigin::User, |call| call.origin),
                 resource: ResourceRef::ModelGroup(group),
                 contract: SettlementContract::Metered,
-                charge: ChargePolicy::Billable,
+                charge: charge_of(deployment),
                 bound,
                 priced_at: f.frozen.priced_at,
             }],
@@ -1853,4 +1853,15 @@ fn log_body(
             Err(error) => tracing::warn!(event = "request_log_body_not_encoded", %error),
         }
     });
+}
+
+/// How a call served by `deployment` is charged: one covered by a subscription account settles as
+/// `MeteredOnly` (§8.23.20): the amount is recorded but never reaches a budget account or billed
+/// spend. A call not yet served by a deployment is billable.
+pub(super) fn charge_of(deployment: Option<&DeploymentRow>) -> ChargePolicy {
+    if deployment.is_some_and(|d| d.subscription_account.is_some()) {
+        ChargePolicy::MeteredOnly
+    } else {
+        ChargePolicy::Billable
+    }
 }

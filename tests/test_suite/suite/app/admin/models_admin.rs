@@ -847,3 +847,134 @@ fn a_family_is_priced_by_its_own_metered_units() {
     // A family that bills nothing is priced whatever the entry holds.
     assert!(family_priced(&tokens, EndpointFamily::Files));
 }
+
+async fn account_of(
+    rig: &Rig,
+    owner: Option<litellm_domain::ids::OrgId>,
+    name: &str,
+) -> litellm_domain::ids::SubscriptionAccountId {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO subscription_accounts (id, owner_org, name, provider, account_id, monthly_fee, billing_period_start)
+         VALUES ($1, $2, $3, 'chatgpt', $3, 20, '2026-01-01'::date)",
+        litellm_infra_postgres::ids::to_uuid(id),
+        owner.map(|o| litellm_infra_postgres::ids::to_uuid(o.ulid())),
+        name,
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    litellm_domain::ids::SubscriptionAccountId::new(id)
+}
+
+#[tokio::test]
+async fn a_deployment_is_covered_only_by_an_account_of_its_own_owner() {
+    let rig = Rig::new("models_subscription", false).await;
+    let private = rig
+        .group(&rig.admin_a, Some(rig.org_a), "private-sub")
+        .await;
+    let global = rig.group(&rig.root, None, "global-sub").await;
+    let own = account_of(&rig, Some(rig.org_a), "own").await;
+    let foreign = account_of(&rig, Some(rig.org_b), "foreign").await;
+    let platform = account_of(&rig, None, "platform").await;
+    let org_row = rig
+        .models
+        .create_deployment(
+            &rig.admin_a,
+            deployment_draft(private.id, "https://93.184.216.34/v1"),
+        )
+        .await
+        .unwrap();
+    let global_row = rig
+        .models
+        .create_deployment(
+            &rig.root,
+            deployment_draft(global.id, "https://93.184.216.34/v2"),
+        )
+        .await
+        .unwrap();
+    let cover = |account| DeploymentPatch {
+        subscription_account: Some(account),
+        ..DeploymentPatch::default()
+    };
+
+    // An organization's deployment takes its own organization's account only: not another
+    // organization's, not a gateway-wide one, not one that does not exist.
+    for refused in [
+        foreign,
+        platform,
+        litellm_domain::ids::SubscriptionAccountId::new(Ulid::new()),
+    ] {
+        let failure = rig
+            .models
+            .update_deployment(
+                &rig.admin_a,
+                org_row.id,
+                org_row.version,
+                cover(Some(refused)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(paths(&failure), ["subscription_account_id"]);
+    }
+    let covered = rig
+        .models
+        .update_deployment(&rig.admin_a, org_row.id, org_row.version, cover(Some(own)))
+        .await
+        .unwrap();
+    assert_eq!(covered.subscription_account, Some(own));
+    let stored = sqlx::query_scalar!(
+        "SELECT subscription_account_id FROM deployments WHERE id = $1",
+        litellm_infra_postgres::ids::to_uuid(org_row.id.ulid())
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        Some(litellm_infra_postgres::ids::to_uuid(own.ulid()))
+    );
+
+    // A gateway-wide deployment takes a gateway-wide account, and an organization's
+    // administrator cannot write it at all.
+    assert_eq!(
+        rig.models
+            .update_deployment(
+                &rig.admin_a,
+                global_row.id,
+                global_row.version,
+                cover(Some(platform))
+            )
+            .await
+            .unwrap_err(),
+        AdminFailure::NotFound
+    );
+    let failure = rig
+        .models
+        .update_deployment(
+            &rig.root,
+            global_row.id,
+            global_row.version,
+            cover(Some(own)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(paths(&failure), ["subscription_account_id"]);
+    rig.models
+        .update_deployment(
+            &rig.root,
+            global_row.id,
+            global_row.version,
+            cover(Some(platform)),
+        )
+        .await
+        .unwrap();
+
+    // The coverage ends with a null.
+    let uncovered = rig
+        .models
+        .update_deployment(&rig.admin_a, org_row.id, covered.version, cover(None))
+        .await
+        .unwrap();
+    assert_eq!(uncovered.subscription_account, None);
+}
