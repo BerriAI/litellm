@@ -1704,3 +1704,94 @@ async fn session_summary_is_not_found_without_a_flushed_turn_and_needs_an_id() {
         .await;
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }
+
+/// `GET /auto_router/benchmarks` at `GET /admin/v1/router-profiles/{id}/benchmarks`: the days of
+/// the window sum per router group of the profile, a key filter narrows them, a reversed window is
+/// 400, and a profile the caller cannot read is 404.
+#[tokio::test]
+async fn benchmarks_sum_the_days_of_the_window_per_router_group() {
+    let rig = AdminRig::new("rp_benchmarks").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let other = second_org(&rig).await;
+    let mine = stored_profile(&rig, Some(org), "mine", "complexity").await;
+    let theirs = stored_profile(&rig, Some(other), "theirs", "complexity").await;
+    let router = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO model_groups (id, owner_org, name, kind, router_profile_id)
+         VALUES ($1, $2, 'auto', 'smart_router', $3)",
+        to_uuid(router),
+        to_uuid(org.ulid()),
+        to_uuid(mine),
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    let (key_a, key_b) = (Ulid::new(), Ulid::new());
+    for (day, key, turns, cost) in [
+        ("2026-11-01", key_a, 2, "0.5"),
+        ("2026-11-02", key_a, 3, "1.5"),
+        ("2026-11-02", key_b, 4, "2"),
+        ("2026-10-01", key_a, 9, "9"),
+    ] {
+        sqlx::query!(
+            "INSERT INTO smart_router_daily_rollups
+               (day, principal_id, router_group_id, org_id, router_type, turns, cost,
+                total_tokens, token_recorded_turns)
+             VALUES ($1::text::date, $2, $3, $4, 'complexity', $5, $6::text::numeric, ($5 * 10)::bigint, $5)",
+            day,
+            to_uuid(key),
+            to_uuid(router),
+            to_uuid(org.ulid()),
+            turns,
+            cost,
+        )
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
+    }
+
+    let window = "start_date=2026-11-01&end_date=2026-11-30";
+    let (status, all, _) =
+        get(&rig, &oa, &format!("{PROFILES}/{mine}/benchmarks?{window}")).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["routers"].as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(all["routers"][0]["router"], "auto");
+    assert_eq!(all["routers"][0]["turns"], 9, "October is outside the window");
+    assert_eq!(all["routers"][0]["total_tokens"], 90);
+
+    let (_, one, _) = get(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/{mine}/benchmarks?{window}&api_key_id={key_a}"),
+    )
+    .await;
+    assert_eq!(one["routers"][0]["turns"], 5, "{one}");
+
+    let (status, _, _) = get(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/{mine}/benchmarks?start_date=2026-11-05&end_date=2026-11-01"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = get(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/{mine}/benchmarks?start_date=nope"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) =
+        get(&rig, &oa, &format!("{PROFILES}/{theirs}/benchmarks?{window}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another organization's profile");
+    let (status, empty, _) =
+        get(&rig, &admin, &format!("{PROFILES}/{theirs}/benchmarks?{window}")).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["routers"], json!([]));
+    let anonymous = super::Req::new(Method::GET, &format!("{PROFILES}/{mine}/benchmarks"))
+        .send(&rig.app)
+        .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}

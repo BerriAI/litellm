@@ -388,6 +388,11 @@ CREATE TABLE smart_router_daily_rollups (
   classifier_cost numeric NOT NULL DEFAULT 0, classifier_cost_recorded_turns integer NOT NULL DEFAULT 0,
   UNIQUE NULLS NOT DISTINCT (day, principal_id, user_id, router_group_id)
 );
+-- 已折入 rollup 的 usage 事件（§8.24.7）：消费者按 outbox 至少一次投递，靠它保证每个事件只折入一次；按保留期清理
+CREATE TABLE smart_router_rollup_events (
+  event_id uuid PRIMARY KEY, event_at timestamptz NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX smart_router_rollup_events_applied ON smart_router_rollup_events (applied_at);
 CREATE TABLE autorouter_baseline_comparisons (
   scope text PRIMARY KEY, team_id uuid NOT NULL REFERENCES teams (id), key_id uuid, session_hash text NOT NULL CHECK (char_length(session_hash) <= 256),
   router_group_id uuid NOT NULL REFERENCES model_groups (id), initial_equivalent boolean NOT NULL,

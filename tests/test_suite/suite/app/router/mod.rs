@@ -7,6 +7,7 @@ mod p5_owner_filter;
 mod prefix_affinity;
 mod select;
 mod smart_adaptive;
+mod smart_rollup_consumer;
 mod smart_semantic;
 mod budget_window;
 mod priority_queue;

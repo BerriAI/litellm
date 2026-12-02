@@ -8,14 +8,16 @@ use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
-use litellm_app::router::smart::insight::{AvailabilityQuery, RouterProfileInsightFlows};
-use litellm_domain::ids::{OrgId, RouterProfileId};
+use litellm_app::router::smart::insight::{
+    AvailabilityQuery, BenchmarkQuery, RouterProfileInsightFlows,
+};
+use litellm_domain::ids::{ApiKeyId, OrgId, RouterProfileId, UserId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, Page, json_body};
-use super::{ok, parsed, path_id};
+use super::{ok, parsed, path_id, query_param};
 use crate::session::{PublicEdge, form_pairs, only};
 
 /// The routes behind a management session or key.
@@ -34,6 +36,10 @@ where
             get(adaptive_state::<Au, S>),
         )
         .route("/admin/v1/router-profiles/session", get(session::<Au, S>))
+        .route(
+            "/admin/v1/router-profiles/{id}/benchmarks",
+            get(benchmarks::<Au, S>),
+        )
         .route(
             "/admin/v1/router-profiles/availability",
             post(availability::<Au, S>),
@@ -119,6 +125,17 @@ pub struct RouterSessionView {
     pub baseline_model: Option<String>,
     #[schema(value_type = Object)]
     pub baseline_models: Value,
+}
+
+/// The figures of the router groups of one profile over a window of UTC days.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct RouterBenchmarksView {
+    pub profile_id: String,
+    pub start_date: String,
+    pub end_date: String,
+    /// One entry per router group of the profile; a group with no traffic reads as zeros.
+    #[schema(value_type = Vec<Object>)]
+    pub routers: Vec<Value>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -228,5 +245,24 @@ async fn availability<Au: AdminAuthority, S: RouterProfileInsightFlows>(
         config: body.config,
     };
     let reply = st.service.availability(&caller.actor, query).await?;
+    Ok(ok(&reply))
+}
+
+#[utoipa::path(get, path = "/admin/v1/router-profiles/{id}/benchmarks", tag = "router-profiles", operation_id = "router_profiles_benchmarks", params(("id" = String, Path), ("start_date" = Option<String>, Query), ("end_date" = Option<String>, Query), ("api_key_id" = Option<String>, Query), ("user_id" = Option<String>, Query)), responses((status = 200, description = "Turns, spend, savings, session shape and caching of each router group of the profile", body = RouterBenchmarksView), (status = 400, body = crate::admin::openapi::ErrorEnvelope), (status = 404, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn benchmarks<Au: AdminAuthority, S: RouterProfileInsightFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let id: RouterProfileId = path_id(&id)?;
+    let query = req.uri().query().map(str::to_owned);
+    let window = BenchmarkQuery {
+        start: query_param(&query, "start_date")?,
+        end: query_param(&query, "end_date")?,
+        key: query_param::<ApiKeyId>(&query, "api_key_id")?,
+        user: query_param::<UserId>(&query, "user_id")?,
+    };
+    let reply = st.service.benchmarks(&caller.actor, id, window).await?;
     Ok(ok(&reply))
 }

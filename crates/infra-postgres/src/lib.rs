@@ -4,6 +4,7 @@
 
 pub mod adaptive;
 pub mod smart_insight;
+pub mod smart_rollups;
 pub mod admin_audit;
 pub mod admin_grants;
 pub mod admin_keys;

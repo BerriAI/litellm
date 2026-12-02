@@ -4,19 +4,27 @@
 
 use std::time::Duration;
 
-use litellm_domain::ids::{ApiKeyId, ModelGroupId, RouterProfileId, TeamId};
+use jiff::Timestamp;
+use litellm_domain::ids::{
+    ApiKeyId, EventId, ModelGroupId, OrgId, RouterProfileId, TeamId, UserId,
+};
+use litellm_domain::smart_routing::decision::{Cause, RoutingDecision};
+use litellm_domain::smart_routing::profile::RouterKind;
+use litellm_domain::smart_routing::rollup::cache_facts;
 use litellm_domain::smart_routing::adaptive::bandit::{COLD_START_MASS, SAMPLE_CAP};
 use litellm_domain::smart_routing::adaptive::request_type::RequestType;
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
-use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::ids::{to_uuid, ts_to_micros};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
+use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_ports::adaptive::{AdaptiveStore, CellDelta};
 use litellm_ports::autorouter_baseline::{
     AutorouterBaselineStore, NewObservation, RecordOutcome,
 };
 use litellm_ports::smart_insight::{RollupPrincipal, SmartInsightRepo};
+use litellm_ports::smart_rollups::{RollupTurn, SmartRollupStore, TurnOutcome};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
 use litellm_util::secret::SecretValue;
@@ -252,5 +260,140 @@ async fn baseline_observations_raise_the_revision_once_per_request_and_purge_by_
         .unwrap();
     assert_eq!(purged.observations, 1);
     assert_eq!(purged.comparisons, 0, "an observation is left, the comparison stays");
+    h.close().await;
+}
+
+struct Turn {
+    event: EventId,
+    at: Timestamp,
+}
+
+/// A settled user event of a routed request: the `spend_events` row the rollup store reads the
+/// decision and the saving from, and the turn the usage event carries.
+async fn routed_turn(
+    h: &Harness,
+    router: ModelGroupId,
+    served: ModelGroupId,
+    at_second: i64,
+    cost: &str,
+    saved: &str,
+) -> (Turn, RollupTurn) {
+    let at = Timestamp::from_second(at_second).unwrap();
+    let event = EventId::new(Ulid::new());
+    let decision = serde_json::to_value(RoutingDecision {
+        router_group_id: router,
+        router_type: RouterKind::Adaptive,
+        profile_version: 1,
+        cause: Cause::Bandit,
+        tier: Some("strong".to_owned()),
+        classifier_model: None,
+        classifier_cost: None,
+        savings_baseline_model: None,
+        savings_baseline_deployment_id: None,
+    })
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO spend_events
+           (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot, role,
+            origin, org_id, team_id, resource_kind, resource_id, charge_policy, status,
+            catalog_version_id, overrides_revision, cost, price_missing, detail, cost_breakdown,
+            routing_decision, saved_spend)
+         VALUES (timestamptz 'epoch' + $1::bigint * interval '1 microsecond', $2, gen_random_uuid(),
+                 gen_random_uuid(), 0, 0, 0, 'primary', 'user', $3, $4, 'model_group',
+                 gen_random_uuid(), 'billable', 'settled', gen_random_uuid(), 0,
+                 $5::text::numeric, false, '{}'::jsonb, '{}'::jsonb, $6, $7::text::numeric)",
+        ts_to_micros(at),
+        to_uuid(event.ulid()),
+        to_uuid(h.ids.org),
+        to_uuid(h.ids.team),
+        cost,
+        decision,
+        saved,
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let turn = RollupTurn {
+        event_id: event,
+        event_at: at,
+        org: OrgId::new(h.ids.org),
+        key: Some(ApiKeyId::new(h.ids.key)),
+        user: Some(UserId::new(Ulid::new())),
+        session: Some("session-1".to_owned()),
+        served_group: served,
+        cache: cache_facts(true, 100, 0, 0, 0),
+        total_tokens: 150,
+        cost: cost.parse().unwrap(),
+    };
+    (Turn { event, at }, turn)
+}
+
+#[tokio::test]
+async fn a_routed_turn_folds_into_the_session_and_daily_rollups_once() {
+    let h = harness("smart_rollup_fold").await;
+    let served = sqlx::query_scalar!(r#"SELECT id AS "id!" FROM model_groups WHERE name = 'fast'"#)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let served = ModelGroupId::new(Ulid::from(served));
+    let router = ModelGroupId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO model_groups (id, owner_org, name, kind, router_profile_id)
+         VALUES ($1, NULL, 'auto', 'smart_router', $2)",
+        to_uuid(router.ulid()),
+        to_uuid(h.profile.ulid()),
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let store = PgSmartRollupStore::new(&h.pools);
+
+    let (first, mut turn_one) = routed_turn(&h, router, served, 1_700_000_000, "0.25", "0.75").await;
+    assert_eq!(store.apply_turn(&turn_one).await.unwrap(), TurnOutcome::Applied);
+    assert_eq!(
+        store.apply_turn(&turn_one).await.unwrap(),
+        TurnOutcome::Duplicate,
+        "a redelivered event folds once"
+    );
+    let user = turn_one.user;
+    let (second, mut turn_two) = routed_turn(&h, router, served, 1_700_000_060, "0.5", "1.5").await;
+    turn_two.user = user;
+    assert_eq!(store.apply_turn(&turn_two).await.unwrap(), TurnOutcome::Applied);
+    turn_one.event_id = EventId::new(Ulid::new());
+    assert_eq!(
+        store.apply_turn(&turn_one).await.unwrap(),
+        TurnOutcome::NotRouted,
+        "an event with no settled routed row is not a turn"
+    );
+    assert!(first.at < second.at && first.event != second.event);
+
+    let rows = sqlx::query!(
+        r#"SELECT principal_kind, turns, covered_turns, cache_hits, total_tokens,
+                  cost AS "cost!: rust_decimal::Decimal", saved_cost AS "saved!: rust_decimal::Decimal",
+                  last_group
+           FROM smart_router_session_rollups ORDER BY principal_kind"#
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "one row per principal: key and user");
+    for row in &rows {
+        assert_eq!(row.turns, 2, "{}", row.principal_kind);
+        assert_eq!(row.covered_turns, 2);
+        assert_eq!(row.cache_hits, 2);
+        assert_eq!(row.total_tokens, 300);
+        assert_eq!(row.cost, "0.75".parse().unwrap());
+        assert_eq!(row.saved, "2.25".parse().unwrap());
+        assert_eq!(row.last_group, "fast");
+    }
+    let daily = sqlx::query!(
+        r#"SELECT turns, cost AS "cost!: rust_decimal::Decimal" FROM smart_router_daily_rollups"#
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(daily.len(), 1, "both turns fall on one UTC day of one key");
+    assert_eq!(daily[0].turns, 2);
+    assert_eq!(daily[0].cost, "0.75".parse().unwrap());
     h.close().await;
 }
