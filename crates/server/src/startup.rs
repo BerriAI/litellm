@@ -1007,7 +1007,6 @@ async fn start(
         providers: probe_providers,
         provider_credentials: probe_credentials,
         team_sealer: Arc::clone(&agents_sealer),
-
         vector_store_resources,
     });
     let mcp_admin = mcp_gateway::admin(
