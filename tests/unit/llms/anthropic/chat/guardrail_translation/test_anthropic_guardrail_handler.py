@@ -31,7 +31,9 @@ from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailA
 
 CLAUDE_CODE_BILLING_HEADER: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; cch=7c1d2;"
 CLAUDE_CODE_SUBAGENT_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=true;"
+CLAUDE_CODE_WORKLOAD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_workload=POISON; cc_gateway=1;"
 HEADER_SHAPED_CLIENT_TEXT: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; note=POISON;"
+HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
 
 
 class MockPassThroughGuardrail(CustomGuardrail):
@@ -2287,9 +2289,11 @@ class TestAnthropicMessagesIncrementalScan:
 class MockCanaryMaskingGuardrail(CustomGuardrail):
     """Records every text handed to it and masks a canary token in place."""
 
-    def __init__(self, guardrail_name: str = "mask-canary"):
+    def __init__(self, guardrail_name: str = "mask-canary", canary: str = "POISON", replacement: str = "[BLOCKED]"):
         super().__init__(guardrail_name=guardrail_name)
         self.seen_texts: list[str] = []
+        self.canary = canary
+        self.replacement = replacement
 
     async def apply_guardrail(
         self,
@@ -2300,7 +2304,7 @@ class MockCanaryMaskingGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         texts = list(inputs.get("texts") or [])
         self.seen_texts.extend(texts)
-        inputs["texts"] = [t.replace("POISON", "[BLOCKED]") for t in texts]
+        inputs["texts"] = [t.replace(self.canary, self.replacement) for t in texts]
         return inputs
 
 
@@ -2961,13 +2965,18 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         ]
 
     @pytest.mark.asyncio
-    async def test_claude_code_subagent_billing_header_stays_out_of_the_scan(self):
+    @pytest.mark.parametrize(
+        "billing_header",
+        [CLAUDE_CODE_SUBAGENT_BILLING_HEADER, CLAUDE_CODE_WORKLOAD_BILLING_HEADER],
+        ids=["subagent", "workload-and-gateway"],
+    )
+    async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
         handler: Final = AnthropicMessagesHandler()
         guardrail: Final = InputsRecordingGuardrail()
         data: Final = {
             "model": "claude-sonnet-4-5",
             "system": [
-                {"type": "text", "text": CLAUDE_CODE_SUBAGENT_BILLING_HEADER},
+                {"type": "text", "text": billing_header},
                 {"type": "text", "text": "The deploy key is POISON."},
             ],
             "messages": [{"role": "user", "content": "hello"}],
@@ -2977,13 +2986,43 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
 
         assert guardrail.seen_texts == ["The deploy key is POISON.", "hello"]
         assert data["system"] == [
-            {"type": "text", "text": CLAUDE_CODE_SUBAGENT_BILLING_HEADER},
+            {"type": "text", "text": billing_header},
             {"type": "text", "text": "The deploy key is [BLOCKED]."},
         ]
 
     @pytest.mark.asyncio
+    async def test_guardrail_turning_a_header_shaped_block_into_the_billing_header_keeps_later_blocks_in_place(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": HEADER_SHAPED_CLIENT_TEXT},
+                {"type": "text", "text": "Be concise."},
+                {"type": "text", "text": "Answer in English."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=" note=POISON;", replacement="")
+        )
+
+        assert data["system"] == [
+            {"type": "text", "text": HEADER_SHAPED_CLIENT_TEXT.replace(" note=POISON;", "")},
+            {"type": "text", "text": "Be concise."},
+            {"type": "text", "text": "Answer in English."},
+        ]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("as_blocks", [True, False], ids=["blocks", "string"])
-    async def test_header_shaped_block_with_a_field_claude_code_never_sends_is_scanned_in_place(self, as_blocks: bool):
+    @pytest.mark.parametrize(
+        "header_shaped_text",
+        [HEADER_SHAPED_CLIENT_TEXT, HEADER_SHAPED_CLIENT_PROSE],
+        ids=["unknown-field", "prose-value"],
+    )
+    async def test_header_shaped_block_holding_client_text_is_scanned_in_place(
+        self, as_blocks: bool, header_shaped_text: str
+    ):
         def system_with(first_line: str) -> str | list[dict[str, object]]:
             if not as_blocks:
                 return f"{first_line}\nBe concise."
@@ -2992,13 +3031,13 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         handler: Final = AnthropicMessagesHandler()
         data: Final = {
             "model": "claude-sonnet-4-5",
-            "system": system_with(HEADER_SHAPED_CLIENT_TEXT),
+            "system": system_with(header_shaped_text),
             "messages": [{"role": "user", "content": "hello"}],
         }
 
         await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail())
 
-        assert data["system"] == system_with(HEADER_SHAPED_CLIENT_TEXT.replace("POISON", "[BLOCKED]"))
+        assert data["system"] == system_with(header_shaped_text.replace("POISON", "[BLOCKED]"))
 
     @pytest.mark.asyncio
     async def test_skip_system_message_keeps_the_top_level_system_out(self):
