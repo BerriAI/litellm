@@ -161,13 +161,26 @@ def test_flux2_image_edit_rejects_missing_prompt():
     assert exc_info.value.llm_provider == "azure_ai"
 
 
-@pytest.mark.parametrize("image", [None, []])
-def test_flux2_image_edit_rejects_missing_image(image):
-    with pytest.raises(litellm.BadRequestError, match="requires an? image") as exc_info:
+def test_flux2_image_edit_rejects_missing_image():
+    with pytest.raises(litellm.BadRequestError, match="requires an image") as exc_info:
         AzureFoundryFlux2ImageEditConfig().transform_image_edit_request(
             model="FLUX.2-pro",
             prompt="A prompt",
-            image=image,
+            image=None,
+            image_edit_optional_request_params={},
+            litellm_params={},
+            headers={},
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.llm_provider == "azure_ai"
+
+
+def test_flux2_image_edit_rejects_empty_image_list():
+    with pytest.raises(litellm.BadRequestError, match="requires at least one image") as exc_info:
+        AzureFoundryFlux2ImageEditConfig().transform_image_edit_request(
+            model="FLUX.2-pro",
+            prompt="A prompt",
+            image=[],
             image_edit_optional_request_params={},
             litellm_params={},
             headers={},
