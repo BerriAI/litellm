@@ -6,13 +6,15 @@ Ollama /chat/completion calls handled in llm_http_handler.py
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final, Protocol, TypedDict
+from typing import Final, Protocol
 
 import httpx
-from typing_extensions import NotRequired, ReadOnly
+from pydantic import TypeAdapter
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import iter_items, require_get, subscript
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.embedding.transformation import split_extra_body
 from litellm.types.mcp import has_header
@@ -30,6 +32,13 @@ class OllamaEmbeddingResponse(TypedDict):
 
     embeddings: ReadOnly[list[list[float]]]
     prompt_eval_count: ReadOnly[NotRequired[int]]
+
+
+class _UsageFields(TypedDict, total=False, extra_items=object):
+    pass
+
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _prepare_ollama_embedding_payload(
@@ -50,19 +59,19 @@ def _prepare_ollama_embedding_payload(
 
 
 def _process_ollama_embedding_response(
-    response_json: OllamaEmbeddingResponse,
+    response_json: object,
     prompts: list[str],
     model: str,
     model_response: EmbeddingResponse,
     encoding: TokenEncoder | None,
 ) -> EmbeddingResponse:
     output_data: Final[list[Mapping[str, object]]] = []
-    embeddings: Final[list[list[float]]] = response_json["embeddings"]
+    embeddings: Final = subscript(response_json, "embeddings")
 
-    for idx, emb in enumerate(embeddings):
+    for idx, emb in enumerate(iter_items(embeddings)):
         output_data.append({"object": "embedding", "index": idx, "embedding": emb})
 
-    input_tokens = response_json.get("prompt_eval_count", None)
+    input_tokens = require_get(response_json).get("prompt_eval_count", None)
 
     if input_tokens is None:
         if encoding is not None:
@@ -76,11 +85,13 @@ def _process_ollama_embedding_response(
     model_response.data = output_data
     model_response.model = "ollama/" + model
     model_response.usage = litellm.Usage(
-        prompt_tokens=input_tokens,
-        completion_tokens=0,
-        total_tokens=input_tokens,
-        prompt_tokens_details=None,
-        completion_tokens_details=None,
+        **_UsageFields(
+            prompt_tokens=input_tokens,
+            completion_tokens=0,
+            total_tokens=input_tokens,
+            prompt_tokens_details=None,
+            completion_tokens_details=None,
+        )
     )
     return model_response
 
@@ -115,7 +126,7 @@ async def ollama_aembeddings(
         headers=dict(_ollama_embedding_headers(api_key, headers)),
         timeout=timeout,
     )
-    response_json: Final[OllamaEmbeddingResponse] = response.json()
+    response_json: Final = _DECODED_JSON.validate_python(response.json())
 
     return _process_ollama_embedding_response(
         response_json=response_json,
@@ -147,7 +158,7 @@ def ollama_embeddings(
         headers=dict(_ollama_embedding_headers(api_key, headers)),
         timeout=timeout,
     )
-    response_json: Final[OllamaEmbeddingResponse] = response.json()
+    response_json: Final = _DECODED_JSON.validate_python(response.json())
 
     return _process_ollama_embedding_response(
         response_json=response_json,
