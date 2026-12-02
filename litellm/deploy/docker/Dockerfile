@@ -1,6 +1,4 @@
 # syntax=docker/dockerfile:1.7
-# Optimization baseline: BerriAI/litellm commit 763e8cd56db62fc1e422ac65bde5a4fc4773c43a
-# Retrieved 2026-12-01; build using the repository root as context.
 
 ARG FLAVOR=standard
 
@@ -60,9 +58,6 @@ RUN curl -fsSL -o pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${
     make -j"$(nproc)" pgbouncer && \
     install -m 0755 pgbouncer /usr/local/bin/pgbouncer
 
-# Admin UI builder. Pinned to the build platform so the architecture-independent
-# Next.js static export compiles once natively even in a multi-arch build,
-# instead of once per target arch under QEMU.
 FROM --platform=$BUILDPLATFORM $UI_BUILD_IMAGE AS ui-builder
 
 ENV NEXT_TELEMETRY_DISABLED=1 \
@@ -137,14 +132,13 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
     UV_PYTHON_DOWNLOADS=0 \
     PATH="/app/.venv/bin:${PATH}"
 
-# Copy dependency metadata first for layer caching
 COPY pyproject.toml uv.lock ./
 COPY litellm/enterprise/pyproject.toml litellm/enterprise/
 COPY litellm/proxy-extras/pyproject.toml litellm/proxy-extras/
 COPY litellm/packaging/litellm-proxy/pyproject.toml litellm/packaging/litellm-proxy/
 
 FROM builder-deps AS builder-deps-standard
-# Install third-party dependencies (cached unless pyproject.toml/uv.lock change)
+
 RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
     --extra proxy \
     --extra proxy-runtime \
@@ -170,7 +164,7 @@ RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-gr
     --python python3.13
 
 FROM builder-deps-${FLAVOR} AS builder-source
-# Copy full source tree
+
 COPY . .
 
 # Clear any local UI export from the build context before copying the fresh build.
@@ -181,7 +175,7 @@ COPY --from=ui-builder /ui/out/. litellm/proxy/_experimental/out/
 RUN sed -i 's/\r$//' litellm/deploy/docker/build_admin_ui.sh && chmod +x litellm/deploy/docker/build_admin_ui.sh && ./litellm/deploy/docker/build_admin_ui.sh
 
 FROM builder-source AS builder-app-standard
-# Install project and workspace packages (fast - deps already cached)
+
 ARG MATURIN_PEP517_ARGS=""
 RUN uv build --package litellm-proxy --wheel --out-dir /wheels
 RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
@@ -224,9 +218,6 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
     cp litellm/proxy/logo.png /var/lib/litellm/assets/logo.png && \
     touch /var/lib/litellm/ui/.litellm_ui_ready
 
-# Prepare the exported files before COPY into runtime. Deleting or changing
-# permissions after the runtime COPY would retain old bytes in earlier layers.
-# Preserve the original runtime permission policy.
 RUN export PYTHONDONTWRITEBYTECODE=1 && \
     find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
     PRISMA_PATH="$(python -c 'import os, prisma; print(os.path.dirname(prisma.__file__))')" && \
@@ -251,10 +242,6 @@ ENV LITELLM_RELEASE_TAG=${LITELLM_RELEASE_TAG}
 
 USER root
 
-# The base image only configures Chainguard's authenticated apk repo, which
-# requires an enterprise subscription. Add the public Wolfi repo so `apk add`
-# also works for anyone installing extra packages into a running container.
-# https://github.com/BerriAI/litellm/issues/33518
 RUN echo "https://packages.wolfi.dev/os" >> /etc/apk/repositories
 
 RUN for i in 1 2 3; do \
@@ -271,7 +258,6 @@ ENV LITELLM_RELEASE_TAG=${LITELLM_RELEASE_TAG}
 
 USER root
 
-# No public Wolfi repo here, so apk only resolves FIPS packages from the pinned Chainguard repo
 RUN --mount=type=secret,id=cgr-token \
     HTTP_AUTH="basic:virtualapk.cgr.dev:user:$(cat /run/secrets/cgr-token)" \
     apk add --no-cache bash openssl libssl3 openssl-fips-test tzdata nodejs python-3.13 libsndfile libatomic libevent nginx \
@@ -297,14 +283,11 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     PRISMA_ENGINES_CHECKSUM_IGNORE_MISSING=1 \
     PRISMA_OFFLINE_MODE=true
 
-# Set ownership on empty parent directories before copying large payloads.
 RUN mkdir -p /app/.cache /app/litellm/proxy /app/ui/docker-entrypoint.d /var/run/litellm && \
     chown -R 65532:0 /app /var/run/litellm && \
     chmod -R g=u,g+w /app/.cache /var/run/litellm
 
-# Copy only what runtime needs. The application is installed inside the venv;
-# the rest of the builder's /app is source and build metadata that must not
-# ship (manifest-scanning tools attribute everything in it to this image).
+
 COPY --chown=65532:0 --from=builder /app/.venv /app/.venv
 
 FROM runtime-venv AS runtime-venv-standard
@@ -318,15 +301,11 @@ COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/litellm/sche
 COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/schema.prisma
 COPY --chown=65532:0 --from=builder /app/litellm/runtime/gateway /app/gateway
 COPY --chown=65532:0 --from=builder /app/litellm/proxy/prisma_migration.py /app/litellm/proxy/prisma_migration.py
-# enterprise/ is imported by source path at runtime (proxy_cli puts the
-# working directory on sys.path; litellm/proxy/hooks resolves
-# litellm.enterprise.enterprise_hooks from it)
 COPY --from=builder /opt/prisma /opt/prisma
 COPY --chown=65532:0 --from=builder /var/lib/litellm /var/lib/litellm
 COPY litellm/ui/nginx.conf /etc/nginx/nginx.conf
 COPY --chown=65532:0 litellm/ui/docker-entrypoint.d/40-litellm-runtime-config.sh /app/ui/docker-entrypoint.d/40-litellm-runtime-config.sh
 
-# Validate the final assembled runtime image.
 RUN test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
     test -f /opt/prisma/binaries/node_modules/prisma/build/index.js && \
     ls /opt/prisma/binaries/node_modules/@prisma/engines/query-engine-* >/dev/null && \
@@ -363,7 +342,6 @@ RUN chmod +x /fips-scan/scan_bundled_crypto.sh && \
 
 FROM runtime-app AS runtime-fips
 
-# Copying its report is what makes BuildKit run the fips-check stage
 COPY --from=fips-check /fips-scan-report.txt /fips-scan-report.txt
 
 FROM runtime-${FLAVOR} AS runtime
