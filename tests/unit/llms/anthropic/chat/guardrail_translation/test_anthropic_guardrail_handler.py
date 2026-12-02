@@ -31,7 +31,14 @@ CLAUDE_CODE_BILLING_HEADER: Final = "x-anthropic-billing-header: cc_version=2.1.
 CLAUDE_CODE_SUBAGENT_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=true;"
 CLAUDE_CODE_WORKLOAD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_workload=POISON; cc_gateway=1;"
 HEADER_SHAPED_CLIENT_TEXT: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; note=POISON;"
+CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_011CVxYz9AbCdEfGhJkLmN; "
+    "cc_prompt_id=3f2b8c1e-9a4d-4e7f-b6c5-1d2e3f4a5b6c; cc_turn_origin=user_prompt; "
+    "cc_prompt_index=2; cc_turn_index=3; cc_project=claude_proj_01HXk9QmT4vR7wYbN2cPdEfG; cc_project_src=user;"
+)
 HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
+HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=POISON;"
+HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=POISON;"
 
 
 class MockPassThroughGuardrail(CustomGuardrail):
@@ -2664,8 +2671,8 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "billing_header",
-        [CLAUDE_CODE_SUBAGENT_BILLING_HEADER, CLAUDE_CODE_WORKLOAD_BILLING_HEADER],
-        ids=["subagent", "workload-and-gateway"],
+        [CLAUDE_CODE_SUBAGENT_BILLING_HEADER, CLAUDE_CODE_WORKLOAD_BILLING_HEADER, CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER],
+        ids=["subagent", "workload-and-gateway", "first-party-turn-fields"],
     )
     async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
         handler: Final = AnthropicMessagesHandler()
@@ -2714,8 +2721,13 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     @pytest.mark.parametrize("as_blocks", [True, False], ids=["blocks", "string"])
     @pytest.mark.parametrize(
         "header_shaped_text",
-        [HEADER_SHAPED_CLIENT_TEXT, HEADER_SHAPED_CLIENT_PROSE],
-        ids=["unknown-field", "prose-value"],
+        [
+            HEADER_SHAPED_CLIENT_TEXT,
+            HEADER_SHAPED_CLIENT_PROSE,
+            HEADER_SHAPED_UNKNOWN_CC_FIELD,
+            HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE,
+        ],
+        ids=["unknown-field", "prose-value", "unknown-cc-field", "known-field-wrong-value"],
     )
     async def test_header_shaped_block_holding_client_text_is_scanned_in_place(
         self, as_blocks: bool, header_shaped_text: str
