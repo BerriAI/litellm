@@ -1,0 +1,13 @@
+model_list: []
+litellm_settings:
+  callbacks: [smtp_email]
+router_settings:
+  redis_host: 127.0.0.1
+  redis_port: 16389
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  password_policy_check_breached_passwords: false
+  coordination_redis:
+    host: 127.0.0.1
+    port: 16389
