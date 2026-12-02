@@ -303,7 +303,10 @@ async fn the_proxy_carries_a_logged_in_administrators_request_and_nobody_elses()
     assert!(
         sent.headers
             .iter()
-            .any(|    // Read the last forwarded call in place: taking it out would change the count below.
+            .any(|(name, _)| name == "x-litellm-user-role"),
+        "{wire}"
+    );
+    // Read the last forwarded call in place: taking it out would change the count below.
     let claim_forwarded = rig
         .plugins
         .upstream
@@ -315,9 +318,7 @@ async fn the_proxy_carries_a_logged_in_administrators_request_and_nobody_elses()
         .headers
         .iter()
         .any(|(name, _)| name == "x-litellm-plugin-claim");
-    assert!(!claim_forwarded, "the claim never goes on to the plugin");| name == "x-litellm-user-role"),
-        "{wire}"
-    );
+    assert!(!claim_forwarded, "the claim never goes on to the plugin");
 
     let org = org_admin(&rig).await;
     let look = viewer(&rig).await;
