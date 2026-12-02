@@ -554,4 +554,50 @@ mod tests {
         .await;
         state.close().await;
     }
+
+    #[rstest]
+    #[case::default("", 90)]
+    #[case::configured("  proxy_batch_write_at: 60\n", 190)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_spend_counter_outlives_the_batch_write_that_holds_its_charges(
+        #[case] batch_write_at: &str,
+        #[case] ttl_seconds: u64,
+    ) {
+        let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  database_url: {}\n{batch_write_at}  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+            held.url(),
+            redis.port()
+        ))
+        .unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        let counters = state.spend_logs.as_ref().unwrap().spend_counters().clone();
+        let committed = SpendCounter::Team {
+            team_id: "t".to_owned(),
+            window: None,
+        }
+        .committed_twin()
+        .unwrap();
+
+        counters
+            .increment(&committed, Number::Float(1.0))
+            .await
+            .unwrap();
+
+        let remaining: u64 = redis
+            .cli(&["TTL", &committed.key()])
+            .await
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            (ttl_seconds - 5..=ttl_seconds).contains(&remaining),
+            "{remaining}s left"
+        );
+        state.close().await;
+    }
 }

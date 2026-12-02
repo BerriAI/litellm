@@ -35,6 +35,8 @@ use crate::{
 
 /// `_BATCH_WRITE_JITTER_MAX_SECONDS`.
 const JITTER_MAX_SECONDS: u64 = 5;
+/// `SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS`.
+const QUEUE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// `MAX_LOGS_PER_INTERVAL`.
 const PASS_ROWS: usize = 10_000;
 /// How long shutdown waits for the queue to drain before it gives the rest up.
@@ -106,6 +108,12 @@ impl SpendLog {
             client,
             default_ttl: REDIS_DEFAULT_TTL,
         }));
+        counters.set_committed_ttl(
+            QUEUE_MAX_BACKOFF
+                .saturating_add(batch_write_at)
+                .saturating_add(Duration::from_secs(JITTER_MAX_SECONDS))
+                .saturating_mul(2),
+        );
         let budgets = Arc::new(Budgets::new(Arc::new(counters)));
         let rows = Arc::new(Rows::new(database.clone()));
         let callback = SpendLogCallback::new(SpendLogParts {
