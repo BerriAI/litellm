@@ -488,6 +488,11 @@ const FAMILIES: &[Family] = &[
         ],
     },
     Family {
+        tag: "compliance",
+        prefixes: &["/compliance"],
+        operations: &[("POST", "/eu-ai-act"), ("POST", "/gdpr")],
+    },
+    Family {
         tag: "harness",
         prefixes: &["/v1/harness"],
         operations: &[

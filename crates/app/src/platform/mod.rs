@@ -1,6 +1,7 @@
 //! Platform features of design §8.23 and §8.24 (P9).
 
 pub mod claude_code_marketplace;
+pub mod compliance;
 pub mod decisions;
 pub mod error;
 pub mod memory;

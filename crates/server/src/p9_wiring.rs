@@ -8,12 +8,13 @@ use crate::ops_wiring::{PgTeamSealer, SharedSealer};
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
-    agents, claude_code_plugins, mcp_settings, memories, policies, prompts, sandbox, search_tools,
-    skills, vector_stores,
+    agents, claude_code_plugins, compliance as admin_compliance, mcp_settings, memories, policies,
+    prompts, sandbox, search_tools, skills, vector_stores, workflows as admin_workflows,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
+use litellm_api_http::inference::compliance::{self, ComplianceApi};
 use litellm_api_http::inference::harness::{self, HarnessApi};
 use litellm_api_http::inference::traces::{self, TracesApi};
 use litellm_api_http::mcp::public::{IpLimiter, PublicRateLimit};
@@ -21,6 +22,8 @@ use litellm_api_http::memory::{self as memory_api, MemoryApi};
 use litellm_api_http::search::{self, SearchApi};
 use litellm_api_http::skill_hub;
 use litellm_api_http::skills_local::{self, PublicSkillsApi};
+use litellm_api_http::workflows::{self, WorkflowsApi};
+use litellm_app::admin::spend::SpendAdmin;
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
     SystemTeamSealer,
@@ -45,6 +48,8 @@ use litellm_app::resources::vector_stores::{
     VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
 };
 use litellm_app::resources::{BindingSealer, Deleters, ManagedResourceService, ResourcesConfig};
+use litellm_app::platform::compliance::ComplianceAdmin;
+use litellm_app::platform::workflows::WorkflowService;
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
@@ -61,6 +66,7 @@ use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::blobs::PgBlobStore;
 use litellm_infra_postgres::claude_code_plugins::PgClaudeCodePluginRepo;
+use litellm_infra_postgres::compliance::PgComplianceRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::memories::PgMemoryRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
@@ -68,6 +74,9 @@ use litellm_infra_postgres::settings::PgSettingsRepo;
 use litellm_infra_postgres::skills::PgSkillRepo;
 use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_redis::RedisLimiter;
+use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
+use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_infra_postgres::workflows::PgWorkflowRepo;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
 use litellm_ports::clock::{Clock, IdGen};
@@ -264,6 +273,38 @@ where
             SystemClock,
             cfg,
         )),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+    })
+}
+
+/// The `/v1/workflows/runs*` routes (design §8.23.14): inference-key authentication like every
+/// data-plane route, the read and write rules decided per caller by the use case.
+pub(crate) fn workflow_routes<A>(
+    pools: &PgPools,
+    services: &PipelineServices<A>,
+    edge: &Edge,
+) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    workflows::router(WorkflowsApi {
+        auth: Arc::new(services.auth.clone()),
+        service: Arc::new(WorkflowService::new(PgWorkflowRepo::new(pools), UlidGen)),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+    })
+}
+
+/// The stateless `POST /compliance/eu-ai-act` and `/compliance/gdpr` checks (design §8.23.22).
+pub(crate) fn compliance_routes<A>(services: &PipelineServices<A>, edge: &Edge) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    compliance::router(ComplianceApi {
+        auth: Arc::new(services.auth.clone()),
         trusted_proxies: edge.trusted_proxies.clone(),
         identity_header_names: edge.auth_headers.identity(),
         webhook_header_names: edge.auth_headers.webhook(),
@@ -483,6 +524,19 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
         identity.edge(),
     );
+    let workflow_routes = admin_workflows::router(
+        identity.admin_auth(),
+        Arc::new(WorkflowService::new(PgWorkflowRepo::new(pools), UlidGen)),
+        identity.edge(),
+    );
+    let compliance_routes = admin_compliance::router(
+        identity.admin_auth(),
+        Arc::new(ComplianceAdmin::new(
+            SpendAdmin::new(PgSpendReadRepo::new(pools), PgTenancyRepo::new(pools)),
+            PgComplianceRepo::new(pools),
+        )),
+        identity.edge(),
+    );
     search
         .merge(probe_routes)
         .merge(allowance_routes)
@@ -493,6 +547,8 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(policy_routes)
         .merge(mcp_settings_routes)
         .merge(resource_routes)
+        .merge(workflow_routes)
+        .merge(compliance_routes)
 }
 
 /// What the external prompt sync job is assembled from.
