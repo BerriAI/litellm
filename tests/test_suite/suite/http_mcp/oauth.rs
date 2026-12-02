@@ -1419,7 +1419,7 @@ async fn the_per_server_relay_routes_answer_anonymously_with_rfc6749_errors_and_
 
 // ---------------------------------------------------------------------------------------------
 // The aggregate authorization code flow over the browser routes: `/authorize`,
-// `/authorize/mcp-session`, `/authorize/flow`, `/authorize/complete`, then `/token` and `/revoke`.
+// `/authorize/flow`, `/authorize/complete`, then `/token` and `/revoke`.
 
 const FLOW_COOKIE_NAME: &str = "litellm_oauth_flow";
 const CLIENT_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -1481,7 +1481,7 @@ async fn authorize_routes_send_an_anonymous_browser_to_login_and_a_signed_in_one
     let user = UserId::new(Ulid::new());
     let (app, _) = app_with(BASE, 100, &[], LoggedIn(user));
     let client = register_client(&app).await;
-    for route in ["/authorize", "/authorize/mcp-session"] {
+    for route in ["/authorize"] {
         let path = authorize_path(route, &client);
         // Anonymous: the login page, which returns to the very same authorization request.
         let anonymous = get(&app, &path).await;
