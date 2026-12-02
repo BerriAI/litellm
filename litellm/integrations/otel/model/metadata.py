@@ -75,6 +75,7 @@ IDENTITY_METADATA_FIELDS: Final = (
 )
 
 _KEY_IDENTITY_PREFIX: Final = "user_api_key"
+_LEGACY_TEAM_METADATA_KEYS: Final = frozenset({"team_id", "team_alias"})
 
 REQUESTER_METADATA_KEY: Final = "requester_metadata"
 REQUESTER_METADATA_PATH: Final = f"{REQUESTER_METADATA_KEY}."
@@ -202,9 +203,13 @@ def _exported_identity(identity: RequestIdentity) -> RequestIdentity:
         key_hash=None,
         end_user=None,
         metadata=MappingProxyType(
-            {key: value for key, value in identity.metadata.items() if not key.startswith(_KEY_IDENTITY_PREFIX)}
+            {key: value for key, value in identity.metadata.items() if not _is_key_identity_metadata(key)}
         ),
     )
+
+
+def _is_key_identity_metadata(key: str) -> bool:
+    return key.startswith(_KEY_IDENTITY_PREFIX) or key in _LEGACY_TEAM_METADATA_KEYS
 
 
 @dataclass(frozen=True)

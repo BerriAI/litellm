@@ -42,6 +42,7 @@ from litellm.constants import (  # noqa: E402
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.integrations.otel import (  # noqa: E402
+    DEFAULT_BAGGAGE_METADATA_KEYS,
     GenAI,
     LiteLLM,
     OpenTelemetryV2Config,
@@ -1867,7 +1868,15 @@ def test_pre_call_hook_seeds_baggage_onto_server_and_child_spans():
 
 
 _KEY_IDENTITY_ATTRIBUTES: Final = frozenset(
-    {LiteLLM.TEAM_ID, LiteLLM.TEAM_ALIAS, LiteLLM.TEAM_METADATA, LiteLLM.KEY_HASH, LiteLLM.END_USER}
+    {
+        LiteLLM.TEAM_ID,
+        LiteLLM.TEAM_ALIAS,
+        LiteLLM.TEAM_METADATA,
+        LiteLLM.KEY_HASH,
+        LiteLLM.END_USER,
+        f"{LiteLLM.METADATA_PREFIX}team_id",
+        f"{LiteLLM.METADATA_PREFIX}team_alias",
+    }
 )
 
 
@@ -1879,7 +1888,8 @@ def _key_identity_attributes(span) -> frozenset[str]:
     )
 
 
-def test_redact_user_api_key_info_keeps_key_identity_off_every_span(monkeypatch):
+@pytest.mark.parametrize("opened_at_provider_handoff", [True, False])
+def test_redact_user_api_key_info_keeps_key_identity_off_every_span(monkeypatch, opened_at_provider_handoff):
     import litellm
 
     class _EndUserAuth(_Auth):
@@ -1899,28 +1909,35 @@ def test_redact_user_api_key_info_keeps_key_identity_off_every_span(monkeypatch)
                 GenAI.REQUEST_MODEL,
             ],
             baggage_team_metadata_keys=["tier"],
+            baggage_metadata_keys=[*DEFAULT_BAGGAGE_METADATA_KEYS, "team_id", "team_alias"],
         )
     )
     server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
-    kwargs: Final = _kwargs(
-        payload=_payload(
-            end_user="eu1",
-            metadata={
-                "user_api_key_team_id": "t1",
-                "user_api_key_team_alias": "team one",
-                "user_api_key_hash": "hash1",
-                "user_api_key_user_id": "u1",
-                "user_api_key_org_id": "o1",
-                "user_api_key_alias": "k1",
-                "user_api_key_end_user_id": "eu1",
-                "user_api_key_team_metadata": {"tier": "gold"},
-            },
-        )
-    )
+    kwargs: Final = {
+        **_kwargs(
+            payload=_payload(
+                end_user="eu1",
+                metadata={
+                    "team_id": "t1",
+                    "team_alias": "team one",
+                    "user_api_key_team_id": "t1",
+                    "user_api_key_team_alias": "team one",
+                    "user_api_key_hash": "hash1",
+                    "user_api_key_user_id": "u1",
+                    "user_api_key_org_id": "o1",
+                    "user_api_key_alias": "k1",
+                    "user_api_key_end_user_id": "eu1",
+                    "user_api_key_team_metadata": {"tier": "gold"},
+                },
+            )
+        ),
+        "api_call_start_time": datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc),
+    }
 
     async def _flow():
         await logger.async_pre_call_hook(_EndUserAuth(), None, {"model": "gpt-4o"}, "completion")
-        logger.log_pre_api_call(model="gpt-4o", messages=[], kwargs=kwargs)
+        if opened_at_provider_handoff:
+            logger.log_pre_api_call(model="gpt-4o", messages=[], kwargs=kwargs)
         await logger.async_log_success_event(kwargs, None, None, None)
         await logger.async_service_success_hook(payload=_ServicePayload("redis", "set"), parent_otel_span=server)
 
