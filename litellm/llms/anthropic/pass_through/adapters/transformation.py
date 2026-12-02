@@ -1415,7 +1415,7 @@ class LiteLLMAnthropicMessagesAdapter:
         unset_effort: Final = partial(
             supported_effort_or,
             (
-                unset_reasoning_effort(model, custom_llm_provider, deployment_model_info=deployment_model_info)
+                unset_reasoning_effort(model, custom_llm_provider, deployment_model_info=base_model_info)
                 if default_effort is None
                 else None
             ),
@@ -1440,7 +1440,7 @@ class LiteLLMAnthropicMessagesAdapter:
             if thinking
             else supported_effort_or(
                 None,
-                self._bare_output_effort(output_effort, model, custom_llm_provider, deployment_model_info),
+                self._bare_output_effort(output_effort, model, custom_llm_provider, base_model_info),
                 param="output_config.effort",
             )
             if translate_bare_output_effort

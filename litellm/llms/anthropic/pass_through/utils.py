@@ -543,7 +543,9 @@ def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, depl
         resolve_supported_reasoning_efforts,
     )
 
-    model_info: Final = _deployment_model_info(model, custom_llm_provider, deployment_model_info)
+    model_info: Final = _deployment_model_info(
+        _cost_map_model(model, deployment_model_info), custom_llm_provider, deployment_model_info
+    )
     return (
         model_info is not None
         and model_info.get("default_reasoning_effort") != REASONING_EFFORT_OFF
@@ -558,7 +560,9 @@ def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, depl
 def unset_reasoning_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> str:
     from litellm.litellm_core_utils.reasoning_effort_utils import ANTHROPIC_DEFAULT_EFFORT
 
-    model_info: Final = _deployment_model_info(model, custom_llm_provider, deployment_model_info)
+    model_info: Final = _deployment_model_info(
+        _cost_map_model(model, deployment_model_info), custom_llm_provider, deployment_model_info
+    )
     declared: Final = model_info.get("default_reasoning_effort") if model_info is not None else None
     return (
         declared

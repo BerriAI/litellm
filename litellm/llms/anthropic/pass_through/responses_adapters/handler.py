@@ -506,7 +506,7 @@ def _build_responses_kwargs(
         unset_effort=unset_reasoning_effort(
             model,
             optional_str(forwarded_kwargs.get("custom_llm_provider")),
-            deployment_model_info=forwarded_kwargs.get("model_info"),
+            deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
         ),
     )
     system_instructions: Final = responses_kwargs.get("instructions")
