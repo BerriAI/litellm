@@ -168,10 +168,9 @@ pub fn render_types(spec: &serde_json::Value) -> Result<String, XtaskError> {
     let tokens = space
         .to_stream()
         .map_err(|e| generation_error(format!("typify: {e}")))?;
-    Ok(format!(
-        "{TYPES_HEADER}{}",
-        format_source(&tokens.to_string())?
-    ))
+    // The header is formatted with the body: rustfmt wraps its long `allow` list, so the file
+    // is what `cargo fmt` leaves unchanged.
+    format_source(&format!("{TYPES_HEADER}{tokens}"))
 }
 
 /// Writes the operation table and the types, or with `check` compares both with the committed
