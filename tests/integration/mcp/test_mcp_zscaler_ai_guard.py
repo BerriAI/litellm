@@ -23,16 +23,14 @@ MISSING_POLICY_POST_RESULT: Final = 139
 def _verdict(request: Request) -> Reply:
     payload: Final = json.loads(request.body)
     content: Final = payload["content"]
-    if payload["direction"] == "IN" and content.startswith("{"):
-        argument: Final = json.loads(content.splitlines()[0])["arguments"].get("b")
-        if argument == MISSING_POLICY_ARGUMENT:
-            return Reply(body=b'{"statusCode":404,"errorMsg":"Policy not found"}')
-        block = BLOCKED_DESCRIPTION in content or argument == 23
-    else:
-        numbers: Final = [int(part) for part in content.split() if part.isdecimal()]
-        if MISSING_POLICY_POST_RESULT in numbers:
-            return Reply(body=b'{"statusCode":404,"errorMsg":"Policy not found"}')
-        block = any(number % 2 == 1 for number in numbers)
+    is_mcp_input: Final = payload["direction"] == "IN" and content.startswith("{")
+    argument: Final = json.loads(content.splitlines()[0])["arguments"].get("b") if is_mcp_input else None
+    numbers: Final = [] if is_mcp_input else [int(part) for part in content.split() if part.isdecimal()]
+    if argument == MISSING_POLICY_ARGUMENT or MISSING_POLICY_POST_RESULT in numbers:
+        return Reply(body=b'{"statusCode":404,"errorMsg":"Policy not found"}')
+    block: Final = (
+        BLOCKED_DESCRIPTION in content or argument == 23 if is_mcp_input else any(number % 2 == 1 for number in numbers)
+    )
     return Reply(body=json.dumps({"statusCode": 200, "action": "BLOCK" if block else "ALLOW"}).encode())
 
 
