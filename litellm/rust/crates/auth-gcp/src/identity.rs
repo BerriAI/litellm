@@ -7,7 +7,6 @@ use gcp_auth::{CustomServiceAccount, TokenProvider};
 use litellm_auth_types::{Error, ErrorDetail};
 use litellm_secret_value::SecretValue;
 use moka::future::Cache;
-use serde::Deserialize;
 use serde_json::Value;
 use std::{
     future::Future,
@@ -327,65 +326,41 @@ async fn load_application_credentials(path: &str) -> Result<Arc<dyn GcpTokenSour
     load_credentials_json(&contents)
 }
 
-const AWS_SOURCE_IN_FIPS: &str = "a source other than AWS in the FIPS build, since Google's Rust SDK signs the AWS request outside the FIPS module";
-
-#[derive(serde::Deserialize)]
-struct SubjectTokenSource {
-    environment_id: Option<String>,
+/// A login built outside [`SdkTokenSource`], answering the project its credentials file names as
+/// that does.
+struct NamedProject {
+    source: Arc<dyn GcpTokenSource>,
+    project_id: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
-struct ExternalAccountSource {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    credential_source: Option<SubjectTokenSource>,
-}
-
-#[derive(serde::Deserialize)]
-struct ImpersonatedSource {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    source_credentials: Option<ExternalAccountSource>,
-}
-
-impl ExternalAccountSource {
-    /// An `external_account` the SDK builds, since it reads `credential_source` for no other type
-    fn is_aws(&self) -> bool {
-        self.kind.as_deref() == Some("external_account")
-            && self
-                .credential_source
-                .as_ref()
-                .is_some_and(|source| source.environment_id.is_some())
+impl GcpTokenSource for NamedProject {
+    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+        Box::pin(async move {
+            self.project_id
+                .clone()
+                .ok_or(Error::CredentialAcquisition(ErrorDetail::Unresolved {
+                    subject: "GCP resource project",
+                }))
+        })
     }
-}
 
-impl ImpersonatedSource {
-    fn is_aws(&self) -> bool {
-        self.kind.as_deref() == Some("impersonated_service_account")
-            && self
-                .source_credentials
-                .as_ref()
-                .is_some_and(ExternalAccountSource::is_aws)
+    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+        self.source.token()
     }
 }
 
 fn load_credentials_json(contents: &str) -> Result<Arc<dyn GcpTokenSource>, Error> {
     let configured: Value = serde_json::from_str(contents).map_err(auth_acquisition_error)?;
-    if cfg!(feature = "fips")
-        && (ExternalAccountSource::deserialize(&configured).is_ok_and(|account| account.is_aws())
-            || ImpersonatedSource::deserialize(&configured)
-                .is_ok_and(|impersonated| impersonated.is_aws()))
-    {
-        return Err(Error::InvalidConfiguration(ErrorDetail::InvalidType {
-            field: "Google credentials credential_source".into(),
-            expected: AWS_SOURCE_IN_FIPS,
-        }));
-    }
     let kind = configured.get("type").and_then(Value::as_str);
     let project_id = configured
         .get("project_id")
         .and_then(Value::as_str)
         .map(str::to_string);
+    if let Some(login) = crate::google::aws_source::shared_login(&configured) {
+        return login
+            .map(|source| Arc::new(NamedProject { source, project_id }) as Arc<dyn GcpTokenSource>)
+            .map_err(auth_acquisition_error);
+    }
     let credentials = match kind {
         Some("authorized_user") => {
             google_cloud_auth::credentials::user_account::Builder::new(configured)
@@ -688,58 +663,88 @@ mod tests {
         })
     }
 
-    fn aws_sourced_impersonated_account() -> Value {
-        serde_json::json!({
-            "type": "impersonated_service_account",
-            "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
-            "source_credentials": aws_sourced_external_account(),
-        })
+    /// AWS's metadata server and Google's STS and IAM credentials endpoints, recording each STS
+    /// exchange body.
+    async fn aws_and_google() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let exchanges = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = exchanges.clone();
+        let app = axum::Router::new()
+            .route("/region", axum::routing::get(|| async { "us-east-1a" }))
+            .route("/credentials", axum::routing::get(|| async { "role" }))
+            .route(
+                "/credentials/role",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "AccessKeyId": "AKIDMETADATA", "SecretAccessKey": "secret", "Token": "session"
+                    }))
+                }),
+            )
+            .route(
+                "/token",
+                axum::routing::post(move |body: String| async move {
+                    recorded.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({
+                        "access_token": "granted", "expires_in": 3600, "token_type": "Bearer",
+                        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    }))
+                }),
+            )
+            .fallback(|| async {
+                let expire = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+                axum::Json(serde_json::json!({
+                    "accessToken": "impersonated",
+                    "expireTime": expire.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                }))
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, exchanges)
     }
 
-    fn with_a_repeated_environment_id(account: Value) -> String {
-        let text = account.to_string();
-        let repeated = text.replacen(
-            r#""environment_id":"aws1""#,
-            r#""environment_id":"aws1","environment_id":"aws1""#,
-            1,
-        );
-        assert_ne!(repeated, text);
-        repeated
+    fn served_aws_account(url: &str) -> Value {
+        let mut account = aws_sourced_external_account();
+        account["token_url"] = format!("{url}/token").into();
+        account["credential_source"]["region_url"] = format!("{url}/region").into();
+        account["credential_source"]["url"] = format!("{url}/credentials").into();
+        account
     }
 
     #[rstest::rstest]
-    #[case::external_account(aws_sourced_external_account().to_string())]
-    #[case::external_account_with_a_malformed_unrelated_field({
-        let mut account = aws_sourced_external_account();
-        account["source_credentials"] = Value::Bool(false);
-        account.to_string()
-    })]
-    #[case::external_account_with_a_repeated_key(with_a_repeated_environment_id(
-        aws_sourced_external_account()
-    ))]
-    #[case::impersonated_external_account(aws_sourced_impersonated_account().to_string())]
-    #[case::impersonated_external_account_with_a_repeated_key(with_a_repeated_environment_id(
-        aws_sourced_impersonated_account()
-    ))]
+    #[case::external_account(served_aws_account, "granted")]
+    #[case::external_account_with_a_project(|url: &str| {
+        let mut account = served_aws_account(url);
+        account["project_id"] = "named".into();
+        account
+    }, "granted")]
+    #[case::impersonated_external_account(|url: &str| serde_json::json!({
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": format!("{url}/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken"),
+        "source_credentials": served_aws_account(url),
+    }), "impersonated")]
     #[tokio::test]
-    async fn only_the_fips_build_refuses_an_aws_source_google_s_sdk_would_sign(
-        #[case] configured: String,
+    async fn both_builds_log_in_with_an_aws_source(
+        #[case] configured: fn(&str) -> Value,
+        #[case] token: &str,
     ) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let loaded = NativeProviderLoader
-            .load(CredentialSource::Trusted(SecretValue::new(configured)))
-            .await;
+        let (url, exchanges) = aws_and_google().await;
+        let configured = configured(&url);
 
-        match cfg!(feature = "fips") {
-            true => assert!(matches!(
-                loaded,
-                Err(Error::InvalidConfiguration(ErrorDetail::InvalidType {
-                    expected: AWS_SOURCE_IN_FIPS,
-                    ..
-                }))
-            )),
-            false => assert!(loaded.is_ok()),
-        }
+        let loaded = NativeProviderLoader
+            .load(CredentialSource::Trusted(SecretValue::new(
+                configured.to_string(),
+            )))
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.token().await.unwrap().expose(), token);
+        assert_eq!(
+            loaded.project_id().await.ok(),
+            configured["project_id"].as_str().map(str::to_owned)
+        );
+        let exchanges = exchanges.lock().unwrap();
+        assert!(exchanges[0].contains("GetCallerIdentity"), "{exchanges:?}");
     }
 
     #[rstest::rstest]

@@ -16,7 +16,7 @@ use rsa::{
 use serde_json::Value;
 
 use super::{
-    bounded_file_source,
+    aws_source, bounded_file_source,
     credentials::{ExternalAccountInfo, ServiceAccountInfo, target_principal},
     environment::GoogleEnvironment,
     failure::{GoogleLoginFailure, PythonException, UNLOADABLE_CREDENTIALS},
@@ -29,7 +29,6 @@ use crate::{
 
 const NO_CREDENTIAL_SOURCE: &str = "The external account credentials name no credential_source.";
 const NO_PRINCIPAL: &str = "The service account impersonation URL names no service account.";
-pub(crate) const AWS_SOURCE_IN_FIPS: &str = "The FIPS build cannot use an AWS credential_source through Google's Rust SDK, which signs the AWS request outside the FIPS module. Put the credentials in vertex_credentials with LiteLLM's aws_region_name and other aws_* keys so LiteLLM signs the request.";
 
 /// Builds `credentials` with Google's Rust SDK, a failure raised as `exception`.
 pub(crate) fn build(
@@ -165,7 +164,8 @@ fn with_pkcs8_private_key(info: &ServiceAccountInfo) -> SdkJson {
 
 /// An external account as Python's `_credentials_from_json` builds it from `vertex_credentials`
 /// (`explicit`) or google-auth's `default()` builds it from a file: the backwards-compat
-/// certificate and executable sources, a file source read bounded, else Google's Rust SDK.
+/// certificate and executable sources, a file source read bounded, an AWS source signed by
+/// LiteLLM in the fips build, else Google's Rust SDK.
 /// LiteLLM's explicit AWS login is [`explicit_aws`].
 pub(crate) fn external_account(
     info: &ExternalAccountInfo,
@@ -193,9 +193,9 @@ pub(crate) fn external_account(
     }
     match bounded_file_source::subject_file(info) {
         Some(path) => bounded_file_source::load(info, path, environment, unusable),
-        None if cfg!(feature = "fips") && source.environment_id.is_some() => {
-            Err(GoogleLoginFailure::new(unusable, AWS_SOURCE_IN_FIPS))
-        }
-        None => build(SdkCredentials::ExternalAccount(info.sdk.clone()), unusable),
+        None => match aws_source::signed_source(&info.sdk) {
+            Some(source) => aws_source::load(info, source, environment, unusable),
+            None => build(SdkCredentials::ExternalAccount(info.sdk.clone()), unusable),
+        },
     }
 }

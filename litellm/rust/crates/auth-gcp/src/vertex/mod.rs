@@ -376,7 +376,18 @@ mod tests {
                     .into_response()
             }
             "/subject" => "url-subject".into_response(),
-            "/aws/region" => "us-east-1a".into_response(),
+            "/aws/token" => "imds-token".into_response(),
+            path if path.starts_with("/aws/v2/")
+                && headers.get("x-aws-ec2-metadata-token").is_none_or(|token| token != "imds-token") =>
+            {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+            "/aws/region" | "/aws/v2/region" => "us-east-1a".into_response(),
+            "/aws/v2/credentials" => "role".into_response(),
+            "/aws/v2/credentials/role" => Json(json!({
+                "AccessKeyId": "AKIDMETADATA", "SecretAccessKey": "metadata-secret", "Token": "session",
+            }))
+            .into_response(),
             "/aws/credentials" => "role".into_response(),
             "/aws/credentials/role" => Json(json!({
                 "AccessKeyId": "AKIDMETADATA", "SecretAccessKey": "metadata-secret", "Token": "session",
@@ -738,6 +749,31 @@ mod tests {
         )
     }
 
+    fn aws_metadata_impersonating(google: &Google, directory: &Path) -> Value {
+        merged(
+            aws_metadata_source(google, directory),
+            json!({"service_account_impersonation_url": format!(
+                "{}/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+                google.url
+            )}),
+        )
+    }
+
+    fn aws_imdsv2_source(google: &Google, _directory: &Path) -> Value {
+        merged(
+            external_account(
+                google,
+                json!({
+                    "environment_id": "aws1",
+                    "region_url": format!("{}/aws/v2/region", google.url),
+                    "url": format!("{}/aws/v2/credentials", google.url),
+                    "imdsv2_session_token_url": format!("{}/aws/token", google.url),
+                }),
+            ),
+            json!({"subject_token_type": "urn:ietf:params:aws:token-type:aws4_request"}),
+        )
+    }
+
     fn impersonating_source(google: &Google, directory: &Path) -> Value {
         merged(
             file_source(google, directory),
@@ -771,10 +807,13 @@ mod tests {
     #[rstest]
     #[case::file(file_source, "granted", "subject_token=file-subject")]
     #[case::url(url_source, "granted", "subject_token=url-subject")]
-    #[cfg_attr(
-        not(feature = "fips"),
-        case::aws_metadata(aws_metadata_source, "granted", "subject_token=%257B")
+    #[case::aws_metadata(aws_metadata_source, "granted", "subject_token=%257B")]
+    #[case::aws_metadata_impersonated(
+        aws_metadata_impersonating,
+        "impersonated",
+        "subject_token=%257B"
     )]
+    #[case::aws_metadata_imdsv2(aws_imdsv2_source, "granted", "subject_token=%257B")]
     #[case::impersonated(impersonating_source, "impersonated", "subject_token=file-subject")]
     #[case::explicit_aws(explicit_aws, "granted", "subject_token=%257B%2522headers%2522")]
     #[case::explicit_aws_impersonated(
@@ -803,34 +842,52 @@ mod tests {
         assert!(exchanges[0].body.contains(subject), "{exchanges:?}");
     }
 
-    #[cfg(feature = "fips")]
+    /// The machine's AWS settings, which Google's Rust SDK reads from the process and LiteLLM's
+    /// signer reads through the login's environment.
+    const AWS_ENV: [(&str, &str); 3] = [
+        ("AWS_REGION", "ap-fake-9"),
+        ("AWS_ACCESS_KEY_ID", "AKIDFAKEENV"),
+        ("AWS_SECRET_ACCESS_KEY", "fake-env-secret"),
+    ];
+
     #[rstest]
-    #[case::vertex_credentials(explicit(|google| aws_metadata_source(google, Path::new("/"))), PythonException::Malformed)]
-    #[case::application_default_file(Box::new(|google: &Google, directory: &Path| adc_file(aws_metadata_source(google, directory))(google, directory)), PythonException::DefaultCredentials)]
-    #[case::vertex_credentials_with_a_repeated_key(Box::new(|google: &Google, directory: &Path| (Some(with_a_repeated_environment_id(aws_metadata_source(google, directory))), at(google))), PythonException::Malformed)]
-    #[case::application_default_file_with_a_repeated_key(Box::new(|google: &Google, directory: &Path| adc_text(with_a_repeated_environment_id(aws_metadata_source(google, directory)))(google, directory)), PythonException::DefaultCredentials)]
+    #[case::vertex_credentials(false)]
+    #[case::application_default_file(true)]
     #[tokio::test]
-    async fn the_fips_build_refuses_an_aws_source_google_s_sdk_would_sign(
+    async fn the_fips_build_signs_an_aws_source_with_litellm_s_signer(
         #[future] google: Google,
-        #[case] setup: Setup,
-        #[case] exception: PythonException,
+        #[case] from_file: bool,
     ) {
         let google = google.await;
         let directory = tempfile::tempdir().unwrap();
-        let (credentials, environment) = setup(&google, directory.path());
+        let account = aws_metadata_source(&google, directory.path());
+        let path = directory.path().join("adc.json");
+        std::fs::write(&path, account.to_string()).unwrap();
+        let mut environment = at(&google);
+        environment.env = AWS_ENV
+            .into_iter()
+            .map(|(k, v)| (k, v.to_owned()))
+            .collect();
+        if from_file {
+            environment.env.insert(
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                path.to_str().unwrap().into(),
+            );
+        }
 
-        let refused = failure(
-            auth(environment)
-                .login(credentials, Some("p".into()))
-                .await
-                .unwrap_err(),
-        );
+        let login = auth(environment)
+            .login((!from_file).then(|| account.to_string()), Some("p".into()))
+            .await
+            .unwrap();
 
-        assert_eq!(
-            (refused.exception, refused.message.as_str()),
-            (exception, crate::google::builders::AWS_SOURCE_IN_FIPS)
+        assert_eq!(login.token.expose(), "granted");
+        let exchange = &google.sent_to("/token")[0].body;
+        let signed_by_litellm = (
+            exchange.contains("sts.ap-fake-9.amazonaws.com"),
+            exchange.contains("AKIDFAKEENV"),
         );
-        assert!(google.sent_to("/token").is_empty());
+        let fips = cfg!(feature = "fips");
+        assert_eq!(signed_by_litellm, (fips, fips), "{exchange}");
     }
 
     #[rstest]
@@ -1124,13 +1181,9 @@ mod tests {
     }
 
     fn adc_file(contents: Value) -> impl Fn(&Google, &Path) -> (Option<String>, FakeEnvironment) {
-        adc_text(contents.to_string())
-    }
-
-    fn adc_text(contents: String) -> impl Fn(&Google, &Path) -> (Option<String>, FakeEnvironment) {
         move |_, directory| {
             let path = directory.join("adc.json");
-            std::fs::write(&path, &contents).unwrap();
+            std::fs::write(&path, contents.to_string()).unwrap();
             (
                 None,
                 environment(&[("GOOGLE_APPLICATION_CREDENTIALS", path.to_str().unwrap())]),
@@ -1139,18 +1192,6 @@ mod tests {
     }
 
     type Setup = Box<dyn Fn(&Google, &Path) -> (Option<String>, FakeEnvironment)>;
-
-    #[cfg(feature = "fips")]
-    fn with_a_repeated_environment_id(account: Value) -> String {
-        let text = account.to_string();
-        let repeated = text.replacen(
-            r#""environment_id":"aws1""#,
-            r#""environment_id":"aws1","environment_id":"aws1""#,
-            1,
-        );
-        assert_ne!(repeated, text);
-        repeated
-    }
 
     fn explicit(credentials: impl Fn(&Google) -> Value + 'static) -> Setup {
         Box::new(move |google, _| (Some(credentials(google).to_string()), at(google)))
@@ -1440,12 +1481,7 @@ mod tests {
                 explicit_aws.clone(),
             )))
             .await;
-        assert_eq!(
-            shared.is_ok(),
-            !cfg!(feature = "fips"),
-            "{:?}",
-            shared.err()
-        );
+        assert!(shared.is_ok(), "{:?}", shared.err());
         let error = auth(FakeEnvironment::default())
             .login(Some(explicit_aws), Some("p".into()))
             .await
