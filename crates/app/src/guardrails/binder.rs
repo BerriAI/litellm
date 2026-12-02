@@ -23,6 +23,7 @@ use litellm_domain::guardrails::input::{
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountSource, RequestGuardrailFields, ResolveOptions, TeamGuardrailFlags,
 };
+use litellm_domain::guardrails::price_override;
 use litellm_domain::guardrails::stream::StreamPolicy;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId, RequestId};
@@ -482,6 +483,7 @@ pub(super) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String,
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
+    params.remove("price_override");
     Value::Object(params)
 }
 
@@ -571,6 +573,8 @@ pub(super) fn instance_of(
 ) -> Result<GuardrailInstance, GuardrailBindError> {
     let invalid = |_| GuardrailBindError::InvalidInstance { guardrail: row.id };
     let scan = ScanScope::from_params(&params).map_err(invalid)?;
+    price_override(&row.params)
+        .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: row.id })?;
     Ok(GuardrailInstance {
         scope: row
             .owner_org
@@ -677,8 +681,11 @@ impl SnapshotGuardrailBinder {
         let stream = (ctx.stream && modes.contains(&Mode::PostCall) && !restores)
             .then(|| stream_policy_of(row, &params))
             .transpose()?;
+        let unit_prices = price_override(&row.params)
+            .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: id })?;
         let metering = self.runner.metering(&instance).map(|metering| Metering {
             in_spend: in_spend.unwrap_or(metering.in_spend),
+            unit_prices,
             ..metering
         });
         let pre_attached = metering.is_some() && modes.contains(&Mode::PreCall);

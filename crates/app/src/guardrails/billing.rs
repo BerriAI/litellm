@@ -128,13 +128,10 @@ pub(super) fn priced_bound(
             .collect::<Result<_, Unboundable>>()?,
         ..Usage::default()
     };
-    let markup = snapshot.adjustment_for(&metering.provider, None, at);
-    let entry = snapshot
-        .entry_for(None, &metering.provider, &metering.model, markup)
-        .ok_or(UNPRICED)?;
+    let (prices, adjustments) = priced_as(metering).rates(snapshot, at).ok_or(UNPRICED)?;
     price_upper_bound(
-        &entry.lowered.prices,
-        &entry.lowered.adjustments,
+        &prices,
+        &adjustments,
         &usage,
         &PricingContext {
             at,
@@ -142,6 +139,15 @@ pub(super) fn priced_bound(
             price_version: price,
         },
     )
+}
+
+/// The catalog entry, and the instance's own unit prices over it, a check is priced by.
+pub(super) fn priced_as(metering: &Metering) -> PricedAs {
+    PricedAs {
+        provider: metering.provider.clone(),
+        model: metering.model.clone(),
+        unit_prices: metering.unit_prices.clone(),
+    }
 }
 
 fn service_unit(unit: &GuardrailUnitName) -> ServiceUnit {
@@ -220,10 +226,7 @@ pub(super) fn settled(
             provider: metering.provider.clone(),
             usage,
         },
-        priced_as: Some(PricedAs {
-            provider: metering.provider.clone(),
-            model: metering.model.clone(),
-        }),
+        priced_as: Some(priced_as(metering)),
         rewrite: None,
         reject: None,
     }

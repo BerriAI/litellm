@@ -368,6 +368,7 @@ impl GuardrailDriver for BedrockDriver {
                 .collect(),
             in_spend: true,
             free_on_failure: false,
+            unit_prices: Default::default(),
         })
     }
 

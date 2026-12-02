@@ -400,6 +400,14 @@ impl Prices {
         self.rates.get(price).copied()
     }
 
+    /// These prices with the base rate of `meter` on the online channel set to `rate`, replacing
+    /// the catalog's (a guardrail instance's own unit price, design §8.20.5).
+    pub fn with_rate(mut self, meter: Meter, rate: UnitPrice) -> Prices {
+        self.rates
+            .insert(Price::online(meter, When::default()), rate);
+        self
+    }
+
     /// These prices with `over` laid on them (§8.8): a rate `over` sets replaces the same rate
     /// here, every other rate stays, and `over`'s off-peak window and free quota replace ours when
     /// it has them. The billing rules stay ours: an override entry derives its own from the few

@@ -145,6 +145,7 @@ impl GuardrailDriver for PaidDriver {
             }],
             in_spend: self.case.in_spend,
             free_on_failure: self.case.free_on_failure,
+            unit_prices: Default::default(),
         })
     }
 
@@ -1224,6 +1225,28 @@ async fn a_provider_margin_prices_the_guardrail_bound_and_its_settlement() {
             "the settlement never exceeds the bound"
         );
         rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_instance_price_override_replaces_the_catalog_price_at_settlement() {
+    bounded(async {
+        let mut case = Case::new(Answer::Units(2));
+        case.params = Some(r#"{"price_override": {"contentPolicyUnits": 0.5}}"#);
+        let ran = run("gr_bill_override", case).await;
+        ran.outcome.as_ref().unwrap();
+        let rows = ops(&ran.rig, ran.request).await;
+        let check = &rows[1];
+        assert_eq!(check.5.as_deref(), Some("authoritative"));
+        assert_eq!(
+            amount(check.10),
+            Decimal::ONE,
+            "two units at the instance's 0.5, not the catalog's rate"
+        );
+        assert_ne!(amount(check.10), guardrail_cost(&ran.rig, 2).amount());
+        ran.rig.close().await;
     })
     .await;
 }
