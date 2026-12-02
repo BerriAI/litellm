@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncGenerator, Callable
 from typing import Final, Literal
@@ -9,7 +10,7 @@ import litellm
 from litellm.exceptions import GuardrailRaisedException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
-from litellm.proxy.guardrails.guardrail_hooks.trendai.trendai import TrendAIGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.trendai.trendai import MAX_CONCURRENT_SCANS, TrendAIGuardrail
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.proxy.guardrails.init_guardrails import (
     init_guardrails_v2,  # pyright: ignore[reportUnknownVariableType]  # untyped upstream
@@ -533,6 +534,39 @@ async def test_a_text_too_long_for_one_scan_is_scanned_in_parts_and_put_back_tog
     assert result["texts"] == [f"{padding} mail *************** {padding}"]
     assert len(seen) > 1
     assert max(len(request.content) for request in seen) <= AI_GUARD_MAX_BODY_BYTES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "texts",
+    [
+        pytest.param(tuple(f"message {index}" for index in range(MAX_CONCURRENT_SCANS * 3)), id="many-messages"),
+        pytest.param(("x" * 90_000 * (MAX_CONCURRENT_SCANS + 1),), id="one-long-message-in-many-windows"),
+    ],
+)
+async def test_scans_of_one_request_never_run_more_than_the_limit_at_once(texts: tuple[str, ...]) -> None:
+    in_flight: Final[list[httpx.Request]] = []
+    peaks: Final[list[int]] = []
+
+    async def answer_while_counting(request: httpx.Request) -> httpx.Response:
+        in_flight.append(request)
+        peaks.append(len(in_flight))
+        await asyncio.sleep(0)
+        in_flight.remove(request)
+        return ai_guard(request)
+
+    guardrail: Final = TrendAIGuardrail(
+        api_base=API_BASE,
+        api_key=API_KEY,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer_while_counting)),
+        guardrail_name="trendai-guard",
+        event_hook="pre_call",
+    )
+
+    await guardrail.apply_guardrail(inputs=_inputs(*texts), request_data={}, input_type="request")
+
+    assert len(peaks) > MAX_CONCURRENT_SCANS, "the request has to need more scans than the limit"
+    assert max(peaks) == MAX_CONCURRENT_SCANS, "scans should fill the limit and never pass it"
 
 
 @pytest.mark.asyncio

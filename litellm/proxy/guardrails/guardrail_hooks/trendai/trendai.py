@@ -41,6 +41,7 @@ UNDELIVERABLE_REDACTION_REASON: Final = "sensitive data in a streamed response t
 # AI Guard answers HTTP 413 above 102400 bytes of request body (observed 2026-12-01), so longer
 # texts are scanned in windows that leave room for the JSON envelope around them.
 MAX_WINDOW_BYTES: Final = 90_000
+MAX_CONCURRENT_SCANS: Final = 8
 
 SUPPORTED_EVENT_HOOKS: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call)
 
@@ -256,8 +257,9 @@ class TrendAIGuardrail(CustomGuardrail):
         texts: Final = inputs.get("texts") or []
         scanned: Final = self._texts_to_scan(inputs, input_type)
         windows_per_text: Final = tuple(_windows(text) for text in texts[scanned.start : scanned.stop])
+        limiter: Final = asyncio.Semaphore(MAX_CONCURRENT_SCANS)
         outcomes_per_text: Final = await asyncio.gather(
-            *(self._scan_windows(windows, input_type, inputs.get("model")) for windows in windows_per_text)
+            *(self._scan_windows(windows, input_type, inputs.get("model"), limiter) for windows in windows_per_text)
         )
 
         blocked: Final = next(
@@ -281,20 +283,21 @@ class TrendAIGuardrail(CustomGuardrail):
         return {**inputs, "texts": passed_texts}
 
     async def _scan_windows(
-        self, windows: Sequence[str], input_type: InputType, model: str | None
+        self, windows: Sequence[str], input_type: InputType, model: str | None, limiter: asyncio.Semaphore
     ) -> tuple[_Outcome, ...]:
-        return tuple(await asyncio.gather(*(self._scan(window, input_type, model) for window in windows)))
+        return tuple(await asyncio.gather(*(self._scan(window, input_type, model, limiter) for window in windows)))
 
-    async def _scan(self, text: str, input_type: InputType, model: str | None) -> _Outcome:
+    async def _scan(self, text: str, input_type: InputType, model: str | None, limiter: asyncio.Semaphore) -> _Outcome:
         if not text.strip():
             return _Allowed(text)
         try:
-            response: Final = await self.async_handler.post(
-                f"{self.api_base}{SCAN_PATH}",
-                json=_payload(text, input_type, model),
-                headers=self._headers(input_type),
-                timeout=self.timeout or DEFAULT_TIMEOUT_SECONDS,
-            )
+            async with limiter:
+                response: Final = await self.async_handler.post(
+                    f"{self.api_base}{SCAN_PATH}",
+                    json=_payload(text, input_type, model),
+                    headers=self._headers(input_type),
+                    timeout=self.timeout or DEFAULT_TIMEOUT_SECONDS,
+                )
             return _outcome_of_verdict(_Verdict.model_validate(response.json()), text, input_type)
         except httpx.HTTPStatusError as status_error:
             return _outcome_of_error_status(status_error.response)
