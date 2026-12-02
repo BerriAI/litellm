@@ -2334,25 +2334,96 @@ def test_per_query_priced_rerank_deployment_completion_cost_is_nonzero():
     assert cost == pytest.approx(3 * 0.001)
 
 
-def _cross_provider_priced_deployment_id(
-    model: str, declared_provider: str, input_cost_per_token: float, output_cost_per_token: float
-) -> str:
+def _priced_deployment_id(model: str, prices: Mapping[str, float], declared_provider: str | None) -> str:
     router: Final = litellm.Router(
         model_list=[
             {
-                "model_name": "cross-provider-priced",
+                "model_name": "priced-deployment",
                 "litellm_params": {
                     "model": model,
                     "api_base": "https://example.invalid",
                     "api_key": "sk-test",
-                    "input_cost_per_token": input_cost_per_token,
-                    "output_cost_per_token": output_cost_per_token,
+                    **prices,
                 },
-                "model_info": {"litellm_provider": declared_provider},
+                "model_info": {} if declared_provider is None else {"litellm_provider": declared_provider},
             },
         ]
     )
     return router.registry().all()[0]["model_info"]["id"]
+
+
+def _cross_provider_priced_deployment_id(
+    model: str, declared_provider: str, input_cost_per_token: float, output_cost_per_token: float
+) -> str:
+    return _priced_deployment_id(
+        model,
+        {"input_cost_per_token": input_cost_per_token, "output_cost_per_token": output_cost_per_token},
+        declared_provider,
+    )
+
+
+def _transcription_lasting(seconds: float) -> TranscriptionResponse:
+    transcription: Final = TranscriptionResponse(text="hello")
+    setattr(transcription, "duration", seconds)
+    return transcription
+
+
+@pytest.mark.parametrize("declared_provider", (None, "groq"))
+@pytest.mark.parametrize(
+    ("model", "prices", "call_type", "response", "prompt", "expected_cost"),
+    (
+        pytest.param(
+            "openai/whisper-1",
+            {"input_cost_per_second": 0.0007},
+            "transcription",
+            lambda: _transcription_lasting(5),
+            "",
+            5 * 0.0007,
+            id="transcription-per-second",
+        ),
+        pytest.param(
+            "openai/tts-1",
+            {"input_cost_per_character": 7e-5},
+            "speech",
+            lambda: HttpxBinaryResponseContent(httpx.Response(200, content=b"audio")),
+            "a" * 600,
+            600 * 7e-5,
+            id="speech-per-character",
+        ),
+        pytest.param(
+            "cohere/rerank-v4.0-pro",
+            {"input_cost_per_query": 0.0125},
+            "rerank",
+            lambda: RerankResponse(id="rerank", results=[], meta={"billed_units": {"search_units": 2}}),
+            "",
+            2 * 0.0125,
+            id="rerank-per-query",
+        ),
+    ),
+)
+def test_deployment_audio_and_rerank_prices_apply_whatever_provider_it_declares(
+    declared_provider: str | None,
+    model: str,
+    prices: Mapping[str, float],
+    call_type: Literal["transcription", "speech", "rerank"],
+    response: Callable[[], object],
+    prompt: str,
+    expected_cost: float,
+) -> None:
+    deployment_id: Final = _priced_deployment_id(model, prices, declared_provider)
+    call_provider, _, bare_model = model.partition("/")
+
+    cost: Final = completion_cost(
+        completion_response=response(),
+        model=bare_model,
+        custom_llm_provider=call_provider,
+        call_type=call_type,
+        prompt=prompt,
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert cost == pytest.approx(expected_cost)
 
 
 @pytest.mark.parametrize(

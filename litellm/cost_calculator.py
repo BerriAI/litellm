@@ -429,6 +429,7 @@ def _per_second_pricing_cost_from_info(
     model_info: ModelInfoBase,
     response_time_ms: float | None,
     audio_seconds: float = 0.0,
+    bills_audio_seconds: bool = False,
 ) -> tuple[float, float] | None:
     if _has_token_or_tiered_pricing(model_info) or not _bills_wall_clock_seconds(model_info):
         return None
@@ -447,7 +448,7 @@ def _per_second_pricing_cost_from_info(
 
     seconds: Final = (
         audio_seconds
-        if audio_seconds > 0 and model_info.get("mode") == "audio_transcription"
+        if audio_seconds > 0 and (bills_audio_seconds or model_info.get("mode") == "audio_transcription")
         else (response_time_ms or 0.0) / 1000
     )
     verbose_logger.debug(
@@ -590,8 +591,21 @@ def cost_per_token(
         return response_cost[0], response_cost[1]
 
     if requested_model_info_override is not None:
+        if call_type in _RERANK_CALL_TYPES:
+            return rerank_cost(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                billed_units=rerank_billed_units,
+                model_info=requested_model_info_override,
+            )
+        character_price: Final = requested_model_info_override.get("input_cost_per_character")
+        if call_type in _SPEECH_CALL_TYPES and character_price is not None:
+            return (prompt_characters or 0) * character_price, 0.0
         per_second: Final = _per_second_pricing_cost_from_info(
-            requested_model_info_override, response_time_ms, audio_transcription_file_duration
+            requested_model_info_override,
+            response_time_ms,
+            audio_transcription_file_duration,
+            bills_audio_seconds=call_type in _TRANSCRIPTION_CALL_TYPES,
         )
         if per_second is not None:
             return per_second
@@ -3504,6 +3518,7 @@ def rerank_cost(
     model: str,
     custom_llm_provider: str | None,
     billed_units: RerankBilledUnits | None = None,
+    model_info: ModelInfo | None = None,
 ) -> tuple[float, float]:
     """
     Returns
@@ -3511,32 +3526,30 @@ def rerank_cost(
     """
     _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
 
+    config: Final = ProviderConfigManager.get_provider_rerank_config(
+        model=model,
+        api_base=None,
+        present_version_params=[],
+        provider=LlmProviders(custom_llm_provider),
+    )
+    return config.calculate_rerank_cost(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        billed_units=billed_units,
+        model_info=model_info or _rerank_model_info(model, custom_llm_provider),
+    )
+
+
+def _rerank_model_info(model: str, custom_llm_provider: str) -> ModelInfo | None:
     try:
-        config: Final = ProviderConfigManager.get_provider_rerank_config(
-            model=model,
-            api_base=None,
-            present_version_params=[],
-            provider=LlmProviders(custom_llm_provider),
+        return ModelInfo(
+            **cached_get_model_info_helper(
+                model=model, custom_llm_provider=custom_llm_provider, preserve_unset_costs=True
+            ),
+            supported_openai_params=None,
         )
-
-        try:
-            model_info: ModelInfo | None = ModelInfo(
-                **cached_get_model_info_helper(
-                    model=model, custom_llm_provider=custom_llm_provider, preserve_unset_costs=True
-                ),
-                supported_openai_params=None,
-            )
-        except Exception:
-            model_info = None
-
-        return config.calculate_rerank_cost(
-            model=model,
-            custom_llm_provider=custom_llm_provider,
-            billed_units=billed_units,
-            model_info=model_info,
-        )
-    except Exception as e:
-        raise e
+    except Exception:  # noqa: BLE001  # the lookup raises plain Exception for an unmapped model
+        return None
 
 
 def transcription_cost(model: str, custom_llm_provider: str | None, duration: float) -> tuple[float, float]:
