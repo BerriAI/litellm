@@ -79,7 +79,8 @@ class DeploymentStateSeriesTracker:
     A cooldown marks each series written since the last success, as its config labels can differ from the request
     labels. Until the cooldown's known length has passed, a success leaves them at 2 and a failure reads 2. After it,
     a failure reads 1 and the next success clears them. A cooldown with no known length lasts until the next success.
-    Serving deployments are capped, and a cooling deployment is kept until its next success.
+    A series pushed out of a cooldown's marks reads 1, like a failure outside one. Serving deployments are capped, and
+    a cooling deployment is kept until its next success.
     """
 
     def __init__(
@@ -113,7 +114,7 @@ class DeploymentStateSeriesTracker:
                     self._remember(series.model_id, Serving(written=tracked))
                 case CoolingDown(ends_at=ends_at):
                     cooldown_running: Final = self._clock() < ends_at
-                    self._write_all(DeploymentState.HEALTHY, listed[:-MAX_SERIES_PER_DEPLOYMENT])
+                    self._write_all(DeploymentState.PARTIAL_OUTAGE, listed[:-MAX_SERIES_PER_DEPLOYMENT])
                     if cooldown_running:
                         self._write_all(DeploymentState.COMPLETE_OUTAGE, (series,))
                     else:

@@ -146,10 +146,10 @@ def test_no_series_stays_at_two_after_recovery_when_a_cooldown_saw_more_labels_t
 
     tracker.healthy(labels[-1])
 
-    assert gauge == {series: HEALTHY for series in labels}
+    assert gauge == {labels[0]: PARTIAL_OUTAGE, **{series: HEALTHY for series in labels[1:]}}
 
 
-def test_a_series_dropped_during_a_cooldown_stays_cleared_through_a_second_cooldown() -> None:
+def test_a_series_dropped_during_a_cooldown_stays_at_one_through_a_second_cooldown() -> None:
     tracker, gauge = tracker_and_gauge()
     labels: Final = distinct_series(MAX_SERIES_PER_DEPLOYMENT + 1)
     for series in labels[:MAX_SERIES_PER_DEPLOYMENT]:
@@ -159,7 +159,7 @@ def test_a_series_dropped_during_a_cooldown_stays_cleared_through_a_second_coold
 
     tracker.complete_outage(config_series("dep-1"))
 
-    assert gauge == {labels[0]: HEALTHY, **{series: COMPLETE_OUTAGE for series in labels[1:]}}
+    assert gauge == {labels[0]: PARTIAL_OUTAGE, **{series: COMPLETE_OUTAGE for series in labels[1:]}}
 
 
 def test_failures_beyond_the_series_cap_outside_a_cooldown_leave_the_older_series_at_one() -> None:
@@ -338,6 +338,31 @@ def test_a_failure_after_the_cooldown_ended_is_a_partial_outage_on_every_series_
     tracker.healthy(chat)
 
     assert gauge == {chat: HEALTHY, streaming: HEALTHY}
+
+
+@pytest.mark.parametrize(
+    ("seconds_after_cooldown_start", "still_marked"),
+    [
+        pytest.param(4.9, COMPLETE_OUTAGE, id="cooldown_running"),
+        pytest.param(5.0, PARTIAL_OUTAGE, id="cooldown_ended"),
+    ],
+)
+def test_a_series_pushed_out_of_a_cooldowns_marks_reads_one(
+    seconds_after_cooldown_start: float, still_marked: DeploymentState
+) -> None:
+    gauge: Final[Gauge] = {}
+    clock: Final = ManualClock()
+    tracker: Final = DeploymentStateSeriesTracker(write=gauge_writer(gauge), clock=clock)
+    labels: Final = distinct_series(MAX_SERIES_PER_DEPLOYMENT + 1)
+    for series in labels[:MAX_SERIES_PER_DEPLOYMENT]:
+        tracker.partial_outage(series)
+    tracker.complete_outage(config_series("dep-1"))
+    tracker.cooldown_lasts("dep-1", 5.0)
+    clock.now = seconds_after_cooldown_start
+
+    tracker.partial_outage(labels[-1])
+
+    assert gauge == {labels[0]: PARTIAL_OUTAGE, **{series: still_marked for series in labels[1:]}}
 
 
 def test_a_failure_before_the_cooldown_ended_keeps_every_series_the_cooldown_marked_at_two() -> None:
