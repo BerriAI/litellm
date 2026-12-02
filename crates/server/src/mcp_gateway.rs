@@ -51,6 +51,7 @@ use litellm_app::mcp::features::{
     SessionCleanup, SessionFlows, SessionNotices, SessionServices, SubscriptionManager, ToolSearch,
     UpstreamOps,
 };
+use litellm_app::mcp::round::{BridgeMcp, McpBridge};
 use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::openapi_specs::OpenApiSpecService;
 use litellm_app::mcp::public_registry::PublicRegistryService;
@@ -350,6 +351,8 @@ pub(crate) struct McpGatewayRuntime {
     pub(crate) router: Router,
     /// Cancelled first when the instance shuts down: held streams end, new streams are refused.
     pub(crate) drain: CancellationToken,
+    /// The MCP side of the tool loop of the chat route.
+    pub(crate) bridge: Arc<dyn BridgeMcp>,
 }
 
 fn startup_failure(reason: &'static str) -> impl Fn(String) -> StartupError {
@@ -726,6 +729,11 @@ pub(crate) async fn gateway(
         Arc::clone(&catalog),
         Arc::clone(&authorizer),
     )));
+    let bridge: Arc<dyn BridgeMcp> = Arc::new(McpBridge::new(
+        Arc::clone(&catalog),
+        Arc::clone(&pipeline),
+        Arc::clone(&authorizer),
+    ));
     let flows_gateway = McpGateway::new(
         Arc::clone(&identity.api),
         Arc::clone(&authorizer),
@@ -920,7 +928,11 @@ pub(crate) async fn gateway(
         sessions_per_owner = mcp.per_owner_session_cap,
         "mcp_gateway_ready"
     );
-    Ok(McpGatewayRuntime { router, drain })
+    Ok(McpGatewayRuntime {
+        router,
+        drain,
+        bridge,
+    })
 }
 
 /// Drops what this instance caches for a (user, server) pair whenever any instance announces a

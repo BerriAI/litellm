@@ -308,6 +308,19 @@ pub struct InternalCall {
     /// The `part_index` of the call's operations: the round of a tool loop whose rounds share one
     /// request id. Zero for every other call.
     pub part_index: u32,
+    /// Whether the guardrails of the request run on the call: the rounds of a tool loop carry the
+    /// caller's own guardrails, so every round is checked as the request is. Every other internal
+    /// call skips them.
+    pub guarded: bool,
+}
+
+impl InternalCall {
+    /// Whether the call is a round after the first of a tool loop (only loop rounds are guarded).
+    /// The loop counts once in the request metrics, with its first round; the ledger holds every
+    /// round's tokens and cost.
+    fn later_round(&self) -> bool {
+        self.guarded && self.part_index > 0
+    }
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -450,7 +463,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             )
             .instrument(span)
             .await;
-        self.record(&seen, &result, started);
+        if !call.later_round() {
+            self.record(&seen, &result, started);
+        }
         result
     }
 
@@ -641,7 +656,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
-        let guardrails = if origin.4.is_some() {
+        let guardrails = if origin.4.is_some_and(|call| !call.guarded) {
             BoundGuardrails::none()
         } else {
             let ids = identities::<E>(&req, &controls);

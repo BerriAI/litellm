@@ -1024,6 +1024,19 @@ async fn start(
             )
             .await?;
             life.mcp_drain = Some(mcp.drain);
+            // The chat route serves requests that name MCP tools of this gateway with the model and
+            // tool loop; its round limit is `[mcp] bridge_max_rounds`.
+            inference.edge.tool_loop.set(Arc::new(litellm_app::mcp::round::ToolLoopService::new(
+                Arc::clone(&inference.services),
+                mcp.bridge,
+                cfg.server
+                    .public_base_url()
+                    .map(|url| url.to_string())
+                    .unwrap_or_default(),
+                litellm_app::mcp::bridge::LoopConfig {
+                    max_rounds: cfg.mcp.bridge_max_rounds,
+                },
+            )));
             inference.mcp = Some(mcp.router);
             tracing::info!(
                 recovery_hooks = recovery_hooks_registered,
@@ -1859,6 +1872,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::new(GuardrailTranscriptionCheck::new(p8.guardrails())),
         ),
         agents: None,
+        tool_loop: Default::default(),
         request_log,
         rag_limits: cfg.rag.query_limits(),
     };
