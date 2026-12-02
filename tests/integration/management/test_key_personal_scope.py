@@ -87,6 +87,23 @@ def test_personal_key_calls_and_lists_models_and_spend_stays_with_its_owner(gate
         assert rows == [{"user": owner, "api_key": hashed}]
 
 
+def test_personal_scope_leaves_a_viewers_model_access_as_it_was(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        viewer: Final = scenario.user(user_role="proxy_admin_viewer")
+        body: Final = {"model": model, "messages": [{"role": "user", "content": "viewer control"}]}
+        statuses: Final = {
+            scope: gateway.request(
+                "POST",
+                "/v1/chat/completions",
+                body,
+                key=scenario.key(user_id=viewer, models=[model], allowed_scope=scope),
+            ).status_code
+            for scope in (None, "personal")
+        }
+        assert statuses == {None: 200, "personal": 200}
+
+
 def test_personal_key_keeps_its_narrower_allowed_routes(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
