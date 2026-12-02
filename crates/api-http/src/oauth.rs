@@ -370,6 +370,7 @@ pub fn router<S: OAuthFlows, A: SessionFlows>(
         .route("/.well-known/litellm-cli-auth", get(cli_contract::<S, A>))
         .route("/register", post(register::<S, A>))
         .route("/authorize", get(authorize::<S, A>))
+        .route("/authorize/mcp-session", get(authorize::<S, A>))
         .route("/authorize/flow", get(flow_page::<S, A>))
         .route("/authorize/connect", post(connect::<S, A>))
         .route("/authorize/complete", post(complete::<S, A>))
@@ -539,7 +540,14 @@ async fn authorization_server<S: OAuthFlows, A: SessionFlows>(
     }
     let cfg = st.service.config();
     let rest = path.map(|Path(rest)| rest).unwrap_or_default();
-    let prefix = match rest.trim_matches('/') {
+    // The path-appended forms of a resource URL (`mcp/{name}`, `{name}/mcp`) name the same server
+    // as the bare name does, as they do for the protected resource document.
+    let trimmed = rest.trim_matches('/');
+    let named = trimmed
+        .strip_prefix("mcp/")
+        .or_else(|| trimmed.strip_suffix("/mcp"))
+        .unwrap_or(trimmed);
+    let prefix = match named {
         BYOK_BASE => return json_ok(&byok_metadata(cfg)),
         "" | "mcp" => String::new(),
         name => {
