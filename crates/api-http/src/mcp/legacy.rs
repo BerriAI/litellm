@@ -281,7 +281,8 @@ async fn open<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<B
     }
     let handler = GatewayHandler::new(st.flows.clone(), st.config.protocol.clone())
         .with_peers(st.config.peers.clone())
-        .with_sessions(st.config.sessions.clone());
+        .with_sessions(st.config.sessions.clone())
+        .with_legacy_session(id.clone());
     let sessions = st.clone();
     let session_cancel = cancel.clone();
     let sid = id.clone();
