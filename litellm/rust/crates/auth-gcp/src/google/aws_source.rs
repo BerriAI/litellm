@@ -19,8 +19,8 @@ use serde_json::Value;
 use super::{
     builders::{build_sts_exchange, programmatic},
     credentials::ExternalAccountInfo,
-    environment::{GoogleEnvironment, SystemGoogleEnvironment, unreachable},
-    failure::{GoogleLoginFailure, PythonException},
+    environment::{GoogleEnvironment, SystemGoogleEnvironment},
+    failure::{GoogleLoginFailure, PythonException, REFRESH_FAILED},
     legacy,
 };
 use crate::{GcpTokenSource, identity::SdkJson};
@@ -31,9 +31,6 @@ const TARGET_RESOURCE: &str = "x-goog-cloud-target-resource";
 const IMDSV2_TOKEN: &str = "x-aws-ec2-metadata-token";
 const IMDSV2_TOKEN_TTL: &str = "x-aws-ec2-metadata-token-ttl-seconds";
 const IMDSV2_TOKEN_TTL_SECONDS: &str = "21600";
-const NO_REGION: &str = "could not resolve AWS region";
-const NO_ROLE_URL: &str =
-    "unable to determine the AWS metadata server security credentials endpoint";
 
 /// An AWS `credential_source`, typed as the SDK's `CredentialSourceFile::Aws` types it, so it
 /// parses exactly when the SDK would build an AWS source from it.
@@ -192,8 +189,9 @@ impl std::fmt::Debug for SignedCallerIdentity {
     }
 }
 
-fn refresh_error(error: impl std::fmt::Display) -> GoogleLoginFailure {
-    GoogleLoginFailure::new(PythonException::Refresh, error.to_string())
+/// The failure main reports when Google's SDK cannot build the subject token.
+fn refresh_failed() -> GoogleLoginFailure {
+    GoogleLoginFailure::new(PythonException::Refresh, REFRESH_FAILED)
 }
 
 /// An AWS security credentials document the metadata server answers.
@@ -223,26 +221,34 @@ struct SignedHeader {
 }
 
 impl SignedCallerIdentity {
-    /// The metadata server's answer at `url`, with the IMDSv2 `token` when there is one.
+    /// A failed request to the metadata server, reported as main reports it from the SDK.
+    fn request_failed(&self, error: reqwest::Error) -> GoogleLoginFailure {
+        GoogleLoginFailure::token(&error, &*self.environment)
+    }
+
+    /// The text of the metadata server's answer at `url`, with the IMDSv2 `token` when there is
+    /// one.
     async fn fetch_metadata(
         &self,
         url: &str,
         token: Option<&str>,
-        failure: &str,
-    ) -> Result<reqwest::Response, GoogleLoginFailure> {
+    ) -> Result<String, GoogleLoginFailure> {
         let request = self.environment.http_client(url, None)?.get(url);
         let request = match token {
             Some(token) => request.header(IMDSV2_TOKEN, token),
             None => request,
         };
-        let response = request.send().await.map_err(unreachable)?;
-        match response.status().is_success() {
-            true => Ok(response),
-            false => Err(refresh_error(format!(
-                "{failure}: HTTP {}",
-                response.status()
-            ))),
+        let response = request
+            .send()
+            .await
+            .map_err(|error| self.request_failed(error))?;
+        if !response.status().is_success() {
+            return Err(refresh_failed());
         }
+        response
+            .text()
+            .await
+            .map_err(|error| self.request_failed(error))
     }
 
     /// The IMDSv2 session token, when the source names its URL.
@@ -257,14 +263,15 @@ impl SignedCallerIdentity {
             .header(IMDSV2_TOKEN_TTL, IMDSV2_TOKEN_TTL_SECONDS)
             .send()
             .await
-            .map_err(unreachable)?;
+            .map_err(|error| self.request_failed(error))?;
         if !response.status().is_success() {
-            return Err(refresh_error(format!(
-                "failed to resolve IMDSv2 token: HTTP {}",
-                response.status()
-            )));
+            return Err(refresh_failed());
         }
-        response.text().await.map(Some).map_err(refresh_error)
+        response
+            .text()
+            .await
+            .map(Some)
+            .map_err(|error| self.request_failed(error))
     }
 
     /// `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the region of the zone at `region_url`.
@@ -276,15 +283,10 @@ impl SignedCallerIdentity {
             return Ok(region);
         }
         let Some(url) = &self.source.region_url else {
-            return Err(refresh_error(NO_REGION));
+            return Err(refresh_failed());
         };
-        let zone = self
-            .fetch_metadata(url, token, NO_REGION)
-            .await?
-            .text()
-            .await
-            .map_err(refresh_error)?;
-        parse_region_from_zone(&zone).ok_or_else(|| refresh_error(NO_REGION))
+        let zone = self.fetch_metadata(url, token).await?;
+        parse_region_from_zone(&zone).ok_or_else(refresh_failed)
     }
 
     /// `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, else the role credentials at `url`.
@@ -304,21 +306,13 @@ impl SignedCallerIdentity {
             ));
         }
         let Some(url) = &self.source.url else {
-            return Err(refresh_error(NO_ROLE_URL));
+            return Err(refresh_failed());
         };
-        let role = self
-            .fetch_metadata(url, token, "could not resolve AWS role name")
-            .await?
-            .text()
-            .await
-            .map_err(refresh_error)?;
+        let role = self.fetch_metadata(url, token).await?;
         let role_url = format!("{}/{}", url.trim_end_matches('/'), role.trim());
-        let role = self
-            .fetch_metadata(&role_url, token, "could not resolve AWS credentials")
-            .await?
-            .json::<MetadataCredentials>()
-            .await
-            .map_err(refresh_error)?;
+        let role: MetadataCredentials =
+            serde_json::from_str(&self.fetch_metadata(&role_url, token).await?)
+                .map_err(|_| refresh_failed())?;
         Ok(Credentials::new(
             role.access_key_id,
             role.secret_access_key,
@@ -355,7 +349,7 @@ fn resolve_verification_url(
     url::Url::parse(&url)
         .ok()
         .filter(|url| url.host_str().is_some())
-        .ok_or_else(|| refresh_error(format!("invalid AWS STS URL: {url}")))
+        .ok_or_else(refresh_failed)
 }
 
 /// The subject token: the POST to `url`, with the host and the target resource signed by
@@ -367,16 +361,10 @@ fn sign_caller_identity_request(
     audience: &str,
     time: SystemTime,
 ) -> Result<String, GoogleLoginFailure> {
-    let header = |value: &str, name: &str| {
-        HeaderValue::from_str(value)
-            .map_err(|_| refresh_error(format!("the {name} header is not ASCII")))
-    };
+    let header = |value: &str| HeaderValue::from_str(value).map_err(|_| refresh_failed());
     let signed = HeaderMap::from_iter([
-        (HOST, header(url.host_str().unwrap_or_default(), "host")?),
-        (
-            HeaderName::from_static(TARGET_RESOURCE),
-            header(audience, TARGET_RESOURCE)?,
-        ),
+        (HOST, header(url.host_str().unwrap_or_default())?),
+        (HeaderName::from_static(TARGET_RESOURCE), header(audience)?),
     ]);
     let added = sign_headers(
         "POST",
@@ -390,7 +378,7 @@ fn sign_caller_identity_request(
             time,
         },
     )
-    .map_err(refresh_error)?;
+    .map_err(|_| refresh_failed())?;
     let text = |value: &HeaderValue| value.to_str().unwrap_or_default().to_owned();
     let sorted: BTreeMap<String, String> = signed
         .iter()
@@ -412,7 +400,7 @@ fn sign_caller_identity_request(
         headers,
         body: "",
     })
-    .map_err(refresh_error)?;
+    .map_err(|_| refresh_failed())?;
     Ok(url::form_urlencoded::byte_serialize(request.as_bytes()).collect())
 }
 

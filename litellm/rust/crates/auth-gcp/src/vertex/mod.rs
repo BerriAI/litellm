@@ -891,6 +891,47 @@ mod tests {
     }
 
     #[rstest]
+    #[case::no_region(
+        &[("AWS_ACCESS_KEY_ID", "AKIDFAKEENV"), ("AWS_SECRET_ACCESS_KEY", "s")],
+        ("region_url", json!(null)),
+        PythonException::Refresh,
+        "Vertex: Google refused or could not complete the token refresh."
+    )]
+    #[case::metadata_unreachable(
+        &[("AWS_REGION", "ap-fake-9")],
+        ("url", json!("http://127.0.0.1:1/credentials")),
+        PythonException::Transport,
+        "Vertex: the Google token endpoint could not be reached."
+    )]
+    #[tokio::test]
+    async fn both_builds_fail_an_unsignable_aws_source_the_same_way(
+        #[future] google: Google,
+        #[case] env: &'static [(&'static str, &'static str)],
+        #[case] source_field: (&str, Value),
+        #[case] exception: PythonException,
+        #[case] message: &str,
+    ) {
+        let google = google.await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut account = aws_metadata_source(&google, directory.path());
+        account["credential_source"][source_field.0] = source_field.1;
+        let mut environment = at(&google);
+        environment.env = env.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
+
+        let error = auth(environment)
+            .login(Some(account.to_string()), Some("p".into()))
+            .await
+            .unwrap_err();
+
+        let failure = failure(error);
+        assert_eq!(
+            (failure.exception, failure.message.as_str()),
+            (exception, message)
+        );
+        assert!(google.sent_to("/token").is_empty());
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn an_allowed_executable_supplies_the_subject_token(#[future] google: Google) {
         let google = google.await;

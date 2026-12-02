@@ -128,7 +128,8 @@ const TOKEN_ENDPOINT_UNREACHABLE: &str = "Vertex: the Google token endpoint coul
 const EXCHANGE_REFUSED: &str =
     "Vertex: Google's token exchange refused the external account credentials.";
 const KEY_CANNOT_SIGN: &str = "Vertex: the service account private key cannot sign a token.";
-const REFRESH_FAILED: &str = "Vertex: Google refused or could not complete the token refresh.";
+pub(crate) const REFRESH_FAILED: &str =
+    "Vertex: Google refused or could not complete the token refresh.";
 /// A credentials document Google's Rust SDK cannot load, whose own error text may quote it.
 pub(crate) const UNLOADABLE_CREDENTIALS: &str =
     "Vertex: Google's Rust SDK cannot load these credentials.";
