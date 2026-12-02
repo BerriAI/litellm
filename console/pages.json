@@ -332,7 +332,8 @@
       ],
       "api": [
         "/admin/v1/limit-policy-templates",
-        "/admin/v1/limit-policy-templates/{id}"
+        "/admin/v1/limit-policy-templates/{id}",
+        "/admin/v1/limit-policy-templates/{id}/referrers"
       ],
       "depends": []
     },

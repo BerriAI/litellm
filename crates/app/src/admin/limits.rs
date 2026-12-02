@@ -10,13 +10,17 @@ use litellm_domain::ids::{LimitTemplateId, OrgId};
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::clock::IdGen;
 use litellm_ports::tenancy::{
-    Actor, LimitSource, LimitTarget, LimitTemplateRepo, TemplateRow, TenancyError, TenancyRepo,
+    Actor, LimitSource, LimitTarget, LimitTemplateRepo, TemplateReferrers, TemplateRow,
+    TenancyError, TenancyRepo,
 };
 
 use super::tenancy::{Tenancy, hide_missing, permit, require_name, validate_policy};
 
 /// The longest template name the table takes.
 const NAME_MAX: usize = 128;
+
+/// The referrers of one kind a read lists; a template with more says so (`truncated`).
+const REFERRERS_PER_KIND: u32 = 200;
 
 pub struct LimitTemplateAdmin<R: TenancyRepo, G: IdGen, T> {
     tenancy: Tenancy<R, G>,
@@ -120,6 +124,21 @@ where
         self.templates.list_templates(&scope, after, limit).await
     }
 
+    /// The teams, key lineages and end users of the caller's visible scope that refer to a
+    /// template the caller may read. The entities of other organizations are not listed, even
+    /// when the template is global: the scope is the one every limits read uses.
+    pub async fn template_referrers(
+        &self,
+        actor: &Actor,
+        id: LimitTemplateId,
+    ) -> Result<TemplateReferrers, TenancyError> {
+        self.get_template(actor, id).await?;
+        let scope = visible_scope(&actor.subject, AdminResource::Limits);
+        self.templates
+            .template_referrers(&scope, id, REFERRERS_PER_KIND)
+            .await
+    }
+
     async fn row_for_write(
         &self,
         actor: &Actor,
@@ -218,6 +237,7 @@ flows! {
         fn list_templates(&self, actor: &Actor, after: Option<LimitTemplateId>, limit: u32) -> Result<Vec<TemplateRow>, TenancyError>;
         fn update_template(&self, actor: &Actor, id: LimitTemplateId, expected_version: u64, name: Option<String>, policy: Option<LimitPolicy>) -> Result<u64, TenancyError>;
         fn delete_template(&self, actor: &Actor, id: LimitTemplateId) -> Result<(), TenancyError>;
+        fn template_referrers(&self, actor: &Actor, id: LimitTemplateId) -> Result<TemplateReferrers, TenancyError>;
         fn assign_limit_source(&self, actor: &Actor, target: LimitTarget, source: Option<LimitSource>, expected_version: u64) -> Result<u64, TenancyError>;
     }
 }

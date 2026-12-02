@@ -1023,6 +1023,16 @@ pub struct TemplateRow {
     pub version: u64,
 }
 
+/// The live teams, key lineages and end users that refer to a template, as far as the reader's
+/// scope sees them. Each list holds at most the requested number; `truncated` says one had more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TemplateReferrers {
+    pub teams: Vec<(TeamId, OrgId, String)>,
+    pub keys: Vec<(ApiKeyId, OrgId, Option<String>)>,
+    pub end_users: Vec<(EndUserId, OrgId, String)>,
+    pub truncated: bool,
+}
+
 /// Persistence of limit policy templates. A change of a template bumps the revision of every
 /// organization with a referring entity, in the same transaction.
 pub trait LimitTemplateRepo: Send + Sync {
@@ -1057,6 +1067,15 @@ pub trait LimitTemplateRepo: Send + Sync {
         name: Option<&str>,
         policy: Option<&LimitPolicy>,
     ) -> impl Future<Output = Result<u64, TenancyError>> + Send;
+
+    /// The live entities of `scope` that refer to the template, at most `per_kind` of each kind.
+    /// A scope that sees no entity gets empty lists.
+    fn template_referrers(
+        &self,
+        scope: &litellm_domain::admin::VisibleScope,
+        id: LimitTemplateId,
+        per_kind: u32,
+    ) -> impl Future<Output = Result<TemplateReferrers, TenancyError>> + Send;
 
     /// `CascadeConflict(TemplateReferenced)` while any live entity refers to it.
     fn delete_template(

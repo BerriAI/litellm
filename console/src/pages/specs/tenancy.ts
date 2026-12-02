@@ -152,7 +152,9 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
         fields: [id, text('name'), json('policy')],
       }),
     ],
-    referrers_update_together: unavailable('/admin/v1/budgets/{id}/referrers'),
+    // A template edit reaches every referrer; the report names them (teams, keys, end users) as far
+    // as the reader's scope sees them.
+    referrers_update_together: report(`${TEMPLATES}/{id}/referrers`),
   },
   organizations: {
     crud: list(ORGS, {
