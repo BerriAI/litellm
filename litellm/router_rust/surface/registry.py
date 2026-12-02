@@ -61,7 +61,13 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import base_model_for_pricing, bedrock_profile_pricing, cost_map_key_declared_prices
+from litellm.cost_calculator import (
+    base_model_for_pricing,
+    bedrock_profile_pricing,
+    bedrock_registration_has_prices,
+    cost_map_key_declared_prices,
+    unpriced_bedrock_arn,
+)
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import (
@@ -472,19 +478,20 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     if not is_bedrock_application_inference_profile_arn(model):
         return None
     params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
-    if not _bedrock_profile(params, model) or not is_bedrock_application_inference_profile_arn(
-        cost_map_backend_model(deployment)
-    ):
+    if not _bedrock_profile(params, model) or not unpriced_bedrock_arn(cost_map_backend_model(deployment)):
         return None
-    if any(
-        params.get(field) is not None or deployment.model_info.get(field) is not None
+    custom_pricing: Final = {
+        field: value
         for field in CustomPricingLiteLLMParams.model_fields
-    ):
+        if (value := params.get(field, deployment.model_info.get(field))) is not None
+    }
+    if bedrock_registration_has_prices(custom_pricing):
         return None
     warning: Final = (
         f"Deployment '{deployment.model_name}' calls the Bedrock application inference profile '{model}' with no "
         "model_info.base_model. The profile ARN does not name a model, so litellm cannot price these calls and "
-        "records $0 spend for them. Set model_info.base_model to the profile's foundation model id to track their cost."
+        "records $0 spend for them. Set model_info.base_model to the id the profile was copied from, such as "
+        "us.<model id> for a copy of a cross-region inference profile, to track their cost."
     )
     verbose_router_logger.warning(warning)
     return warning
@@ -1397,7 +1404,6 @@ class HostRegistry(HostModelInfo):
         )
         # The values as typed: a cost written as "inf", a share written as 1e20.
         refuse_unservable_numbers(deployment.to_json(exclude_none=True, warnings=False))
-        warn_on_unpriced_bedrock_application_profile(deployment)
         register_deployment_pricing(self._host, deployment)
         if model_info_is_active_for_environment(model_info=deployment.model_info) is not True:  # pyright: ignore[reportArgumentType]  # ModelInfo reads like a mapping
             verbose_router_logger.warning(
@@ -1406,6 +1412,7 @@ class HostRegistry(HostModelInfo):
                 deployment.model_info["supported_environments"],
             )
             return None
+        warn_on_unpriced_bedrock_application_profile(deployment)
         for pattern in deployment.litellm_params.tag_regex or []:
             try:
                 re.compile(pattern)

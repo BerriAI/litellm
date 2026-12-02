@@ -1004,7 +1004,7 @@ def _cost_map_entry_prices_anything(entry: Mapping[str, object]) -> bool:
     return any(value is not None and _is_rate_field(field) for field, value in entry.items())
 
 
-def _bedrock_registration_has_prices(entry: Mapping[str, object]) -> bool:
+def bedrock_registration_has_prices(entry: Mapping[str, object]) -> bool:
     return _cost_map_entry_prices_anything(entry) or any(
         value is not None and field.startswith("cache_") and is_server_derived_pricing_key(field)
         for field, value in entry.items()
@@ -1018,7 +1018,7 @@ def _bedrock_cost_registration(model: str | None) -> tuple[str, Mapping[str, obj
         (
             (key, entry)
             for key, entry in runtime_model_cost_registrations(model, "bedrock")
-            if _bedrock_registration_has_prices(entry)
+            if bedrock_registration_has_prices(entry)
         ),
         None,
     )

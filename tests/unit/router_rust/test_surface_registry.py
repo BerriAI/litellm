@@ -3,6 +3,7 @@ from typing import Final
 
 import pytest
 
+import litellm
 from litellm import Router
 from litellm.types.router import Deployment
 
@@ -31,9 +32,20 @@ def _profile_deployment(
     }
 
 
-def test_loading_an_application_profile_arn_without_base_model_warns_once(caplog: pytest.LogCaptureFixture):
+@pytest.mark.parametrize(
+    "model_info",
+    [None, {"regional_processing_uplift_multiplier_us": 1.1}, {"output_vector_size": 1024}],
+    ids=["no-pricing", "uplift-multiplier-only", "output-vector-size-only"],
+)
+def test_loading_an_application_profile_arn_without_base_model_warns_once(
+    model_info: dict[str, object] | None, caplog: pytest.LogCaptureFixture
+):
     with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
-        Router(model_list=[_profile_deployment("claude-arn-nobase", {"model": f"bedrock/converse/{PROFILE_ARN}"})])
+        Router(
+            model_list=[
+                _profile_deployment("claude-arn-nobase", {"model": f"bedrock/converse/{PROFILE_ARN}"}, model_info)
+            ]
+        )
 
     warnings: Final = _unpriced_warnings(caplog)
     assert len(warnings) == 1
@@ -77,6 +89,48 @@ def test_a_deployment_litellm_can_price_loads_without_the_warning(
     with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
         Router(model_list=[_profile_deployment("claude-arn", litellm_params, model_info)])
 
+    assert _unpriced_warnings(caplog) == []
+
+
+def test_an_application_profile_arn_priced_through_register_model_loads_without_the_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    model: Final = f"bedrock/converse/{PROFILE_ARN}"
+    litellm.register_model(
+        {
+            model: {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000005,
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+            }
+        }
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(model_list=[_profile_deployment("claude-arn-registered", {"model": model})])
+
+    assert _unpriced_warnings(caplog) == []
+    assert litellm.cost_per_token(model=model, prompt_tokens=1000, completion_tokens=1000) == (0.001, 0.005)
+
+
+def test_an_application_profile_arn_deployment_skipped_for_this_environment_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    monkeypatch.setenv("LITELLM_ENVIRONMENT", "development")
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router: Final = Router(
+            model_list=[
+                _profile_deployment(
+                    "claude-arn-prod-only",
+                    {"model": f"bedrock/converse/{PROFILE_ARN}"},
+                    {"supported_environments": ["production"]},
+                )
+            ]
+        )
+
+    assert router.get_model_names() == []
     assert _unpriced_warnings(caplog) == []
 
 
