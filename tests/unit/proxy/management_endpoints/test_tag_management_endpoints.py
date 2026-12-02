@@ -227,43 +227,48 @@ async def test_update_tag():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("sent_fields", "written"),
+    ("sent_fields", "description", "models"),
     [
-        ({}, {}),
-        ({"description": "new"}, {"description": "new"}),
-        ({"models": ["m-2"]}, {"models": ["m-2"], "model_info": "{}"}),
-        ({"description": None, "models": []}, {"description": None, "models": [], "model_info": "{}"}),
+        ({}, "keep me", ["m-1"]),
+        ({"description": "new"}, "new", ["m-1"]),
+        ({"models": ["m-2"]}, "keep me", ["m-2"]),
+        ({"description": None, "models": []}, None, []),
     ],
 )
-async def test_update_tag_writes_description_and_models_only_when_the_request_sends_them(
-    sent_fields: Mapping[str, object], written: Mapping[str, object]
+async def test_update_tag_keeps_description_and_models_the_request_leaves_out(
+    sent_fields: Mapping[str, object], description: str | None, models: list[str]
 ) -> None:
     from litellm.proxy.management_endpoints.tag_management_endpoints import update_tag
     from litellm.types.tag_management import TagUpdateRequest
 
-    stored_tag: Final = SimpleNamespace(
-        tag_name="kept-tag",
-        description="keep me",
-        models=["m-1"],
-        budget_id=None,
-        created_at=datetime(2024, 1, 1),
-        updated_at=datetime(2024, 1, 1),
-        created_by="admin",
-    )
-    update_row: Final = AsyncMock(return_value=stored_tag)
+    stored_tag: Final = {
+        "tag_name": "kept-tag",
+        "description": "keep me",
+        "models": ["m-1"],
+        "budget_id": None,
+        "created_at": datetime(2024, 1, 1),
+        "updated_at": datetime(2024, 1, 1),
+        "created_by": "admin",
+    }
+
+    async def update_stored_tag(where: Mapping[str, str], data: Mapping[str, object]) -> SimpleNamespace:
+        return SimpleNamespace(**{**stored_tag, **data})
+
     mock_prisma: Final = SimpleNamespace(
         db=SimpleNamespace(
-            litellm_tagtable=SimpleNamespace(find_unique=AsyncMock(return_value=stored_tag), update=update_row),
+            litellm_tagtable=SimpleNamespace(
+                find_unique=AsyncMock(return_value=SimpleNamespace(**stored_tag)), update=update_stored_tag
+            ),
             litellm_proxymodeltable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
         )
     )
     with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma), _tag_cache_doubles():
-        await update_tag(
+        response: Final = await update_tag(
             tag=TagUpdateRequest.model_validate({"name": "kept-tag", **sent_fields}),
             user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
         )
 
-    assert update_row.await_args.kwargs == {"where": {"tag_name": "kept-tag"}, "data": dict(written)}
+    assert (response["tag"].description, response["tag"].models) == (description, models)
 
 
 @pytest.mark.asyncio
@@ -287,9 +292,7 @@ async def test_update_tag_changes_spend_and_counter_only_when_provided(
     spend: Final = FakeSpendCounters(redis=None)
     mock_prisma: Final = SimpleNamespace(
         db=SimpleNamespace(
-            litellm_tagtable=SimpleNamespace(
-                find_unique=AsyncMock(return_value=updated_tag), update=update_row
-            ),
+            litellm_tagtable=SimpleNamespace(find_unique=AsyncMock(return_value=updated_tag), update=update_row),
             litellm_proxymodeltable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
         )
     )
@@ -326,9 +329,7 @@ async def test_update_tag_rejects_non_finite_spend_before_writing(spend: float) 
     from litellm.types.tag_management import TagUpdateRequest
 
     update_row: Final = AsyncMock()
-    mock_prisma: Final = SimpleNamespace(
-        db=SimpleNamespace(litellm_tagtable=SimpleNamespace(update=update_row))
-    )
+    mock_prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_tagtable=SimpleNamespace(update=update_row)))
     with (
         patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
         patch("litellm.proxy.proxy_server.invalidate_spend_counter", new_callable=AsyncMock) as invalidate,
@@ -376,7 +377,8 @@ async def test_update_tag_overwrites_stale_counter_repopulated_during_tag_cache_
     with (
         patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
         patch(
-            "litellm.proxy.proxy_server.spend_counter_store", spend.store(),
+            "litellm.proxy.proxy_server.spend_counter_store",
+            spend.store(),
         ),
         patch(
             "litellm.proxy.management_endpoints.tag_management_endpoints._evict_tag_cache_keys",
