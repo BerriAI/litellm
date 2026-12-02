@@ -16,7 +16,6 @@ use litellm_domain::ids::RequestId;
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::passthrough::headers::client_floor;
 use litellm_ports::mcp::McpPermissionRepo;
-use litellm_ports::provider::Protocol;
 use litellm_protocol::{chat, sse};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -38,16 +37,38 @@ use crate::guardrails::binder::EarlyBindCtx;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
-    CallPipeline, CallResponse, ChatEndpoint, ClientStream, Inbound, InternalCall, PipelineServices,
-    ResponseBody, post_commit_error_frames,
+    CallEndpoint, CallPipeline, CallResponse, ChatEndpoint, ClientStream, Inbound, InternalCall,
+    PipelineServices, ResponseBody, ResponsesEndpoint, post_commit_error_frames,
 };
 use crate::subcall::internal_inbound;
 
 const ROUTE: &str = "/internal/mcp-tool-loop";
-const OWNED_KEYS: [&str; 5] = ["messages", "tools", "stream", "stream_options", "n"];
 
-pub struct PipelineRoundModel<A: ApiAuthentication + 'static> {
-    pipeline: CallPipeline<ChatEndpoint, A>,
+/// The wire shape of an endpoint the tool loop serves: how the request body becomes the loop's
+/// chat-style messages, how a round is written for the endpoint and its answer read back, and how
+/// the loop's end is shaped as the endpoint's response, whole or as stream frames.
+pub trait LoopWire: CallEndpoint {
+    /// The body fields a round sets itself.
+    const OWNED: &'static [&'static str];
+    /// The prefix of the id the loop's response carries.
+    const ID_PREFIX: &'static str;
+
+    /// The conversation of the request as chat messages.
+    fn messages_of(body: &Map<String, Value>) -> Result<Vec<Value>, AppError>;
+    /// Writes the conversation and the tools (chat function tools) of a round into `body`.
+    fn shape(body: &mut Map<String, Value>, messages: &[Value], tools: &[Value]);
+    /// The assistant message and usage of a round's answer.
+    fn reply_of(response: &Value) -> Result<ModelReply, RoundFailure>;
+    /// The response of a loop that was not streamed.
+    fn complete(finished: &Finished, ident: &Ident) -> Value;
+    /// The frames that end a streamed loop.
+    fn closing(finished: &Finished, ident: &Ident, include_usage: bool) -> Vec<Bytes>;
+    /// A tool call or result between rounds, as a frame.
+    fn event_frame(ident: &Ident, event: &LoopEvent) -> Option<Bytes>;
+}
+
+pub struct PipelineRoundModel<A: ApiAuthentication + 'static, E: LoopWire = ChatEndpoint> {
+    pipeline: CallPipeline<E, A>,
     principal: Arc<Principal>,
     template: Map<String, Value>,
     request_id: RequestId,
@@ -62,7 +83,7 @@ struct ClientRounds {
     headers: Vec<(String, String)>,
 }
 
-impl<A: ApiAuthentication + 'static> PipelineRoundModel<A> {
+impl<A: ApiAuthentication + 'static> PipelineRoundModel<A, ChatEndpoint> {
     /// The rounds of `request`, which supplies the model and every parameter but the messages and
     /// tools of a round. The loop is not streamed and asks for one choice.
     pub fn new(
@@ -71,16 +92,30 @@ impl<A: ApiAuthentication + 'static> PipelineRoundModel<A> {
         request: &chat::Request,
         request_id: RequestId,
         cancel: CancellationToken,
-    ) -> Result<PipelineRoundModel<A>, RoundFailure> {
-        let Value::Object(mut template) =
+    ) -> Result<PipelineRoundModel<A, ChatEndpoint>, RoundFailure> {
+        let Value::Object(template) =
             serde_json::to_value(request).map_err(|_| RoundFailure::Failed)?
         else {
             return Err(RoundFailure::Failed);
         };
-        OWNED_KEYS.iter().for_each(|key| {
+        Ok(PipelineRoundModel::over(
+            services, principal, template, request_id, cancel,
+        ))
+    }
+}
+
+impl<A: ApiAuthentication + 'static, E: LoopWire> PipelineRoundModel<A, E> {
+    fn over(
+        services: Arc<PipelineServices<A>>,
+        principal: Arc<Principal>,
+        mut template: Map<String, Value>,
+        request_id: RequestId,
+        cancel: CancellationToken,
+    ) -> PipelineRoundModel<A, E> {
+        E::OWNED.iter().for_each(|key| {
             template.remove(*key);
         });
-        Ok(PipelineRoundModel {
+        PipelineRoundModel {
             pipeline: CallPipeline::new(services),
             principal,
             template,
@@ -88,23 +123,23 @@ impl<A: ApiAuthentication + 'static> PipelineRoundModel<A> {
             cancel,
             client: None,
             failure: Mutex::new(None),
-        })
+        }
     }
 
-    /// Serves the rounds as the client's own request: `body` is the request body as the client
-    /// sent it (its `litellm` controls and guardrail fields included) and `headers` its headers.
-    /// Every round then reads the controls and runs the guardrails of the request.
+    /// The rounds of the client's own request: `body` is the request body as the client sent it
+    /// (its `litellm` controls and guardrail fields included) and `headers` its headers. Every
+    /// round then reads the controls and runs the guardrails of the request.
     pub fn for_client(
-        mut self,
-        mut body: Map<String, Value>,
+        services: Arc<PipelineServices<A>>,
+        principal: Arc<Principal>,
+        body: Map<String, Value>,
         headers: Vec<(String, String)>,
-    ) -> PipelineRoundModel<A> {
-        OWNED_KEYS.iter().for_each(|key| {
-            body.remove(*key);
-        });
-        self.template = body;
-        self.client = Some(ClientRounds { headers });
-        self
+        request_id: RequestId,
+        cancel: CancellationToken,
+    ) -> PipelineRoundModel<A, E> {
+        let mut model = PipelineRoundModel::over(services, principal, body, request_id, cancel);
+        model.client = Some(ClientRounds { headers });
+        model
     }
 
     /// The error the last failed round ended with, for the caller that answers the client with it.
@@ -128,23 +163,15 @@ impl<A: ApiAuthentication + 'static> PipelineRoundModel<A> {
         tools: &[Value],
     ) -> Result<ModelReply, RoundFailure> {
         let mut body = self.template.clone();
-        body.insert("messages".to_owned(), Value::Array(messages.to_vec()));
-        if !tools.is_empty() {
-            body.insert("tools".to_owned(), Value::Array(tools.to_vec()));
-        }
+        E::shape(&mut body, messages, tools);
         // The typed request is what the pipeline forwards: the controls and guardrail fields of a
         // client request are read from the body by the pipeline and never go upstream.
-        let request_model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
         let mut typed = body.clone();
         if self.client.is_some() {
             typed.remove("litellm");
             RequestGuardrails::take_from(&mut typed).map_err(|_| RoundFailure::Failed)?;
         }
-        let request: chat::Request =
+        let request: E::Req =
             serde_json::from_value(Value::Object(typed)).map_err(|_| RoundFailure::Failed)?;
         let mut inbound = internal_inbound(ROUTE, self.cancel.clone());
         inbound.request_id = self.request_id;
@@ -169,7 +196,8 @@ impl<A: ApiAuthentication + 'static> PipelineRoundModel<A> {
         let ResponseBody::Complete(response) = body else {
             return Err(RoundFailure::Failed);
         };
-        reply_of(&response)
+        let value = serde_json::to_value(&response).map_err(|_| RoundFailure::Failed)?;
+        E::reply_of(&value)
     }
 }
 
@@ -184,28 +212,7 @@ fn failure_of(error: &AppError) -> RoundFailure {
     }
 }
 
-fn reply_of(response: &chat::Response) -> Result<ModelReply, RoundFailure> {
-    let value = serde_json::to_value(response).map_err(|_| RoundFailure::Failed)?;
-    let message = value
-        .pointer("/choices/0/message")
-        .cloned()
-        .ok_or(RoundFailure::Failed)?;
-    let count = |name: &str| {
-        value
-            .pointer(&format!("/usage/{name}"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    Ok(ModelReply {
-        message,
-        usage: RoundUsage {
-            prompt_tokens: count("prompt_tokens"),
-            completion_tokens: count("completion_tokens"),
-        },
-    })
-}
-
-impl<A: ApiAuthentication + 'static> RoundModel for PipelineRoundModel<A> {
+impl<A: ApiAuthentication + 'static, E: LoopWire> RoundModel for PipelineRoundModel<A, E> {
     fn round<'a>(
         &'a self,
         round: u32,
@@ -213,6 +220,393 @@ impl<A: ApiAuthentication + 'static> RoundModel for PipelineRoundModel<A> {
         tools: &'a [Value],
     ) -> BoxFuture<'a, Result<ModelReply, RoundFailure>> {
         Box::pin(self.run(round, messages, tools))
+    }
+}
+
+/// The text of a message content: a string as it is, the text parts of a list joined, nothing for
+/// `null`. `None` when a part is not text.
+fn text_of(content: &Value) -> Option<String> {
+    match content {
+        Value::Null => Some(String::new()),
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Option<Vec<_>>>()
+            .map(|texts| texts.join("")),
+        _ => None,
+    }
+}
+
+fn count_of(value: &Value, pointer: &str) -> u64 {
+    value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0)
+}
+
+impl LoopWire for ChatEndpoint {
+    const OWNED: &'static [&'static str] =
+        &["messages", "tools", "stream", "stream_options", "n"];
+    const ID_PREFIX: &'static str = "chatcmpl-";
+
+    fn messages_of(body: &Map<String, Value>) -> Result<Vec<Value>, AppError> {
+        body.get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| invalid("the request has no messages"))
+    }
+
+    fn shape(body: &mut Map<String, Value>, messages: &[Value], tools: &[Value]) {
+        body.insert("messages".to_owned(), Value::Array(messages.to_vec()));
+        if !tools.is_empty() {
+            body.insert("tools".to_owned(), Value::Array(tools.to_vec()));
+        }
+    }
+
+    fn reply_of(response: &Value) -> Result<ModelReply, RoundFailure> {
+        let message = response
+            .pointer("/choices/0/message")
+            .cloned()
+            .ok_or(RoundFailure::Failed)?;
+        Ok(ModelReply {
+            message,
+            usage: RoundUsage {
+                prompt_tokens: count_of(response, "/usage/prompt_tokens"),
+                completion_tokens: count_of(response, "/usage/completion_tokens"),
+            },
+        })
+    }
+
+    fn complete(finished: &Finished, ident: &Ident) -> Value {
+        serde_json::json!({
+            "id": ident.id,
+            "object": "chat.completion",
+            "created": ident.created,
+            "model": ident.model,
+            "choices": [{
+                "index": 0,
+                "message": finished.message,
+                "finish_reason": finished.finish_reason,
+            }],
+            "usage": finished.usage,
+            "litellm_tool_loop": { "stop": finished.stop },
+        })
+    }
+
+    fn closing(finished: &Finished, ident: &Ident, include_usage: bool) -> Vec<Bytes> {
+        let mut delta = finished.message.clone();
+        if let Some(calls) = delta.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for (index, call) in calls.iter_mut().enumerate() {
+                if let Some(call) = call.as_object_mut() {
+                    call.insert("index".to_owned(), serde_json::json!(index));
+                }
+            }
+        }
+        let mut frames = vec![
+            data_frame(chunk_value(
+                ident,
+                serde_json::json!([{ "index": 0, "delta": delta, "finish_reason": null }]),
+            )),
+            data_frame(chunk_value(
+                ident,
+                serde_json::json!([{
+                    "index": 0, "delta": {}, "finish_reason": finished.finish_reason,
+                }]),
+            )),
+        ];
+        if include_usage {
+            let mut usage = chunk_value(ident, serde_json::json!([]));
+            if let Some(object) = usage.as_object_mut() {
+                object.insert("usage".to_owned(), finished.usage.clone());
+            }
+            frames.push(data_frame(usage));
+        }
+        frames
+            .into_iter()
+            .flatten()
+            .chain([Bytes::from_static(sse::DONE)])
+            .collect()
+    }
+
+    /// A chunk with no choices, which every chat client skips: the event rides in
+    /// `litellm_tool_event`.
+    fn event_frame(ident: &Ident, event: &LoopEvent) -> Option<Bytes> {
+        let mut chunk = chunk_value(ident, serde_json::json!([]));
+        chunk
+            .as_object_mut()?
+            .insert("litellm_tool_event".to_owned(), event_detail(event));
+        data_frame(chunk)
+    }
+}
+
+impl LoopWire for ResponsesEndpoint {
+    const OWNED: &'static [&'static str] = &[
+        "input",
+        "tools",
+        "stream",
+        "stream_options",
+        "store",
+        "background",
+    ];
+    const ID_PREFIX: &'static str = "resp_";
+
+    fn messages_of(body: &Map<String, Value>) -> Result<Vec<Value>, AppError> {
+        let unsupported = || invalid("an input item of the request cannot take part in a tool loop");
+        match body.get("input") {
+            Some(Value::String(text)) => Ok(vec![serde_json::json!({
+                "role": "user", "content": text,
+            })]),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| match item.get("type").and_then(Value::as_str) {
+                    Some("message") | None if item.get("role").is_some() => {
+                        let content = text_of(item.get("content").unwrap_or(&Value::Null))
+                            .ok_or_else(unsupported)?;
+                        Ok(serde_json::json!({ "role": item["role"], "content": content }))
+                    }
+                    Some("function_call") => Ok(serde_json::json!({
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": item.get("call_id").cloned().unwrap_or(Value::Null),
+                            "type": "function",
+                            "function": {
+                                "name": item.get("name").cloned().unwrap_or(Value::Null),
+                                "arguments": item.get("arguments").cloned()
+                                    .unwrap_or_else(|| Value::String("{}".to_owned())),
+                            },
+                        }],
+                    })),
+                    Some("function_call_output") => Ok(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": item.get("call_id").cloned().unwrap_or(Value::Null),
+                        "content": item.get("output").cloned().unwrap_or(Value::Null),
+                    })),
+                    _ => Err(unsupported()),
+                })
+                .collect(),
+            _ => Err(invalid("the request has no input")),
+        }
+    }
+
+    fn shape(body: &mut Map<String, Value>, messages: &[Value], tools: &[Value]) {
+        let mut input = Vec::new();
+        for message in messages {
+            let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
+            let text = message
+                .get("content")
+                .and_then(text_of)
+                .unwrap_or_default();
+            match role {
+                "tool" => input.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id").cloned().unwrap_or(Value::Null),
+                    "output": text,
+                })),
+                "assistant" => {
+                    if !text.is_empty() {
+                        input.push(serde_json::json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": text }],
+                        }));
+                    }
+                    for call in message
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        input.push(serde_json::json!({
+                            "type": "function_call",
+                            "call_id": call.get("id").cloned().unwrap_or(Value::Null),
+                            "name": call.pointer("/function/name").cloned().unwrap_or(Value::Null),
+                            "arguments": call.pointer("/function/arguments").cloned()
+                                .unwrap_or_else(|| Value::String("{}".to_owned())),
+                        }));
+                    }
+                }
+                _ => input.push(serde_json::json!({
+                    "type": "message", "role": role, "content": text,
+                })),
+            }
+        }
+        body.insert("input".to_owned(), Value::Array(input));
+        // The rounds of a loop are steps of one request, not stored responses of their own.
+        body.insert("store".to_owned(), Value::Bool(false));
+        let flat: Vec<Value> = tools
+            .iter()
+            .map(|tool| match tool.get("function") {
+                Some(function) => {
+                    let mut flat = serde_json::json!({ "type": "function" });
+                    for key in ["name", "description", "parameters"] {
+                        if let (Some(value), Some(object)) = (function.get(key), flat.as_object_mut()) {
+                            object.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                    flat
+                }
+                None => tool.clone(),
+            })
+            .collect();
+        if !flat.is_empty() {
+            body.insert("tools".to_owned(), Value::Array(flat));
+        }
+    }
+
+    fn reply_of(response: &Value) -> Result<ModelReply, RoundFailure> {
+        let items = response
+            .get("output")
+            .and_then(Value::as_array)
+            .ok_or(RoundFailure::Failed)?;
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for item in items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    for part in item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                            text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
+                        }
+                    }
+                }
+                Some("function_call") => calls.push(serde_json::json!({
+                    "id": item.get("call_id").cloned().unwrap_or(Value::Null),
+                    "type": "function",
+                    "function": {
+                        "name": item.get("name").cloned().unwrap_or(Value::Null),
+                        "arguments": item.get("arguments").cloned()
+                            .unwrap_or_else(|| Value::String("{}".to_owned())),
+                    },
+                })),
+                _ => {}
+            }
+        }
+        let mut message = serde_json::json!({ "role": "assistant", "content": text });
+        if !calls.is_empty()
+            && let Some(object) = message.as_object_mut()
+        {
+            object.insert("tool_calls".to_owned(), Value::Array(calls));
+        }
+        Ok(ModelReply {
+            message,
+            usage: RoundUsage {
+                prompt_tokens: count_of(response, "/usage/input_tokens"),
+                completion_tokens: count_of(response, "/usage/output_tokens"),
+            },
+        })
+    }
+
+    fn complete(finished: &Finished, ident: &Ident) -> Value {
+        let incomplete = finished.stop == "max_rounds";
+        let usage = &finished.usage;
+        serde_json::json!({
+            "id": ident.id,
+            "object": "response",
+            "created_at": ident.created,
+            "model": ident.model,
+            "status": if incomplete { "incomplete" } else { "completed" },
+            "incomplete_details": incomplete.then(|| serde_json::json!({ "reason": "max_tool_rounds" })),
+            "output": output_items(&finished.message),
+            "usage": {
+                "input_tokens": usage["prompt_tokens"],
+                "output_tokens": usage["completion_tokens"],
+                "total_tokens": usage["total_tokens"],
+                "litellm_rounds": usage["litellm_rounds"],
+            },
+            "litellm_tool_loop": { "stop": finished.stop },
+        })
+    }
+
+    fn closing(finished: &Finished, ident: &Ident, _include_usage: bool) -> Vec<Bytes> {
+        let response = Self::complete(finished, ident);
+        let named = |name: &str, value: Value| sse::encode_event(Some(name), &value.to_string()).ok();
+        let mut frames: Vec<Option<Bytes>> = output_items(&finished.message)
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                named(
+                    "response.output_item.done",
+                    serde_json::json!({
+                        "type": "response.output_item.done", "output_index": index, "item": item,
+                    }),
+                )
+            })
+            .collect();
+        frames.push(named(
+            "response.completed",
+            serde_json::json!({ "type": "response.completed", "response": response }),
+        ));
+        frames.into_iter().flatten().collect()
+    }
+
+    fn event_frame(_: &Ident, event: &LoopEvent) -> Option<Bytes> {
+        let name = match event {
+            LoopEvent::ToolCall { .. } => "litellm.tool_call",
+            LoopEvent::ToolResult { .. } => "litellm.tool_result",
+        };
+        sse::encode_event(Some(name), &event_detail(event).to_string()).ok()
+    }
+}
+
+/// The output items of a Responses answer for an assistant message of the loop.
+fn output_items(message: &Value) -> Vec<Value> {
+    let mut items = Vec::new();
+    let text = message
+        .get("content")
+        .and_then(text_of)
+        .unwrap_or_default();
+    if !text.is_empty() {
+        items.push(serde_json::json!({
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": text, "annotations": [] }],
+        }));
+    }
+    for call in message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        items.push(serde_json::json!({
+            "type": "function_call",
+            "status": "completed",
+            "call_id": call.get("id").cloned().unwrap_or(Value::Null),
+            "name": call.pointer("/function/name").cloned().unwrap_or(Value::Null),
+            "arguments": call.pointer("/function/arguments").cloned()
+                .unwrap_or_else(|| Value::String("{}".to_owned())),
+        }));
+    }
+    items
+}
+
+fn event_detail(event: &LoopEvent) -> Value {
+    match event {
+        LoopEvent::ToolCall {
+            round,
+            call_id,
+            name,
+            arguments,
+            withheld,
+        } => serde_json::json!({
+            "type": "tool_call", "round": round, "id": call_id, "name": name,
+            "arguments": arguments, "withheld": withheld,
+        }),
+        LoopEvent::ToolResult {
+            round,
+            call_id,
+            name,
+            content,
+            withheld,
+        } => serde_json::json!({
+            "type": "tool_result", "round": round, "id": call_id, "name": name,
+            "content": content, "withheld": withheld,
+        }),
     }
 }
 
@@ -351,89 +745,48 @@ impl ToolInvoker for Mcp<'_> {
 
 /// What the loop answers the client with.
 pub enum ToolLoopReply {
-    /// The chat completion of a loop that was not streamed.
+    /// The response of a loop that was not streamed.
     Complete(Value),
     /// The SSE frames of a streamed loop, past its first frame.
     Stream(ClientStream),
 }
 
-/// The hook of the chat route: a request whose `tools` name this gateway's MCP servers is served
-/// by the model and tool loop instead of one call.
+/// The endpoint family of a request the loop serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolWire {
+    Chat,
+    Responses,
+}
+
+/// The hook of the chat and Responses routes: a request whose `tools` name this gateway's MCP
+/// servers is served by the model and tool loop instead of one call. The edge has authenticated
+/// the caller once and hands the principal over.
 pub trait ToolLoopEntry: Send + Sync {
     /// Whether the request body names MCP tools of this gateway.
     fn wants(&self, body: &[u8]) -> bool;
 
-    fn chat(
+    fn serve(
         self: Arc<Self>,
+        wire: ToolWire,
+        principal: Arc<Principal>,
         inbound: Inbound,
     ) -> BoxFuture<'static, Result<ToolLoopReply, AppError>>;
 }
 
 /// The identity every chunk and the final response of one loop carry.
 #[derive(Clone)]
-struct Ident {
-    id: String,
-    created: u64,
-    model: String,
+pub struct Ident {
+    pub id: String,
+    pub created: u64,
+    pub model: String,
 }
 
 /// What the loop ended with, before it is shaped as a response or as frames.
-struct Finished {
-    message: Value,
-    finish_reason: &'static str,
-    usage: Value,
-    stop: &'static str,
-}
-
-impl Finished {
-    fn response(&self, ident: &Ident) -> Value {
-        serde_json::json!({
-            "id": ident.id,
-            "object": "chat.completion",
-            "created": ident.created,
-            "model": ident.model,
-            "choices": [{
-                "index": 0,
-                "message": self.message,
-                "finish_reason": self.finish_reason,
-            }],
-            "usage": self.usage,
-            "litellm_tool_loop": { "stop": self.stop },
-        })
-    }
-
-    fn frames(&self, ident: &Ident, include_usage: bool) -> Vec<Bytes> {
-        let mut delta = self.message.clone();
-        if let Some(calls) = delta.get_mut("tool_calls").and_then(Value::as_array_mut) {
-            for (index, call) in calls.iter_mut().enumerate() {
-                if let Some(call) = call.as_object_mut() {
-                    call.insert("index".to_owned(), serde_json::json!(index));
-                }
-            }
-        }
-        let mut frames = vec![
-            data_frame(chunk_value(
-                ident,
-                serde_json::json!([{ "index": 0, "delta": delta, "finish_reason": null }]),
-            )),
-            data_frame(chunk_value(
-                ident,
-                serde_json::json!([{ "index": 0, "delta": {}, "finish_reason": self.finish_reason }]),
-            )),
-        ];
-        if include_usage {
-            let mut usage = chunk_value(ident, serde_json::json!([]));
-            if let Some(object) = usage.as_object_mut() {
-                object.insert("usage".to_owned(), self.usage.clone());
-            }
-            frames.push(data_frame(usage));
-        }
-        frames
-            .into_iter()
-            .flatten()
-            .chain([Bytes::from_static(sse::DONE)])
-            .collect()
-    }
+pub struct Finished {
+    pub message: Value,
+    pub finish_reason: &'static str,
+    pub usage: Value,
+    pub stop: &'static str,
 }
 
 fn chunk_value(ident: &Ident, choices: Value) -> Value {
@@ -450,45 +803,13 @@ fn data_frame(value: Value) -> Option<Bytes> {
     sse::encode_event(None, &value.to_string()).ok()
 }
 
-/// A tool call or its result as a chunk with no choices, which every chat client skips: the
-/// event rides in `litellm_tool_event`.
-fn tool_event_frame(ident: &Ident, event: &LoopEvent) -> Option<Bytes> {
-    let detail = match event {
-        LoopEvent::ToolCall {
-            round,
-            call_id,
-            name,
-            arguments,
-            withheld,
-        } => serde_json::json!({
-            "type": "tool_call", "round": round, "id": call_id, "name": name,
-            "arguments": arguments, "withheld": withheld,
-        }),
-        LoopEvent::ToolResult {
-            round,
-            call_id,
-            name,
-            content,
-            withheld,
-        } => serde_json::json!({
-            "type": "tool_result", "round": round, "id": call_id, "name": name,
-            "content": content, "withheld": withheld,
-        }),
-    };
-    let mut chunk = chunk_value(ident, serde_json::json!([]));
-    chunk
-        .as_object_mut()?
-        .insert("litellm_tool_event".to_owned(), detail);
-    data_frame(chunk)
-}
-
 enum Message {
     Frame(Bytes),
     Failed(AppError),
 }
 
 /// The frames of a streamed loop: `first` is the one that decided the stream would start.
-fn frames_of(first: Message, rx: mpsc::UnboundedReceiver<Message>) -> ClientStream {
+fn frames_of<E: LoopWire>(first: Message, rx: mpsc::UnboundedReceiver<Message>) -> ClientStream {
     futures_util::stream::unfold((Some(first), rx), |(pending, mut rx)| async move {
         let message = match pending {
             Some(message) => message,
@@ -496,7 +817,7 @@ fn frames_of(first: Message, rx: mpsc::UnboundedReceiver<Message>) -> ClientStre
         };
         let frames = match message {
             Message::Frame(frame) => vec![frame],
-            Message::Failed(error) => post_commit_error_frames(Protocol::Chat, &error),
+            Message::Failed(error) => post_commit_error_frames(E::PROTOCOL, &error),
         };
         Some((futures_util::stream::iter(frames), (None, rx)))
     })
@@ -534,6 +855,9 @@ fn split_headers(headers: &[(String, String)]) -> (http::HeaderMap, HashSet<http
 }
 
 /// Serves chat requests that name MCP tools of the gateway with the model and tool loop.
+
+/// Serves the chat and Responses requests that name MCP tools of the gateway with the model and
+/// tool loop.
 pub struct ToolLoopService<A: ApiAuthentication + 'static> {
     services: Arc<PipelineServices<A>>,
     mcp: Arc<dyn BridgeMcp>,
@@ -556,18 +880,14 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
         }
     }
 
-    async fn run(
+    async fn run<E: LoopWire>(
         &self,
+        principal: Arc<Principal>,
         inbound: &Inbound,
         body: Map<String, Value>,
         cancel: &CancellationToken,
         observe: &mut (dyn FnMut(LoopEvent) + Send),
     ) -> Result<Finished, AppError> {
-        let principal = self
-            .services
-            .auth
-            .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
-            .await?;
         let (headers, consumed) = split_headers(&inbound.headers);
         let access = self
             .mcp
@@ -586,30 +906,33 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
                 tracing::warn!(%error, "the MCP tools of a request could not be expanded");
                 invalid("the MCP tools of the request cannot be expanded")
             })?;
-        let messages = body
-            .get("messages")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| invalid("the request has no messages"))?;
-        let mut typed = body.clone();
-        typed.remove("tools");
-        typed.remove("litellm");
-        let guardrails = RequestGuardrails::take_from(&mut typed)
+        let messages = E::messages_of(&body)?;
+        let request_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut guarded = body.clone();
+        guarded.remove("litellm");
+        let guardrails = RequestGuardrails::take_from(&mut guarded)
             .map_err(|_| invalid("the guardrails or policies field of the request is malformed"))?;
         let open = self
-            .unguarded(&principal, inbound, body.get("litellm"), guardrails, &request_model)
+            .unguarded(
+                &principal,
+                inbound,
+                body.get("litellm"),
+                guardrails,
+                &request_model,
+            )
             .await;
-        let request: chat::Request = serde_json::from_value(Value::Object(typed))
-            .map_err(|_| invalid("the request does not match the endpoint's schema"))?;
-        let model = PipelineRoundModel::new(
+        let model = PipelineRoundModel::<A, E>::for_client(
             Arc::clone(&self.services),
             Arc::clone(&principal),
-            &request,
+            body,
+            inbound.headers.clone(),
             inbound.request_id,
             cancel.clone(),
-        )
-        .map_err(|_| AppError::Internal("the tool loop request could not be encoded"))?
-        .for_client(body, inbound.headers.clone());
+        );
         // What the model wrote and what a tool returned reach the client only when no guardrail
         // applies to the request: the guardrails judge the rounds, not the events between them.
         let mut gated = |event: LoopEvent| observe(if open { event } else { event.withheld() });
@@ -679,7 +1002,8 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
             return false;
         };
         controls.guardrails = guardrails;
-        let group = match resolve_requested_model(&self.services.snapshot.load(), principal, model) {
+        let group = match resolve_requested_model(&self.services.snapshot.load(), principal, model)
+        {
             Resolution::Resolved(resolved) => Some(resolved.group),
             Resolution::Unavailable(group) => Some(group),
             Resolution::NotFound => None,
@@ -695,7 +1019,11 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
             .await
     }
 
-    async fn serve(self: Arc<Self>, inbound: Inbound) -> Result<ToolLoopReply, AppError> {
+    async fn serve_as<E: LoopWire>(
+        self: Arc<Self>,
+        principal: Arc<Principal>,
+        inbound: Inbound,
+    ) -> Result<ToolLoopReply, AppError> {
         let Value::Object(body) = serde_json::from_slice(&inbound.body)
             .map_err(|_| invalid("the request body is not valid JSON"))?
         else {
@@ -707,7 +1035,7 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
             .and_then(Value::as_bool)
             == Some(true);
         let ident = Ident {
-            id: format!("chatcmpl-{}", inbound.request_id),
+            id: format!("{}{}", E::ID_PREFIX, inbound.request_id),
             created: u64::try_from(self.services.clock.now().as_second()).unwrap_or(0),
             model: body
                 .get("model")
@@ -717,8 +1045,10 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
         };
         let cancel = inbound.cancel.child_token();
         if !streaming {
-            let finished = self.run(&inbound, body, &cancel, &mut |_| {}).await?;
-            return Ok(ToolLoopReply::Complete(finished.response(&ident)));
+            let finished = self
+                .run::<E>(principal, &inbound, body, &cancel, &mut |_| {})
+                .await?;
+            return Ok(ToolLoopReply::Complete(E::complete(&finished, &ident)));
         }
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         let log = crate::request_log::RequestLogContext::current();
@@ -734,15 +1064,17 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
                 let work = async {
                     let (events, gone, named) = (tx.clone(), cancel.clone(), ident.clone());
                     let mut observe = move |event: LoopEvent| {
-                        if let Some(frame) = tool_event_frame(&named, &event)
+                        if let Some(frame) = E::event_frame(&named, &event)
                             && events.send(Message::Frame(frame)).is_err()
                         {
                             gone.cancel();
                         }
                     };
-                    match worker.run(&inbound, body, &cancel, &mut observe).await {
-                        Ok(finished) => finished
-                            .frames(&ident, include_usage)
+                    match worker
+                        .run::<E>(principal, &inbound, body, &cancel, &mut observe)
+                        .await
+                    {
+                        Ok(finished) => E::closing(&finished, &ident, include_usage)
                             .into_iter()
                             .for_each(|frame| {
                                 tx.send(Message::Frame(frame)).ok();
@@ -762,7 +1094,7 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
         );
         match rx.recv().await {
             Some(Message::Failed(error)) => Err(error),
-            Some(first) => Ok(ToolLoopReply::Stream(frames_of(first, rx))),
+            Some(first) => Ok(ToolLoopReply::Stream(frames_of::<E>(first, rx))),
             None => Err(AppError::Internal("the tool loop ended without output")),
         }
     }
@@ -784,10 +1116,15 @@ impl<A: ApiAuthentication + 'static> ToolLoopEntry for ToolLoopService<A> {
             })
     }
 
-    fn chat(
+    fn serve(
         self: Arc<Self>,
+        wire: ToolWire,
+        principal: Arc<Principal>,
         inbound: Inbound,
     ) -> BoxFuture<'static, Result<ToolLoopReply, AppError>> {
-        Box::pin(self.serve(inbound))
+        match wire {
+            ToolWire::Chat => Box::pin(self.serve_as::<ChatEndpoint>(principal, inbound)),
+            ToolWire::Responses => Box::pin(self.serve_as::<ResponsesEndpoint>(principal, inbound)),
+        }
     }
 }

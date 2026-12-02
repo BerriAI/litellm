@@ -189,7 +189,7 @@ pub(super) async fn serving(rig: &Rig, name: &str, granted: bool) -> (ModelGroup
     (group, proxy)
 }
 
-pub(super) async fn publish_all(rig: &mut Rig) {
+pub(in crate::app) async fn publish_all(rig: &mut Rig) {
     let mut tx = rig.pg().begin().await.unwrap();
     for scope in [ConfigScope::Global, ConfigScope::Org(rig.stack.fx.org)] {
         bump(&mut tx, &scope).await.unwrap();
@@ -264,7 +264,7 @@ pub(super) fn wire(
     .1
 }
 
-pub(super) fn wire_with(
+pub(in crate::app) fn wire_with(
     rig: &Rig,
     drivers: (StaticGuardrailRegistry, Arc<dyn EgressProvider>),
     models: (Arc<dyn RequestModelsFactory>, Option<VerdictSink>),

@@ -2635,6 +2635,14 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **实现期裁定（E-T37-1）**：展开与循环在 `app::mcp::bridge`，模型一轮是 `RoundModel` 端口。一轮里只要有客户端函数或需批准的调用，整轮交回客户端，网关不执行其中任何一个；不在展开集合也不是客户端函数的调用名得到 `error: unknown tool`。
 
+**实现期裁定（E-T37-4，挂点与轮次的安全规则）**：
+- 挂点在 api-http 的 `/v1/chat/completions` 与 `/v1/responses`（及 `/responses`、`/openai/v1/responses`）入口，请求 `tools` 含指向本网关的 MCP 条目才进入循环；边缘只认证一次，主体交给循环，不再认证。`Edge.tool_loop` 是后绑定的槽（MCP 网关在边缘之后构造）。
+- 每一轮经 `run_internal` 且 `InternalCall.guarded = true`：调用方请求的护栏与 `litellm` 控制对每一轮生效（内部调用默认不跑护栏），所以工具结果进入下一轮请求时同样被护栏检查；一轮被拒绝时，客户端得到该轮自己的错误（硬预算为 402，护栏拦截为护栏的拒绝），此前轮次已结算不回滚。请求日志规则不变：护栏状态不会从 Bound 降级，每轮插件阶段之后 `set_bodies` 使 `edits_in_body` 与 `edits_applied` 对齐。
+- 网关凭证不上游：循环为 MCP 调用方构造 `McpPrincipal` 时，请求头按 `client_floor` 拆分，凭证与 cookie 头进入 `consumed`，只有可转发的余量进入 `headers`。
+- 流式事件失败关闭：工具调用参数与工具结果内容只有在 `none_apply` 确认请求没有任何护栏时才随事件下发；有护栏或无法判定时事件带 `withheld: true` 且无内容。网关没有对"非模型输出文本"运行输出护栏的引擎，所以不做逐事件脱敏。
+- Responses 循环：循环内部用 chat 形态的消息，每一轮写成 Responses 请求（`store: false`，输入项为 `message`、`function_call`、`function_call_output`，其他输入项类型拒绝），应答读回 `message` 与 `function_call` 输出项；最终响应在 `usage.litellm_rounds` 给出每轮明细。
+- 轮数上限取 `[mcp] bridge_max_rounds`（1 至 100，默认 10）。一个循环在请求指标里只计一次（第一轮），后续轮次只写账本。
+
 #### 8.10.18 可观测性与诊断
 
 - Trace：`mcp.request`（方法、作用域）→ `mcp.server_call`（server id、工具原名、传输、outcome）；工具参数与结果不进 span 属性。下游 `_meta` 中的 W3C trace context 被接受为父 span（旧 `_mcp_meta_trace_carrier`）。
