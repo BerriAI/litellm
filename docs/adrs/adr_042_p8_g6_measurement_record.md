@@ -38,3 +38,7 @@ Costs:
 
 - 排序器的吞吐与滞后在 P8 退出时没有任何测量证据，`adr_007` G6 在切换门禁前必须补测
 - 在补测之前，`adr_007` 对 G6 的依赖（30 秒主切换积压在约 4 秒内排空）只是设计估算
+
+## 实现更新（2026-12-02）
+
+G6c 的并发注入档位与逐事件滞后采集已实现（本机小规模用例通过，未编译验证前不算已验证）：`bench_sequencer` 增加 `--inject-rate N --inject-duration DUR`，`--prefill 0` 只在有注入时允许。注入侧复用 `bench_outbox` 的开环批次计划（`Schedule`，`TICK_PERIOD`、`due_after`），每批以 `INSERT … RETURNING` 取回每个事件的 `event_outbox.created_at`（主库 `clock_timestamp()`）并留在注入器内存里；排空循环在 outbox 为空而注入未结束时每 5 ms 轮询，注入结束后再排空一次；结束后读取 `event_log.sequenced_at`（`seq` 大于运行前水位），逐事件相减，nearest-rank 取 p50 与 p99，输出在原有 `batch` 与 `summary` 行之后追加一行 `lag events=… p50_ms=… p99_ms=…`。任何注入事件没有进入 `event_log`、或排序时间早于入口时间，整次运行失败，不会漏算。正式测量仍须在 adr_007 §2 环境运行，状态保持"未判定、BLOCKED-LIVE"。
