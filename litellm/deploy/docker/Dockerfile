@@ -2,17 +2,13 @@
 
 ARG FLAVOR=standard
 
-# Base image for building
 ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:ae9575b121f5776e2f04e192064bc2c5665af9d1c425d620dc773aca31698712
 
-# Runtime image
 ARG LITELLM_RUNTIME_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:ae9575b121f5776e2f04e192064bc2c5665af9d1c425d620dc773aca31698712
 ARG LITELLM_FIPS_BUILD_IMAGE=cgr.dev/berri.ai/chainguard-base-fips@sha256:4f23c1a31be6a0778c4851c54474c7630b2feda7d113c7b1b5e7b1def8c89b04
 ARG LITELLM_FIPS_RUNTIME_IMAGE=cgr.dev/berri.ai/chainguard-base-fips@sha256:4f23c1a31be6a0778c4851c54474c7630b2feda7d113c7b1b5e7b1def8c89b04
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a
-# Pinned by digest like the other base images; bump explicitly on Node upgrades.
 ARG UI_BUILD_IMAGE=node:24.19-alpine3.24@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43
-# Checksum from https://www.pgbouncer.org/downloads/ (the Wolfi repo only carries 1.24.x)
 ARG PGBOUNCER_VERSION=1.26.0
 ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf21c71d
 
@@ -58,6 +54,7 @@ RUN curl -fsSL -o pgbouncer.tar.gz "https://www.pgbouncer.org/downloads/files/${
     make -j"$(nproc)" pgbouncer && \
     install -m 0755 pgbouncer /usr/local/bin/pgbouncer
 
+# Build the architecture-independent UI on the host platform.
 FROM --platform=$BUILDPLATFORM $UI_BUILD_IMAGE AS ui-builder
 
 ENV NEXT_TELEMETRY_DISABLED=1 \
@@ -72,7 +69,6 @@ RUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline
 COPY litellm/ui/litellm-dashboard/ ./
 RUN npm run build
 
-# Builder stage
 FROM $LITELLM_BUILD_IMAGE AS builder-os-standard
 
 WORKDIR /app
@@ -138,7 +134,6 @@ COPY litellm/proxy-extras/pyproject.toml litellm/proxy-extras/
 COPY litellm/packaging/litellm-proxy/pyproject.toml litellm/packaging/litellm-proxy/
 
 FROM builder-deps AS builder-deps-standard
-
 RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
     --extra proxy \
     --extra proxy-runtime \
@@ -164,18 +159,14 @@ RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-gr
     --python python3.13
 
 FROM builder-deps-${FLAVOR} AS builder-source
-
 COPY . .
 
-# Clear any local UI export from the build context before copying the fresh build.
 RUN rm -rf litellm/proxy/_experimental/out
 COPY --from=ui-builder /ui/out/. litellm/proxy/_experimental/out/
 
-# Build Admin UI before final sync (applies the enterprise color override when present)
 RUN sed -i 's/\r$//' litellm/deploy/docker/build_admin_ui.sh && chmod +x litellm/deploy/docker/build_admin_ui.sh && ./litellm/deploy/docker/build_admin_ui.sh
 
 FROM builder-source AS builder-app-standard
-
 ARG MATURIN_PEP517_ARGS=""
 RUN uv build --package litellm-proxy --wheel --out-dir /wheels
 RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
@@ -235,7 +226,6 @@ RUN mkdir /tmp/liteadmin && tar xzf /tmp/liteadmin.tar.gz --strip-components=1 -
     uv pip install --python /opt/liteadmin/bin/python --require-hashes -r /tmp/liteadmin/requirements.txt && \
     uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin
 
-# Runtime stage
 FROM $LITELLM_RUNTIME_IMAGE AS runtime-os-standard
 ARG LITELLM_RELEASE_TAG=""
 ENV LITELLM_RELEASE_TAG=${LITELLM_RELEASE_TAG}
@@ -287,7 +277,6 @@ RUN mkdir -p /app/.cache /app/litellm/proxy /app/ui/docker-entrypoint.d /var/run
     chown -R 65532:0 /app /var/run/litellm && \
     chmod -R g=u,g+w /app/.cache /var/run/litellm
 
-
 COPY --chown=65532:0 --from=builder /app/.venv /app/.venv
 
 FROM runtime-venv AS runtime-venv-standard
@@ -306,7 +295,9 @@ COPY --chown=65532:0 --from=builder /var/lib/litellm /var/lib/litellm
 COPY litellm/ui/nginx.conf /etc/nginx/nginx.conf
 COPY --chown=65532:0 litellm/ui/docker-entrypoint.d/40-litellm-runtime-config.sh /app/ui/docker-entrypoint.d/40-litellm-runtime-config.sh
 
-RUN test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
+# COPY creates the destination root; restore group-0 write access.
+RUN chmod g=u,g+w /var/lib/litellm && \
+    test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
     test -f /opt/prisma/binaries/node_modules/prisma/build/index.js && \
     ls /opt/prisma/binaries/node_modules/@prisma/engines/query-engine-* >/dev/null && \
     python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths" && \
@@ -342,6 +333,7 @@ RUN chmod +x /fips-scan/scan_bundled_crypto.sh && \
 
 FROM runtime-app AS runtime-fips
 
+# This dependency forces BuildKit to run the FIPS checks.
 COPY --from=fips-check /fips-scan-report.txt /fips-scan-report.txt
 
 FROM runtime-${FLAVOR} AS runtime
