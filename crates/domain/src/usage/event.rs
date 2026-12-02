@@ -218,3 +218,23 @@ impl AgentAttribution {
         self.actor.or(self.target)
     }
 }
+
+/// The end of a request whose attempts all failed upstream (the `request_end` event, design
+/// §8.19.4): what a trace needs to close the request's root span, which no attempt's event can
+/// do because none is known to be the last when it settles. It carries no usage and no cost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestEnd {
+    pub request_id: RequestId,
+    /// The request this one was made for, when it is a sub-call: its root hangs under the parent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_request_id: Option<RequestId>,
+    pub org: OrgId,
+    pub team: TeamId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceRef>,
+    pub received: jiff::Timestamp,
+    pub completed: jiff::Timestamp,
+    /// The class of the failure the request ended with.
+    pub error: ErrorClass,
+}

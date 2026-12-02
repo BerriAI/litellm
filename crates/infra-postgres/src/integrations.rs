@@ -1306,7 +1306,12 @@ impl SidecarLedger for PgSidecarLedger {
         Box::pin(async move {
             let dedup = dedup_key(&AlertFacts::Keyed {
                 alert_type: AlertType::DbExceptions,
-                subject: format!("sidecar:{}:{}:{}", alert.instance, alert.class.name(), alert.window),
+                subject: format!(
+                    "sidecar:{}:{}:{}",
+                    alert.instance,
+                    alert.class.name(),
+                    alert.window
+                ),
                 at: alert.sent_at,
             });
             let metadata = json!({
@@ -1333,6 +1338,46 @@ impl SidecarLedger for PgSidecarLedger {
             .await
             .map_err(|e| AlertWriteError::Db(e.to_string()))?;
             Ok(())
+        })
+    }
+}
+
+/// [`RequestEndWriter`]: one `request_end` row in `event_outbox` per request that ended with every
+/// attempt failed, outside every request transaction. The metadata is the
+/// [`RequestEnd`](litellm_domain::usage::event::RequestEnd) itself; the row has no dedup key
+/// because the root span it closes has an id derived from the request, so a repeat changes
+/// nothing downstream.
+pub struct PgRequestEndWriter {
+    pool: PgPool,
+}
+
+impl PgRequestEndWriter {
+    pub fn new(pools: &PgPools) -> PgRequestEndWriter {
+        PgRequestEndWriter {
+            pool: pools.jobs().clone(),
+        }
+    }
+}
+
+impl litellm_ports::integration::RequestEndWriter for PgRequestEndWriter {
+    fn write<'a>(
+        &'a self,
+        end: &'a litellm_domain::usage::event::RequestEnd,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let metadata = serde_json::to_value(end).map_err(|e| RepoError::Db(e.to_string()))?;
+            sqlx::query!(
+                "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)
+                 VALUES ($1, 'request_end', $2, $3, $4)",
+                to_uuid(Ulid::new()),
+                to_uuid(end.org.ulid()),
+                to_uuid(end.team.ulid()),
+                metadata
+            )
+            .execute(&self.pool)
+            .await
+            .map(drop)
+            .map_err(|e| RepoError::Db(e.to_string()))
         })
     }
 }

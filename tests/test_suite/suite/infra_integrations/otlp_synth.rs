@@ -784,3 +784,67 @@ async fn a_failed_metrics_post_fails_the_delivery_after_the_spans_went_out() {
     assert_eq!(sent, Err(DeliveryError::Retryable { retry_after: None }));
     assert_eq!(dest.received().len(), 2);
 }
+
+fn request_end_event(first: &UsageEvent, seq: u64) -> IntegrationEvent {
+    use litellm_domain::usage::event::RequestEnd;
+    let end = RequestEnd {
+        request_id: first.request_id,
+        parent_request_id: None,
+        org: first.org,
+        team: first.team,
+        trace: Some(TRACE),
+        received: at(0),
+        completed: at(9),
+        error: ErrorClass::Upstream(UpstreamErrorClass::RateLimited),
+    };
+    IntegrationEvent {
+        schema_version: 1,
+        seq,
+        event_id: EventId::new(Ulid::from_parts(900, u128::from(seq))),
+        kind: EventKind::RequestEnd,
+        org: Some(first.org),
+        team: Some(first.team),
+        key: None,
+        body: litellm_domain::integrations::EventBody::Other(serde_json::to_value(end).unwrap()),
+        content: None,
+    }
+}
+
+#[test]
+fn a_request_whose_attempts_all_failed_has_exactly_one_root_span_from_its_end_event() {
+    let first = failed(timed(1), 0);
+    let mut second = failed(timed(2), 1);
+    second.request_id = first.request_id;
+    second.event_id = EventId::new(Ulid::from_parts(2, 2));
+    let all: Vec<IntegrationEvent> = vec![
+        event_of(first.clone(), false),
+        event_of(second, false),
+        request_end_event(&first, 3),
+    ];
+    let spans: Vec<Span> = all
+        .iter()
+        .flat_map(|event| synthesize(event, &options(Mapper::GenAi, false)))
+        .collect();
+    let roots: Vec<&Span> = spans.iter().filter(|span| span.name == "request").collect();
+    assert_eq!(roots.len(), 1, "{:?}", names(&spans));
+    let root = roots[0];
+    assert_eq!(root.status, SpanStatus::Error);
+    assert_eq!(root.parent_span_id, Some(TRACE.span_id));
+    assert_eq!(root.trace_id, TRACE.trace_id);
+    assert_eq!(root.start_unix_nano, nanos(0));
+    assert_eq!(root.end_unix_nano, nanos(9));
+    let attempts: Vec<&Span> = spans
+        .iter()
+        .filter(|span| span.name == "router.attempt")
+        .collect();
+    assert_eq!(attempts.len(), 2, "one attempt span per failed attempt");
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.parent_span_id == Some(root.span_id)),
+        "every attempt hangs under the request root"
+    );
+    let legacy = synthesize(&all[2], &options(Mapper::GenAi, true));
+    assert_eq!(names(&legacy), ["Received Proxy Server Request"]);
+    assert_eq!(legacy[0].span_id, root.span_id);
+}
