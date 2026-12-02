@@ -17,7 +17,7 @@
 |---|---|
 | 已写入代码、当前会被 skip 的 live 用例（A 与 C 合并去重） | 51 |
 | 其中 A 轨独有 / C 轨独有 / 两轨共有 | 9 / 14 / 28 |
-| 需要用户提供或搭建的环境与凭据项（第 1 节 G1 至 G17，G1 为开关，G17 为录制流程人力） | 17 |
+| 需要用户提供或搭建的环境与凭据项（第 1 节 G1 至 G17，G1 为开关，G17 为录制流程人力；P7 收尾另登记 G18 Docker、G19 Kubernetes，该行计数停留在 2026-11-05 基线，未重算） | 17 |
 | 计划中尚未编写、但同样依赖 live 环境的用例与测量（粗估，待核实） | 至少 16 个具名用例（Task 32 约 10 至 11、Task 43 的 5、Task 35 的 1），加上 Task 21、23、28、30 的 Keycloak 用例、Task 34 至 42 的录制矩阵与两项正式测量 |
 | 条件性 skip（机器无非回环网卡时才跳过，不计欠账） | 1（`infra_http::k8s::connects_to_pinned_pod_with_service_host`） |
 
@@ -70,6 +70,8 @@
 | G15 Ollama | 本机或可达的 Ollama 与模型，变量 `LITELLM_TEST_OLLAMA_URL`（基址，不含 `/v1`）、`LITELLM_TEST_OLLAMA_MODEL`（目录中有价格的聊天模型）、`LITELLM_TEST_OLLAMA_EMBED_MODEL`（`embeddings_live` 用）；缺变量时 local 模式 skip 并写 `skipped.tsv`，release/record 失败 | P3 首个端到端路径与真实流式用例 | 8 个已写入并 skip（P3 Task 32，E-T32-1）：`infra_providers::ollama::{chat_non_stream_and_stream_live, embeddings_live, generate_tc_live}`，`e2e::ollama::{chat_through_gateway_settles_authoritative, stream_disconnect_partial_evidence_live, hedge_loser_cancelled_and_settled_partial_live, sigterm_drains_inflight_stream_live, fault_proxy_cut_after_commit_live}` | P3 Task 32 验收行、D39 对冲败者结算、探活计费、SDK 流式的替代上游 | 否 | 用户已决定暂不安装。补验另含：org-private 发现与探活无法对本机假 ollama 演示（组织 deployment 的 endpoint 必须是公网地址，回环与私网被校验与 UrlPolicy 拒绝），需有可达的私有或公网 Ollama 的环境 |
 | G16 provider 凭证 | 15 个样板 provider 中除 Ollama 外 14 个的专用凭证：openai、azure（OpenAI）、anthropic、bedrock、vertex_ai、gemini、azure_ai、cohere、mistral、deepseek、xai、groq、fireworks_ai、together_ai | Task 33 至 44 的录制与回放，Task 40 至 43 依赖其录制 | 0（未写入） | P3 退出（`LITELLM_TEST_MODE=release` 下 Part B 全过）、P5 与 P12 对等 | 是，金额待核实 | 每个批次用专用凭证或专用项目、关闭时间窗，录制钩子在捕获时替换鉴权头。凭证只经 `SecretValue`，不得进日志与录制 |
 | G17 录制流程人力 | 录制审阅人，批次关闭 72 小时后的 provider 用量导出（adr_010 的 O2） | Task 33 的批次流程与对账 | 0 | P3 退出、P12 离线回放门禁（R6） | 否 | 无导出的 provider 只靠人工审阅，见 adr_010 |
+| G18 Docker（P7 Task 35，2026-12-02 登记） | Docker daemon（本机或远端）与 `LITELLM_TEST_DOCKER=1` | sandbox-runner 的 `docker` 后端：Docker Engine 客户端、`SandboxBackend` 实现，以及 `docker_container_has_limits_readonly_rootfs_no_caps_and_no_new_privileges`、`docker_egress_default_denies_and_allowlist_connect_works_and_metadata_is_blocked`。目前只有生成容器创建体的纯函数，runner 配置选 `docker` 时启动失败（`adr_048`） | 2（计划名，尚未写） | P7 阶段 live 验收行（A.2 stdio 相关行、设计 §8.10.13 egress 策略）；P9 harness 的 docker 路径 | 否 | 用例在一次性网络与容器中运行，只回收自己创建的资源；本机当前无 Docker |
+| G19 Kubernetes（P7 Task 35，2026-12-02 登记） | kubeconfig（一次性命名空间）与 `LITELLM_TEST_K8S_KUBECONFIG` | sandbox-runner 的 `kubernetes` 后端：客户端、`SandboxBackend` 实现，以及 `kubernetes_pod_security_context_and_network_policy_are_applied`、`kubernetes_egress_blocks_metadata_and_cluster_services_even_if_listed`；Pod 清单尚未带 `package` 运行时的镜像代理环境变量 | 2（计划名，尚未写） | 同 G18 | 否 | 需要 CNI 支持 NetworkPolicy 的集群；命名空间由用例创建并删除 |
 
 ## 2. 全量被 skip 用例清单
 
@@ -1327,3 +1329,25 @@ Decisions (Task 15b), live cases `live::decisions_hosted_providers::<provider>` 
 ## (number at merge) Terraform provider (P11 Tasks 28 to 31, 2026-12-02)
 
 Debts: (1) P11-G5: Go and Terraform were not exercised: the provider was written without running `go` (no go.sum, nothing compiled, unit and acceptance tests never run); first GO step is `go mod tidy`, `go vet ./...`, `go test ./...`, then `client::terraform::acceptance_against_a_real_gateway` (needs `terraform`, network, PG and Redis). (2) P11-G4: `client::terraform::acceptance_against_a_containerized_gateway` is a live case with no start logic (needs the Task 32 image); it fails when the tools exist. (3) Wire shapes were taken from console/openapi/admin.json and the handler sources only; not verified against a running gateway: the ETag on read of every resource (the provider falls back to the body `version`), the service-account role that may hold `admin:write` (the Rust case uses `platform_admin`), and whether a revoked key's GET answers 404 or a view with `deleted`. (4) Not managed (separate routes with their own version): model-group aliases, fallbacks, routing-policy, cache-policy, visibility; access-group members; team, project and tenant limit-policy, logging-policy and policy attachments by route. (5) Release: Registry signing and publication need the maintainer's GPG key and Registry account (OD-9); `.goreleaser.yaml` is a draft that nothing runs.
+
+## P7 阶段收尾汇总（计划 Task 43，2026-12-02，MCP 网关与 sandbox-runner）
+
+本节只汇总，逐项细节在各引用节。变量只写名字与含义，不登记值。P7 的 A.2 验收行（MCP 与 Tool 管理）在设计附录 A.2 全部记"实现中"，没有"已验收"：Task 41、42 的验收用例写在未合并分支 `feature/mcp-interop-tests` 的提交 `22fde9a734`，尚未合并与通过（见下），且下列 live 项未清偿。
+
+| 项 | 用例或事项 | 变量与环境（含义） | 阻塞 | 登记位置 |
+|---|---|---|---|---|
+| Task 9、16、42 | `infra_redis::mcp::cluster_claim_publish_and_index_steps_do_not_crossslot`、`cluster_create_append_and_enforce_cap_run_on_three_slots`、`infra_mcp::sessions::s1_to_s8_on_redis_cluster`；Task 42 的 `infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster`（已写，`22fde9a734`，UNMERGED） | `LITELLM_TEST_REDIS_CLUSTER_URLS`（G7，逗号分隔的集群节点 URL） | adr_008 后续测试 1 的集群部分 | 第 47 节 |
+| Task 10 | `infra_mcp::upstream::live_public_server_roundtrip` | `LITELLM_TEST_MCP_PUBLIC_URL`（一个无需认证的公共 streamable HTTP MCP server） | 上游客户端的真实互通；计划"公共第三方 MCP server 与其 OAuth 凭证"项 | 第 48 节 |
+| Task 12 | `infra_mcp::oauth::keycloak_client_credentials_roundtrip` | `LITELLM_TEST_KEYCLOAK_URL`、`..._ADMIN_USER`、`..._ADMIN_PASSWORD`（G9，Keycloak 26.x 加 JDK 21） | 上游 OAuth 出站验收 | 第 49 节 |
+| Task 13 | `infra_mcp::oauth::keycloak_authorization_code_with_identity_binding` | 同 G9；用例经 `Browser` 登录 | 授权码流程与身份绑定验收 | 第 50 节 |
+| Task 14 | `infra_mcp::oauth::live_okta_or_entra_token_exchange` | `LITELLM_TEST_IDP_EXCHANGE_URL`（IdP 的 token exchange 端点）、`LITELLM_TEST_IDP_CLIENT_ID`、`LITELLM_TEST_IDP_CLIENT_SECRET`、`LITELLM_TEST_IDP_SUBJECT_TOKEN`（待换的 subject token），可选 `LITELLM_TEST_IDP_AUDIENCE`、`LITELLM_TEST_IDP_PROFILE`（`entra_obo` 取 OBO，缺省 RFC 8693）。**计划写的变量名 `LITELLM_TEST_OKTA_*`、`LITELLM_TEST_ENTRA_*` 与代码不符，以代码为准**（P6 的 `LITELLM_TEST_ENTRA_*` 属 G10，是另一组用例） | token exchange 与 ID-JAG 的 IdP 侧验收；Okta 或 Entra 租户 | 本节；第 102、104 节 |
+| Task 28 | ID-JAG 与 token exchange 对网关授权服务器的 Keycloak 用例 `http_mcp::oauth::keycloak_idjag_and_token_exchange_against_gateway_as` 与 `live_okta_or_entra_idjag`：均**未写**（只有本地假 IdP 的 `http_mcp::oauth::idjag_and_token_exchange_issue_gateway_credentials_through_the_token_route`） | G9、`LITELLM_TEST_IDP_*` 同 Task 14，另需 Okta 或 Entra 的 ID-JAG 配置 | 授权服务器的真实 IdP 联动验收；各 IdP 对 `aud`、`client_id` 声明、`cnf`、`subject_token_type` 的取值核对 | 第 102、104 节 |
+| Task 28、25–27 | bridge 与 draft 中继对真实带 DCR 的授权服务器、CIMD 对真实支持方 | 带动态注册的授权服务器（Keycloak 开放注册、Auth0、厂商 MCP server 自带 AS） | 同上 | 第 104、105 节；未合并分支 `feature/mcp-debts` 另有第 106 节（机密 client secret 迁移，`client_secret_post`） |
+| Task 1、33 | `infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles`；`sandbox_runner::runner_db_role_cannot_read_gateway_business_tables`（未写） | 具备 `CREATEROLE` 的测试账号（或超级用户） | runner 与网关数据库角色边界的断言 | 第 46 节、P7 Tasks 33 至 37 节 |
+| Task 35 | Docker 与 Kubernetes 后端 | G18（`LITELLM_TEST_DOCKER=1`）、G19（`LITELLM_TEST_K8S_KUBECONFIG`） | `adr_048` 的隔离强度只对 `local` 后端有测试，容器后端只测到清单层 | 第 1 节 G18、G19；P7 Tasks 33 至 37 节 |
+| Task 34 | `sandbox_runner::resource_limits_are_enforced_on_linux`（计划 OD-3 的用例名，**测试套件中尚不存在**） | 一台 Linux 主机（macOS 上 `RLIMIT_AS`、`RLIMIT_NPROC` 不可靠，应记 skip 并写明原因，不当作通过） | local 后端 rlimit 的真实验证；P7 台账 Task 37 行记"Linux 上的资源限制强制是 live 欠账" | P7 台账 |
+| Task 36 | 带真实 runner 与 mTLS 的整条 stdio 工具调用（经网关全链路） | 一个运行中的 sandbox-runner 与证书 | 连接器对真实 runner 已测，整条链未测 | 第 104 节 |
+| Task 41 | `mcp_interop::matrix_cell_*`（11 个有效单元格）、`invalid_cells_are_rejected_explicitly`、`security_regression_*` | 无 live 变量；已写在未合并分支 `feature/mcp-interop-tests` 的提交 `22fde9a734`，无效单元格的生产修复进行中，合并并通过前不记验收 | P7 退出条件"MCP 互操作矩阵"与 A.2 的"已验收" | 本节 |
+| Task 42 | `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere`、`sigterm_drain_writes_retry_and_replays`、`three_instances_rolling_restart_keeps_sessions`、`redis_failover_midstream_fails_loudly_never_silently`（均已写，`22fde9a734`，UNMERGED） | 真实 Redis；`redis_failover_midstream` 另需 `LITELLM_TEST_REDIS_FAILOVER_CMD`（一次性 Redis 的主从切换命令） | adr_008 后续测试 2、3（`sigkill_owner_then_resume_elsewhere`、`sigterm_drain_writes_retry_and_replays` 覆盖） | 本节；adr_008 文末 |
+
+**依赖未合并分支的 live 欠账（UNMERGED，合并后核对）**：`feature/mcp-semantic-filter` 的三节登记（语义过滤对真实 embedding 模型组、上下文超限错误的各厂商措辞、`SubCallRunner::embed_unbooked` 对真实适配器、响应头经真实代理）；`feature/mcp-debts` 的第 106 节；`feature/mcp-features` 的 sampling、elicitation、订阅与 progress 只对替身上游与真实 rmcp 处理器测过，无真实上游登记；`feature/tool-bridge` 的工具循环只对 `StubChat` 测过，无经真实 HTTP 路由加假 MCP 上游的端到端用例。
