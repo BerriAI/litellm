@@ -207,6 +207,152 @@ def test_batch_cost_poller_is_active_is_false_when_no_scheduler_exists(monkeypat
     assert batch_cost_poller_is_active() is False
 
 
+class _OneUnmanagedBatchRowTable:
+    def __init__(self, input_file_id: str, batch_processed: bool, status: str):
+        self.row = MagicMock()
+        self.row.unified_object_id = "8823717160934178816"
+        self.row.file_purpose = "batch"
+        self.row.batch_processed = batch_processed
+        self.row.status = status
+        self.row.file_object = LiteLLMBatch(
+            id="8823717160934178816",
+            completion_window="24h",
+            created_at=1,
+            endpoint="/v1/chat/completions",
+            input_file_id=input_file_id,
+            object="batch",
+            status="validating",
+        ).model_dump_json()
+
+    def _matches(self, where: Mapping[str, object]) -> bool:
+        return all(getattr(self.row, key) == value for key, value in where.items())
+
+    async def find_first(self, *, where: Mapping[str, object]) -> object:
+        return self.row if self._matches(where) else None
+
+
+_GEMINI_BATCH_INPUT: Final = "gs://bucket/batches/publishers/google/models/gemini-3.5-flash-lite/batch.jsonl"
+
+
+def _unmanaged_batch_poller_setup(
+    monkeypatch,
+    *,
+    track_unmanaged_batch_cost: bool,
+    input_file_id: str,
+    batch_processed: bool,
+    deployed_model: str,
+    status: str = "validating",
+) -> tuple[MagicMock, _OneUnmanagedBatchRowTable]:
+    import litellm.constants
+    import litellm.proxy.proxy_server as proxy_server_module
+    from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
+
+    table: Final = _OneUnmanagedBatchRowTable(input_file_id, batch_processed, status)
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedobjecttable = table
+    poller: Final = CheckBatchCost(
+        proxy_logging_obj=MagicMock(),
+        prisma_client=prisma_client,
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": deployed_model,
+                    "litellm_params": {"model": f"vertex_ai/{deployed_model}"},
+                    "model_info": {"id": "vertex-batch-deployment"},
+                }
+            ]
+        ),
+        track_unmanaged_batch_cost=track_unmanaged_batch_cost,
+    )
+    poller.batch_processed_support_confirmed = True
+    monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", True, raising=False)
+    monkeypatch.setattr(proxy_server_module, "scheduler", _FakeScheduler(_job_for(poller)), raising=False)
+    return prisma_client, table
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("track_unmanaged_batch_cost", "input_file_id", "batch_processed", "status", "deployed_model", "poller_owns_it"),
+    (
+        (True, _GEMINI_BATCH_INPUT, False, "validating", "gemini-3.5-flash-lite", True),
+        (True, _GEMINI_BATCH_INPUT, True, "complete", "gemini-3.5-flash-lite", True),
+        (False, _GEMINI_BATCH_INPUT, False, "validating", "gemini-3.5-flash-lite", False),
+        (True, _GEMINI_BATCH_INPUT, False, "stale_expired", "gemini-3.5-flash-lite", False),
+        (True, _GEMINI_BATCH_INPUT, False, "validating", "gemini-3.5-pro", False),
+        (True, "file-abc-123", False, "validating", "gemini-3.5-flash-lite", False),
+    ),
+    ids=(
+        "tracked_and_routable",
+        "already_settled_by_the_poller",
+        "unmanaged_tracking_off",
+        "given_up_by_the_poller",
+        "no_deployment_for_its_model",
+        "no_model_in_its_input_file",
+    ),
+)
+async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_given_up_on(
+    monkeypatch, track_unmanaged_batch_cost, input_file_id, batch_processed, status, deployed_model, poller_owns_it
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    prisma_client, _ = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=track_unmanaged_batch_cost,
+        input_file_id=input_file_id,
+        batch_processed=batch_processed,
+        status=status,
+        deployed_model=deployed_model,
+    )
+
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
+
+
+def _row_without_a_stored_batch(table: _OneUnmanagedBatchRowTable) -> None:
+    table.row.file_object = None
+
+
+def _unreadable_row(table: _OneUnmanagedBatchRowTable) -> None:
+    table.find_first = AsyncMock(side_effect=RuntimeError("database unavailable"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "break_the_row",
+    (_row_without_a_stored_batch, _unreadable_row),
+    ids=("row_without_a_stored_batch", "unreadable_row"),
+)
+async def test_no_cost_poller_owns_an_unmanaged_batch_whose_row_it_cannot_read(monkeypatch, break_the_row):
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    prisma_client, table = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=True,
+        input_file_id=_GEMINI_BATCH_INPUT,
+        batch_processed=False,
+        deployed_model="gemini-3.5-flash-lite",
+    )
+    break_the_row(table)
+
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is False
+
+
+@pytest.mark.asyncio
+async def test_no_cost_poller_owns_an_unmanaged_batch_when_polling_is_off(monkeypatch):
+    import litellm.constants
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    prisma_client, _ = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=True,
+        input_file_id=_GEMINI_BATCH_INPUT,
+        batch_processed=False,
+        deployed_model="gemini-3.5-flash-lite",
+    )
+    monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", False, raising=False)
+
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is False
+
+
 def _completed_batch() -> LiteLLMBatch:
     return LiteLLMBatch(
         id="batch-done",

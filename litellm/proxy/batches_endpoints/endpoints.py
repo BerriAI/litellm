@@ -55,6 +55,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     apply_team_provider_credentials,
     authorize_model_for_key,
     batch_cost_poller_is_active,
+    batch_cost_poller_owns_unmanaged_batch,
     created_batch_endpoint,
     decode_model_from_file_id,
     encode_batch_response_ids,
@@ -732,7 +733,11 @@ async def retrieve_batch(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
 
-        poller_owns_accounting: Final = bool(unified_batch_id) and batch_cost_poller_is_active()
+        poller_owns_accounting: Final = (
+            batch_cost_poller_is_active()
+            if unified_batch_id
+            else await batch_cost_poller_owns_unmanaged_batch(batch_id, prisma_client)
+        )
         if poller_owns_accounting:
             _litellm_metadata_of(data)["batch_ignore_default_logging"] = True
 
