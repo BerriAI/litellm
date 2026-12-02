@@ -8,7 +8,8 @@ use std::sync::Arc;
 use litellm_app::mcp::call::{CallSource, McpCallError, RequestMeta, ToolCallRequest, ToolResume};
 use litellm_app::mcp::catalog::CatalogError;
 use litellm_app::mcp::features::{
-    PeerLease, PeerRegistry, SessionCtx, SessionFeatureError, SessionFlows, SubscribeError,
+    ListenCtx, PeerLease, PeerRegistry, SessionCtx, SessionFeatureError, SessionFlows,
+    SubscribeError,
 };
 use litellm_app::mcp::session::{McpFlowError, McpFlows, ToolReply};
 use litellm_domain::admission::end_user::RequestIdentities;
@@ -168,6 +169,41 @@ fn call_meta(
         progress_token,
         debug,
     })
+}
+
+/// The part of a listen filter the negotiated protocol allows: a class whose capability is not
+/// enabled is dropped, so it can neither be acknowledged nor sent.
+pub fn subscription_filter(
+    protocol: &ProtocolPolicy,
+    requested: &SubscriptionFilter,
+) -> SubscriptionFilter {
+    let mut allowed = requested.clone();
+    if !protocol.enabled(Capability::Tools) {
+        allowed.tools_list_changed = None;
+    }
+    if !protocol.enabled(Capability::Prompts) {
+        allowed.prompts_list_changed = None;
+    }
+    if !protocol.enabled(Capability::Resources) {
+        allowed.resources_list_changed = None;
+        allowed.resource_subscriptions = None;
+    }
+    allowed
+}
+
+/// A listen that names resources needs the resources capability, as `resources/subscribe` does.
+pub fn check_listen(
+    protocol: &ProtocolPolicy,
+    accepted: &SubscriptionFilter,
+) -> Result<(), ErrorData> {
+    let names_resources = accepted
+        .resource_subscriptions
+        .as_ref()
+        .is_some_and(|uris| !uris.is_empty());
+    if names_resources && !protocol.enabled(Capability::Resources) {
+        return Err(method_not_found());
+    }
+    Ok(())
 }
 
 /// What the session features need of this request: the session it belongs to, the authenticated
@@ -430,31 +466,24 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         &self,
         requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
-        // What a caller may hear is decided in `listen`, with the caller in hand.
-        self.sessions.as_ref().map(|_| requested.clone())
+        // What a caller may hear is decided in `listen`, with the caller in hand; here only the
+        // classes the negotiated capabilities enable stay.
+        self.sessions
+            .as_ref()
+            .map(|_| subscription_filter(&self.protocol, requested))
     }
 
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
         let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
         let request = context.request_context();
         let caller = caller(request)?;
-        let digest = caller.principal.digest();
-        let sid = SessionId::new(format!(
-            "listen-{}-{}",
-            digest[..8]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
-            request.id
-        ))
-        .ok_or_else(|| invalid_params("the subscription id is not valid"))?;
+        check_listen(&self.protocol, context.requested())?;
         let uris = context
             .accepted()
             .resource_subscriptions
             .clone()
             .unwrap_or_default();
-        let session = SessionCtx {
-            sid,
+        let session = ListenCtx {
             principal: caller.principal.clone(),
             scope: caller.scope.clone(),
             client_ip: caller.client_ip,

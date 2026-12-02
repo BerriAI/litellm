@@ -1776,7 +1776,21 @@ impl<S: SubscriptionStore, A: ListenAdmission, U: UpstreamListen> SubscriptionMa
     /// The stream of `sid` moved to another instance: this one gives up its permits and listens.
     /// The subscription set stays in the store for the new holder.
     pub fn stream_moved(&self, sid: &SessionId) {
+        self.release(sid);
+    }
+
+    /// Gives the permits of `sid` back at once and tells nobody; the stored set stays.
+    pub fn release(&self, sid: &SessionId) {
         locked(&self.listeners).retain(|(held, _), _| held != sid);
+    }
+
+    /// Removes the stored subscriptions of `sid`, for a session that will not come back.
+    pub async fn forget(&self, sid: &SessionId) {
+        for (server, uri) in self.store.list(sid).await.unwrap_or_default() {
+            if self.store.remove(sid, server, &uri).await.is_err() {
+                tracing::warn!(%server, "mcp_subscription_not_removed");
+            }
+        }
     }
 
     /// This instance now holds the stream of `sid`: it listens upstream again for every stored
@@ -1864,6 +1878,17 @@ impl<K: ListChangedSink> ListChangedRouter<K> {
 
     pub fn register(&self, sid: SessionId, session: Arc<dyn SessionSubscriber>) {
         locked(&self.sessions).insert(sid, session);
+    }
+
+    /// Registers `session` under a key nobody holds; `false` when the key is taken.
+    pub fn try_register(&self, sid: SessionId, session: Arc<dyn SessionSubscriber>) -> bool {
+        match locked(&self.sessions).entry(sid) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(session);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
     }
 
     pub fn unregister(&self, sid: &SessionId) {
@@ -2499,6 +2524,15 @@ pub struct SessionCtx {
     pub peer: Arc<dyn DownstreamPeer>,
 }
 
+/// What a `subscriptions/listen` says of its request: it has no session, and the key of the listen
+/// is made by the server.
+pub struct ListenCtx {
+    pub principal: McpPrincipal,
+    pub scope: RouteScope,
+    pub client_ip: std::net::IpAddr,
+    pub peer: Arc<dyn DownstreamPeer>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionFeatureError {
     #[error(transparent)]
@@ -2538,7 +2572,7 @@ pub trait SessionFlows: Send + Sync + std::fmt::Debug + 'static {
     /// caller reaches refuses the whole listen.
     fn listen<'a>(
         &'a self,
-        session: SessionCtx,
+        session: ListenCtx,
         uris: Vec<String>,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<(), SessionFeatureError>>;
@@ -2705,38 +2739,148 @@ where
 
     fn listen<'a>(
         &'a self,
-        session: SessionCtx,
+        session: ListenCtx,
         uris: Vec<String>,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
         Box::pin(async move {
-            let (sid, session) = self.captured(session);
-            // Every uri maps to a server the caller reaches, or the listen is refused whole.
-            let mut targets = Vec::with_capacity(uris.len());
-            for uri in &uris {
-                let server = self
-                    .server_of(&session, uri)
-                    .await
-                    .ok_or(SessionFeatureError::UnknownResource)?;
-                targets.push((server, uri));
-            }
-            self.changes.register(sid.clone(), session.clone());
-            for (server, uri) in targets {
-                if let Err(error) = self
-                    .listens
-                    .subscribe(&sid, session.clone(), server, uri)
-                    .await
-                {
-                    self.listens.revoke(&sid).await;
-                    self.changes.unregister(&sid);
-                    return Err(error.into());
-                }
-            }
-            cancel.cancelled().await;
-            self.listens.revoke(&sid).await;
-            self.changes.unregister(&sid);
-            Ok(())
+            let captured = Arc::new(CapturedSession {
+                authorizer: Arc::clone(&self.authorizer),
+                captured: session.principal,
+                scope: session.scope,
+                client_ip: session.client_ip,
+                peer: session.peer,
+            });
+            let route_server = self.route_server(&captured);
+            let principal = captured.captured.clone();
+            let scope = captured.scope.clone();
+            ListenService::new(
+                Arc::clone(&self.listens),
+                Arc::clone(&self.changes),
+                Arc::clone(&self.resources),
+            )
+            .run(captured, &principal, &scope, route_server, uris, cancel)
+            .await
         })
+    }
+}
+
+/// The most work a `subscriptions/listen` may ask for is settled before any of it is done: the
+/// number and the length of the uris are capped on what the client sent, then duplicates go.
+pub fn listen_uris(uris: Vec<String>) -> Result<Vec<String>, SubscribeError> {
+    if uris.len() > MAX_SUBSCRIPTIONS {
+        return Err(SubscribeError::TooMany);
+    }
+    if uris.iter().any(|uri| uri.len() > MAX_SUBSCRIPTION_URI) {
+        return Err(SubscribeError::InvalidUri);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    Ok(uris
+        .into_iter()
+        .filter(|uri| seen.insert(uri.clone()))
+        .collect())
+}
+
+/// Gives back what a listen holds when its future ends, however it ends (the stream closed, the
+/// client left, an error, the future dropped): the permits at once, the stored set and the
+/// `list_changed` registration with it. Nothing is sent to the client.
+struct ListenGuard<A, U, K>
+where
+    A: ListenAdmission + 'static,
+    U: UpstreamListen + 'static,
+    K: ListChangedSink + 'static,
+{
+    listens: Arc<SubscriptionManager<MemorySubscriptions, A, U>>,
+    changes: Arc<ListChangedRouter<K>>,
+    sid: SessionId,
+}
+
+impl<A, U, K> Drop for ListenGuard<A, U, K>
+where
+    A: ListenAdmission + 'static,
+    U: UpstreamListen + 'static,
+    K: ListChangedSink + 'static,
+{
+    fn drop(&mut self) {
+        self.listens.release(&self.sid);
+        self.changes.unregister(&self.sid);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let listens = Arc::clone(&self.listens);
+            let sid = self.sid.clone();
+            runtime.spawn(async move { listens.forget(&sid).await });
+        }
+    }
+}
+
+/// One `subscriptions/listen`: the resources are subscribed to under a key the server makes for
+/// this listen alone, so a client's own ids can never make two streams share notifications.
+pub struct ListenService<A, U, K, X> {
+    listens: Arc<SubscriptionManager<MemorySubscriptions, A, U>>,
+    changes: Arc<ListChangedRouter<K>>,
+    resources: Arc<X>,
+}
+
+impl<A, U, K, X> ListenService<A, U, K, X> {
+    pub fn new(
+        listens: Arc<SubscriptionManager<MemorySubscriptions, A, U>>,
+        changes: Arc<ListChangedRouter<K>>,
+        resources: Arc<X>,
+    ) -> ListenService<A, U, K, X> {
+        ListenService {
+            listens,
+            changes,
+            resources,
+        }
+    }
+}
+
+impl<A, U, K, X> ListenService<A, U, K, X>
+where
+    A: ListenAdmission + 'static,
+    U: UpstreamListen + 'static,
+    K: ListChangedSink + 'static,
+    X: ResourceServers,
+{
+    /// Runs until `cancel` ends. `route_server` is the server a server route names. A uri that maps
+    /// to no server the caller reaches refuses the whole listen.
+    pub async fn run(
+        &self,
+        session: Arc<dyn SessionSubscriber>,
+        principal: &McpPrincipal,
+        scope: &RouteScope,
+        route_server: Option<McpServerId>,
+        uris: Vec<String>,
+        cancel: CancellationToken,
+    ) -> Result<(), SessionFeatureError> {
+        let uris = listen_uris(uris)?;
+        let mut targets = Vec::with_capacity(uris.len());
+        for uri in uris {
+            let server = match (route_server, scope) {
+                (Some(server), _) => Some(server),
+                (None, RouteScope::Aggregate | RouteScope::Toolset(_)) => {
+                    self.resources.server_of(principal, scope, &uri).await
+                }
+                (None, RouteScope::Server(_) | RouteScope::Proxy) => None,
+            };
+            targets.push((server.ok_or(SessionFeatureError::UnknownResource)?, uri));
+        }
+        let sid = SessionId::new(format!("listen-{}", ulid::Ulid::new()))
+            .ok_or(SubscribeError::Unavailable)?;
+        if !self.changes.try_register(sid.clone(), Arc::clone(&session)) {
+            return Err(SubscribeError::Unavailable.into());
+        }
+        let _guard = ListenGuard {
+            listens: Arc::clone(&self.listens),
+            changes: Arc::clone(&self.changes),
+            sid: sid.clone(),
+        };
+        for (server, uri) in targets {
+            self.listens
+                .subscribe(&sid, Arc::clone(&session), server, &uri)
+                .await?;
+        }
+        cancel.cancelled().await;
+        Ok(())
     }
 }
 
