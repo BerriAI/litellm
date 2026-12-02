@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     subscript,
 )
-from litellm.llms.a2a.common_utils import extract_text_from_a2a_response, is_a2a_text_part, unwrap_a2a_v1_envelope
+from litellm.llms.a2a.common_utils import is_a2a_text_part, unwrap_a2a_v1_envelope
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
@@ -109,14 +109,24 @@ def _result_text_parts(result: Mapping[str, object]) -> tuple[_TextPart, ...]:
     )
 
 
-def _streamed_event(item: object) -> Mapping[str, object] | None:
+def _texts_by_container(text_parts: tuple[_TextPart, ...]) -> tuple[tuple[str, ...], ...]:
+    paths: Final = tuple(dict.fromkeys(text_part.parts_path for text_part in text_parts))
+    return tuple(tuple(text_part.text for text_part in text_parts if text_part.parts_path == path) for path in paths)
+
+
+def _streamed_result(item: object) -> Mapping[str, object] | None:
     event: Final = loads_json_object(item) if isinstance(item, str) else as_str_mapping(_response_payload(item))
-    return event if event is not None and isinstance(event.get("result"), dict) else None
+    return None if event is None else as_str_mapping(event.get("result"))
+
+
+def _streamed_event_text(item: object) -> str:
+    result: Final = _streamed_result(item)
+    containers: Final = () if result is None else _texts_by_container(_result_text_parts(result))
+    return " ".join("".join(texts) for texts in containers)
 
 
 def _streamed_text(responses_so_far: Sequence[object]) -> str:
-    events: Final = (_streamed_event(item) for item in responses_so_far)
-    return "".join(extract_text_from_a2a_response(event) for event in events if event is not None)
+    return "".join(_streamed_event_text(item) for item in responses_so_far)
 
 
 class A2AGuardrailHandler(BaseTranslation):
@@ -259,7 +269,8 @@ class A2AGuardrailHandler(BaseTranslation):
             if user_metadata:
                 request_data["litellm_metadata"] = user_metadata
 
-        inputs: Final = GenericGuardrailAPIInputs(texts=[text_part.text for text_part in text_parts])
+        split_texts: Final = tuple("".join(texts) for texts in _texts_by_container(text_parts) if len(texts) > 1)
+        inputs: Final = GenericGuardrailAPIInputs(texts=[*(text_part.text for text_part in text_parts), *split_texts])
 
         guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
             inputs=inputs,
@@ -271,7 +282,7 @@ class A2AGuardrailHandler(BaseTranslation):
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
 
         # Step 3: Apply guardrailed text back to original response
-        if guardrailed_texts and len(guardrailed_texts) == len(text_parts):
+        if guardrailed_texts and len(guardrailed_texts) == len(text_parts) + len(split_texts):
             for text_part, guardrailed_text in zip(text_parts, guardrailed_texts):
                 self._apply_text_to_path(
                     result=result,

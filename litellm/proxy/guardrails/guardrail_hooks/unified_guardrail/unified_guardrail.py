@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_pr
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.tool_descriptions import scanned_request_tools
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
@@ -239,7 +240,7 @@ def _a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) -
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {
-            "code": -32603,
+            "code": -32000,
             "message": detail.get("error", detail.get("message", str(exc.detail))),
             "data": {k: v for k, v in detail.items() if k not in ("error", "message")},
         },
@@ -540,6 +541,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         endpoint_translation: _EndpointTranslation | None = None,
         stream_started: bool = False,
         responses_yielded: Sequence[object] | None = None,
+        guardrail_to_apply: CustomGuardrail | None = None,
     ) -> AsyncGenerator[object, None]:
         """Surface a mid-stream HTTPException (a guardrail block with the default
         exception-on-block config, or a failed scan).
@@ -553,6 +555,8 @@ class UnifiedLLMGuardrails(CustomLogger):
         can report it with a real HTTP status.
         """
         if call_type is not None and CallTypes(call_type) in A2A_CALL_TYPES:
+            if guardrail_to_apply is not None:
+                enrich_http_exception_with_guardrail_context(exc, guardrail_to_apply)
             yield _a2a_jsonrpc_error_chunk(exc, _get_a2a_request_id(responses_so_far, request_data))
             return
         if stream_started and endpoint_translation is not None:
@@ -1191,6 +1195,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         request_data: dict,
         guardrail_to_apply: CustomGuardrail | None = None,
         buffer_until_moderated_default: bool = False,
+        moderate_each_chunk_default: bool = False,
     ) -> AsyncGenerator[object, None]:
         """
         Passes the entire stream to the guardrail
@@ -1216,7 +1221,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         def _streaming_setting(name: str, default: object) -> object:
             return self.resolve_streaming_flag(guardrail_to_apply, name, default)
 
-        sampling_rate: Final = _streaming_setting("streaming_sampling_rate", 5)
+        sampling_rate: Final = _streaming_setting("streaming_sampling_rate", 1 if moderate_each_chunk_default else 5)
         # Only apply the guardrail at end of stream (not per chunk).
         end_of_stream_only: object = _streaming_setting("streaming_end_of_stream_only", False)
         # "block_only" (default) drops guardrail text rewrites on the streaming
@@ -1233,7 +1238,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         buffer_until_moderated: object = _streaming_setting(
             "streaming_buffer_until_moderated", buffer_until_moderated_default
         )
-        release_on_scan: Final = _streaming_setting("streaming_buffer_release_on_scan", False)
+        release_on_scan: Final = _streaming_setting("streaming_buffer_release_on_scan", moderate_each_chunk_default)
         # On a stream released before its end-of-stream verdict, hold everything from the first tool call
         # the client would run, so a blocked tool call never reaches the client. Text before it stays live.
         # A stream buffered until moderated already waits for a scan.
@@ -1507,6 +1512,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                             endpoint_translation=endpoint_translation,
                             stream_started=chunks_yielded,
                             responses_yielded=responses_yielded,
+                            guardrail_to_apply=guardrail_to_apply,
                         ):
                             yield error_item
                         return
@@ -1633,6 +1639,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         endpoint_translation=endpoint_translation,
                         stream_started=bool(responses_yielded),
                         responses_yielded=responses_yielded,
+                        guardrail_to_apply=guardrail_to_apply,
                     ):
                         yield error_item
         except (GeneratorExit, asyncio.CancelledError):

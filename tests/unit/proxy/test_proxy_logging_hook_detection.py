@@ -359,10 +359,19 @@ def _a2a_v1_stream_event(text: str) -> dict:
     }
 
 
-async def _served_a2a_stream(monkeypatch, events: list) -> list:
+class _ZebraBlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        if any("zebra" in text for text in inputs.get("texts", [])):
+            raise HTTPException(status_code=400, detail={"error": "zebra detected"})
+        return inputs
+
+
+async def _served_a2a_stream(
+    monkeypatch, events: list, route: str = "/a2a/agent-1", guardrail: CustomGuardrail | None = None
+) -> list:
     from litellm.caching.caching import DualCache
 
-    monkeypatch.setattr(litellm, "callbacks", [_content_filter_guardrail("BLOCK")])
+    monkeypatch.setattr(litellm, "callbacks", [guardrail or _content_filter_guardrail("BLOCK")])
 
     async def agent_stream():
         for event in events:
@@ -372,7 +381,7 @@ async def _served_a2a_stream(monkeypatch, events: list) -> list:
         chunk
         async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
             response=agent_stream(),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/a2a/agent-1"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route=route),
             request_data={"jsonrpc": "2.0", "id": "req-9", "method": "message/stream", "params": {}, "metadata": {}},
         )
     ]
@@ -382,19 +391,80 @@ async def _served_a2a_stream(monkeypatch, events: list) -> list:
 @pytest.mark.parametrize(
     "event", [_a2a_v03_sdk_stream_event, _a2a_v1_stream_event], ids=["v0.3-sdk-model", "v1.0-dict"]
 )
-async def test_post_call_stream_guardrail_blocks_a2a_stream(monkeypatch, event):
-    served = await _served_a2a_stream(monkeypatch, [event("the "), event("zebra runs")])
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/a2a/agent-1",
+        "/a2a/agent-1/message/send",
+        "/a2a/agent-1/message/stream",
+        "/v1/a2a/agent-1/message/send",
+        "/v1/a2a/agent-1/message/stream",
+    ],
+)
+async def test_post_call_stream_guardrail_blocks_a2a_stream(monkeypatch, event, route):
+    served = await _served_a2a_stream(monkeypatch, [event("the "), event("zebra runs")], route=route)
 
     assert served == [
+        event("the "),
         {
             "jsonrpc": "2.0",
             "id": "req-9",
             "error": {
-                "code": -32603,
+                "code": -32000,
                 "message": "Content blocked: keyword 'zebra' detected",
-                "data": {"description": None, "keyword": "zebra"},
+                "data": {
+                    "description": None,
+                    "keyword": "zebra",
+                    "guardrail_name": "output-filter",
+                    "guardrail_mode": "post_call",
+                },
             },
-        }
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a2a_stream_guardrail_without_its_own_stream_hook_blocks_before_the_word_reaches_the_client(
+    monkeypatch,
+):
+    events = [_a2a_v1_stream_event(text) for text in ("the ", "zebra ", "runs ", "far ", "away ", "now")]
+
+    served = await _served_a2a_stream(
+        monkeypatch,
+        events,
+        guardrail=_ZebraBlockingGuardrail(guardrail_name="zebra-code", event_hook="post_call", default_on=True),
+    )
+
+    assert served[:-1] == events[:1]
+    assert served[-1]["error"]["data"]["guardrail_name"] == "zebra-code"
+
+
+@pytest.mark.asyncio
+async def test_a2a_stream_events_reach_the_client_while_the_agent_is_still_streaming(monkeypatch):
+    from litellm.caching.caching import DualCache
+
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter_guardrail("BLOCK")])
+    timeline = []
+
+    async def agent_stream():
+        for index, text in enumerate(("hello ", "big ", "world")):
+            timeline.append(("agent sent", index))
+            yield _a2a_v1_stream_event(text)
+
+    async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+        response=agent_stream(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/a2a/agent-1"),
+        request_data={"jsonrpc": "2.0", "id": "req-9", "method": "message/stream", "params": {}, "metadata": {}},
+    ):
+        timeline.append(("client got", chunk["result"]["artifactUpdate"]["artifact"]["parts"][0]["text"]))
+
+    assert timeline == [
+        ("agent sent", 0),
+        ("client got", "hello "),
+        ("agent sent", 1),
+        ("client got", "big "),
+        ("agent sent", 2),
+        ("client got", "world"),
     ]
 
 
