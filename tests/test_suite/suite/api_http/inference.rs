@@ -1229,3 +1229,119 @@ async fn the_api_version_query_and_the_beta_header_reach_the_provider_call() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn completions_are_served_on_every_path_and_the_alias_path_names_the_model() {
+    bounded(async {
+        let mut site = Site::open("http_completions_paths", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let key = site.key();
+        let paths = [
+            "/v1/completions",
+            "/engines/alpha/completions",
+            "/openai/deployments/alpha/completions",
+        ];
+        for path in paths {
+            let anonymous = post_json(path, None, &json!({"model": "alpha", "prompt": "hi"}));
+            let (status, _, body) = send(&site.app, anonymous).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(json_of(&body)["error"]["code"], "unauthenticated", "{path}");
+        }
+        assert_eq!(site.rig.stub.calls.load(Ordering::SeqCst), 0);
+
+        for path in paths {
+            let body = json!({"model": "alpha", "prompt": "hi", "max_tokens": 5});
+            let (status, _, answer) = send(&site.app, post_json(path, Some(key), &body)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+            assert!(json_of(&answer)["choices"].is_array(), "{path}");
+        }
+        let absent = post_json(
+            "/engines/alpha/completions",
+            Some(key),
+            &json!({"prompt": "hi", "max_tokens": 5}),
+        );
+        assert_eq!(send(&site.app, absent).await.0, StatusCode::OK);
+        assert_eq!(site.rig.stub.calls.load(Ordering::SeqCst), 4);
+
+        for path in &paths[1..] {
+            let conflict = post_json(
+                path,
+                Some(key),
+                &json!({"model": "beta", "prompt": "hi", "max_tokens": 5}),
+            );
+            let (status, _, body) = send(&site.app, conflict).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(json_of(&body)["error"]["code"], "invalid_request", "{path}");
+        }
+        assert_eq!(
+            site.rig.stub.calls.load(Ordering::SeqCst),
+            4,
+            "a model that disagrees with the path never reaches the upstream"
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn messages_route_answers_in_the_anthropic_shape_and_refuses_in_it() {
+    bounded(async {
+        let mut site = Site::open("http_messages_route", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let key = site.key();
+        let body = json!({
+            "model": "alpha",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let (status, _, answer) = send(&site.app, post_json("/v1/messages", None, &body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json_of(&answer)["error"]["type"], "authentication_error");
+        assert_eq!(site.rig.stub.calls.load(Ordering::SeqCst), 0);
+
+        let (status, headers, answer) =
+            send(&site.app, post_json("/v1/messages", Some(key), &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        assert!(header_of(&headers, "x-request-id").starts_with("req_"));
+        let message = json_of(&answer);
+        assert_eq!(message["type"], "message");
+        assert_eq!(message["role"], "assistant");
+        assert!(message["content"].is_array());
+        assert!(message["usage"]["output_tokens"].is_number());
+        assert_eq!(site.rig.stub.calls.load(Ordering::SeqCst), 1);
+
+        let unknown = json!({"model": "nobody", "max_tokens": 8, "messages": body["messages"]});
+        let (status, _, answer) =
+            send(&site.app, post_json("/v1/messages", Some(key), &unknown)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let refusal = json_of(&answer);
+        assert_eq!(refusal["type"], "error");
+        assert_eq!(refusal["error"]["type"], "not_found_error");
+
+        let invalid = json!({"model": "alpha", "messages": []});
+        let (status, _, answer) =
+            send(&site.app, post_json("/v1/messages", Some(key), &invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(&answer)["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            site.rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "a refused call never reaches the upstream"
+        );
+        site.close().await;
+    })
+    .await;
+}

@@ -1,0 +1,20 @@
+# Legacy search tool and agent management routes (appendix A.2 g07 and g15) and where they went:
+# the gateway's own registries are administered through the management API (design section 8.11
+# resource table, `search-tools` and `agents`).
+rows = [
+  ["POST", "/search_tools", "route", "POST /admin/v1/search-tools"],
+  ["GET", "/search_tools/list", "route", "GET /admin/v1/search-tools"],
+  ["POST", "/search_tools/test_connection", "route", "POST /admin/v1/search-tools/{id}/test-connection"],
+  ["GET", "/search_tools/ui/available_providers", "route", "GET /admin/v1/search-tools/providers"],
+  ["DELETE", "/search_tools/{search_tool_id}", "route", "DELETE /admin/v1/search-tools/{id}"],
+  ["GET", "/search_tools/{search_tool_id}", "route", "GET /admin/v1/search-tools/{id}"],
+  ["PUT", "/search_tools/{search_tool_id}", "route", "PUT /admin/v1/search-tools/{id}"],
+  ["POST", "/v1/a2a/discover", "route", "POST /admin/v1/agents/discover"],
+  ["POST", "/v1/agents", "route", "POST /admin/v1/agents"],
+  ["DELETE", "/v1/agents/{agent_id}", "route", "DELETE /admin/v1/agents/{id}"],
+  ["GET", "/v1/agents/{agent_id}", "route", "GET /admin/v1/agents/{id}"],
+  ["PATCH", "/v1/agents/{agent_id}", "route", "PUT /admin/v1/agents/{id}"],
+  ["PUT", "/v1/agents/{agent_id}", "route", "PUT /admin/v1/agents/{id}"],
+  ["POST", "/v1/agents/{agent_id}/kill_switch", "route", "POST /admin/v1/agents/{id}/kill-switch"],
+  ["POST", "/v1/agents/{agent_id}/make_public", "route", "POST /admin/v1/agents/{id}/make-public"],
+]

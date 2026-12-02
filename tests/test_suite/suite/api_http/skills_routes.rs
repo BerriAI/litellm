@@ -428,6 +428,12 @@ async fn the_public_index_lists_what_is_published_and_serves_only_listed_archive
         let listed = json_of(&body);
         assert_eq!(listed["skills"].as_array().unwrap().len(), 1);
         assert_eq!(listed["skills"][0]["archive"], zip);
+        let alias = format!("/.well-known/agent-skills/index.json?org={org}");
+        let (status, headers, again) =
+            send(&public, request("GET", &alias, None, Body::empty())).await;
+        assert_eq!(status, StatusCode::OK, "the second discovery path");
+        assert_eq!(headers[header::CACHE_CONTROL], "max-age=3600");
+        assert_eq!(json_of(&again), listed, "both paths list the same index");
         let (_, _, global) = send(
             &public,
             request("GET", "/.well-known/skills/index.json", None, Body::empty()),
