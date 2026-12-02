@@ -954,10 +954,14 @@ def _with_stored_compaction_as_summary(message: SessionMessage) -> tuple[Session
     return (summary_message, answer) if answer.content or answer.tool_calls else (summary_message,)
 
 
-def _call_ids_a_tool_output_can_answer(latest: frozenset[str], message: object) -> frozenset[str]:
+def _call_ids_a_tool_output_can_answer(
+    latest: frozenset[str], previous_and_message: tuple[object, object]
+) -> frozenset[str]:
+    previous, message = previous_and_message
     if _message_field(message, "role") != "assistant":
         return latest
-    return frozenset(filter(None, (_str_field(call, "id") for call in _assistant_tool_calls(message))))
+    call_ids: Final = frozenset(filter(None, (_str_field(call, "id") for call in _assistant_tool_calls(message))))
+    return latest | call_ids if _message_field(previous, "role") == "assistant" else call_ids
 
 
 def _answers_no_call(message: object, answerable_call_ids: frozenset[str]) -> bool:
@@ -968,8 +972,11 @@ def with_unpaired_tool_outputs_as_user_turns(
     messages: Sequence[_MessageT],
 ) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
     """A tool output that answers no call of the assistant turn before it reaches the model as a user turn
-    carrying its content, since dropping it can end the conversation on an assistant turn."""
-    answerable: Final = tuple(accumulate(messages, _call_ids_a_tool_output_can_answer, initial=frozenset[str]()))
+    carrying its content, since dropping it can end the conversation on an assistant turn. Back-to-back
+    assistant messages count as one turn, because a replayed reasoning item lands between a call and its output."""
+    answerable: Final = tuple(
+        accumulate(zip((None, *messages), messages), _call_ids_a_tool_output_can_answer, initial=frozenset[str]())
+    )
     return tuple(
         _tool_output_as_user_turn(message) if _answers_no_call(message, answerable[index]) else message
         for index, message in enumerate(messages)

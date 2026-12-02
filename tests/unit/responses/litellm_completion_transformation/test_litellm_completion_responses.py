@@ -9389,3 +9389,57 @@ def test_an_unpaired_tool_output_with_a_tool_reference_passes_the_user_message_c
 
     validate_chat_completion_user_messages(chat_request["messages"])
     assert _roles_and_texts(chat_request["messages"])[-1] == ("user", "Loaded tools:[tool reference: get_weather]")
+
+
+def _shell_call(call_id: str) -> dict[str, object]:
+    return {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": '{"command":"ls"}'}
+
+
+def _shell_output(call_id: str) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": call_id, "output": f"output of {call_id}"}
+
+
+def _reasoning(item_id: str) -> dict[str, object]:
+    return {"type": "reasoning", "id": item_id, "summary": [{"type": "summary_text", "text": "thinking"}]}
+
+
+_LIST_FILES: Final = {"type": "message", "role": "user", "content": "list the files"}
+
+
+@pytest.mark.parametrize(
+    ("input_items", "expected"),
+    (
+        pytest.param(
+            [_LIST_FILES, _reasoning("rs_1"), _shell_call("a"), _reasoning("rs_2"), _shell_call("b")]
+            + [_shell_output("a"), _shell_output("b")],
+            [("tool", "a"), ("tool", "b")],
+            id="reasoning_between_two_calls",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _reasoning("rs_1"), _shell_output("a")],
+            [("tool", "a")],
+            id="reasoning_between_a_call_and_its_output",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_output("a"), *_WATCH_TURN[1:], _shell_output("a")],
+            [("tool", "a"), ("user", None)],
+            id="a_second_output_for_a_call_answered_before_a_plain_reply",
+        ),
+    ),
+)
+def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
+    input_items: list[dict[str, object]], expected: list[tuple[str, str | None]]
+) -> None:
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=cast(ResponseInputParam, input_items),
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    outputs: Final = [
+        (message_field(message, "role"), message_field(message, "tool_call_id"))
+        for message in chat_request["messages"]
+        if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
+    ]
+    assert outputs == expected
