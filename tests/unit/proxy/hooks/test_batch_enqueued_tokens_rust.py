@@ -7,7 +7,8 @@ response-shape helpers the v3 limiter's post-call hooks rely on.
 """
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from types import MappingProxyType
 from typing import Final
 
@@ -262,11 +263,13 @@ def _project_batch_auth(cap: int, **limits: object) -> UserAPIKeyAuth:
     )
 
 
-async def _submit_batch(handler: PROXY_MaxParallelRequestsHandler_v3, auth: UserAPIKeyAuth) -> object:
+async def _submit_batch(
+    handler: PROXY_MaxParallelRequestsHandler_v3, auth: UserAPIKeyAuth, model: str = "gpt-4o"
+) -> object:
     return await handler.async_pre_call_hook(
         auth,
         DualCache(),
-        {"model": "gpt-4o", "input_file_id": "file-abc", "endpoint": "/v1/chat/completions"},
+        {"model": model, "input_file_id": "file-abc", "endpoint": "/v1/chat/completions"},
         "acreate_batch",
     )
 
@@ -293,7 +296,13 @@ def _native_handler() -> PROXY_MaxParallelRequestsHandler_v3:
     )
 
 
-def _pooled_native_handler(pools: Mapping[str, int]) -> PROXY_MaxParallelRequestsHandler_v3:
+def _no_wildcard_route(_: str) -> None:
+    return None
+
+
+def _pooled_native_handler(
+    pools: Mapping[str, int], wildcard_route: Callable[[str], str | None] = _no_wildcard_route
+) -> PROXY_MaxParallelRequestsHandler_v3:
     from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
 
     handler: Final = _native_handler()
@@ -302,6 +311,7 @@ def _pooled_native_handler(pools: Mapping[str, int]) -> PROXY_MaxParallelRequest
         parallel_request_limiter=handler,
         time_provider=handler.time_provider,
         model_batch_enqueued_token_pools=lambda: pools,
+        wildcard_route=wildcard_route,
     )
     return handler
 
@@ -406,6 +416,30 @@ async def test_teams_share_a_models_pool_so_a_second_teams_batch_waits_for_the_f
     await handler.batch_enqueued_token_store.refund(first)
     await _submit_batch(handler, _team_batch_auth("team-b"))
     assert await _pool_enqueued(handler) == 600
+
+
+@pytest.mark.asyncio
+async def test_models_only_a_wildcard_route_serves_share_that_routes_pool(monkeypatch: pytest.MonkeyPatch):
+    from starlette.exceptions import HTTPException
+
+    from litellm import Router
+    from litellm.proxy.hooks.batch_rate_limiter import wildcard_route_of
+
+    router: Final = Router(
+        model_list=[{"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "sk-wildcard"}}]
+    )
+    _counted_batch(monkeypatch, row_model="openai/gpt-5.5")
+    handler: Final = _pooled_native_handler(
+        MappingProxyType({"openai/*": 1000}), wildcard_route=partial(wildcard_route_of, router)
+    )
+
+    await _submit_batch(handler, _team_batch_auth("team-a"), model="openai/gpt-5.5")
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(handler, _team_batch_auth("team-b"), model="openai/gpt-5.4-nano")
+
+    assert exc.value.status_code == 429
+    assert "Batch requires 600 tokens but only 400 enqueued tokens remaining out of 1000" in str(exc.value.detail)
+    assert await _enqueued_on(handler, BatchEnqueuedTokenScope(key="model", value="openai/*", limit=1)) == 600
 
 
 @pytest.mark.asyncio

@@ -19,6 +19,7 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
 )
 from litellm.proxy.hooks.batch_rate_limiter import (
     batch_model_group_via_proxy_router,
+    batch_pool_group_via_proxy_router,
     model_batch_enqueued_token_pools_via_proxy_router,
 )
 
@@ -71,6 +72,7 @@ async def reject_batch_allocations_over_pools(
     db: RawQueryDatabase,
     pools: Mapping[str, int],
     model_group_of: Callable[[str], str],
+    pool_group_of: Callable[[str], str],
 ) -> None:
     """Answer 400 for a changed allocation map that is malformed, or that overcommits a pool with every other owner's.
 
@@ -91,7 +93,7 @@ async def reject_batch_allocations_over_pools(
     requested: Final = parse_model_batch_enqueued_token_limits(requested_raw)
     stored: Final = stored_model_batch_enqueued_token_limits(stored_metadata)
     overcommits: Final = batch_enqueued_token_overcommits(
-        requested, stored, await _other_allocations(db, owner, owner_id), pools, model_group_of
+        requested, stored, await _other_allocations(db, owner, owner_id), pools, model_group_of, pool_group_of
     )
     if not overcommits:
         return
@@ -122,4 +124,5 @@ async def reject_batch_allocations_over_proxy_pools(
         db,
         pools=model_batch_enqueued_token_pools_via_proxy_router(),
         model_group_of=batch_model_group_via_proxy_router,
+        pool_group_of=batch_pool_group_via_proxy_router,
     )

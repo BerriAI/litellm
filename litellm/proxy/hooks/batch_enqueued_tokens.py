@@ -430,12 +430,14 @@ def plan_batch_enqueued_tokens(
     routing_model: str | None,
     batch_tokens: int,
     model_group_of: Callable[[str], str],
+    pool_group_of: Callable[[str], str],
 ) -> BatchEnqueuedTokenPlan:
     """The scopes a batch reserves, and which per-minute counters they stand in for.
 
     A key or team limit, or a team allocation on every model the batch runs, replaces every per-minute
     counter. A project allocation on every model replaces the per-minute ones but keeps the daily ones,
-    and a model group's pool replaces nothing, since it is shared by every caller of the group.
+    and a model group's pool replaces nothing, since it is shared by every caller of the group. A model
+    only a wildcard route serves draws from that route's pool.
     """
     team_limits: Final = _read_team_model_limits(user_api_key_dict)
     models: Final = () if routing_model is None else (routing_model, *row_tokens_by_model)
@@ -468,7 +470,7 @@ def plan_batch_enqueued_tokens(
                 row_tokens_by_model=row_tokens_by_model,
                 routing_model=routing_model,
                 batch_tokens=batch_tokens,
-                model_group_of=model_group_of,
+                model_group_of=pool_group_of,
             ),
         ),
         lifts_all=lifts_all,
@@ -478,34 +480,44 @@ def plan_batch_enqueued_tokens(
     )
 
 
+def _allocation_by_pool(
+    limits: Mapping[str, int], model_group_of: Callable[[str], str], pool_group_of: Callable[[str], str]
+) -> Mapping[str, int]:
+    pooled: Final = tuple(
+        (pool_group_of(group), limit) for group, limit in _tightest_limit_by_group(limits, model_group_of).items()
+    )
+    return MappingProxyType({pool: sum(limit for p, limit in pooled if p == pool) for pool, _ in pooled})
+
+
 def batch_enqueued_token_overcommits(
     requested: Mapping[str, int],
     stored: Mapping[str, int],
     others: Iterable[Mapping[str, int]],
     pools: Mapping[str, int],
     model_group_of: Callable[[str], str],
+    pool_group_of: Callable[[str], str],
 ) -> tuple[BatchEnqueuedTokenOvercommit, ...]:
-    """The pooled model groups whose allocations would sum past the pool once this request is saved.
+    """The pools whose allocations would sum past them once this request is saved.
 
-    Only groups the request adds or raises are checked, so an allocation that is already over its pool
-    can always be lowered or removed.
+    An owner's allocations on every model group drawing from one pool add up, and only pools the request
+    adds to or raises are checked, so an allocation that is already over its pool can always be lowered or removed.
     """
-    requested_by_group: Final = _tightest_limit_by_group(requested, model_group_of)
-    stored_by_group: Final = _tightest_limit_by_group(stored, model_group_of)
-    pools_by_group: Final = _tightest_limit_by_group(pools, model_group_of)
-    others_by_group: Final = tuple(_tightest_limit_by_group(other, model_group_of) for other in others)
+    requested_by_pool: Final = _allocation_by_pool(requested, model_group_of, pool_group_of)
+    stored_by_pool: Final = _allocation_by_pool(stored, model_group_of, pool_group_of)
+    pools_by_group: Final = _tightest_limit_by_group(pools, pool_group_of)
+    others_by_pool: Final = tuple(_allocation_by_pool(other, model_group_of, pool_group_of) for other in others)
     raised: Final = sorted(
-        group
-        for group, allocation in requested_by_group.items()
-        if group in pools_by_group and allocation > stored_by_group.get(group, 0)
+        pool
+        for pool, allocation in requested_by_pool.items()
+        if pool in pools_by_group and allocation > stored_by_pool.get(pool, 0)
     )
     allocated: Final = (
-        (group, requested_by_group[group] + sum(other.get(group, 0) for other in others_by_group)) for group in raised
+        (pool, requested_by_pool[pool] + sum(other.get(pool, 0) for other in others_by_pool)) for pool in raised
     )
     return tuple(
-        BatchEnqueuedTokenOvercommit(group=group, allocated=total, pool=pools_by_group[group])
-        for group, total in allocated
-        if total > pools_by_group[group]
+        BatchEnqueuedTokenOvercommit(group=pool, allocated=total, pool=pools_by_group[pool])
+        for pool, total in allocated
+        if total > pools_by_group[pool]
     )
 
 

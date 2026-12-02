@@ -299,6 +299,14 @@ def test_an_unparseable_pool_is_ignored_with_a_warning(caplog):
     assert any("lots" in record.getMessage() for record in caplog.records)
 
 
+def _gpt_latest_alias(name: str) -> str:
+    return "gpt-5.5" if name == "gpt-latest" else name
+
+
+def _openai_wildcard(name: str) -> str:
+    return "openai/*" if name.startswith("openai/") else name
+
+
 def test_teams_share_one_pool_scope_while_each_team_allocation_is_its_own():
     limits: Final = BatchEnqueuedTokenLimits((), MappingProxyType({"gpt-5.5": 2000}))
 
@@ -309,7 +317,8 @@ def test_teams_share_one_pool_scope_while_each_team_allocation_is_its_own():
             row_tokens_by_model={"gpt-latest": 30},
             routing_model="gpt-5.5",
             batch_tokens=30,
-            model_group_of=lambda name: "gpt-5.5" if name == "gpt-latest" else name,
+            model_group_of=_gpt_latest_alias,
+            pool_group_of=_gpt_latest_alias,
         ).scopes
 
     pool: Final = BatchEnqueuedTokenScope(key="model", value="gpt-5.5", limit=2000, tokens=30)
@@ -333,6 +342,7 @@ def test_only_a_team_allocation_on_every_model_lifts_the_per_minute_counters(tea
         routing_model="gpt-5.5",
         batch_tokens=30,
         model_group_of=str,
+        pool_group_of=str,
     )
     assert plan.lifts_all is lifts_all
     assert plan.project_covers_batch is False
@@ -346,10 +356,27 @@ def test_a_model_pool_alone_never_lifts_the_per_minute_counters():
         routing_model="gpt-5.5",
         batch_tokens=30,
         model_group_of=str,
+        pool_group_of=str,
     )
     assert plan.scopes == (BatchEnqueuedTokenScope(key="model", value="gpt-5.5", limit=2000, tokens=30),)
     assert plan.lifts_all is False
     assert plan.project_covers_batch is False
+
+
+def test_models_only_a_wildcard_route_serves_share_that_routes_pool_but_keep_their_own_team_allocations():
+    plan: Final = plan_batch_enqueued_tokens(
+        _team_user("team-1", {"openai/gpt-5.5": 500}),
+        BatchEnqueuedTokenLimits((), MappingProxyType({"openai/*": 2000})),
+        row_tokens_by_model={"openai/gpt-5.5": 30, "openai/gpt-5.4-nano": 20},
+        routing_model="openai/gpt-5.5",
+        batch_tokens=50,
+        model_group_of=str,
+        pool_group_of=_openai_wildcard,
+    )
+    assert plan.scopes == (
+        BatchEnqueuedTokenScope(key="team_model", value="team-1:openai/gpt-5.5", limit=500, tokens=50),
+        BatchEnqueuedTokenScope(key="model", value="openai/*", limit=2000, tokens=50),
+    )
 
 
 _POOLS: Final = MappingProxyType({"gpt-5.5": 2000})
@@ -392,7 +419,39 @@ _ALIASES: Final = MappingProxyType({"gpt-latest": "gpt-5.5"})
 def test_allocations_may_not_be_added_or_raised_past_their_models_pool(requested, stored, others, expected):
     assert (
         batch_enqueued_token_overcommits(
-            requested, stored, others, _POOLS, model_group_of=lambda name: _ALIASES.get(name, name)
+            requested,
+            stored,
+            others,
+            _POOLS,
+            model_group_of=lambda name: _ALIASES.get(name, name),
+            pool_group_of=lambda name: _ALIASES.get(name, name),
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("requested", "others", "expected"),
+    [
+        (
+            {"openai/gpt-5.5": 600, "openai/gpt-5.4-nano": 300},
+            ({"openai/gpt-5.5": 200},),
+            (BatchEnqueuedTokenOvercommit("openai/*", 1100, 1000),),
+        ),
+        ({"openai/gpt-5.5": 600, "openai/gpt-5.4-nano": 500}, (), (BatchEnqueuedTokenOvercommit("openai/*", 1100, 1000),)),
+        ({"openai/gpt-5.5": 600, "openai/gpt-5.4-nano": 300}, ({"openai/gpt-5.4-nano": 100},), ()),
+    ],
+    ids=["across owners", "within one owner", "filling the pool exactly"],
+)
+def test_allocations_on_every_model_a_wildcard_route_serves_add_up_against_its_pool(requested, others, expected):
+    assert (
+        batch_enqueued_token_overcommits(
+            requested,
+            {},
+            others,
+            MappingProxyType({"openai/*": 1000}),
+            model_group_of=str,
+            pool_group_of=_openai_wildcard,
         )
         == expected
     )
