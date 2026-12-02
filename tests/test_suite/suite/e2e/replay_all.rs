@@ -204,7 +204,7 @@ pub(crate) const BRIDGES_DIR: &str = "bridges";
 /// The family whose client path a sample is sent to: the family directory itself, or for a
 /// bridge sample the family of the bridge's source protocol. A bridge whose source protocol has
 /// no family here (generateContent, interactions, a2a) keeps its name, which has no client path,
-/// so its samples fail by name instead of being skipped.
+/// so the case that owns them records a skip naming the reason (generateContent carries the model in the path and an a2a call is JSON-RPC to an agent card; the driver speaks neither).
 pub(crate) fn client_family(provider: &str, directory: &str) -> String {
     if provider != BRIDGES_DIR {
         return directory.to_owned();
@@ -214,6 +214,7 @@ pub(crate) fn client_family(provider: &str, directory: &str) -> String {
         "b3" | "b4" => "msg",
         "b5" | "b6" => "resp",
         "b7a" | "b7b" | "b7c" => "tc",
+        "b9a" | "b9b" | "b9c" => "interactions",
         other => other,
     }
     .to_owned()
@@ -226,6 +227,7 @@ fn client_path(family: &str) -> Option<&'static str> {
         "resp" => "/v1/responses",
         "tc" => "/v1/completions",
         "emb" => "/v1/embeddings",
+        "interactions" => "/v1beta/interactions",
         _ => return None,
     })
 }
@@ -749,7 +751,8 @@ pub(crate) async fn replay_scenario(
         &group,
         &targets,
         scenario,
-    ).await
+    )
+    .await
 }
 
 async fn run_over(root: &Path) -> Result<Vec<SampleResult>, String> {
