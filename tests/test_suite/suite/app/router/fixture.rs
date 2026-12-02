@@ -364,6 +364,7 @@ pub(crate) struct World {
     pub(crate) kek: Option<KekState>,
     pub(crate) mcp_global: McpConfig,
     pub(crate) mcp_org: McpConfig,
+    pub(crate) org_tags: Vec<litellm_ports::config::TagRow>,
 }
 
 impl World {
@@ -392,6 +393,7 @@ impl World {
             kek: None,
             mcp_global: McpConfig::default(),
             mcp_org: McpConfig::default(),
+            org_tags: Vec::new(),
         }
     }
 
@@ -624,7 +626,7 @@ impl World {
             deployments: self.org_deployments.clone(),
             credentials: self.org_credentials.clone(),
             projects: Vec::new(),
-            tags: Vec::new(),
+            tags: self.org_tags.clone(),
             grants: self.grants.clone(),
             mcp: self.mcp_org.clone(),
             guardrails: Default::default(),
@@ -725,6 +727,7 @@ pub(crate) struct Ask {
     pub(crate) estimated_tokens: u64,
     pub(crate) budget: RequestBudget,
     pub(crate) tags: Vec<String>,
+    pub(crate) user_agent: Option<String>,
     pub(crate) region: Option<String>,
     pub(crate) excluded: BTreeSet<DeploymentId>,
     pub(crate) resources: litellm_app::resources::ResourceRefSet,
@@ -746,6 +749,7 @@ pub(crate) fn ask(group: ModelGroupId) -> Ask {
             deadline_ms: u64::MAX,
         },
         tags: Vec::new(),
+        user_agent: None,
         region: None,
         excluded: BTreeSet::new(),
         resources: litellm_app::resources::ResourceRefSet::default(),
@@ -769,6 +773,7 @@ impl Fx {
                 estimated_tokens: ask.estimated_tokens,
                 budget: ask.budget,
                 tags: ask.tags.clone(),
+                user_agent: ask.user_agent.clone(),
                 region: ask.region.clone(),
                 excluded: &ask.excluded,
                 resources: &ask.resources,

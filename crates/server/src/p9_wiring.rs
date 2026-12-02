@@ -9,7 +9,7 @@ use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
     agent_identity, agents, claude_code_plugins, compliance as admin_compliance, mcp_settings,
-    memories, policies, prompts, router_profiles, sandbox, search_tools, skills,
+    memories, policies, prompts, provider_budgets, router_profiles, sandbox, search_tools, skills,
     subscription_accounts, vector_stores, workflows as admin_workflows,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
@@ -80,6 +80,8 @@ use litellm_infra_postgres::settings::PgSettingsRepo;
 use litellm_infra_postgres::skills::PgSkillRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
+use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
+use litellm_app::admin::provider_budgets::ProviderBudgetService;
 use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_redis::RedisLimiter;
 use litellm_infra_postgres::spend_admin::PgSpendReadRepo;
@@ -527,6 +529,14 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(PolicyAdmin::new(PgPolicyRepo::new(pools), UlidGen)),
         identity.edge(),
     );
+    let provider_budget_routes = provider_budgets::router(
+        identity.admin_auth(),
+        Arc::new(ProviderBudgetService::new(
+            PgProviderBudgetRepo::new(pools),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
     let mcp_settings_routes = mcp_settings::router(
         identity.admin_auth(),
         Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
@@ -589,6 +599,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(subscription_routes)
         .merge(router_profile_routes)
         .merge(identity_routes)
+        .merge(provider_budget_routes)
 }
 
 /// What the external prompt sync job is assembled from.

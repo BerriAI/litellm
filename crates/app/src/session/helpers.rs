@@ -206,6 +206,7 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
                 deadline_ms: now_ms.saturating_add(budget_ms),
             },
             tags: Vec::new(),
+            user_agent: None,
             region: None,
             excluded: &excluded,
             resources: &resources,

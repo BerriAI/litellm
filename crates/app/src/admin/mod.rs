@@ -47,6 +47,7 @@ pub mod models;
 pub mod passthrough;
 pub mod plugins;
 pub mod pricing;
+pub mod provider_budgets;
 pub mod provider_connections;
 pub mod provider_specs;
 pub mod request_logs;

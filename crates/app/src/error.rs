@@ -168,7 +168,11 @@ impl AppError {
             AppError::Routing(error) => {
                 matches!(
                     error,
-                    RouterError::NoAuthorizedCandidate | RouterError::PinnedTargetUnavailable
+                    RouterError::NoAuthorizedCandidate
+                        | RouterError::PinnedTargetUnavailable
+                        | RouterError::NoDeploymentsWithTagRouting
+                        | RouterError::QueueFull { .. }
+                        | RouterError::InvalidPriority
                 ) || matches!(error, RouterError::Unavailable(u) if u.status == 429)
             }
             AppError::Upstream(error) => matches!(

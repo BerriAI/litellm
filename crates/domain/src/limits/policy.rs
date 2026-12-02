@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::period::BudgetPeriod;
 use crate::money::Money;
 use crate::resource::ResourceRef;
+use crate::router::budget_window::RoutingBudget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LimitPolicyError {
@@ -16,6 +17,10 @@ pub enum LimitPolicyError {
     SoftAboveHard,
     #[error("{field} exceeds the supported maximum")]
     RateTooLarge { field: &'static str },
+    #[error("routing_budget must be greater than zero")]
+    RoutingBudget,
+    #[error("routing_budget is only a setting of a tag")]
+    RoutingBudgetNotForThisScope,
 }
 
 /// `hard_limit = 0` means calls are forbidden; `None` means unlimited.
@@ -223,12 +228,32 @@ pub struct LimitPolicy {
     /// Per-resource (model-level) rate limits, same pair shape as `resource_budgets`.
     #[serde(default, with = "crate::serde_pairs")]
     pub resource_rates: BTreeMap<ResourceRef, RateLimits>,
+    /// The routing budget of a tag (§8.24.8): above it the deployments carrying the tag are left
+    /// out of routing for the rest of the window. Only a tag may set it; it is a routing
+    /// preference, not a hard budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_budget: Option<RoutingBudget>,
 }
 
 impl LimitPolicy {
     /// Checks every budget and rate limit of a policy built in memory (a deserialized policy
     /// is already valid); the management write paths call it before storing (§6.1).
     pub fn validate(&self) -> Result<(), LimitPolicyError> {
+        if self.routing_budget.is_some() {
+            return Err(LimitPolicyError::RoutingBudgetNotForThisScope);
+        }
+        self.validate_limits()
+    }
+
+    /// [`LimitPolicy::validate`] for the policy of a tag, which may carry a routing budget.
+    pub fn validate_for_tag(&self) -> Result<(), LimitPolicyError> {
+        if self.routing_budget.as_ref().is_some_and(|budget| !budget.is_valid()) {
+            return Err(LimitPolicyError::RoutingBudget);
+        }
+        self.validate_limits()
+    }
+
+    fn validate_limits(&self) -> Result<(), LimitPolicyError> {
         let budgets = self.budget.iter().chain(self.resource_budgets.values());
         for budget in budgets {
             budget.validate()?;

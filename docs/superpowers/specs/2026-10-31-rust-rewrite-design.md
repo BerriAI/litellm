@@ -6631,6 +6631,12 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 计数：**这是路由过滤，不是计费硬约束**，所以继续使用 Redis 计数器 `lgw:bw:{kind}:{id}:{window_start}`，由结算后的异步 pipeline 增加（与 §8.2 的结算脚本同批执行），窗口语义对等。各实例每 1s 批量读取（对等的同步频率）。
   - Redis 不可用时 **[设计方决定]** 跳过该过滤器（fail-open）并告警。这是路由偏好，硬预算由 §8.2 保证。
   - **[设计方决定]** 修复 `max_budget=None` 的缺陷：未设上限即不限，不剔除。附录 A 中记为"行为修正"。
+  - **实现期回写（P9，router-controls）** **[设计方决定]**：
+    - deployment 预算存于 `deployments.params`（domain `DeploymentParams.budget`：`max_budget` 加 `period`），不新增 deployments 列：该表没有预算列，params 是 deployment 设置的唯一权威形态；
+    - 窗口起点是 `(period, now)` 的纯函数（秒、分、时、日按 Unix epoch 的 UTC 对齐，`<n>mo` 按自 1970 年 1 月起算的日历月对齐），不存储起点，到期即新计数键；计数以纳单位整数存入 Redis；
+    - 作用域规则：平台级 `provider_budgets` 行只约束同 provider 的全局 deployment，组织行只约束该组织自己的同 provider deployment，计数键按作用域隔离（`global:<provider>`、`<org>:<provider>`）；
+    - tag 预算：`LimitPolicy.routing_budget`（`max_budget` 加 `period`，仅 tag 的策略可设，其他作用域写入被拒），计数键 kind 为 `tag`（id 为 tag id）；组织自有 deployment 携带的、同名且设有 routing 预算的该组织 tag 约束该 deployment，全局 deployment 没有 tag 行；结算成功后按 deployment 携带的 tag 累加；
+    - 累加发生在结算事务提交之后（`SettledSpend`），不在失败或未提交的结算上累加；预算过滤全部剔除时为 `no_deployments_with_provider_budget_routing`（503）。
 
 **tag 路由**（`litellm/router_strategy/tag_based_routing.py:558-735`）
 - 旧行为：
@@ -6645,6 +6651,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 去掉前缀符号（`!`、`&`）后，tag 名仍须在 key/team 的 `allowed_tags` 内，否则返回 400。
   - `!tag`（排除）只缩小候选集，不需要授权。为了不改变对等语义，`!` 前缀的 tag 免于 `allowed_tags` 检查，且不参与 tag 预算计费。
   - 继承的 tag 等于 §6.1 的 `default_tags`（key/team/project）。
+  - **实现期回写（P9，router-controls）** **[设计方决定]**：请求带 tag 即视为请求启用 tag 过滤（请求没有单独的 `enable_tag_filtering` 字段，也与既有任一匹配行为一致）；继承的 tag 取 key 与 team 的 `default_tags`（snapshot 的 project 行没有 `default_tags`）；deployment 的 `enable_tag_filtering`、`tag_regex`、`allow_fail_open` 存于 `DeploymentParams.tag_routing`；严格模式即 `tag_filtering_match_any = false`；User-Agent 取自入站请求头（`RouteRequest.user_agent`，与请求日志设置无关），没有客户端请求的路由（realtime 会话引擎）没有 User-Agent，正则兜底不匹配；tag 过滤只作用于有权使用的候选，无权候选保留给步骤 ① 拒绝。
 
 **请求优先级**（`litellm/router_utils/request_priority.py`、`litellm/scheduler.py`，以及 `P/hooks/dynamic_rate_limiter{,_v3}.py`）
 - 旧行为（已核实，**两套机制互不相关**）：
@@ -6659,6 +6666,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
     - 等待计入 §8.3 的 `request_budget`，超时返回 429 并带 `Retry-After`（旧系统为 `Timeout`，**[设计方决定]** 改为语义更准确的 429，并在附录 A 中注明）；
     - 响应头 `x-litellm-request-prioritization-used` 对等；
     - 缺省值与非法值的处理规则（含 drop_params 的判定顺序）对等。
+    - **实现期回写（P9，router-controls）** **[设计方决定]**：score 为 `priority × 2^42 + 到达毫秒`（2^40 容纳不了当前 epoch 毫秒的 41 位，2^42 使 score 在 Redis 的双精度中保持精确）；同一请求字段 `priority` 既是准入维度的 class 标签也是排队优先级：以字母开头的值是 class 标签，排队取缺省优先级，数字以外的值按 drop_params 规则（缺省或 400）；队列由三个 ZSET（队列、过期、每 principal 成员）组成，入队脚本原子地清除过期成员并检查两个上限；队首成员只因自身约束（tag、region、固定 deployment、引用资源）而无候选、而组内有对无约束请求开放的 deployment 时，让出队首并以其 429 离开，不阻塞身后可满足的等待者；响应头 `x-litellm-request-prioritization-used` 在经队列等待过的调用上为 `true`。
   - 两个维度都带的请求，先按 class 准入，再按 priority 排队。
 
 **子调用计费（适用于整个 §8.24 与 §8.23）**

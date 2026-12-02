@@ -181,6 +181,8 @@ define_ulid_id!(
     UiPluginId,
 
     SubscriptionAccountId,
+
+    ProviderBudgetId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

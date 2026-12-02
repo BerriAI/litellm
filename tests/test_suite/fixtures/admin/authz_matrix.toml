@@ -276,4 +276,22 @@ rows = [
   ["project_admin", "own_project", "Agents", "write", "deny"],
   ["member", "own_object", "Agents", "write", "deny"],
   ["viewer", "own_team", "Agents", "write", "deny"],
+
+  # provider budgets (design 8.11, 8.24.8: P for the platform scope, P and O for an organization's)
+  ["platform_admin", "platform", "ProviderBudgets", "write", "allow"],
+  ["platform_admin", "other_org", "ProviderBudgets", "write", "allow"],
+  ["platform_viewer", "platform", "ProviderBudgets", "read", "allow"],
+  ["platform_viewer", "platform", "ProviderBudgets", "write", "deny"],
+  ["org_admin", "own_org", "ProviderBudgets", "write", "allow"],
+  ["org_admin", "own_org", "ProviderBudgets", "read", "allow"],
+  ["org_admin", "other_org", "ProviderBudgets", "write", "deny"],
+  ["org_admin", "other_org", "ProviderBudgets", "read", "deny"],
+  ["org_admin", "platform", "ProviderBudgets", "write", "deny"],
+  ["org_admin", "platform", "ProviderBudgets", "read", "deny"],
+  ["billing_admin", "platform", "ProviderBudgets", "read", "deny"],
+  ["team_admin", "own_team", "ProviderBudgets", "write", "deny"],
+  ["project_admin", "own_object", "ProviderBudgets", "read", "deny"],
+  ["member", "own_object", "ProviderBudgets", "read", "deny"],
+  ["viewer", "own_team", "ProviderBudgets", "read", "deny"],
+  ["viewer", "own_team", "ProviderBudgets", "write", "deny"],
 ]

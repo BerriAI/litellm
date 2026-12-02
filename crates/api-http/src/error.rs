@@ -347,6 +347,15 @@ fn routing(error: &RouterError) -> (StatusCode, &'static str) {
         RouterError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "no_deployment_available"),
         RouterError::PinnedTargetUnavailable => (StatusCode::CONFLICT, "pinned_target_unavailable"),
         RouterError::NoAuthorizedCandidate => (StatusCode::FORBIDDEN, "no_authorized_deployment"),
+        RouterError::NoDeploymentsWithTagRouting => {
+            (StatusCode::BAD_REQUEST, "no_deployments_with_tag_routing")
+        }
+        RouterError::NoDeploymentsWithProviderBudgetRouting => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_deployments_with_provider_budget_routing",
+        ),
+        RouterError::QueueFull { .. } => (StatusCode::TOO_MANY_REQUESTS, "queue_full"),
+        RouterError::InvalidPriority => (StatusCode::BAD_REQUEST, "invalid_priority"),
     }
 }
 
@@ -606,6 +615,9 @@ fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
         }
         AppError::Routing(RouterError::Unavailable(u)) => {
             Some(Duration::from_secs(u.retry_after_s)).filter(|d| !d.is_zero())
+        }
+        AppError::Routing(RouterError::QueueFull { retry_after_s }) => {
+            Some(Duration::from_secs(*retry_after_s))
         }
         AppError::Upstream(u) => u.retry_after,
         AppError::GuardrailUnavailable { retry_after, .. } => *retry_after,

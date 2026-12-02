@@ -88,6 +88,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) request_id: RequestId,
     pub(super) controls: RequestControls,
     pub(super) client_headers: ClientHeaders,
+    /// The `User-Agent` the client sent, for tag routing; never forwarded upstream.
+    pub(super) user_agent: Option<String>,
     pub(super) policy: CallPolicy,
     pub(super) requested: ResolvedModel,
     pub(super) requested_name: String,
@@ -140,6 +142,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) view: Arc<CallContextView>,
     /// What a failed call had already been billed for, for the request metrics.
     pub(super) spent: Arc<Mutex<Spent>>,
+    /// Set when a routing of this call waited in the group's priority queue (§8.24.8).
+    pub(super) prioritized: Arc<std::sync::atomic::AtomicBool>,
     /// The stored-resource state of an endpoint that keeps one (§8.15).
     pub(super) meta: Option<PreparedMeta>,
     /// The embedding of the final question, made by the semantic lookup and used by the store.
@@ -283,6 +287,14 @@ pub(super) type FreezeOrigin<'a> = (
     &'a [(String, String)],
     Option<Arc<RequestEdge>>,
 );
+
+/// The `User-Agent` among the request headers.
+fn user_agent_of(headers: &[(String, String)]) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, value)| value.clone())
+}
 
 /// A call the gateway makes for another request (a guardrail, a classifier, an embedding, a
 /// judge). It skips authentication only: the gate, admission, hard budgets and rate limits apply
@@ -734,9 +746,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             guardrails: Arc::new(guardrails),
             internal: origin.4,
             spent: Arc::default(),
+            prioritized: Arc::default(),
             meta,
             semantic: Arc::default(),
             client_headers: origin.2,
+            user_agent: user_agent_of(origin.5),
             request_id: origin.0,
             identities: identities::<E>(&req, &controls),
             routing: RoutingControls {
@@ -1698,6 +1712,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             deployment,
             fallback,
             dropped_params: f.dropped.clone(),
+            prioritized: f.prioritized.load(std::sync::atomic::Ordering::Relaxed),
             policies: f.guardrails.policies.clone(),
             response_cost: Some(Money::ZERO),
             ratelimit: ticket.headers().clone(),
