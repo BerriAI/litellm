@@ -321,6 +321,7 @@ fn trial_json(outcome: &TrialOutcome) -> Value {
             categories: d.categories.iter().map(|c| c.as_str().to_owned()).collect(),
         }),
         took_ms: u64::try_from(outcome.took.as_millis()).unwrap_or(u64::MAX),
+        cel_cost: outcome.cel_cost,
     })
 }
 
@@ -879,6 +880,8 @@ pub struct GuardrailTrialReply {
     pub texts: Vec<String>,
     pub detection: Option<GuardrailDetectionView>,
     pub took_ms: u64,
+    /// The static cost estimate of a CEL rule draft; null for other drivers.
+    pub cel_cost: Option<u64>,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]

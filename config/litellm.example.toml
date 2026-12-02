@@ -342,10 +342,12 @@ body_days = 7
 
 [admin.rate_limit]
 # Management API calls per minute per principal: reads, writes, and the expensive operations
-# (bulk, export, erasure, manual health checks).
+# (bulk, export, erasure, manual health checks). invitation_per_min
+# counts the invitations one actor creates (each sends an e-mail).
 read_per_min = 600
 write_per_min = 120
 expensive_per_min = 10
+invitation_per_min = 30
 
 [admin.limits]
 # The most items one bulk request of the management API may carry.

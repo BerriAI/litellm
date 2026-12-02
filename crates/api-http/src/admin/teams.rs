@@ -11,7 +11,7 @@ use axum::routing::{get, post, put};
 use litellm_app::admin::scope::failure as to_failure;
 use litellm_app::admin::tenancy::{ListedTeam as TeamRow, TenancyFlows};
 use litellm_app::admin::types::{CascadeMode, LimitTarget, NewTeam, TeamDetail, TeamPatch};
-use litellm_domain::ids::{OrgId, TeamId};
+use litellm_domain::ids::{GuardrailId, OrgId, TeamId};
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::responses::StorePolicy;
 use rust_decimal::Decimal;
@@ -170,6 +170,13 @@ fn detail_json(detail: &TeamDetail) -> Value {
         allowed_plugins: detail.allowed_plugins.clone(),
         allowed_search_tools: detail.allowed_search_tools.clone(),
         allowed_harnesses: detail.allowed_harnesses.clone(),
+        allow_request_modification: detail.allow_request_modification,
+        disable_global_guardrails: detail.disable_global_guardrails,
+        opted_out_global_guardrails: detail
+            .opted_out_global_guardrails
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     })
 }
 
@@ -246,6 +253,10 @@ pub(crate) struct PatchBody {
     allowed_plugins: Option<Vec<String>>,
     allowed_search_tools: Option<Vec<String>>,
     allowed_harnesses: Option<Vec<String>>,
+    allow_request_modification: Option<bool>,
+    disable_global_guardrails: Option<bool>,
+    #[schema(value_type = Option<Vec<String>>)]
+    opted_out_global_guardrails: Option<Vec<GuardrailId>>,
 }
 
 impl From<PatchBody> for TeamPatch {
@@ -267,6 +278,9 @@ impl From<PatchBody> for TeamPatch {
             allowed_plugins: body.allowed_plugins,
             allowed_search_tools: body.allowed_search_tools,
             allowed_harnesses: body.allowed_harnesses,
+            allow_request_modification: body.allow_request_modification,
+            disable_global_guardrails: body.disable_global_guardrails,
+            opted_out_global_guardrails: body.opted_out_global_guardrails,
         }
     }
 }
@@ -415,6 +429,9 @@ pub struct TeamDetailView {
     pub allowed_plugins: Vec<String>,
     pub allowed_search_tools: Vec<String>,
     pub allowed_harnesses: Vec<String>,
+    pub allow_request_modification: bool,
+    pub disable_global_guardrails: bool,
+    pub opted_out_global_guardrails: Vec<String>,
 }
 
 /// The permissions a plain member of the team holds.

@@ -16,8 +16,8 @@ use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, RouterProfileId, TagId,
-    TeamId, UserId,
+    CredentialId, DeploymentId, GrantId, GuardrailId, ModelGroupId, OrgId, ProjectId,
+    RouterProfileId, TagId, TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
@@ -446,7 +446,7 @@ async fn fetch_teams(
     let rows = sqlx::query!(
         "SELECT id, org_id, name, COALESCE(limit_policy, (SELECT p.policy FROM limit_policy_templates p WHERE p.id = teams.limit_template_id AND p.deleted_at IS NULL)) AS limit_policy, version, allowed_models, allowed_prompts, allowed_search_tools, policies, \
          model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
-         store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+         store_policy, body_retention_days, is_system, allow_request_modification, disable_global_guardrails, opted_out_global_guardrails FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
     .fetch_all(conn)
@@ -483,6 +483,13 @@ async fn fetch_teams(
                 .map(|days| unsigned("teams", r.id, "body_retention_days", days))
                 .transpose()?,
             is_system: r.is_system,
+            allow_request_modification: r.allow_request_modification,
+            disable_global_guardrails: r.disable_global_guardrails,
+            opted_out_global_guardrails: r
+                .opted_out_global_guardrails
+                .into_iter()
+                .map(|id| GuardrailId::new(from_uuid(id)))
+                .collect(),
         });
     }
     Ok(out)

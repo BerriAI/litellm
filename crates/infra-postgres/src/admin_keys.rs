@@ -47,6 +47,7 @@ struct Raw {
     default_tags: Vec<String>,
     expires_us: Option<i64>,
     origin: String,
+    disable_global_guardrails: bool,
     version: i64,
     deleted: bool,
 }
@@ -73,6 +74,7 @@ fn row(raw: Raw) -> Result<KeyRow, KeyError> {
             .transpose()
             .map_err(persistence)?,
         origin: raw.origin,
+        disable_global_guardrails: raw.disable_global_guardrails,
         version: u64::try_from(raw.version).map_err(persistence)?,
         deleted: raw.deleted,
     })
@@ -149,7 +151,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             r#"SELECT id, team_id, project_id, owner_user_id, owner_service_account_id, name, state,
                       key_prefix, scopes, allowed_models, allowed_tags, default_tags,
                       (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us",
-                      origin, version, deleted_at IS NOT NULL AS "deleted!"
+                      origin, disable_global_guardrails, version, deleted_at IS NOT NULL AS "deleted!"
                  FROM api_keys
                 WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3)
                        OR project_id = ANY($12)
@@ -189,7 +191,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             r#"SELECT id, team_id, project_id, owner_user_id, owner_service_account_id, name, state,
                       key_prefix, scopes, allowed_models, allowed_tags, default_tags,
                       (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us",
-                      origin, version, deleted_at IS NOT NULL AS "deleted!"
+                      origin, disable_global_guardrails, version, deleted_at IS NOT NULL AS "deleted!"
                  FROM api_keys WHERE id = $1"#,
             to_uuid(id.ulid())
         )
@@ -241,6 +243,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
                       allowed_search_tools = COALESCE($9::text[], allowed_search_tools),
                       allowed_passthrough_routes = CASE WHEN $10 THEN $11::text[] ELSE allowed_passthrough_routes END,
                       denied_passthrough_routes = CASE WHEN $12 THEN $13::text[] ELSE denied_passthrough_routes END,
+                      disable_global_guardrails = COALESCE($14, disable_global_guardrails),
                       version = version + 1, updated_at = now()
                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
                   AND state IN ('active', 'rotating', 'blocked')
@@ -257,7 +260,8 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             patch.allowed_passthrough_routes.is_some(),
             patch.allowed_passthrough_routes.as_ref().and_then(|v| v.as_deref()),
             patch.denied_passthrough_routes.is_some(),
-            patch.denied_passthrough_routes.as_ref().and_then(|v| v.as_deref())
+            patch.denied_passthrough_routes.as_ref().and_then(|v| v.as_deref()),
+            patch.disable_global_guardrails
         )
         .fetch_optional(&mut *tx)
         .await

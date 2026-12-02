@@ -13,6 +13,7 @@ use futures_util::future::join_all;
 use ipnet::IpNet;
 use jiff::SignedDuration;
 use litellm_app::UlidGen;
+use litellm_app::admin::throttle::{AdminRateGate, AdminThrottle, AdminThrottleConfig};
 use litellm_app::auth::{AuthError, RequestContext};
 use litellm_app::identity::directory::IdentityDirectory;
 use litellm_app::identity::local::{LocalLogin, LoginError, LoginResult};
@@ -41,7 +42,9 @@ use litellm_infra_postgres::invitations::PgInvitationRepo;
 use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
-use litellm_infra_redis::{KeySpace, RedisFlowStore, RedisLoginThrottle, RedisSessionStore};
+use litellm_infra_redis::{
+    KeySpace, RedisClient, RedisFlowStore, RedisLimiter, RedisLoginThrottle, RedisSessionStore,
+};
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys};
 use litellm_license_signer::sign_license;
 use litellm_ports::clock::Clock;
@@ -234,6 +237,27 @@ async fn hibp_stub() -> HibpStub {
     HibpStub { addr, task }
 }
 
+/// The per-actor invitation counter over the test Redis, `per_min` invitations a minute.
+fn invitation_throttle(
+    client: &RedisClient,
+    redis: &TestRedis,
+    per_min: u64,
+) -> Arc<dyn AdminRateGate> {
+    Arc::new(AdminThrottle::new(
+        Arc::new(RedisLimiter::new(
+            client.clone(),
+            KeySpace::new(redis.prefix()),
+            std::time::Duration::from_secs(30),
+        )),
+        AdminThrottleConfig {
+            read_per_min: 1_000,
+            write_per_min: 1_000,
+            expensive_per_min: 1_000,
+            invitation_per_min: per_min,
+        },
+    ))
+}
+
 fn stub_client(http: &HttpClients, stub: &HibpStub) -> HibpClient {
     let loopback: IpNet = "127.0.0.0/8".parse().unwrap();
     HibpClient::with_endpoint(
@@ -250,6 +274,7 @@ fn build_onboarding(
     breached: HibpClient,
     delivery: RecordingDelivery,
     license: LicenseHandle,
+    invite_throttle: Arc<dyn AdminRateGate>,
 ) -> Onb {
     Onboarding {
         invitations: PgInvitationRepo::new(&fx.h.pools),
@@ -262,6 +287,7 @@ fn build_onboarding(
         clock: fx.clock.clone(),
         ids: UlidGen,
         license,
+        invite_throttle,
         public_base_url: Url::parse(BASE).unwrap(),
     }
 }
@@ -279,6 +305,7 @@ pub(in crate::app) struct Rig {
     onboarding: Onb,
     pub(in crate::app) license: LicenseHandle,
     delivery: RecordingDelivery,
+    pub(in crate::app) invite_throttle: Arc<dyn AdminRateGate>,
     service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
     evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
     keys_license: TestKeys,
@@ -286,6 +313,11 @@ pub(in crate::app) struct Rig {
 
 impl Rig {
     pub(in crate::app) async fn new(case: &str) -> Rig {
+        Rig::with_invitation_limit(case, 1_000).await
+    }
+
+    /// A rig whose actors may create `per_min` invitations a minute.
+    async fn with_invitation_limit(case: &str, per_min: u64) -> Rig {
         let fx = fixture(case).await;
         let redis = TestRedis::new(case).unwrap();
         let identity = PgIdentityRepo::new(&fx.h.pools);
@@ -294,6 +326,7 @@ impl Rig {
         let http = HttpClients::new(HttpConfig::default()).unwrap();
         let client = connect(&redis).await;
         let key_space = || KeySpace::new(redis.prefix());
+        let invite_throttle = invitation_throttle(&client, &redis, per_min);
         let sessions = Arc::new(Sessions::new(
             Arc::new(logins.clone()),
             RedisSessionStore::new(client.clone(), key_space()),
@@ -329,6 +362,7 @@ impl Rig {
             HibpClient::new(&http),
             delivery.clone(),
             handle.clone(),
+            Arc::clone(&invite_throttle),
         );
         Rig {
             service,
@@ -346,6 +380,7 @@ impl Rig {
             keys,
             onboarding,
             license: handle,
+            invite_throttle,
         }
     }
 
@@ -357,6 +392,7 @@ impl Rig {
             breached,
             self.delivery.clone(),
             self.onboarding.license.clone(),
+            Arc::clone(&self.invite_throttle),
         )
     }
 
@@ -1020,6 +1056,53 @@ async fn breached_password_is_refused_on_claim() {
                 .await
                 .is_ok()
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn invitations_are_rate_limited_per_actor() {
+    bounded(async {
+        let rig = Rig::with_invitation_limit("onb_rate_limit", 2).await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let other = rig.org_admin("oa2@example.test", rig.org()).await;
+        for email in ["r1@example.test", "r2@example.test"] {
+            rig.invite(&oa, Some(rig.team()), email, Role::Member)
+                .await
+                .unwrap();
+        }
+        let refused = rig
+            .invite(&oa, Some(rig.team()), "r3@example.test", Role::Member)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, OnboardingError::RateLimited { retry_after } if retry_after >= 1),
+            "{refused:?}"
+        );
+        assert_eq!(
+            rig.count("invitations").await,
+            2,
+            "the refused call stored nothing"
+        );
+        assert!(
+            rig.delivery
+                .sent()
+                .iter()
+                .all(|(to, _)| to != "r3@example.test"),
+            "the refused call sent nothing"
+        );
+        rig.invite(&other, Some(rig.team()), "r4@example.test", Role::Member)
+            .await
+            .expect("the limit is per actor");
+        let invalid = rig
+            .invite(&other, Some(rig.team()), "not-an-address", Role::Member)
+            .await
+            .unwrap_err();
+        assert!(matches!(invalid, OnboardingError::InvalidEmail(_)), "{invalid:?}");
+        rig.invite(&other, Some(rig.team()), "r5@example.test", Role::Member)
+            .await
+            .expect("a malformed request does not use up the limit");
     })
     .await;
 }

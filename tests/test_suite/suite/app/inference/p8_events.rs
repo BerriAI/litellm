@@ -129,3 +129,49 @@ async fn a_failed_attempt_carries_its_error_class_and_exports_usage_failed() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_request_whose_attempts_all_failed_records_one_end_event_and_a_served_one_none() {
+    bounded(async {
+        let mut rig = Rig::open("p8_events_request_end", Setup::default()).await;
+        stubbed(&mut rig, "failing").await;
+        *rig.stub.fail.lock().unwrap() = Some(unsent());
+        rig.pipe
+            .run(traced(&rig, chat("failing")))
+            .await
+            .unwrap_err();
+        settled_operations(&rig, 1).await;
+
+        let ends = sqlx::query!(
+            r#"SELECT org_id, team_id, metadata FROM event_outbox WHERE kind = 'request_end'"#
+        )
+        .fetch_all(&rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(ends.len(), 1, "one end event however many attempts failed");
+        let end: litellm_domain::usage::event::RequestEnd =
+            serde_json::from_value(ends[0].metadata.clone()).unwrap();
+        assert_eq!(end.trace, Some(client_trace()));
+        assert_eq!(
+            end.error,
+            ErrorClass::Upstream(UpstreamErrorClass::Overloaded)
+        );
+        assert_eq!(end.parent_request_id, None);
+        assert!(end.received <= end.completed);
+        assert_eq!(ends[0].org_id, Some(end.org.ulid().into()));
+
+        *rig.stub.fail.lock().unwrap() = None;
+        rig.call(chat("failing"), &[]).await.unwrap();
+        settled_operations(&rig, 2).await;
+        let after = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM event_outbox WHERE kind = 'request_end'"#
+        )
+        .fetch_one(&rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(after, 1, "a served request writes no end event");
+        rig.close().await;
+    })
+    .await;
+}

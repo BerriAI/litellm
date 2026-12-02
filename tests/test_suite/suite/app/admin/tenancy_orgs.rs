@@ -561,12 +561,20 @@ async fn list_teams_state_deleted_shows_only_soft_deleted_in_scope() {
         .await
         .unwrap();
     let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
-    let deleted = rig.admin.list_teams(&boss, true, None, None, None, 50).await.unwrap();
+    let deleted = rig
+        .admin
+        .list_teams(&boss, true, None, None, None, 50)
+        .await
+        .unwrap();
     assert_eq!(
         deleted.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
         ["doomed"]
     );
-    let live = rig.admin.list_teams(&boss, false, None, None, None, 50).await.unwrap();
+    let live = rig
+        .admin
+        .list_teams(&boss, false, None, None, None, 50)
+        .await
+        .unwrap();
     assert!(live.iter().all(|r| r.name != "doomed"));
     let none = rig
         .admin
@@ -600,7 +608,10 @@ async fn list_teams_org_filter_narrows_within_the_visible_scope() {
         .list_teams(&rig.root, false, None, Some(rig.org_a), None, 50)
         .await
         .unwrap();
-    assert!(!of_a.is_empty() && of_a.len() < all.len(), "the filter narrows the platform view");
+    assert!(
+        !of_a.is_empty() && of_a.len() < all.len(),
+        "the filter narrows the platform view"
+    );
     assert!(of_a.iter().all(|t| t.org == rig.org_a));
     let boss = org_admin(user(&rig, "a@example.test").await, rig.org_a);
     let foreign = rig
@@ -608,7 +619,10 @@ async fn list_teams_org_filter_narrows_within_the_visible_scope() {
         .list_teams(&boss, false, None, Some(rig.org_b), None, 50)
         .await
         .unwrap();
-    assert!(foreign.is_empty(), "an organization filter never widens the caller's scope");
+    assert!(
+        foreign.is_empty(),
+        "an organization filter never widens the caller's scope"
+    );
 }
 
 #[tokio::test]
@@ -919,4 +933,149 @@ async fn team_list_filters_by_name_substring_inside_the_visible_scope() {
         .await
         .unwrap();
     assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn guardrail_governance_flags_are_stored_read_and_org_level_only() {
+    let rig = rig("tenancy_admin_guardrail_flags").await;
+    let (g1, g2) = (
+        litellm_domain::ids::GuardrailId::new(Ulid::new()),
+        litellm_domain::ids::GuardrailId::new(Ulid::new()),
+    );
+    let flags = || TeamPatch {
+        allow_request_modification: Some(true),
+        disable_global_guardrails: Some(true),
+        opted_out_global_guardrails: Some(vec![g1, g2]),
+        ..TeamPatch::default()
+    };
+    let closed = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert!(
+        !closed.allow_request_modification
+            && !closed.disable_global_guardrails
+            && closed.opted_out_global_guardrails.is_empty(),
+        "a new team modifies nothing and opts out of nothing"
+    );
+
+    let lead = actor(
+        UserId::new(Ulid::new()),
+        Role::TeamAdmin,
+        RoleScope::Team(rig.team_a),
+    );
+    let v = team_version(&rig, rig.team_a).await;
+    assert!(
+        rig.admin
+            .update_team(&lead, rig.team_a, v, flags())
+            .await
+            .is_err(),
+        "a team admin does not write teams"
+    );
+    let foreign = org_admin(UserId::new(Ulid::new()), rig.org_b);
+    assert!(
+        rig.admin
+            .update_team(&foreign, rig.team_a, v, flags())
+            .await
+            .is_err(),
+        "another organization's admin does not reach the team"
+    );
+    let unchanged = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert!(
+        !unchanged.allow_request_modification && unchanged.opted_out_global_guardrails.is_empty()
+    );
+
+    let own = org_admin(UserId::new(Ulid::new()), rig.org_a);
+    let before = org_revision(&rig, rig.org_a).await;
+    rig.admin
+        .update_team(&own, rig.team_a, v, flags())
+        .await
+        .unwrap();
+    let open = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert!(open.allow_request_modification && open.disable_global_guardrails);
+    assert_eq!(
+        open.opted_out_global_guardrails
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [g1, g2].into_iter().collect()
+    );
+    assert_eq!(
+        org_revision(&rig, rig.org_a).await,
+        before + 1,
+        "the change reaches the configuration snapshot"
+    );
+
+    let too_many = TeamPatch {
+        opted_out_global_guardrails: Some(
+            (0..300)
+                .map(|_| litellm_domain::ids::GuardrailId::new(Ulid::new()))
+                .collect(),
+        ),
+        ..TeamPatch::default()
+    };
+    let v = team_version(&rig, rig.team_a).await;
+    assert!(matches!(
+        rig.admin.update_team(&own, rig.team_a, v, too_many).await,
+        Err(TenancyError::Validation(_))
+    ));
+}
+
+#[tokio::test]
+async fn blocked_end_users_are_a_platform_setting_that_reaches_the_snapshot() {
+    let rig = rig("tenancy_admin_blocked_end_users").await;
+    let blocked = || OrgPatch {
+        blocked_end_users: Some(vec!["mallory".into(), "eve".into()]),
+        ..OrgPatch::default()
+    };
+    let before = org_revision(&rig, rig.org_a).await;
+    let lead = org_admin(UserId::new(Ulid::new()), rig.org_a);
+    assert_eq!(
+        rig.admin.update_org(&lead, rig.org_a, 1, blocked()).await,
+        Err(TenancyError::Forbidden),
+        "an organization administrator edits the profile, not the end-user switches"
+    );
+    assert!(
+        rig.admin
+            .get_org(&rig.root, rig.org_a)
+            .await
+            .unwrap()
+            .blocked_end_users
+            .is_empty()
+    );
+    let v = rig
+        .admin
+        .update_org(&rig.root, rig.org_a, 1, blocked())
+        .await
+        .unwrap();
+    let row = rig.admin.get_org(&rig.root, rig.org_a).await.unwrap();
+    assert_eq!(row.blocked_end_users, ["mallory", "eve"]);
+    assert_eq!(org_revision(&rig, rig.org_a).await, before + 1);
+    for bad in [
+        vec![String::new()],
+        vec!["x".repeat(257)],
+        (0..5_001).map(|n| format!("user-{n}")).collect(),
+    ] {
+        let patch = OrgPatch {
+            blocked_end_users: Some(bad),
+            ..OrgPatch::default()
+        };
+        assert!(matches!(
+            rig.admin.update_org(&rig.root, rig.org_a, v, patch).await,
+            Err(TenancyError::Validation(_))
+        ));
+    }
+    let cleared = OrgPatch {
+        blocked_end_users: Some(Vec::new()),
+        ..OrgPatch::default()
+    };
+    rig.admin
+        .update_org(&rig.root, rig.org_a, v, cleared)
+        .await
+        .unwrap();
+    assert!(
+        rig.admin
+            .get_org(&rig.root, rig.org_a)
+            .await
+            .unwrap()
+            .blocked_end_users
+            .is_empty()
+    );
 }

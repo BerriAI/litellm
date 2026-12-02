@@ -23,6 +23,7 @@ use litellm_domain::guardrails::input::{
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountSource, RequestGuardrailFields, ResolveOptions, TeamGuardrailFlags,
 };
+use litellm_domain::guardrails::price_override;
 use litellm_domain::guardrails::stream::StreamPolicy;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId, RequestId};
@@ -45,6 +46,7 @@ use super::resolver::{
 use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
 use super::stream::{
     AbortCause, StageSpec, StreamAbort, StreamGuard, StreamGuardConfig, StreamLimits,
+    StreamRecording,
 };
 use super::verdicts::{VerdictRecorder, VerdictSink};
 use crate::auth::Principal;
@@ -132,6 +134,17 @@ pub struct BoundGuardrails {
     recorder: Option<VerdictRecorder>,
 }
 
+/// The sources a bound guardrail was mounted from.
+fn mount_sources(bound: &Bound) -> Vec<MountSource> {
+    bound
+        .plugin
+        .set()
+        .members()
+        .iter()
+        .flat_map(|member| member.sources.iter().copied())
+        .collect()
+}
+
 fn closed() -> AppError {
     AppError::GuardrailUnavailable {
         cause: GuardrailUnavailable {
@@ -177,37 +190,12 @@ impl BoundGuardrails {
         self.plugins
             .iter()
             .flat_map(|bound| {
-                let sources = bound
-                    .plugin
-                    .set()
-                    .members()
-                    .iter()
-                    .flat_map(|member| member.sources.iter().copied())
-                    .collect::<Vec<_>>();
+                let sources = mount_sources(bound);
                 bound
                     .plugin
                     .recorded()
                     .into_iter()
-                    .map(move |(mode, result)| GuardrailVerdict {
-                        request: recorder.request,
-                        guardrail: result.guardrail,
-                        mode,
-                        status: result.status,
-                        took_ms: u64::try_from(result.took.as_millis()).unwrap_or(u64::MAX),
-                        units: result
-                            .units
-                            .iter()
-                            .map(|(unit, count)| (unit.as_str().to_owned(), *count))
-                            .collect(),
-                        sources: sources.clone(),
-                        score: result
-                            .detection
-                            .as_ref()
-                            .and_then(|detection| detection.score)
-                            .map(|score| f64::from(score.get())),
-                        org: recorder.org,
-                        team: recorder.team,
-                    })
+                    .map(move |(mode, result)| recorder.verdict(mode, &result, sources.clone()))
             })
             .collect()
     }
@@ -433,18 +421,27 @@ impl SnapshotGuardrailBinder {
                 may_test: may_test_policies(ctx.principal),
             },
         };
+        let (team, opts) = self.controls_of(ctx.principal);
         self.resolver
             .resolve(&ResolveRequest {
                 ctx: &facts,
                 stage: ResolveStage::PreCall,
-                team: TeamGuardrailFlags {
-                    allow_request_modification: false,
-                },
-                opts: ResolveOptions::default(),
+                team,
+                opts,
                 fields: ctx.controls.guardrails.fields,
                 requested: &ctx.controls.guardrails.requested,
             })
             .await
+    }
+
+    /// What the management plane says about the principal's team and key: whether a request may
+    /// carry guardrail fields, and the global guardrails they opted out of.
+    fn controls_of(&self, principal: &Principal) -> (TeamGuardrailFlags, ResolveOptions) {
+        self.resolver.controls(
+            principal.org,
+            principal.team,
+            principal.key_admission.disable_global_guardrails,
+        )
     }
 
     async fn pinned(&self, session: Option<&SessionPin>) -> Option<ModelGroupId> {
@@ -486,6 +483,7 @@ pub(super) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String,
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
+    params.remove("price_override");
     Value::Object(params)
 }
 
@@ -575,6 +573,8 @@ pub(super) fn instance_of(
 ) -> Result<GuardrailInstance, GuardrailBindError> {
     let invalid = |_| GuardrailBindError::InvalidInstance { guardrail: row.id };
     let scan = ScanScope::from_params(&params).map_err(invalid)?;
+    price_override(&row.params)
+        .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: row.id })?;
     Ok(GuardrailInstance {
         scope: row
             .owner_org
@@ -681,8 +681,11 @@ impl SnapshotGuardrailBinder {
         let stream = (ctx.stream && modes.contains(&Mode::PostCall) && !restores)
             .then(|| stream_policy_of(row, &params))
             .transpose()?;
+        let unit_prices = price_override(&row.params)
+            .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: id })?;
         let metering = self.runner.metering(&instance).map(|metering| Metering {
             in_spend: in_spend.unwrap_or(metering.in_spend),
+            unit_prices,
             ..metering
         });
         let pre_attached = metering.is_some() && modes.contains(&Mode::PreCall);
@@ -717,6 +720,7 @@ impl SnapshotGuardrailBinder {
         (plugins, managed): (&[Bound], &BTreeSet<GuardrailId>),
         pipelines: &[Arc<PipelinePlugin>],
         vault: &PiiVault,
+        recorder: Option<&VerdictRecorder>,
     ) -> Result<Option<StreamGuard>, GuardrailBindError> {
         let checked: Vec<(&Bound, StreamPolicy)> = plugins
             .iter()
@@ -765,7 +769,18 @@ impl SnapshotGuardrailBinder {
             limits: self.stream_limits,
             upstream: CancellationToken::new(),
         })
-        .map(Some)
+        .map(|guard| {
+            Some(match recorder {
+                Some(recorder) => guard.with_recording(StreamRecording {
+                    recorder: recorder.clone(),
+                    sources: checked
+                        .iter()
+                        .map(|(bound, _)| (bound.plugin.guardrail(), mount_sources(bound)))
+                        .collect(),
+                }),
+                None => guard,
+            })
+        })
         .map_err(GuardrailBindError::from)
     }
 }
@@ -790,15 +805,14 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                     may_test: may_test_policies(ctx.principal),
                 },
             };
+            let (team, opts) = self.controls_of(ctx.principal);
             let resolved = self
                 .resolver
                 .resolve(&ResolveRequest {
                     ctx: &facts,
                     stage: ResolveStage::PreCall,
-                    team: TeamGuardrailFlags {
-                        allow_request_modification: false,
-                    },
-                    opts: ResolveOptions::default(),
+                    team,
+                    opts,
                     fields: ctx.controls.guardrails.fields,
                     requested: &ctx.controls.guardrails.requested,
                 })
@@ -849,21 +863,22 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
             });
             let pinned = self.pinned(session.as_ref()).await;
             let pipelines = self.pipeline_plugins(&resolved, &plugins)?;
+            let recorder = self
+                .verdicts
+                .as_ref()
+                .map(|sink| sink.recorder(ctx.request_id, ctx.principal.org, ctx.principal.team));
             let stream = Mutex::new(self.stream_guard(
                 ctx,
                 (&plugins, &resolved.managed),
                 &pipelines,
                 &vault,
+                recorder.as_ref(),
             )?);
             let buffered = pipelines
                 .iter()
                 .filter(|plugin| ctx.stream && plugin.checks_response())
                 .map(|plugin| plugin.id().to_owned())
                 .collect();
-            let recorder = self
-                .verdicts
-                .as_ref()
-                .map(|sink| sink.recorder(ctx.request_id, ctx.principal.org, ctx.principal.team));
             Ok(BoundGuardrails {
                 stream,
                 buffered,
@@ -914,14 +929,13 @@ impl SnapshotGuardrailBinder {
                 ..PolicyFacts::default()
             },
         };
+        let (team, opts) = self.controls_of(principal);
         self.resolver
             .resolve(&ResolveRequest {
                 ctx: &facts,
                 stage: ResolveStage::PreCall,
-                team: TeamGuardrailFlags {
-                    allow_request_modification: false,
-                },
-                opts: ResolveOptions::default(),
+                team,
+                opts,
                 fields: RequestGuardrailFields::default(),
                 requested: &[],
             })

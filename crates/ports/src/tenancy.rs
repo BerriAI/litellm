@@ -477,6 +477,8 @@ pub struct OrgPatch {
     pub end_user_auto_create: Option<bool>,
     pub end_user_cap: Option<i32>,
     pub end_user_default_policy: Option<Option<LimitPolicy>>,
+    /// Replaces the external end-user ids admission treats as blocked (design §8.20.11).
+    pub blocked_end_users: Option<Vec<String>>,
 }
 
 /// Fields of a team an administrator may change; `priority_class` is `Some(None)` to clear it.
@@ -501,6 +503,12 @@ pub struct TeamPatch {
     pub allowed_plugins: Option<Vec<String>>,
     pub allowed_search_tools: Option<Vec<String>>,
     pub allowed_harnesses: Option<Vec<String>>,
+    /// Whether a request of the team may carry `guardrails`, `policies` and the opt-out fields.
+    pub allow_request_modification: Option<bool>,
+    /// Opts the team out of every `default_on` global guardrail.
+    pub disable_global_guardrails: Option<bool>,
+    /// The global guardrails the team opts out of; replaces the whole list.
+    pub opted_out_global_guardrails: Option<Vec<litellm_domain::ids::GuardrailId>>,
 }
 
 /// Fields of a project an administrator may change.
@@ -623,6 +631,7 @@ pub struct OrgRow {
     pub allowed_models: Vec<String>,
     pub end_user_auto_create: bool,
     pub end_user_cap: i32,
+    pub blocked_end_users: Vec<String>,
 }
 
 /// A team in full, as `GET /teams/{id}` shows it.
@@ -643,6 +652,9 @@ pub struct TeamDetail {
     pub allowed_plugins: Vec<String>,
     pub allowed_search_tools: Vec<String>,
     pub allowed_harnesses: Vec<String>,
+    pub allow_request_modification: bool,
+    pub disable_global_guardrails: bool,
+    pub opted_out_global_guardrails: Vec<litellm_domain::ids::GuardrailId>,
 }
 
 /// A project as the API reads it.

@@ -74,6 +74,7 @@ fn config(read: u64, write: u64, expensive: u64) -> AdminThrottleConfig {
         read_per_min: read,
         write_per_min: write,
         expensive_per_min: expensive,
+        invitation_per_min: 100,
     }
 }
 

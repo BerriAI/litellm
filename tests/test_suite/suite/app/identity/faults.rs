@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use litellm_domain::authz::RoleGrant;
 use litellm_domain::ids::{EmailDomainClaimId, IdentityProviderId, OrgId, UserId};
 use litellm_ports::identity::{
     AppliedPlan, ClaimRow, DomainError, DomainRepo, IdentityRepoError, LocalCredential,
@@ -102,6 +103,13 @@ impl<R: LoginRepo> LoginRepo for FlakyLogin<R> {
             return Err(injected());
         }
         self.inner.session_subject(user).await
+    }
+
+    async fn held_roles(
+        &self,
+        user: UserId,
+    ) -> Result<Option<Vec<(RoleGrant, Option<OrgId>)>>, IdentityRepoError> {
+        self.inner.held_roles(user).await
     }
 
     async fn login_facts(

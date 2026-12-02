@@ -6,6 +6,8 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::mounts::MountSource;
 use litellm_domain::ids::{OrgId, RequestId, TeamId};
 use litellm_domain::integrations::{DeliveryError, EventBody, EventKind, IntegrationEvent};
 use litellm_ports::guardrail::{GuardrailResultSink, GuardrailVerdict, GuardrailVerdictWriter};
@@ -13,12 +15,15 @@ use litellm_ports::telemetry::{DeliveryOutcome, ServiceMetrics};
 
 use crate::integrations::InternalConsumer;
 
+use super::runner::GuardrailResult;
+
 pub const CONSUMER_NAME: &str = "guardrail_logging";
 const METRIC_KIND: &str = "guardrail_verdict";
 
 const CONSUMED: &[EventKind] = &[EventKind::GuardrailVerdict];
 
 /// Where the verdicts of one request go once it is done.
+#[derive(Clone)]
 pub struct VerdictRecorder {
     writer: Arc<dyn GuardrailVerdictWriter>,
     metrics: Arc<dyn ServiceMetrics>,
@@ -35,7 +40,7 @@ pub struct VerdictSink {
 }
 
 impl VerdictSink {
-    pub(super) fn recorder(&self, request: RequestId, org: OrgId, team: TeamId) -> VerdictRecorder {
+    pub fn recorder(&self, request: RequestId, org: OrgId, team: TeamId) -> VerdictRecorder {
         VerdictRecorder {
             writer: Arc::clone(&self.writer),
             metrics: Arc::clone(&self.metrics),
@@ -47,6 +52,36 @@ impl VerdictSink {
 }
 
 impl VerdictRecorder {
+    /// The verdict of one check of this request: how it ended, what it took and which units the
+    /// vendor billed, with the sources the guardrail was mounted from.
+    pub(super) fn verdict(
+        &self,
+        mode: Mode,
+        result: &GuardrailResult,
+        sources: Vec<MountSource>,
+    ) -> GuardrailVerdict {
+        GuardrailVerdict {
+            request: self.request,
+            guardrail: result.guardrail,
+            mode,
+            status: result.status,
+            took_ms: u64::try_from(result.took.as_millis()).unwrap_or(u64::MAX),
+            units: result
+                .units
+                .iter()
+                .map(|(unit, count)| (unit.as_str().to_owned(), *count))
+                .collect(),
+            sources,
+            score: result
+                .detection
+                .as_ref()
+                .and_then(|detection| detection.score)
+                .map(|score| f64::from(score.get())),
+            org: self.org,
+            team: self.team,
+        }
+    }
+
     /// Writes the verdicts in the background. A write that fails is counted and logged without
     /// content, and the verdict is lost.
     pub(super) fn spawn(&self, verdicts: Vec<GuardrailVerdict>) {

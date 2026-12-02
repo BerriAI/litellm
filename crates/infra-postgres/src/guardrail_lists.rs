@@ -446,6 +446,22 @@ impl GuardrailVerdictWriter for PgGuardrailVerdictWriter {
     }
 }
 
+/// The `spend_events.attached_role` of the operation a check of `mode` is billed under; the other
+/// modes are not billed as attached operations of their own.
+fn attached_role(mode: litellm_domain::guardrails::Mode) -> Option<&'static str> {
+    use litellm_domain::guardrails::Mode;
+    match mode {
+        Mode::PreCall => Some("guardrail_pre"),
+        Mode::DuringCall => Some("guardrail_during"),
+        Mode::PostCall => Some("guardrail_post"),
+        Mode::LoggingOnly
+        | Mode::PreMcpCall
+        | Mode::DuringMcpCall
+        | Mode::PostMcpCall
+        | Mode::RealtimeInputTranscription => None,
+    }
+}
+
 /// [`GuardrailResultSink`] over `guardrail_results` and `guardrail_rollups`. A verdict whose
 /// result row already exists (a redelivered event) adds nothing to the rollup.
 pub struct PgGuardrailResults {
@@ -473,10 +489,15 @@ impl PgGuardrailResults {
             let guardrail = to_uuid(verdict.guardrail.ulid());
             let inserted = sqlx::query!(
                 "INSERT INTO guardrail_results
-                   (created_at, request_id, guardrail_id, mode, status, duration_ms, units,
+                   (created_at, request_id, guardrail_id, mode, status, duration_ms, cost, units,
                     sources, org_id, team_id)
                  VALUES (timestamptz 'epoch' + $1::bigint * interval '1 microsecond',
-                         $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                         $2, $3, $4, $5, $6,
+                         COALESCE((SELECT sum(cost) FROM spend_events
+                                    WHERE request_id = $2 AND resource_kind = 'guardrail'
+                                      AND resource_id = $3 AND attached_role = $7::text
+                                      AND kind = 'usage'), 0),
+                         $8, $9, $10, $11)
                  ON CONFLICT DO NOTHING",
                 at_micros,
                 to_uuid(verdict.request.ulid()),
@@ -484,6 +505,7 @@ impl PgGuardrailResults {
                 verdict.mode.name(),
                 verdict.status.as_str(),
                 took,
+                attached_role(verdict.mode),
                 serde_json::json!(verdict.units),
                 &sources,
                 org,

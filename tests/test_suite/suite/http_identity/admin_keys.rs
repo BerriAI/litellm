@@ -493,3 +493,49 @@ async fn team_filter_narrows_the_key_list_and_never_widens_the_visible_scope() {
     let (status, bad) = get_json(&rig, &alice.browser, "/admin/v1/keys?team_id=nope").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
 }
+
+#[tokio::test]
+async fn opting_a_key_out_of_global_guardrails_needs_an_organization_admin() {
+    let rig = AdminRig::new("keys_guardrail_opt_out").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let (_, made) = create(&rig, &alice, "a-1", &create_body(rig.base.team)).await;
+    let id = made["key_id"].as_str().unwrap().to_owned();
+    let uuid = to_uuid(id.parse::<litellm_domain::ids::ApiKeyId>().unwrap().ulid());
+    let flag = || async {
+        sqlx::query_scalar!(
+            r#"SELECT disable_global_guardrails AS "d!" FROM api_keys WHERE id = $1"#,
+            uuid
+        )
+        .fetch_one(&rig.base.pool)
+        .await
+        .unwrap()
+    };
+    assert!(!flag().await, "a new key opts out of nothing");
+    let owner = alice
+        .browser
+        .write(Method::PATCH, &format!("/admin/v1/keys/{id}"))
+        .header("if-match", "\"1\"")
+        .json(&json!({"disable_global_guardrails": true}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(
+        owner.status(),
+        StatusCode::FORBIDDEN,
+        "the key's owner may not remove the global guardrails from it"
+    );
+    assert!(!flag().await);
+    let admin = rig.browser_with("org-admin@example.test", None, true).await;
+    let done = admin
+        .write(Method::PATCH, &format!("/admin/v1/keys/{id}"))
+        .header("if-match", "\"1\"")
+        .json(&json!({"disable_global_guardrails": true}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(done.status(), StatusCode::OK);
+    assert!(flag().await);
+    let shown = admin
+        .get(&format!("/admin/v1/keys/{id}"))
+        .send(&rig.app)
+        .await;
+    assert_eq!(body_json(shown).await["disable_global_guardrails"], true);
+}

@@ -517,6 +517,26 @@ pub(super) fn require_name(what: &str, name: &str) -> Result<(), TenancyError> {
 }
 
 /// The object-permission lists of a team or project: names well formed and not too many.
+/// The most external end-user ids one organization may block, and the longest such id.
+const MAX_BLOCKED_END_USERS: usize = 5_000;
+const MAX_END_USER_ID_CHARS: usize = 256;
+
+fn validate_blocked_end_users(ids: &[String]) -> Result<(), TenancyError> {
+    if ids.len() > MAX_BLOCKED_END_USERS
+        || ids
+            .iter()
+            .any(|id| id.is_empty() || id.chars().count() > MAX_END_USER_ID_CHARS)
+    {
+        return Err(TenancyError::Validation(format!(
+            "`blocked_end_users` holds more than {MAX_BLOCKED_END_USERS} ids or an empty or over-long id"
+        )));
+    }
+    Ok(())
+}
+
+/// The most global guardrails one team may opt out of by id.
+const MAX_OPTED_OUT_GUARDRAILS: usize = 256;
+
 fn validate_object_lists(
     policies: Option<&Vec<String>>,
     prompts: Option<&Vec<String>>,
@@ -731,12 +751,16 @@ where
                 "end_user_cap must not be negative".to_owned(),
             ));
         }
+        if let Some(blocked) = &patch.blocked_end_users {
+            validate_blocked_end_users(blocked)?;
+        }
         // The name is the one profile field an organization administrator edits (design §8.11.2);
         // the model allowlist and the end-user switches and limits stay platform settings.
         let profile_only = patch.allowed_models.is_none()
             && patch.end_user_auto_create.is_none()
             && patch.end_user_cap.is_none()
-            && patch.end_user_default_policy.is_none();
+            && patch.end_user_default_policy.is_none()
+            && patch.blocked_end_users.is_none();
         let action = if profile_only {
             Action::UpdateOrgProfile
         } else {
@@ -789,6 +813,15 @@ where
             patch.allowed_prompts.as_ref(),
             patch.allowed_search_tools.as_ref(),
         )?;
+        if patch
+            .opted_out_global_guardrails
+            .as_ref()
+            .is_some_and(|ids| ids.len() > MAX_OPTED_OUT_GUARDRAILS)
+        {
+            return Err(TenancyError::Validation(format!(
+                "`opted_out_global_guardrails` holds more than {MAX_OPTED_OUT_GUARDRAILS} guardrails"
+            )));
+        }
         if let Some(Some(share)) = patch.ptu_share
             && (share <= rust_decimal::Decimal::ZERO || share > rust_decimal::Decimal::ONE)
         {
