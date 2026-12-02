@@ -340,6 +340,112 @@ class TestMoonshotConfig:
             assert len(result["messages"]) == 1
             assert result["messages"][0]["content"] == "What's the weather?"
 
+    @pytest.mark.parametrize("model", ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"])
+    def test_tool_choice_required_is_sent_as_is_to_kimi_k3(self, model):
+        """Kimi K3 accepts tool_choice="required" (https://platform.kimi.ai/docs/guide/use-tool-choice,
+        checked 2026-12-02), so it must reach the API instead of being swapped for an extra user turn
+        that only asks the model to pick a tool."""
+        messages = [{"role": "user", "content": "What's the weather?"}]
+        result = MoonshotChatConfig().transform_request(
+            model=model,
+            messages=messages,
+            optional_params={
+                "tool_choice": "required",
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            },
+            litellm_params={},
+            headers={},
+        )
+
+        assert result["tool_choice"] == "required"
+        assert [m["content"] for m in result["messages"]] == ["What's the weather?"]
+
+    @pytest.mark.parametrize("model", ["kimi-k3", "kimi-k3.1-pro"])
+    def test_named_tool_choice_on_thinking_model_is_forced_with_required(self, model):
+        """Moonshot answers a named tool_choice with a 400 while thinking is on
+        (https://platform.kimi.ai/docs/guide/use-tool-choice, checked 2026-12-02), and K3 always thinks.
+        The same call is forced by offering only that tool with tool_choice="required"."""
+        weather = {"type": "function", "function": {"name": "get_weather"}}
+        time = {"type": "function", "function": {"name": "get_time"}}
+        result = MoonshotChatConfig().transform_request(
+            model=model,
+            messages=[{"role": "user", "content": "What's the weather?"}],
+            optional_params={
+                "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                "tools": [time, weather],
+            },
+            litellm_params={},
+            headers={},
+        )
+
+        assert result["tool_choice"] == "required"
+        assert result["tools"] == [weather]
+        assert len(result["messages"]) == 1
+
+    def test_named_tool_choice_on_thinking_model_without_required_falls_back_to_the_tool_message(self):
+        """kimi-k2.7-code always thinks and rejects "required" too, so the named tool is the only
+        one offered and the existing "select a tool" message stands in for the forcing."""
+        weather = {"type": "function", "function": {"name": "get_weather"}}
+        result = MoonshotChatConfig().transform_request(
+            model="kimi-k2.7-code",
+            messages=[{"role": "user", "content": "What's the weather?"}],
+            optional_params={
+                "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                "tools": [{"type": "function", "function": {"name": "get_time"}}, weather],
+            },
+            litellm_params={},
+            headers={},
+        )
+
+        assert "tool_choice" not in result
+        assert result["tools"] == [weather]
+        assert result["messages"][-1]["content"] == "Please select a tool to handle the current issue."
+
+    @pytest.mark.parametrize(
+        "thinking_location",
+        ["thinking", "extra_body"],
+    )
+    def test_named_tool_choice_is_kept_when_thinking_is_disabled(self, thinking_location):
+        """kimi-k2.6 with thinking={"type": "disabled"} accepts a named tool_choice, so it is left alone."""
+        tool_choice = {"type": "function", "function": {"name": "get_weather"}}
+        tools = [
+            {"type": "function", "function": {"name": "get_time"}},
+            {"type": "function", "function": {"name": "get_weather"}},
+        ]
+        disabled = {"type": "disabled"}
+        optional_params: dict[str, object] = {"tool_choice": tool_choice, "tools": tools}
+        if thinking_location == "thinking":
+            optional_params["thinking"] = disabled
+        else:
+            optional_params["extra_body"] = {"thinking": disabled}
+
+        result = MoonshotChatConfig().transform_request(
+            model="kimi-k2.6",
+            messages=[{"role": "user", "content": "What's the weather?"}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )
+
+        assert result["tool_choice"] == tool_choice
+        assert result["tools"] == tools
+
+    def test_named_tool_choice_for_unknown_tool_is_left_alone(self):
+        """When the named tool is not in the request there is nothing to narrow to, so the request
+        goes out unchanged and Moonshot reports the problem itself."""
+        tool_choice = {"type": "function", "function": {"name": "missing"}}
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        result = MoonshotChatConfig().transform_request(
+            model="kimi-k3",
+            messages=[{"role": "user", "content": "What's the weather?"}],
+            optional_params={"tool_choice": tool_choice, "tools": tools},
+            litellm_params={},
+            headers={},
+        )
+
+        assert result["tool_choice"] == tool_choice
+        assert result["tools"] == tools
+
     def test_transform_messages_preserves_image_url_content(self):
         """Test that messages with image_url blocks are NOT flattened to strings.
 

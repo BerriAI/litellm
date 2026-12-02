@@ -26,6 +26,18 @@ def _reasoning_effort_string(value: object) -> str | None:
     return effort if isinstance(effort, str) else None
 
 
+def _field(value: object, key: str) -> object:
+    """value[key] when value is a mapping, else None."""
+    return cast(Mapping[str, object], value).get(key) if isinstance(value, Mapping) else None
+
+
+def _accepts_tool_choice_required(model: str) -> bool:
+    """The Kimi K3 series takes tool_choice="required". kimi-k2.6 and kimi-k2.7-code
+    return an error for it, as did the older moonshot-v1 models.
+    https://platform.kimi.ai/docs/api/models-overview"""
+    return model.lower().removeprefix("moonshot/").startswith("kimi-k3")
+
+
 class MoonshotChatConfig(OpenAIGPTConfig):
     @overload
     def _transform_messages(
@@ -102,7 +114,7 @@ class MoonshotChatConfig(OpenAIGPTConfig):
 
         Moonshot AI limitations:
         - functions parameter is not supported (use tools instead)
-        - tool_choice doesn't support "required" value
+        - tool_choice="required" is rejected by models before Kimi K3
         - kimi-thinking-preview doesn't support tool calls at all
 
         A reasoning model additionally takes `reasoning_effort`, which the OpenAI base list this
@@ -128,7 +140,7 @@ class MoonshotChatConfig(OpenAIGPTConfig):
         Map OpenAI parameters to Moonshot AI parameters
 
         Handles Moonshot AI specific limitations:
-        - tool_choice doesn't support "required" value
+        - tool_choice="required" is rejected by models before Kimi K3
         - Temperature <0.3 limitation for n>1
         """
         supported_openai_params: Final = self.get_supported_openai_params(model)
@@ -218,8 +230,15 @@ class MoonshotChatConfig(OpenAIGPTConfig):
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
-        # Add tool_choice="required" message if needed
-        if optional_params.get("tool_choice", None) == "required":
+        # Moonshot rejects a named tool_choice while thinking is on with
+        # "tool_choice 'specified' is incompatible with thinking enabled", so the
+        # request is narrowed to that one tool and forced with "required" instead
+        if self._thinking_enabled(model, optional_params):
+            self._force_named_tool_with_required(optional_params)
+
+        # Kimi K3 accepts tool_choice="required" natively. Older models reject it,
+        # so a message asking for a tool is appended in its place
+        if optional_params.get("tool_choice", None) == "required" and not _accepts_tool_choice_required(model):
             messages = self._add_tool_choice_required_message(
                 messages=messages,
                 optional_params=optional_params,
@@ -237,6 +256,37 @@ class MoonshotChatConfig(OpenAIGPTConfig):
             litellm_params=litellm_params,
             headers=headers,
         )
+
+    @staticmethod
+    def _thinking_enabled(model: str, optional_params: dict[str, object]) -> bool:
+        """Kimi reasoning models think unless the caller turned it off with
+        thinking={"type": "disabled"} (only kimi-k2.6 accepts that)."""
+        if not supports_reasoning(model=model, custom_llm_provider="moonshot"):
+            return False
+        for thinking in (
+            optional_params.get("thinking"),
+            _field(optional_params.get("extra_body"), "thinking"),
+        ):
+            if _field(thinking, "type") == "disabled":
+                return False
+        return True
+
+    @staticmethod
+    def _force_named_tool_with_required(optional_params: dict[str, object]) -> None:
+        """Turn {"type": "function", "function": {"name": X}} into tool_choice="required"
+        with only tool X offered, which forces the same call in a shape Moonshot accepts
+        while thinking. Leaves the request alone when X is not among the tools."""
+        name: Final = _field(_field(optional_params.get("tool_choice"), "function"), "name")
+        tools: Final = optional_params.get("tools")
+        if not isinstance(name, str) or not isinstance(tools, list):
+            return
+        named_tools: Final[list[object]] = [
+            tool for tool in cast(list[object], tools) if _field(_field(tool, "function"), "name") == name
+        ]
+        if not named_tools:
+            return
+        optional_params["tools"] = named_tools
+        optional_params["tool_choice"] = "required"
 
     def _add_tool_choice_required_message(
         self, messages: list[AllMessageValues], optional_params: dict[str, object]
