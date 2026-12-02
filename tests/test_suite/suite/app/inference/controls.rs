@@ -402,8 +402,16 @@ async fn legacy_root_fields_are_refused_with_their_replacement() {
         assert!(
             matches!(
                 &outcome,
-                Err(AppError::InvalidRequest { .. }) | Err(AppError::Upstream(_))
+                Err(AppError::Control(ControlError::Unknown { name, replacement: Some("litellm.num_retries") }))
+                    if name == "num_retries"
             ),
+            "{outcome:?}"
+        );
+        let mut rejected = chat("legacy");
+        rejected["max_retries"] = json!(1);
+        let outcome = rig.call(rejected, &[]).await;
+        assert!(
+            matches!(&outcome, Err(AppError::Control(ControlError::Rejected { name })) if name == "max_retries"),
             "{outcome:?}"
         );
         let conflict = rig
@@ -511,7 +519,10 @@ async fn rbac_capabilities_replace_the_platform_table() {
             .await
             .unwrap();
         let none = RbacCapabilities::default();
-        assert!(none.capabilities(&principal).is_empty(), "the empty table refuses every capability");
+        assert!(
+            none.capabilities(&principal).is_empty(),
+            "the empty table refuses every capability"
+        );
         let table = RbacCapabilities::new(std::collections::BTreeSet::from([
             Capability::DeploymentPin,
             Capability::Mock,
@@ -521,7 +532,10 @@ async fn rbac_capabilities_replace_the_platform_table() {
             granted,
             std::collections::BTreeSet::from([Capability::DeploymentPin, Capability::Mock])
         );
-        assert!(!granted.contains(&Capability::ByokRequest), "a capability the table lacks is refused");
+        assert!(
+            !granted.contains(&Capability::ByokRequest),
+            "a capability the table lacks is refused"
+        );
         let mut other = (*principal).clone();
         other.team = litellm_domain::ids::TeamId::new(ulid::Ulid::new());
         assert_eq!(

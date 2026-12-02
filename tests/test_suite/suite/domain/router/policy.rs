@@ -83,6 +83,7 @@ pub(crate) fn full_routing_policy() -> RoutingPolicy {
             .as_object()
             .cloned()
             .unwrap_or_default(),
+        agentic_cli_drop_params: false,
     }
 }
 

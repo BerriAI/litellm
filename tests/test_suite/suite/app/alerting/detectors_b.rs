@@ -8,14 +8,15 @@ use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use jiff::civil::{Date, Weekday};
 use litellm_app::alerting::{
-    DeprecationDetector, FallbackReport, ProjectedLimitDetector, SpendReports, SpendSettings,
-    TrackingDetector, UserSpendDetector,
+    DailyReport, DeprecationDetector, FallbackReport, ProjectedLimitDetector, SpendReports,
+    SpendSettings, TrackingDetector, UserSpendDetector,
 };
-use litellm_domain::ids::{ModelGroupId, OrgId, UserId};
+use litellm_app::jobs::{Job, Schedule};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId, UserId};
 use litellm_domain::router::policy::RoutingPolicy;
 use litellm_infra_postgres::integrations::PgOpsAlertWriter;
 use litellm_ports::alerting::{
-    FallbackStat, ProjectedAccount, RankBy, SpendAlertSource, SpendRank, UserSpend,
+    DeploymentDay, FallbackStat, ProjectedAccount, RankBy, SpendAlertSource, SpendRank, UserSpend,
 };
 use litellm_ports::clock::Clock;
 use litellm_ports::integration::RepoError;
@@ -48,6 +49,8 @@ struct Fake {
     users: Vec<UserSpend>,
     ranks: Vec<SpendRank>,
     fallbacks: Vec<FallbackStat>,
+    deployments: Vec<DeploymentDay>,
+    deployment_day_calls: Mutex<Vec<Date>>,
     accounts: Vec<ProjectedAccount>,
     unpriced: u64,
     stray: u64,
@@ -81,6 +84,16 @@ impl SpendAlertSource for Fake {
 
     fn fallbacks(&self, _day: Date) -> BoxFuture<'_, Result<Vec<FallbackStat>, RepoError>> {
         Box::pin(async move { Ok(self.fallbacks.clone()) })
+    }
+
+    fn deployment_days(&self, day: Date) -> BoxFuture<'_, Result<Vec<DeploymentDay>, RepoError>> {
+        Box::pin(async move {
+            self.deployment_day_calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(day);
+            Ok(self.deployments.clone())
+        })
     }
 
     fn price_missing_since(&self, _since: Timestamp) -> BoxFuture<'_, Result<u64, RepoError>> {
@@ -487,6 +500,162 @@ async fn price_missing_and_default_partition_sources_emit_failed_tracking_spend_
         .await
         .unwrap();
         assert_eq!(alerts(&db, "failed_tracking_spend").await.len(), 3);
+        db.close().await;
+    })
+    .await;
+}
+
+fn deployment_day(
+    deployment: DeploymentId,
+    requests: u64,
+    errors: u64,
+    duration_ms_sum: u64,
+    output_tokens: u64,
+) -> DeploymentDay {
+    DeploymentDay {
+        deployment,
+        requests,
+        errors,
+        duration_ms_sum,
+        output_tokens,
+    }
+}
+
+/// Seven deployments: the first six fail 1 to 6 times and take 0.1 to 0.6 seconds per output
+/// token; the seventh never failed and produced no output tokens.
+fn busy_world() -> (Vec<DeploymentId>, Vec<DeploymentDay>) {
+    let ids: Vec<DeploymentId> = (0..7).map(|_| DeploymentId::new(Ulid::new())).collect();
+    let mut days: Vec<DeploymentDay> = (0..6)
+        .map(|i| {
+            let n = u64::try_from(i + 1).unwrap();
+            deployment_day(ids[i], 100, n, n * 10_000, 100)
+        })
+        .collect();
+    days.push(deployment_day(ids[6], 50, 0, 5_000, 0));
+    (ids, days)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_daily_report_ranks_the_top_five_failures_and_the_five_slowest_per_output_token() {
+    bounded(async {
+        let db = Db::open("detectors_daily_report").await;
+        let (ids, days) = busy_world();
+        let fake = Arc::new(Fake {
+            deployments: days,
+            ..Fake::default()
+        });
+        let noon = at("2026-12-02T12:07:00Z");
+        let job = DailyReport::new(fake, ops(&db, &noon), noon, &SpendSettings::default());
+        assert_eq!(job.name().0, "alert_detector_daily_report");
+        assert!(matches!(job.schedule(), Schedule::Every(d) if d.as_secs() == 12 * 3600));
+        assert!(
+            job.admin_only(),
+            "a leader task of the admin roles, fenced by the scheduler"
+        );
+        job.detect().await.unwrap();
+        let rows = alerts(&db, "daily_reports").await;
+        assert_eq!(rows.len(), 1);
+        let detail = &rows[0]["detail"];
+        assert_eq!(detail["window_start"], "2026-12-02T00:00:00Z");
+        assert_eq!(detail["window_end"], "2026-12-02T12:00:00Z");
+        assert_eq!(
+            detail["day"], "2026-12-02",
+            "the noon report covers the day so far"
+        );
+        let failures: Vec<String> = detail["top_failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["deployment"].as_str().unwrap().to_owned())
+            .collect();
+        let expected: Vec<String> = ids[1..6].iter().rev().map(ToString::to_string).collect();
+        assert_eq!(
+            failures, expected,
+            "the five with the most errors, worst first"
+        );
+        let slowest = detail["slowest_seconds_per_output_token"]
+            .as_array()
+            .unwrap();
+        assert_eq!(slowest.len(), 5);
+        assert_eq!(slowest[0]["deployment"], ids[5].to_string());
+        assert_eq!(slowest[0]["seconds_per_output_token"], "0.6");
+        assert_eq!(slowest[4]["deployment"], ids[1].to_string());
+        assert!(
+            slowest
+                .iter()
+                .all(|s| s["deployment"] != ids[6].to_string()),
+            "a deployment with no output tokens has no rate"
+        );
+        db.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_midnight_daily_report_covers_the_previous_day_and_a_rerun_in_the_window_repeats_nothing()
+ {
+    bounded(async {
+        let db = Db::open("detectors_daily_window").await;
+        let (_, days) = busy_world();
+        let fake = Arc::new(Fake {
+            deployments: days,
+            ..Fake::default()
+        });
+        let midnight = at("2026-12-02T00:03:00Z");
+        let job = DailyReport::new(
+            fake.clone(),
+            ops(&db, &midnight),
+            midnight,
+            &SpendSettings::default(),
+        );
+        job.detect().await.unwrap();
+        job.detect().await.unwrap();
+        let rows = alerts(&db, "daily_reports").await;
+        assert_eq!(rows.len(), 1, "keyed by the window end");
+        assert_eq!(rows[0]["detail"]["day"], "2026-12-01");
+        assert_eq!(rows[0]["detail"]["window_end"], "2026-12-02T00:00:00Z");
+        let asked = fake.deployment_day_calls.lock().unwrap().clone();
+        assert!(asked.iter().all(|d| d.to_string() == "2026-12-01"));
+        let noon = at("2026-12-02T12:00:00Z");
+        DailyReport::new(fake, ops(&db, &noon), noon, &SpendSettings::default())
+            .detect()
+            .await
+            .unwrap();
+        assert_eq!(
+            alerts(&db, "daily_reports").await.len(),
+            2,
+            "the next window reports again"
+        );
+        db.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_window_without_failures_or_output_tokens_sends_no_daily_report() {
+    bounded(async {
+        let db = Db::open("detectors_daily_empty").await;
+        let id = DeploymentId::new(Ulid::new());
+        let quiet = Arc::new(Fake {
+            deployments: vec![deployment_day(id, 10, 0, 1_000, 0)],
+            ..Fake::default()
+        });
+        let noon = at("2026-12-02T12:00:00Z");
+        for source in [quiet, Arc::new(Fake::default())] {
+            DailyReport::new(
+                source,
+                ops(&db, &noon),
+                noon.clone(),
+                &SpendSettings::default(),
+            )
+            .detect()
+            .await
+            .unwrap();
+        }
+        assert!(alerts(&db, "daily_reports").await.is_empty());
         db.close().await;
     })
     .await;

@@ -98,6 +98,8 @@ struct Facts {
     request_body: Option<Bytes>,
     response_body: Option<Bytes>,
     upstream_request: Option<Bytes>,
+    /// The request asked for redaction (`litellm.logging.redact = true`): no body of it is kept.
+    redact_bodies: bool,
     mcp_server: Option<McpServerId>,
     tool: Option<String>,
     project: Option<ProjectId>,
@@ -442,6 +444,12 @@ impl RequestLogContext {
             .then_some(policy.max_body_bytes as usize)
     }
 
+    /// The request asked for redaction (`litellm.logging.redact = true`, A.3.13.8, which only
+    /// tightens): the record keeps no body of it, whatever the retention policy allows.
+    pub fn set_redact_bodies(&self) {
+        self.with(|f| f.redact_bodies = true);
+    }
+
     pub fn set_bodies(&self, request: Option<Bytes>, response: Option<Bytes>) {
         self.with(|f| {
             if request.is_some() {
@@ -519,6 +527,9 @@ impl RequestLogContext {
         let Some(principal) = facts.principal else {
             return (false, None);
         };
+        if facts.redact_bodies {
+            return (false, None);
+        }
         let effect = guardrail_effect(&facts.guardrails);
         let BodyDecision::Store {
             masked_only,

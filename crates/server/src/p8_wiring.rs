@@ -14,7 +14,7 @@ use litellm_api_http::guardrails::{self as guardrails_http, GuardrailsApi};
 use litellm_api_http::integrations::{self as integrations_http, IntegrationsApi};
 use litellm_app::alerting::{
     AlertAdmin, AlertAdminParts, AlertPipelineWatchdog, AlertRouter, AlertSidecar, ChannelEnv,
-    ChannelSender, DeprecationDetector, DetectorSettings, EgressChannelEnv,
+    ChannelSender, DailyReport, DeprecationDetector, DetectorSettings, EgressChannelEnv,
     EmailInvitationDelivery, FallbackReport, HangingDetector, JobFailureWatch, OutageDetector,
     ProjectedLimitDetector, ProviderBill, ROUTER_NAME, RetryPolicy, SettlementFailureCounter,
     SidecarTargets, SlowDetector, SpendCaptureCheck, SpendReports, SpendSettings,
@@ -850,6 +850,7 @@ impl P8 {
                 clock(),
                 spend_settings.clone(),
             )),
+            Box::new(DailyReport::new(spend(), ops(), clock(), spend_settings)),
             Box::new(FallbackReport::new(spend(), ops(), clock(), spend_settings)),
             Box::new(DeprecationDetector::new(
                 self.snapshot.clone(),
