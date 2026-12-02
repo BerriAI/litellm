@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use futures_util::future::BoxFuture;
 use litellm_app::mcp::McpPrincipal;
 use litellm_app::mcp::bridge::{
-    DEFAULT_MAX_ROUNDS, Expanded, LoopConfig, LoopOutcome, ModelReply, RoundFailure, RoundModel,
-    RoundUsage, StopReason, expand, run_loop, usage_breakdown,
+    DEFAULT_MAX_ROUNDS, Expanded, LoopConfig, LoopEvent, LoopOutcome, ModelReply, RoundFailure,
+    RoundModel, RoundUsage, StopReason, expand, run_loop, run_loop_observed, usage_breakdown,
 };
 use litellm_app::mcp::call::{
     CallSource, McpCallError, ToolCallOutcome, ToolCallRequest, ToolUsage,
@@ -572,4 +572,88 @@ async fn client_disconnect_cancels_loop_and_settles_inflight_tool_call_authorita
         "the in-flight call went through the pipeline, which settles it"
     );
     assert_eq!(outcome.rounds.len(), 1);
+}
+
+#[tokio::test]
+async fn streaming_emits_tool_events_between_rounds() {
+    let expanded = expanded(json!("never"), &["srv-search"]).await;
+    let model = Script::new(vec![
+        calling("c1", "srv-search", 10),
+        answering("final", 30),
+    ]);
+    let invoker = Invoker::default();
+    *invoker.result_text.lock().unwrap() = "42".to_owned();
+    let mut events: Vec<LoopEvent> = Vec::new();
+    let outcome = run_loop_observed(
+        &model,
+        &invoker,
+        &mcp_principal(TriState::Inherit),
+        &expanded,
+        vec![json!({ "role": "user", "content": "go" })],
+        LoopConfig::default(),
+        &CancellationToken::new(),
+        &mut |event| events.push(event),
+    )
+    .await;
+    assert_eq!(outcome.stop, StopReason::Completed);
+    assert_eq!(
+        events,
+        [
+            LoopEvent::ToolCall {
+                round: 0,
+                call_id: "c1".to_owned(),
+                name: "srv-search".to_owned(),
+                arguments: "{\"q\":1}".to_owned(),
+                withheld: false,
+            },
+            LoopEvent::ToolResult {
+                round: 0,
+                call_id: "c1".to_owned(),
+                name: "srv-search".to_owned(),
+                content: "42".to_owned(),
+                withheld: false,
+            },
+        ],
+        "the call and its result are reported after round 0 and before round 1"
+    );
+}
+
+#[test]
+fn a_withheld_event_keeps_what_happened_and_drops_what_was_said() {
+    let call = LoopEvent::ToolCall {
+        round: 2,
+        call_id: "c".to_owned(),
+        name: "n".to_owned(),
+        arguments: "secret".to_owned(),
+        withheld: false,
+    }
+    .withheld();
+    let result = LoopEvent::ToolResult {
+        round: 2,
+        call_id: "c".to_owned(),
+        name: "n".to_owned(),
+        content: "secret".to_owned(),
+        withheld: false,
+    }
+    .withheld();
+    assert_eq!(
+        call,
+        LoopEvent::ToolCall {
+            round: 2,
+            call_id: "c".to_owned(),
+            name: "n".to_owned(),
+            arguments: String::new(),
+            withheld: true,
+        }
+    );
+    assert_eq!(
+        result,
+        LoopEvent::ToolResult {
+            round: 2,
+            call_id: "c".to_owned(),
+            name: "n".to_owned(),
+            content: String::new(),
+            withheld: true,
+        }
+    );
 }

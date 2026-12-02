@@ -4,10 +4,19 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use litellm_app::auth::Principal;
+use futures_util::future::BoxFuture;
+use litellm_app::auth::{Principal, RequestContext};
 use litellm_app::identity::api_auth::ApiAuthentication;
-use litellm_app::mcp::bridge::{RoundFailure, RoundModel};
-use litellm_app::mcp::round::PipelineRoundModel;
+use litellm_app::mcp::McpPrincipal;
+use litellm_app::mcp::bridge::{LoopConfig, RoundFailure, RoundModel};
+use litellm_app::mcp::call::{McpCallError, ToolCallOutcome, ToolCallRequest};
+use litellm_app::mcp::catalog::CatalogTool;
+use litellm_app::mcp::features::FeatureError;
+use litellm_app::mcp::round::{
+    AccessDenied, BridgeMcp, PipelineRoundModel, ToolLoopEntry, ToolLoopReply, ToolLoopService,
+};
+use litellm_domain::mcp::permission::TriState;
+use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::ids::RequestId;
 use litellm_infra_postgres::ids::to_uuid;
 use serde_json::{Value, json};
@@ -126,6 +135,90 @@ async fn a_cancelled_loop_makes_no_call() {
         let outcome = model.round(0, &messages(), &[]).await;
         assert!(outcome.is_err());
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+/// An MCP side that records who the loop made of the caller and offers no tool.
+#[derive(Default)]
+struct RecordingMcp {
+    seen: std::sync::Mutex<Option<(http::HeaderMap, std::collections::HashSet<http::HeaderName>)>>,
+}
+
+impl BridgeMcp for RecordingMcp {
+    fn principal<'a>(
+        &'a self,
+        _principal: Arc<Principal>,
+        _ctx: &'a RequestContext,
+        headers: http::HeaderMap,
+        consumed: std::collections::HashSet<http::HeaderName>,
+    ) -> BoxFuture<'a, Result<McpPrincipal, AccessDenied>> {
+        Box::pin(async move {
+            let mut principal = super::features::mcp_principal(TriState::Inherit);
+            principal.headers = headers.clone();
+            principal.consumed = consumed.clone();
+            *self.seen.lock().unwrap() = Some((headers, consumed));
+            Ok(principal)
+        })
+    }
+
+    fn tools<'a>(
+        &'a self,
+        _principal: &'a McpPrincipal,
+        _scope: &'a RouteScope,
+    ) -> BoxFuture<'a, Result<Vec<CatalogTool>, FeatureError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _principal: &'a McpPrincipal,
+        _scope: &'a RouteScope,
+        _request: ToolCallRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ToolCallOutcome, McpCallError>> {
+        Box::pin(async { Err(McpCallError::UnknownTool) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn gateway_credentials_and_cookies_are_consumed_and_never_forwardable_to_tool_servers() {
+    bounded(async {
+        let rig = stocked("mcp_loop_credentials", Setup::default()).await;
+        let mut body = serde_json::to_value(request("chat")).unwrap();
+        body["messages"] = json!(messages());
+        body["tools"] = json!([{ "type": "mcp", "server_url": "litellm_proxy" }]);
+        let inbound = rig.inbound(
+            body,
+            &[
+                ("authorization", "Bearer gateway-secret"),
+                ("x-litellm-api-key", "gateway-secret"),
+                ("cookie", "session=abc"),
+                ("x-tenant", "acme"),
+            ],
+        );
+        let mcp = Arc::new(RecordingMcp::default());
+        let service = Arc::new(ToolLoopService::new(
+            rig.services(),
+            Arc::clone(&mcp) as Arc<dyn BridgeMcp>,
+            "https://gw.example.com".to_owned(),
+            LoopConfig::default(),
+        ));
+        assert!(service.wants(&inbound.body));
+        let reply = service.chat(inbound).await.unwrap();
+        assert!(matches!(reply, ToolLoopReply::Complete(_)));
+        let (headers, consumed) = mcp.seen.lock().unwrap().take().unwrap();
+        for name in ["authorization", "x-litellm-api-key", "cookie"] {
+            assert!(!headers.contains_key(name), "{name} must not be forwardable");
+            assert!(
+                consumed.contains(&http::HeaderName::from_static(name)),
+                "{name} must be consumed"
+            );
+        }
+        assert_eq!(headers.get("x-tenant").unwrap(), "acme");
+        drained(&rig).await;
         rig.close().await;
     })
     .await;
