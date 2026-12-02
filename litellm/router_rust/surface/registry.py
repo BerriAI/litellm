@@ -767,6 +767,16 @@ def _duplicate_of(step: Mapping[str, object], entry: _BuildEntry) -> bool:
     return entry.duplicate if entry.duplicate is not None else step.get("duplicate_id") is True
 
 
+def escaped_lone_surrogate_name(name: object) -> str | None:
+    if not isinstance(name, str) or name.isascii():
+        return None
+    try:
+        _ = name.encode()
+    except UnicodeEncodeError:
+        return name.encode(errors="backslashreplace").decode()
+    return None
+
+
 def _index_key(value: object) -> str | None:
     """``value`` as a key of the router's name and id indexes: a dict lookup hashes any key and only
     a string can match, so another hashable key finds nothing (``None``), and an unhashable one
@@ -2109,6 +2119,8 @@ class HostRegistry(HostModelInfo):
     def _core_get_model_list(
         self, model_name: str | None = None, team_id: str | None = None
     ) -> list[UntypedEntry] | None:  # mutable-ok: a fresh list, as get_model_list returns
+        if escaped_lone_surrogate_name(model_name) is not None:
+            return []
         with self._deployment_index_lock:
             if model_name is not None and _index_key(model_name) is None:
                 # No index holds it, so `_get_wildcard_deployments` reads it: what the pattern routers raise.
