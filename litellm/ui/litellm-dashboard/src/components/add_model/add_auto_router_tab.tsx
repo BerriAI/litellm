@@ -26,11 +26,7 @@ import { labelWithHint } from "@/components/shared/form/LabelWithHint";
 import { all_admin_roles, isProxyAdminRole } from "@/utils/roles";
 import { canCreateAutoRouterForTeam, canModifyModel, type ModelWriteScope } from "@/utils/modelPermissions";
 import TeamDropdown from "../common_components/team_dropdown";
-import {
-  type AddAutoRouterValues,
-  type AutoRouterCreated,
-  handleAddAutoRouterSubmit,
-} from "./handle_add_auto_router_submit";
+import { type AddAutoRouterValues, handleAddAutoRouterSubmit } from "./handle_add_auto_router_submit";
 import { fetchAutoRouterModels, fetchAvailableModels, type ModelGroup } from "@/components/llm_calls/fetch_models";
 import { autoRouterListKey, fetchAllModelDeployments } from "@/app/(dashboard)/hooks/models/useModels";
 import ComplexityRouterConfig, {
@@ -101,7 +97,7 @@ import {
 } from "./auto_setup";
 
 interface AddAutoRouterTabProps {
-  handleOk: AutoRouterCreated;
+  handleOk: (createdModelId: string | null) => void;
   accessToken: string;
   userRole: string;
   userId?: string | null;

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { modelCreateCall } from "../networking";
 import { toast } from "@/lib/toast";
 import i18n from "@/i18n/i18n";
@@ -16,10 +17,10 @@ export interface AddAutoRouterValues extends AutoRouterCompressionLitellmParams 
 
 export type AutoRouterCreated = (createdModelId: string | null) => void;
 
+const createdModelResponse = z.object({ model_id: z.string() });
+
 const createdModelId = (response: unknown): string | null =>
-  typeof response === "object" && response !== null && "model_id" in response && typeof response.model_id === "string"
-    ? response.model_id
-    : null;
+  createdModelResponse.safeParse(response).data?.model_id ?? null;
 
 export const handleAddAutoRouterSubmit = async (
   values: AddAutoRouterValues,

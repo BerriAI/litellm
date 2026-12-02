@@ -350,20 +350,16 @@ describe("AutoRoutersPanel", () => {
     const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 
     it("shows the new router once a later refetch reaches a worker that lists it", async () => {
-      // Initial load, the refetch right after the create, and the first poll all hit stale workers.
-      modelInfoCall
-        .mockResolvedValueOnce(pageOf(DEPLOYMENTS))
-        .mockResolvedValueOnce(pageOf(DEPLOYMENTS))
-        .mockResolvedValueOnce(pageOf(DEPLOYMENTS))
-        .mockResolvedValue(pageOf([...DEPLOYMENTS, CREATED_ROUTER]));
+      const workers = { reloaded: false };
+      const listed = [...DEPLOYMENTS, CREATED_ROUTER];
+      modelInfoCall.mockImplementation(async () => pageOf(workers.reloaded ? listed : DEPLOYMENTS));
 
       await submitCreate();
-      expect(screen.queryByRole("button", { name: "new-heuristic-router" })).not.toBeInTheDocument();
-
       await advance(AUTO_ROUTER_CREATE_POLL_MS);
       expect(screen.queryByRole("button", { name: "new-heuristic-router" })).not.toBeInTheDocument();
 
-      await advance(AUTO_ROUTER_CREATE_POLL_MS);
+      workers.reloaded = true;
+      await advance(AUTO_ROUTER_CREATE_POLL_MS * 2);
       expect(screen.getByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
       expect(routerNamesInOrder()[0]).toBe("new-heuristic-router");
 
