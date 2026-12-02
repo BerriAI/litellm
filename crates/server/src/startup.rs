@@ -977,6 +977,7 @@ async fn start(
         kek_ids: secrets.keyring.kek_ids(),
         credential_service: Arc::clone(&credential_service),
         team_sealer: ops_sealer,
+        metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
     })?;
     let model_routes = models_wiring::routes(models_wiring::ModelsParts {
         cfg,

@@ -33,6 +33,49 @@ const LICENSE_EXPIRY_SOON: SignedDuration = SignedDuration::from_hours(30 * 24);
 const LICENSE_EXPIRY_IMMINENT: SignedDuration = SignedDuration::from_hours(7 * 24);
 const ACK_SCOPE: &str = "platform";
 
+/// Turns the cumulative drop count into the drops of the last `window` (design §8.26.6, "request
+/// logs are being dropped"): it keeps the samples of the window plus the one just before it as the
+/// baseline. A count that stays at or below `threshold` in the window reads as zero.
+#[derive(Debug)]
+pub struct DropWindow {
+    window: std::time::Duration,
+    threshold: u64,
+    samples: std::collections::VecDeque<(std::time::Instant, u64)>,
+}
+
+impl DropWindow {
+    /// Starts from `total` as of `now`, so drops before the start never count.
+    pub fn new(
+        window: std::time::Duration,
+        threshold: u64,
+        now: std::time::Instant,
+        total: u64,
+    ) -> Self {
+        DropWindow {
+            window,
+            threshold,
+            samples: std::collections::VecDeque::from([(now, total)]),
+        }
+    }
+
+    /// Records `total` as of `now` and returns the drops inside the window when they exceed the
+    /// threshold, else zero.
+    pub fn observe(&mut self, now: std::time::Instant, total: u64) -> u64 {
+        self.samples.push_back((now, total));
+        while self.samples.len() > 1
+            && self
+                .samples
+                .get(1)
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= self.window)
+        {
+            self.samples.pop_front();
+        }
+        let base = self.samples.front().map_or(total, |(_, count)| *count);
+        let dropped = total.saturating_sub(base);
+        if dropped > self.threshold { dropped } else { 0 }
+    }
+}
+
 /// What the warnings are computed from; every field is a fact, not a decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpsSnapshot {
