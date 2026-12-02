@@ -392,6 +392,25 @@ async def test_a_custom_strategys_wildcard_pick_is_served_for_the_requested_mode
     assert [call.model for call in host.calls] == [expected_upstream, expected_upstream]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", ["openai/gpt-4o", "openai/a*b"])
+async def test_a_custom_strategys_pick_among_the_served_deployments_goes_upstream_as_served(
+    make_core: MakeCore, host: ScriptedHost, requested: str
+) -> None:
+    core: Final = make_core(model_list=[deployment("openai/*", "wild", model="openai/*")])
+
+    class FirstServed(FixedStrategy):
+        async def async_get_available_deployment(
+            self, model: str, *args: object, **kwargs: object
+        ) -> dict:  # mutable-ok: the strategy interface's own type  # kwargs-ok: the strategy interface
+            served: Final = await core.select(model, kind="healthy")
+            return served[0]  # pyright: ignore[reportIndexIssue, reportReturnType]  # the healthy list
+
+    core.register_plugin(FirstServed())
+    await core.acompletion(model=requested, messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert [call.model for call in host.calls] == [requested]
+
+
 def test_sync_completion_uses_the_custom_strategys_sync_pick(make_core: MakeCore, host: ScriptedHost) -> None:
     core: Final = make_core(model_list=_two())
     core.register_plugin(FixedStrategy())
