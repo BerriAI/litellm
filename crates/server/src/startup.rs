@@ -61,6 +61,7 @@ use litellm_app::ops::{
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
 use litellm_app::providers::aliases::{AliasTable, AliasedSource};
+use litellm_app::providers::attestation::{ProviderSpecReview, ServedSpecs};
 use litellm_app::resources::BindingSealer;
 use litellm_app::responses::ResponseStore;
 use litellm_app::responses::background::BackgroundRegistry;
@@ -113,6 +114,7 @@ use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_providers_anthropic::SkillsDeps;
@@ -153,6 +155,7 @@ use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::session::SocketDialer;
+use litellm_ports::spec_attestation::SpecAttestationRepo;
 use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
@@ -178,7 +181,7 @@ use crate::ops_wiring::{self, OpsParts};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::p9_wiring;
-use crate::providers::{self, NativeDeps, ProductionCredentials};
+use crate::providers::{self, AppendedSpecs, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
 
 const BOOTSTRAP_CONFIG: &str = "bootstrap_config";
@@ -565,7 +568,9 @@ struct Bootstrap {
     catalog_source: Option<RemoteCatalogSource>,
     /// The built-in provider specs pinned with each activated price catalog version (D28).
     specs: Arc<[StoredSpec]>,
-    /// The same specs, validated, for the adapters.
+    /// The specs appended from `providers.spec_dirs` (design §7.4.6), pinned and served with them.
+    appended: Arc<AppendedSpecs>,
+    /// The built-in specs, validated, for the adapters.
     spec_set: SpecSet,
     /// The names the adapters answer to besides their ids.
     aliases: AliasTable,
@@ -640,6 +645,13 @@ async fn start(
         postgres(cfg, &secrets, &heartbeat, boot.seed.as_deref(), &boot.specs).await?;
     life.pools = Some(pools.clone());
     life.completed(POSTGRES);
+    let attestations = PgSpecAttestationRepo::new(&pools);
+    let attested = attestations.attested_hashes().await.map_err(fail(
+        POSTGRES,
+        Exit::Dependency,
+        "spec_attestations_unreadable",
+    ))?;
+    boot.appended.refresh(&attested);
     let redis_config = cfg.redis.redis_config(secrets.redis.clone());
     let keys = KeySpace::new(&redis_config.key_prefix);
     let redis = RedisClient::connect_lazy(redis_config);
@@ -733,6 +745,7 @@ async fn start(
     register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
     let providers = provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
     let search_providers = p9_wiring::search_providers(&providers.registry);
+    spec_reload_loop(&boot, attestations, life.tasks());
     model_info_loop(
         cfg,
         role,
@@ -1307,6 +1320,7 @@ fn provider_services(
     };
     let built = providers::build(
         &boot.spec_set,
+        &boot.appended,
         &boot.aliases,
         &deps,
         native,
@@ -1314,6 +1328,7 @@ fn provider_services(
     )
     .map_err(fail(SCHEDULER, Exit::Other, "providers_invalid"))?;
     let registry = Arc::clone(&built.registry);
+    boot.appended.built(&registry);
     let credentials = built.credentials(
         snapshot.clone(),
         Arc::clone(service),
@@ -1781,12 +1796,18 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
     let spec_set = SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS)
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?;
-    let aliases = providers::alias_table(&spec_set).map_err(fail(
+    let appended = AppendedSpecs::load(&loaded.config.providers.spec_dirs, &spec_set);
+    let aliases = providers::alias_table(&spec_set, &appended).map_err(fail(
         BOOTSTRAP_CONFIG,
         Exit::Other,
         "provider_aliases_invalid",
     ))?;
-    let specs = spec_set.stored().into();
+    let specs = spec_set
+        .stored()
+        .into_iter()
+        .chain(appended.stored())
+        .collect::<Vec<_>>()
+        .into();
     let limits = loaded.config.uploads.body_limits().map_err(fail(
         BOOTSTRAP_CONFIG,
         Exit::Config,
@@ -1799,6 +1820,7 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         catalog_source,
         specs,
         spec_set,
+        appended,
         aliases,
         limits,
     })
@@ -2330,6 +2352,12 @@ fn scheduler(
     if cfg.oauth.refresh {
         jobs.register(oauth_refresh_job(boot, pools, &redis, &keys, keyring)?);
     }
+    jobs.register(Box::new(ProviderSpecReview {
+        attestations: PgSpecAttestationRepo::new(pools),
+        billing: billing.clone(),
+        snapshot: snapshot.clone(),
+        specs: Arc::clone(&boot.appended) as Arc<dyn ServedSpecs>,
+    }));
     jobs.register(Box::new(ModelDiscovery {
         snapshot: snapshot.clone(),
         providers: Arc::clone(&providers.registry),
@@ -2423,6 +2451,16 @@ fn oauth_refresh_job(
         PgKekStore::new(pools),
         SystemClock,
     )))
+}
+
+/// The re-read of `providers.spec_dirs` and the attestations (a local loop of every instance, so
+/// each serves the same view of the appended specs).
+fn spec_reload_loop(boot: &Bootstrap, attestations: PgSpecAttestationRepo, tasks: Tasks<'_>) {
+    if boot.loaded.config.providers.spec_dirs.is_empty() {
+        return;
+    }
+    let Tasks { stop, set } = tasks;
+    set.spawn(Arc::clone(&boot.appended).reload_loop(attestations, stop.clone()));
 }
 
 /// The upstream model info refresh (a local loop of every instance that serves requests, D35).

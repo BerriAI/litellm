@@ -3,7 +3,10 @@
 //! provider is registered in its crate and not here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use http::HeaderName;
@@ -11,6 +14,7 @@ use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
 use litellm_app::providers::aliases::{AliasError, AliasTable, Declared, builtin_aliases};
+use litellm_app::providers::attestation::{AttestedSpec, ServedSpecs};
 use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
 use litellm_domain::credential::{CredentialKind, CredentialPayload};
@@ -23,6 +27,7 @@ use litellm_infra_cloud_auth::ibm_iam::IBM_IAM_ENDPOINT;
 use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::{Egress, TrustRoots};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_providers_agents::a2a::A2aDeps;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{
@@ -30,6 +35,9 @@ use litellm_infra_providers_aws::{
 };
 use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
+use litellm_infra_providers_compat::quirks::builtin_registry;
+use litellm_infra_providers_compat::spec::KnownIds;
+use litellm_infra_providers_compat::spec_loader::{self, LoadReport, LoadedSpecs};
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
@@ -38,13 +46,18 @@ use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_native::rest::RestDeps;
 use litellm_infra_providers_openai::{AZURE_ID, BuildError, OpenAiDeps, azure};
 use litellm_infra_secrets::{KeyRing, Resolver};
+use litellm_infra_tokenizer::builtin_names;
+use litellm_ports::catalog::StoredSpec;
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
 use litellm_ports::provider::{
     ProviderId, ProviderRegistry, RegistryError, ResolvedCredentials, TokenSource, TokenSourceError,
 };
 use litellm_ports::secrets::SecretResolver;
+use litellm_ports::spec_attestation::SpecAttestationRepo;
 use litellm_util::secret::SecretValue;
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 
 const AWS_REGION_PARAM: &str = "region";
 const GDC_ID: &str = "gdc";
@@ -72,13 +85,21 @@ pub(crate) enum ProvidersError {
 }
 
 /// The alias table of the built-in adapters and the specs, built once at startup.
-pub(crate) fn alias_table(specs: &SpecSet) -> Result<AliasTable, AliasError> {
+pub(crate) fn alias_table(
+    specs: &SpecSet,
+    appended: &AppendedSpecs,
+) -> Result<AliasTable, AliasError> {
     let spec_names = specs.iter().map(|spec| Declared {
         provider: ProviderId(spec.spec().id.clone()),
         aliases: spec.spec().aliases.clone(),
         variants: BTreeMap::new(),
     });
-    AliasTable::from_adapters(builtin_aliases().into_iter().chain(spec_names))
+    AliasTable::from_adapters(
+        builtin_aliases()
+            .into_iter()
+            .chain(spec_names)
+            .chain(appended.declared()),
+    )
 }
 
 /// What the native and family adapters are built from.
@@ -163,6 +184,7 @@ fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps 
 /// consumed by its ports, so the one that formats credentials is a second instance.
 pub(crate) fn build(
     specs: &SpecSet,
+    appended: &AppendedSpecs,
     aliases: &AliasTable,
     deps: &CompatDeps,
     native: NativeDeps,
@@ -187,6 +209,7 @@ pub(crate) fn build(
         litellm_infra_providers_aws::all(bedrock)?,
         litellm_infra_providers_azure_ai::all(deps)?,
         litellm_infra_providers_compat::all(deps, specs)?,
+        litellm_infra_providers_compat::appended(deps, &appended.loaded())?,
     ]
     .concat();
     Ok(Providers {
@@ -868,5 +891,150 @@ impl PassthroughCredentials for ProductionCredentials {
                 }),
             }
         })
+    }
+}
+
+/// How often the appended spec directories are read again.
+const SPEC_RELOAD_PERIOD: Duration = Duration::from_secs(10);
+
+/// The specs appended from `providers.spec_dirs` as served now (design §7.4.6). The adapters are
+/// built once, from the specs loaded at startup; a later reload keeps the served view current:
+/// which names a spec serves and which spec is attested. A changed or new spec gets its adapter at
+/// the next start.
+pub(crate) struct AppendedSpecs {
+    dirs: Vec<PathBuf>,
+    builtin_known: KnownIds,
+    tokenizers: Vec<&'static str>,
+    /// The ids and aliases the adapters were built for.
+    adapters: Mutex<BTreeSet<String>>,
+    registry: OnceLock<Arc<ProviderRegistry>>,
+    current: Mutex<LoadedSpecs>,
+}
+
+impl AppendedSpecs {
+    /// Loads the directories with no attestation known yet: an `attested` spec is served as
+    /// unattested until [`AppendedSpecs::refresh`] has read the attestations.
+    pub(crate) fn load(dirs: &[PathBuf], builtin: &SpecSet) -> Arc<AppendedSpecs> {
+        let tokenizers = builtin_names();
+        let builtin_known = builtin.known();
+        let (loaded, _) = spec_loader::load(
+            dirs,
+            &builtin_known,
+            &tokenizers,
+            builtin_registry(),
+            &|_, _| false,
+            &LoadedSpecs::default(),
+        );
+        Arc::new(AppendedSpecs {
+            dirs: dirs.to_vec(),
+            builtin_known,
+            tokenizers,
+            adapters: Mutex::new(BTreeSet::new()),
+            registry: OnceLock::new(),
+            current: Mutex::new(loaded),
+        })
+    }
+
+    pub(crate) fn loaded(&self) -> LoadedSpecs {
+        lock(&self.current).clone()
+    }
+
+    /// The rows an activated price catalog pins.
+    pub(crate) fn stored(&self) -> Vec<StoredSpec> {
+        lock(&self.current).stored()
+    }
+
+    /// The appended specs' aliases for the alias table.
+    pub(crate) fn declared(&self) -> Vec<Declared> {
+        lock(&self.current)
+            .iter()
+            .map(|spec| Declared {
+                provider: ProviderId(spec.spec().id.clone()),
+                aliases: spec.spec().aliases.clone(),
+                variants: BTreeMap::new(),
+            })
+            .collect()
+    }
+
+    /// Records which names the built adapters serve and hands over the registry they are in.
+    pub(crate) fn built(&self, registry: &Arc<ProviderRegistry>) {
+        *lock(&self.adapters) = lock(&self.current).names();
+        let _ = self.registry.set(Arc::clone(registry));
+    }
+
+    /// Reads the directories again with the attestations in force. The ids of the built-in
+    /// adapters, native ones included, stay unavailable to a file.
+    pub(crate) fn refresh(&self, attested: &BTreeSet<(String, [u8; 32])>) -> LoadReport {
+        let adapters = lock(&self.adapters).clone();
+        let known = match self.registry.get() {
+            Some(registry) => self.builtin_known.with(
+                registry
+                    .ids()
+                    .map(|id| id.0.clone())
+                    .filter(|id| !adapters.contains(id)),
+            ),
+            None => self.builtin_known.clone(),
+        };
+        let mut current = lock(&self.current);
+        let (loaded, report) = spec_loader::load(
+            &self.dirs,
+            &known,
+            &self.tokenizers,
+            builtin_registry(),
+            &|id, hash| attested.contains(&(id.to_owned(), *hash)),
+            &current,
+        );
+        *current = loaded;
+        report
+    }
+
+    /// Reads the attestations and the directories every [`SPEC_RELOAD_PERIOD`] until `stop`.
+    pub(crate) async fn reload_loop(
+        self: Arc<Self>,
+        attestations: PgSpecAttestationRepo,
+        stop: CancellationToken,
+    ) {
+        let mut ticker =
+            tokio::time::interval_at(Instant::now() + SPEC_RELOAD_PERIOD, SPEC_RELOAD_PERIOD);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = ticker.tick() => self.reload_once(&attestations).await,
+            }
+        }
+    }
+
+    async fn reload_once(&self, attestations: &PgSpecAttestationRepo) {
+        let attested = match attestations.attested_hashes().await {
+            Ok(attested) => attested,
+            Err(error) => {
+                tracing::error!(event = "spec_attestations_unreadable", %error);
+                return;
+            }
+        };
+        let report = self.refresh(&attested);
+        if !report.loaded.is_empty() || !report.unavailable.is_empty() {
+            tracing::warn!(
+                event = "appended_provider_specs_changed",
+                loaded = ?report.loaded,
+                unavailable = ?report.unavailable,
+                "the adapter of a loaded spec is rebuilt at the next start"
+            );
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ServedSpecs for AppendedSpecs {
+    fn attested(&self, name: &str) -> Option<AttestedSpec> {
+        lock(&self.current).attested(name)
+    }
+
+    fn serves(&self, provider: &str) -> bool {
+        lock(&self.current).names().contains(provider) || !lock(&self.adapters).contains(provider)
     }
 }

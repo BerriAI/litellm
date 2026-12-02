@@ -4,10 +4,11 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use litellm_app::providers::attestation::deployments_without_spec;
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::spec::{KnownIds, ProviderSpec, SpecError, Trust};
 use litellm_infra_providers_compat::spec_loader::{
-    LoadReport, LoadedSpecs, Refusal, Unreadable, deployments_to_disable, load,
+    LoadReport, LoadedSpecs, Refusal, Unreadable, load,
 };
 use litellm_infra_providers_compat::validate::validate_appended;
 
@@ -374,7 +375,7 @@ fn removed_spec_disables_deployments_that_reference_it() {
     off.row.enabled = false;
     let rows = [gone.row.clone(), alias.row.clone(), kept.row, off.row];
     assert_eq!(
-        deployments_to_disable(&rows, &report.unavailable),
+        deployments_without_spec(&rows, &|provider| !report.unavailable.contains(provider)),
         [gone.row.id, alias.row.id]
     );
 }

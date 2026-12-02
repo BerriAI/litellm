@@ -73,6 +73,11 @@ impl SpecSet {
             .collect()
     }
 
+    /// The ids and aliases of the set, which an appended spec may not take.
+    pub fn known(&self) -> KnownIds {
+        KnownIds::new(self.names())
+    }
+
     pub fn get(&self, id: &str) -> Option<&Arc<ValidatedSpec>> {
         self.specs.get(id).map(|(spec, _, _)| spec)
     }

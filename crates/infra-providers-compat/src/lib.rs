@@ -195,6 +195,20 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ),
 ];
 
+/// One adapter per appended spec being served (§7.4.6).
+pub fn appended(
+    deps: &adapter::CompatDeps,
+    loaded: &spec_loader::LoadedSpecs,
+) -> Result<Vec<litellm_ports::provider::ProviderPorts>, adapter::UnregisteredQuirk> {
+    loaded
+        .iter()
+        .map(|spec| {
+            adapter::CompatAdapter::new(deps.clone(), std::sync::Arc::clone(spec))
+                .map(adapter::CompatAdapter::ports)
+        })
+        .collect()
+}
+
 /// One adapter per spec of the set.
 pub fn all(
     deps: &adapter::CompatDeps,

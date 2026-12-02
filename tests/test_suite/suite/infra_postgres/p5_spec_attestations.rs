@@ -9,7 +9,10 @@ use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::spec::{KnownIds, Trust};
 use litellm_infra_providers_compat::spec_loader::{LoadedSpecs, load};
-use litellm_ports::spec_attestation::{AttestationError, NewAttestation, SpecAttestationRepo};
+use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
+use litellm_ports::spec_attestation::{
+    AttestationError, NewAttestation, SpecAttestationRepo, SpecDependents,
+};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
@@ -99,6 +102,61 @@ impl Harness {
     async fn close(self) {
         self.pool.close().await;
         self.pools.close().await.unwrap();
+    }
+
+    async fn elect(&self, epoch: i64) -> LeaderLease {
+        const JOB: JobName = JobName("provider_spec_review");
+        sqlx::query!(
+            "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, $2)
+             ON CONFLICT (job_name) DO UPDATE SET leader_epoch = EXCLUDED.leader_epoch",
+            JOB.0,
+            epoch
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        LeaderLease {
+            job: JOB,
+            epoch: LeaderEpoch(u64::try_from(epoch).unwrap()),
+            instance: litellm_domain::ids::InstanceId::new(Ulid::new()),
+            last_started: None,
+        }
+    }
+
+    async fn deployment(&self, state: &str) -> DeploymentId {
+        let group = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO model_groups (id, name) VALUES ($1, $2)",
+            group,
+            format!("group-{group}")
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO deployments (id, model_group_id, provider, endpoint, upstream_model, admin_state) \
+             VALUES ($1, $2, 'acme_ai', $3, 'm', $4)",
+            to_uuid(id),
+            group,
+            serde_json::json!({}),
+            state
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        DeploymentId::new(id)
+    }
+
+    async fn admin_state(&self, id: DeploymentId) -> (String, i64) {
+        let row = sqlx::query!(
+            "SELECT admin_state, version FROM deployments WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        (row.admin_state, row.version)
     }
 
     fn evidence() -> serde_json::Value {
@@ -234,22 +292,23 @@ async fn a_flagged_attestation_stops_counting_until_attested_again() {
         let h = harness("p5_attest_flag").await;
         let hash = [3u8; 32];
         let deployment = DeploymentId::new(Ulid::new());
+        let lease = h.elect(1).await;
         assert!(
             !h.repo
-                .flag_breach("acme_ai", &hash, deployment)
+                .flag_breach(&lease, "acme_ai", &hash, deployment)
                 .await
                 .unwrap()
         );
         h.attest("acme_ai", hash).await.unwrap();
         assert!(
             h.repo
-                .flag_breach("acme_ai", &hash, deployment)
+                .flag_breach(&lease, "acme_ai", &hash, deployment)
                 .await
                 .unwrap()
         );
         assert!(
             !h.repo
-                .flag_breach("acme_ai", &hash, deployment)
+                .flag_breach(&lease, "acme_ai", &hash, deployment)
                 .await
                 .unwrap()
         );
@@ -266,6 +325,65 @@ async fn a_flagged_attestation_stops_counting_until_attested_again() {
                 "provider_spec.attested"
             ]
         );
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stale_lease_flags_nothing_and_disables_nothing() {
+    bounded(async {
+        let h = harness("p5_attest_fenced").await;
+        let hash = [4u8; 32];
+        let deployment = h.deployment("enabled").await;
+        h.attest("acme_ai", hash).await.unwrap();
+        let stale = h.elect(1).await;
+        let _current = h.elect(2).await;
+
+        let flagged = h
+            .repo
+            .flag_breach(&stale, "acme_ai", &hash, deployment)
+            .await;
+        assert!(
+            matches!(flagged, Err(AttestationError::Fenced { .. })),
+            "{flagged:?}"
+        );
+        assert!(h.repo.is_attested("acme_ai", &hash).await.unwrap());
+
+        let disabled = h.repo.disable(&stale, &[deployment]).await;
+        assert!(
+            matches!(disabled, Err(AttestationError::Fenced { .. })),
+            "{disabled:?}"
+        );
+        assert_eq!(h.admin_state(deployment).await.0, "enabled");
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabling_dependents_changes_only_enabled_deployments_and_audits_each() {
+    bounded(async {
+        let h = harness("p5_attest_disable").await;
+        let lease = h.elect(1).await;
+        let on = h.deployment("enabled").await;
+        let off = h.deployment("disabled").await;
+        let untouched = h.deployment("enabled").await;
+        let (_, version) = h.admin_state(on).await;
+
+        let changed = h.repo.disable(&lease, &[on, off]).await.unwrap();
+        assert_eq!(changed, [on]);
+        assert_eq!(
+            h.admin_state(on).await,
+            ("disabled".to_owned(), version + 1)
+        );
+        assert_eq!(h.admin_state(off).await.0, "disabled");
+        assert_eq!(h.admin_state(untouched).await.0, "enabled");
+        assert_eq!(h.audit_actions().await, ["deployment.disable"]);
+
+        let again = h.repo.disable(&lease, &[on]).await.unwrap();
+        assert!(again.is_empty());
+        assert_eq!(h.audit_actions().await, ["deployment.disable"]);
         h.close().await;
     })
     .await;
