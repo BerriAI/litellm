@@ -244,28 +244,44 @@ async fn a_client_that_closes_is_answered_with_a_close(#[future(awt)] mut sessio
     ));
 }
 
-#[rstest]
-#[tokio::test]
-async fn a_client_that_goes_away_closes_the_provider_s_session(
-    #[future(awt)] mut session: Session,
-) {
-    drop(session.client);
-    assert!(matches!(
-        session.opened.socket.next().await,
-        Some(Ok(Message::Close(_))) | Some(Err(_)) | None
-    ));
+/// The code of the close `frame` is, or `None` when it is no close.
+fn close_code(frame: Option<Result<Message, tungstenite::Error>>) -> Option<u16> {
+    match frame {
+        Some(Ok(Message::Close(Some(close)))) => Some(close.code.into()),
+        _ => None,
+    }
 }
 
 #[rstest]
 #[tokio::test]
-async fn a_provider_that_goes_away_closes_the_client_s_session(
+async fn a_client_that_goes_away_closes_the_provider_s_session_as_gone(
+    #[future(awt)] mut session: Session,
+) {
+    drop(session.client);
+    assert_eq!(close_code(session.opened.socket.next().await), Some(1001));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_provider_that_goes_away_closes_the_client_s_session_as_gone(
     #[future(awt)] mut session: Session,
 ) {
     drop(session.opened);
-    assert!(matches!(
-        session.client.next().await,
-        Some(Ok(Message::Close(_))) | Some(Err(_)) | None
-    ));
+    assert_eq!(close_code(session.client.next().await), Some(1001));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_provider_that_breaks_the_protocol_closes_the_client_s_session_as_a_protocol_error(
+    #[future(awt)] mut session: Session,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    // A frame header with the reserved bits set, which no extension here negotiates.
+    let stream = session.opened.socket.get_mut();
+    stream.write_all(&[0xF1, 0x00]).await.unwrap();
+    stream.flush().await.unwrap();
+    assert_eq!(close_code(session.client.next().await), Some(1002));
 }
 
 fn refused_with(error: &tungstenite::Error) -> StatusCode {

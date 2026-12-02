@@ -1,4 +1,10 @@
 //! WebSocket pass-through to the providers' own realtime APIs.
+//!
+//! The handshake is answered by hand rather than through axum's `WebSocketUpgrade`, for two
+//! reasons. The provider's socket is opened before the client's `101`, so a provider that refuses
+//! the session is answered as an HTTP refusal with the provider's status, which an upgrade that
+//! has already been accepted cannot do. And both sockets are tungstenite streams, so a frame moves
+//! between them as the same `Message` with no conversion to axum's own frame type and back.
 
 mod error;
 mod provider;
@@ -37,8 +43,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a session is opened with: where the providers' keys are read from and the clients that
 /// reach them.
 pub struct Realtime {
+    /// Where each provider's key and base URL are read, on every session.
     pub environment: Arc<dyn Lookup + Send + Sync>,
+    /// The clients the provider's socket is opened with.
     pub pool: Arc<HttpClientPool>,
+    /// The settings a client is picked from `pool` by.
     pub http: HttpClientConfig,
 }
 
@@ -46,14 +55,21 @@ pub struct Realtime {
 pub fn router(realtime: Arc<Realtime>) -> Router {
     <Provider as strum::VariantArray>::VARIANTS
         .iter()
-        .flat_map(|provider| provider.paths().iter().map(move |path| (*provider, *path)))
-        .fold(Router::new(), |router, (provider, path)| {
-            let realtime = realtime.clone();
-            router.route(
-                path,
-                get(move |request: Request| open(realtime, provider, request)),
-            )
+        .fold(Router::new(), |router, provider| {
+            router.merge(router_for(realtime.clone(), *provider))
         })
+}
+
+/// One provider's realtime paths, for a server that authenticates each provider's callers in
+/// the schemes that provider's clients send. The mounting server authenticates the caller.
+pub fn router_for(realtime: Arc<Realtime>, provider: Provider) -> Router {
+    provider.paths().iter().fold(Router::new(), |router, path| {
+        let realtime = realtime.clone();
+        router.route(
+            path,
+            get(move |request: Request| open(realtime, provider, request)),
+        )
+    })
 }
 
 /// Opens the provider's socket with the provider's key and the client's query, then switches the
@@ -78,7 +94,7 @@ async fn open(
         .client(&realtime.http, ClientVariant::Provider)?;
     let upstream = websocket::connect(
         &client,
-        &provider.url(environment, request.uri().query()),
+        provider.url(environment, request.uri().query())?.as_str(),
         HeaderMap::from_iter([(AUTHORIZATION, authorization)]),
         Some(HANDSHAKE_TIMEOUT),
     )
@@ -107,7 +123,9 @@ async fn open(
 }
 
 /// The `Sec-WebSocket-Accept` that answers `request`, when it is a WebSocket handshake of the one
-/// version there is.
+/// version there is. This is what axum's `WebSocketUpgrade` does inside (the version 13 upgrade
+/// check, then `derive_accept_key` as RFC 6455 section 4.2.2 sets out), done by hand because the
+/// client's `101` is only sent once the provider's handshake has succeeded. The crate doc says why.
 fn accept_key(request: &Request) -> Option<HeaderValue> {
     let headers = request.headers();
     let upgrades = headers

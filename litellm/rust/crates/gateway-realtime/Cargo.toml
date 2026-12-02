@@ -13,6 +13,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 litellm-call-scope.workspace = true
 litellm-env.workspace = true
 litellm-error.workspace = true
+litellm-gateway-auth.workspace = true
 litellm-http.workspace = true
 litellm-secret-value.workspace = true
 serde_json.workspace = true
@@ -21,6 +22,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "time"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["json"] }

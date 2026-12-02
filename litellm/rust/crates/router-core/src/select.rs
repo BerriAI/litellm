@@ -204,7 +204,7 @@ pub fn is_strategy_marker(deployment: &Deployment) -> bool {
 }
 
 /// `litellm_params.use_in_pass_through`, read for truthiness as Python does.
-fn uses_pass_through(deployment: &Deployment) -> bool {
+pub fn uses_pass_through(deployment: &Deployment) -> bool {
     match deployment.raw_params.get("use_in_pass_through") {
         None | Some(serde_json::Value::Null) => false,
         Some(serde_json::Value::Bool(value)) => *value,

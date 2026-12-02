@@ -4460,6 +4460,7 @@ dependencies = [
  "litellm-call-scope",
  "litellm-env",
  "litellm-error",
+ "litellm-gateway-auth",
  "litellm-http",
  "litellm-secret-value",
  "rstest",
@@ -4469,6 +4470,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "url",
 ]
 
 [[package]]

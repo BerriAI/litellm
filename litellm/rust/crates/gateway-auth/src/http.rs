@@ -3,7 +3,8 @@ use std::{ops::Deref, sync::Arc};
 use axum::{
     extract::{FromRequestParts, Request, State},
     http::{
-        header::{AUTHORIZATION, AsHeaderName},
+        HeaderValue,
+        header::{AUTHORIZATION, AsHeaderName, InvalidHeaderValue},
         request::Parts,
     },
     middleware::Next,
@@ -51,23 +52,52 @@ impl CredentialExtractor for BearerOrXApiKey {
     }
 }
 
-/// The key as a provider's own realtime client sends it: `Authorization` holding `Bearer <key>`,
-/// Deepgram's `Token <key>` or, as AssemblyAI's SDK sends it, the key alone. Without a non-empty
-/// `Authorization` the key headers are read as [`BearerOrXApiKey`] reads them.
-pub struct BearerTokenOrBareKey;
+/// One way an `Authorization` header can carry a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorizationHeaderScheme {
+    /// `Bearer <key>`.
+    Bearer,
+    /// `Token <key>`.
+    Token,
+    /// The key alone, with no scheme.
+    Bare,
+}
 
-impl CredentialExtractor for BearerTokenOrBareKey {
+impl AuthorizationHeaderScheme {
+    /// The key `value` carries in this scheme, or `None` when it is not spelled this way.
+    fn key(self, value: &str) -> Option<&str> {
+        match self {
+            Self::Bearer => value.strip_prefix("Bearer "),
+            Self::Token => value.strip_prefix("Token "),
+            Self::Bare => Some(value),
+        }
+    }
+
+    /// `key` spelled in this scheme, as the value of an `Authorization` header marked sensitive.
+    pub fn header_value(self, key: &str) -> Result<HeaderValue, InvalidHeaderValue> {
+        let mut value = HeaderValue::try_from(match self {
+            Self::Bearer => format!("Bearer {key}"),
+            Self::Token => format!("Token {key}"),
+            Self::Bare => key.to_owned(),
+        })?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+}
+
+/// A non-empty `Authorization` read in the first of these schemes that it is spelled in, for a
+/// route whose clients send their key one of a few ways. Without one the key headers are read as
+/// [`BearerOrXApiKey`] reads them. A value in no listed scheme is refused, never read from
+/// another header.
+pub struct AuthorizationSchemes(pub &'static [AuthorizationHeaderScheme]);
+
+impl CredentialExtractor for AuthorizationSchemes {
     fn extract(&self, parts: &Parts) -> Result<Credential, Error> {
         if blank(parts, AUTHORIZATION) {
             return BearerOrXApiKey.extract(parts);
         }
         single(parts, AUTHORIZATION)
-            .map(|value| {
-                value
-                    .strip_prefix("Bearer ")
-                    .or_else(|| value.strip_prefix("Token "))
-                    .unwrap_or(value)
-            })
+            .and_then(|value| self.0.iter().find_map(|scheme| scheme.key(value)))
             .and_then(token)
             .map(Credential::Token)
             .ok_or(Error::InvalidToken)
@@ -261,23 +291,52 @@ mod tests {
     }
 
     #[rstest]
-    #[case::bearer(&[("authorization", "Bearer key")], Some("key"))]
-    #[case::deepgram_token(&[("authorization", "Token key")], Some("key"))]
-    #[case::assemblyai_bare_key(&[("authorization", "key")], Some("key"))]
-    #[case::api_key(&[("api-key", "key")], Some("key"))]
-    #[case::x_api_key(&[("x-api-key", "key")], Some("key"))]
-    #[case::authorization_wins(&[("authorization", "Token token"), ("api-key", "api")], Some("token"))]
-    #[case::empty_authorization_falls_back(&[("authorization", ""), ("api-key", "key")], Some("key"))]
-    #[case::scheme_without_key(&[("authorization", "Token ")], None)]
-    #[case::unknown_scheme(&[("authorization", "Basic key")], None)]
-    #[case::unknown_scheme_does_not_fall_back(&[("authorization", "Basic key"), ("api-key", "api")], None)]
-    #[case::duplicate(&[("authorization", "key"), ("authorization", "key")], None)]
-    #[case::missing(&[], None)]
-    fn bearer_token_or_bare_key_reads_each_realtime_client_s_spelling(
+    #[case::bearer(AuthorizationHeaderScheme::Bearer, "Bearer key")]
+    #[case::token(AuthorizationHeaderScheme::Token, "Token key")]
+    #[case::bare(AuthorizationHeaderScheme::Bare, "key")]
+    fn a_scheme_spells_a_key_as_it_reads_one(
+        #[case] scheme: AuthorizationHeaderScheme,
+        #[case] header: &str,
+    ) {
+        let value = scheme.header_value("key").unwrap();
+        assert_eq!(value, header);
+        assert!(value.is_sensitive());
+        assert_eq!(scheme.key(header), Some("key"));
+    }
+
+    const BEARER_TOKEN: &[AuthorizationHeaderScheme] = &[
+        AuthorizationHeaderScheme::Bearer,
+        AuthorizationHeaderScheme::Token,
+    ];
+    const BEARER_BARE: &[AuthorizationHeaderScheme] = &[
+        AuthorizationHeaderScheme::Bearer,
+        AuthorizationHeaderScheme::Bare,
+    ];
+    const BEARER_ONLY: &[AuthorizationHeaderScheme] = &[AuthorizationHeaderScheme::Bearer];
+
+    #[rstest]
+    #[case::bearer(BEARER_TOKEN, &[("authorization", "Bearer key")], Some("key"))]
+    #[case::token(BEARER_TOKEN, &[("authorization", "Token key")], Some("key"))]
+    #[case::bare_key(BEARER_BARE, &[("authorization", "key")], Some("key"))]
+    #[case::bearer_before_bare(BEARER_BARE, &[("authorization", "Bearer key")], Some("key"))]
+    #[case::token_unlisted(BEARER_ONLY, &[("authorization", "Token key")], None)]
+    #[case::bare_key_unlisted(BEARER_TOKEN, &[("authorization", "key")], None)]
+    #[case::token_read_bare(BEARER_BARE, &[("authorization", "Token key")], None)]
+    #[case::api_key(BEARER_ONLY, &[("api-key", "key")], Some("key"))]
+    #[case::x_api_key(BEARER_ONLY, &[("x-api-key", "key")], Some("key"))]
+    #[case::authorization_wins(BEARER_TOKEN, &[("authorization", "Token token"), ("api-key", "api")], Some("token"))]
+    #[case::empty_authorization_falls_back(BEARER_ONLY, &[("authorization", ""), ("api-key", "key")], Some("key"))]
+    #[case::scheme_without_key(BEARER_TOKEN, &[("authorization", "Token ")], None)]
+    #[case::unknown_scheme(BEARER_BARE, &[("authorization", "Basic key")], None)]
+    #[case::unlisted_scheme_does_not_fall_back(BEARER_ONLY, &[("authorization", "Token key"), ("api-key", "api")], None)]
+    #[case::duplicate(BEARER_BARE, &[("authorization", "key"), ("authorization", "key")], None)]
+    #[case::missing(BEARER_BARE, &[], None)]
+    fn authorization_schemes_read_only_the_listed_spellings(
+        #[case] schemes: &'static [AuthorizationHeaderScheme],
         #[case] headers: &[(&str, &str)],
         #[case] expected: Option<&str>,
     ) {
-        let token = match BearerTokenOrBareKey.extract(&parts(headers)) {
+        let token = match AuthorizationSchemes(schemes).extract(&parts(headers)) {
             Ok(Credential::Token(token)) => Some(token.expose().to_owned()),
             _ => None,
         };

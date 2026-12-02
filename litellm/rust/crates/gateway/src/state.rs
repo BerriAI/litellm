@@ -5,8 +5,8 @@ use futures_util::StreamExt;
 use litellm_config::{Config, Environment, GeneralSettings};
 use litellm_db::Pools;
 use litellm_env::{Lookup, ProcessEnvironment};
-use litellm_gateway_auth::{Auth, BearerTokenOrBareKey};
-use litellm_gateway_realtime::Realtime;
+use litellm_gateway_auth::{Auth, AuthorizationSchemes};
+use litellm_gateway_realtime::{Provider, Realtime};
 use litellm_license::Entitlements;
 use litellm_redis_client::RedisClient;
 use litellm_redis_store::{
@@ -236,10 +236,11 @@ impl AppState {
         )
     }
 
-    /// [`Self::auth`] reading the key as a provider's own realtime client sends it.
-    pub(crate) fn realtime_auth(&self, config: &Config) -> Auth<RustRows> {
+    /// [`Self::auth`] reading a caller's key in the `Authorization` schemes `provider`'s clients
+    /// send.
+    pub(crate) fn realtime_auth(&self, config: &Config, provider: Provider) -> Auth<RustRows> {
         self.auth(config)
-            .with_extractor(Arc::new(BearerTokenOrBareKey))
+            .with_extractor(Arc::new(AuthorizationSchemes(provider.client_schemes())))
     }
 
     /// What a realtime session is opened with: this config's environment, which holds the

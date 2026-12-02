@@ -2,8 +2,12 @@
 
 use axum::http::{HeaderValue, header::InvalidHeaderValue};
 use litellm_env::Lookup;
+use litellm_gateway_auth::AuthorizationHeaderScheme;
 use litellm_secret_value::SecretValue;
 use strum::{IntoStaticStr, VariantArray};
+use url::Url;
+
+use crate::Error;
 
 /// One upstream realtime API. AssemblyAI's EU region is its own upstream, with the same key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr, VariantArray)]
@@ -37,6 +41,15 @@ impl Provider {
             .find(|provider| provider.paths().contains(&path))
     }
 
+    /// The provider a deployment's model names, as Python's `LlmProviders` spells it.
+    pub fn llm_provider(self) -> &'static str {
+        match self {
+            Self::Deepgram => "deepgram",
+            Self::AssemblyAi | Self::AssemblyAiEu => "assemblyai",
+            Self::Mistral => "mistral",
+        }
+    }
+
     /// The variable the provider's key is read from, as the Python proxy's pass-through reads it.
     pub fn key_variable(self) -> &'static str {
         match self {
@@ -46,14 +59,39 @@ impl Provider {
         }
     }
 
+    /// How the provider reads its key, which is how its own SDK sends one.
+    pub fn scheme(self) -> AuthorizationHeaderScheme {
+        match self {
+            Self::Deepgram => AuthorizationHeaderScheme::Token,
+            Self::AssemblyAi | Self::AssemblyAiEu => AuthorizationHeaderScheme::Bare,
+            Self::Mistral => AuthorizationHeaderScheme::Bearer,
+        }
+    }
+
+    /// The `Authorization` schemes a caller's key is read in on this provider's paths: `Bearer`,
+    /// which every LiteLLM client sends, then the provider's own [`Self::scheme`].
+    pub fn client_schemes(self) -> &'static [AuthorizationHeaderScheme] {
+        match self.scheme() {
+            AuthorizationHeaderScheme::Bearer => &[AuthorizationHeaderScheme::Bearer],
+            AuthorizationHeaderScheme::Token => &[
+                AuthorizationHeaderScheme::Bearer,
+                AuthorizationHeaderScheme::Token,
+            ],
+            AuthorizationHeaderScheme::Bare => &[
+                AuthorizationHeaderScheme::Bearer,
+                AuthorizationHeaderScheme::Bare,
+            ],
+        }
+    }
+
+    /// The provider's key, read from `environment` each time it is asked for.
     pub fn key(self, environment: &dyn Lookup) -> Option<SecretValue> {
         environment
             .truthy(self.key_variable())
             .map(SecretValue::new)
     }
 
-    /// The variable that replaces the provider's origin, for the providers the Python proxy
-    /// reads one for.
+    /// A variable that, if set, overrides the provider's origin.
     fn origin_variable(self) -> Option<&'static str> {
         match self {
             Self::Deepgram => Some("DEEPGRAM_API_BASE"),
@@ -79,18 +117,29 @@ impl Provider {
         }
     }
 
-    /// The upstream URL of a session, with the client's query as sent.
-    pub(crate) fn url(self, environment: &dyn Lookup, query: Option<&str>) -> String {
-        let origin = self
+    /// The upstream URL of a session, with the client's query. An overriding origin may be
+    /// `http(s)`, which is read as `ws(s)` as the Python proxy reads it, and its path is kept in
+    /// front of the provider's.
+    pub(crate) fn url(self, environment: &dyn Lookup, query: Option<&str>) -> Result<Url, Error> {
+        let overridden = self
             .origin_variable()
-            .and_then(|variable| environment.truthy(variable));
-        let origin = origin.as_deref().unwrap_or(self.origin());
-        let origin = origin.trim_end_matches('/');
-        let path = self.path();
-        match query {
-            Some(query) => format!("{origin}{path}?{query}"),
-            None => format!("{origin}{path}"),
-        }
+            .and_then(|variable| Some((variable, environment.truthy(variable)?)));
+        let (variable, origin) = match &overridden {
+            Some((variable, origin)) => (*variable, origin.as_str()),
+            None => ("", self.origin()),
+        };
+        let invalid = || Error::InvalidBase(variable);
+        let mut url = Url::parse(origin).map_err(|_| invalid())?;
+        let scheme = match url.scheme() {
+            "ws" | "http" => "ws",
+            "wss" | "https" => "wss",
+            _ => return Err(invalid()),
+        };
+        url.set_scheme(scheme).map_err(|()| invalid())?;
+        let path = format!("{}{}", url.path().trim_end_matches('/'), self.path());
+        url.set_path(&path);
+        url.set_query(query);
+        Ok(url)
     }
 
     /// The `Authorization` value the provider reads its key from.
@@ -98,14 +147,7 @@ impl Provider {
         self,
         key: &SecretValue,
     ) -> Result<HeaderValue, InvalidHeaderValue> {
-        let key = key.expose();
-        let mut value = HeaderValue::try_from(match self {
-            Self::Deepgram => format!("Token {key}"),
-            Self::AssemblyAi | Self::AssemblyAiEu => key.to_owned(),
-            Self::Mistral => format!("Bearer {key}"),
-        })?;
-        value.set_sensitive(true);
-        Ok(value)
+        self.scheme().header_value(key.expose())
     }
 }
 
@@ -152,6 +194,18 @@ mod tests {
         Some("model=voxtral"),
         "ws://127.0.0.1:9000/v1/audio/transcriptions/realtime?model=voxtral"
     )]
+    #[case::https_origin_is_read_as_wss(
+        Provider::Deepgram,
+        &[("DEEPGRAM_API_BASE", "https://deepgram.internal")],
+        None,
+        "wss://deepgram.internal/v1/listen"
+    )]
+    #[case::origin_path_kept(
+        Provider::Mistral,
+        &[("MISTRAL_API_BASE", "http://127.0.0.1:9000/proxy/")],
+        None,
+        "ws://127.0.0.1:9000/proxy/v1/audio/transcriptions/realtime"
+    )]
     #[case::empty_origin_is_unset(
         Provider::Deepgram,
         &[("DEEPGRAM_API_BASE", "")],
@@ -164,7 +218,23 @@ mod tests {
         #[case] query: Option<&str>,
         #[case] url: &str,
     ) {
-        assert_eq!(provider.url(&Variables(variables), query), url);
+        assert_eq!(
+            provider.url(&Variables(variables), query).unwrap().as_str(),
+            url
+        );
+    }
+
+    #[rstest]
+    #[case::not_a_url(&[("DEEPGRAM_API_BASE", "api.deepgram.com")])]
+    #[case::host_and_port(&[("DEEPGRAM_API_BASE", "localhost:9000")])]
+    #[case::another_scheme(&[("DEEPGRAM_API_BASE", "ftp://api.deepgram.com")])]
+    fn an_overriding_origin_that_is_no_websocket_url_names_its_variable(
+        #[case] variables: &'static [(&'static str, &'static str)],
+    ) {
+        assert!(matches!(
+            Provider::Deepgram.url(&Variables(variables), None),
+            Err(Error::InvalidBase("DEEPGRAM_API_BASE"))
+        ));
     }
 
     #[rstest]

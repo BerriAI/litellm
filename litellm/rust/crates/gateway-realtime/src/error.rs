@@ -15,6 +15,8 @@ pub enum Error {
     NotAHandshake,
     #[error("{} is not set, so the gateway holds no key for this provider", .0.key_variable())]
     MissingKey(Provider),
+    #[error("{0} is not an http(s) or ws(s) URL")]
+    InvalidBase(&'static str),
     #[error("the provider's key cannot be sent in a header")]
     UnsendableKey(#[source] InvalidHeaderValue),
     #[error("the provider did not open the session")]
@@ -27,7 +29,9 @@ impl Error {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::NotAHandshake => StatusCode::BAD_REQUEST,
-            Self::MissingKey(_) | Self::UnsendableKey(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::MissingKey(_) | Self::InvalidBase(_) | Self::UnsendableKey(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Self::Upstream(error) => match error.upstream_response() {
                 Some((status, _)) => {
                     StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY)
@@ -44,9 +48,10 @@ impl Error {
                 Some((_, body)) => body.to_owned(),
                 None => Report::new(self).to_string(),
             },
-            Self::NotAHandshake | Self::MissingKey(_) | Self::UnsendableKey(_) => {
-                Report::new(self).to_string()
-            }
+            Self::NotAHandshake
+            | Self::MissingKey(_)
+            | Self::InvalidBase(_)
+            | Self::UnsendableKey(_) => Report::new(self).to_string(),
         }
     }
 }

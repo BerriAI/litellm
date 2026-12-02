@@ -17,13 +17,13 @@ use std::sync::Arc;
 use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
-use litellm_gateway_auth::{Auth, Authenticated, BearerTokenOrBareKey, Preauthenticated};
+use litellm_env::Lookup;
+use litellm_gateway_auth::{Auth, Authenticated, AuthorizationSchemes, Preauthenticated};
 use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
 use litellm_gateway_realtime::Provider;
-use litellm_router_core::{Router, registry::DeploymentFilter};
+use litellm_router_core::{Router, registry::DeploymentFilter, select};
 use serde_json::Value;
-use strum::VariantArray;
 
 use crate::{
     AppState, Gateway, McpServers, StoredConfig,
@@ -90,10 +90,12 @@ pub struct Admit {
     /// The proxy's address and route allowlists, read by the rule the Python proxy reads them with.
     allowlists: Allowlists,
     auth: Auth<RustRows>,
-    /// `auth` reading the key as a provider's own realtime client sends it.
-    realtime_auth: Auth<RustRows>,
-    /// The providers the Rust app holds a key for, so it can open their realtime sessions.
-    realtime_keys: Vec<Provider>,
+    /// Where a realtime provider's key is read, on every handshake: the lookup the realtime
+    /// router opens the session with, so the two never disagree on whether a key is held.
+    provider_keys: Arc<dyn Lookup + Send + Sync>,
+    /// The providers a router deployment serves pass-through calls for (`use_in_pass_through`),
+    /// as their deployments name them. Python takes such a deployment's key before any variable.
+    pass_through_providers: Vec<String>,
     end_users: EndUsers,
     /// How much of a body is read before its caller is authenticated: the proxy's
     /// `max_request_size_mb` when it applies, and never more than the Rust route reads.
@@ -172,12 +174,7 @@ impl Admit {
             environment: state.variables.clone(),
             stored,
             auth: state.auth(config),
-            realtime_auth: state.realtime_auth(config),
-            realtime_keys: Provider::VARIANTS
-                .iter()
-                .copied()
-                .filter(|provider| provider.key(&*state.environment).is_some())
-                .collect(),
+            provider_keys: state.environment.clone(),
             end_users: match (&state.auth_store, state.database_unread) {
                 (Some(store), _) => EndUsers::Store(store.clone()),
                 (None, false) => EndUsers::NoDatabase,
@@ -203,13 +200,19 @@ impl Admit {
     }
 
     fn with_defaults(config: &Config, router: Router, deployed: Vec<Deployed>) -> Self {
+        let pass_through_providers = router
+            .registry()
+            .deployments(&DeploymentFilter::default())
+            .iter()
+            .filter(|deployment| select::uses_pass_through(deployment))
+            .map(|deployment| deployment.provider().to_owned())
+            .collect();
         Self {
+            pass_through_providers,
             router,
             allowlists: Allowlists::new(&config.general_settings),
             auth: host::auth::auth(config, None, false),
-            realtime_auth: host::auth::auth(config, None, false)
-                .with_extractor(Arc::new(BearerTokenOrBareKey)),
-            realtime_keys: Vec::new(),
+            provider_keys: Arc::new(|_: &str| None),
             end_users: EndUsers::NoDatabase,
             unauthenticated_body_limit: MAX_BODY_BYTES,
             config: config.clone(),
@@ -236,7 +239,7 @@ impl Admit {
 
     /// The provider `request` asks a realtime session of, matched on the path without its root
     /// path, as the app routes it.
-    fn realtime(&self, request: &Parts) -> Option<Provider> {
+    fn parse_realtime_request(&self, request: &Parts) -> Option<Provider> {
         let path =
             root_path::Settings::from_environment(&self.environment).route(request.uri.path());
         (request.method == axum::http::Method::GET)
@@ -244,25 +247,27 @@ impl Admit {
             .flatten()
     }
 
-    /// A realtime session is admitted when the config holds nothing only Python honors, the Rust
-    /// app holds the provider's key and serves the caller. A provider whose key is unset goes to
-    /// Python, which may hold one the gateway does not read. No body is read, since a handshake
-    /// has none. No spend is logged for a session yet, so a caller with a budget is not held to
-    /// it here beyond what the caller checks send to Python.
+    /// `auth` reading a caller's key in the `Authorization` schemes `provider`'s clients send.
+    fn realtime_auth(&self, provider: Provider) -> Auth<RustRows> {
+        self.auth
+            .clone()
+            .with_extractor(Arc::new(AuthorizationSchemes(provider.client_schemes())))
+    }
+
+    /// A realtime session is admitted when the `REALTIME` checks pass, the provider's key among
+    /// them, and the Rust app serves the caller. No body is read, since a handshake has none. No
+    /// spend is logged for a session yet, so a caller with a budget is not held to it here beyond
+    /// what the caller checks send to Python.
     async fn admit_realtime(
         &self,
         provider: Provider,
         mut parts: Parts,
         body: Body,
     ) -> Result<Request, (Box<Request>, Reason)> {
-        let unserved = checks::REALTIME
+        if let Some(reason) = checks::REALTIME
             .iter()
             .find_map(|check| check(self, &parts))
-            .or_else(|| {
-                (!self.realtime_keys.contains(&provider))
-                    .then(|| Reason::new(Refused::Settings, provider.key_variable()))
-            });
-        if let Some(reason) = unserved {
+        {
             return Err(refuse(parts, body, reason));
         }
         if request_allowlist::check_allowlists(
@@ -276,7 +281,7 @@ impl Admit {
             return Ok(Request::from_parts(parts, body));
         }
         let authenticated = self
-            .realtime_auth
+            .realtime_auth(provider)
             .authenticate_parts(&parts, Model::Unread)
             .await;
         if let Some(reason) = checks::CALLER
@@ -424,7 +429,7 @@ impl Admit {
         request: Request,
     ) -> Result<Request, (Box<Request>, Reason)> {
         let (mut parts, body) = request.into_parts();
-        if let Some(provider) = self.realtime(&parts) {
+        if let Some(provider) = self.parse_realtime_request(&parts) {
             return self.admit_realtime(provider, parts, body).await;
         }
         if self.is_scrape(&parts) {
@@ -636,11 +641,15 @@ mod tests {
     }
 
     const LISTEN: &str = "/deepgram/v1/listen";
+    const PASS_THROUGH_DEEPGRAM: &str = "model_list:\n  - model_name: deepgram-pass-through\n    litellm_params:\n      model: deepgram/nova-3\n      use_in_pass_through: true\ngeneral_settings:\n  master_key: gateway-key\n";
 
     /// An `Admit` over `yaml` that holds a key for Deepgram and AssemblyAI, and none for Mistral.
     fn holding_realtime_keys(yaml: &str, server_root_path: &str) -> Admit {
         Admit {
-            realtime_keys: vec![Provider::Deepgram, Provider::AssemblyAi],
+            provider_keys: Arc::new(|name: &str| {
+                matches!(name, "DEEPGRAM_API_KEY" | "ASSEMBLYAI_API_KEY")
+                    .then(|| "provider-key".to_owned())
+            }),
             ..scraping(yaml, server_root_path, None)
         }
     }
@@ -666,12 +675,40 @@ mod tests {
         MASTER_KEY,
         Some(Reason::new(Refused::Settings, "MISTRAL_API_KEY"))
     )]
-    #[case::region_whose_key_is_unset(
+    #[case::deepgram_pass_through_deployment(
+        PASS_THROUGH_DEEPGRAM,
+        "",
+        LISTEN,
+        MASTER_KEY,
+        Some(Reason::new(Refused::Settings, "use_in_pass_through"))
+    )]
+    #[case::another_provider_s_pass_through_deployment(
+        PASS_THROUGH_DEEPGRAM,
+        "",
+        "/assemblyai/v3/ws",
+        MASTER_KEY,
+        None
+    )]
+    #[case::region_shares_its_provider_s_key(
         UNLOGGED,
         "",
         "/eu.assemblyai/v3/ws",
         MASTER_KEY,
-        Some(Reason::new(Refused::Settings, "ASSEMBLYAI_API_KEY"))
+        None
+    )]
+    #[case::bare_key_on_deepgram(
+        UNLOGGED,
+        "",
+        LISTEN,
+        ("authorization", "gateway-key"),
+        Some(Reason::new(Refused::Credential, "invalid_token"))
+    )]
+    #[case::token_on_assemblyai(
+        UNLOGGED,
+        "",
+        "/assemblyai/v3/ws",
+        ("authorization", "Token gateway-key"),
+        Some(Reason::new(Refused::Credential, "invalid_token"))
     )]
     #[case::with_a_setting_the_gateway_does_not_honor(
         UNHONORED,
