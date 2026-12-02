@@ -13,7 +13,8 @@ pub use lease::{
     ConfigError, LeaseKeeper, LeaseKeeperHandle, LeaseSettings, lease_renewal, validate,
 };
 pub use recovery::{
-    ExpiredOpHook, RecoveryConfig, RecoveryHookError, RecoveryLoop, worker_is_gone,
+    ExpiredOpHook, HeartbeatWorkerCheck, RecoveryConfig, RecoveryHookError, RecoveryLoop,
+    WorkerCheck, worker_is_gone,
 };
 
 use std::collections::BTreeSet;

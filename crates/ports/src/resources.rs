@@ -4,6 +4,7 @@
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
+use litellm_domain::admin::VisibleScope;
 use litellm_domain::ids::{ApiKeyId, DeploymentId, ModelGroupId, TeamId};
 use litellm_domain::jobs::bounds::GroupBound;
 use litellm_domain::managed::ManagedId;
@@ -113,6 +114,18 @@ pub trait ResourceRepo: Send + Sync {
     fn list<'a>(
         &'a self,
         team: TeamId,
+        kind: &'a str,
+        after: Option<&'a ManagedId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ResourceRow>, ResourceStoreError>>;
+
+    /// The `creating` and `active` resources of `kind` after the cursor, oldest id first, whose
+    /// organization or team `scope` names (an administrator's listing). Only the platform,
+    /// organization and team parts of the scope reach the SQL; a project or an own-objects part
+    /// matches nothing here, so the result never exceeds the scope.
+    fn list_in_scope<'a>(
+        &'a self,
+        scope: &'a VisibleScope,
         kind: &'a str,
         after: Option<&'a ManagedId>,
         limit: u32,

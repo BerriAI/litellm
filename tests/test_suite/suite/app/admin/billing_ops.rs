@@ -2,11 +2,14 @@
 //! design §8.7.1, §8.11.8): the resolution settles the ledger once, releases the reservation,
 //! is idempotent per key, and keeps secrets out of the stored evidence and the audit row.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use jiff::Timestamp;
 use litellm_app::UlidGen;
 use litellm_app::admin::billing_ops::{BillingOpsAdmin, ResolveRequest};
 use litellm_app::admin::failure::AdminFailure;
-use litellm_app::billing::{ManualResolution, Pricing, settle_item_for_end};
+use litellm_app::billing::{HeartbeatWorkerCheck, ManualResolution, Pricing, settle_item_for_end};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::billing::CallEnd;
 use litellm_domain::cost::apply::PricingContext;
@@ -18,6 +21,7 @@ use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::billing_ops::PgBillingOpsRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_ports::billing::BillingRepo;
 use litellm_ports::tenancy::Actor;
 use litellm_util::redaction::SecretRedactor;
@@ -36,6 +40,11 @@ fn admin(l: &Ledger) -> Admin {
         PgIdempotencyRepo::new(&l.pools),
         UlidGen,
         SecretRedactor::new(16).unwrap(),
+        Arc::new(HeartbeatWorkerCheck::new(
+            PgInstanceRegistry::new(&l.pools),
+            litellm_app::SystemClock,
+            Duration::from_secs(600),
+        )),
     )
 }
 
@@ -69,16 +78,16 @@ fn pricing<'a>(l: &Ledger, entry: &'a CatalogEntry, at: Timestamp) -> Pricing<'a
 /// An admitted, dispatched operation on a team budget of 10.00; `settle` also ends the call with
 /// no evidence, which makes it `uncertain`.
 async fn operation(l: &Ledger, settle: bool) -> OperationId {
+    operation_held_by(l, settle, InstanceId::new(Ulid::new())).await
+}
+
+/// [`operation`] whose lease is held by `owner`.
+async fn operation_held_by(l: &Ledger, settle: bool, owner: InstanceId) -> OperationId {
     let deployment: DeploymentId = l.deployment().await;
     let mut batch = l.batch(vec![l.budget(ScopeKind::Team, monthly("10.00"))], "0.50");
     batch.ops[0].deployment = Some(deployment);
     let op = l.repo.admit(batch).await.unwrap().ops[0].clone();
-    let lease = l
-        .repo
-        .dispatch(&[op.id], InstanceId::new(Ulid::new()))
-        .await
-        .unwrap()
-        .lease;
+    let lease = l.repo.dispatch(&[op.id], owner).await.unwrap().lease;
     if settle {
         let entry = gpt4o();
         let item = settle_item_for_end(
@@ -442,6 +451,159 @@ async fn failed_audit_write_rolls_the_settlement_back() {
             .unwrap();
         assert!(!done.replayed);
         assert_eq!(l.state(op).await, "settled");
+    })
+    .await;
+}
+
+/// A live heartbeat for `instance`, as a running gateway instance leaves.
+async fn beat(l: &Ledger, instance: InstanceId) {
+    sqlx::query!(
+        "INSERT INTO instance_heartbeats
+           (instance_id, role, binary_version, schema_sha256, kek_ids, applied_revisions, ready,
+            started_at, last_seen_at)
+         VALUES ($1, 'all', 'test', 'test', '{}', '{}', true, now(), now())",
+        to_uuid(instance.ulid())
+    )
+    .execute(&l.pool)
+    .await
+    .unwrap();
+}
+
+async fn took_over(l: &Ledger, op: OperationId, owner: InstanceId, minutes_ago: i32) {
+    sqlx::query!(
+        "UPDATE billing_operations
+            SET taken_over_from = $2, taken_over_at = now() - $3::int * interval '1 minute'
+          WHERE id = $1",
+        to_uuid(op.ulid()),
+        to_uuid(owner.ulid()),
+        minutes_ago
+    )
+    .execute(&l.pool)
+    .await
+    .unwrap();
+}
+
+async fn resolve_zero(
+    ops: &Admin,
+    actor: &Actor,
+    op: OperationId,
+    key: &str,
+) -> Result<(), AdminFailure> {
+    let (req, raw) = request(Some("0.20"), json!({}));
+    ops.resolve(actor, &op.to_string(), req, key, &raw)
+        .await
+        .map(drop)
+}
+
+#[tokio::test]
+async fn an_uncertain_operation_whose_worker_is_still_alive_is_not_resolved() {
+    bounded(async {
+        let l = Ledger::open("billing_ops_live_worker", 2).await;
+        let ops = admin(&l);
+        let actor = billing_admin(&l);
+        let owner = InstanceId::new(Ulid::new());
+        beat(&l, owner).await;
+        let op = operation_held_by(&l, true, owner).await;
+        assert_eq!(l.state(op).await, "uncertain");
+
+        let refused = resolve_zero(&ops, &actor, op, "k1").await.unwrap_err();
+        assert!(
+            matches!(refused, AdminFailure::StateConflict { .. }),
+            "a live owner that never lost the lease: {refused:?}"
+        );
+        // Taken over, but not yet one full lease TTL (600 s) ago.
+        took_over(&l, op, owner, 5).await;
+        let refused = resolve_zero(&ops, &actor, op, "k2").await.unwrap_err();
+        assert!(
+            matches!(refused, AdminFailure::StateConflict { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(l.state(op).await, "uncertain", "nothing was written");
+        let generation = sqlx::query_scalar!(
+            "SELECT lease_generation FROM billing_operations WHERE id = $1",
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(generation, 1, "the lease was not taken over by the refusal");
+        let resolutions = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_resolutions WHERE operation_id = $1"#,
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(resolutions, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_uncertain_operation_is_resolved_once_its_worker_is_gone() {
+    bounded(async {
+        let l = Ledger::open("billing_ops_gone_worker", 2).await;
+        let ops = admin(&l);
+        let actor = billing_admin(&l);
+        // The owner has no live heartbeat.
+        let silent = operation(&l, true).await;
+        resolve_zero(&ops, &actor, silent, "k1").await.unwrap();
+        assert_eq!(l.state(silent).await, "settled");
+        // The owner is live, but its lease was taken over more than one TTL ago.
+        let owner = InstanceId::new(Ulid::new());
+        beat(&l, owner).await;
+        let taken = operation_held_by(&l, true, owner).await;
+        took_over(&l, taken, owner, 11).await;
+        resolve_zero(&ops, &actor, taken, "k2").await.unwrap();
+        assert_eq!(l.state(taken).await, "settled");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_first_take_over_of_a_lease_keeps_the_previous_owner_and_the_time() {
+    bounded(async {
+        let l = Ledger::open("billing_ops_takeover_facts", 2).await;
+        let worker = InstanceId::new(Ulid::new());
+        let op = operation_held_by(&l, true, worker).await;
+        let facts = |op: OperationId| {
+            let pool = l.pool.clone();
+            async move {
+                sqlx::query!(
+                    "SELECT lease_owner, taken_over_from, taken_over_at FROM billing_operations
+                      WHERE id = $1",
+                    to_uuid(op.ulid())
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let before = facts(op).await;
+        assert!(before.taken_over_from.is_none() && before.taken_over_at.is_none());
+
+        let recovery = InstanceId::new(Ulid::new());
+        l.repo.take_over(op, recovery).await.unwrap();
+        let first = facts(op).await;
+        assert_eq!(first.lease_owner, Some(to_uuid(recovery.ulid())));
+        assert_eq!(first.taken_over_from, Some(to_uuid(worker.ulid())));
+        assert!(first.taken_over_at.is_some());
+
+        let resolver = InstanceId::new(Ulid::new());
+        l.repo.take_over(op, resolver).await.unwrap();
+        let second = facts(op).await;
+        assert_eq!(second.lease_owner, Some(to_uuid(resolver.ulid())));
+        assert_eq!(
+            second.taken_over_from, first.taken_over_from,
+            "the worker, not the recovery"
+        );
+        assert_eq!(second.taken_over_at, first.taken_over_at);
+        let seen = litellm_infra_postgres::billing_ops::PgBillingOpsRepo::new(&l.pools);
+        let worker_facts = litellm_ports::billing_ops::BillingOpsRepo::worker_facts(&seen, op)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(worker_facts.owner, Some(worker));
     })
     .await;
 }

@@ -199,6 +199,9 @@ pub enum AdminResource {
     Skills,
     SubscriptionAccounts,
     UiPlugins,
+    /// Managed vector stores (§8.11.7: P, O, T). Metadata and deletion only; the registry of
+    /// external indexes is not part of the gateway (design gap recorded in §8.11.7).
+    VectorStores,
     /// Management resources of P10 (§8.11). Organization admins reach the tenancy ones in their
     /// own organization; the platform-wide ones (settings of the console, catalog, routing,
     /// pricing, passthrough, health, system, cache, job runs, provider specs) stay platform-only.
@@ -692,6 +695,7 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::ShadowEvals
         | AdminResource::Skills
         | AdminResource::SubscriptionAccounts
+        | AdminResource::VectorStores
         | AdminResource::Projects
         | AdminResource::Settings
         | AdminResource::EndUsers
@@ -908,6 +912,8 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Prompts
                 | AdminResource::Invitations
                 | AdminResource::Integrations
+                // Its own team's managed stores (§8.11.7 scope T).
+                | AdminResource::VectorStores
         ),
         Action::Write(r) => matches!(
             r,
@@ -916,6 +922,7 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Keys
                 | AdminResource::Invitations
                 | AdminResource::Integrations
+                | AdminResource::VectorStores
         ),
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         Action::Inference

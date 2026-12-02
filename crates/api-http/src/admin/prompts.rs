@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use http::StatusCode;
 use litellm_app::prompts::{
     AllowedPrompts, CreatePrompt, CreateSourcedPrompt, IdempotencyRequest, Prompt, PromptError,
-    PromptFlows, PromptVersion, TestPrompt, TestRequest,
+    PromptFlows, PromptSyncSource, PromptSyncStatusFlows, PromptVersion, TestPrompt, TestRequest,
 };
 use litellm_domain::ids::{CredentialId, OrgId, PromptId};
 use litellm_domain::platform::prompt::template::{PromptTemplate, SourceKind};
@@ -55,6 +55,74 @@ where
             service,
             edge,
         })
+}
+
+/// `GET /admin/v1/prompts/sync-status` (design §8.11.7): where the sync of each external-source
+/// prompt the caller may read stands.
+pub fn sync_router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: PromptSyncStatusFlows,
+{
+    Router::new()
+        .route("/admin/v1/prompts/sync-status", get(sync_status::<Au, S>))
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+/// One external-source prompt and the result of its last sync. `outcome` is `success`, `failed` or
+/// `not_run`; `error_summary` is a word of a fixed vocabulary, never text a source answered with.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PromptSyncSourceView {
+    pub prompt_id: String,
+    pub owner_org_id: Option<String>,
+    pub name: String,
+    pub source_kind: String,
+    pub outcome: String,
+    pub last_run_at: Option<String>,
+    pub refs: Option<u32>,
+    pub failed_refs: Option<u32>,
+    pub error_summary: Option<String>,
+    pub last_success_at: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PromptSyncStatusReply {
+    pub sources: Vec<PromptSyncSourceView>,
+}
+
+fn sync_source_view(source: &PromptSyncSource) -> PromptSyncSourceView {
+    let state = source.state.as_ref();
+    PromptSyncSourceView {
+        prompt_id: source.prompt.id.to_string(),
+        owner_org_id: source.prompt.owner_org.map(|org| org.to_string()),
+        name: source.prompt.name.clone(),
+        source_kind: source.prompt.source_kind.as_str().to_owned(),
+        outcome: match state {
+            None => "not_run",
+            Some(state) if state.failed_refs == 0 => "success",
+            Some(_) => "failed",
+        }
+        .to_owned(),
+        last_run_at: state.map(|state| state.finished_at.to_string()),
+        refs: state.map(|state| state.refs),
+        failed_refs: state.map(|state| state.failed_refs),
+        error_summary: state.and_then(|state| state.error_summary.clone()),
+        last_success_at: state.and_then(|state| state.last_success_at.map(|at| at.to_string())),
+    }
+}
+
+async fn sync_status<Au: AdminAuthority, S: PromptSyncStatusFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+) -> Result<Response, AdminError> {
+    let sources = st.service.status(&caller.actor).await?;
+    Ok(ok(&shape(&PromptSyncStatusReply {
+        sources: sources.iter().map(sync_source_view).collect(),
+    })))
 }
 
 impl From<PromptError> for AdminError {

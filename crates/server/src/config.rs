@@ -3151,6 +3151,10 @@ impl Default for PlatformRetentionSection {
 pub(crate) struct PromptsSection {
     pub(crate) max_instructions: u64,
     pub(crate) max_output_bytes: usize,
+    /// How often the leader reads the tracked refs of the prompts whose text lives in an
+    /// external source (design §8.23.1: default 5 minutes).
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) sync_interval: Duration,
 }
 
 impl Default for PromptsSection {
@@ -3159,6 +3163,7 @@ impl Default for PromptsSection {
         PromptsSection {
             max_instructions: limits.max_instructions,
             max_output_bytes: limits.max_output_bytes,
+            sync_interval: Duration::from_secs(300),
         }
     }
 }
@@ -3176,6 +3181,12 @@ impl PromptsSection {
             self.max_output_bytes,
             MIN_PROMPT_OUTPUT_BYTES,
             MAX_PROMPT_OUTPUT_BYTES,
+        )?;
+        within(
+            "prompts.sync_interval",
+            self.sync_interval.as_secs(),
+            MIN_PROMPT_SYNC_SECONDS,
+            MAX_PROMPT_SYNC_SECONDS,
         )
     }
 
@@ -3191,6 +3202,8 @@ const MIN_PROMPT_INSTRUCTIONS: u64 = 1_000;
 const MAX_PROMPT_INSTRUCTIONS: u64 = 10_000_000;
 const MIN_PROMPT_OUTPUT_BYTES: usize = 1024;
 const MAX_PROMPT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MIN_PROMPT_SYNC_SECONDS: u64 = 30;
+const MAX_PROMPT_SYNC_SECONDS: u64 = 86_400;
 
 /// `[a2a]` (plan P9 Task 54, design §8.23.7): the bounds of the agent-to-agent routes. The routes
 /// need `server.public_base_url`, which the agent cards name; without it they are not mounted.

@@ -828,6 +828,52 @@ pub trait PromptSourceRepo: Send + Sync {
     ) -> impl Future<Output = Result<SourcedWrite, PromptRepoError>> + Send;
 }
 
+/// The result of one sync of an external-source prompt: its tracked refs as a whole. `cause` is a
+/// word of a fixed vocabulary (never the text a source answered with) and is `Some` exactly when
+/// `failed_refs` is not zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSyncRun {
+    pub prompt: litellm_domain::ids::PromptId,
+    pub started_at: jiff::Timestamp,
+    pub finished_at: jiff::Timestamp,
+    pub refs: u32,
+    pub failed_refs: u32,
+    pub cause: Option<&'static str>,
+}
+
+/// What the last sync of a prompt did, with the time of the last one that fully succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSyncState {
+    pub started_at: jiff::Timestamp,
+    pub finished_at: jiff::Timestamp,
+    pub refs: u32,
+    pub failed_refs: u32,
+    pub error_summary: Option<String>,
+    pub last_success_at: Option<jiff::Timestamp>,
+}
+
+/// The last sync of one external-source prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSyncStanding {
+    pub prompt: litellm_domain::ids::PromptId,
+    pub state: PromptSyncState,
+}
+
+pub trait PromptSyncRepo: Send + Sync {
+    /// Keeps `run` as the last sync of its prompt, fenced by the lease of the sync job.
+    fn record_run(
+        &self,
+        lease: &crate::jobs::LeaderLease,
+        run: &PromptSyncRun,
+    ) -> impl Future<Output = Result<(), crate::jobs::JobError>> + Send;
+
+    /// The last sync of each of `prompts` that has run, in no particular order.
+    fn standings(
+        &self,
+        prompts: &[litellm_domain::ids::PromptId],
+    ) -> impl Future<Output = Result<Vec<PromptSyncStanding>, PromptRepoError>> + Send;
+}
+
 /// Where a fetched version goes and how it got there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourcedPlacement<'a> {

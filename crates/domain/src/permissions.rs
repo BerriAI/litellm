@@ -101,6 +101,7 @@ resource_names! {
     Skills => "skills",
     SubscriptionAccounts => "subscription_accounts",
     UiPlugins => "ui_plugins",
+    VectorStores => "vector_stores",
     Projects => "projects",
     Analytics => "analytics",
     Settings => "settings",

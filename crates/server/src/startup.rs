@@ -797,6 +797,14 @@ async fn start(
     for job in identity.jobs(&pools)? {
         jobs.register(job);
     }
+    jobs.register(p9_wiring::prompt_sync_job(p9_wiring::PromptSyncParts {
+        cfg,
+        pools: &pools,
+        http: &boot.http,
+        credentials: &credential_service,
+        resolver: &secrets.resolver,
+        snapshot: &snapshot,
+    }));
     let request_log = request_log_services(
         cfg,
         &pools,
@@ -892,6 +900,12 @@ async fn start(
 
     let plane_sealer = Arc::clone(&team_sealer);
     let plane_limiter = Arc::new(RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL));
+
+    let vector_store_resources = p9_wiring::VectorStoreResourceParts {
+        sealer: Arc::clone(&team_sealer) as Arc<dyn BindingSealer>,
+        deleters: providers.families.deleters.clone(),
+        cfg: cfg.resources.resources_config(),
+    };
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -993,6 +1007,8 @@ async fn start(
         providers: probe_providers,
         provider_credentials: probe_credentials,
         team_sealer: Arc::clone(&agents_sealer),
+
+        vector_store_resources,
     });
     let mcp_admin = mcp_gateway::admin(
         mcp_gateway::AdminParts {
