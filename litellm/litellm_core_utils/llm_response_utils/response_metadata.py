@@ -11,6 +11,7 @@ from litellm.constants import LITELLM_DETAILED_TIMING
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs, process_response_headers
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import (
     EmbeddingResponse,
     HiddenParams,
@@ -159,6 +160,14 @@ def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject
     return _origin(called)
 
 
+def _stream_cost_unknown_yet(result: object, cache_hit: bool | None) -> bool:
+    return (
+        isinstance(result, CustomStreamWrapper)
+        and cache_hit is not True
+        and result.hidden_params.get("response_cost") is None
+    )
+
+
 class ResponseMetadata:
     """
     Handles setting and managing `_hidden_params`, `response_time_ms`, and `litellm_overhead_time_ms` for LiteLLM responses
@@ -197,7 +206,9 @@ class ResponseMetadata:
                 logging_obj,
             ),
             "model_id": model_id,
-            "response_cost": logging_obj.response_cost_calculator(
+            "response_cost": None
+            if _stream_cost_unknown_yet(self.result, cache_hit)
+            else logging_obj.response_cost_calculator(
                 result=self.result,
                 litellm_model_name=model,
                 router_model_id=model_id,

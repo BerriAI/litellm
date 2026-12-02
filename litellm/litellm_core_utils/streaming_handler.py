@@ -2709,6 +2709,14 @@ class CustomStreamWrapper:
         if self.sent_last_chunk is True and not self.send_stream_usage:
             self._set_final_chunk_usage(chunk)
 
+    def _record_final_response_cost(
+        self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
+    ) -> None:
+        if self._hidden_params.get("response_cost") is None:
+            self._hidden_params["response_cost"] = (get_hidden_params(complete_streaming_response) or {}).get(
+                "response_cost"
+            )
+
     def __next__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopIteration
@@ -2822,6 +2830,7 @@ class CustomStreamWrapper:
                     )
                     _stamp_served_service_tier(response, complete_streaming_response)
                     _stamp_usage_cost(response, complete_streaming_response)
+                    self._record_final_response_cost(complete_streaming_response)
                     try:
                         _cache_copy = complete_streaming_response.model_copy(deep=True)
                         _log_copy = complete_streaming_response.model_copy(deep=True)
@@ -3056,6 +3065,7 @@ class CustomStreamWrapper:
                 )
                 _stamp_served_service_tier(response, complete_streaming_response)
                 _stamp_usage_cost(response, complete_streaming_response)
+                self._record_final_response_cost(complete_streaming_response)
                 try:
                     _copy = complete_streaming_response.model_copy(deep=True)
                 except RuntimeError:

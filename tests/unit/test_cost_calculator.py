@@ -27,9 +27,11 @@ from litellm.litellm_core_utils.fallback_generalizations import (
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_model_response_object,
 )
+from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.fireworks_ai.cost_calculator import get_base_model_for_pricing
@@ -11040,6 +11042,129 @@ def test_streamed_custom_pricing_cost_matches_non_streamed_cost() -> None:
     assert rebuilt.choices[0].message.content == non_streamed.choices[0].message.content == "I am ready to help."
     assert non_streamed._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
     assert streamed_cost == pytest.approx(non_streamed._hidden_params["response_cost"])
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_wrapper_response_cost_updated_after_exhaustion(async_mode: bool) -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    request: Final = {
+        "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "sk-test",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        **_CUSTOM_PRICING_RATES,
+    }
+
+    stream: Final = await litellm.acompletion(**request) if async_mode else litellm.completion(**request)
+    assert stream._hidden_params.get("response_cost") is None
+
+    chunks: Final = [chunk async for chunk in stream] if async_mode else list(stream)
+
+    assert stream._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+    assert chunks[-1]._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_wrapper_unpriced_model_leaves_response_cost_none() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    request: Final = {
+        "model": "openai/totally-unpriced-model-xyz",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "sk-test",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+    stream: Final = await litellm.acompletion(**request)
+    assert stream._hidden_params.get("response_cost") is None
+
+    async for _ in stream:
+        pass
+
+    assert stream._hidden_params.get("response_cost") is None
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.asyncio
+@respx.mock
+async def test_cached_stream_wrapper_stays_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    upstream: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_custom_pricing_upstream
+    )
+    request: Final = {
+        "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "sk-test",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "caching": True,
+        **_CUSTOM_PRICING_RATES,
+    }
+    first: Final = await litellm.acompletion(**request)
+    async for _ in first:
+        pass
+    await asyncio.sleep(0.5)
+
+    cached: Final = await litellm.acompletion(**request)
+    assert cached._hidden_params["response_cost"] == 0.0
+    async for _ in cached:
+        pass
+
+    assert upstream.call_count == 1
+    assert cached._hidden_params["response_cost"] == 0.0
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+async def test_pre_priced_stream_wrapper_keeps_its_cost(async_mode: bool) -> None:
+    started: Final = datetime.datetime(2026, 1, 1, 12, 0, 0)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=True,
+        call_type="acompletion" if async_mode else "completion",
+        start_time=started,
+        litellm_call_id="pre-priced-stream",
+        function_id="f",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini", litellm_params={}, optional_params={}, custom_llm_provider="openai"
+    )
+    every_round_cost: Final = 0.0123
+    stream: Final = litellm.CustomStreamWrapper(
+        completion_stream=MockResponseIterator(
+            model_response=ModelResponse(
+                model="gpt-4o-mini",
+                choices=[Choices(index=0, message=Message(role="assistant", content="done"), finish_reason="stop")],
+                usage=Usage(prompt_tokens=7, completion_tokens=4, total_tokens=11),
+            )
+        ),
+        model="gpt-4o-mini",
+        custom_llm_provider="openai",
+        logging_obj=logging_obj,
+        response_cost=every_round_cost,
+    )
+
+    update_response_metadata(
+        result=stream,
+        logging_obj=logging_obj,
+        model="gpt-4o-mini",
+        kwargs={},
+        start_time=started,
+        end_time=started + datetime.timedelta(seconds=1),
+    )
+    assert stream._hidden_params["response_cost"] == every_round_cost
+
+    _ = [chunk async for chunk in stream] if async_mode else list(stream)
+
+    assert stream._hidden_params["response_cost"] == every_round_cost
 
 
 @pytest.mark.parametrize(
