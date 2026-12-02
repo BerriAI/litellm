@@ -2,7 +2,7 @@
 //! design §7.3, §8.13). Each adapter family crate assembles its own adapters in `all`, so a new
 //! provider is registered in its crate and not here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -148,13 +148,13 @@ fn google_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> GoogleDeps {
     }
 }
 
-fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps {
+fn anthropic_deps(deps: &CompatDeps, betas: BetaPolicy) -> AnthropicDeps {
     AnthropicDeps {
         http: deps.http.clone(),
         global_policy: deps.global_policy.clone(),
         prices: Arc::clone(&deps.prices),
         clock: Arc::clone(&deps.clock),
-        betas: BetaPolicy::new(betas.iter().cloned()),
+        betas,
         estimate_margin_permille: deps.estimate_margin_permille,
     }
 }
@@ -166,7 +166,7 @@ pub(crate) fn build(
     aliases: &AliasTable,
     deps: &CompatDeps,
     native: NativeDeps,
-    anthropic_betas: BTreeSet<String>,
+    anthropic_betas: BetaPolicy,
 ) -> Result<Providers, ProvidersError> {
     let NativeDeps {
         ollama,
@@ -181,7 +181,7 @@ pub(crate) fn build(
     let ports = [
         litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps),
         litellm_infra_providers_agents::all(agents),
-        litellm_infra_providers_anthropic::all(anthropic_deps(deps, &anthropic_betas), skills),
+        litellm_infra_providers_anthropic::all(anthropic_deps(deps, anthropic_betas), skills),
         litellm_infra_providers_openai::all(deps, openai)?,
         litellm_infra_providers_google::all(google.clone(), google_native),
         litellm_infra_providers_aws::all(bedrock)?,

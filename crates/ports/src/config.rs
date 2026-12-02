@@ -521,6 +521,8 @@ pub struct GlobalConfig {
     pub deployments: Vec<DeploymentRow>,
     pub credentials: Vec<CredentialRow>,
     pub active_catalog: Option<CatalogVersionMeta>,
+    /// The active Anthropic beta header catalog version (design §8.23.19).
+    pub active_beta_headers: Option<CatalogVersionMeta>,
     pub kek: Option<KekState>,
     /// The newest price-override revision; an operation is priced under it (§8.8).
     pub overrides_revision: u64,

@@ -35,7 +35,7 @@ use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
 use litellm_app::cache::ResponseCache;
 use litellm_app::cache::retention::{RetentionDefaults, SnapshotRetention};
 use litellm_app::catalog::CatalogRefreshJob;
-use litellm_app::catalog::SnapshotPrices;
+use litellm_app::catalog::{SnapshotBetaPlacements, SnapshotPrices};
 use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ConfigSnapshotSource, ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
@@ -61,6 +61,9 @@ use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
+use litellm_app::platform::beta_headers::{
+    BetaHeaderLimits, BetaHeadersRefreshJob, summary_of as beta_headers_summary,
+};
 use litellm_app::providers::aliases::{AliasTable, AliasedSource};
 use litellm_app::resources::BindingSealer;
 use litellm_app::responses::ResponseStore;
@@ -79,7 +82,7 @@ use litellm_domain::cost::catalog::IntegrityLimits;
 use litellm_domain::ids::{InstanceId, OrgId};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
-use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
+use litellm_infra_catalog::embedded::{self, EMBEDDED_BETA_HEADERS, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_cloud_auth::device_flow::{
     COPILOT_TOKEN_URL, CopilotTokenExchange, OauthTokenExchange,
@@ -91,6 +94,7 @@ use litellm_infra_http::{Egress, HttpClients, SystemResolver};
 use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
+use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
@@ -116,7 +120,7 @@ use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
-use litellm_infra_providers_anthropic::SkillsDeps;
+use litellm_infra_providers_anthropic::{BetaPolicy, SkillsDeps};
 use litellm_infra_providers_compat::adapter::CompatDeps;
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
@@ -564,6 +568,8 @@ struct Bootstrap {
     seed: Option<String>,
     http: HttpClients,
     catalog_source: Option<RemoteCatalogSource>,
+    /// The remote source of the beta header catalog; none runs on the embedded document only.
+    beta_headers_source: Option<RemoteCatalogSource>,
     /// The built-in provider specs pinned with each activated price catalog version (D28).
     specs: Arc<[StoredSpec]>,
     /// The same specs, validated, for the adapters.
@@ -943,6 +949,12 @@ async fn start(
         search_providers: search_providers.clone(),
         providers: probe_providers,
         provider_credentials: probe_credentials,
+        beta_headers: p9_wiring::BetaHeadersParts {
+            source: boot.beta_headers_source.clone(),
+            limits: BetaHeaderLimits {
+                min_retained_permille: cfg.catalog.beta_headers.min_retained_permille,
+            },
+        },
     });
     let mcp_admin = mcp_gateway::admin(
         mcp_gateway::AdminParts {
@@ -1316,7 +1328,8 @@ fn provider_services(
         &boot.aliases,
         &deps,
         native,
-        cfg.providers.anthropic.betas.clone(),
+        BetaPolicy::new(cfg.providers.anthropic.betas.iter().cloned())
+            .with_catalog(Arc::new(SnapshotBetaPlacements::new(snapshot.clone()))),
     )
     .map_err(fail(SCHEDULER, Exit::Other, "providers_invalid"))?;
     let registry = Arc::clone(&built.registry);
@@ -1777,6 +1790,11 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         Exit::Config,
         "config_invalid",
     ))?;
+    let beta_headers_source = loaded.config.beta_headers_source(&http).map_err(fail(
+        BOOTSTRAP_CONFIG,
+        Exit::Config,
+        "config_invalid",
+    ))?;
     let seed = loaded
         .config
         .seed
@@ -1803,6 +1821,7 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         seed,
         http,
         catalog_source,
+        beta_headers_source,
         specs,
         spec_set,
         aliases,
@@ -2023,6 +2042,24 @@ async fn postgres(
         .await
         .map_err(|error| catalog_failure(POSTGRES, error))?;
     tracing::info!(version = %catalog.id, activated = catalog.activated, "embedded_catalog_stored");
+    let beta_headers = embedded::beta_headers_document().map_err(fail(
+        POSTGRES,
+        Exit::Other,
+        "beta_headers_catalog_invalid",
+    ))?;
+    let beta_headers = PgCatalogStore::new(&pools, Arc::new(UlidGen))
+        .upsert_embedded_raw(
+            DocKind::BetaHeaders,
+            EMBEDDED_BETA_HEADERS,
+            &beta_headers_summary(&beta_headers),
+        )
+        .await
+        .map_err(|error| catalog_failure(POSTGRES, error))?;
+    tracing::info!(
+        version = %beta_headers.id,
+        activated = beta_headers.activated,
+        "embedded_beta_headers_catalog_stored"
+    );
     let state = PgKekStore::new(&pools)
         .initialize(cfg.kek.first())
         .await
@@ -2264,6 +2301,18 @@ fn scheduler(
             limits: IntegrityLimits::default(),
             interval: refresh.interval,
             specs: Arc::clone(&boot.specs),
+        }));
+    }
+    if let Some(source) = boot.beta_headers_source.clone() {
+        jobs.register(Box::new(BetaHeadersRefreshJob {
+            source,
+            store: PgCatalogStore::new(pools, Arc::new(UlidGen)),
+            repo: PgBetaHeaderRepo::new(pools, Arc::new(UlidGen)),
+            clock: SystemClock,
+            poll: cfg.catalog.beta_headers.poll_interval,
+            limits: BetaHeaderLimits {
+                min_retained_permille: cfg.catalog.beta_headers.min_retained_permille,
+            },
         }));
     }
     let retention = &cfg.billing.retention;

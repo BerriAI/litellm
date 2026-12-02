@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use litellm_domain::catalog::beta_headers::Catalog as BetaCatalog;
 use litellm_domain::cost::backfill::CostAdjustments;
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
 use litellm_domain::cost::price::Markup;
@@ -20,6 +21,9 @@ pub struct Snapshot {
     pub orgs: im::HashMap<OrgId, Arc<OrgConfig>>,
     /// The active price catalog, loaded together with the snapshot that names it.
     pub catalog: Option<Arc<CatalogDocument>>,
+    /// The active Anthropic beta header catalog, loaded with the snapshot that names it. `None`
+    /// when no version is active or the active one does not load and none was held before.
+    pub beta_headers: Option<Arc<BetaCatalog>>,
     /// The catalog with the entries an organization holds laid over it, for each organization that
     /// holds any. Only that organization's private deployments are priced from it (§8.8).
     pub org_catalogs: im::HashMap<OrgId, Arc<CatalogDocument>>,
@@ -163,6 +167,7 @@ impl Shared {
                 deployments: Vec::new(),
                 credentials: Vec::new(),
                 active_catalog: None,
+                active_beta_headers: None,
                 kek: None,
                 overrides_revision: 0,
                 price_overrides: None,
@@ -173,6 +178,7 @@ impl Shared {
             }),
             orgs: im::HashMap::new(),
             catalog: None,
+            beta_headers: None,
             org_catalogs: im::HashMap::new(),
             cost_adjustments: Arc::default(),
             generation: 0,

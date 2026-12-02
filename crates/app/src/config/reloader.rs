@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use litellm_domain::catalog::beta_headers::{self, Catalog as BetaCatalog, MAX_BETA_CATALOG_BYTES};
 use litellm_domain::ids::OrgId;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError};
 use litellm_ports::clock::Clock;
@@ -327,6 +328,7 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
             global: Arc::clone(&applied.global),
             orgs,
             catalog: applied.catalog.clone(),
+            beta_headers: applied.beta_headers.clone(),
             org_catalogs: applied.org_catalogs.clone(),
             cost_adjustments: Arc::clone(&applied.cost_adjustments),
             generation,
@@ -350,6 +352,7 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
         let data = self.source.load_full().await?;
         let prev = self.shared.snapshot.load_full();
         let catalog = self.resolve_catalog(&prev, &data.global).await?;
+        let beta_headers = self.resolve_beta_headers(&prev, &data.global).await;
         let (org_catalogs, cost_adjustments) = price_overlays(&prev, &catalog, &data.global);
         let global = if *prev.global == data.global {
             Arc::clone(&prev.global)
@@ -370,6 +373,7 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
             global,
             orgs,
             catalog,
+            beta_headers,
             org_catalogs,
             cost_adjustments,
             generation,
@@ -408,6 +412,40 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
             global.overrides_revision,
             &global.price_overrides,
         )))
+    }
+
+    /// Reuses the previous beta header catalog when the active version did not change. A version
+    /// that cannot be read or does not parse keeps the catalog held before (last good) and is
+    /// logged; the first load of such a version leaves none, which strips every beta.
+    async fn resolve_beta_headers(
+        &self,
+        prev: &Snapshot,
+        global: &GlobalConfig,
+    ) -> Option<Arc<BetaCatalog>> {
+        let meta = global.active_beta_headers.as_ref()?;
+        if let Some(old) = &prev.global.active_beta_headers
+            && old.id == meta.id
+        {
+            return prev.beta_headers.clone();
+        }
+        let loaded = self
+            .catalog
+            .load_raw(meta.id, MAX_BETA_CATALOG_BYTES)
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|raw| beta_headers::parse(&raw).map_err(|issue| issue.to_string()));
+        match loaded {
+            Ok(catalog) => Some(Arc::new(catalog)),
+            Err(reason) => {
+                tracing::error!(
+                    event = "beta_headers_catalog_unusable",
+                    version = %meta.id,
+                    %reason,
+                    "keeping the last good beta header catalog"
+                );
+                prev.beta_headers.clone()
+            }
+        }
     }
 
     fn mark_synced(&self) {

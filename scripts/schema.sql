@@ -659,6 +659,11 @@ CREATE TABLE catalog_provider_specs (
   spec_hash text NOT NULL CHECK (spec_hash ~ '^[0-9a-f]{64}$'), content text NOT NULL,
   PRIMARY KEY (catalog_version_id, spec_id)
 );
+-- Anthropic beta header 目录的定时刷新（§8.23.19）：有行即已配置；`last_run_at` 与 `last_error` 由领导任务在每次拉取尝试后写入，状态对全部实例一致
+CREATE TABLE beta_header_schedule (
+  id smallint PRIMARY KEY CHECK (id = 1), interval_hours integer NOT NULL CHECK (interval_hours BETWEEN 1 AND 8760),
+  last_run_at timestamptz, last_error text, updated_at timestamptz NOT NULL DEFAULT now()
+);
 -- P5 Task 12：运行时追加 spec 的 attested 证明（§7.4.6），按 spec 内容 hash 一行
 CREATE TABLE provider_spec_attestations (
   spec_id text NOT NULL, spec_hash bytea NOT NULL CHECK (octet_length(spec_hash) = 32),

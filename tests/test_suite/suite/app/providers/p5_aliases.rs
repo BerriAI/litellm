@@ -235,6 +235,7 @@ fn aliased_rows() -> (Rows, AliasTable) {
         ],
         model_groups: Vec::new(),
         active_catalog: None,
+        active_beta_headers: None,
         kek: None,
         overrides_revision: 0,
         price_overrides: None,
