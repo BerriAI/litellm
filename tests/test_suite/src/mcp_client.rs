@@ -37,6 +37,48 @@ pub const VERSIONS: [&str; 5] = [
 /// The path of the legacy HTTP+SSE stream.
 pub const LEGACY_SSE_PATH: &str = "/mcp/sse";
 
+/// The first protocol version whose requests mirror the method and the name into the standard
+/// headers `Mcp-Method` and `Mcp-Name` (SEP-2243); the server refuses a request without them.
+const STANDARD_HEADERS_VERSION: &str = "2026-07-28";
+
+/// The `Mcp-Method` and `Mcp-Name` headers a client of `STANDARD_HEADERS_VERSION` or later sends
+/// with `body`, unless `extra` already carries them (a test that sends them wrong sets them itself).
+fn standard_headers(extra: &[(&str, &str)], body: &Value) -> Vec<(&'static str, String)> {
+    let version = extra
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(PROTOCOL_VERSION_HEADER))
+        .map(|(_, value)| *value);
+    let Some(method) = body.get("method").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    if version.is_none_or(|version| version < STANDARD_HEADERS_VERSION) {
+        return Vec::new();
+    }
+    let carried = |header: &str| {
+        extra
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(header))
+    };
+    let mut headers = Vec::new();
+    if !carried("mcp-method") {
+        headers.push(("mcp-method", method.to_owned()));
+    }
+    let key = match method {
+        "tools/call" | "prompts/get" => Some("name"),
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => Some("uri"),
+        _ => None,
+    };
+    let name = key
+        .and_then(|key| body.pointer(&format!("/params/{key}")))
+        .and_then(Value::as_str);
+    if let Some(name) = name
+        && !carried("mcp-name")
+    {
+        headers.push(("mcp-name", name.to_owned()));
+    }
+    headers
+}
+
 fn net(error: reqwest::Error) -> SupportError {
     SupportError::Command(format!("mcp client request failed: {error}"))
 }
@@ -386,6 +428,11 @@ impl McpTestClient {
         }
         for (name, value) in extra {
             builder = builder.header(*name, *value);
+        }
+        if let Some(body) = body {
+            for (name, value) in standard_headers(extra, body) {
+                builder = builder.header(name, value);
+            }
         }
         if let Some(body) = body {
             builder = builder
