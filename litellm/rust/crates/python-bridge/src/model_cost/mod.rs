@@ -430,9 +430,8 @@ impl ModelCostMap {
         document: &Bound<'_, PyAny>,
         row: Option<&Bound<'_, PyMapping>>,
     ) -> PyResult<Option<RustReceipt>> {
-        let call = cost::token_call(document)?;
         self.cost_snapshot(py)?
-            .lookup(call.at, |lookup| cost::price(py, lookup, call, row))
+            .lookup(|lookup| cost::price(py, lookup, document, row))
     }
 
     /// The legacy budget hold and the input cost floor of a request. `rows` are the model info mappings its shapes
@@ -444,16 +443,14 @@ impl ModelCostMap {
         rows: Vec<Bound<'_, PyMapping>>,
     ) -> PyResult<(Option<f64>, Option<f64>)> {
         self.cost_snapshot(py)?
-            .lookup(jiff::Timestamp::now(), |lookup| {
-                cost::bound(lookup, document, &rows)
-            })
+            .lookup(|lookup| cost::bound(lookup, document, &rows))
     }
 
     /// The rate card of the row under exactly `key`
     fn rates(&self, py: Python<'_>, key: &str) -> PyResult<Option<RateCard>> {
         Ok(self
             .cost_snapshot(py)?
-            .lookup(jiff::Timestamp::now(), |lookup| cost::rates(lookup, key)))
+            .lookup(|lookup| cost::rates(lookup, key)))
     }
 
     /// `cost` after the configured discount and margin
@@ -775,7 +772,7 @@ def write(key, row):
             response_model: Some("claude-opus-5-5".to_owned()),
             ..Default::default()
         };
-        snapshot.lookup(jiff::Timestamp::now(), |lookup| {
+        snapshot.lookup(|lookup| {
             let candidates = litellm_cost::candidates::candidates(lookup, &call);
             let row = lookup.row(&candidates.rows.first()?.row)?;
             row.lowered.fields["input_cost_per_token"].as_f64()

@@ -34,7 +34,6 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.litellm_logging import (
     get_standard_logging_object_payload,
 )
-from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.web_identity_session_policy import TRANSCRIBE_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -156,9 +155,7 @@ def transcribe_supported_operations() -> frozenset[str]:
 
 def transcribe_cost_per_second() -> float | None:
     try:
-        return _PricedCostMapEntry.model_validate(
-            priced_now(litellm.model_cost.get(TRANSCRIBE_PRICED_MODEL))  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
-        ).input_cost_per_second
+        return _PricedCostMapEntry.model_validate(litellm.model_cost.get(TRANSCRIBE_PRICED_MODEL)).input_cost_per_second
     except ValidationError:
         return None
 

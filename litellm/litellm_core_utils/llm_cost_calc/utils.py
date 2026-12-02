@@ -3,7 +3,6 @@
 
 import re
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -14,7 +13,7 @@ from pydantic import TypeAdapter
 from typing_extensions import Buffer, ReadOnly
 
 import litellm
-from litellm._internal_context import current_billing_time, pinned_billing_time
+from litellm._internal_context import current_billing_time
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.rust_bridge._rust import RustCallContext, RustPrices, RustQuote, RustTokenUsage
@@ -1030,16 +1029,6 @@ def call_context(
     )
 
 
-def _billed_at(current_time: datetime | None) -> AbstractContextManager[None]:
-    """A block whose model info lookups read ``scheduled_pricing`` at the call's own ``current_time``, a naive one
-    read as UTC."""
-    if current_time is None:
-        return nullcontext()
-    return pinned_billing_time(
-        current_time if current_time.tzinfo is not None else current_time.replace(tzinfo=timezone.utc)
-    )
-
-
 def generic_cost_per_token(
     model: str,
     usage: Usage,
@@ -1071,10 +1060,9 @@ def generic_cost_per_token(
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
     """
-    with _billed_at(current_time):
-        row: Final = (
-            get_model_info(model=model, custom_llm_provider=custom_llm_provider) if model_info is None else model_info
-        )
+    row: Final = (
+        get_model_info(model=model, custom_llm_provider=custom_llm_provider) if model_info is None else model_info
+    )
     priced: Final = RustPrices(row, custom_llm_provider).calculate(
         billed_quantities(usage),
         call_context(service_tier, data_residency, vertex_location, current_time),
@@ -1224,14 +1212,13 @@ def get_billed_token_rates(
     if custom_cost_per_token is not None:
         return _custom_pricing_rates(custom_cost_per_token)
     try:
-        with _billed_at(current_time):
-            resolved_model_info: Final = (
-                model_info
-                if model_info is not None
-                else get_model_info_for_call(
-                    model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key
-                )
+        resolved_model_info: Final = (
+            model_info
+            if model_info is not None
+            else get_model_info_for_call(
+                model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key
             )
+        )
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model: no rates
         return None
     return _cost_map_billed_rates(

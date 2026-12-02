@@ -49,7 +49,6 @@ mod model_info;
 mod pricing;
 mod register;
 mod resolve;
-mod scheduled;
 mod store;
 #[cfg(test)]
 mod test_support;
@@ -67,7 +66,6 @@ pub use model::*;
 pub use model_info::*;
 pub use register::*;
 pub use resolve::*;
-pub use scheduled::{PricedAt, SCHEDULED_PRICING, changes_at, effective_at, priced_at};
 pub use store::*;
 pub use view::*;
 pub use vocabulary::*;

@@ -6,7 +6,6 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.litellm_core_utils.ptu_pricing import zeroed_ptu_pricing
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
@@ -33,18 +32,10 @@ def per_call_model_info(
     """The full price entry for one call, or None when the cost map (or the Router's registered deployment entry)
     already prices it. The cost map row for the model is overlaid with the registered deployment entry and then with
     the custom pricing fields the request itself set, so a Router call pays request overrides over deployment prices.
-    A price the deployment entry's ``scheduled_pricing`` has removed is not filled back in from the cost map row.
     The entry travels on the logging object and is never written into ``litellm.model_cost``, so the next call for the
     same model name is priced from the cost map again."""
     deployment: Final = _router_deployment_model_info(kwargs)
-    stored: Final[object] = litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
-    registered: Final = (
-        _STR_MAPPING.validate_python(
-            priced_now(stored)  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
-        )
-        if isinstance(stored, dict)
-        else None
-    )
+    registered: Final = litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
     custom: Final = {
         field: kwargs[field]
         for field in CustomPricingLiteLLMParams.model_fields
@@ -64,20 +55,8 @@ def per_call_model_info(
         "supported_openai_params": None,
     }
     row: Final = _catalog_row(model, custom_llm_provider) or unmapped
-    withdrawn: Final[frozenset[str]] = (
-        frozenset(stored)  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
-        - frozenset(registered)
-        if isinstance(stored, dict) and registered
-        else frozenset()
-    )
     catalog: Final = (
-        {
-            **row,
-            **dict.fromkeys(withdrawn),
-            **{key: value for key, value in registered.items() if value is not None},
-        }
-        if registered
-        else row
+        {**row, **{key: value for key, value in registered.items() if value is not None}} if registered else row
     )
     zeroed: Final = zeroed_ptu_pricing(deployment, custom) if deployment is not None else None
     return _MODEL_INFO.validate_python(

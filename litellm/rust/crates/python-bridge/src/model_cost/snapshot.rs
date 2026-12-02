@@ -5,12 +5,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use jiff::Timestamp;
 use litellm_cost::adjust::CostConfig;
 use litellm_model_catalog::wire::Fields;
-use litellm_model_catalog::{
-    CatalogView, CostLookup, LoweredRow, PricingContext, Rows, SCHEDULED_PRICING, Store, priced_at,
-};
+use litellm_model_catalog::{CatalogView, CostLookup, LoweredRow, PricingContext, Rows, Store};
 
 use super::live::LiveDict;
 
@@ -33,7 +30,6 @@ pub(crate) struct CostSnapshot {
     table: Arc<Store<LiveDict>>,
     context: PricingContext,
     lowered: Arc<LoweredRows>,
-    scheduled: Arc<ScheduledRows>,
 }
 
 impl CostSnapshot {
@@ -42,15 +38,9 @@ impl CostSnapshot {
     }
 
     /// `f` over one pricing call's view. Each row is read from Python once per call, so a write while the call runs
-    /// cannot give it two versions of one row. Each row reads as `scheduled_pricing` prices it at `at`
-    pub(crate) fn lookup<R>(
-        &self,
-        at: Timestamp,
-        f: impl FnOnce(&CostLookup<'_, CallView<'_>>) -> R,
-    ) -> R {
+    /// cannot give it two versions of one row
+    pub(crate) fn lookup<R>(&self, f: impl FnOnce(&CostLookup<'_, CallView<'_>>) -> R) -> R {
         let view = CallView {
-            at,
-            scheduled: &self.scheduled,
             table: &self.table,
             lowered: &self.lowered,
             read: Mutex::new(HashMap::new()),
@@ -64,7 +54,6 @@ impl CostSnapshot {
 pub(crate) struct Snapshots {
     current: Mutex<Option<Arc<CostSnapshot>>>,
     lowered: Arc<LoweredRows>,
-    scheduled: Arc<ScheduledRows>,
 }
 
 impl Snapshots {
@@ -89,7 +78,6 @@ impl Snapshots {
             table,
             context,
             lowered: Arc::clone(&self.lowered),
-            scheduled: Arc::clone(&self.scheduled),
         });
         *lock(&self.current) = Some(Arc::clone(&snapshot));
         Ok(snapshot)
@@ -122,58 +110,8 @@ impl LoweredRows {
     }
 }
 
-/// How long a row with `scheduled_pricing` is reused before its schedule is read again
-const SCHEDULED_ROW_SECONDS: i64 = 3600;
-
-/// Rows with `scheduled_pricing` as they price now, by row key. One is reused while the row reads exactly the fields
-/// and registered keys it was resolved from and the call falls in the hour it was resolved in, so a price switches
-/// at most `SCHEDULED_ROW_SECONDS` after its `effective_at`, and on it when that is a whole hour in UTC
-#[derive(Default)]
-struct ScheduledRows(Mutex<HashMap<String, ScheduledRow>>);
-
-struct ScheduledRow {
-    written: Arc<Fields>,
-    registered: BTreeSet<String>,
-    hour: i64,
-    priced: Arc<Fields>,
-}
-
-impl ScheduledRows {
-    fn priced(
-        &self,
-        key: &str,
-        written: Arc<Fields>,
-        registered: BTreeSet<String>,
-        at: Timestamp,
-    ) -> Arc<Fields> {
-        let hour = at.as_second().div_euclid(SCHEDULED_ROW_SECONDS);
-        if let Some(kept) = lock(&self.0).get(key).filter(|kept| {
-            kept.hour == hour && kept.registered == registered && kept.written == written
-        }) {
-            return Arc::clone(&kept.priced);
-        }
-        let priced = priced_at(Arc::clone(&written), &registered, at);
-        let mut kept = lock(&self.0);
-        if kept.len() >= LOWERED_ROWS {
-            kept.clear();
-        }
-        kept.insert(
-            key.to_owned(),
-            ScheduledRow {
-                written,
-                registered,
-                hour,
-                priced: Arc::clone(&priced),
-            },
-        );
-        priced
-    }
-}
-
 /// One pricing call's view of the published table
 pub(crate) struct CallView<'a> {
-    at: Timestamp,
-    scheduled: &'a ScheduledRows,
     table: &'a Store<LiveDict>,
     lowered: &'a LoweredRows,
     read: Mutex<HashMap<String, Option<Arc<Fields>>>>,
@@ -192,15 +130,7 @@ impl CatalogView for CallView<'_> {
         if let Some(read) = lock(&self.read).get(key) {
             return read.clone();
         }
-        let read = self.table.get(key).map(|row| {
-            let fields = Arc::new(row.fields());
-            match fields.contains_key(SCHEDULED_PRICING) {
-                true => self
-                    .scheduled
-                    .priced(key, fields, row.registered_fields(), self.at),
-                false => fields,
-            }
-        });
+        let read = self.table.get(key).map(|row| Arc::new(row.fields()));
         lock(&self.read)
             .entry(key.to_owned())
             .or_insert(read)

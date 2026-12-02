@@ -19,6 +19,7 @@ import queue
 import re
 import sys
 import threading
+from datetime import datetime, timedelta, timezone
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -32,6 +33,7 @@ import time_machine
 
 import litellm
 from litellm import Router
+from litellm._internal_context import pinned_billing_time
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
@@ -928,9 +930,7 @@ async def test_a_team_openrouter_wildcard_listing_info_shows_each_concrete_model
 
     await _refresh_against(router, _openrouter_catalog_response)
 
-    listing_info: Final = router.registry().group(
-        "openrouter/vendor/capped", field="listing_info", team_id="team-1"
-    )
+    listing_info: Final = router.registry().group("openrouter/vendor/capped", field="listing_info", team_id="team-1")
     assert listing_info == DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=1024)
 
 
@@ -2612,7 +2612,12 @@ def test_bedrock_unpriced_profile_as_base_model_keeps_the_served_region_price(
         "model_cost",
         {
             **litellm.model_cost,
-            model: {"litellm_provider": "bedrock", "mode": "chat", "input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
+            model: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.02,
+            },
             f"bedrock/us-gov-west-1/{model}": {
                 "litellm_provider": "bedrock",
                 "mode": "chat",
@@ -4509,162 +4514,6 @@ def test_deployment_model_cost_payload_includes_builtin_service_tier_pricing() -
         litellm.get_model_info.cache_clear()
 
 
-def test_an_inherited_service_tier_rate_follows_the_backend_schedule_and_a_set_rate_does_not() -> None:
-    from datetime import datetime, timezone
-
-    from litellm._internal_context import pinned_billing_time
-    from litellm.litellm_core_utils.model_cost_table import priced_now
-
-    model_id: Final = "tier-scheduled-payload"
-    model_cost_entries: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (_TIER_BACKEND_KEY, _TIER_BACKEND_MODEL, model_id)
-    }
-    scheduled_tier_rate: Final = 7e-05
-    try:
-        litellm.register_model(
-            {
-                _TIER_BACKEND_KEY: {
-                    **_TIER_BACKEND_ENTRY,
-                    "scheduled_pricing": [
-                        {
-                            "effective_at": "2031-01-01",
-                            "input_cost_per_token": 9e-05,
-                            "input_cost_per_token_ultrafast": scheduled_tier_rate,
-                        }
-                    ],
-                }
-            }
-        )
-        with pinned_billing_time(datetime(2030, 6, 1, tzinfo=timezone.utc)):
-            Router(
-                model_list=[
-                    Deployment(
-                        model_name=model_id,
-                        litellm_params=LiteLLM_Params(
-                            model=_TIER_BACKEND_MODEL,
-                            custom_llm_provider="openai",
-                            input_cost_per_token=_CUSTOM_STANDARD_INPUT_RATE,
-                            output_cost_per_token=_CUSTOM_STANDARD_OUTPUT_RATE,
-                        ),
-                        model_info=ModelInfo(id=model_id),
-                    ).to_json(exclude_none=True)
-                ]
-            )
-            before: Final = dict(priced_now(litellm.model_cost[model_id]))
-        with pinned_billing_time(datetime(2031, 6, 1, tzinfo=timezone.utc)):
-            after: Final = dict(priced_now(litellm.model_cost[model_id]))
-
-        assert before["input_cost_per_token_ultrafast"] == _TIER_BACKEND_ENTRY["input_cost_per_token_ultrafast"]
-        assert after["input_cost_per_token_ultrafast"] == scheduled_tier_rate
-        assert after["input_cost_per_token"] == _CUSTOM_STANDARD_INPUT_RATE
-    finally:
-        _restore_model_cost_entries(model_cost_entries)
-        litellm.get_model_info.cache_clear()
-
-
-def test_an_inherited_rate_register_model_overrode_on_the_backend_ignores_the_backend_schedule() -> None:
-    from datetime import datetime, timezone
-
-    from litellm._internal_context import pinned_billing_time
-    from litellm.litellm_core_utils.model_cost_table import priced_now
-
-    model_id: Final = "tier-overridden-payload"
-    model_cost_entries: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (_TIER_BACKEND_KEY, _TIER_BACKEND_MODEL, model_id)
-    }
-    scheduled_tier_rate: Final = 7e-05
-    try:
-        litellm.model_cost[_TIER_BACKEND_KEY] = {
-            **copy.deepcopy(_TIER_BACKEND_ENTRY),
-            "scheduled_pricing": [{"effective_at": "2031-01-01", "input_cost_per_token_ultrafast": scheduled_tier_rate}],
-        }
-        litellm.get_model_info.cache_clear()
-        publish(litellm.model_cost)
-        litellm.register_model({_TIER_BACKEND_KEY: {"input_cost_per_token_ultrafast": 3e-05}})
-        with pinned_billing_time(datetime(2030, 6, 1, tzinfo=timezone.utc)):
-            Router(
-                model_list=[
-                    Deployment(
-                        model_name=model_id,
-                        litellm_params=LiteLLM_Params(
-                            model=_TIER_BACKEND_MODEL,
-                            custom_llm_provider="openai",
-                            input_cost_per_token=_CUSTOM_STANDARD_INPUT_RATE,
-                            output_cost_per_token=_CUSTOM_STANDARD_OUTPUT_RATE,
-                        ),
-                        model_info=ModelInfo(id=model_id),
-                    ).to_json(exclude_none=True)
-                ]
-            )
-            before: Final = dict(priced_now(litellm.model_cost[model_id]))
-        with pinned_billing_time(datetime(2031, 6, 1, tzinfo=timezone.utc)):
-            after: Final = dict(priced_now(litellm.model_cost[model_id]))
-
-        assert before["input_cost_per_token_ultrafast"] == 3e-05
-        assert after["input_cost_per_token_ultrafast"] == 3e-05
-        assert after["input_cost_per_token"] == _CUSTOM_STANDARD_INPUT_RATE
-    finally:
-        _restore_model_cost_entries(model_cost_entries)
-        litellm.get_model_info.cache_clear()
-
-
-def test_an_inherited_clip_rate_follows_the_schedule_of_the_regional_row_that_supplied_it() -> None:
-    from datetime import datetime, timezone
-
-    from litellm._internal_context import pinned_billing_time
-    from litellm.litellm_core_utils.model_cost_table import priced_now
-
-    backend_key: Final = "bedrock/lit-clip-model"
-    regional_key: Final = "bedrock/ap-southeast-2/lit-clip-model"
-    model_id: Final = "clip-scheduled-payload"
-    model_cost_entries: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_key, regional_key, model_id)
-    }
-
-    def row(audio_rate: float, scheduled_audio_rate: float) -> dict[str, object]:
-        return {
-            "litellm_provider": "bedrock",
-            "mode": "chat",
-            "input_cost_per_token": 1e-06,
-            "output_cost_per_token": 2e-06,
-            "input_cost_per_audio_per_second": audio_rate,
-            "scheduled_pricing": [
-                {"effective_at": "2031-01-01", "input_cost_per_audio_per_second": scheduled_audio_rate}
-            ],
-        }
-
-    try:
-        litellm.model_cost[backend_key] = row(1e-05, 2e-05)
-        litellm.model_cost[regional_key] = row(3e-05, 4e-05)
-        litellm.get_model_info.cache_clear()
-        publish(litellm.model_cost)
-        with pinned_billing_time(datetime(2030, 6, 1, tzinfo=timezone.utc)):
-            Router(
-                model_list=[
-                    {
-                        "model_name": model_id,
-                        "litellm_params": {
-                            "model": backend_key,
-                            "aws_region_name": "ap-southeast-2",
-                            "input_cost_per_token": 5e-06,
-                            "output_cost_per_token": 6e-06,
-                        },
-                        "model_info": {"id": model_id},
-                    }
-                ]
-            )
-            before: Final = dict(priced_now(litellm.model_cost[model_id]))
-        with pinned_billing_time(datetime(2031, 6, 1, tzinfo=timezone.utc)):
-            after: Final = dict(priced_now(litellm.model_cost[model_id]))
-
-        assert before["input_cost_per_audio_per_second"] == 3e-05
-        assert after["input_cost_per_audio_per_second"] == 4e-05
-        assert after["input_cost_per_token"] == 5e-06
-    finally:
-        _restore_model_cost_entries(model_cost_entries)
-        litellm.get_model_info.cache_clear()
-
-
 def test_register_deployment_in_model_cost_writes_both_key_families():
     """
     A deployment contributes its full model_info under its unique id and the
@@ -6055,3 +5904,41 @@ def test_pricing_provider_fills_unset_rates_from_that_providers_catalog_row() ->
     finally:
         _restore_model_cost_entries(model_cost_entries)
         litellm.get_model_info.cache_clear()
+
+
+def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_backend_row() -> None:
+    litellm.register_model(
+        {
+            "lit-scheduled-backend": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 1.0,
+                "scheduled_pricing": [{"effective_at": "2026-12-01", "input_cost_per_token": 2.0}],
+            }
+        }
+    )
+    router = Router(
+        model_list=[
+            {
+                "model_name": "scheduled-group",
+                "litellm_params": {"model": "azure/lit-deployment", "api_key": "k", "api_base": "https://example.com"},
+                "model_info": {"id": "lit-scheduled-id", "base_model": "lit-scheduled-backend"},
+            }
+        ]
+    )
+
+    def shown() -> tuple[object, object]:
+        deployment = router.registry().deployment_model_info("lit-scheduled-id", "azure/lit-deployment", cached=True)
+        group = router.registry().group("scheduled-group")
+        assert deployment is not None and group is not None
+        return deployment["input_cost_per_token"], group.input_cost_per_token
+
+    switch = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    with pinned_billing_time(switch - timedelta(hours=1)):
+        before = shown()
+    with pinned_billing_time(switch):
+        litellm.get_model_info("lit-scheduled-backend")
+        after = shown()
+
+    assert (before, after) == ((1.0, 1.0), (2.0, 2.0))

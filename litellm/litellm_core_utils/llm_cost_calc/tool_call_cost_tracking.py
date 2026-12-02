@@ -15,7 +15,6 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     generic_cost_per_token,
     get_web_search_requests_from_usage,
 )
-from litellm.litellm_core_utils.model_cost_table import priced_now
 from litellm.types.llms.openai import (
     FileSearchTool,
     ResponsesAPIResponse,
@@ -951,7 +950,7 @@ class StandardBuiltInToolCostTracking:
             model_key = model_info.get("key") if isinstance(model_info, dict) else getattr(model_info, "key", None)
 
             if model_key and model_key in litellm.model_cost:
-                return priced_now(litellm.model_cost[model_key]).get("code_interpreter_cost_per_session")  # pyright: ignore[reportUnknownArgumentType]  # the cost map is dynamically typed
+                return litellm.model_cost[model_key].get("code_interpreter_cost_per_session")
 
         except Exception:
             pass

@@ -2259,7 +2259,6 @@ class Budgets:
     ) -> Execution: ...
 
 def billable_service_tier(requested: str | None, served: str | None) -> str | None: ...
-def scheduled_prices(scheduled: object, at: datetime) -> dict[str, JsonValue]: ...
 def budget_check_decision(check: BudgetCheck) -> JsonValue: ...
 
 @final
@@ -2937,7 +2936,6 @@ __all__ = [
     "reserve_process_for_forking",
     "responses",
     "rust_log_lines_delivered",
-    "scheduled_prices",
     "trace_encode_error",
     "transcription",
     "unsupported_tls_settings",

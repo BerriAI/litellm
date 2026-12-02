@@ -36,7 +36,7 @@ struct PriceBlocks {
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
     /// Context-length or result-count tiered rates; each tier's costs apply within its range.
     tiered_pricing: Option<Vec<TieredRate>>,
-    /// Price changes the provider announced for a date. Every entry at or before the call's billing time replaces the prices it names, oldest first.
+    /// Price changes the provider announced for a date. Once an hour, every entry whose time has passed replaces the prices it names on the row, oldest first.
     scheduled_pricing: Option<Vec<ScheduledPriceChange>>,
 }
 
@@ -44,7 +44,7 @@ struct PriceBlocks {
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct ScheduledPriceChange {
-    /// A calendar date (YYYY-MM-DD, read as 00:00 UTC) or an RFC 3339 timestamp with a UTC offset.
+    /// A calendar date (YYYY-MM-DD, read as 00:00 UTC) or a timestamp to the second with Z or a UTC offset (YYYY-MM-DDTHH:MM:SSZ).
     effective_at: String,
     /// Where the provider announced the change.
     source: Option<String>,
@@ -89,10 +89,10 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
 );
 
-/// A leap day in a year that has none passes the pattern and is refused when the row is read.
+/// A leap day in a year that has none passes the pattern, and that entry is never applied.
 const EFFECTIVE_AT_PATTERN: &str = concat!(
     r"^\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|[12]\d))",
-    r"([Tt ]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?))?$",
+    r"(T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(Z|[+-]\d{2}:\d{2}))?$",
 );
 
 /// JSON Schema for one model entry, including registry validation constraints.
@@ -223,35 +223,29 @@ mod tests {
     use rstest::rstest;
 
     use super::{FLAT_KEY_PATTERN, model_entry_json_schema};
-    use crate::scheduled::effective_at;
     use crate::wire::FlatKey;
 
     #[rstest]
-    #[case::calendar_date("2026-12-01")]
-    #[case::zulu("2026-12-01T00:00:00Z")]
-    #[case::offset("2026-12-01T00:00:00-08:00")]
-    #[case::fraction("2026-12-01T00:00:00.5+05:30")]
-    #[case::no_offset("2026-12-01T00:00:00")]
-    #[case::a_day_the_month_lacks("2026-02-30")]
-    #[case::month_thirteen("2026-13-01")]
-    #[case::day_thirty_one_of_april("2026-04-31")]
-    #[case::hour_twenty_five("2026-12-01T25:00:00Z")]
-    #[case::leap_day("2028-02-29")]
-    #[case::a_space_before_the_time("2026-12-01 00:00:00Z")]
-    #[case::no_seconds("2026-12-01T00:00Z")]
-    #[case::an_offset_without_a_colon("2026-12-01T00:00:00+0530")]
-    #[case::an_offset_of_hours_only("2026-12-01T00:00:00+05")]
-    #[case::lowercase_letters("2026-12-01t00:00:00z")]
-    #[case::words("next tuesday")]
-    #[case::us_order("12/01/2026")]
-    fn the_schema_accepts_the_effective_at_spellings_billing_reads(#[case] written: &str) {
+    #[case::calendar_date("2026-12-01", true)]
+    #[case::zulu("2026-12-01T00:00:00Z", true)]
+    #[case::offset("2026-12-01T00:00:00-08:00", true)]
+    #[case::leap_day("2028-02-29", true)]
+    #[case::no_offset("2026-12-01T00:00:00", false)]
+    #[case::a_day_the_month_lacks("2026-02-30", false)]
+    #[case::month_thirteen("2026-13-01", false)]
+    #[case::day_thirty_one_of_april("2026-04-31", false)]
+    #[case::hour_twenty_five("2026-12-01T25:00:00Z", false)]
+    #[case::no_seconds("2026-12-01T00:00Z", false)]
+    #[case::words("next tuesday", false)]
+    #[case::us_order("12/01/2026", false)]
+    fn the_schema_checks_how_effective_at_is_written(#[case] written: &str, #[case] valid: bool) {
         let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
         let row = serde_json::json!({
             "litellm_provider": "openai",
             "scheduled_pricing": [{"effective_at": written, "input_cost_per_token": 1e-6}],
         });
 
-        assert_eq!(validator.is_valid(&row), effective_at(written).is_some());
+        assert_eq!(validator.is_valid(&row), valid);
     }
 
     #[rstest]

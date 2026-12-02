@@ -61,6 +61,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.litellm_core_utils import model_cost_table
 from litellm.cost_calculator import base_model_for_pricing, bedrock_profile_pricing, cost_map_key_declared_prices
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -79,7 +80,6 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
-from litellm.litellm_core_utils.model_cost_table import SCHEDULED_PRICING, AliasedCostEntry, priced_now
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -303,22 +303,7 @@ def _backend_cost_entry(
     except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
         return None
     entry: Final[object] = host.dynamic().model_cost.get(str(info.get("key") or ""))
-    return _MODEL_INFO_ADAPTER.validate_python(_without_overridden_schedule(entry)) if isinstance(entry, dict) else None
-
-
-def _without_overridden_schedule(entry: Mapping[str, object]) -> Mapping[str, object]:
-    """``entry`` as it prices now, its schedule keeping only the changes ``priced_now`` applies: a price
-    ``register_model`` wrote stays unless it registered the schedule too."""
-    priced: Final = priced_now(entry)
-    registered: Final = entry.registered_fields if isinstance(entry, AliasedCostEntry) else frozenset[str]()
-    if SCHEDULED_PRICING not in priced or SCHEDULED_PRICING in registered or not registered:
-        return priced
-    return {
-        **priced,
-        SCHEDULED_PRICING: [
-            {name: value for name, value in change.items() if name not in registered} for change in _schedule_of(priced)
-        ],
-    }
+    return _MODEL_INFO_ADAPTER.validate_python(entry) if isinstance(entry, dict) else None
 
 
 def _inherited_cache_pricing(
@@ -351,28 +336,22 @@ def _inherited_clip_rates(
     missing_fields: Final = tuple(field for field in _CLIP_RATE_FIELDS if model_info.get(field) is None)
     if not missing_fields:
         return {}
-    regional_entry: Final = _regional_cost_entry(host, backend_model, provider, region)
-    try:
-        backend_info: Final = (
-            regional_entry if regional_entry is not None else _backend_model_info(host, backend_model, provider)
-        )
-    except Exception:  # noqa: BLE001  # an unmapped backend model contributes nothing
-        return {}
-    return {field: backend_info[field] for field in missing_fields if backend_info.get(field) is not None}
-
-
-def _regional_cost_entry(
-    host: "PythonHost", backend_model: str, provider: str | None, region: object
-) -> Mapping[str, object] | None:
-    """The cost map entry of ``backend_model`` in ``region`` as it prices now, or None when the region has none."""
     prefix, _, unprefixed_model = backend_model.partition("/")
     regional_key: Final = (
         f"{provider}/{region}/{backend_model.removeprefix(f'{provider}/')}"
         if provider
         else f"{prefix}/{region}/{unprefixed_model}"
     )
-    entry: Final[object] = host.dynamic().model_cost.get(regional_key)
-    return _MODEL_INFO_ADAPTER.validate_python(_without_overridden_schedule(entry)) if isinstance(entry, dict) else None
+    regional_entry: Final[object] = host.dynamic().model_cost.get(regional_key)
+    try:
+        backend_info: Final = (
+            _MODEL_INFO_ADAPTER.validate_python(regional_entry)
+            if isinstance(regional_entry, dict)
+            else _backend_model_info(host, backend_model, provider)
+        )
+    except Exception:  # noqa: BLE001  # an unmapped backend model contributes nothing
+        return {}
+    return {field: backend_info[field] for field in missing_fields if backend_info.get(field) is not None}
 
 
 def _inherited_service_tier_pricing(
@@ -522,45 +501,10 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     )
     tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
     tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
-    region: Final = params.get("aws_region_name")
-    clip_rates: Final = _inherited_clip_rates(host, tiered_output, rates_model, provider, region)
-    payload: Final = {**tiered_output, **clip_rates}
-    regional_entry: Final = _regional_cost_entry(host, rates_model, provider, region) if clip_rates else None
-    regional: Final = frozenset(clip_rates) if regional_entry is not None else frozenset[str]()
-    own: Final = _schedule_of(with_profile)
-    inherited: Final = (
-        frozenset(payload)
-        - frozenset(with_profile)
-        - frozenset(itertools.chain.from_iterable(own))
-        - {SCHEDULED_PRICING}
-    )
-    schedule: Final = (
-        *own,
-        *_scheduled_changes(_backend_cost_entry(host, rates_model, provider), inherited - regional),
-        *_scheduled_changes(regional_entry, inherited & regional),
-    )
-    return {**without(payload, SCHEDULED_PRICING), **({SCHEDULED_PRICING: schedule} if schedule else {})}
-
-
-def _schedule_of(row: Mapping[str, object] | None) -> tuple[Mapping[str, object], ...]:
-    written: Final = (row or {}).get(SCHEDULED_PRICING)
-    if not isinstance(written, list):
-        return ()
-    return tuple(
-        _MODEL_INFO_ADAPTER.validate_python(change)
-        for change in written  # pyright: ignore[reportUnknownVariableType]  # a schedule as the cost map wrote it
-        if isinstance(change, dict)
-    )
-
-
-def _scheduled_changes(row: Mapping[str, object] | None, names: frozenset[str]) -> tuple[Mapping[str, object], ...]:
-    """``row``'s scheduled changes to ``names``, the rates a deployment inherits from it, so an inherited rate
-    switches on the dates of the row that supplied it."""
-    return tuple(
-        {"effective_at": change["effective_at"], **rates}
-        for change in _schedule_of(row)
-        if "effective_at" in change and (rates := {name: value for name, value in change.items() if name in names})
-    )
+    return {
+        **tiered_output,
+        **_inherited_clip_rates(host, tiered_output, rates_model, provider, params.get("aws_region_name")),
+    }
 
 
 def _bedrock_profile_pricing(backend_model: str, priced: Mapping[str, object]) -> Mapping[str, object]:
@@ -968,6 +912,7 @@ class HostRegistry(HostModelInfo):
         self.cached_deployment_tracks_usage: Callable[[str, str], bool] = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(
             self._deployment_tracks_usage
         )
+        model_cost_table.when_scheduled_prices_move(self._invalidate_model_group_info_cache)
 
     def __getattr__(self, name: str) -> object:
         from litellm.router_rust.core import RustCoreUnsupported
