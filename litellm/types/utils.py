@@ -3679,7 +3679,7 @@ class StandardLoggingModelCostFailureDebugInformation(TypedDict, total=False):
     custom_pricing: bool | None
 
 
-ZeroCostReason = Literal["missing_pricing_key", "pricing_not_applied", "cost_calculation_error"]
+ZeroCostReason = Literal["missing_pricing_key", "pricing_not_applied", "cost_calculation_error", "unpriced_bedrock_arn"]
 
 
 class StandardLoggingZeroCostDiagnostic(TypedDict):

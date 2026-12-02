@@ -116,6 +116,8 @@ def test_a_deployment_litellm_can_price_loads_without_the_warning(
         ("us.anthropic.claude-haiku-5-5", "anthropic.claude-haiku-5-5-typo", None),
         (None, "us.anthropic.claude-haiku-5-5", None),
         (None, "anthropic.claude-haiku-5-5-typo", "model_info.base_model"),
+        ("", "us.anthropic.claude-haiku-5-5", None),
+        ("", "anthropic.claude-haiku-5-5-typo", "model_info.base_model"),
     ],
     ids=[
         "unpriced-litellm_params-over-priced-model_info",
@@ -123,6 +125,8 @@ def test_a_deployment_litellm_can_price_loads_without_the_warning(
         "priced-litellm_params-over-unpriced-model_info",
         "priced-model_info-only",
         "unpriced-model_info-only",
+        "empty-litellm_params-over-priced-model_info",
+        "empty-litellm_params-over-unpriced-model_info",
     ],
 )
 def test_the_warning_fires_exactly_when_calls_log_zero_spend_and_names_the_base_model_that_wins(

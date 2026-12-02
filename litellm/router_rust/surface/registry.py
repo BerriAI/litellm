@@ -496,7 +496,7 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     params_base_model: Final = params.get("base_model")
     base_model_field, billed_base_model = (
         ("litellm_params.base_model", params_base_model)
-        if isinstance(params_base_model, str)
+        if isinstance(params_base_model, str) and params_base_model
         else ("model_info.base_model", deployment.model_info.base_model)
     )
     billed_model: Final = base_model_for_pricing(billed_base_model) or _invoked_cost_map_model(deployment, params)

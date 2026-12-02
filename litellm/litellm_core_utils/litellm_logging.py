@@ -76,6 +76,7 @@ from litellm.cost_calculator import (
     get_usage_object,
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
+    unpriced_bedrock_arn,
 )
 from litellm.exceptions import (
     BudgetExceededError,
@@ -116,6 +117,7 @@ from litellm.integrations.sqs import SQSLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
+from litellm.litellm_core_utils.aws_partition import strip_to_bedrock_arn
 from litellm.litellm_core_utils.batch_utils import (
     POLLED_BATCH_COST_IS_FINAL_KWARG,
     POLLED_BATCH_ID_KWARG,
@@ -178,6 +180,7 @@ from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import
     InteractionsUsageObjectTransformation,
 )
 from litellm.litellm_core_utils.llm_cost_calc.zero_cost_diagnostic import (
+    diagnose_unpriced_bedrock_arn,
     diagnose_zero_cost,
     is_explicitly_free_usage,
     zero_cost_warning,
@@ -3075,7 +3078,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         diagnostic: Final = diagnose_zero_cost(
             usage=usage, pricing_model=pricing[0], pricing_entry=pricing[1], calculation_failed=calculation_failed
-        )
+        ) or diagnose_unpriced_bedrock_arn(usage, pricing[1], self._unpriced_bedrock_arn(model))
         if diagnostic is None:
             return None
         model_group: Final = metadata.get("model_group")
@@ -3086,6 +3089,18 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_llm_provider=custom_llm_provider,
             usage=usage,
         )
+
+    def _unpriced_bedrock_arn(self, model: str) -> str | None:
+        optional_params: Final = object_mapping(getattr(self, "optional_params", None)) or {}
+        arn_source: Final = next(
+            (
+                candidate
+                for candidate in (model, optional_params.get("model_id"))
+                if isinstance(candidate, str) and unpriced_bedrock_arn(candidate)
+            ),
+            None,
+        )
+        return None if arn_source is None else strip_to_bedrock_arn(arn_source)
 
     def is_usage_explicitly_free(self, result: object) -> bool:
         usage: Final = get_usage_object(completion_response=result)
