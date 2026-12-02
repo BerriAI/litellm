@@ -1733,3 +1733,13 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
     assert float(headers["x-litellm-response-cost-original"] or 0) + float(
         headers["x-litellm-response-cost-margin-amount"] or 0
     ) == pytest.approx(recorder.logged[0]["response_cost"])
+    assert sum(
+        float(headers[name] or 0)
+        for name in (
+            "x-litellm-response-cost-input",
+            "x-litellm-response-cost-cache-read",
+            "x-litellm-response-cost-cache-creation",
+            "x-litellm-response-cost-output",
+            "x-litellm-response-cost-tool-usage",
+        )
+    ) == pytest.approx(float(headers["x-litellm-response-cost-original"] or 0))
