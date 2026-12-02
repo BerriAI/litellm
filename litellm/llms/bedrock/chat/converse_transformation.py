@@ -1659,13 +1659,13 @@ class AmazonConverseConfig(BaseConfig):
             if param == "requestMetadata":
                 self._map_request_metadata_param(value, optional_params, drop_params)
             if param == "service_tier":
-                tier: Final = resolve_bedrock_service_tier(
+                match resolve_bedrock_service_tier(
                     REQUEST_PARAMS.validate_python(request_params)["service_tier"],
                     model,
                     drop_params,
-                )
-                if tier is not None:
-                    optional_params["serviceTier"] = {"type": tier}  # rebind-ok: out-param store like siblings
+                ):
+                    case str(tier):
+                        optional_params["serviceTier"] = {"type": tier}  # rebind-ok: out-param store like siblings
 
             if param == "web_search_options" and isinstance(value, dict):
                 # Note: we use `isinstance(value, dict)` instead of `value and isinstance(value, dict)`
