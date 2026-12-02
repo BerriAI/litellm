@@ -603,6 +603,8 @@ impl AdminRig {
             super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
         let passthrough_routes =
             super::admin_passthrough::routes(&base, admin_auth.clone(), public_edge.clone());
+        let health_routes =
+            super::admin_health::routes(&base, admin_auth.clone(), public_edge.clone());
         let app = admin_router(state)
             .merge(me_routes)
             .merge(ops_routes)
@@ -628,6 +630,7 @@ impl AdminRig {
             .merge(models_routes)
             .merge(pricing_routes)
             .merge(passthrough_routes)
+            .merge(health_routes)
             .merge(public);
         AdminRig {
             base,

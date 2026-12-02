@@ -9,6 +9,7 @@ mod admin_billing_ops;
 mod admin_budgets;
 mod admin_conventions;
 mod admin_diagnostics;
+mod admin_health;
 mod admin_identity;
 mod admin_invitations;
 mod admin_keys;
