@@ -384,8 +384,8 @@ mod seeder {
     #[test]
     fn background_key_list_is_zipf_weighted_with_s_1() {
         let data = build(7);
-        let list = data.background_key_ids(100_000);
-        assert_eq!(list.len(), 100_000);
+        let weights = data.background_key_weights();
+        assert_eq!(weights.len(), (ORGS - 1) * TEAMS_PER_ORG * KEYS_PER_TEAM);
         let org_of: HashMap<Ulid, usize> = data
             .orgs
             .iter()
@@ -397,32 +397,42 @@ mod seeder {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let mut per_org: BTreeMap<usize, usize> = BTreeMap::new();
-        for key in &list {
-            *per_org.entry(org_of[key]).or_default() += 1;
+        let mut share: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut previous = 0.0;
+        for (key, cumulative) in &weights {
+            assert!(*cumulative > previous, "cumulative weights must increase");
+            *share.entry(org_of[key]).or_default() += cumulative - previous;
+            previous = *cumulative;
         }
+        assert_eq!(previous, 1.0);
         assert!(
-            !per_org.contains_key(&0),
+            !share.contains_key(&0),
             "the hot organization is not background"
         );
-        let first = per_org[&1] as f64;
-        for rank in [2usize, 5, 10, 50] {
-            let ratio = first / per_org[&rank] as f64;
+        assert_eq!(
+            share.len(),
+            ORGS - 1,
+            "every background organization is present"
+        );
+        for rank in [2usize, 5, 10, 50, 999] {
+            let ratio = share[&1] / share[&rank];
             assert!(
-                (ratio - rank as f64).abs() < 0.05 * rank as f64,
+                (ratio - rank as f64).abs() < 1e-6 * rank as f64,
                 "rank {rank}: ratio {ratio}"
             );
         }
-        assert_eq!(per_org.len(), ORGS - 1);
     }
 
     #[test]
-    fn short_background_list_truncates_the_tail_and_keeps_its_length() {
+    fn the_keys_of_one_organization_share_its_weight_uniformly() {
         let data = build(7);
-        let list = data.background_key_ids(2_000);
-        assert_eq!(list.len(), 2_000);
-        let distinct: std::collections::HashSet<_> = list.iter().collect();
-        assert!(distinct.len() < ORGS * TEAMS_PER_ORG * KEYS_PER_TEAM);
+        let weights = data.background_key_weights();
+        let per_org = TEAMS_PER_ORG * KEYS_PER_TEAM;
+        let first_org: Vec<f64> = weights.iter().take(per_org).map(|(_, w)| *w).collect();
+        let step = first_org[0];
+        for (index, weight) in first_org.iter().enumerate() {
+            assert!((weight - step * (index + 1) as f64).abs() < 1e-12);
+        }
     }
 
     #[test]
@@ -438,13 +448,16 @@ mod seeder {
     async fn seeding_writes_authenticating_secrets_and_a_report_without_the_url() {
         let db = TestDb::fresh("bench_seed_full").unwrap();
         let out = dist_dir("bench_seed_full").unwrap().join("keys");
-        let report = run_seed(&args(&db.url(), &out, &["--background-list-len", "500"]))
+        let report = run_seed(&args(&db.url(), &out, &["--seed", "3"]))
             .await
             .unwrap();
         assert_eq!(report.organizations, ORGS);
         assert_eq!(report.keys, ORGS * TEAMS_PER_ORG * KEYS_PER_TEAM);
         assert_eq!(report.hot_keys, TEAMS_PER_ORG * KEYS_PER_TEAM);
-        assert_eq!(report.background_entries, 500);
+        assert_eq!(
+            report.background_keys,
+            (ORGS - 1) * TEAMS_PER_ORG * KEYS_PER_TEAM
+        );
         let text = report.to_toml();
         assert!(!text.contains("postgres://"), "{text}");
         assert!(!text.contains(db.name()), "{text}");
@@ -453,7 +466,11 @@ mod seeder {
         let secrets: Vec<&str> = hot.split(',').collect();
         assert_eq!(secrets.len(), report.hot_keys);
         let background = std::fs::read_to_string(out.join(BACKGROUND_KEYS_FILE)).unwrap();
-        assert_eq!(background.split(',').count(), 500);
+        let lines: Vec<&str> = background.lines().collect();
+        assert_eq!(lines.len(), report.background_keys);
+        let last: Vec<&str> = lines[lines.len() - 1].split('\t').collect();
+        assert_eq!(last[1].parse::<f64>().unwrap(), 1.0);
+        assert!(parse_key(last[0]).is_ok());
         assert!(secrets.iter().all(|s| !background.contains(s)));
 
         let parsed = parse_key(secrets[0]).unwrap();

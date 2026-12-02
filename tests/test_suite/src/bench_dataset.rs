@@ -136,25 +136,25 @@ impl Dataset {
             .unwrap_or_default()
     }
 
-    /// `len` key ids of the background organizations, weighted by repetition: the organization
-    /// of rank `r` (1-based among the background organizations) appears in proportion to `1/r`
-    /// (Zipf, s = 1.0, largest-remainder rounding), its own keys uniformly. Organizations whose
-    /// share rounds to zero do not appear, so a short list truncates the tail.
-    pub fn background_key_ids(&self, len: usize) -> Vec<Ulid> {
-        let counts = zipf_counts(self.orgs.len().saturating_sub(1), len);
-        let passes = counts.iter().copied().max().unwrap_or(0);
-        let mut out = Vec::with_capacity(len);
-        for pass in 0..passes {
-            for (org, count) in self.orgs.iter().skip(1).zip(&counts) {
-                if *count <= pass {
-                    continue;
-                }
-                let keys = org_key_ids(org).count();
-                let picked = pass
-                    .checked_rem(keys)
-                    .and_then(|slot| org_key_ids(org).nth(slot));
-                out.extend(picked);
+    /// Every key of the background organizations with its cumulative selection weight in
+    /// `(0, 1]`: the organization of rank `r` (1-based among the background organizations) has
+    /// weight `1/r` (Zipf, s = 1.0) split uniformly over its keys, normalised so the last
+    /// cumulative weight is 1.
+    pub fn background_key_weights(&self) -> Vec<(Ulid, f64)> {
+        let ranks = self.orgs.len().saturating_sub(1);
+        let total: f64 = (1..=ranks).map(|rank| 1.0 / rank as f64).sum();
+        let mut cumulative = 0.0;
+        let mut out = Vec::new();
+        for (rank, org) in (1u32..).zip(self.orgs.iter().skip(1)) {
+            let keys = org_key_ids(org).count();
+            let each = 1.0 / (f64::from(rank) * total * keys.max(1) as f64);
+            for key in org_key_ids(org) {
+                cumulative += each;
+                out.push((key, cumulative));
             }
+        }
+        if let Some(last) = out.last_mut() {
+            last.1 = 1.0;
         }
         out
     }
@@ -164,30 +164,6 @@ fn org_key_ids(org: &Org) -> impl Iterator<Item = Ulid> + '_ {
     org.teams
         .iter()
         .flat_map(|team| team.keys.iter().map(|key| key.id))
-}
-
-/// Entries per rank for `ranks` Zipf (s = 1.0) ranks over `len` slots; the counts sum to `len`.
-fn zipf_counts(ranks: usize, len: usize) -> Vec<usize> {
-    let total: f64 = (1..=ranks).map(|rank| 1.0 / rank as f64).sum();
-    if total <= 0.0 {
-        return Vec::new();
-    }
-    let exact: Vec<f64> = (1..=ranks)
-        .map(|rank| len as f64 / (rank as f64 * total))
-        .collect();
-    let mut counts: Vec<usize> = exact.iter().map(|e| e.floor() as usize).collect();
-    let assigned: usize = counts.iter().sum();
-    let mut by_remainder: Vec<usize> = (0..ranks).collect();
-    by_remainder.sort_by(|a, b| {
-        let frac = |i: &usize| exact.get(*i).map_or(0.0, |e| e - e.floor());
-        frac(b).total_cmp(&frac(a)).then(a.cmp(b))
-    });
-    for index in by_remainder.into_iter().take(len.saturating_sub(assigned)) {
-        if let Some(count) = counts.get_mut(index) {
-            *count += 1;
-        }
-    }
-    counts
 }
 
 /// Inserts the dataset's organizations, teams and keys through the shared tenant fixture (D37).
@@ -274,16 +250,14 @@ pub async fn organization_count(pool: &PgPool) -> Result<i64, SupportError> {
 }
 
 pub const SEED_USAGE: &str = "usage: bench_seed --db-url <url> --keys-out <dir> [--seed <n>] \
-                              [--background-list-len <n>] [--policy bench|owned-test-case]";
+                              [--policy bench|owned-test-case]";
 /// Seed of the dataset ids when `--seed` is not given.
 pub const DEFAULT_SEED: u64 = 1;
-/// Entries of the Zipf-weighted background key list. One environment string stays below the
-/// 128 KiB single-argument limit of Linux at about 45 characters per key.
-pub const DEFAULT_BACKGROUND_LIST_LEN: usize = 2_000;
 /// File of the hot organization's keys (the k6 `HOT_API_KEYS`), comma separated.
 pub const HOT_KEYS_FILE: &str = "hot_api_keys.txt";
-/// File of the background keys (the k6 `BACKGROUND_API_KEYS`), comma separated.
-pub const BACKGROUND_KEYS_FILE: &str = "background_api_keys.txt";
+/// File of the background keys with their cumulative Zipf weights, one `<key><TAB><weight>` line
+/// each (the k6 `BACKGROUND_KEYS_FILE`).
+pub const BACKGROUND_KEYS_FILE: &str = "background_keys.tsv";
 
 /// Parsed command line of `bench_seed`. Holds a database URL, so no `Debug`.
 #[derive(Clone)]
@@ -291,7 +265,6 @@ pub struct SeedArgs {
     pub db_url: Url,
     pub keys_out: PathBuf,
     pub seed: u64,
-    pub background_list_len: usize,
     pub policy: TargetPolicy,
 }
 
@@ -301,7 +274,6 @@ impl SeedArgs {
         let mut db_url = None;
         let mut keys_out = None;
         let mut seed = DEFAULT_SEED;
-        let mut background_list_len = DEFAULT_BACKGROUND_LIST_LEN;
         let mut policy = TargetPolicy::BenchDatabase;
         let mut iter = flags.iter();
         while let Some(flag) = iter.next() {
@@ -310,9 +282,6 @@ impl SeedArgs {
                 "--db-url" => db_url = Some(Url::parse(value)?),
                 "--keys-out" => keys_out = Some(PathBuf::from(value)),
                 "--seed" => seed = value.parse().map_err(|_| usage())?,
-                "--background-list-len" => {
-                    background_list_len = value.parse().map_err(|_| usage())?;
-                }
                 "--policy" => policy = parse_policy(value).ok_or_else(usage)?,
                 _ => return Err(usage()),
             }
@@ -321,7 +290,6 @@ impl SeedArgs {
             db_url: db_url.ok_or_else(usage)?,
             keys_out: keys_out.ok_or_else(usage)?,
             seed,
-            background_list_len,
             policy,
         })
     }
@@ -334,14 +302,14 @@ pub struct SeedReport {
     pub teams: usize,
     pub keys: usize,
     pub hot_keys: usize,
-    pub background_entries: usize,
+    pub background_keys: usize,
 }
 
 impl SeedReport {
     pub fn to_toml(self) -> String {
         format!(
-            "organizations = {}\nteams = {}\nkeys = {}\nhot_keys = {}\nbackground_entries = {}\n",
-            self.organizations, self.teams, self.keys, self.hot_keys, self.background_entries
+            "organizations = {}\nteams = {}\nkeys = {}\nhot_keys = {}\nbackground_keys = {}\n",
+            self.organizations, self.teams, self.keys, self.hot_keys, self.background_keys
         )
     }
 }
@@ -375,45 +343,48 @@ async fn seed_empty_database(pool: &PgPool, args: &SeedArgs) -> Result<SeedRepor
         .map(|item| (item.key, item.secret.as_str()))
         .collect();
     let hot = data.hot_key_ids();
-    let background = data.background_key_ids(args.background_list_len);
+    let background = data.background_key_weights();
     std::fs::create_dir_all(&args.keys_out)?;
-    write_key_list(&args.keys_out.join(HOT_KEYS_FILE), &hot, &secrets)?;
-    write_key_list(
-        &args.keys_out.join(BACKGROUND_KEYS_FILE),
-        &background,
-        &secrets,
-    )?;
+    let hot_text = secrets_of(&hot, &secrets)?.join(",");
+    write_private(&args.keys_out.join(HOT_KEYS_FILE), &hot_text)?;
+    let ids: Vec<Ulid> = background.iter().map(|(key, _)| *key).collect();
+    let lines: Vec<String> = secrets_of(&ids, &secrets)?
+        .into_iter()
+        .zip(&background)
+        .map(|(secret, (_, weight))| format!("{secret}\t{weight}\n"))
+        .collect();
+    write_private(&args.keys_out.join(BACKGROUND_KEYS_FILE), &lines.concat())?;
     Ok(SeedReport {
         organizations: data.orgs.len(),
         teams: data.orgs.iter().map(|org| org.teams.len()).sum(),
         keys: issued.len(),
         hot_keys: hot.len(),
-        background_entries: background.len(),
+        background_keys: background.len(),
     })
 }
 
-/// Writes the secrets of `ids`, comma separated on one line, readable by the owner only.
-fn write_key_list(
-    path: &Path,
+fn secrets_of<'a>(
     ids: &[Ulid],
-    secrets: &BTreeMap<Ulid, &str>,
-) -> Result<(), SupportError> {
-    let joined = ids
-        .iter()
+    secrets: &BTreeMap<Ulid, &'a str>,
+) -> Result<Vec<&'a str>, SupportError> {
+    ids.iter()
         .map(|id| {
             secrets
                 .get(id)
                 .copied()
                 .ok_or_else(|| SupportError::Fixture(format!("no secret issued for key {id}")))
         })
-        .collect::<Result<Vec<&str>, SupportError>>()?
-        .join(",");
+        .collect()
+}
+
+/// Writes `text` to `path`, readable by the owner only.
+fn write_private(path: &Path, text: &str) -> Result<(), SupportError> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(joined.as_bytes())?;
+    file.write_all(text.as_bytes())?;
     Ok(())
 }
