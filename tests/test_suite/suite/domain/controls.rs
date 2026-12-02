@@ -881,6 +881,11 @@ fn unknown_litellm_field_is_400() {
         ),
         (json!({ "guardrails": ["g"] }), "guardrails", None),
         (
+            json!({ "guardrail_config": { "g": { "threshold": 0 } } }),
+            "guardrail_config",
+            None,
+        ),
+        (
             json!({ "api_base": "https://x.example" }),
             "api_base",
             Some("litellm.credentials.api_base"),

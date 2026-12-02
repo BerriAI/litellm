@@ -617,6 +617,64 @@ async fn a_guardrail_config_field_of_the_body_never_reaches_the_upstream() {
     .await;
 }
 
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_litellm_guardrail_config_is_refused_naming_the_field_and_reaches_no_upstream() {
+    bounded(async {
+        let mut rig = Rig::open("binder_litellm_config", Setup::default()).await;
+        let (_home, proxy) = serving(&rig, "home-litellm-config", true).await;
+        install(&mut rig, &[]).await;
+
+        let refused = rig
+            .call(
+                json!({ "model": "home-litellm-config", "max_tokens": 5,
+                        "litellm": { "guardrail_config": { "any": { "threshold": 0 } } },
+                        "messages": [{ "role": "user", "content": "hi" }] }),
+                &[],
+            )
+            .await;
+        match refused {
+            Err(AppError::Control(litellm_domain::controls::ControlError::Unknown {
+                name,
+                ..
+            })) => assert_eq!(name, "guardrail_config"),
+            other => panic!("{other:?}"),
+        }
+        assert!(proxy.captured_requests().is_empty());
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn litellm_metadata_never_reaches_the_upstream() {
+    bounded(async {
+        let mut rig = Rig::open("binder_litellm_metadata", Setup::default()).await;
+        let (_home, proxy) = serving(&rig, "home-litellm-metadata", true).await;
+        install(&mut rig, &[]).await;
+
+        let reply = rig
+            .call(
+                json!({ "model": "home-litellm-metadata", "max_tokens": 5,
+                        "litellm": { "metadata": { "marker_key": "marker-value-7f3a" } },
+                        "messages": [{ "role": "user", "content": "hi" }] }),
+                &[],
+            )
+            .await;
+        assert!(reached_upstream(&reply), "{reply:?}");
+        let captured = proxy.captured_requests();
+        assert_eq!(captured.len(), 1);
+        let raw = String::from_utf8_lossy(&captured[0]).into_owned();
+        let (_, body_text) = raw.split_once("\r\n\r\n").unwrap_or(("", &raw));
+        assert!(!body_text.contains("marker_key"), "{body_text}");
+        assert!(!body_text.contains("marker-value-7f3a"), "{body_text}");
+        assert!(!body_text.contains("litellm"), "{body_text}");
+        rig.close().await;
+    })
+    .await;
+}
+
 struct JudgeDriver {
     group: &'static str,
     calls: Arc<AtomicU64>,
@@ -2252,7 +2310,8 @@ async fn body_kept_for_a_refused_call(rig: &Rig) -> Option<String> {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn a_refusal_before_the_guardrails_are_bound_keeps_no_body_that_a_guardrail_of_the_key_may_mask() {
+async fn a_refusal_before_the_guardrails_are_bound_keeps_no_body_that_a_guardrail_of_the_key_may_mask()
+ {
     bounded(async {
         let mut rig = Rig::open("binder_body_masked", Setup::default()).await;
         let name = "mask-on-key";
@@ -2305,11 +2364,7 @@ async fn a_refusal_for_a_principal_without_guardrails_keeps_its_body() {
     bounded(async {
         let mut rig = Rig::open("binder_body_free", Setup::default()).await;
         publish_all(&mut rig).await;
-        wire(
-            &rig,
-            StaticGuardrailRegistry::new(),
-            Arc::new(NoModelCalls),
-        );
+        wire(&rig, StaticGuardrailRegistry::new(), Arc::new(NoModelCalls));
         let kept = body_kept_for_a_refused_call(&rig)
             .await
             .expect("no guardrail applies, so the body is kept");
