@@ -1,10 +1,11 @@
 """Exceptions raised by the LiteLLM MCP proxy."""
 
 from typing import Final
+from urllib.parse import quote
 
 from fastapi import HTTPException
 
-from litellm.proxy._experimental.mcp_server.oauth_utils import encode_upstream_scope
+from litellm.proxy._experimental.mcp_server.oauth_utils import encode_upstream_scope, well_known_root_suffix
 
 TOKEN_EXCHANGE_SUBJECT_ERROR: Final = (
     "Missing or invalid subject token. Authenticate with your identity provider and send its token "
@@ -105,13 +106,14 @@ class MCPUpstreamAuthError(Exception):
             else self.required_scope
         )
         prefix: Final = base_url.rstrip("/") if base_url else None
+        name: Final = quote(self.server_name, safe="/:@!$&'()*+,;=")
         resource_metadata_url: Final = (
             (
                 f"{prefix}/.well-known/oauth-protected-resource"
                 if use_aggregate_metadata
-                else f"{prefix}/.well-known/oauth-protected-resource/{self.server_name}/mcp"
+                else f"{prefix}/.well-known/oauth-protected-resource{well_known_root_suffix()}/{name}/mcp"
                 if request_path and request_path.startswith(f"/{self.server_name}/mcp")
-                else f"{prefix}/.well-known/oauth-protected-resource/mcp/{self.server_name}"
+                else f"{prefix}/.well-known/oauth-protected-resource{well_known_root_suffix()}/mcp/{name}"
             )
             if prefix and (self.status_code == 401 or self.required_scope is not None)
             else None
