@@ -1,6 +1,7 @@
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # narrows untyped request dicts at the session boundary
 
 import httpx
@@ -15,6 +16,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACEHOLDER
 from litellm.litellm_core_utils.url_utils import ensure_api_route
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
@@ -29,13 +31,22 @@ from ..common_utils import (
     pin_session_authorization,
 )
 from ..per_user_auth import require_github_copilot_user_session
-from ..usage import copilot_cache_counts
+from ..usage import chat_usage_with_copilot_cache, copilot_cache_counts
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 _MESSAGES_PROXY_API_VERSION: Final = "2026-06-01"
 _REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+class _CopilotMessagesLoggingConfig(AnthropicConfig):
+    def response_body_overrides(self, body: Mapping[str, object]) -> Mapping[str, object] | None:
+        usage: Final = as_str_mapping(body.get("usage"))
+        if usage is None:
+            return None
+        normalized: Final = chat_usage_with_copilot_cache(usage, body.get("copilot_usage"))
+        return None if normalized is usage else MappingProxyType({"usage": normalized})
 
 
 def _blocks(content: object) -> tuple[Mapping[str, object], ...]:
@@ -202,6 +213,9 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
                 headers=headers,
             )
         )
+
+    def get_anthropic_messages_logging_config(self) -> AnthropicConfig:
+        return _CopilotMessagesLoggingConfig()
 
     def transform_anthropic_messages_response(
         self,
