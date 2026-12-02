@@ -464,6 +464,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ),
             budget: self.budget(f),
             tags: f.controls.tags.clone(),
+            user_agent: f.user_agent.clone(),
             region: f.controls.region.clone(),
             excluded,
             resources: &f.resources,

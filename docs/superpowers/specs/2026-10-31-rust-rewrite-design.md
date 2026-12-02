@@ -6559,7 +6559,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 去掉前缀符号（`!`、`&`）后，tag 名仍须在 key/team 的 `allowed_tags` 内，否则返回 400。
   - `!tag`（排除）只缩小候选集，不需要授权。为了不改变对等语义，`!` 前缀的 tag 免于 `allowed_tags` 检查，且不参与 tag 预算计费。
   - 继承的 tag 等于 §6.1 的 `default_tags`（key/team/project）。
-  - **实现期回写（P9，router-controls）** **[设计方决定]**：请求带 tag 即视为请求启用 tag 过滤（请求没有单独的 `enable_tag_filtering` 字段，也与既有任一匹配行为一致）；继承的 tag 取 key 与 team 的 `default_tags`（snapshot 的 project 行没有 `default_tags`）；deployment 的 `enable_tag_filtering`、`tag_regex`、`allow_fail_open` 存于 `DeploymentParams.tag_routing`；严格模式即 `tag_filtering_match_any = false`；User-Agent 取自当前请求的请求日志上下文，无日志上下文的请求没有 User-Agent，正则兜底不匹配；tag 过滤只作用于有权使用的候选，无权候选保留给步骤 ① 拒绝。
+  - **实现期回写（P9，router-controls）** **[设计方决定]**：请求带 tag 即视为请求启用 tag 过滤（请求没有单独的 `enable_tag_filtering` 字段，也与既有任一匹配行为一致）；继承的 tag 取 key 与 team 的 `default_tags`（snapshot 的 project 行没有 `default_tags`）；deployment 的 `enable_tag_filtering`、`tag_regex`、`allow_fail_open` 存于 `DeploymentParams.tag_routing`；严格模式即 `tag_filtering_match_any = false`；User-Agent 取自入站请求头（`RouteRequest.user_agent`，与请求日志设置无关），没有客户端请求的路由（realtime 会话引擎）没有 User-Agent，正则兜底不匹配；tag 过滤只作用于有权使用的候选，无权候选保留给步骤 ① 拒绝。
 
 **请求优先级**（`litellm/router_utils/request_priority.py`、`litellm/scheduler.py`，以及 `P/hooks/dynamic_rate_limiter{,_v3}.py`）
 - 旧行为（已核实，**两套机制互不相关**）：

@@ -93,6 +93,8 @@ pub struct RouteRequest<'a> {
     pub region: Option<String>,
     /// Deployments this request already failed on.
     pub excluded: &'a BTreeSet<DeploymentId>,
+    /// The `User-Agent` the client sent, matched by the tag regex fallback (§8.24.8).
+    pub user_agent: Option<String>,
     /// The managed resources the request references: only a deployment with an active binding
     /// of each of them is a candidate (§8.18.7.3).
     pub resources: &'a ResourceRefSet,
@@ -842,7 +844,7 @@ impl Router {
             inherited: inherited_tags(snapshot, req.principal),
             // A request that names tags asks for tag filtering; it has no separate flag.
             enable_tag_filtering: (!req.tags.is_empty()).then_some(true),
-            user_agent: crate::request_log::RequestLogContext::current_user_agent(),
+            user_agent: req.user_agent.clone(),
         };
         let by_tag = tag_filter::select(&facts, &request, &self.tag_cfg)
             .map_err(|_| RouterError::NoDeploymentsWithTagRouting)?;
