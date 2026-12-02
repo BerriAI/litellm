@@ -7977,18 +7977,15 @@ class TestCostHeadersForCallsPricedAtZero:
 
     @staticmethod
     def _logging_obj(*, call_type, recovered_cost=0.0):
-        logging_obj = LiteLLMLoggingObj(
-            model="unknown",
-            messages=[],
-            stream=False,
-            call_type=call_type,
-            start_time=datetime.datetime(2026, 1, 1),
-            litellm_call_id="zero-cost-call",
-            function_id="zero-cost-function",
-        )
-        logging_obj.update_environment_variables(model="unknown", litellm_params={}, optional_params={})
-        logging_obj.model_call_details["response_cost"] = recovered_cost
+        logging_obj = MagicMock()
+        logging_obj.litellm_call_id = "call-lit5602"
+        logging_obj.call_type = call_type
+        logging_obj.litellm_params = {}
+        logging_obj.cost_breakdown = None
+        logging_obj.model_call_details = {"response_cost": recovered_cost}
         logging_obj.response_cost_calculator = MagicMock(return_value=recovered_cost)
+        logging_obj.enqueue_deferred_logging = None
+        logging_obj._on_deferred_stream_complete = None
         return logging_obj
 
     async def _drive(self, *, monkeypatch, response, logging_obj, route_type):

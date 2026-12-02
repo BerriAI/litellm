@@ -10,6 +10,7 @@ import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
 from typing import Final, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
@@ -29,7 +30,14 @@ _billing_time: Final[ContextVar[datetime | None]] = ContextVar("billing_time", d
 
 _post_response: Final[ContextVar[bool]] = ContextVar("post_response", default=False)
 
-_internal_outside_the_round: Final[ContextVar[bool | None]] = ContextVar("internal_outside_the_round", default=None)
+
+@dataclass(frozen=True, slots=True)
+class _RoundOfAParentRow:
+    call_id: str
+    internal_outside: bool
+
+
+_round_of_parent_row: Final[ContextVar[_RoundOfAParentRow | None]] = ContextVar("round_of_parent_row", default=None)
 
 _tool_call_of_a_request: Final[ContextVar[bool]] = ContextVar("tool_call_of_a_request", default=False)
 
@@ -64,30 +72,45 @@ def _restore(var: ContextVar[_T], token: Token[_T]) -> None:
 
 
 @contextmanager
-def internal_sub_call() -> Generator[None]:
-    round_token: Final = _internal_outside_the_round.set(is_internal_call.get())
+def internal_sub_call(call_id: str) -> Generator[None]:
+    round_token: Final = _round_of_parent_row.set(_RoundOfAParentRow(call_id, is_internal_call.get()))
     internal_token: Final = is_internal_call.set(True)
     try:
         yield
     finally:
         _restore(is_internal_call, internal_token)
-        _restore(_internal_outside_the_round, round_token)
+        _restore(_round_of_parent_row, round_token)
 
 
 def in_round_of_a_parent_row() -> bool:
-    return _internal_outside_the_round.get() is not None
+    return _round_of_parent_row.get() is not None
+
+
+def a_round_of_its_parent_row(call_id: str | None) -> bool:
+    parent_round: Final = _round_of_parent_row.get()
+    return parent_round is not None and parent_round.call_id == call_id
+
+
+def logged_by_its_parent(call_id: str | None) -> bool:
+    """Inside a round only the round's own call is logged by the parent row; any other call it makes logs as it
+    would outside the round."""
+    parent_round: Final = _round_of_parent_row.get()
+    if parent_round is None:
+        return is_internal_call.get()
+    return parent_round.call_id == call_id or parent_round.internal_outside
 
 
 @contextmanager
 def outside_a_parent_round() -> Generator[None]:
     """Calls a round's agentic loop makes on logging objects of their own, its searches and follow-ups, are
     logged and billed as they would be outside the round."""
-    internal_token: Final = is_internal_call.set(bool(_internal_outside_the_round.get()))
-    round_token: Final = _internal_outside_the_round.set(None)
+    parent_round: Final = _round_of_parent_row.get()
+    internal_token: Final = is_internal_call.set(parent_round is not None and parent_round.internal_outside)
+    round_token: Final = _round_of_parent_row.set(None)
     try:
         yield
     finally:
-        _restore(_internal_outside_the_round, round_token)
+        _restore(_round_of_parent_row, round_token)
         _restore(is_internal_call, internal_token)
 
 

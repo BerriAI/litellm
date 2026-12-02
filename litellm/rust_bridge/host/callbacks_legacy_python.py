@@ -99,6 +99,9 @@ def finalize(
 
 class LoggingSurface(Protocol):
     @property
+    def litellm_call_id(self) -> str: ...
+
+    @property
     def model_call_details(self) -> Mapping[str, object]: ...
 
     @property
@@ -255,6 +258,10 @@ def _cache_hit(logger: LoggingSurface) -> Literal[True] | None:
 def sync_success_for_async_call(
     logger: LoggingSurface, response: object, start: datetime.datetime, end: datetime.datetime
 ) -> None:
+    from litellm._internal_context import a_round_of_its_parent_row
+
+    if a_round_of_its_parent_row(logger.litellm_call_id):
+        return
     logger.handle_sync_success_callbacks_for_async_calls(
         result=response,
         start_time=start,

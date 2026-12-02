@@ -1810,7 +1810,7 @@ def _get_cost_breakdown_from_logging_obj(
     if not litellm_logging_obj or not hasattr(litellm_logging_obj, "cost_breakdown"):
         return CostBreakdownHeaderValues()
 
-    cost_breakdown: Final = litellm_logging_obj.cost_breakdown_with_unbilled_failed_attempts()
+    cost_breakdown: Final = litellm_logging_obj.cost_breakdown
     if not cost_breakdown:
         if litellm_logging_obj.call_type in NON_INFERENCE_CALL_TYPES and _totals_to_zero(response_cost):
             return _ZERO_COST_BREAKDOWN

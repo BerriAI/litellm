@@ -242,7 +242,7 @@ class RoundBilling:
             logging_obj.caching_details,
             logging_obj.answer_an_agentic_loop_replaced,
         )
-        with internal_sub_call():
+        with internal_sub_call(logging_obj.litellm_call_id):
             response: Final = await call
         return self._billed(logging_obj, response, before)
 

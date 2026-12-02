@@ -41,7 +41,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payloa
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.proxy._types import SpendLogsPayload
-from litellm.types.utils import StandardLoggingPayload
+from litellm.types.utils import CallTypes, CostBreakdown, StandardLoggingPayload
 
 MCP_REFERENCE = {
     "type": "mcp",
@@ -695,6 +695,41 @@ async def test_auto_execute_bills_every_round_on_one_row_logged_after_the_last_r
     assert (served.usage()["input_tokens"], served.usage()["output_tokens"]) == summed
     if stream:
         assert served.started_usage()["input_tokens"] == summed[0]
+
+
+class _HookCallingAModel(_RoundRecorder):
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        if call_type is CallTypes.anthropic_messages:
+            await litellm.acompletion(
+                model="gpt-4o-mini", messages=[{"role": "user", "content": "summarize"}], mock_response="summary"
+            )
+        return None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_auto_execute_lets_a_call_made_inside_a_round_log_its_own_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    hook: Final = _HookCallingAModel()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    recorder, served = await _auto_execute(
+        respx_mock,
+        monkeypatch,
+        (_ok(_ASKS_FOR_ADD), _ok(_ANSWERS)),
+        stream=stream,
+        call_id=f"mcp-messages-nested-call-{stream}",
+    )
+    await _settled()
+
+    assert isinstance(served, _Served)
+    assert len(recorder.logged) == 1
+    request_and_its_two_rounds: Final = 3
+    assert [row["call_type"] for row in hook.logged if row["call_type"] != "anthropic_messages"] == [
+        "acompletion"
+    ] * request_and_its_two_rounds
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -1730,9 +1765,13 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
     assert recorder.logged[0]["response_cost"] == pytest.approx(
         sum(plain["response_cost"] for plain in plain_rows) - fixed_margin * (len(plain_rows) - 1)
     )
+    breakdown: Final = recorder.logged[0]["cost_breakdown"] or CostBreakdown()
+    failed_attempts_cost: Final = breakdown.get("additional_costs", {}).get("failed_attempts_cost", 0.0)
+    assert failed_attempts_cost == pytest.approx(plain_rows[0]["response_cost"] - fixed_margin)
+    assert breakdown.get("original_cost", 0.0) == pytest.approx(float(headers["x-litellm-response-cost-original"] or 0))
     assert float(headers["x-litellm-response-cost-original"] or 0) + float(
         headers["x-litellm-response-cost-margin-amount"] or 0
-    ) == pytest.approx(recorder.logged[0]["response_cost"])
+    ) == pytest.approx(recorder.logged[0]["response_cost"] - failed_attempts_cost)
     assert sum(
         float(headers[name] or 0)
         for name in (
