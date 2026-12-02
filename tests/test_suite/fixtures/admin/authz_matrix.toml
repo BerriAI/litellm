@@ -123,10 +123,14 @@ rows = [
   ["member", "own_object", "resolve_billing", "-", "deny"],
   ["viewer", "own_team", "BillingOperations", "read", "deny"],
   ["viewer", "own_team", "resolve_billing", "-", "deny"],
-  # MCP servers: registering an upstream OAuth client for a saved server needs write at its owner
+  # MCP servers write (registering an upstream OAuth client for a saved server). Rules: platform_admin
+  # is denied only Inference, Mcp and GatedConfigs writes (role_allows); org_admin writes what
+  # org_manages lists, McpServers included, inside its own organization (org_admin_allows,
+  # grant_reaches); team_admin_allows and member_allows list no McpServers write.
   ["platform_admin", "platform", "McpServers", "write", "allow"],
   ["org_admin", "own_org", "McpServers", "write", "allow"],
   ["org_admin", "other_org", "McpServers", "write", "deny"],
   ["org_admin", "platform", "McpServers", "write", "deny"],
-  ["member", "own_org", "McpServers", "write", "deny"],
+  ["team_admin", "own_team", "McpServers", "write", "deny"],
+  ["member", "own_team", "McpServers", "write", "deny"],
 ]
