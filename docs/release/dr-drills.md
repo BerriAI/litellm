@@ -151,6 +151,14 @@ Maintenance switch cases that already exist (nothing is duplicated under `e2e::d
 | idempotent import | `server::p10_maintenance::cli_imports_a_file_in_maintenance_and_a_second_run_changes_nothing`, `app::admin::billing_import::import_is_idempotent_by_operation_and_event_id` |
 | who may import | `billing_admin` is not enough: only `platform_admin` imports (design 8.11, ruling of 2026-12-01). `server::p10_maintenance::cli_requires_an_active_platform_admin_actor`, `app::admin::billing_import::only_platform_admin_may_import`, `http_identity::admin_billing_import::only_a_platform_admin_imports_over_http` |
 
-Open: lifting the maintenance mode writes no audit row (the server only logs `maintenance_mode_on` at startup),
-and no mechanism re-checks revoked keys and deleted resources after a restore. Both are required by design 13.1
-before the mode may be lifted and belong to P2 and P10, see the register.
+Lifting and the gate (design 13.1, write-back under the PITR paragraph):
+
+- Every start compares `billing.maintenance` with the last `maintenance.entered` or `maintenance.lifted` audit row and writes the change (actor `instance:<id>`, previous state, and for a lift whether the restore gate was verified). Case: `e2e::drills::lifting_maintenance_writes_an_audit_row`.
+- `litellm-server restore-gate --file <jsonl> --actor <platform admin email>` runs in maintenance mode only and re-applies what the original timeline recorded after the restore point, one JSON line per fact: `{"kind":"key_revoked","key_id":"<ulid>"}` and `{"kind":"response_deleted","response_id":"resp_..."}`. It is idempotent, audits each change and writes `restore_gate.verified` at the end. Extract the facts on the isolated replica of the original timeline, for keys with `SELECT json_build_object('kind', 'key_revoked', 'key_id', target_id) FROM audit_log WHERE action = 'key.revoke' AND at > '<restore point>'` and for responses with `SELECT json_build_object('kind', 'response_deleted', 'response_id', id) FROM responses WHERE deleted_at > '<restore point>'`. Case: `e2e::drills::restore_never_resurrects_revoked_keys_or_deleted_resources`, refusals: `restore_gate_requires_maintenance_mode_and_a_platform_admin`.
+- Role and grant narrowing and other resource deletions have no record type yet, see the register.
+
+## KEK loss, catalog rollback and background Responses
+
+- `e2e::drills::kek_loss_without_backup_makes_the_instance_not_ready_and_leaves_the_ledger`: the active KEK in `kek_state` becomes one the instance does not hold. Readiness reports `kek: active_not_loaded` with 503 and the ledger is unchanged. Re-entering credentials and the expiry of stored Responses are runbook steps, not asserted.
+- `e2e::drills::config_rollback_through_catalog_version_rollback_restores_the_previous_version`: activate a second price catalog version over HTTP, roll it back, check the first is active again, both writes are audited and a version that is not active cannot be rolled back (409).
+- `e2e::drills::rolling_restart_fails_a_background_response_that_outlasts_the_grace`: a background Responses execution past `shutdown_grace` is cancelled and ends as `failed` (`gateway_shutdown`) with a `partial_evidence` settlement, readable from the other instance.

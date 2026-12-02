@@ -64,7 +64,7 @@ impl Fixture {
     }
 
     /// A fixture whose servers run on `db`, a database prepared by the caller.
-    fn with_db(case: &str, db: TestDb) -> Fixture {
+    pub(crate) fn with_db(case: &str, db: TestDb) -> Fixture {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
         Fixture {
@@ -73,6 +73,11 @@ impl Fixture {
             kek: STANDARD.encode(key),
             pg_password: format!("pw{}", ulid::Ulid::new()).to_lowercase(),
         }
+    }
+
+    /// The base64 key material of the KEK `k1` the fixture hands to its servers (test only).
+    pub(crate) fn kek_material(&self) -> &str {
+        &self.kek
     }
 
     fn pg_url(&self) -> String {

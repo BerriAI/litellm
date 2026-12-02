@@ -7,6 +7,9 @@
 
 use std::process::Command;
 
+use aes_gcm::KeyInit;
+use aes_gcm::aead::Aead;
+use base64::Engine;
 use litellm_domain::billing::SettlementBasis;
 use litellm_domain::ids::{InstanceId, OperationId};
 use litellm_domain::limits::ScopeKind;
@@ -20,8 +23,11 @@ use sqlx::PgPool;
 use ulid::Ulid;
 use uuid::Uuid;
 
-use super::support::{ledger_totals, require_binary};
+use super::support::{chat, ledger_totals, require_binary};
 use crate::infra_postgres::billing::{Ledger, money, monthly, settle_item, settlement};
+use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
+use litellm_infra_postgres::revision::bump;
+use litellm_ports::config::ConfigScope;
 
 /// Admits one operation; when `settle` it is dispatched and settled too. The request id in the
 /// form a client sees it.
@@ -132,4 +138,159 @@ async fn dump_restore_into_a_fresh_database_preserves_the_ledger() {
     );
     restored.close().await;
     l.close().await;
+}
+
+/// A KEK lost without a backup (design 13.1): the instance can no longer unwrap what the active KEK
+/// wrapped, so it must say so through readiness (`kek: active_not_loaded`) and stop being ready,
+/// and the ledger, which holds no wrapped material, is untouched. Re-entering credentials and the
+/// expiry of stored Responses are not asserted here.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn kek_loss_without_backup_makes_the_instance_not_ready_and_leaves_the_ledger() {
+    let upstream = Upstream::start(std::time::Duration::ZERO).await;
+    let gateway = Gateway::open_configured(
+        "e2e_drills_kek_loss",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    let (status, request_id, body) = chat(gateway.port(), gateway.key()).await;
+    assert_eq!(status, 200, "{body}");
+    let acked = parse_request_ids(&request_id.unwrap()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while ledger_totals(gateway.pool()).await.spend_events < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the call never settled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let before = ledger_totals(gateway.pool()).await;
+
+    // The active KEK becomes one this instance does not hold.
+    let changed = sqlx::query!("UPDATE kek_state SET active_kek_id = 'kek-lost' WHERE id = 1")
+        .execute(gateway.pool())
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(changed, 1, "the deployment has no kek_state row");
+    let mut tx = gateway.pool().begin().await.unwrap();
+    bump(&mut tx, &ConfigScope::Global).await.unwrap();
+    tx.commit().await.unwrap();
+
+    gateway
+        .server()
+        .wait_for_log(
+            |line| line["message"] == "kek_active_not_loaded",
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (status, body) = gateway.server().get("/health/ready").await.unwrap();
+        if status == 503 && body.contains("active_not_loaded") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "readiness never reported the lost KEK: {status} {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(ledger_totals(gateway.pool()).await, before);
+    let findings = ledger_check(gateway.pool(), &acked, &[]).await.unwrap();
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+/// The plaintext of a team data key is never stored or logged (design 5.3, 13.1): it is unwrapped
+/// here with the test's own copy of the KEK, then looked for, in every encoding a dump or a log line
+/// could hold, in the data of every table and in the output of the server.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_team_data_key_in_plaintext_is_in_no_table_and_no_log() {
+    let test = "e2e::drills::a_team_data_key_in_plaintext_is_in_no_table_and_no_log";
+    if !require_binary(test, "pg_dump", "--version") {
+        return;
+    }
+    let upstream = Upstream::start(std::time::Duration::ZERO).await;
+    let gateway = Gateway::open_configured(
+        "e2e_drills_dek_plaintext",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    // A stored Response is sealed under the team's data key, which creates it.
+    let stored = reqwest::Client::new()
+        .post(format!("{}/v1/responses", gateway.server().base_url()))
+        .bearer_auth(gateway.key())
+        .header("content-type", "application/json")
+        .body(r#"{"model":"chat-main","input":"hi","store":true}"#)
+        .send()
+        .await
+        .unwrap();
+    let status = stored.status().as_u16();
+    assert_eq!(status, 200, "{}", stored.text().await.unwrap_or_default());
+    let rows = sqlx::query!("SELECT wrapped_dek, kek_id FROM team_deks")
+        .fetch_all(gateway.pool())
+        .await
+        .unwrap();
+    assert!(!rows.is_empty(), "no team data key was created");
+
+    let kek = base64::engine::general_purpose::STANDARD
+        .decode(gateway.kek_material())
+        .unwrap();
+    let dump = Command::new("pg_dump")
+        .args(["--data-only", "--format=plain"])
+        .arg(gateway.db().url())
+        .output()
+        .unwrap();
+    assert!(
+        dump.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let dump = String::from_utf8_lossy(&dump.stdout).into_owned();
+    let logs = gateway.server().output_text();
+    for row in rows {
+        // Control: the scan reads bytea content, the wrapped key is in the dump.
+        assert!(
+            dump.contains(&hex::encode(&row.wrapped_dek)),
+            "the dump holds no bytea content"
+        );
+        let (nonce, body) = row.wrapped_dek.split_at(12);
+        let cipher = aes_gcm::Aes256Gcm::new(aes_gcm::Key::<aes_gcm::Aes256Gcm>::from_slice(&kek));
+        let dek = cipher
+            .decrypt(
+                aes_gcm::Nonce::from_slice(nonce),
+                aes_gcm::aead::Payload {
+                    msg: body,
+                    aad: format!("litellm-dek-v1|{}", row.kek_id).as_bytes(),
+                },
+            )
+            .unwrap();
+        assert_eq!(dek.len(), 32);
+        let forms = [
+            hex::encode(&dek),
+            hex::encode_upper(&dek),
+            base64::engine::general_purpose::STANDARD.encode(&dek),
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(&dek),
+            base64::engine::general_purpose::URL_SAFE.encode(&dek),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&dek),
+        ];
+        for form in forms {
+            assert!(
+                !dump.contains(&form),
+                "a data key in plaintext is in the data of a table"
+            );
+            assert!(
+                !logs.contains(&form),
+                "a data key in plaintext is in the server output"
+            );
+        }
+    }
 }

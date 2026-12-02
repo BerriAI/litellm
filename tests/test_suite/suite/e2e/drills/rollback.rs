@@ -7,15 +7,26 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use litellm_app::UlidGen;
+use litellm_domain::cost::catalog::parse_document;
+use litellm_infra_postgres::catalog::PgCatalogStore;
+use litellm_infra_postgres::pools::PgPools;
+use litellm_ports::catalog::{CatalogStore, DocKind};
+use litellm_test_suite::catalog_fixture::catalog_with_changed_price;
 use litellm_test_suite::drill_probe::{ledger_check, parse_request_ids};
 use litellm_test_suite::live::require;
+use litellm_test_suite::pg::test_pool_sizes;
+use litellm_test_suite::server::ServerProcess;
 use litellm_test_suite::server::run;
 use litellm_test_suite::sql_checks::backlog;
 use serial_test::serial;
 
 use super::support::{chat, ledger_totals};
+use crate::infra_postgres::billing::pools_config;
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
-use crate::server::{STARTUP, set};
+use crate::server::p6_wiring::{ADMIN_EMAIL, MASTER, http, with_master_key};
+use crate::server::{Fixture, STARTUP, set};
+use std::sync::Arc;
 
 /// Absolute path of the `litellm-server` binary of the previous Rust release.
 const PREVIOUS_BIN: &str = "LITELLM_TEST_PREVIOUS_SERVER_BIN";
@@ -147,4 +158,140 @@ async fn disabling_one_capability_affects_only_that_capability() {
         logged,
         "a call was logged with request_log.enabled = false"
     );
+}
+
+fn admin_headers(bearer: &str) -> [(&str, &str); 3] {
+    [
+        ("Authorization", bearer),
+        ("Content-Type", "application/json"),
+        ("Idempotency-Key", "drill-catalog-rollback"),
+    ]
+}
+
+async fn active_catalog_version(server: &ServerProcess, bearer: &str) -> String {
+    let (status, body) = http(
+        server,
+        "GET",
+        "/admin/v1/catalog-versions?doc_kind=price_catalog",
+        &[("Authorization", bearer)],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let active: Vec<&serde_json::Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["is_active"] == true)
+        .collect();
+    assert_eq!(active.len(), 1, "{body}");
+    active[0]["id"].as_str().unwrap().to_owned()
+}
+
+/// Configuration rollback has one contract in the design: the catalog. Activating a version and
+/// rolling it back restores the previous version, audits both writes and refuses to roll back a
+/// version that is not the active one.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn config_rollback_through_catalog_version_rollback_restores_the_previous_version() {
+    let fx = Fixture::new("e2e_drills_catalog_rollback");
+    let server = fx.spawn("e2e_drills_catalog_rollback", &with_master_key(&fx), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let bearer = format!("Bearer {MASTER}");
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/admin/v1/bootstrap",
+        &[
+            ("Authorization", &bearer),
+            ("Content-Type", "application/json"),
+        ],
+        &serde_json::json!({"email": ADMIN_EMAIL, "password": "initial-admin-password"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let first = active_catalog_version(&server, &bearer).await;
+
+    let changed = catalog_with_changed_price().unwrap();
+    let pools = PgPools::connect(&pools_config(&fx.db, test_pool_sizes()))
+        .await
+        .unwrap();
+    let second = PgCatalogStore::new(&pools, Arc::new(UlidGen))
+        .upsert_embedded(
+            DocKind::PriceCatalog,
+            &changed,
+            &parse_document(&changed).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap()
+        .id
+        .to_string();
+    pools.close().await.unwrap();
+    assert_ne!(first, second);
+
+    let kind = r#"{"doc_kind":"price_catalog"}"#;
+    let headers = admin_headers(&bearer);
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/admin/v1/catalog-versions/{second}/activate"),
+        &headers,
+        kind,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(active_catalog_version(&server, &bearer).await, second);
+
+    let headers = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+        ("Idempotency-Key", "drill-catalog-rollback-2"),
+    ];
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/admin/v1/catalog-versions/{second}/rollback"),
+        &headers,
+        kind,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let restored: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(restored["id"], first.as_str());
+    assert_eq!(active_catalog_version(&server, &bearer).await, first);
+
+    let again = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+        ("Idempotency-Key", "drill-catalog-rollback-3"),
+    ];
+    let (status, body) = http(
+        &server,
+        "POST",
+        &format!("/admin/v1/catalog-versions/{second}/rollback"),
+        &again,
+        kind,
+    )
+    .await;
+    assert_eq!(
+        status, 409,
+        "a version that is not active cannot be rolled back: {body}"
+    );
+
+    let pool = fx.db.pool().await.unwrap();
+    let audited = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE target_id = $1"#,
+        second
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        audited >= 2,
+        "activation and rollback are audited, found {audited} rows"
+    );
+    pool.close().await;
 }

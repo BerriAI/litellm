@@ -75,7 +75,7 @@ use litellm_app::session_summary::SessionSummaries;
 use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
-use litellm_domain::ids::{InstanceId, OrgId};
+use litellm_domain::ids::{ApiKeyId, EventId, InstanceId, OrgId};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
@@ -109,6 +109,7 @@ use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::{PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
+use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate};
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
@@ -140,6 +141,7 @@ use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
 use litellm_ports::alerting::{DbFailureClass, OpsAlertWriter};
+use litellm_ports::audit::{AuditActorKind, AuditEntry};
 use litellm_ports::billing_import::BillingImportRepo;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
@@ -147,6 +149,7 @@ use litellm_ports::clock::{IdGen, RandomDraw};
 use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::health::HealthStore;
 use litellm_ports::idempotency::IdempotencyLedger;
+use litellm_ports::keys::{KeyRepo, KeyWrite};
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
 use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
@@ -324,22 +327,7 @@ async fn run_billing_import(
         );
     }
     let batch = read_import_file(file)?;
-    let secrets = secrets_kek(cfg, &boot.http).await?;
-    let pools = PgPools::connect(&cfg.postgres.pools_config(
-        secrets.pg_url.clone(),
-        secrets.read_replica_url.clone(),
-        "litellm_billing_import".to_owned(),
-    ))
-    .await
-    .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
-    verify_schema(pools.admin()).await.map_err(|error| {
-        let (exit, kind) = match &error {
-            SchemaError::Mismatch { .. } => (Exit::Schema, "schema_mismatch"),
-            SchemaError::Missing => (Exit::Schema, "schema_missing"),
-            SchemaError::Db(_) => (Exit::Dependency, "postgres_error"),
-        };
-        fail(POSTGRES, exit, kind)(error)
-    })?;
+    let pools = maintenance_pools(&boot, cfg, "litellm_billing_import").await?;
     // The partitions of this month and the coming ones, so no record lands in the DEFAULT
     // partition; a record of an earlier month needs the partition the restored database has.
     ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
@@ -721,6 +709,7 @@ async fn start(
     life.background.spawn(reloader.run(stop));
     identity.license_evaluation(cfg, &secrets.resolver).await;
     life.completed(LICENSE_EVALUATION);
+    record_maintenance_trail(cfg, &pools, instance).await?;
     let readiness = readiness(cfg, &heartbeat, &snapshot);
     life.readiness = Some(Arc::clone(&readiness.writer));
     let lock = PgJobLock::connect(&secrets.listen_url, instance, &pools, ELECTION_INTERVAL)
@@ -3244,4 +3233,238 @@ fn request_log_routes(
         analytics,
         identity.edge(),
     ))
+}
+
+/// Connects the admin pools of a maintenance command and checks the schema hash.
+async fn maintenance_pools(
+    boot: &Bootstrap,
+    cfg: &BootstrapConfig,
+    application: &str,
+) -> Result<PgPools, StartupError> {
+    let secrets = secrets_kek(cfg, &boot.http).await?;
+    let pools = PgPools::connect(&cfg.postgres.pools_config(
+        secrets.pg_url.clone(),
+        secrets.read_replica_url.clone(),
+        application.to_owned(),
+    ))
+    .await
+    .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
+    verify_schema(pools.admin()).await.map_err(|error| {
+        let (exit, kind) = match &error {
+            SchemaError::Mismatch { .. } => (Exit::Schema, "schema_mismatch"),
+            SchemaError::Missing => (Exit::Schema, "schema_missing"),
+            SchemaError::Db(_) => (Exit::Dependency, "postgres_error"),
+        };
+        fail(POSTGRES, exit, kind)(error)
+    })?;
+    Ok(pools)
+}
+
+/// One fact the isolated original timeline recorded after the restore point (design 13.1).
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum GateRecord {
+    /// `audit_log` action `key.revoke` of the original timeline.
+    KeyRevoked { key_id: ApiKeyId },
+    /// A response the original timeline deleted (`responses.deleted_at`).
+    ResponseDeleted { response_id: String },
+}
+
+/// `restore-gate --file <jsonl> --actor <email>`: re-applies the revocations and deletions the
+/// original timeline recorded after the restore point, so a restore does not bring old keys or
+/// deleted bodies back (design 13.1, "恢复门禁"). Only with `billing.maintenance = true`; the actor
+/// must be an active `platform_admin`, as for `billing-import`. Idempotent. One result line per
+/// record; on success the `restore_gate.verified` audit row is written, which the lift of the
+/// maintenance mode refers to. The exit code is 0 only when every record is in force.
+pub(crate) async fn restore_gate(path: &Path, file: &Path, actor_email: &str) -> ExitCode {
+    let log = match init_global(&LogConfig::default()) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("cannot initialize logging: {error}");
+            return Exit::Other.code();
+        }
+    };
+    match run_restore_gate(path, file, actor_email, &log).await {
+        Ok(code) => code,
+        Err(error) => error.report(),
+    }
+}
+
+async fn run_restore_gate(
+    path: &Path,
+    file: &Path,
+    actor_email: &str,
+    log: &LogHandle,
+) -> Result<ExitCode, StartupError> {
+    let boot = bootstrap(path, log)?;
+    let cfg = &boot.loaded.config;
+    if !cfg.billing.maintenance {
+        return Err(
+            fail(BOOTSTRAP_CONFIG, Exit::Config, "maintenance_required")(
+                "the restore gate runs only with billing.maintenance = true",
+            ),
+        );
+    }
+    let records = read_gate_file(file)?;
+    let pools = maintenance_pools(&boot, cfg, "litellm_restore_gate").await?;
+    let outcome = apply_gate(cfg, &pools, actor_email, &records).await;
+    if let Err(error) = pools.close().await {
+        tracing::warn!(%error, "postgres_pools_close_failed");
+    }
+    outcome
+}
+
+fn read_gate_file(file: &Path) -> Result<Vec<GateRecord>, StartupError> {
+    let invalid =
+        |detail: String| fail(BOOTSTRAP_CONFIG, Exit::Config, "gate_file_invalid")(detail);
+    let text = std::fs::read_to_string(file)
+        .map_err(|error| invalid(format!("{}: {error}", file.display())))?;
+    let records = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(number, line)| {
+            serde_json::from_str(line)
+                .map_err(|error| invalid(format!("line {}: {error}", number + 1)))
+        })
+        .collect::<Result<Vec<GateRecord>, _>>()?;
+    if records.is_empty() {
+        return Err(invalid(format!("{}: no records", file.display())));
+    }
+    Ok(records)
+}
+
+async fn apply_gate(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    actor_email: &str,
+    records: &[GateRecord],
+) -> Result<ExitCode, StartupError> {
+    let billing = PgBillingRepo::new(pools, cfg.billing.billing_config(), Arc::new(UlidGen));
+    let admin = billing
+        .active_platform_admin(actor_email)
+        .await
+        .map_err(|error| fail(POSTGRES, Exit::Other, "restore_gate_refused")(error))?
+        .ok_or_else(|| {
+            fail(POSTGRES, Exit::Other, "restore_gate_refused")(
+                "the actor is not an active platform administrator",
+            )
+        })?;
+    let actor_id = admin.to_string();
+    let gate = PgRestoreGate::new(pools);
+    let keys = PgKeyRepo::new(pools);
+    let (mut reapplied, mut already, mut absent) = (0u32, 0u32, 0u32);
+    for record in records {
+        let (applied, line) = match record {
+            GateRecord::KeyRevoked { key_id } => {
+                let applied = revoke_key(&gate, &keys, &actor_id, *key_id)
+                    .await
+                    .map_err(gate_failed)?;
+                (
+                    applied,
+                    format!(
+                        r#"{{"kind":"key_revoked","key_id":"{key_id}","status":"{applied:?}"}}"#
+                    ),
+                )
+            }
+            GateRecord::ResponseDeleted { response_id } => {
+                let applied = gate
+                    .delete_response(response_id, &actor_id)
+                    .await
+                    .map_err(gate_failed)?;
+                (
+                    applied,
+                    format!(
+                        r#"{{"kind":"response_deleted","response_id":"{response_id}","status":"{applied:?}"}}"#
+                    ),
+                )
+            }
+        };
+        match applied {
+            Applied::Reapplied => reapplied += 1,
+            Applied::AlreadyApplied => already += 1,
+            Applied::Absent => absent += 1,
+        }
+        println!("{line}");
+    }
+    let details = serde_json::json!({
+        "records": records.len(),
+        "reapplied": reapplied,
+        "already_in_force": already,
+        "absent": absent,
+    });
+    gate.record_verified(&actor_id, &details, jiff::Timestamp::now())
+        .await
+        .map_err(gate_failed)?;
+    println!("{details}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn gate_failed<E: std::fmt::Display>(error: E) -> StartupError {
+    fail(POSTGRES, Exit::Other, "restore_gate_failed")(error)
+}
+
+/// Revokes `key` unless the restored database already refuses it (revoked, expired or deleted).
+async fn revoke_key(
+    gate: &PgRestoreGate,
+    keys: &PgKeyRepo,
+    actor_id: &str,
+    key: ApiKeyId,
+) -> Result<Applied, String> {
+    let state = gate
+        .key_state(key)
+        .await
+        .map_err(|error| error.to_string())?;
+    match state {
+        None => Ok(Applied::Absent),
+        Some((_, true)) => Ok(Applied::AlreadyApplied),
+        Some((state, false)) if state == "revoked" || state == "expired" => {
+            Ok(Applied::AlreadyApplied)
+        }
+        Some(_) => {
+            let write = KeyWrite {
+                audit: AuditEntry {
+                    id: EventId::new(ulid::Ulid::new()),
+                    actor_kind: AuditActorKind::User,
+                    actor_id: actor_id.to_owned(),
+                    action: "key.revoke",
+                    target_kind: "key",
+                    target_id: key.to_string(),
+                    org: None,
+                    details: serde_json::json!({ "source": "restore_gate" }),
+                },
+                event: EventId::new(ulid::Ulid::new()),
+                now: jiff::Timestamp::now(),
+            };
+            keys.revoke(&write, key)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(Applied::Reapplied)
+        }
+    }
+}
+
+/// Writes the maintenance transition of this start (design 13.1: lifting the mode is audited).
+/// Without the row a lift could not be traced, so a failed write stops the start.
+async fn record_maintenance_trail(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    instance: InstanceId,
+) -> Result<(), StartupError> {
+    let transition = PgRestoreGate::new(pools)
+        .record_maintenance(cfg.billing.maintenance, &instance.to_string())
+        .await
+        .map_err(fail(POSTGRES, Exit::Dependency, "maintenance_audit_failed"))?;
+    if let Some(change) = transition {
+        tracing::warn!(
+            event = "maintenance_transition",
+            previous_on = change.previous_on,
+            now_on = change.now_on,
+            restore_gate_verified = change.restore_gate_verified
+        );
+        if !change.now_on && !change.restore_gate_verified {
+            tracing::warn!(event = "maintenance_lifted_without_restore_gate");
+        }
+    }
+    Ok(())
 }
