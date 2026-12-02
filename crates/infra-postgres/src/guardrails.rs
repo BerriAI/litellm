@@ -80,6 +80,8 @@ pub(crate) struct InstanceRecord {
     pub(crate) on_error: Option<String>,
     pub(crate) timeout_ms: Option<i32>,
     pub(crate) num_retries: Option<i32>,
+    pub(crate) in_spend: Option<bool>,
+    pub(crate) logging_only: bool,
     pub(crate) owner_org: Option<Uuid>,
     pub(crate) status: String,
     pub(crate) version: i64,
@@ -115,6 +117,8 @@ pub(crate) fn instance_row(r: InstanceRecord) -> Result<GuardrailConfigRow, Snap
         on_error: on_fail(r.id, "on_error", r.on_error)?,
         timeout_ms: unsigned_opt(table, r.id, "timeout_ms", r.timeout_ms)?,
         num_retries: unsigned_opt(table, r.id, "num_retries", r.num_retries)?,
+        in_spend: r.in_spend,
+        logging_only: r.logging_only,
         owner_org: r.owner_org.map(org_id),
         status,
         version: version(table, r.id, r.version)?,
@@ -130,7 +134,8 @@ async fn fetch_instances(
         InstanceRecord,
         "SELECT id, name, driver, group_name, modes, params, credential_id, default_on, enforced, \
          priority, weight, run_in_parallel, scan_raw_request, stream_policy, on_unreachable, \
-         on_error, timeout_ms, num_retries, owner_org, status, version FROM guardrail_configs \
+         on_error, timeout_ms, num_retries, in_spend, logging_only, owner_org, status, version \
+         FROM guardrail_configs \
          WHERE (owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2) ORDER BY id",
         want_global,
         org_ids

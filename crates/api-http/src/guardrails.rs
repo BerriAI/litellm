@@ -263,6 +263,8 @@ fn row_json(row: &GuardrailConfigRow) -> Value {
         on_error: row.on_error.map(|f| f.as_str().to_owned()),
         timeout_ms: row.timeout_ms,
         num_retries: row.num_retries,
+        in_spend: row.in_spend,
+        logging_only: row.logging_only,
         owner_org: row.owner_org.map(|o| o.to_string()),
         status: row.status.as_str().to_owned(),
         version: row.version,
@@ -363,6 +365,9 @@ pub(crate) struct CreateBody {
     on_error: Option<String>,
     timeout_ms: Option<u32>,
     num_retries: Option<u8>,
+    in_spend: Option<bool>,
+    #[serde(default)]
+    logging_only: bool,
 }
 
 fn empty_params() -> Value {
@@ -400,6 +405,8 @@ impl CreateBody {
             on_error: self.on_error,
             timeout_ms: self.timeout_ms,
             num_retries: self.num_retries,
+            in_spend: self.in_spend,
+            logging_only: self.logging_only,
         })
     }
 }
@@ -440,6 +447,10 @@ pub(crate) struct PatchBody {
     #[serde(default, deserialize_with = "double_option")]
     #[schema(value_type = Option<u8>)]
     num_retries: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<bool>)]
+    in_spend: Option<Option<bool>>,
+    logging_only: Option<bool>,
 }
 
 impl PatchBody {
@@ -469,6 +480,8 @@ impl PatchBody {
             on_error: self.on_error,
             timeout_ms: self.timeout_ms,
             num_retries: self.num_retries,
+            in_spend: self.in_spend,
+            logging_only: self.logging_only,
         })
     }
 }
@@ -847,6 +860,8 @@ pub struct GuardrailView {
     pub on_error: Option<String>,
     pub timeout_ms: Option<u32>,
     pub num_retries: Option<u8>,
+    pub in_spend: Option<bool>,
+    pub logging_only: bool,
     pub owner_org: Option<String>,
     pub status: String,
     pub version: u64,

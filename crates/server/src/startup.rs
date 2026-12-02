@@ -812,8 +812,19 @@ async fn start(
             service: Arc::clone(service),
         }));
     }
+    let logged_content: Arc<dyn litellm_app::guardrails::logging::LoggedContent> =
+        Arc::new(litellm_app::guardrails::logging::StoredContent::new(
+            PayloadStore::new(
+                Arc::clone(&team_sealer),
+                PgEventPayloads::new(&pools),
+                Arc::new(litellm_app::UlidGen),
+                Arc::new(litellm_app::SystemClock),
+            ),
+            Arc::new(PgEventPayloads::new(&pools)),
+        ));
     let p8 = p8_wiring::build(
         P8Parts {
+            logged_content,
             cfg,
             pools: &pools,
             redis: &redis,
@@ -1530,6 +1541,13 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     ));
     let mcp_admission = Arc::new(admission);
     let admission: Arc<dyn litellm_app::inference::CallAdmission> = mcp_admission.clone();
+    p8.bill_logging_checks(
+        Arc::clone(&admission),
+        Arc::new(billing.clone()),
+        cfg.inference
+            .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION)
+            .settle_retries,
+    );
     let jobs = Arc::new(litellm_app::jobs::async_jobs::AsyncJobService::new(
         litellm_app::jobs::async_jobs::JobServices {
             repo: Arc::new(litellm_infra_postgres::async_jobs::PgAsyncJobRepo::new(
