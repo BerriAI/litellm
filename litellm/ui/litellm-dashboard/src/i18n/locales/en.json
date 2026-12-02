@@ -3060,6 +3060,8 @@
       "ownership": "Key Ownership",
       "details": "Key Details",
       "optional": "Optional Settings",
+      "budget": "Budget Settings",
+      "rateLimit": "Rate Limit Settings",
       "mcp": "MCP Settings",
       "agent": "Agent Settings",
       "skill": "Skill Settings",

@@ -1,6 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "../../../tests/test-utils";
+import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor, within } from "../../../tests/test-utils";
 import type { Team } from "../key_team_helpers/key_list";
 import { keyCreateCall, keyCreateServiceAccountCall, modelAvailableCall, userFilterUICall } from "../networking";
 import { toast } from "@/lib/toast";
@@ -377,6 +377,23 @@ describe("CreateKey", () => {
       await submit();
 
       expect(await createdPayload()).toStrictEqual(OPTIONAL_OPEN_PAYLOAD);
+    });
+
+    it("groups the budget fields and the rate limit fields under their own headings", async () => {
+      await openModal();
+      await openSection(/Optional Settings/i);
+
+      const budget = within(await screen.findByRole("group", { name: "Budget Settings" }));
+      const rateLimit = within(screen.getByRole("group", { name: "Rate Limit Settings" }));
+
+      expect(budget.getByLabelText(/Max Budget \(USD\)/)).toBeInTheDocument();
+      expect(budget.getByLabelText(/Reset Budget/)).toBeInTheDocument();
+      expect(budget.getByText("Budget Fallbacks")).toBeInTheDocument();
+      expect(budget.queryByLabelText(/Tokens per minute Limit/)).not.toBeInTheDocument();
+
+      expect(rateLimit.getByLabelText(/Tokens per minute Limit/)).toBeInTheDocument();
+      expect(rateLimit.getByLabelText(/Requests per minute Limit/)).toBeInTheDocument();
+      expect(rateLimit.queryByLabelText(/Max Budget \(USD\)/)).not.toBeInTheDocument();
     });
 
     it("sends the full mounted field set when every section is open", async () => {

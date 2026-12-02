@@ -28,7 +28,7 @@ import { PaginatedSearchSelect } from "@/components/shared/PaginatedSearchSelect
 import { SearchSelect, type SearchSelectOption } from "@/components/shared/SearchSelect";
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
 import { ChevronDown, Info } from "lucide-react";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { type Control, useWatch, type UseFormSetValue } from "react-hook-form";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { isProxyAdminRole, rolesWithWriteAccess } from "../../utils/roles";
@@ -139,6 +139,18 @@ const KEY_OWNER_LABEL_CLASS = "flex items-center gap-2 text-sm font-normal text-
 const SECTION_HEADER_CLASS = "group/section flex w-full items-center justify-between px-4 py-3 text-left";
 const SECTION_CHEVRON_CLASS =
   "size-5 shrink-0 text-muted-foreground transition-transform group-data-[panel-open]/section:rotate-180";
+
+function FormGroup({ title, children }: { title: string; children: ReactNode }) {
+  const headingId = useId();
+  return (
+    <div role="group" aria-labelledby={headingId} className="mt-4 rounded-lg border px-4 pb-4">
+      <h4 id={headingId} className="m-0 pt-3 text-base font-medium text-foreground">
+        {title}
+      </h4>
+      {children}
+    </div>
+  );
+}
 
 type FieldWrite = (value: unknown) => void;
 
@@ -1100,291 +1112,295 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                       </CollapsibleTrigger>
                     </h3>
                     <CollapsibleContent className="px-4 pb-3">
-                      <MountedFormField
-                        className="mt-4"
-                        label={
-                          <span>
-                            {t("createKey.maxBudget.label")}{" "}
-                            <SimpleTooltip content={t("createKey.maxBudget.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        }
-                        name="max_budget"
-                        help={t("createKey.maxBudget.help", {
-                          budget:
-                            team?.max_budget !== null && team?.max_budget !== undefined
-                              ? team?.max_budget
-                              : t("createKey.limits.unlimited"),
-                        })}
-                      >
-                        {(control) => (
-                          <NumericalInput
-                            {...control}
-                            value={control.value as number | string | undefined}
-                            step={0.01}
-                            precision={2}
-                            width={200}
-                          />
-                        )}
-                      </MountedFormField>
-                      <div className="mt-4">
-                        <MountedBudgetAlertEmailsEditor
-                          control={form.control}
-                          label={
-                            <span>
-                              {t("keyDetail.maxBudgetAlertEmails.budgetAlertThresholds")}{" "}
-                              <SimpleTooltip content={t("keyDetail.maxBudgetAlertEmails.budgetAlertThresholdsHint")}>
-                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                              </SimpleTooltip>
-                            </span>
-                          }
-                          text={{
-                            thresholdPlaceholder: t("keyDetail.maxBudgetAlertEmails.thresholdPlaceholder"),
-                            recipientsPlaceholder: t("keyDetail.maxBudgetAlertEmails.recipientsPlaceholder"),
-                            removeThreshold: t("keyDetail.maxBudgetAlertEmails.removeThreshold"),
-                            addThreshold: t("keyDetail.maxBudgetAlertEmails.addThreshold"),
-                          }}
-                        />
-                      </div>
-                      <MountedFormField
-                        className="mt-4"
-                        label={
-                          <span>
-                            {t("createKey.resetBudget.label")}{" "}
-                            <SimpleTooltip content={t("createKey.resetBudget.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        }
-                        name="budget_duration"
-                        help={t("createKey.resetBudget.help", {
-                          duration:
-                            team?.budget_duration !== null && team?.budget_duration !== undefined
-                              ? team?.budget_duration
-                              : t("createKey.resetBudget.none"),
-                        })}
-                      >
-                        {(control) => (
-                          <BudgetDurationDropdown
-                            id={control.id}
-                            value={control.value as string | null | undefined}
-                            showNeverResets
-                            placeholder={t("createKey.resetBudget.placeholder")}
-                            onChange={(next) => control.onChange(next ?? undefined)}
-                          />
-                        )}
-                      </MountedFormField>
-                      <Field className="mt-4">
-                        <FieldLabel>
-                          <span>
-                            {t("createKey.budgetWindows.label")}{" "}
-                            <SimpleTooltip content={t("createKey.budgetWindows.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        </FieldLabel>
-                        <BudgetWindowsEditor value={budgetLimits} onChange={setBudgetLimits} />
-                      </Field>
-                      <Field className="mt-4">
-                        <FieldLabel>
-                          <span>
-                            {t("createKey.perModelBudgets.label")}{" "}
-                            <SimpleTooltip content={t("createKey.perModelBudgets.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        </FieldLabel>
-                        <ModelMaxBudgetEditor
-                          value={modelMaxBudget}
-                          onChange={setModelMaxBudget}
-                          availableModels={modelsToPick}
-                          premiumUser={premiumUser === true}
-                        />
-                      </Field>
-                      <Field className="mt-4">
-                        <FieldLabel>
-                          <span>
-                            {t("createKey.budgetFallbacks.label")}{" "}
-                            <SimpleTooltip content={t("createKey.budgetFallbacks.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        </FieldLabel>
-                        <BudgetFallbacksEditor
-                          key={budgetFallbacksKey}
-                          value={budgetFallbacks}
-                          onChange={setBudgetFallbacks}
-                          availableModels={modelsToPick}
-                        />
-                      </Field>
-                      {keyOwner === "service_account" && isProxyAdminRole(userRole ?? "") && (
+                      <FormGroup title={t("createKey.sections.budget")}>
                         <MountedFormField
                           className="mt-4"
                           label={
                             <span>
-                              {t("createKey.defaultCustomerBudget.label")}{" "}
-                              <SimpleTooltip content={t(END_USER_BUDGET_HINT)}>
+                              {t("createKey.maxBudget.label")}{" "}
+                              <SimpleTooltip content={t("createKey.maxBudget.tooltip")}>
                                 <Info className="ml-1 inline size-3.5 align-text-bottom" />
                               </SimpleTooltip>
                             </span>
                           }
-                          name="end_user_budget_id"
+                          name="max_budget"
+                          help={t("createKey.maxBudget.help", {
+                            budget:
+                              team?.max_budget !== null && team?.max_budget !== undefined
+                                ? team?.max_budget
+                                : t("createKey.limits.unlimited"),
+                          })}
                         >
                           {(control) => (
-                            <EndUserBudgetSelect
-                              id={control.id}
-                              accessToken={accessToken}
-                              value={typeof control.value === "string" ? control.value : null}
-                              onChange={control.onChange}
-                              canEdit
+                            <NumericalInput
+                              {...control}
+                              value={control.value as number | string | undefined}
+                              step={0.01}
+                              precision={2}
+                              width={200}
                             />
                           )}
                         </MountedFormField>
-                      )}
-                      <MountedFormField
-                        className="mt-4"
-                        label={
-                          <span>
-                            {t("createKey.tpm.label")}{" "}
-                            <SimpleTooltip content={t("createKey.tpm.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        }
-                        name="tpm_limit"
-                        help={t("createKey.tpm.help", {
-                          limit:
-                            team?.tpm_limit !== null && team?.tpm_limit !== undefined
-                              ? team?.tpm_limit
-                              : t("createKey.limits.unlimited"),
-                        })}
-                      >
-                        {(control) => (
-                          <NumericalInput
-                            {...control}
-                            value={control.value as number | string | undefined}
-                            step={1}
-                            width={400}
+                        <div className="mt-4">
+                          <MountedBudgetAlertEmailsEditor
+                            control={form.control}
+                            label={
+                              <span>
+                                {t("keyDetail.maxBudgetAlertEmails.budgetAlertThresholds")}{" "}
+                                <SimpleTooltip content={t("keyDetail.maxBudgetAlertEmails.budgetAlertThresholdsHint")}>
+                                  <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                                </SimpleTooltip>
+                              </span>
+                            }
+                            text={{
+                              thresholdPlaceholder: t("keyDetail.maxBudgetAlertEmails.thresholdPlaceholder"),
+                              recipientsPlaceholder: t("keyDetail.maxBudgetAlertEmails.recipientsPlaceholder"),
+                              removeThreshold: t("keyDetail.maxBudgetAlertEmails.removeThreshold"),
+                              addThreshold: t("keyDetail.maxBudgetAlertEmails.addThreshold"),
+                            }}
                           />
-                        )}
-                      </MountedFormField>
-                      <MountedFormField name="tpm_limit_type" bare>
-                        {(control) => (
-                          <RateLimitTypeFormItem
-                            type="tpm"
-                            name="tpm_limit_type"
+                        </div>
+                        <MountedFormField
+                          className="mt-4"
+                          label={
+                            <span>
+                              {t("createKey.resetBudget.label")}{" "}
+                              <SimpleTooltip content={t("createKey.resetBudget.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          }
+                          name="budget_duration"
+                          help={t("createKey.resetBudget.help", {
+                            duration:
+                              team?.budget_duration !== null && team?.budget_duration !== undefined
+                                ? team?.budget_duration
+                                : t("createKey.resetBudget.none"),
+                          })}
+                        >
+                          {(control) => (
+                            <BudgetDurationDropdown
+                              id={control.id}
+                              value={control.value as string | null | undefined}
+                              showNeverResets
+                              placeholder={t("createKey.resetBudget.placeholder")}
+                              onChange={(next) => control.onChange(next ?? undefined)}
+                            />
+                          )}
+                        </MountedFormField>
+                        <Field className="mt-4">
+                          <FieldLabel>
+                            <span>
+                              {t("createKey.budgetWindows.label")}{" "}
+                              <SimpleTooltip content={t("createKey.budgetWindows.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          </FieldLabel>
+                          <BudgetWindowsEditor value={budgetLimits} onChange={setBudgetLimits} />
+                        </Field>
+                        <Field className="mt-4">
+                          <FieldLabel>
+                            <span>
+                              {t("createKey.perModelBudgets.label")}{" "}
+                              <SimpleTooltip content={t("createKey.perModelBudgets.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          </FieldLabel>
+                          <ModelMaxBudgetEditor
+                            value={modelMaxBudget}
+                            onChange={setModelMaxBudget}
+                            availableModels={modelsToPick}
+                            premiumUser={premiumUser === true}
+                          />
+                        </Field>
+                        <Field className="mt-4">
+                          <FieldLabel>
+                            <span>
+                              {t("createKey.budgetFallbacks.label")}{" "}
+                              <SimpleTooltip content={t("createKey.budgetFallbacks.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          </FieldLabel>
+                          <BudgetFallbacksEditor
+                            key={budgetFallbacksKey}
+                            value={budgetFallbacks}
+                            onChange={setBudgetFallbacks}
+                            availableModels={modelsToPick}
+                          />
+                        </Field>
+                        {keyOwner === "service_account" && isProxyAdminRole(userRole ?? "") && (
+                          <MountedFormField
                             className="mt-4"
-                            showDetailedDescriptions
-                            id={control.id}
-                            value={control.value as string | null | undefined}
-                            onChange={control.onChange}
-                            aria-invalid={control["aria-invalid"] ? true : undefined}
-                            aria-describedby={control["aria-describedby"]}
-                          />
+                            label={
+                              <span>
+                                {t("createKey.defaultCustomerBudget.label")}{" "}
+                                <SimpleTooltip content={t(END_USER_BUDGET_HINT)}>
+                                  <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                                </SimpleTooltip>
+                              </span>
+                            }
+                            name="end_user_budget_id"
+                          >
+                            {(control) => (
+                              <EndUserBudgetSelect
+                                id={control.id}
+                                accessToken={accessToken}
+                                value={typeof control.value === "string" ? control.value : null}
+                                onChange={control.onChange}
+                                canEdit
+                              />
+                            )}
+                          </MountedFormField>
                         )}
-                      </MountedFormField>
-                      <MountedFormField
-                        className="mt-4"
-                        label={
-                          <span>
-                            {t("createKey.rpm.label")}{" "}
-                            <SimpleTooltip content={t("createKey.rpm.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        }
-                        name="rpm_limit"
-                        help={t("createKey.rpm.help", {
-                          limit:
-                            team?.rpm_limit !== null && team?.rpm_limit !== undefined
-                              ? team?.rpm_limit
-                              : t("createKey.limits.unlimited"),
-                        })}
-                      >
-                        {(control) => (
-                          <NumericalInput
-                            {...control}
-                            value={control.value as number | string | undefined}
-                            step={1}
-                            width={400}
-                          />
-                        )}
-                      </MountedFormField>
-                      <MountedFormField name="rpm_limit_type" bare>
-                        {(control) => (
-                          <RateLimitTypeFormItem
-                            type="rpm"
-                            name="rpm_limit_type"
-                            className="mt-4"
-                            showDetailedDescriptions
-                            id={control.id}
-                            value={control.value as string | null | undefined}
-                            onChange={control.onChange}
-                            aria-invalid={control["aria-invalid"] ? true : undefined}
-                            aria-describedby={control["aria-describedby"]}
-                          />
-                        )}
-                      </MountedFormField>
-                      <MountedFormField
-                        className="mt-4"
-                        label={
-                          <span>
-                            {t("createKey.tpd.label")}{" "}
-                            <SimpleTooltip content={t("createKey.tpd.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        }
-                        name="tpd_limit"
-                        help={t("createKey.tpd.help", {
-                          limit:
-                            team?.tpd_limit !== null && team?.tpd_limit !== undefined
-                              ? team?.tpd_limit
-                              : t("createKey.limits.unlimited"),
-                        })}
-                      >
-                        {(control) => (
-                          <NumericalInput
-                            {...control}
-                            value={control.value as number | string | undefined}
-                            step={1}
-                            width={400}
-                          />
-                        )}
-                      </MountedFormField>
-                      <Field className="mt-4">
-                        <FieldLabel>
-                          <span>
-                            {t("createKey.tagRateLimits.label")}{" "}
-                            <SimpleTooltip content={t("createKey.tagRateLimits.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        </FieldLabel>
-                        <TagRateLimitEditor value={tagRateLimits} onChange={setTagRateLimits} />
-                      </Field>
-                      <MountedFormField
-                        className="mt-4"
-                        label={
-                          <span>
-                            {t("createKey.throttle.label")}{" "}
-                            <SimpleTooltip content={t("createKey.throttle.tooltip")}>
-                              <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                            </SimpleTooltip>
-                          </span>
-                        }
-                        name="throttle_on_budget_exceeded"
-                      >
-                        {(control) => (
-                          <Switch
-                            id={control.id}
-                            checked={control.value === true}
-                            onCheckedChange={control.onChange}
-                            aria-describedby={control["aria-describedby"]}
-                          />
-                        )}
-                      </MountedFormField>
+                      </FormGroup>
+                      <FormGroup title={t("createKey.sections.rateLimit")}>
+                        <MountedFormField
+                          className="mt-4"
+                          label={
+                            <span>
+                              {t("createKey.tpm.label")}{" "}
+                              <SimpleTooltip content={t("createKey.tpm.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          }
+                          name="tpm_limit"
+                          help={t("createKey.tpm.help", {
+                            limit:
+                              team?.tpm_limit !== null && team?.tpm_limit !== undefined
+                                ? team?.tpm_limit
+                                : t("createKey.limits.unlimited"),
+                          })}
+                        >
+                          {(control) => (
+                            <NumericalInput
+                              {...control}
+                              value={control.value as number | string | undefined}
+                              step={1}
+                              width={400}
+                            />
+                          )}
+                        </MountedFormField>
+                        <MountedFormField name="tpm_limit_type" bare>
+                          {(control) => (
+                            <RateLimitTypeFormItem
+                              type="tpm"
+                              name="tpm_limit_type"
+                              className="mt-4"
+                              showDetailedDescriptions
+                              id={control.id}
+                              value={control.value as string | null | undefined}
+                              onChange={control.onChange}
+                              aria-invalid={control["aria-invalid"] ? true : undefined}
+                              aria-describedby={control["aria-describedby"]}
+                            />
+                          )}
+                        </MountedFormField>
+                        <MountedFormField
+                          className="mt-4"
+                          label={
+                            <span>
+                              {t("createKey.rpm.label")}{" "}
+                              <SimpleTooltip content={t("createKey.rpm.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          }
+                          name="rpm_limit"
+                          help={t("createKey.rpm.help", {
+                            limit:
+                              team?.rpm_limit !== null && team?.rpm_limit !== undefined
+                                ? team?.rpm_limit
+                                : t("createKey.limits.unlimited"),
+                          })}
+                        >
+                          {(control) => (
+                            <NumericalInput
+                              {...control}
+                              value={control.value as number | string | undefined}
+                              step={1}
+                              width={400}
+                            />
+                          )}
+                        </MountedFormField>
+                        <MountedFormField name="rpm_limit_type" bare>
+                          {(control) => (
+                            <RateLimitTypeFormItem
+                              type="rpm"
+                              name="rpm_limit_type"
+                              className="mt-4"
+                              showDetailedDescriptions
+                              id={control.id}
+                              value={control.value as string | null | undefined}
+                              onChange={control.onChange}
+                              aria-invalid={control["aria-invalid"] ? true : undefined}
+                              aria-describedby={control["aria-describedby"]}
+                            />
+                          )}
+                        </MountedFormField>
+                        <MountedFormField
+                          className="mt-4"
+                          label={
+                            <span>
+                              {t("createKey.tpd.label")}{" "}
+                              <SimpleTooltip content={t("createKey.tpd.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          }
+                          name="tpd_limit"
+                          help={t("createKey.tpd.help", {
+                            limit:
+                              team?.tpd_limit !== null && team?.tpd_limit !== undefined
+                                ? team?.tpd_limit
+                                : t("createKey.limits.unlimited"),
+                          })}
+                        >
+                          {(control) => (
+                            <NumericalInput
+                              {...control}
+                              value={control.value as number | string | undefined}
+                              step={1}
+                              width={400}
+                            />
+                          )}
+                        </MountedFormField>
+                        <Field className="mt-4">
+                          <FieldLabel>
+                            <span>
+                              {t("createKey.tagRateLimits.label")}{" "}
+                              <SimpleTooltip content={t("createKey.tagRateLimits.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          </FieldLabel>
+                          <TagRateLimitEditor value={tagRateLimits} onChange={setTagRateLimits} />
+                        </Field>
+                        <MountedFormField
+                          className="mt-4"
+                          label={
+                            <span>
+                              {t("createKey.throttle.label")}{" "}
+                              <SimpleTooltip content={t("createKey.throttle.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          }
+                          name="throttle_on_budget_exceeded"
+                        >
+                          {(control) => (
+                            <Switch
+                              id={control.id}
+                              checked={control.value === true}
+                              onCheckedChange={control.onChange}
+                              aria-describedby={control["aria-describedby"]}
+                            />
+                          )}
+                        </MountedFormField>
+                      </FormGroup>
                       <MountedFormField
                         className="mt-4"
                         label={

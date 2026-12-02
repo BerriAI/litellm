@@ -3060,6 +3060,8 @@
       "ownership": "密钥归属",
       "details": "密钥详情",
       "optional": "可选设置",
+      "budget": "预算设置",
+      "rateLimit": "速率限制设置",
       "mcp": "MCP 设置",
       "agent": "智能体设置",
       "skill": "技能设置",
