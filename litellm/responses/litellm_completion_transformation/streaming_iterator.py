@@ -1415,12 +1415,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
         # Priority 2: Handle text deltas
         delta_content: Final = self._get_delta_string_from_streaming_choices(chunk.choices)
+        delta_logprobs: Final = (
+            output_text_logprobs(getattr(chunk.choices[0], "logprobs", None)) if chunk.choices else None
+        )
+        if delta_logprobs is not None:
+            self._text_logprob_chunks.append(delta_logprobs)
         if delta_content:
             if not self.sent_message_item_added_event:
                 self._queue_message_item_added_events()
-            delta_logprobs: Final = output_text_logprobs(getattr(chunk.choices[0], "logprobs", None))
-            if delta_logprobs is not None:
-                self._text_logprob_chunks.append(delta_logprobs)
             return OutputTextDeltaEvent(
                 type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
                 item_id=item_id,
