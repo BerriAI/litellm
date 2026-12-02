@@ -2129,14 +2129,7 @@ async def _record_oauth_scope_refusal(
     latest_grant: Final = None if latest is None else decode_oauth_payload(latest.credential_b64)
     if latest is None or latest_grant is None or latest.credential_b64 == row.credential_b64:
         return
-    generation: Final = _oauth_grant_generation(grant)
-    same_grant: Final = (
-        _oauth_grant_generation(latest_grant) == generation
-        if generation
-        else {key: value for key, value in latest_grant.items() if key != "needs_scopes"}
-        == {key: value for key, value in grant.items() if key != "needs_scopes"}
-    )
-    if same_grant:
+    if _oauth_grant_generation(latest_grant) == _oauth_grant_generation(grant):
         await _record_oauth_scope_refusal(prisma_client, latest, scope)
 
 

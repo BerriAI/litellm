@@ -25,7 +25,7 @@ from litellm.proxy.auth.host.python import PythonAuthHost
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
-from litellm.rust_bridge._native import RustAuth, RustAuthSettings, RustDenial, RustPlan
+from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustDenial, RustPlan
 
 JWT: Final = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.eyJzdWIiOiJ1In0.c2ln"
 

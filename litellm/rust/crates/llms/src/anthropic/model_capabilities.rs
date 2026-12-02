@@ -925,7 +925,7 @@ mod tests {
     fn every_bundled_anthropic_row_shapes_with_its_own_flags() {
         let catalog = Catalog::parse(BUNDLED_REGISTRY).unwrap().value;
         let mismatches: Vec<String> = catalog
-            .served()
+            .served_entries()
             .filter(|(name, fields)| {
                 !name.contains('/')
                     && fields.get("litellm_provider").and_then(Value::as_str) == Some("anthropic")
