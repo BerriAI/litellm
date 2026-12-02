@@ -17,7 +17,7 @@ use litellm_app::platform::traces::{
 };
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::traces::PgTraceRepo;
-use serde_json::{Value, json};
+use serde_json::Value;
 use ulid::Ulid;
 
 use super::agents_list_routes::ViaServices;
