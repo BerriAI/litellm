@@ -5276,6 +5276,23 @@ def test_embedding_counts_a_short_text_at_the_context_window_as_its_text_alone(a
         _embedding_router(max_input_tokens=token_count - 1).embedding(model="embed", input=[text] if as_list else text)
 
 
+@pytest.mark.parametrize("model", ["cohere/embed-english-v3.0", "bedrock/amazon.titan-embed-text-v2:0"])
+def test_embedding_still_rejects_an_oversized_string_on_a_deployment_without_an_openai_tokenizer(model: str):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {"model": model, "api_key": "sk-test", "mock_response": [0.1, 0.2]},
+                "model_info": {"max_input_tokens": 50},
+            }
+        ],
+        enable_pre_call_checks=True,
+    )
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        router.embedding(model="embed", input=" ".join(["word"] * 1200))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "embedding_input",

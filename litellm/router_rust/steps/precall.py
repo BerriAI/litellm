@@ -110,6 +110,15 @@ class _TextBatch:
 
 
 @dataclass(frozen=True, slots=True)
+class LoneEmbeddingText:
+    """An embedding request's bare string ``input``. A deployment with an OpenAI tokenizer counts it as its
+    one-item batch, the text alone; a stand-in tokenizer keeps estimating it like any other string input,
+    since it leaves a batch of texts uncounted."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
 class _TokenIdBatch:
     longest: int
 
@@ -412,7 +421,8 @@ class PreCallFacts:
         self._records: Final = records
         self._request: Final = request
         self._messages: Final = messages
-        self._input: Final = input
+        self._lone_text: Final = isinstance(input, LoneEmbeddingText)
+        self._input: Final = input.text if isinstance(input, LoneEmbeddingText) else input
         self._has_input: Final = messages is not None or input is not None
         self._registry: Final = registry
         self._model_infos: Final = {
@@ -457,23 +467,27 @@ class PreCallFacts:
     def _fits_within(self) -> int:
         return min((limit for limit in self._windows.values() if limit is not None), default=0)
 
-    def _input_is_a_list(self) -> bool:
-        return self._messages is None and _is_list(self._input)
+    def _counted_input(self, openai_model: str | None) -> object:
+        return [self._input] if self._lone_text and openai_model is not None else self._input
+
+    def _is_a_list(self, input: object) -> bool:  # the request field's name
+        return self._messages is None and _is_list(input)
 
     def _count(self, openai_model: str | None) -> int | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
-            if not self._input_is_a_list():
+            input: Final = self._counted_input(openai_model)  # the request field's name
+            if not self._is_a_list(input):
                 return _count_tokens(
                     self._host,
                     counter,
                     self._messages,
-                    self._input,
+                    input,
                     self._request,
                     self._candidate_records(),
                     self._fits_within(),
                 )
-            text_input: Final = _text_input(self._input, self._candidate_records())
+            text_input: Final = _text_input(input, self._candidate_records())
             match _embedding_batch(text_input):
                 case _TextBatch() if openai_model is None:
                     return 0
@@ -488,20 +502,21 @@ class PreCallFacts:
     async def _count_async(self, openai_model: str | None) -> int | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
-            if not self._input_is_a_list():
+            input: Final = self._counted_input(openai_model)  # the request field's name
+            if not self._is_a_list(input):
                 return await offload_token_count(_count_tokens)(
                     self._host,
                     counter,
                     self._messages,
-                    self._input,
+                    input,
                     self._request,
                     self._candidate_records(),
                     self._fits_within(),
                 )
             text_input: Final = (
-                self._input
-                if all(map(is_plain_embedding_text, _items(self._input)))
-                else await offload_token_count(_text_input)(self._input, self._candidate_records())
+                input
+                if all(map(is_plain_embedding_text, _items(input)))
+                else await offload_token_count(_text_input)(input, self._candidate_records())
             )
             match _embedding_batch(text_input):
                 case _TextBatch() if openai_model is None:

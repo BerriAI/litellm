@@ -282,11 +282,6 @@ class Plan:
         """``function_with_fallbacks`` runs these sync endpoints' whole walk on a private event loop."""
         return self.sync and self.kind in ("chat", "embedding", "image")
 
-    def counted_input(self, input: object) -> object:  # the request field's name
-        """The ``input`` the pre-call token count reads: an embedding's lone string is its one-item batch,
-        so it is counted as that text alone, without the framing tokens of a chat message."""
-        return [input] if self.kind == "embedding" and isinstance(input, str) else input
-
     def pick_input(self, request: Mapping[str, object]) -> tuple[object, object]:
         """The ``messages`` and ``input`` the endpoint's attempt helper hands its pick, which every
         selection stage reads: the pre-call checks run when either is set."""

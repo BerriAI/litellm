@@ -164,6 +164,7 @@ from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChec
 from litellm.router_rust.steps.plugins import SYNC_PATH_MESSAGE, candidate_models, run_plugins
 from litellm.router_rust.steps.precall import (
     DECISIONS_MEDIA_CALL_TYPES,
+    LoneEmbeddingText,
     PreCallFacts,
     cannot_serve_route,
     declares_no_vision,
@@ -5925,7 +5926,9 @@ class _Driver:
         return self._succeeded(call, response, "", stream)
 
     def _counted(self, step: Mapping[str, object], input: object) -> object:  # the request field's name
-        return self._plan.counted_input(input) if step.get("stage") == "pre_call" else input
+        if step.get("stage") == "pre_call" and self._plan.kind == "embedding" and isinstance(input, str):
+            return LoneEmbeddingText(input)
+        return input
 
     async def select(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
