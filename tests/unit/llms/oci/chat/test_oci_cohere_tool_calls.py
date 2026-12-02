@@ -424,7 +424,7 @@ class TestOCICohereToolCalls:
 
         chat_request = config.transform_request(
             model="cohere.command-a-03-2025",
-            messages=messages,  # type: ignore
+            messages=messages,
             optional_params=optional_params,
             litellm_params={},
             headers={},
@@ -472,7 +472,7 @@ class TestOCICohereToolCalls:
 
         chat_request = config.transform_request(
             model="cohere.command-a-03-2025",
-            messages=messages,  # type: ignore
+            messages=messages,
             optional_params=optional_params,
             litellm_params={},
             headers={},
@@ -484,6 +484,38 @@ class TestOCICohereToolCalls:
             {"location": "London"},
         ]
         assert [msg["role"] for msg in chat_request["chatHistory"]] == ["USER", "CHATBOT"]
+
+    def test_cohere_turn_ending_in_assistant_after_tool_result_keeps_every_message(self):
+        config = OCIChatConfig()
+        messages = [
+            {"role": "user", "content": "What's the weather in Tokyo?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": json.dumps({"location": "Tokyo"})},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "Tokyo: 22C"},
+            {"role": "assistant", "content": "It is 22C in Tokyo."},
+        ]
+
+        chat_request = config.transform_request(
+            model="cohere.command-a-03-2025",
+            messages=messages,
+            optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
+            litellm_params={},
+            headers={},
+        )["chatRequest"]
+
+        assert chat_request["message"] == "What's the weather in Tokyo?"
+        assert chat_request.get("toolResults") is None
+        assert [msg["role"] for msg in chat_request["chatHistory"]] == ["CHATBOT", "TOOL", "CHATBOT"]
+        assert chat_request["chatHistory"][-1]["message"] == "It is 22C in Tokyo."
 
     def test_cohere_citation_parses_document_ids_wire_alias(self):
         """OCI writes citation ids as ``documentIds``; the response model must
@@ -546,7 +578,7 @@ class TestOCICohereToolCalls:
             model="cohere.command-a-03-2025",
             raw_response=response,
             model_response=ModelResponse(),
-            logging_obj={},  # type: ignore
+            logging_obj={},
             request_data={},
             messages=[],
             optional_params={},
