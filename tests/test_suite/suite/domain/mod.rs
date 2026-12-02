@@ -39,6 +39,7 @@ mod mcp_session;
 mod mcp_stdio;
 mod models;
 mod traces;
+mod ui_plugin;
 mod money;
 mod net;
 mod oauth;

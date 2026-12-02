@@ -6105,6 +6105,14 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 出站经 `UrlPolicy`（插件 URL 指向内网时由 platform_admin 显式放行）。
 - console 嵌入：插件以 iframe 嵌入，`src` 为插件 URL 根；每个插件单独调用 `GET /api/plugins/auth-token?plugin_name=` 获取声明，切换后重取；声明经 `postMessage({type:"litellm-auth", session_claim}, <插件 origin>)` 投递，`targetOrigin` 必须是该插件 URL 的 origin，只对当前挂载的插件发送，iframe `load` 时重发。**[设计方决定]** 旧 iframe 没有 `sandbox` 属性；新 console 加 `sandbox="allow-scripts allow-same-origin allow-forms allow-popups"` 与 `allow="clipboard-write"`，`ui_plugins.url` 的 origin 与 console origin 相同时拒绝保存（同源时 sandbox 失效）。
 
+
+**实现期回写（console-mcp-pages，2026-12-02，协调方裁定实现，装配差异如下）**
+- **管理面**：`/admin/v1/ui-plugins`（GET、POST，`{id}` 的 GET、PATCH、DELETE），读用 `ui_plugins:read`，写用 `ui_plugins:write`，授权规则沿用 `AdminResource::UiPlugins`（平台级，未改 `domain::authz`，矩阵新增该资源的行）。创建不要求 `Idempotency-Key`：名字在存活行里唯一（`ui_plugins_owner_name_live`），重复创建得 409 `conflict`。删除是软删，释放名字。`owner_org` 列恒为空，读写都带 `owner_org IS NULL`。
+- **名字与根**：名字取 `[a-z0-9][a-z0-9_-]{0,63}`（它是 `/plugin-proxy/{plugin}` 的路径段和声明的受众）；根必须是 http 或 https、带主机、不含用户信息、查询与片段，origin 不得等于 console origin。console origin 取 `server.public_base_url`，**未配置时一律拒绝保存**（无法证明不同源则不信任）。保存时还要过全局 `UrlPolicy`（内网地址须平台已显式放行）。`plugin_key` 的 credential 必须是网关级（`owner_org` 与 `owner_user_id` 皆空）的 `api_key`。
+- **声明**：`GET /api/plugins/auth-token?plugin_name=` 返回 `{"session_claim": <AEAD 令牌>}`，令牌用 `UiPluginToken` 子密钥密封，AAD 绑定插件名，载荷 `{plugin, user_id, user_role, exp}`，`exp = now + 30`；`user_role` 是调用者持有的最高角色名，无角色为空串。未启用或不存在的插件 404。`POST /api/plugins/verify-token` 由插件调用：`Authorization: Bearer <plugin_key>` 加 `{plugin_name, token}`；插件不存在、未启用、没有 key、key 不符一律 401 `unauthorized`（不区分，防枚举），令牌被改、被截断、属于别的插件或已过期 401 `invalid_token`。key 比较用摘要比较。
+- **代理**：`ANY /plugin-proxy/{plugin}/{path}`（路径不带插件根时同样接受 `/plugin-proxy/{plugin}`）。角色检查（`Write(UiPlugins)`，即 platform_admin）先于插件查找；路径的点段（含百分号编码）、反斜杠、控制字符与编码斜杠一律 400，目标必须仍在插件的 origin 与根路径之下。客户端发来的 `x-litellm-user-id`、`x-litellm-user-role` 也被剥离，由网关按调用者重新注入。请求与响应体各以 10 MiB 为上限（响应整体缓冲，超限 502，不截断）；上限是 `domain::platform::ui_plugin::MAX_PROXY_BODY_BYTES`。出口是 `infra-http::ui_plugin::HttpPluginUpstream`：每次解析与连接过 `UrlPolicy`，重定向原样返回不跟随，连接绑定在插件自己的 origin 上。502 响应体不含插件地址，并写一条 `ui_plugin.proxy_failed` 审计行（原因只有 `refused`、`too_large`、`failed`）。
+- **未做**：配置的自定义 key 头（`custom_key_headers`）在本构建没有配置来源，传空列表，网关凭证头集合是 `passthrough::headers::INBOUND_CREDENTIAL_HEADERS`；`verify-token` 没有按 IP 的失败节流（它是公开路由，按 key 比较，欠账记入 live 登记册之外的安全待办）；console 的 `/plugin-proxy` 经会话 cookie 调用不可带 CSRF 头，所以非安全方法经 cookie 会被管理面认证拒绝，插件侧请用 key 调用。
+
 ---
 
 #### 8.23.22 Compliance

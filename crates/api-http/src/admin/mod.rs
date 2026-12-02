@@ -64,6 +64,7 @@ pub mod system;
 pub mod teams;
 pub mod tenant_objects;
 pub mod tools;
+pub mod ui_plugins;
 pub mod users;
 
 use std::str::FromStr;

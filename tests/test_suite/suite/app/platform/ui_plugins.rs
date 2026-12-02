@@ -1,0 +1,766 @@
+//! UI plugins (design §8.23.21): who may manage and proxy, what the proxy sends and returns, and
+//! how identity claims are sealed, bound to a plugin and expired. The registry, the key store, the
+//! egress and the key ring are in-memory stand-ins for the ports; the use cases are the real ones.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use jiff::Timestamp;
+use litellm_app::UlidGen;
+use litellm_app::admin::failure::AdminFailure;
+use litellm_app::platform::ui_plugins::{
+    PluginError, ProxyRequest, UiPluginDraft, UiPluginPatch, UiPluginSettings, UiPlugins,
+};
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::ids::{CredentialId, OrgId, UiPluginId, UserId};
+use litellm_domain::platform::ui_plugin::CLAIM_TTL_SECONDS;
+use litellm_ports::clock::Clock;
+use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
+use litellm_ports::tenancy::{Actor, AuditEntry};
+use litellm_ports::ui_plugins::{
+    PluginKeyError, PluginKeys, PluginUpstream, UiPluginRepo, UiPluginRow, UiPluginStoreError,
+    UpstreamCall, UpstreamFault, UpstreamReply,
+};
+use litellm_util::secret::SecretValue;
+use ulid::Ulid;
+use url::Url;
+use zeroize::Zeroizing;
+
+const START: i64 = 1_800_000_000;
+
+#[derive(Clone, Default)]
+struct MemRepo {
+    rows: Arc<Mutex<Vec<UiPluginRow>>>,
+    lookups: Arc<AtomicUsize>,
+    audits: Arc<Mutex<Vec<String>>>,
+    credential_owners: Arc<Mutex<HashMap<CredentialId, Option<OrgId>>>>,
+}
+
+impl UiPluginRepo for MemRepo {
+    async fn get(&self, id: UiPluginId) -> Result<UiPluginRow, UiPluginStoreError> {
+        self.rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+            .ok_or(UiPluginStoreError::NotFound)
+    }
+
+    async fn by_name(&self, name: &str) -> Result<Option<UiPluginRow>, UiPluginStoreError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|row| row.draft.name == name)
+            .cloned())
+    }
+
+    async fn list(
+        &self,
+        after: Option<UiPluginId>,
+        limit: u32,
+    ) -> Result<Vec<UiPluginRow>, UiPluginStoreError> {
+        let mut rows: Vec<UiPluginRow> = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| after.is_none_or(|after| row.id > after))
+            .cloned()
+            .collect();
+        rows.sort_by_key(|row| row.id);
+        rows.truncate(limit as usize);
+        Ok(rows)
+    }
+
+    async fn create(
+        &self,
+        _audit: &AuditEntry,
+        id: UiPluginId,
+        draft: &litellm_ports::ui_plugins::UiPluginDraft,
+    ) -> Result<UiPluginRow, UiPluginStoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        if rows.iter().any(|row| row.draft.name == draft.name) {
+            return Err(UiPluginStoreError::NameTaken);
+        }
+        let row = UiPluginRow {
+            id,
+            version: 1,
+            draft: draft.clone(),
+        };
+        rows.push(row.clone());
+        Ok(row)
+    }
+
+    async fn update(
+        &self,
+        _audit: &AuditEntry,
+        id: UiPluginId,
+        expected_version: u64,
+        draft: &litellm_ports::ui_plugins::UiPluginDraft,
+    ) -> Result<UiPluginRow, UiPluginStoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .ok_or(UiPluginStoreError::NotFound)?;
+        if row.version != expected_version {
+            return Err(UiPluginStoreError::Conflict);
+        }
+        row.version += 1;
+        row.draft = draft.clone();
+        Ok(row.clone())
+    }
+
+    async fn delete(
+        &self,
+        _audit: &AuditEntry,
+        id: UiPluginId,
+        expected_version: u64,
+    ) -> Result<(), UiPluginStoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        let at = rows
+            .iter()
+            .position(|row| row.id == id)
+            .ok_or(UiPluginStoreError::NotFound)?;
+        if rows[at].version != expected_version {
+            return Err(UiPluginStoreError::Conflict);
+        }
+        rows.remove(at);
+        Ok(())
+    }
+
+    async fn audit_failure(
+        &self,
+        _audit: &AuditEntry,
+        _id: UiPluginId,
+        reason: &'static str,
+    ) -> Result<(), UiPluginStoreError> {
+        self.audits.lock().unwrap().push(reason.to_owned());
+        Ok(())
+    }
+
+    async fn credential_owner(
+        &self,
+        id: CredentialId,
+    ) -> Result<Option<Option<OrgId>>, UiPluginStoreError> {
+        Ok(self.credential_owners.lock().unwrap().get(&id).copied())
+    }
+}
+
+#[derive(Clone, Default)]
+struct MemKeys(Arc<Mutex<HashMap<CredentialId, String>>>);
+
+impl PluginKeys for MemKeys {
+    async fn open(&self, credential: CredentialId) -> Result<SecretValue, PluginKeyError> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&credential)
+            .map(|key| SecretValue::new(key.clone()))
+            .ok_or(PluginKeyError::Unusable)
+    }
+}
+
+/// What the egress was asked to send, with the key shown only for the assertion.
+#[derive(Debug, Clone, PartialEq)]
+struct Sent {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    bearer: Option<String>,
+    body: Bytes,
+}
+
+#[derive(Clone, Default)]
+struct ScriptedUpstream {
+    next: Arc<Mutex<Option<Result<UpstreamReply, UpstreamFault>>>>,
+    sent: Arc<Mutex<Vec<Sent>>>,
+}
+
+impl PluginUpstream for ScriptedUpstream {
+    async fn call(&self, call: UpstreamCall) -> Result<UpstreamReply, UpstreamFault> {
+        self.sent.lock().unwrap().push(Sent {
+            method: call.method,
+            url: call.url.to_string(),
+            headers: call.headers,
+            bearer: call.bearer.map(|key| key.expose().to_owned()),
+            body: call.body,
+        });
+        self.next
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(Ok(UpstreamReply {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::new(),
+            }))
+    }
+}
+
+struct Ring;
+
+impl SubkeySource for Ring {
+    fn subkeys(&self, purpose: SubkeyPurpose) -> Result<Vec<Zeroizing<[u8; 32]>>, EnvelopeError> {
+        assert_eq!(purpose, SubkeyPurpose::UiPluginToken);
+        Ok(vec![Zeroizing::new([7_u8; 32])])
+    }
+}
+
+#[derive(Clone)]
+struct TickClock(Arc<AtomicI64>);
+
+impl Clock for TickClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_second(self.0.load(Ordering::SeqCst)).unwrap()
+    }
+}
+
+type Service = UiPlugins<MemRepo, MemKeys, ScriptedUpstream, Ring, TickClock, UlidGen>;
+
+struct Env {
+    service: Service,
+    repo: MemRepo,
+    keys: MemKeys,
+    upstream: ScriptedUpstream,
+    now: Arc<AtomicI64>,
+}
+
+fn env() -> Env {
+    let repo = MemRepo::default();
+    let keys = MemKeys::default();
+    let upstream = ScriptedUpstream::default();
+    let now = Arc::new(AtomicI64::new(START));
+    let service = UiPlugins::new(
+        (repo.clone(), keys.clone(), upstream.clone()),
+        (Ring, TickClock(Arc::clone(&now)), UlidGen),
+        UiPluginSettings {
+            console_origin: Some(Url::parse("https://console.example.com").unwrap()),
+            target_check: Arc::new(|url| url.host_str() != Some("internal.example.local")),
+            custom_key_headers: Vec::new(),
+        },
+    );
+    Env {
+        service,
+        repo,
+        keys,
+        upstream,
+        now,
+    }
+}
+
+fn user(n: u128) -> UserId {
+    UserId::new(Ulid::from_parts(1_800_000_000_000, n))
+}
+
+fn actor(role: Role, scope: RoleScope) -> Actor {
+    Actor {
+        subject: Subject {
+            caller: Caller::Session { user: user(1) },
+            grants: vec![RoleGrant { role, scope }],
+        },
+        audit_id: "test".to_owned(),
+    }
+}
+
+fn admin() -> Actor {
+    actor(Role::PlatformAdmin, RoleScope::Platform)
+}
+
+fn draft(name: &str, credential: Option<CredentialId>) -> UiPluginDraft {
+    UiPluginDraft {
+        name: name.to_owned(),
+        display_name: None,
+        url: Url::parse("https://plugin.example.com/app").unwrap(),
+        credential,
+        enabled: true,
+    }
+}
+
+fn credential(env: &Env, key: &str) -> CredentialId {
+    let id = CredentialId::new(Ulid::new());
+    env.keys.0.lock().unwrap().insert(id, key.to_owned());
+    env.repo.credential_owners.lock().unwrap().insert(id, None);
+    id
+}
+
+fn request(plugin: &str, path: &str) -> ProxyRequest {
+    ProxyRequest {
+        plugin: plugin.to_owned(),
+        path: path.to_owned(),
+        query: Some("v=1".to_owned()),
+        method: "POST".to_owned(),
+        headers: [
+            ("cookie", "session=secret-cookie"),
+            ("authorization", "Bearer gateway-key"),
+            ("x-mcp-servers", "a,b"),
+            ("x-litellm-user-role", "forged"),
+            ("accept", "text/html"),
+        ]
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect(),
+        body: Bytes::from_static(b"payload"),
+    }
+}
+
+fn secret(text: &str) -> SecretValue {
+    SecretValue::new(text.to_owned())
+}
+
+#[tokio::test]
+async fn the_platform_administrator_manages_plugins_and_a_name_is_taken_once() {
+    let env = env();
+    let created = env
+        .service
+        .create(&admin(), draft("one", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        env.service.create(&admin(), draft("one", None)).await,
+        Err(AdminFailure::Conflict)
+    );
+    let patch = UiPluginPatch {
+        enabled: Some(false),
+        display_name: Some(Some("One".to_owned())),
+        ..UiPluginPatch::default()
+    };
+    let updated = env
+        .service
+        .update(&admin(), created.id, created.version, patch.clone())
+        .await
+        .unwrap();
+    assert!(!updated.draft.enabled);
+    assert_eq!(updated.draft.display_name.as_deref(), Some("One"));
+    assert_eq!(
+        env.service
+            .update(&admin(), created.id, created.version, patch)
+            .await,
+        Err(AdminFailure::VersionConflict)
+    );
+    assert_eq!(env.service.list(&admin(), None, 10).await.unwrap().len(), 1);
+    env.service
+        .delete(&admin(), created.id, Some(updated.version))
+        .await
+        .unwrap();
+    assert!(
+        env.service
+            .list(&admin(), None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn nobody_but_the_platform_administrator_writes_a_plugin() {
+    let env = env();
+    let created = env
+        .service
+        .create(&admin(), draft("one", None))
+        .await
+        .unwrap();
+    let org = OrgId::new(Ulid::new());
+    for who in [
+        actor(Role::PlatformViewer, RoleScope::Platform),
+        actor(Role::OrgAdmin, RoleScope::Org(org)),
+        actor(Role::Member, RoleScope::Org(org)),
+    ] {
+        assert_eq!(
+            env.service.create(&who, draft("two", None)).await,
+            Err(AdminFailure::Forbidden),
+            "{:?}",
+            who.subject.grants
+        );
+        assert_eq!(
+            env.service
+                .update(&who, created.id, created.version, UiPluginPatch::default())
+                .await,
+            Err(AdminFailure::Forbidden)
+        );
+        assert_eq!(
+            env.service.delete(&who, created.id, None).await,
+            Err(AdminFailure::Forbidden)
+        );
+    }
+    assert_eq!(env.service.list(&admin(), None, 10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_root_on_the_console_origin_an_unreachable_address_or_a_bad_name_is_refused_at_write() {
+    let env = env();
+    let mut same_origin = draft("one", None);
+    same_origin.url = Url::parse("https://console.example.com/plugins").unwrap();
+    let mut internal = draft("two", None);
+    internal.url = Url::parse("https://internal.example.local/app").unwrap();
+    let bad_name = draft("Not A Name", None);
+    for (case, refused) in [(same_origin, "url"), (internal, "url"), (bad_name, "name")] {
+        match env.service.create(&admin(), case).await {
+            Err(AdminFailure::Validation { fields }) => assert_eq!(fields[0].path, refused),
+            other => panic!("expected a validation failure on {refused}, got {other:?}"),
+        }
+    }
+    assert!(
+        env.service
+            .list(&admin(), None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_credential_that_is_missing_or_an_organizations_is_not_a_plugin_key() {
+    let env = env();
+    let missing = CredentialId::new(Ulid::new());
+    let owned = CredentialId::new(Ulid::new());
+    env.repo
+        .credential_owners
+        .lock()
+        .unwrap()
+        .insert(owned, Some(OrgId::new(Ulid::new())));
+    for id in [missing, owned] {
+        match env.service.create(&admin(), draft("one", Some(id))).await {
+            Err(AdminFailure::Validation { fields }) => assert_eq!(fields[0].path, "credential_id"),
+            other => panic!("expected a validation failure, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_caller_who_is_not_the_platform_administrator_is_refused_before_the_plugin_is_looked_up()
+{
+    let env = env();
+    env.service
+        .create(&admin(), draft("one", None))
+        .await
+        .unwrap();
+    let org = OrgId::new(Ulid::new());
+    for who in [
+        actor(Role::PlatformViewer, RoleScope::Platform),
+        actor(Role::OrgAdmin, RoleScope::Org(org)),
+        actor(Role::Member, RoleScope::Org(org)),
+    ] {
+        for plugin in ["one", "absent"] {
+            let before = env.repo.lookups.load(Ordering::SeqCst);
+            assert_eq!(
+                env.service.proxy(&who, request(plugin, "x")).await,
+                Err(PluginError::Forbidden),
+                "{plugin} for {:?}",
+                who.subject.grants
+            );
+            assert_eq!(
+                env.repo.lookups.load(Ordering::SeqCst),
+                before,
+                "a refused caller learns nothing about which plugins exist"
+            );
+        }
+    }
+    assert!(env.upstream.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_proxy_sends_the_plugins_key_and_the_callers_identity_and_none_of_the_callers_credentials()
+ {
+    let env = env();
+    let key = credential(&env, "plugin-key-0001");
+    env.service
+        .create(&admin(), draft("one", Some(key)))
+        .await
+        .unwrap();
+    env.service
+        .proxy(&admin(), request("one", "static/app.js"))
+        .await
+        .unwrap();
+    let sent = env.upstream.sent.lock().unwrap().remove(0);
+    assert_eq!(sent.method, "POST");
+    assert_eq!(sent.url, "https://plugin.example.com/app/static/app.js?v=1");
+    assert_eq!(sent.bearer.as_deref(), Some("plugin-key-0001"));
+    assert_eq!(sent.body, Bytes::from_static(b"payload"));
+    let names: Vec<&str> = sent.headers.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["accept", "x-litellm-user-id", "x-litellm-user-role"]
+    );
+    let role = sent
+        .headers
+        .iter()
+        .find(|(name, _)| name == "x-litellm-user-role")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(
+        role,
+        Some("platform_admin"),
+        "the forged role header is replaced"
+    );
+    assert!(!format!("{sent:?}").contains("secret-cookie"));
+}
+
+#[tokio::test]
+async fn the_proxy_adds_no_key_without_a_credential_and_no_user_header_without_a_user() {
+    let env = env();
+    env.service
+        .create(&admin(), draft("one", None))
+        .await
+        .unwrap();
+    let master = Actor {
+        subject: Subject {
+            caller: Caller::MasterKey,
+            grants: vec![RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: "master".to_owned(),
+    };
+    env.service
+        .proxy(&master, request("one", ""))
+        .await
+        .unwrap();
+    let sent = env.upstream.sent.lock().unwrap().remove(0);
+    assert_eq!(sent.bearer, None);
+    assert!(
+        sent.headers
+            .iter()
+            .all(|(name, _)| name != "x-litellm-user-id")
+    );
+    assert!(
+        sent.headers
+            .iter()
+            .any(|(name, _)| name == "x-litellm-user-role")
+    );
+    assert_eq!(sent.url, "https://plugin.example.com/app/?v=1");
+}
+
+#[tokio::test]
+async fn a_path_that_climbs_a_disabled_plugin_and_an_unknown_plugin_reach_nothing() {
+    let env = env();
+    let mut off = draft("off", None);
+    off.enabled = false;
+    env.service
+        .create(&admin(), draft("one", None))
+        .await
+        .unwrap();
+    env.service.create(&admin(), off).await.unwrap();
+    assert_eq!(
+        env.service
+            .proxy(&admin(), request("one", "../admin"))
+            .await,
+        Err(PluginError::BadRequest)
+    );
+    assert_eq!(
+        env.service
+            .proxy(&admin(), request("one", "a%2f..%2fb"))
+            .await,
+        Err(PluginError::BadRequest)
+    );
+    assert_eq!(
+        env.service.proxy(&admin(), request("off", "x")).await,
+        Err(PluginError::NotFound)
+    );
+    assert_eq!(
+        env.service.proxy(&admin(), request("absent", "x")).await,
+        Err(PluginError::NotFound)
+    );
+    assert!(env.upstream.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_answer_loses_cookies_and_encodings_and_gains_the_sandbox_policy() {
+    let env = env();
+    env.service
+        .create(&admin(), draft("one", None))
+        .await
+        .unwrap();
+    *env.upstream.next.lock().unwrap() = Some(Ok(UpstreamReply {
+        status: 302,
+        headers: vec![
+            ("location".to_owned(), "/elsewhere".to_owned()),
+            ("set-cookie".to_owned(), "a=b".to_owned()),
+            ("content-encoding".to_owned(), "gzip".to_owned()),
+            (
+                "content-security-policy".to_owned(),
+                "default-src *".to_owned(),
+            ),
+        ],
+        body: Bytes::from_static(b"moved"),
+    }));
+    let reply = env
+        .service
+        .proxy(&admin(), request("one", "x"))
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 302, "a redirect is returned, not followed");
+    assert_eq!(
+        reply.headers,
+        [
+            ("location".to_owned(), "/elsewhere".to_owned()),
+            ("content-security-policy".to_owned(), "sandbox".to_owned()),
+            ("x-content-type-options".to_owned(), "nosniff".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_that_does_not_answer_is_a_bad_gateway_audited_without_its_address() {
+    let env = env();
+    env.service
+        .create(&admin(), draft("one", None))
+        .await
+        .unwrap();
+    for (fault, reason) in [
+        (UpstreamFault::Failed, "failed"),
+        (UpstreamFault::Refused, "refused"),
+        (UpstreamFault::TooLarge, "too_large"),
+    ] {
+        *env.upstream.next.lock().unwrap() = Some(Err(fault));
+        let error = env
+            .service
+            .proxy(&admin(), request("one", "x"))
+            .await
+            .unwrap_err();
+        assert_eq!(error, PluginError::BadGateway);
+        assert!(!format!("{error:?} {error}").contains("plugin.example.com"));
+        assert_eq!(
+            env.repo.audits.lock().unwrap().last().map(String::as_str),
+            Some(reason)
+        );
+    }
+    assert_eq!(env.repo.audits.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_claim_is_for_one_plugin_and_ends_after_its_lifetime() {
+    let env = env();
+    let key_a = credential(&env, "key-of-a");
+    let key_b = credential(&env, "key-of-b");
+    env.service
+        .create(&admin(), draft("a", Some(key_a)))
+        .await
+        .unwrap();
+    env.service
+        .create(&admin(), draft("b", Some(key_b)))
+        .await
+        .unwrap();
+    let token = env.service.auth_token(&admin(), "a").await.unwrap();
+
+    let claim = env
+        .service
+        .verify_token("a", &secret("key-of-a"), &token)
+        .await
+        .unwrap();
+    assert_eq!(claim.plugin, "a");
+    assert_eq!(claim.user_id, user(1).to_string());
+    assert_eq!(claim.user_role, "platform_admin");
+    assert_eq!(claim.exp, START + CLAIM_TTL_SECONDS);
+
+    assert_eq!(
+        env.service
+            .verify_token("b", &secret("key-of-b"), &token)
+            .await,
+        Err(PluginError::InvalidToken),
+        "plugin A's token fails at plugin B"
+    );
+    env.now
+        .store(START + CLAIM_TTL_SECONDS - 1, Ordering::SeqCst);
+    assert!(
+        env.service
+            .verify_token("a", &secret("key-of-a"), &token)
+            .await
+            .is_ok()
+    );
+    env.now.store(START + CLAIM_TTL_SECONDS, Ordering::SeqCst);
+    assert_eq!(
+        env.service
+            .verify_token("a", &secret("key-of-a"), &token)
+            .await,
+        Err(PluginError::InvalidToken)
+    );
+}
+
+#[tokio::test]
+async fn an_altered_or_truncated_or_foreign_token_is_refused() {
+    let env = env();
+    let key = credential(&env, "key-of-a");
+    env.service
+        .create(&admin(), draft("a", Some(key)))
+        .await
+        .unwrap();
+    let token = env.service.auth_token(&admin(), "a").await.unwrap();
+    let mut flipped: Vec<char> = token.chars().collect();
+    let at = flipped.len() / 2;
+    flipped[at] = if flipped[at] == 'A' { 'B' } else { 'A' };
+    for bad in [
+        flipped.into_iter().collect::<String>(),
+        token[..token.len() - 4].to_owned(),
+        String::new(),
+        "not-a-token".to_owned(),
+        "A".repeat(4096),
+    ] {
+        assert_eq!(
+            env.service
+                .verify_token("a", &secret("key-of-a"), &bad)
+                .await,
+            Err(PluginError::InvalidToken),
+            "{bad:.20}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verification_needs_the_plugins_own_key() {
+    let env = env();
+    let key = credential(&env, "key-of-a");
+    env.service
+        .create(&admin(), draft("a", Some(key)))
+        .await
+        .unwrap();
+    env.service
+        .create(&admin(), draft("keyless", None))
+        .await
+        .unwrap();
+    let token = env.service.auth_token(&admin(), "a").await.unwrap();
+    let keyless_token = env.service.auth_token(&admin(), "keyless").await.unwrap();
+    for (plugin, key, token) in [
+        ("a", "wrong-key", &token),
+        ("a", "", &token),
+        ("keyless", "key-of-a", &keyless_token),
+        ("absent", "key-of-a", &token),
+    ] {
+        assert_eq!(
+            env.service.verify_token(plugin, &secret(key), token).await,
+            Err(PluginError::Unauthorized),
+            "{plugin}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_plugin_gets_no_claim_and_is_not_listed_and_the_list_shows_no_key() {
+    let env = env();
+    let key = credential(&env, "key-of-a");
+    let mut off = draft("off", None);
+    off.enabled = false;
+    env.service
+        .create(&admin(), draft("a", Some(key)))
+        .await
+        .unwrap();
+    env.service.create(&admin(), off).await.unwrap();
+    assert_eq!(
+        env.service.auth_token(&admin(), "off").await,
+        Err(PluginError::NotFound)
+    );
+    let listed = env.service.public_list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "a");
+    assert_eq!(
+        listed[0].display_name, "a",
+        "the name stands in for a missing display name"
+    );
+    assert!(!format!("{listed:?}").contains("key-of-a"));
+}

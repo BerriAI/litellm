@@ -514,7 +514,11 @@
         "/admin/v1/teams/{team_id}/logging-policy",
         "/admin/v1/settings/websearch-interception",
         "/admin/v1/system/secret-backends",
-        "/admin/v1/system/secret-backends:test"
+        "/admin/v1/system/secret-backends:test",
+        "/admin/v1/ui-plugins",
+        "/admin/v1/ui-plugins/{id}",
+        "/api/plugins",
+        "/api/plugins/auth-token"
       ],
       "depends": [
         "P9"

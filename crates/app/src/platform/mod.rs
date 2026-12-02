@@ -5,6 +5,7 @@ pub mod error;
 pub mod memory;
 pub mod skills;
 pub mod traces;
+pub mod ui_plugins;
 pub mod workflows;
 
 use litellm_domain::authz::{

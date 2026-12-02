@@ -6,4 +6,5 @@ mod multipart;
 mod policy;
 mod record;
 mod stream;
+mod ui_plugin;
 mod upload;
