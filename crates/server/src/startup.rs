@@ -109,7 +109,9 @@ use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::{PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
-use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
+use litellm_infra_postgres::schema::{
+    InitError, InitOutcome, SCHEMA_SHA256, SchemaError, init_empty, verify_schema,
+};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
@@ -233,7 +235,7 @@ pub(crate) enum Exit {
 }
 
 impl Exit {
-    fn code(self) -> ExitCode {
+    pub(crate) fn code(self) -> ExitCode {
         ExitCode::from(match self {
             Exit::Other => 1,
             Exit::Config => 2,
@@ -287,6 +289,63 @@ pub(crate) fn check_config(path: &Path, seed: Option<&Path>) -> ExitCode {
         Err(error) => {
             eprintln!("{error}");
             Exit::Config.code()
+        }
+    }
+}
+
+/// `db init`: installs the schema into an empty database (design §8.27.4). The same full
+/// configuration load and secret resolution as startup; no other startup step runs. A database
+/// that already holds this binary's schema is left untouched and succeeds (nothing is executed);
+/// any other non-empty database is refused (exit 2), because upgrades never run DDL (§9).
+pub(crate) async fn db_init(path: &Path) -> ExitCode {
+    let log = match init_global(&LogConfig::default()) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("cannot initialize logging: {error}");
+            return Exit::Other.code();
+        }
+    };
+    match run_db_init(path, &log).await {
+        Ok(code) => code,
+        Err(error) => error.report(),
+    }
+}
+
+async fn run_db_init(path: &Path, log: &LogHandle) -> Result<ExitCode, StartupError> {
+    let boot = bootstrap(path, log)?;
+    let cfg = &boot.loaded.config;
+    let secrets = secrets_kek(cfg, &boot.http).await?;
+    let pools = PgPools::connect(&cfg.postgres.pools_config(
+        secrets.pg_url.clone(),
+        secrets.read_replica_url.clone(),
+        "litellm_db_init".to_owned(),
+    ))
+    .await
+    .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
+    let initialized = init_empty(pools.admin()).await;
+    if let Err(error) = pools.close().await {
+        tracing::warn!(%error, "postgres_pools_close_failed");
+    }
+    match initialized {
+        Ok(InitOutcome::Created) => {
+            tracing::info!(schema_sha256 = SCHEMA_SHA256, "schema_created");
+            println!("schema created");
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(InitOutcome::AlreadyInitialized) => {
+            tracing::info!(schema_sha256 = SCHEMA_SHA256, "schema_already_initialized");
+            println!("schema already initialized; nothing was executed");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error @ InitError::NotEmpty { .. }) => {
+            Err(fail(POSTGRES, Exit::Config, "database_not_empty")(format!(
+                "{error}; db init only installs into an empty database, rebuild or restore it as described in design section 9"
+            )))
+        }
+        Err(error @ InitError::Db(_)) => {
+            Err(fail(POSTGRES, Exit::Dependency, "schema_init_failed")(
+                error,
+            ))
         }
     }
 }

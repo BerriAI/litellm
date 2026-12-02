@@ -35,6 +35,7 @@ mod responses;
 mod revision;
 mod schema;
 mod schema_admin;
+mod schema_init;
 mod schema_p8;
 mod scim;
 mod snapshot;
