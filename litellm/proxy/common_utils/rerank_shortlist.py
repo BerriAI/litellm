@@ -16,6 +16,7 @@ from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metad
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.caller_model_checks import CallerModelVerdict
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import ProxyLogging
     from litellm.router import Router
@@ -36,7 +37,11 @@ class RerankFailed:
 
 
 class Reranker(Protocol):
-    def __call__(self, query: str, documents: Sequence[str]) -> Awaitable[Sequence[RerankScore]]: ...
+    def __call__(self, query: str, documents: Sequence[str]) -> Awaitable[Sequence[RerankScore] | RerankFailed]: ...
+
+
+class CallerModelGate(Protocol):
+    def __call__(self, model: str) -> Awaitable[CallerModelVerdict]: ...
 
 
 class RerankRoute(Protocol):
@@ -88,16 +93,45 @@ def proxy_rerank_route(router: Router, user_api_key_dict: UserAPIKeyAuth) -> Rer
     return route
 
 
-def router_reranker(
-    route: RerankRoute, rerank_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
-) -> Reranker:
-    """Reranks after the same key rate-limit, budget and guardrail pre-call hooks /rerank runs."""
+def caller_model_gate(router: Router, user_api_key_dict: UserAPIKeyAuth) -> CallerModelGate:
+    """The model allowlists and per-model budgets the caller meets on a direct call, like compaction's sub-call."""
 
-    async def rerank(query: str, documents: Sequence[str]) -> Sequence[RerankScore]:
+    async def gate(model: str) -> CallerModelVerdict:
+        from litellm.llms.anthropic.messages.caller_model_checks import (
+            caller_can_call_model,
+            caller_within_model_budget,
+        )
+
+        access: Final = await caller_can_call_model(
+            user_api_key_auth=user_api_key_dict,
+            model=model,
+            llm_router=router,
+            parent_litellm_metadata=embedding_spend_metadata(user_api_key_dict),
+        )
+        if access != "allowed":
+            return access
+        return await caller_within_model_budget(user_api_key_auth=user_api_key_dict, model=model)
+
+    return gate
+
+
+def router_reranker(
+    route: RerankRoute,
+    caller_gate: CallerModelGate,
+    rerank_model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+) -> Reranker:
+    """Reranks once the caller may use the model, after the rate-limit, budget and guardrail hooks /rerank runs."""
+
+    async def rerank(query: str, documents: Sequence[str]) -> Sequence[RerankScore] | RerankFailed:
         from litellm.proxy.litellm_pre_call_utils import (
             move_guardrails_to_metadata,  # pyright: ignore[reportUnknownVariableType]  # it takes an untyped request dict
         )
 
+        verdict: Final = await caller_gate(rerank_model)
+        if verdict != "allowed":
+            return RerankFailed(reason=f"the caller may not use {rerank_model} ({verdict})")
         request: Final = {
             "model": rerank_model,
             "query": query,
@@ -144,11 +178,14 @@ async def rerank_order(
 ) -> tuple[RerankScore, ...] | RerankFailed:
     """Scores best first, ties in document order. A rate-limit or guardrail HTTPException still reaches the caller."""
     try:
-        scores: Final = tuple(await rerank(query, documents))
+        answer: Final = await rerank(query, documents)
     except HTTPException:
         raise
     except (OpenAIError, ValueError, BudgetExceededError) as exc:
         return RerankFailed(reason=f"rerank call failed: {exc}")
+    if isinstance(answer, RerankFailed):
+        return answer
+    scores: Final = tuple(answer)
     invalid: Final = _invalid_answer(scores, len(documents))
     if invalid is not None:
         return RerankFailed(reason=invalid)

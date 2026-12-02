@@ -53,7 +53,6 @@ from litellm.proxy.mcp_server.tool_search import (
 )
 from litellm.types.mcp import MCPToolSearchSettings, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
-from litellm.types.rerank import RerankResponse
 
 
 def _make_tools(specs: list[tuple[str, str]]) -> tuple[Tool, ...]:
@@ -1171,6 +1170,41 @@ class TestCallToolRestApiVirtualTools:
         assert key_limits.pre_call_hook.await_args.kwargs["call_type"] == "arerank"
         assert key_limits.pre_call_hook.await_args.kwargs["data"]["metadata"]["user_api_key_team_id"] == "team-1"
         assert json.loads(provider.calls.last.request.content)["query"] == "get"
+
+    @pytest.mark.asyncio
+    async def test_a_key_not_allowed_the_rerank_model_gets_the_keyword_order_without_a_rerank_call(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        monkeypatch.setattr(litellm, "mcp_tool_search", {"rerank_model": "rr"})
+        user_api_key_dict = UserAPIKeyAuth(
+            api_key="k", models=["text-embedding-3-small"], object_permission=_make_perm(mcp_tool_search_enabled=True)
+        )
+        router, provider = self._rerank_router(monkeypatch, respx_mock)
+        key_limits = MagicMock()
+        key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+        with (
+            patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+                "litellm.proxy.proxy_server.llm_router", router
+            ),
+            patch(  # test-quality-ok: the proxy's key-limit hooks are a module global; the rerank call runs them like /rerank does
+                "litellm.proxy.proxy_server.proxy_logging_obj", key_limits
+            ),
+            patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+                "litellm.proxy.mcp_server.operations._list_mcp_tools",
+                new_callable=AsyncMock,
+                return_value=AggregateToolListing(tools=list(CATALOG), outcomes={}),
+            ),
+        ):
+            result = await self._get_call_fn()(
+                request=self._semantic_request("get"), user_api_key_dict=user_api_key_dict
+            )
+
+        assert result.is_error is False
+        hits = json.loads(result.content[0].text)
+        assert [hit["name"] for hit in hits] == [FX_TOOL.name, WEATHER_TOOL.name]
+        assert all("score" not in hit for hit in hits)
+        assert not provider.calls
+        key_limits.pre_call_hook.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_rerank_model_without_a_router_is_a_tool_error(self, monkeypatch: pytest.MonkeyPatch) -> None:

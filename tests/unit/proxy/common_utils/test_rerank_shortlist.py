@@ -12,11 +12,14 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.exceptions import BudgetExceededError
+from litellm.llms.anthropic.messages.caller_model_checks import CallerModelVerdict
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.rerank_shortlist import (
+    Reranker,
     RerankFailed,
     RerankScore,
+    caller_model_gate,
     proxy_rerank_route,
     rerank_order,
     router_reranker,
@@ -39,6 +42,14 @@ class FakeReranker:
         if self.error is not None:
             raise self.error
         return self.scores
+
+
+async def _allow_every_model(model: str) -> CallerModelVerdict:
+    return "allowed"
+
+
+def _allowed_reranker(route: AsyncMock, caller: UserAPIKeyAuth, key_limits: MagicMock) -> Reranker:
+    return router_reranker(route, _allow_every_model, "rerank-2.5", caller, key_limits)
 
 
 def _pass_through_key_limits() -> MagicMock:
@@ -153,7 +164,7 @@ async def test_router_reranker_asks_for_every_document_and_attributes_spend_to_t
     route = _rerank_route()
     key_limits = _pass_through_key_limits()
 
-    outcome: Final = await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", CALLER, key_limits))
+    outcome: Final = await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, CALLER, key_limits))
 
     assert outcome == (RerankScore(1, 0.9), RerankScore(2, 0.4), RerankScore(0, 0.1))
     sent: Final = route.await_args.args[0]
@@ -184,7 +195,7 @@ async def test_the_callers_model_region_reaches_the_router_like_on_rerank(
     route = _rerank_route()
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", allowed_model_region=region)
 
-    await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", caller, _pass_through_key_limits()))
+    await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, caller, _pass_through_key_limits()))
 
     sent: Final = route.await_args.args[0]
     assert {key: sent[key] for key in sent if key == "allowed_model_region"} == forwarded
@@ -202,7 +213,7 @@ async def test_the_rerank_model_sees_the_query_as_the_guardrails_rewrote_it() ->
         }
     )
 
-    await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", CALLER, key_limits))
+    await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, CALLER, key_limits))
 
     sent: Final = route.await_args.args[0]
     assert sent["query"] == "[MASKED]"
@@ -231,7 +242,7 @@ async def test_a_guardrail_assigned_to_the_calling_key_runs_on_the_rerank_call()
         ),
         pytest.raises(HTTPException) as raised,
     ):
-        await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", caller, key_limits))
+        await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, caller, key_limits))
 
     assert raised.value.detail == "blocked by pii-mask"
     route.assert_not_awaited()
@@ -244,7 +255,7 @@ async def test_a_key_over_its_limit_never_reaches_the_rerank_model() -> None:
     key_limits.pre_call_hook = AsyncMock(side_effect=ProxyRateLimitError(detail="rpm exceeded"))
 
     with pytest.raises(ProxyRateLimitError) as raised:
-        await rerank_order(QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", CALLER, key_limits))
+        await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, CALLER, key_limits))
 
     assert raised.value.status_code == 429
     route.assert_not_awaited()
@@ -254,9 +265,7 @@ async def test_a_key_over_its_limit_never_reaches_the_rerank_model() -> None:
 async def test_a_response_without_results_is_a_failure() -> None:
     route = AsyncMock(return_value=RerankResponse(id="rerank-1", results=None))
 
-    outcome: Final = await rerank_order(
-        QUERY, DOCUMENTS, router_reranker(route, "rerank-2.5", CALLER, _pass_through_key_limits())
-    )
+    outcome: Final = await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, CALLER, _pass_through_key_limits()))
 
     assert isinstance(outcome, RerankFailed)
     assert outcome.reason.startswith("rerank call failed: 1 validation error for _RerankData")
@@ -293,8 +302,14 @@ async def test_the_proxy_route_sends_the_rerank_call_to_the_configured_deploymen
             "meta": {"billed_units": {"search_units": 1}},
         }
     )
+    router: Final = _cohere_rerank_router(monkeypatch)
+    caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", models=["team-rerank"])
     reranker: Final = router_reranker(
-        proxy_rerank_route(_cohere_rerank_router(monkeypatch), CALLER), "team-rerank", CALLER, _pass_through_key_limits()
+        proxy_rerank_route(router, caller),
+        caller_model_gate(router, caller),
+        "team-rerank",
+        caller,
+        _pass_through_key_limits(),
     )
 
     outcome: Final = await rerank_order(QUERY, DOCUMENTS, reranker)
@@ -310,11 +325,33 @@ async def test_a_rerank_model_missing_from_model_list_keeps_the_base_order(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     reranker: Final = router_reranker(
-        proxy_rerank_route(_cohere_rerank_router(monkeypatch), CALLER), "not-in-model-list", CALLER, _pass_through_key_limits()
+        proxy_rerank_route(_cohere_rerank_router(monkeypatch), CALLER),
+        _allow_every_model,
+        "not-in-model-list",
+        CALLER,
+        _pass_through_key_limits(),
     )
 
     outcome: Final = await rerank_order(QUERY, DOCUMENTS, reranker)
 
     assert isinstance(outcome, RerankFailed)
     assert "Invalid model name" in outcome.reason
+    assert not respx_mock.calls
+
+
+@pytest.mark.asyncio
+async def test_a_key_whose_model_allowlist_lacks_the_rerank_model_keeps_the_base_order(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    router: Final = _cohere_rerank_router(monkeypatch)
+    caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", models=["text-embedding-3-small"])
+    key_limits: Final = _pass_through_key_limits()
+    reranker: Final = router_reranker(
+        proxy_rerank_route(router, caller), caller_model_gate(router, caller), "team-rerank", caller, key_limits
+    )
+
+    outcome: Final = await rerank_order(QUERY, DOCUMENTS, reranker)
+
+    assert outcome == RerankFailed(reason="the caller may not use team-rerank (denied)")
+    key_limits.pre_call_hook.assert_not_awaited()
     assert not respx_mock.calls
