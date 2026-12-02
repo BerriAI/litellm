@@ -635,6 +635,16 @@ class FailedAttemptsCost:
         )
 
 
+def _with_failed_attempts_cost(breakdown: CostBreakdown, own_cost: float, failed: FailedAttemptsCost) -> CostBreakdown:
+    return breakdown | CostBreakdown(
+        total_cost=own_cost + failed.total,
+        original_cost=breakdown.get("original_cost", own_cost) + failed.original,
+        discount_amount=(breakdown.get("discount_amount") or 0.0) + failed.discount,
+        margin_total_amount=(breakdown.get("margin_total_amount") or 0.0) + failed.margin,
+        additional_costs={**breakdown.get("additional_costs", {}), "failed_attempts_cost": failed.total},
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class EveryRoundSpend:
     usage: Usage | None
@@ -2620,6 +2630,16 @@ class Logging(LiteLLMLoggingBaseClass):
     def with_failed_attempts_owed(self, own_cost: float) -> float:
         return own_cost + self._failed_attempts_cost().total
 
+    def cost_breakdown_with_unbilled_failed_attempts(self) -> CostBreakdown | None:
+        breakdown: Final = self.cost_breakdown
+        if (
+            breakdown is None
+            or not self._failed_attempts_owed_on_success
+            or "failed_attempts_billed_on_success" in self.model_call_details
+        ):
+            return breakdown
+        return _with_failed_attempts_cost(breakdown, breakdown.get("total_cost", 0.0), self._failed_attempts_cost())
+
     def _failed_attempts_cost(self) -> FailedAttemptsCost:
         """The fixed margin is a per-request fee, so a failed attempt's margin is dropped when the attempt that served
         the request already charged one."""
@@ -2673,17 +2693,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         self.model_call_details["response_cost"] = own_cost + failed_attempts_cost.total
         if self.cost_breakdown is not None:
-            self.cost_breakdown = self.cost_breakdown | CostBreakdown(
-                total_cost=own_cost + failed_attempts_cost.total,
-                original_cost=self.cost_breakdown.get("original_cost", own_cost) + failed_attempts_cost.original,
-                discount_amount=(self.cost_breakdown.get("discount_amount") or 0.0) + failed_attempts_cost.discount,
-                margin_total_amount=(self.cost_breakdown.get("margin_total_amount") or 0.0)
-                + failed_attempts_cost.margin,
-                additional_costs={
-                    **self.cost_breakdown.get("additional_costs", {}),
-                    "failed_attempts_cost": failed_attempts_cost.total,
-                },
-            )
+            self.cost_breakdown = _with_failed_attempts_cost(self.cost_breakdown, own_cost, failed_attempts_cost)
 
     def attempt_scoped_copy(self) -> "Logging":
         """A copy with its own model_call_details, so logging one attempt of a request through it leaves
