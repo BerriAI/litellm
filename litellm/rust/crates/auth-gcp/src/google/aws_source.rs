@@ -34,7 +34,6 @@ const IMDSV2_TOKEN_TTL_SECONDS: &str = "21600";
 const NO_REGION: &str = "could not resolve AWS region";
 const NO_ROLE_URL: &str =
     "unable to determine the AWS metadata server security credentials endpoint";
-const DELEGATES: &str = "The FIPS build cannot impersonate through delegates for an AWS credential_source, since Google's Rust SDK would sign the AWS request outside the FIPS module.";
 
 /// An AWS `credential_source`, typed as the SDK's `CredentialSourceFile::Aws` types it, so it
 /// parses exactly when the SDK would build an AWS source from it.
@@ -166,19 +165,11 @@ pub(crate) fn load_shared(
     }
     let impersonated = ImpersonatedAccount::deserialize(configured).ok()?;
     let account = AwsAccount::parse_typed(&impersonated.source_credentials)?;
-    if impersonated
-        .delegates
-        .is_some_and(|delegates| !delegates.is_empty())
-    {
-        return Some(Err(GoogleLoginFailure::new(
-            PythonException::DefaultCredentials,
-            DELEGATES,
-        )));
-    }
     Some(login(account).map(|source| {
         legacy::impersonated_at(
             source,
             &impersonated.service_account_impersonation_url,
+            impersonated.delegates,
             None,
             environment.clone(),
         )
@@ -621,24 +612,5 @@ mod tests {
             load_shared(&configured).is_some(),
             signed && cfg!(feature = "fips")
         );
-    }
-
-    #[rstest]
-    fn delegates_are_refused_in_the_fips_build() {
-        let refused = load_shared(&impersonating(
-            aws(),
-            json!(["other@p.iam.gserviceaccount.com"]),
-        ));
-
-        match cfg!(feature = "fips") {
-            true => assert_eq!(
-                refused.map(|login| login.err()),
-                Some(Some(GoogleLoginFailure::new(
-                    PythonException::DefaultCredentials,
-                    DELEGATES
-                )))
-            ),
-            false => assert!(refused.is_none()),
-        }
     }
 }

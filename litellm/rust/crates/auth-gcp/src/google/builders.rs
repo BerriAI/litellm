@@ -104,6 +104,7 @@ pub(crate) fn build_sts_exchange(
         false => Ok(legacy::impersonated_at(
             build(SdkCredentials::Programmatic(builder), unusable)?,
             url,
+            None,
             info.service_account_impersonation
                 .as_ref()
                 .and_then(|options| options.token_lifetime_seconds),

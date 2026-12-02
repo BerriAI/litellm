@@ -663,11 +663,12 @@ mod tests {
         })
     }
 
-    /// AWS's metadata server and Google's STS and IAM credentials endpoints, recording each STS
-    /// exchange body.
-    async fn aws_and_google() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
-        let exchanges = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = exchanges.clone();
+    /// AWS's metadata server and Google's STS and IAM credentials endpoints, recording the path
+    /// and body of each POST.
+    async fn aws_and_google() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let posts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = posts.clone();
+        let impersonations = posts.clone();
         let app = axum::Router::new()
             .route("/region", axum::routing::get(|| async { "us-east-1a" }))
             .route("/credentials", axum::routing::get(|| async { "role" }))
@@ -682,14 +683,18 @@ mod tests {
             .route(
                 "/token",
                 axum::routing::post(move |body: String| async move {
-                    recorded.lock().unwrap().push(body);
+                    recorded.lock().unwrap().push(("/token".to_owned(), body));
                     axum::Json(serde_json::json!({
                         "access_token": "granted", "expires_in": 3600, "token_type": "Bearer",
                         "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
                     }))
                 }),
             )
-            .fallback(|| async {
+            .fallback(move |uri: axum::http::Uri, body: String| async move {
+                impersonations
+                    .lock()
+                    .unwrap()
+                    .push((uri.path().to_owned(), body));
                 let expire = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
                 axum::Json(serde_json::json!({
                     "accessToken": "impersonated",
@@ -699,7 +704,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (url, exchanges)
+        (url, posts)
     }
 
     fn served_aws_account(url: &str) -> Value {
@@ -722,13 +727,19 @@ mod tests {
         "service_account_impersonation_url": format!("{url}/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken"),
         "source_credentials": served_aws_account(url),
     }), "impersonated")]
+    #[case::impersonated_through_a_delegate(|url: &str| serde_json::json!({
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": format!("{url}/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken"),
+        "delegates": ["delegate@p.iam.gserviceaccount.com"],
+        "source_credentials": served_aws_account(url),
+    }), "impersonated")]
     #[tokio::test]
     async fn both_builds_log_in_with_an_aws_source(
         #[case] configured: fn(&str) -> Value,
         #[case] token: &str,
     ) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let (url, exchanges) = aws_and_google().await;
+        let (url, posts) = aws_and_google().await;
         let configured = configured(&url);
 
         let loaded = NativeProviderLoader
@@ -743,8 +754,14 @@ mod tests {
             loaded.fetch_project_id().await.ok(),
             configured["project_id"].as_str().map(str::to_owned)
         );
-        let exchanges = exchanges.lock().unwrap();
-        assert!(exchanges[0].contains("GetCallerIdentity"), "{exchanges:?}");
+        let posts = posts.lock().unwrap();
+        assert!(posts[0].1.contains("GetCallerIdentity"), "{posts:?}");
+        let delegates = posts
+            .iter()
+            .find(|(path, _)| path.ends_with(":generateAccessToken"))
+            .and_then(|(_, body)| serde_json::from_str::<Value>(body).ok())
+            .and_then(|body| body.get("delegates").filter(|d| !d.is_null()).cloned());
+        assert_eq!(delegates.as_ref(), configured.get("delegates"), "{posts:?}");
     }
 
     #[rstest::rstest]
