@@ -11,7 +11,11 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.oauth_token_sto
 from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import (
     LazyPerUserOAuthTokenStore,
     ServerLookup,
+    _decode_refresh_error,
+    _encode_refresh_error,
 )
+from litellm.proxy._experimental.mcp_server.outbound_credentials.result import Error, Ok
+from litellm.proxy._experimental.mcp_server.outbound_credentials.types import CredError
 
 
 class _RecordingStore:
@@ -98,7 +102,8 @@ async def test_native_refresh_persists_actual_grant_through_storage_adapter(
     await record_oauth_scope_refusal(credentials_prisma, "alice", "srv", "gist")
     refresher = AuthorizationCodeRefresher(lambda _: server, token_endpoint, _persist_credential)
     refreshed = await refresher.refresh("alice", "srv", OAuthToken("old", refresh_token="refresh", scopes=prior_scopes))
-    assert refreshed is not None and refreshed.scopes == tuple(expected)
+    assert isinstance(refreshed, Ok)
+    assert refreshed.ok.scopes == tuple(expected)
     payload = await get_user_oauth_credential(credentials_prisma, "alice", "srv")
     assert payload is not None and payload.get("scopes") == expected
     assert payload["access_token"] == "rotated"
@@ -463,8 +468,8 @@ async def test_token_endpoint_success_is_typed_with_the_json_body(monkeypatch):
     import httpx
 
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenSuccess
-    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenSuccess
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
         async def post(self, url, headers, data):
@@ -482,8 +487,8 @@ async def test_token_endpoint_http_denial_preserves_status_and_error_body(monkey
     import httpx
 
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
-    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
         async def post(self, url, headers, data):
@@ -501,8 +506,8 @@ async def test_token_endpoint_http_denial_preserves_status_and_error_body(monkey
 @pytest.mark.asyncio
 async def test_token_endpoint_transport_failure_is_typed_unreachable(monkeypatch):
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenUnreachable
-    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenUnreachable
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
         async def post(self, url, headers, data):
@@ -520,8 +525,8 @@ async def test_token_endpoint_malformed_200_body_is_typed_denied(monkeypatch, ra
     import httpx
 
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
-    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
         async def post(self, url, headers, data):
@@ -538,7 +543,7 @@ async def test_token_endpoint_malformed_200_body_is_typed_denied(monkeypatch, ra
 
 def test_redis_availability_reads_the_shared_usage_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _redis_cache_is_available
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.per_user_oauth_store import _redis_cache_is_available
 
     monkeypatch.setattr(proxy_server, "redis_usage_cache", object())
     assert _redis_cache_is_available() is True
@@ -551,7 +556,7 @@ async def test_assembled_store_shares_cached_tokens_through_redis_usage_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy.mcp_server.outbound_credentials import per_user_oauth_store
+    from litellm.proxy._experimental.mcp_server.outbound_credentials import per_user_oauth_store
 
     class _FakeRedisUsageCache:
         def __init__(self) -> None:
@@ -688,3 +693,18 @@ async def test_invalidate_during_local_fetch_does_not_deadlock_when_redis_become
     assert invalidations == [("local", "user-1", "srv-1"), ("redis", "user-1", "srv-1")]
     next_token: Final = await asyncio.wait_for(store.fetch("user-1", "srv-1"), timeout=2.0)
     assert next_token is not None and next_token.access_token == "redis-tok"
+
+
+def test_refresh_error_publication_roundtrips_the_exact_failure_class():
+    for original in (
+        Error(CredError.of_misconfigured("OAuth client authentication failed; check the server client configuration.")),
+        Error(CredError.of_precondition_required("OAuth identity binding did not match.")),
+    ):
+        encoded: Final = _encode_refresh_error(original)
+        assert encoded is not None
+        decoded: Final = _decode_refresh_error(encoded)
+        assert decoded == original
+
+
+def test_refresh_error_publication_never_encodes_a_token():
+    assert _encode_refresh_error(Ok(OAuthToken(access_token="secret-access-token"))) is None
