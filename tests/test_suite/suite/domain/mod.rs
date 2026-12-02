@@ -9,6 +9,7 @@ mod authz_matrix;
 mod billing;
 mod billing_p2;
 mod bound;
+mod cache_control_injection;
 mod catalog_doc;
 mod cel_cost;
 mod continuity;
