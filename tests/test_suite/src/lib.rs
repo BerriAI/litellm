@@ -35,6 +35,7 @@ pub mod replay;
 pub mod runner_harness;
 pub mod semantic_store;
 pub mod sdk;
+pub mod sdk_replacement;
 pub mod sequencer_bench;
 pub mod server;
 pub mod sigv4;

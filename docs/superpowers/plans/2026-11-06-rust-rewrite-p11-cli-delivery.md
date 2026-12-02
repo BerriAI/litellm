@@ -1070,3 +1070,14 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 - 步骤扫描：每个任务的步骤都对应一个可检查动作，签名与测试名已给出，未使用"TBD"。开放项集中在"开放决策"表（OD-1 至 OD-17），均附推荐与理由，用户未推翻前按推荐执行。
 - 类型一致性：`ClientError`、`WriteOptions`、`Client::admin()`、`Client::data()`、`CredentialStore`、`CliExit`、`UndoRecord`、`require_tools` 在定义任务与使用任务中同名同签名。
 - 比例：本计划约为设计相关章节篇幅的两倍，主要因为交付物横跨五种工具链，每个任务只写签名、测试名与断言，未写函数体。
+
+---
+
+## 设计缺口登记（client 与 CLI 泳道，2026-12-02）
+
+下列项目在设计里没有可实现的契约，按"不凭空发明"的规则不实现，等设计方裁定。
+
+| 编号 | 缺口 | 设计出处 | 影响 |
+|---|---|---|---|
+| DESIGN-GAP P11-DG1 | `opencode` 与 `pi` 启动器：设计列出这两个一级命令（§8.27.1 命令树表与 Task 13 命令清单），但没有写它们的 provider 配置位置与形态（OpenCode 读什么、pi 的 `models.json` 在哪里、key 以什么方式引用），Task 22 只给了 pi 的"`$` 引用"一句。 | §8.27.1 命令树，Task 22 | Task 22 只交付 `claude` 与 `codex`。命令树对照测试 `cli::surface::command_tree_matches_design_8_27_1` 把这两项列为带原因的显式排除（`EXCLUDED_WITH_REASON`），设计补上契约后删除排除并实现 |
+| DESIGN-GAP P11-DG2 | Codex Stop hook 的安装与移除：Task 20 要求"可选的 Codex Stop hook 写入 `~/.codex/config.toml`，`unconfigure` 只移除自己写入的条目"，但设计没有写 hook 在该文件中的键名与形态，也没有写 hook 输入 JSON 的形状（`statusline --codex-hook` 目前假设含 `session_id`，未核实）。 | §8.27.1 `configure` 行，Task 20、23 | `configure codex` 不安装 hook；Task 20 的 `codex_stop_hook_is_installed_and_removed_by_unconfigure_while_user_hooks_stay` 不写。hook 输入形状与真实核对记入 live 登记表 |
