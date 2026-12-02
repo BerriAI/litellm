@@ -3081,7 +3081,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 usage=usage, pricing_model=pricing[0], pricing_entry=pricing[1], calculation_failed=calculation_failed
             )
         ) or diagnose_unpriced_bedrock_arn(
-            usage, {} if pricing is None else pricing[1], self._unpriced_bedrock_arn(model)
+            usage,
+            self._per_call_pricing(self.custom_pricing_for(result)) or ({} if pricing is None else pricing[1]),
+            self._unpriced_bedrock_arn(model),
         )
         if diagnostic is None:
             return None
@@ -3111,10 +3113,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if usage is None or self.model_call_details.get("response_cost_failure_debug_information") is not None:
             return False
         custom_pricing: Final = self.custom_pricing_for(result)
-        if custom_pricing and self.custom_model_info is not None:
-            return is_explicitly_free_usage(usage, self.custom_model_info)
-        if custom_pricing and self.custom_cost_per_token is not None:
-            return is_explicitly_free_usage(usage, self.custom_cost_per_token)
+        per_call_pricing: Final = self._per_call_pricing(custom_pricing)
+        if per_call_pricing is not None:
+            return is_explicitly_free_usage(usage, per_call_pricing)
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
         pricing: Final = pricing_entry_for_cost_calc(
             model=self.model,
@@ -3150,6 +3151,11 @@ class Logging(LiteLLMLoggingBaseClass):
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``."""
         self.custom_model_info = custom_model_info
+
+    def _per_call_pricing(self, custom_pricing: bool) -> Mapping[str, object] | None:
+        if not custom_pricing:
+            return None
+        return self.custom_model_info if self.custom_model_info is not None else self.custom_cost_per_token
 
     def custom_pricing_for(self, result: object) -> bool:
         if self.spilled_over_ptu_for(result):
