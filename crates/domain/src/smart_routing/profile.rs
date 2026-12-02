@@ -649,7 +649,8 @@ impl Default for TokenThresholds {
     }
 }
 
-fn default_dimension_weights() -> BTreeMap<String, f64> {
+/// The weights of the heuristic scorer dimensions when a profile names none.
+pub fn default_dimension_weights() -> BTreeMap<String, f64> {
     [
         ("tokenCount", 0.10),
         ("codePresence", 0.30),

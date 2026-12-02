@@ -355,3 +355,87 @@ impl<F: Fn(Option<OrgId>, &str, &str) -> Option<ModelInfo> + Send + Sync> ModelI
         self(owner, provider, model)
     }
 }
+
+/// The latest health probe of a public model group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicGroupHealth {
+    pub status: String,
+    pub checked_at: jiff::Timestamp,
+}
+
+/// A global model group an administrator marked public: its name, the providers of its enabled
+/// deployments and the latest probe result of any of them. Nothing of a deployment's endpoint,
+/// credential, price or limits is part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicModelGroup {
+    pub name: String,
+    pub providers: Vec<String>,
+    /// `(provider, upstream model)` of the enabled deployments, distinct: what the catalog is asked
+    /// about to derive a group's modes and features. Never part of a reply.
+    pub upstream: Vec<(String, String)>,
+    pub health: Option<PublicGroupHealth>,
+}
+
+/// The public catalog's source: only live, global (no owner organization) groups with the public
+/// flag, ordered by name.
+pub trait PublicModelGroups: Send + Sync {
+    fn list(&self) -> impl Future<Output = Result<Vec<PublicModelGroup>, ModelRepoError>> + Send;
+}
+
+/// A global agent an administrator marked public: its id, its stored card and the card's version.
+/// The backend address, credential, headers and price are not part of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicAgent {
+    pub id: litellm_domain::ids::AgentId,
+    pub card: serde_json::Value,
+    pub card_version: litellm_domain::platform::agent::record::CardVersion,
+}
+
+/// The public agent catalog's source: live, enabled, global (no owner organization) agents with
+/// the public flag that are not identity managed, ordered by name.
+pub trait PublicAgents: Send + Sync {
+    fn list(&self) -> impl Future<Output = Result<Vec<PublicAgent>, ModelRepoError>> + Send;
+}
+
+/// The versions the public cost map is built from: the active price catalog version and the
+/// revision of the newest override version. The table only changes when one of them does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CostMapVersions {
+    pub catalog: String,
+    pub overrides: i64,
+}
+
+/// The documents the versions name, read together.
+#[derive(Debug, Clone)]
+pub struct CostMapDocuments {
+    pub versions: CostMapVersions,
+    pub catalog: serde_json::Value,
+    /// The gateway-wide entries (`model -> price fields`) only.
+    pub global_overrides: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What the public cost map is made of: the active price catalog document and the gateway-wide
+/// price overrides. An organization's own overrides are not readable through it.
+pub trait PublicCostMapSource: Send + Sync {
+    /// The versions in force, read without the documents; `None` while no catalog is active.
+    fn versions(
+        &self,
+    ) -> impl Future<Output = Result<Option<CostMapVersions>, ModelRepoError>> + Send;
+
+    /// The active price catalog and the newest global overrides, with the versions each was read
+    /// at; `None` while no catalog is active.
+    fn documents(
+        &self,
+    ) -> impl Future<Output = Result<Option<CostMapDocuments>, ModelRepoError>> + Send;
+}
+
+/// A remote document that could not be fetched.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("remote document: {0}")]
+pub struct RemoteDocumentError(pub String);
+
+/// One configured remote document (an RSS feed, a preset catalog), fetched through the outbound
+/// URL policy with a time and size bound.
+pub trait RemoteDocument: Send + Sync {
+    fn fetch(&self) -> impl Future<Output = Result<Vec<u8>, RemoteDocumentError>> + Send;
+}

@@ -199,3 +199,127 @@ async fn oauth_authorization_server_keys_are_checked_offline() {
     let (code, stderr) = check_config("server_oauth_ok", &toml::to_string(&config).unwrap());
     assert_eq!(code, Some(0), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn public_catalog_limits_are_checked_offline() {
+    let fx = Fixture::new("server_public_catalog_check");
+    for (n, (key, value)) in [
+        ("public_catalog.rate_limit_per_window", toml::Value::from(0)),
+        ("public_catalog.tracked_addresses", 0.into()),
+        ("public_catalog.rate_limit_window", "0s".into()),
+        ("public_catalog.rate_limit_window", "500ms".into()),
+        ("public_catalog.rate_limit_window", "soon".into()),
+        ("public_catalog.remote_timeout", "0s".into()),
+        ("public_catalog.remote_timeout", "61s".into()),
+        ("public_catalog.remote_max_bytes", 10.into()),
+        ("public_catalog.cost_map_max_bytes", 10.into()),
+        ("public_catalog.cost_map_max_bytes", 300_000_000.into()),
+        (
+            "public_catalog.blog_posts_url",
+            "http://docs.example.test/rss.xml".into(),
+        ),
+        ("public_catalog.autorouter_presets_url", "not a url".into()),
+        (
+            "public_catalog.blog_posts_url",
+            "https://user:pw@docs.example.test/rss.xml".into(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (code, stderr) = check_config(
+            &format!("server_public_catalog_range_{n}"),
+            &mcp_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains("public_catalog"), "{key}: {stderr}");
+    }
+    let (code, stderr) = check_config(
+        "server_public_catalog_unknown",
+        &mcp_config(&fx, "public_catalog.burst", 2.into()),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("burst"), "{stderr}");
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "public_catalog.rate_limit_per_window",
+        1.into(),
+    );
+    set(&mut config, "public_catalog.rate_limit_window", "1s".into());
+    set(&mut config, "public_catalog.tracked_addresses", 1.into());
+    let (code, stderr) = check_config(
+        "server_public_catalog_edges",
+        &toml::to_string(&config).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn startup_logs_the_effective_public_catalog_limit() {
+    let fx = Fixture::new("server_public_catalog_log");
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "public_catalog.rate_limit_per_window",
+        2.into(),
+    );
+    set(
+        &mut config,
+        "public_catalog.rate_limit_window",
+        "90s".into(),
+    );
+    set(&mut config, "public_catalog.tracked_addresses", 5.into());
+    let server = fx.spawn("server_public_catalog_log", &config, &[]);
+    let line = server
+        .wait_for_log(
+            |line| line["message"] == "public_catalog_configured",
+            STARTUP,
+        )
+        .await
+        .unwrap();
+    let fields = &line["fields"];
+    assert_eq!(fields["rate_limit_per_window"], 2, "{line}");
+    assert_eq!(fields["rate_limit_window_secs"], 90, "{line}");
+    assert_eq!(fields["tracked_addresses"], 5, "{line}");
+}
+
+/// The configured address limit reaches the running binary: with two requests allowed per window
+/// the third catalog request from the same address is refused with `429` and `Retry-After`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn public_catalog_rate_limit_from_the_config_file_refuses_the_third_request() {
+    let fx = Fixture::new("server_public_catalog_limit");
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "public_catalog.rate_limit_per_window",
+        2.into(),
+    );
+    set(&mut config, "public_catalog.rate_limit_window", "1h".into());
+    let server = fx.spawn("server_public_catalog_limit", &config, &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    // Switch the hub on in the database the server reads; the two requests below are the whole
+    // budget of the window.
+    let pool = fx.db.pool().await.unwrap();
+    sqlx::query!(
+        "INSERT INTO settings (namespace, value)
+         VALUES ('hub', '{\"public_catalog\": true, \"introduction\": null, \"useful_links\": []}'::jsonb)"
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for n in 1..=2 {
+        let (status, _, body) = server.get_with_head("/public/model_hub").await.unwrap();
+        assert_eq!(status, 200, "request {n}: {body}");
+    }
+    let (status, head, body) = server.get_with_head("/public/model_hub").await.unwrap();
+    assert_eq!(status, 429, "{body}");
+    let head = head.to_lowercase();
+    assert!(head.contains("retry-after: 3600"), "{head}");
+    // The window is the address's, shared by the other catalog routes.
+    let (status, _, _) = server.get_with_head("/public/agent_hub").await.unwrap();
+    assert_eq!(status, 429);
+}

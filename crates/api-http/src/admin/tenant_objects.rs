@@ -68,6 +68,10 @@ where
                 .delete(delete_template::<Au, T, G>),
         )
         .route(
+            "/admin/v1/limit-policy-templates/{id}/referrers",
+            get(template_referrers::<Au, T, G>),
+        )
+        .route(
             "/admin/v1/access-groups",
             get(list_groups::<Au, T, G>).post(create_group::<Au, T, G>),
         )
@@ -230,6 +234,42 @@ async fn read_template<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>
         .await
         .map_err(tenancy_error)?;
     Ok(with_etag(ok(&template_json(&row)), row.version))
+}
+
+async fn template_referrers<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
+    State(st): St<Au, T, G>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let found = st
+        .service
+        .templates
+        .template_referrers(&caller.actor, path_id(&id)?)
+        .await
+        .map_err(tenancy_error)?;
+    let referrer = |id: String, org: OrgId, name: Option<String>| ReferrerView {
+        id,
+        org_id: org.to_string(),
+        name,
+    };
+    Ok(ok(&shape(&TemplateReferrersView {
+        teams: found
+            .teams
+            .into_iter()
+            .map(|(id, org, name)| referrer(id.to_string(), org, Some(name)))
+            .collect(),
+        keys: found
+            .keys
+            .into_iter()
+            .map(|(id, org, name)| referrer(id.to_string(), org, name))
+            .collect(),
+        end_users: found
+            .end_users
+            .into_iter()
+            .map(|(id, org, external_id)| referrer(id.to_string(), org, Some(external_id)))
+            .collect(),
+        truncated: found.truncated,
+    })))
 }
 
 #[derive(Deserialize, Default, utoipa::ToSchema)]
@@ -609,6 +649,25 @@ pub struct LimitTemplateView {
     #[schema(value_type = Object)]
     pub policy: Value,
     pub version: u64,
+}
+
+/// A team, key lineage or end user that refers to a template: its id, organization and name (the
+/// external id of an end user).
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ReferrerView {
+    pub id: String,
+    pub org_id: String,
+    pub name: Option<String>,
+}
+
+/// What refers to a template inside the caller's visible scope, at most 200 of each kind;
+/// `truncated` is true when one kind had more.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct TemplateReferrersView {
+    pub teams: Vec<ReferrerView>,
+    pub keys: Vec<ReferrerView>,
+    pub end_users: Vec<ReferrerView>,
+    pub truncated: bool,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]

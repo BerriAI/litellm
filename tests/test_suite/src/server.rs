@@ -268,6 +268,14 @@ impl ServerProcess {
         get_on(self.port, path, &[]).await
     }
 
+    /// `GET <path>` over a fresh connection: status code, the response head (status line and
+    /// header lines, one per line) and body.
+    pub async fn get_with_head(&self, path: &str) -> Result<(u16, String, String), SupportError> {
+        tokio::time::timeout(REQUEST_TIMEOUT, http_get_head(self.port, path, &[]))
+            .await
+            .map_err(|_| SupportError::Timeout(format!("GET {path} timed out")))?
+    }
+
     /// `GET <path>` on the metrics port, with the given request headers.
     pub async fn get_metrics(
         &self,
@@ -360,6 +368,17 @@ async fn http_get(
     path: &str,
     headers: &[(&str, &str)],
 ) -> Result<(u16, String), SupportError> {
+    http_get_head(port, path, headers)
+        .await
+        .map(|(status, _, body)| (status, body))
+}
+
+/// Like [`http_get`], with the response head (status line and header lines) as well.
+async fn http_get_head(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<(u16, String, String), SupportError> {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
     let extra: String = headers
         .iter()
@@ -379,7 +398,7 @@ async fn http_get(
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| SupportError::Command(format!("malformed status line for GET {path}")))?;
-    Ok((status, body.to_owned()))
+    Ok((status, head.to_owned(), body.to_owned()))
 }
 
 /// Writes `text` to `path` through a temporary file and a rename, so a polling reader never

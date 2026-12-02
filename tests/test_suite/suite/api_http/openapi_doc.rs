@@ -430,6 +430,31 @@ const GENERIC_REPLY_PREFIXES: &[(&str, &str)] = &[
         "the price breakdown of an estimate",
     ),
     ("/admin/v1/catalog-versions", "catalog versions"),
+    (
+        "/public/litellm_model_cost_map",
+        "the price catalog document, whose entries are the catalog's own",
+    ),
+    (
+        "/public/endpoints",
+        "the endpoint support matrix built from the bundled provider data",
+    ),
+    (
+        "/public/providers/fields",
+        "the bundled provider create fields",
+    ),
+    ("/public/agents/fields", "the bundled agent create fields"),
+    (
+        "/public/litellm_blog_posts",
+        "the posts of the docs feed or the bundled backup",
+    ),
+    (
+        "/public/autorouter_presets",
+        "the preset catalog, fetched or bundled",
+    ),
+    (
+        "/public/complexity_router/",
+        "the shipped scorer defaults and Fuse presets",
+    ),
 ];
 
 /// Routes whose success reply is not JSON: `(method, path, why)`.

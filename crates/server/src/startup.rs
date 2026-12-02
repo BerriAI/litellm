@@ -626,6 +626,15 @@ async fn start(
         bridge_max_rounds = cfg.mcp.bridge_max_rounds,
         "mcp_configured"
     );
+    tracing::info!(
+        rate_limit_per_window = cfg.public_catalog.rate_limit_per_window,
+        rate_limit_window_secs = cfg.public_catalog.rate_limit_window.as_secs(),
+        tracked_addresses = cfg.public_catalog.tracked_addresses,
+        offline = cfg.public_catalog.offline,
+        blog_posts_remote = !cfg.public_catalog.blog_posts_url.is_empty(),
+        autorouter_presets_remote = !cfg.public_catalog.autorouter_presets_url.is_empty(),
+        "public_catalog_configured"
+    );
     report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
@@ -1026,7 +1035,7 @@ async fn start(
         snapshot: &snapshot,
         registry: &model_registry,
         aliases: &boot.aliases,
-    });
+    })?;
     let search_routes = serving.as_ref().map(|inference| {
         p9_wiring::search_routes(
             &pools,

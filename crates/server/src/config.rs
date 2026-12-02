@@ -293,6 +293,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) mcp: McpSection,
     #[serde(default)]
+    pub(crate) public_catalog: PublicCatalogSection,
+    #[serde(default)]
     pub(crate) tokenizers: TokenizersSection,
     #[serde(default)]
     pub(crate) console: ConsoleSection,
@@ -394,6 +396,7 @@ impl BootstrapConfig {
         self.harness.check(self.server.public_base_url())?;
         self.sandbox_client.check()?;
         self.mcp.check()?;
+        self.public_catalog.check()?;
         self.oauth.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
@@ -1858,6 +1861,166 @@ fn de_cookie_domain<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
         return Err(de::Error::custom("must be a host name or empty"));
     }
     Ok(Some(domain))
+}
+
+/// `[public_catalog]` (design §8.23.17): the per client address limit of the unauthenticated catalog
+/// routes (the model and agent hubs and the reference documents share one window per address; the
+/// MCP registry counts its own) and the remote documents the catalog may fetch.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct PublicCatalogSection {
+    /// Requests one address may make per window.
+    pub(crate) rate_limit_per_window: u32,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) rate_limit_window: Duration,
+    /// How many addresses one limiter tracks; a new address is refused while the table is full.
+    pub(crate) tracked_addresses: usize,
+    /// `true` serves the bundled blog posts and auto-router presets only and never fetches.
+    pub(crate) offline: bool,
+    /// The docs RSS feed of the blog posts; empty serves the bundled posts only.
+    pub(crate) blog_posts_url: String,
+    /// The auto-router preset catalog, fetched once per process; empty serves the bundled one.
+    pub(crate) autorouter_presets_url: String,
+    /// The longest one remote document fetch may take.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) remote_timeout: Duration,
+    /// The largest remote document accepted, in bytes.
+    pub(crate) remote_max_bytes: usize,
+    /// The largest the public price table may be, serialized; a larger one is answered 503.
+    pub(crate) cost_map_max_bytes: usize,
+}
+
+impl Default for PublicCatalogSection {
+    fn default() -> Self {
+        PublicCatalogSection {
+            rate_limit_per_window: 60,
+            rate_limit_window: Duration::from_secs(60),
+            tracked_addresses: 10_000,
+            offline: false,
+            blog_posts_url: "https://docs.litellm.ai/blog/rss.xml".to_owned(),
+            autorouter_presets_url: "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/proxy/public_endpoints/autorouter_presets.json".to_owned(),
+            remote_timeout: Duration::from_secs(5),
+            remote_max_bytes: 4 << 20,
+            cost_map_max_bytes: 16 << 20,
+        }
+    }
+}
+
+impl PublicCatalogSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "public_catalog.rate_limit_per_window",
+            self.rate_limit_per_window,
+            1,
+            1_000_000,
+        )?;
+        within(
+            "public_catalog.tracked_addresses",
+            self.tracked_addresses,
+            1,
+            10_000_000,
+        )?;
+        within(
+            "public_catalog.rate_limit_window",
+            self.rate_limit_window.as_secs(),
+            1,
+            86_400,
+        )?;
+        within(
+            "public_catalog.remote_timeout",
+            self.remote_timeout.as_secs(),
+            1,
+            60,
+        )?;
+        within(
+            "public_catalog.remote_max_bytes",
+            self.remote_max_bytes,
+            1024,
+            64 << 20,
+        )?;
+        within(
+            "public_catalog.cost_map_max_bytes",
+            self.cost_map_max_bytes,
+            1 << 20,
+            256 << 20,
+        )?;
+        for (key, url) in [
+            ("public_catalog.blog_posts_url", &self.blog_posts_url),
+            (
+                "public_catalog.autorouter_presets_url",
+                &self.autorouter_presets_url,
+            ),
+        ] {
+            Self::checked_url(key, url)?;
+        }
+        Ok(())
+    }
+
+    /// The `https` URL `raw` names; `None` when it is empty (no remote document).
+    fn checked_url(key: &str, raw: &str) -> Result<Option<url::Url>, ConfigError> {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let url = url::Url::parse(raw)
+            .map_err(|_| invalid(key, "must be an absolute https URL or empty"))?;
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid(key, "must be an https URL without userinfo"));
+        }
+        Ok(Some(url))
+    }
+
+    /// The remote documents the catalog may fetch: the blog feed and the preset catalog, none when
+    /// offline or when the URL is empty.
+    pub(crate) fn remote_documents(
+        &self,
+        http: &litellm_infra_http::HttpClients,
+    ) -> Result<
+        (
+            Option<litellm_infra_catalog::public_documents::HttpDocument>,
+            Option<litellm_infra_catalog::public_documents::HttpDocument>,
+        ),
+        ConfigError,
+    > {
+        let source = |key: &str,
+                      raw: &str|
+         -> Result<
+            Option<litellm_infra_catalog::public_documents::HttpDocument>,
+            ConfigError,
+        > {
+            if self.offline {
+                return Ok(None);
+            }
+            match Self::checked_url(key, raw)? {
+                None => Ok(None),
+                Some(url) => litellm_infra_catalog::public_documents::HttpDocument::new(
+                    http,
+                    url,
+                    self.remote_timeout,
+                    self.remote_max_bytes,
+                )
+                .map(Some)
+                .map_err(|error| invalid(key, error)),
+            }
+        };
+        Ok((
+            source("public_catalog.blog_posts_url", &self.blog_posts_url)?,
+            source(
+                "public_catalog.autorouter_presets_url",
+                &self.autorouter_presets_url,
+            )?,
+        ))
+    }
+
+    /// A fresh limiter with the configured window.
+    pub(crate) fn limiter(&self) -> litellm_api_http::mcp::public::IpLimiter {
+        litellm_api_http::mcp::public::IpLimiter::new(
+            litellm_api_http::mcp::public::PublicRateLimit {
+                requests: self.rate_limit_per_window,
+                window: self.rate_limit_window,
+            },
+            self.tracked_addresses,
+        )
+    }
 }
 
 /// `[console]` (plan P10 Task 35, D1, D12, D12b): where the built console is served from and how

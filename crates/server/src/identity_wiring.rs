@@ -180,6 +180,8 @@ pub(crate) struct Identity {
     admin_auth: PgAdminAuth,
     sessions: Arc<PgSessions>,
     edge: PublicEdge,
+    /// The one per client address window of every route of the public catalog.
+    public_limiter: Arc<litellm_api_http::mcp::public::IpLimiter>,
     directory: IdentityDirectory<PgIdentityRepo>,
     evaluator: Arc<LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>>,
     service: Arc<LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>>,
@@ -675,6 +677,18 @@ pub(crate) async fn build(
         Arc::new(AuditAdmin::new(PgAuditReadRepo::new(parts.pools))),
         edge.clone(),
     );
+    let public_limiter = Arc::new(cfg.public_catalog.limiter());
+    let model_hub_routes = litellm_api_http::model_hub::router(
+        Arc::new(litellm_app::admin::model_hub::PublicModelHub::new(
+            litellm_infra_postgres::admin_models::PgPublicModelGroups::new(parts.pools),
+            litellm_infra_postgres::admin_models::PgPublicAgents::new(parts.pools),
+            PgSettingsRepo::new(parts.pools),
+            Arc::new(crate::models_wiring::catalog_info(parts.snapshot.clone())),
+            public_base_url(cfg)?,
+        )),
+        Arc::clone(&public_limiter),
+        edge.clone(),
+    );
     let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
         sso,
@@ -716,7 +730,8 @@ pub(crate) async fn build(
         &public_edge,
         &gate,
     ))
-    .merge(ui_config_routes);
+    .merge(ui_config_routes)
+    .merge(model_hub_routes);
     Ok(Identity {
         api,
         gate,
@@ -724,6 +739,7 @@ pub(crate) async fn build(
         admin_auth,
         sessions: Arc::clone(&sessions),
         edge: public_edge,
+        public_limiter,
         directory,
         evaluator,
         service,
@@ -790,6 +806,12 @@ impl Identity {
 
     pub(crate) fn edge(&self) -> PublicEdge {
         self.edge.clone()
+    }
+
+    /// The window the public catalog routes (the hubs and the reference documents) share per
+    /// client address.
+    pub(crate) fn public_limiter(&self) -> Arc<litellm_api_http::mcp::public::IpLimiter> {
+        Arc::clone(&self.public_limiter)
     }
 
     /// The leader-elected jobs of the license and the identity domain claims (§8.16, D35), on
