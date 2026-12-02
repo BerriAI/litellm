@@ -116,9 +116,9 @@ With one schema hash the previous binary must become ready on the current databa
 consistent. With a different hash it must refuse to start with exit code 3 (`schema_mismatch`) and not run.
 
 Switches that exist in the bootstrap configuration: `request_log.enabled`, `console.enabled`,
-`mcp.public_registry.enabled`, `providers.model_info_refresh`, `catalog.refresh_enabled`. The design asks for a
-switch per new provider family, endpoint family, smart routing and guardrails. None of those exists, the rows
-stay "in progress" and the gap is registered. Rolling back the configuration as a whole has no contract (only
+`mcp.public_registry.enabled`, `providers.model_info_refresh`, `catalog.refresh_enabled`, and the per-capability
+switches of the design (provider families, endpoint families, smart routing, guardrails), described under
+"Capability switches" below. Rolling back the configuration as a whole has no contract (only
 `POST /admin/v1/catalog-versions/{id}/rollback` exists).
 
 ## Backup, restore and PITR
