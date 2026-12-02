@@ -142,6 +142,15 @@ def test_forwards_the_callers_json_config_with_its_language(gradium_asr: respx.R
     assert _sent_json_config(gradium_asr) == {"delay_in_frames": 16, "language": "de"}
 
 
+def test_reads_json_config_from_the_multipart_fields_the_openai_sdk_sends(gradium_asr: respx.Route):
+    _transcribe(
+        model="gradium/stt-translate",
+        **{"json_config[target_language]": "en", "json_config[delay_in_frames]": "16"},
+    )
+
+    assert _sent_json_config(gradium_asr) == {"target_language": "en", "delay_in_frames": 16, "language": "any"}
+
+
 def test_prefers_the_openai_language_over_the_one_in_json_config(gradium_asr: respx.Route):
     """The explicit OpenAI param is the more specific request, so it wins a conflict."""
     _transcribe(language="en", json_config={"language": "de"})
