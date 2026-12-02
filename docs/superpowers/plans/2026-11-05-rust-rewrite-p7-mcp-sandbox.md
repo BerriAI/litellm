@@ -1131,6 +1131,8 @@ live 项的变量名在 `tests/test_suite/ENVIRONMENT.md` 登记名称与含义�
 
 **Interfaces:** 无代码接口。回写内容必须与代码一致，设计、计划、代码三者不一致时不得合并。
 
+**执行状态（2026-12-02 文档轮）**：Step 1、2（含缺口说明）、3 已完成，Step 4、4b 未做（需编译与 parity 工具层），Step 5 部分；逐项、未合并分支索引、对照表增补与矛盾清单见本计划"P7 收尾回写（Task 43，2026-12-02，文档轮，未编译）"一节。Task 41、42 的用例在未合并分支 `feature/mcp-interop-tests`（`22fde9a734`），合并并通过前阶段退出条件不满足。
+
 - [ ] **Step 1: 写三个 ADR**：设计 ADR-014 的 stdio 部分（凭证 owner 与 origin 绑定、stdio 仅平台注册并在受限环境执行）、ADR-038（sandbox-runner 独立服务，网关不执行用户代码、不持有后端凭证）、ADR-039（单一 OAuth 授权服务器，MCP 客户端与 CLI 共用）；每个含背景、决定、被否决的备选、后果。
 - [ ] **Step 2: 回写 adr_008 与设计**：把 D1（infra 依赖约束与端口划分）、D3（Redis 键的 hash tag 形态）、D6、D7（org DEK）、D11、D12、D15 与 OD 的裁定写回设计对应小节；设计 §8.10.3 去掉"infra-mcp 含 Redis 会话存储"的含糊写法；以下回写项必须标 **[设计方决定]** 并与代码一致：§8.10.4 的 `mcp_servers` 补列（`variables`、`allow_caller_credential_override`、`retry_read_only`、`core_tools`、`token_validation`、`identity_binding`、`discovery_mode`、`dcr_mode`）与新增表 `mcp_settings`、`org_deks`、`oauth_clients`、`oauth_grants` 的结构；§8.10.5 每所有者会话上限收窄为"最终不超过 100 加并发窗口"与 Redis 键的 hash tag 形态（D3）；§8.21.11 与 §8.10.9 关于 SSO assertion 存储的矛盾（Task 14 的选择）；§8.10.3 与 §11 的互操作矩阵有效/无效单元格表（OD-9，2024-11-05 只定义 HTTP+SSE，与有状态及无状态 streamable HTTP 的组合无效，2026-07-28 只在无状态 streamable HTTP 有效）；§8.10.12 的 `/authorize/device` 验证页（OD-1）；§5.2 JWS 单一实现位于 `util`（D16）；对 P6 Task 32 的补充：`jsonwebtoken` 替换成本评估结论。A.2 MCP 93 行与 Tool 管理 8 行逐行更新状态（"已验收"需 Task 41 与 live 证据，live 依赖的行保持"实现中"并写明缺的环境）；全局 `x-mcp-auth` 记"不适用（安全）"；`admin_mcp` 托管端点按 OD-8 记录。
 - [ ] **Step 3: 写 live 登记**：把本计划所有 live skip 用例（Task 10、12、13、14、16、28、35、42）按 E-LIVE-1 登记到 `live-acceptance-register.md`，列变量名与含义，不登记值；`ENVIRONMENT.md` 同步。
@@ -1456,6 +1458,90 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | 需 Task 2 与 6 新建 | `OAuthClientId`、`OAuthGrantId`、`McpToolsetId`、`McpStdioSpecId`（`ids.rs` 无 oauth 相关 id）、`SubkeyPurpose::McpContinuation` 与 `McpProxyToolId`（Task 7）、`DekRowId::OrgDek`（Task 1） |
 | 仍依赖其他阶段 | P4 Task 7、23、27（tool bridge，Task 37）按 P4 在 track A 的落地情况在 Task 37 开工时重核；`AdminError`、`IfMatch` 在 `api-http/src/admin/` 的可用性在 Task 30 开工时重核 |
 | 编译与环境 | 磁盘 87%（门槛 90%），本任务不编译 |
+
+## P7 收尾回写（Task 43，2026-12-02，文档轮，未编译）
+
+本节是 Task 43 的执行记录。文档轮只改文档：没有运行 cargo、npm 或 xtask，所以 Step 4（阶段收尾验证）、Step 4b（`xtask parity`）与编译次数自查不在本轮，见"未完成项"。凡依赖未合并分支的条目标 **UNMERGED**，合并后需回到本节复核。
+
+### 步骤状态
+
+| Step | 状态 | 说明 |
+|---|---|---|
+| 1 三个 ADR | 已写 | `adr_047_credential_origin_binding_and_stdio_registration.md`（设计 ADR-014 的 stdio 部分）、`adr_048_sandbox_runner_as_separate_service.md`（设计 ADR-038）、`adr_049_single_oauth_authorization_server.md`（设计 ADR-039）。D9 落地：写作时 `docs/adrs/` 最大编号为 046，所以取 047 至 049；`adr_038`、`adr_039` 已被 P5 占用，设计编号 038、039 与同号文件无关。各分支（含未合并分支）当时都没有 047 以上的 ADR |
+| 2 adr_008 与设计 | 已回写，两处缺口见下 | adr_008 去掉 **[设计方决定]**（保留两项开放验证，见其文末 "P7 closeout update"）；设计 §8.10.3（crate 归属与端口划分、rmcp 特性、互操作矩阵表）、§8.10.4（`mcp_servers` 补列、`org_deks`、`mcp_user_credentials`、`mcp_sso_assertions`、`mcp_oauth_clients`、`oauth_clients`、`oauth_grants`、`mcp_settings`、`mcp_tool_prices`、`sandbox.*`、`grants` 与 `access_group_members` 的扩展）、§8.10.5（hash tag 形态、每所有者上限、经典 pub/sub、类型名）、§8.10.12（`/authorize/device`）、§8.21.11（SSO assertion 存储）、§5.2（JWS 单一实现、`jsonwebtoken` 结论、trait 全表实现者栏）、§9（表清单）、§14（ADR 对应）、附录 A.2（MCP 93 行与 Tool 管理 8 行逐行状态，`x-mcp-auth` 不适用（安全），`admin_mcp` 按 OD-8）。**缺口**：未合并分支已写的设计回写（`feature/mcp-features` 的 §8.10.10 E-MF-5 至 9、`feature/mcp-debts` 的 §8.10.12 与 §8.10.15、`feature/mcp-openapi-jobs` 的 §8.10.14 与 §8.16、`feature/mcp-semantic-filter` 的 §8.10.11、`feature/tool-bridge` 的 §8.10.17）在各自分支里，没有重复写进本分支，避免合并冲突；合并后只需核对不矛盾 |
+| 3 live 登记 | 已写 | `live-acceptance-register.md`：第 1 节新增 G18 Docker、G19 Kubernetes；文末新增"P7 阶段收尾汇总"，逐项列用例名、变量名与含义、阻塞项与登记位置；`tests/test_suite/ENVIRONMENT.md` 新增 P7 变量行与"MCP gateway and sandbox-runner"一节 |
+| 4 阶段收尾验证 | **未做** | 需要编译与全量测试，文档轮不触发；按 CLAUDE 的编译策略在阶段 4 统一做一次 |
+| 4b 台账与 parity | **未做** | `docs/parity/ledger.toml` 当前只有 31 字节，`xtask parity` 的数据面属 P12；附录 A.2 的状态已按"实现中"写好，不是"已验收" |
+| 5 总结与编译次数 | 部分 | 本轮编译次数为 0。各任务的编译次数见 P7 台账各行；总结提交为 `docs(mcp): p7 adrs, design write-back and live register`（本分支；路线图文件不在本轮范围，未改） |
+
+**未完成项（不是遗漏，是前置未满足）**：Task 41（互操作矩阵与安全回归汇总）与 Task 42（多进程故障注入与集群复跑）的用例已写在未合并分支 `feature/mcp-interop-tests` 的提交 `22fde9a734` **UNMERGED**（本文档轮写作时该分支尚无提交；该分支上无效协议单元格的生产修复仍在进行）；因此 P7 退出条件"MCP 互操作矩阵"和"adr_008 后续测试 2、3"、"A.2 MCP 与 Tool 管理验收"在合并并通过前都不能记通过。路线图 P7 行状态未改（路线图文件不在本轮范围，且退出条件未满足）。
+
+### 计划裁定 D1 至 D18 的落地核对
+
+| 裁定 | 回写位置 | 与最终代码的关系 |
+|---|---|---|
+| D1 infra 依赖约束与端口划分 | 设计 §8.10.3、§5.2 | 一致 |
+| D3 Redis 键的 hash tag 与上限收窄 **[设计方决定]** | 设计 §8.10.5 | 一致；实例消息用经典 pub/sub（E-T9-2） |
+| D5、D6 access_groups、tools、grants 扩展 | 设计 §8.10.4 末段 | 一致 |
+| D7 org DEK | 设计 §8.10.4 表 `org_deks`、§9 | 一致 |
+| D8 rmcp 特性 | 设计 §8.10.3 | 一致 |
+| D9 ADR 编号 | 设计 §14、三个 ADR | 047 至 049 |
+| D11、D12 `AuthMethod::GatewayOAuth`、`authenticate_mcp` | 设计 §8.10.7 已由 E-T18-1 写回 | 一致（E-T6-1：app 内无穷尽 match，计划"逐处修"不适用） |
+| D15 类型改名 | 设计 §8.10.5、adr_008 | 一致 |
+| D16 JWS 单一实现 | 设计 §5.2（OIDC 段） | 一致，`jsonwebtoken` 结论为不引入 |
+| D17 复用 `FlowStore`、`ReplayGuard` | 设计 §5.2 trait 表、§8.10.3 | 一致 |
+| D2、D4、D10、D13、D14、D18 | 不改变设计语义，计划内裁定 | 无回写 |
+
+标 **[设计方决定]** 的回写项核对：§8.10.4 补列与新表（已写，列以 `schema.sql` 为准，未合并分支会再加一列）、§8.10.5 上限与 hash tag（已写）、§8.21.11 与 §8.10.9 的 SSO assertion 矛盾（已写，取 §8.10.9：PG 加 org DEK）、§8.10.3 互操作矩阵（已写，验证用例未写）、§8.10.12 `/authorize/device`（已写）、§5.2 JWS 与 `jsonwebtoken`（已写）。
+
+### 未合并分支的裁定与回写索引（UNMERGED）
+
+| 分支（相对 `d2ebf72d87` 的提交） | 裁定或内容 | 设计回写位置（在该分支内） |
+|---|---|---|
+| `feature/mcp-features`（`beb6909346` 至 `10aa98327e`，13 个） | E-MF-1 至 4（sampling、elicitation、roots、progress 的应用层，`cost_override` 钳制）、E-MF-5 上游主动请求归属于该调用自己的连接、E-MF-6 progress token 换发、E-MF-7 订阅集合在 Redis 会话记录旁加 `subscriptions/listen` 内存订阅、E-MF-8 聚合路由的 uri 经目录映射且同一拒绝、E-MF-9 已知限制（无状态请求无下游 peer，`allow_sampling = false` 的 sampling 中继生产不可达）；`retry_read_only` 只读重连重试、指标发射点与调试头 | 设计 §8.10.10、§8.10.18（`10aa98327e`） |
+| `feature/mcp-debts`（`08873d4806` 至 `581e8e7f96`，13 个） | 2026-12-02 用户裁定：机密 client 的 secret 在保存 draft 时迁移为 `oauth_client_credentials` 凭证行；`mcp_oauth_clients.token_endpoint_auth_method` 新列；已保存 server 的上游 client 注册 `POST /admin/v1/mcp-servers/{id}/oauth-client/register`；下游 `/{s}/register` 遇机密共享 client 返回 `invalid_client_metadata`；bridge 信封携带 `team_id`；`SnapshotResources` 与 `UserActors`、`CredentialByok`、`UpstreamConnect` 移入 `app::oauth`（新增端口 `UpstreamUserOAuth`）；live 登记第 106 节 | 设计 §8.10.12、§8.10.15（`60393489fc`） |
+| `feature/mcp-openapi-jobs`（`fafd4046a4`、`d238ad5813`、`7ee75b5142`） | E-P7T29-1（OpenAPI 解析与工具生成进 `domain::mcp::openapi`，凭证绑定 server 自己的 `url` origin，内置清单唯一实现 `app::mcp::embedded_catalog`）、E-P7T39-1（四个 MCP 后台任务 `admin_only = false`，围栏事务，过期 DCR client 的密封凭证同事务删除并写 `mcp_oauth_client.expire` 审计） | 设计 §8.10.14、§8.16 |
+| `feature/mcp-semantic-filter`（`db738d740a`、`5bbc580fe2`、`c8650d7e3b`） | E-T24-4、E-T24-5（本分支的计划也加了这两行）：语义过滤是附属 operation，`SubCallRunner::embed_unbooked`，`CatalogToolSource`，响应头 `x-litellm-semantic-filter(-tools)`；溢出告警走 `LogAlerts`（设计未定义 `AlertType`，协调方接受的缺口）；live 登记三节 | 设计 §8.10.11、附录 A.3.3 |
+| `feature/tool-bridge`（`f7594fd056`、`240dc7a318`） | E-T37-4：挂点在 `/v1/chat/completions` 与 `/v1/responses`，每轮 `run_internal` 且 `guarded = true`，网关凭证按 `client_floor` 拆分不上游，流式事件失败关闭（`withheld`），轮数取 `[mcp] bridge_max_rounds`；Responses 最终响应的存储路径未做 | 设计 §8.10.17 |
+| `feature/mcp-interop-tests`（`22fde9a734`） | Task 41、42 的用例已写（`mcp_interop`、`infra_mcp::fault_injection`，覆盖 adr_008 后续测试 2、3）；无效协议单元格的生产修复进行中 | 无 |
+
+这些分支合并后，本计划的"P7 实现期裁定汇总"表应补入 E-MF-1 至 9、`mcp-debts` 的六条裁定、E-P7T29-1、E-P7T39-1、E-T37-4（E-T24-4、E-T24-5 随 `feature/mcp-semantic-filter` 带入）。
+
+### 设计 ↔ 计划对照表（收尾增补）
+
+正向与反向主表见上文"设计 ↔ 计划对照表"，未改动。本轮新增的设计条目与计划任务对应如下，双向都核对过。
+
+| 设计条目（本轮写入或改写） | 来源任务或裁定 |
+|---|---|
+| §8.10.3 crate 归属、端口划分、rmcp 特性、互操作矩阵 | D1、D8、D15、D17、OD-9；Task 41（验证，`22fde9a734` UNMERGED） |
+| §8.10.4 `mcp_servers` 补列与 8 张表、`grants` 扩展 | Task 1（E-T1-1 至 9）、D5、D6、D7；Task 24（`mcp_settings`）；Task 13、18c（凭证表） |
+| §8.10.5 hash tag、上限、经典 pub/sub、类型名 | D3、D15、E-T9-2、E-T15-1、E-T16-1 |
+| §8.10.12 `/authorize/device` | OD-1、Task 27 |
+| §8.21.11 SSO assertion | Task 14（E-T14-1） |
+| §5.2 JWS、trait 全表 | Task 7、7b、D16、D17 |
+| §14 与 §9 | D9、Task 1 |
+| 附录 A.2 MCP 93 行、Tool 管理 8 行 | Task 21、22、24、24b、25 至 28b、30 至 32、31（Tool 管理）；"已验收"待 Task 41 |
+| adr_047 / 048 / 049 | D9；Task 5、6、10、11、13、25 至 28、33 至 36 |
+
+反向：本轮写入的每一条都能追溯到上表的任务或裁定，没有超范围项。**设计中有、计划中也有任务、但代码未做的条目**（对照表上不能记完成）：`/authorize/mcp-session`（设计 §8.10.12 与 A.2 各一处，无任务承担，无代码）；OD-1 的 `console_url` 302（计划推荐，代码无）；`mcp_catalog_snapshots`（设计 §9、§8.22.2 仍引用，P7 不建，E-T1-3）；Task 41、42 全部用例；docker 与 kubernetes 后端的真实创建（G18、G19）；`x-litellm-semantic-filter(-tools)` 响应头与语义过滤生产装配（UNMERGED）；Responses 循环的最终响应存储（UNMERGED）；`/admin` 托管 admin MCP（OD-8，设计未定义）。
+
+### 设计、计划、代码矛盾清单（本轮发现，未改代码）
+
+| # | 位置 | 矛盾 | 处理 |
+|---|---|---|---|
+| 1 | 本计划第 15、16、18、25 行与 Task 0 至 43 各任务的验证步骤（第 195 至 1137 行），以及 `tests/test_suite/ENVIRONMENT.md` 的第 4、61、63、93、95 行 | 全部写 `--profile release-fast`；用户全局规则（2026-11-24 裁定）只允许 `--release`，禁止 `release-fast` | 协调方转述的用户后续裁定：验证使用 `--profile release-fast`，最后用一次普通 `--release` 确认收口，所以 release-fast 各行保留，不做批量替换（本条取代上文"需用户确认"的写法） |
+| 2 | 本计划第 1088 行（Task 41 Interfaces）与第 1451 行（Task 0 入口核对） | 前者写 rmcp 3.8.0 只有 `V_2024_11_05`、`V_2025_11_25`、`V_2026_07_28` 三个常量，后者写五个常量齐全（`model.rs`） | 以入口核对（读源码）为准，Task 41 开工时改写该句 |
+| 3 | 设计 §8.10.12 端点表与 A.2 行 `/authorize/mcp-session`；`crates/api-http/src/oauth.rs` 的路由表 | 设计列出该路径，没有任务与代码 | A.2 行改记"P7 无实现"，待设计方裁定 |
+| 4 | 设计 §8.21.11（原写 Redis、TTL 60 秒、team DEK）与 §8.10.9、`scripts/schema.sql` 的 `mcp_sso_assertions` | 存储位置与密钥层级矛盾 | 已改写 §8.21.11，取 PG 加 org DEK |
+| 5 | 设计 §9 第 `mcp_catalog_snapshots` 行与 §8.22.2 的 `mcp_tool_description_blocked` 行，`scripts/schema.sql` | 设计引用的表不存在 | 两处已加注"P7 未创建"，消费任务建表后删注 |
+| 6 | 设计 §8.10.5 原文"Redis sharded pub/sub"，`infra-redis` 实际用经典 `PUBLISH`/`subscribe` | redis-rs 1.8.1 无 `ssubscribe` | 已在 §8.10.5 加注（E-T9-2） |
+| 7 | 计划 Task 14 与 `live-acceptance-register` 草案写 `LITELLM_TEST_OKTA_*`、`LITELLM_TEST_ENTRA_*` | 代码 `infra_mcp::oauth::live_okta_or_entra_token_exchange` 读 `LITELLM_TEST_IDP_*` | 登记表与 ENVIRONMENT.md 以代码为准 |
+| 8 | 计划 OD-1 推荐 `console_url` 存在时 `/authorize/flow` 302 到控制台；`api-http/src/oauth.rs` | 代码没有 | 设计 §8.10.12 的 `/authorize/device` 行已注明未实现 |
+| 9 | P7 台账第 25 行"Task 18b skipped, blocked on P6 Task 23, 25 and 25b"与同一台账 mcp-oauth 包第 4 轮"Item 1（`GatewayAdmission` 在普通链之前判定网关令牌）" | 18b 的内容（网关令牌路径、JWT 调用方白名单）实际已在 mcp-oauth 包里落地，台账首部的 18b 行过时 | 台账不在本轮范围，只报告；合并后应把 18b 行改为"由 E-OAUTH-3 完成" |
+| 10 | P7 台账第 37 行"runner answers `purpose_unsupported` for Harness and CodeExec until the P9 workload tasks add them"与 `main` 上的 P9 提交（`e4a72f6db0`、`80c73cdd48`） | P9 已加入这些工作负载 | adr_048 按 P9 已落地写；台账行是写作时的状态 |
+| 11 | `docs/superpowers/live-acceptance-register.md` 第 52 至 63 节与 55 至 68 节 | 节号重复（两套 55 至 63 号并存，另有第 94、93、92 倒序），"第 N 节"引用有歧义 | 本轮新增内容不用新数字节号（用标题引用），既有节号未改 |
+| 12 | 设计 §14 第 037 号：`docs/adrs/` 里有 `adr_037_free_quota_lock_order_and_in_settlement_deduction.md` 与 `adr_037_p4_endpoint_families.md` 两个同号文件 | ADR 编号重复 | 与 P7 无关，只提醒；P7 的 047 至 049 不受影响 |
+| 13 | 设计 §8.10.13 的 `local` 后端"拒绝 image 与 package"（OD-4）与 E-T34-1 | `runtime` 必填，local 实际接受 `package`（只在运营者 `command_dirs` 内解析）、拒绝 `image` | 以 E-T34-1 与 adr_048 为准 |
 
 ## P7 实现期裁定汇总
 
