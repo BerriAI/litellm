@@ -66,7 +66,13 @@ const DESIGN_COMMANDS: [&str; 27] = [
     "configure", "reconfigure", "unconfigure", "up", "down", "statusline", "debug", "admin",
     "autoroute",
 ];
-const NOT_YET: [&str; 2] = ["opencode", "pi"];
+// Design 8.27.1 lists these commands but gives no configuration contract for them (where the tool
+// reads its provider settings, in what shape). They stay out until the design says, recorded as
+// DESIGN-GAP P11-DG1 in the P11 plan.
+const EXCLUDED_WITH_REASON: [(&str, &str); 2] = [
+    ("opencode", "DESIGN-GAP P11-DG1: no provider configuration contract for OpenCode"),
+    ("pi", "DESIGN-GAP P11-DG1: no models.json location or shape contract for pi"),
+];
 
 #[test]
 fn command_tree_matches_design_8_27_1() {
@@ -81,7 +87,10 @@ fn command_tree_matches_design_8_27_1() {
         .map(|s| (*s).to_owned())
         .collect();
     let missing: BTreeSet<String> = design.difference(&implemented).cloned().collect();
-    let expected_missing: BTreeSet<String> = NOT_YET.iter().map(|s| (*s).to_owned()).collect();
+    let expected_missing: BTreeSet<String> = EXCLUDED_WITH_REASON
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
     assert_eq!(missing, expected_missing);
     assert!(implemented.is_subset(&design), "a command is not in the design tree");
 }
