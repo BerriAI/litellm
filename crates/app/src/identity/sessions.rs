@@ -13,10 +13,13 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
-use litellm_domain::authz::{Action, AdminResource, Caller, Decision, Subject, Target, authorize};
+use litellm_domain::authz::{
+    Action, AdminResource, Caller, Decision, Role, RoleScope, Subject, Target, authorize,
+    owner_reach,
+};
 use litellm_domain::identity::login::UserStatus;
 use litellm_domain::identity::session::{session_alive, ttl_for};
-use litellm_domain::ids::{IdentityProviderId, UserId};
+use litellm_domain::ids::{IdentityProviderId, OrgId, UserId};
 use litellm_domain::keys::{KeyHash, hash_matches, hash_token};
 use litellm_ports::clock::{Clock, SecretRng};
 use litellm_ports::identity::{IdentityRepo, LoginRepo};
@@ -135,6 +138,23 @@ fn permit(actor: &Actor, action: Action, user: UserId) -> Result<(), SessionErro
         Decision::Allow => Ok(()),
         Decision::Deny(_) => Err(SessionError::Forbidden),
     }
+}
+
+/// The organizations `actor` holds an organization-admin role in.
+fn administered_orgs(actor: &Actor) -> Vec<OrgId> {
+    let mut orgs: Vec<OrgId> = actor
+        .subject
+        .grants
+        .iter()
+        .filter(|grant| grant.role == Role::OrgAdmin)
+        .filter_map(|grant| match grant.scope {
+            RoleScope::Org(org) => Some(org),
+            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
+        })
+        .collect();
+    orgs.sort();
+    orgs.dedup();
+    orgs
 }
 
 impl<L, S, C, I> Sessions<L, S, C, I>
@@ -371,13 +391,15 @@ where
             }))
     }
 
-    /// The live sessions of `user`; a user sees their own, a platform admin everyone's.
+    /// The live sessions of `user`; a user sees their own, a platform admin everyone's, an
+    /// organization admin those of users whose roles lie in their organization (design §8.21.12).
     pub async fn list(
         &self,
         actor: &Actor,
         user: UserId,
     ) -> Result<Vec<SessionInfo>, SessionError> {
-        permit(actor, Action::Read(AdminResource::Sessions), user)?;
+        self.permit_user(actor, Action::Read(AdminResource::Sessions), user)
+            .await?;
         let live = self.store.list_for_user(user).await.map_err(|error| {
             store_failed(error);
             SessionError::Unavailable
@@ -395,6 +417,49 @@ where
             .collect())
     }
 
+    /// Whether `actor` may do `action` to the sessions of `user`: the user themselves and a
+    /// platform admin are decided from the actor alone. Otherwise each organization the actor
+    /// administers is tried with the roles `user` holds now, read from the database, so the
+    /// domain rule (`owner_reach`) decides whether `user` lies inside it. An unknown or deleted
+    /// user is refused the same way, so nothing says which users exist.
+    async fn permit_user(
+        &self,
+        actor: &Actor,
+        action: Action,
+        user: UserId,
+    ) -> Result<(), SessionError> {
+        if permit(actor, action, user).is_ok() {
+            return Ok(());
+        }
+        let orgs = administered_orgs(actor);
+        if orgs.is_empty() {
+            return Err(SessionError::Forbidden);
+        }
+        let held = self
+            .repo
+            .held_roles(user)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "session owner roles read failed");
+                SessionError::Unavailable
+            })?
+            .ok_or(SessionError::Forbidden)?;
+        let allowed = orgs.into_iter().any(|org| {
+            let target = Target {
+                org: Some(org),
+                owner_user: Some(user),
+                owner_reach: Some(owner_reach(&held, org)),
+                ..Target::default()
+            };
+            matches!(authorize(&actor.subject, &action, &target), Decision::Allow)
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err(SessionError::Forbidden)
+        }
+    }
+
     /// Ends one session of a user the actor may administer.
     pub async fn revoke(&self, actor: &Actor, session: &SessionHash) -> Result<(), SessionError> {
         let rec = self
@@ -406,7 +471,8 @@ where
                 SessionError::Unavailable
             })?
             .ok_or(SessionError::NotFound)?;
-        permit(actor, Action::Write(AdminResource::Sessions), rec.user_id)?;
+        self.permit_user(actor, Action::Write(AdminResource::Sessions), rec.user_id)
+            .await?;
         self.store.delete(session).await.map_err(|error| {
             store_failed(error);
             SessionError::Unavailable

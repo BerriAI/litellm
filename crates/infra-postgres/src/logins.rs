@@ -205,6 +205,19 @@ impl LoginRepo for PgLoginRepo {
         }))
     }
 
+    async fn held_roles(
+        &self,
+        user: UserId,
+    ) -> Result<Option<Vec<(RoleGrant, Option<OrgId>)>>, IdentityRepoError> {
+        if self.session_subject(user).await?.is_none() {
+            return Ok(None);
+        }
+        let mut conn = self.auth.acquire().await.map_err(persistence)?;
+        crate::identity::user_grants(&mut conn, to_uuid(user.ulid()))
+            .await
+            .map(Some)
+    }
+
     async fn login_facts(
         &self,
         provider: IdentityProviderId,
