@@ -888,9 +888,9 @@ fn cli_login_user(caller: &Caller) -> Option<UserId> {
     }
 }
 
-/// The scopes of a CLI login key: `inference` when the user's own roles allow inference at
-/// `target`, and `admin:read` when asked for, when the user's roles and the asking token both
-/// grant admin reads. The roles are judged as the user's (a session), never through the token's
+/// The scopes of a CLI login key: always `inference` (no role grant authorizes inference, a key
+/// scope does; the caller already passed the own-key write check at `target`), and `admin:read`
+/// when asked for and when the user's roles and the asking token both grant admin reads. The roles are judged as the user's (a session), never through the token's
 /// scopes, which only limit what the token can hand on.
 fn cli_login_scopes(
     actor: &Actor,
@@ -903,9 +903,6 @@ fn cli_login_scopes(
         grants: actor.subject.grants.clone(),
     };
     let allows = |action: Action| authorize(&as_user, &action, target) == Decision::Allow;
-    if !allows(Action::Inference) {
-        return Err(KeyError::Forbidden);
-    }
     let mut scopes = BTreeSet::from([KeyScope::Inference]);
     if admin_read {
         let token_allows = match &actor.subject.caller {
