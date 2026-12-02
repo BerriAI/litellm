@@ -28,8 +28,8 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{ErrorClass, TraceRef, UsageEvent, UsageEventStatus};
 use litellm_ports::billing::{BillingRepo, EventMeta, OperationKey, SettleItem};
-use litellm_ports::config::McpServerRow;
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::config::McpServerRow;
 use litellm_ports::end_users::EndUserRepo;
 use litellm_ports::limits::{ConcurrencyLimiter, RateLimiter};
 pub use litellm_ports::mcp::ToolResume;
@@ -38,8 +38,8 @@ use litellm_ports::mcp::{
     UpstreamError,
 };
 use litellm_ports::mcp_catalog::ToolPolicy;
-use litellm_ports::telemetry::{MCP_ORG_PRIVATE, McpMetrics, NoopMcpMetrics};
 use litellm_ports::secrets::SubkeySource;
+use litellm_ports::telemetry::{MCP_ORG_PRIVATE, McpMetrics, NoopMcpMetrics};
 use moka::future::Cache;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -430,7 +430,11 @@ fn strip_userinfo(text: &str) -> String {
             .find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'')
             .unwrap_or(tail.len());
         let (authority, remainder) = tail.split_at(end);
-        out.push_str(authority.rsplit_once('@').map_or(authority, |(_, host)| host));
+        out.push_str(
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host),
+        );
         rest = remainder;
     }
     out.push_str(rest);
@@ -450,7 +454,11 @@ struct DebugTrace {
 }
 
 impl DebugTrace {
-    fn new(req: &ToolCallRequest, row: &McpServerRow, access: &super::catalog::ServerAccess) -> DebugTrace {
+    fn new(
+        req: &ToolCallRequest,
+        row: &McpServerRow,
+        access: &super::catalog::ServerAccess,
+    ) -> DebugTrace {
         let enabled = req.meta.is_some_and(|meta| meta.debug);
         let mut secrets = Vec::new();
         if enabled {
@@ -605,7 +613,7 @@ where
             traceparent = tracing::field::Empty,
         );
         if let Some(trace) = req.meta.and_then(|meta| meta.trace) {
-            span.record("traceparent", traceparent_of(&trace));
+            span.record("traceparent", traceparent_of(&trace).as_str());
         }
         self.call_in_scope(p, scope, req, cancel)
             .instrument(span)
@@ -1096,10 +1104,11 @@ where
                     .await);
             }
         };
+        let override_cost = hooks.cost_override(call, &content).await;
         let error =
             is_error_result(&content).then_some(ErrorClass::Upstream(UpstreamErrorClass::Server));
         let usage = self
-            .conclude(p, target, req, ticket, Fate::Sent, error)
+            .conclude_at(p, target, req, ticket, Fate::Sent, error, override_cost)
             .await;
         Ok(ToolCallOutcome {
             is_error: is_error_result(&content),
@@ -1138,9 +1147,45 @@ where
         fate: Fate,
         error: Option<ErrorClass>,
     ) -> ToolUsage {
-        let cost = match fate {
-            Fate::NotSent => Money::ZERO,
-            Fate::Sent | Fate::SentUnknown => target.price.unwrap_or(Money::ZERO),
+        self.conclude_at(p, target, req, ticket, fate, error, None)
+            .await
+    }
+
+    /// Settles the call. `override_cost` is what a guardrail put on a call that ran; it counts
+    /// only up to the reservation (the tool's price) and never below zero, and the excess is
+    /// recorded as a warning with its difference.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "settlement needs the call, its ticket, the fate and the override"
+    )]
+    async fn conclude_at(
+        &self,
+        p: &McpPrincipal,
+        target: &Target,
+        req: &ToolCallRequest,
+        ticket: Ticket,
+        fate: Fate,
+        error: Option<ErrorClass>,
+        override_cost: Option<Money>,
+    ) -> ToolUsage {
+        let reserved = target.price.unwrap_or(Money::ZERO);
+        let cost = match (fate, override_cost) {
+            (Fate::NotSent, _) => Money::ZERO,
+            (Fate::Sent | Fate::SentUnknown, None) => reserved,
+            (Fate::Sent | Fate::SentUnknown, Some(asked)) => {
+                if asked > reserved {
+                    let excess = asked.checked_sub(reserved).unwrap_or(asked);
+                    tracing::warn!(
+                        server = %target.resolved.server,
+                        tool = %target.tool_id,
+                        asked = %asked.amount(),
+                        reserved = %reserved.amount(),
+                        excess = %excess.amount(),
+                        "mcp_cost_override_clamped_to_reservation"
+                    );
+                }
+                asked.max(Money::ZERO).min(reserved)
+            }
         };
         let usage = ToolUsage {
             server: target.resolved.server,
