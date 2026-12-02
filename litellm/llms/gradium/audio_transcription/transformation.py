@@ -2,6 +2,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
+from math import ceil
 from types import MappingProxyType
 from typing import Annotated, ClassVar, Final, Literal, TypeAlias
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -11,7 +12,7 @@ from httpx import Headers
 from pydantic import BaseModel, ConfigDict, Discriminator, Tag, TypeAdapter, ValidationError
 
 import litellm
-from litellm.litellm_core_utils.audio_utils.utils import process_audio_file
+from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration, process_audio_file
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.llms.base_llm.audio_transcription.transformation import (
@@ -64,6 +65,13 @@ class _EndText(BaseModel):
     stream_id: int = 0
 
 
+class _Step(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["step"]
+    total_duration_s: float | None = None
+
+
 class _Error(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -81,7 +89,7 @@ class _Ignored(BaseModel):
     model_config = ConfigDict(frozen=True)
 
 
-_KNOWN_KINDS: Final = frozenset({"text", "end_text", "error", "end_of_stream"})
+_KNOWN_KINDS: Final = frozenset({"text", "end_text", "step", "error", "end_of_stream"})
 
 
 def _message_kind(value: object) -> str:
@@ -90,11 +98,12 @@ def _message_kind(value: object) -> str:
     return kind if isinstance(kind, str) and kind in _KNOWN_KINDS else "ignored"
 
 
-_Message: TypeAlias = _Text | _EndText | _Error | _EndOfStream | _Ignored
+_Message: TypeAlias = _Text | _EndText | _Step | _Error | _EndOfStream | _Ignored
 _MESSAGE: Final[TypeAdapter[_Message]] = TypeAdapter(
     Annotated[
         Annotated[_Text, Tag("text")]
         | Annotated[_EndText, Tag("end_text")]
+        | Annotated[_Step, Tag("step")]
         | Annotated[_Error, Tag("error")]
         | Annotated[_EndOfStream, Tag("end_of_stream")]
         | Annotated[_Ignored, Tag("ignored")],
@@ -141,6 +150,28 @@ def _segments(messages: Sequence[_Message]) -> tuple[_Segment, ...]:
     )
 
 
+def _words(segments: Sequence[_Segment]) -> tuple[Mapping[str, object], ...] | None:
+    if any(len(segment.text.split()) != 1 for segment in segments):
+        return None
+    return tuple({"word": segment.text, "start": segment.start, "end": segment.end} for segment in segments)
+
+
+def _processed_audio(messages: Sequence[_Message]) -> bool:
+    return any(
+        isinstance(message, _Text) or (isinstance(message, _Step) and bool(message.total_duration_s))
+        for message in messages
+    )
+
+
+def _processed_seconds(messages: Sequence[_Message]) -> int | None:
+    durations: Final = tuple(
+        message.total_duration_s
+        for message in messages
+        if isinstance(message, _Step) and message.total_duration_s is not None
+    )
+    return ceil(max(durations)) if durations else None
+
+
 def _sniffed_format(audio: bytes) -> str | None:
     if audio[:4] == b"RIFF" and audio[8:12] == b"WAVE":
         return _WAV
@@ -153,17 +184,39 @@ def _extension(filename: str) -> str:
     return filename.rpartition(".")[2].lower() if "." in filename else ""
 
 
+_FormField: TypeAlias = tuple[tuple[str, ...], object]
+
+
 def _form_field_value(value: object) -> object:
     return safe_json_loads_value(value, default=value) if isinstance(value, str) else value
 
 
-def _json_config_from_form_fields(params: Mapping[str, object]) -> Mapping[str, object]:
+def _form_field_path(key: str) -> tuple[str, ...]:
+    return tuple(key.removeprefix(_JSON_CONFIG_FORM_FIELD_PREFIX).removesuffix("]").split("]["))
+
+
+def _nested_form_value(fields: Sequence[_FormField]) -> object:
+    leaf: Final = next((value for path, value in fields if not path), None)
+    return _form_field_value(leaf) if leaf is not None else _nested_form_fields(fields)
+
+
+def _nested_form_fields(fields: Sequence[_FormField]) -> Mapping[str, object]:
+    heads: Final = tuple(dict.fromkeys(path[0] for path, _ in fields))
     return MappingProxyType(
         {
-            key.removeprefix(_JSON_CONFIG_FORM_FIELD_PREFIX).removesuffix("]"): _form_field_value(value)
+            head: _nested_form_value(tuple((path[1:], value) for path, value in fields if path[0] == head))
+            for head in heads
+        }
+    )
+
+
+def _json_config_from_form_fields(params: Mapping[str, object]) -> Mapping[str, object]:
+    return _nested_form_fields(
+        tuple(
+            (_form_field_path(key), value)
             for key, value in params.items()
             if key.startswith(_JSON_CONFIG_FORM_FIELD_PREFIX)
-        }
+        )
     )
 
 
@@ -175,7 +228,7 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
     def get_supported_openai_params(
         self, model: str
     ) -> list[OpenAIAudioTranscriptionOptionalParams]:  # mutable-ok: BaseAudioTranscriptionConfig declares list
-        return ["language", "temperature", "response_format"]
+        return ["language", "temperature", "response_format", "timestamp_granularities"]
 
     def map_openai_params(
         self,
@@ -264,7 +317,9 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         query: Final = urlencode(
             {
                 "model": model,
-                "json_config": json.dumps(self._json_config(model, optional_params), separators=(",", ":")),
+                "json_config": json.dumps(
+                    self._json_config(model, optional_params), separators=(",", ":"), default=dict
+                ),
                 **({"input_format": input_format} if input_format is not None else {}),
             }
         )
@@ -331,24 +386,37 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         failure: Final = next((message for message in messages if isinstance(message, _Error)), None)
         if failure is not None:
             raise GradiumException(message=failure.message, status_code=502, headers=raw_response.headers)
-        if not any(isinstance(message, _EndOfStream) for message in messages):
+        finished: Final = any(isinstance(message, _EndOfStream) for message in messages)
+        if not finished and not _processed_audio(messages):
             raise GradiumException(
                 message=(
-                    "Gradium closed the transcription stream before end_of_stream. "
-                    "Check that the language is supported and that the audio matches its declared format."
+                    "Gradium returned no transcription. Check that the language is one Gradium supports "
+                    "and that the audio matches its declared format."
                 ),
+                status_code=400,
+                headers=raw_response.headers,
+            )
+        if not finished:
+            raise GradiumException(
+                message="Gradium closed the transcription stream before end_of_stream.",
                 status_code=502,
                 headers=raw_response.headers,
             )
 
         segments: Final = _segments(messages)
-        raw_seconds: Final = self._raw_audio_seconds(raw_response.request)
+        words: Final = _words(segments)
+        audio_seconds: Final = self._raw_audio_seconds(raw_response.request) or calculate_request_duration(
+            raw_response.request.content
+        )
+        billed_seconds: Final = _processed_seconds(messages) or audio_seconds
         return TranscriptionResponse(
             text=" ".join(segment.text for segment in segments),
             segments=tuple(segment.model_dump() for segment in segments),
+            **({"words": words} if words is not None else {}),
+            duration=audio_seconds,
             usage=(
-                TranscriptionUsageDurationObject(type="duration", seconds=raw_seconds)
-                if raw_seconds is not None
+                TranscriptionUsageDurationObject(type="duration", seconds=billed_seconds)
+                if billed_seconds is not None
                 else None
             ),
         )

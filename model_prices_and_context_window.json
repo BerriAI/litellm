@@ -39854,8 +39854,8 @@
         "input_cost_per_second": 0.00011,
         "litellm_provider": "gradium",
         "metadata": {
-            "calculation": "TTS: 1 credit per character synthesized; $7 per 100k add-on credits (XS plan) = $0.00007/char. Larger plans are cheaper (down to $3.8/100k on L), and Pro Voice Clone voices bill 1.2 credits per character. STT: 2 credits per second of audio; $5.5 per 100k add-on credits (XS plan) = $0.00011/s. Larger plans are cheaper.",
-            "notes": "Gradium TTS bills per character of input text, STT per second of input audio."
+            "calculation": "TTS: 1 credit per character synthesized; $7 per 100k add-on credits (XS plan) = $0.00007/char. Larger plans are cheaper (down to $3.8/100k on L), and Pro Voice Clone voices bill 1.2 credits per character. STT: 2 credits per second Gradium processes (the audio plus its end-of-stream flush), rounded up to the second; $5.5 per 100k add-on credits (XS plan) = $0.00011/s. Larger plans are cheaper.",
+            "notes": "Gradium TTS bills per character of input text, STT per second of processed audio."
         },
         "mode": "audio_speech",
         "output_cost_per_character": 0.0,
@@ -39895,10 +39895,10 @@
         ]
     },
     "gradium/stt-translate": {
-        "input_cost_per_second": 0.00022,
+        "input_cost_per_second": 0.00011,
         "litellm_provider": "gradium",
         "metadata": {
-            "calculation": "STT with translation: 4 credits per second of audio; $5.5 per 100k add-on credits (XS plan) = $0.00022/s. Larger plans are cheaper.",
+            "calculation": "2 credits per second Gradium processes, rounded up to the second; $5.5 per 100k add-on credits (XS plan) = $0.00011/s. The pricing page lists 4 credits per second for translation, but Gradium's meter charged 2 in a 2026-12-02 test. Larger plans are cheaper.",
             "notes": "Gradium translating STT model. It transcribes into the target_language set in json_config."
         },
         "mode": "audio_transcription",
