@@ -359,8 +359,42 @@ pub fn parse_controls(
     };
     controls.cache.max_age =
         merge_max_age(controls.cache.max_age, cache_control_max_age(headers)?)?;
+    controls.logging.redact =
+        merge_redact(controls.logging.redact, disable_message_redaction(headers)?)?;
     validate(&controls)?;
     Ok(controls)
+}
+
+/// The header that asks for message redaction to be switched off (A.3.13.8): it has no
+/// `x-litellm-` prefix, and what it asks for is `litellm.logging.redact = false`, so the opt-out
+/// capability and the team's data policy judge it like the body form. `true` asks; `false` asks
+/// for nothing; any other value is invalid.
+const DISABLE_MESSAGE_REDACTION_HEADER: &str = "litellm-disable-message-redaction";
+
+fn disable_message_redaction(headers: &[(String, String)]) -> Result<Option<bool>, ControlError> {
+    let mut asked = false;
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(DISABLE_MESSAGE_REDACTION_HEADER))
+    {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "true" => asked = true,
+            "false" => {}
+            _ => return Err(invalid(DISABLE_MESSAGE_REDACTION_HEADER)),
+        }
+    }
+    Ok(asked.then_some(false))
+}
+
+/// The header may only repeat the body's opt-out; a body that asks for redaction and a header
+/// that asks to switch it off conflict.
+fn merge_redact(body: Option<bool>, header: Option<bool>) -> Result<Option<bool>, ControlError> {
+    match (body, header) {
+        (Some(true), Some(false)) => Err(ControlError::Conflict {
+            name: ControlField::LoggingRedact.path().to_owned(),
+        }),
+        (body, header) => Ok(body.or(header)),
+    }
 }
 
 /// The `s-maxage` seconds of the standard `Cache-Control` request header (A.3.13.2): the same

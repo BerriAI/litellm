@@ -1736,3 +1736,43 @@ fn root_body_fields_name_their_successor_and_wire_parameters_pass() {
         Ok(())
     );
 }
+
+#[test]
+fn disable_message_redaction_header_is_the_opt_out_of_logging_redact() {
+    let header = "litellm-disable-message-redaction";
+    assert_eq!(
+        from_headers(&[(header, "true")]).unwrap().logging.redact,
+        Some(false)
+    );
+    assert_eq!(
+        from_headers(&[(header, "TRUE")]).unwrap().logging.redact,
+        Some(false),
+        "the value is read case-insensitively"
+    );
+    assert_eq!(
+        from_headers(&[(header, "false")]).unwrap().logging.redact,
+        None,
+        "false asks for nothing"
+    );
+    assert_eq!(
+        from_headers(&[(header, "yes")]).unwrap_err(),
+        ControlError::Invalid { name: name(header) }
+    );
+    assert_eq!(
+        parse_controls(
+            &headers(&[(header, "true")]),
+            Some(&json!({"logging": {"redact": true}}))
+        )
+        .unwrap_err(),
+        ControlError::Conflict {
+            name: name("logging.redact")
+        },
+        "a body that asks for redaction and a header that switches it off conflict"
+    );
+    let asked = from_headers(&[(header, "true")]).unwrap();
+    assert!(matches!(
+        check_controls(&asked, &ctx()),
+        Err(ControlError::NotPermitted { .. })
+    ));
+    assert!(check_controls(&asked, &permissive()).is_ok());
+}
