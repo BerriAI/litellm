@@ -183,6 +183,28 @@ def test_token_counter_long_text_with_whitespace_counts_the_same_as_the_whole_te
     )
 
 
+@pytest.mark.parametrize("model", ["gpt-4", "chat-latest"])
+@pytest.mark.parametrize("symbol", [".", "=", "_", "-", "#", "─"])
+def test_token_counter_long_symbol_runs_after_a_word_count_the_same_as_the_whole_text(model: str, symbol: str):
+    table_of_contents: Final = "".join(
+        f"Chapter{index}" + symbol * (700 + 233 * index) + f" {index}\n" for index in range(24)
+    )
+    assert len(table_of_contents) > 30 * litellm.constants.TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS
+
+    assert token_counter_new(model=model, text=table_of_contents) == len(
+        openai_tokenizer_encoding(model).encode(table_of_contents, disallowed_special=())
+    )
+
+
+@pytest.mark.parametrize(("model", "symbol"), [("gpt-4", "{"), ("gpt-4", "}"), ("chat-latest", "]")])
+def test_token_counter_long_symbol_runs_after_a_space_never_count_under_the_whole_text(model: str, symbol: str):
+    form: Final = "".join(f"Field {index}: " + symbol * 1200 + "\n" for index in range(20))
+
+    assert token_counter_new(model=model, text=form) >= len(
+        openai_tokenizer_encoding(model).encode(form, disallowed_special=())
+    )
+
+
 @pytest.mark.parametrize(
     "configured",
     ["0", "-1", "-1024", "not-an-int", "", "   ", "999999999", "inf", "1e9"],

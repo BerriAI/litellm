@@ -46,6 +46,7 @@ from litellm.constants import (
     PDF_MAX_FORM_XOBJECT_DEPTH,
     PDF_MAX_XOBJECT_DRAWS_PER_PAGE,
     TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS,
+    TIKTOKEN_SYMBOL_RUN_TOKEN_BOUNDARY_CHARS,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
     TOKEN_COUNTER_MAX_EXACT_CHARS,
     TRUNCATED_BASE64_MARKER,
@@ -857,20 +858,41 @@ def _chunks_cut_at_whitespace(text: str, chunk_size: int) -> Iterator[str]:
     """``text`` in pieces of at most ``chunk_size`` characters, each ended at its last run of whitespace:
     after the line breaks that open the run, which the tokenizer joins to punctuation before them, and before
     the rest, which it joins to the word after. A cut there counts the same as the whole text, where a cut
-    inside a word adds a token. A piece with no such run is cut at ``chunk_size``."""
+    inside a word adds a token. A piece with no such run that ends inside a run of one symbol, which starts the
+    piece or follows a letter or digit, is cut before that run or a multiple of 256 characters into it and at
+    least 256 characters before its end, where tiktoken ends a token in such a run. Any other piece is cut at
+    ``chunk_size``."""
     start = 0  # rebind-ok: cursor that advances by each cut, whose length depends on the text
     while start < len(text):
-        window = text[start : start + chunk_size]
-        length = len(window) if start + chunk_size >= len(text) else _whitespace_cut(window)
+        end = start + chunk_size
+        window = text[start:end]
+        following = text[end : end + TIKTOKEN_SYMBOL_RUN_TOKEN_BOUNDARY_CHARS]
+        length = len(window) if end >= len(text) else _cut(window, following)
         yield window[:length]
         start += length
+
+
+def _cut(window: str, following: str) -> int:
+    return _whitespace_cut(window) or _symbol_run_cut(window, following)
 
 
 def _whitespace_cut(window: str) -> int:
     last_whitespace: Final = max(window.rfind(" "), window.rfind("\n"), window.rfind("\r"), window.rfind("\t"))
     run_start: Final = len(window[: last_whitespace + 1].rstrip())
     line_breaks: Final = len(window) - run_start - len(window[run_start:].lstrip("\r\n"))
-    return run_start + line_breaks or len(window)
+    return run_start + line_breaks
+
+
+def _symbol_run_cut(window: str, following: str) -> int:
+    symbol: Final = window[-1]
+    run_start: Final = len(window.rstrip(symbol))
+    starts_after_a_word: Final = run_start == 0 or window[run_start - 1].isalnum()
+    if symbol.isalnum() or not starts_after_a_word or not following.startswith(symbol):
+        return len(window)
+    boundary: Final = TIKTOKEN_SYMBOL_RUN_TOKEN_BOUNDARY_CHARS
+    run_after_window: Final = len(following) - len(following.lstrip(symbol))
+    room: Final = max(len(window) + run_after_window - boundary - run_start, 0)
+    return run_start + room // boundary * boundary or len(window)
 
 
 class _MessageCountParams:

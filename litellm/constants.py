@@ -577,6 +577,7 @@ TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS: Final = get_env_int_in_range(
     minimum=1,
     maximum=TIKTOKEN_ENCODE_MAX_CHUNK_SIZE_CHARS,
 )
+TIKTOKEN_SYMBOL_RUN_TOKEN_BOUNDARY_CHARS: Final = 256
 TOKEN_COUNTER_MAX_EXACT_CHARS: Final = get_env_int_in_range(
     "TOKEN_COUNTER_MAX_EXACT_CHARS",
     default=4_000_000,
