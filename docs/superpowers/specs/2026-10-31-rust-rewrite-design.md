@@ -5384,6 +5384,10 @@ pipeline 执行器：
 - HTTP：`/admin/v1/policy-templates`（列表）、`/{id}`、`/enrich`、`/suggest`、`/test`；`enrich` 只有一次性 JSON 形态。
 - 未交付并登记：`AssistModel` 的生产实现（以调用者 team 的 `SubCallParent` 经 `SubCallRunner` 调用，`origin = policy_template_assist`，并需要 `SubCallReply` 带出 tool call 参数）与 `DefinitionTester` 的生产实现（用 content filter 驱动试跑）随 Task 54 装配，所以"计入调用者 team 且 origin 为 policy_template_assist"目前只由"每次调用都以调用者为对象"的断言覆盖，计费归属与预算拒绝路径的端到端用例待 Task 54 与 55；SSE 形态的 `enrich/stream`（事件 `competitor`、`status`、`error`、`done` 与 keepalive）；可选远程刷新；`remote_refresh_*` 两个用例。
 
+实现回写（P9 后续，2026-12-02，policy-a2a）：
+- `AssistModel` 与 `DefinitionTester`、`PipelineDryRun` 已有生产实现并装配：`SubCallAssist` 以调用者所在组织（平台管理员为平台）的系统团队作为子调用的父，`origin = policy_template_assist`，`SubCallReply.tool_arguments` 带出强制工具的参数，工具调用被拒（rejected）按 `tools_unsupported`；`ContentFilterTester` 用请求路径的 `GuardrailRunner` 跑 `litellm_content_filter` 定义；`SnapshotPipelineDryRun` 用同一 runner 跑 pipeline（计价或需还原的 guardrail 拒绝）。可选远程刷新已实现（`[policy] templates_url`，只走公网出站，失败或列表为空或 id 重复保留已提供的列表，`templates_offline` 不取），启动时刷新一次。SSE：`POST /admin/v1/policy-templates/enrich/stream`，事件 `status`、`competitor`、`done`、`error`，空闲时 `: ping`。
+- 策略解析在请求路径上由 `SnapshotPolicySource` 经 `PolicyCelRunner` 装配（取代 `NoPolicySource`）。
+
 ---
 
 #### 8.23.3 decisions / extraction / systemone
@@ -5755,6 +5759,9 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - push 回调检查改为只读固定位置：`params` 与 `params.configuration` 下的 `pushNotificationConfig` 与 `taskPushNotificationConfig`，配置集合时再检查 `params` 自身的 `url`；`message/send` 与 `message/stream` 同样检查，消息 part 里的 `url` 是数据，不检查。配置不是对象或 `url` 不是字符串一律拒绝，不再按深度静默跳过。
 - `message/stream` 在打开流时客户端离开，按 `PartialEvidence` 结算并计入输入 token（请求可能已到达 agent），只有策略拒绝等确定未发出的情况才是 `NotInvoked`。
 - `tasks/resubscribe` 只是接着已计费的任务读事件，不再按 token 计费，但流打开期间持有并发许可（`AGENT_STREAM_SHAPE`，不预占预算），其余转发方法只计 rpm。已知限制：原连接断开后才送达的输出不计量，对 token 计价的 agent 不计费，原因是计费以发起任务的那次调用为准；转发方法不预占预算，所以已耗尽预算不会拦住它们（它们本身不产生费用）。
+
+**实现回写（E-P9T30 后续，2026-12-02，policy-a2a）**
+- agent 的 `guardrails` 现在经 guardrail runner 检查发往 agent 的消息文本（`agents::guardrails`），只支持 `pre_call`：名称不可见、未启用、未挂 `pre_call`、计价或需还原的驱动、route 判定、检查失败一律 503，block 为 400，要改写消息的 mask 也拒绝（agent 调用的消息按客户端所构造的原样转发）；agent 的回答不检查。key 与 team 的 `allowed_agents`（`api_keys` 与 `teams` 的 `uuid[]`，NULL 不限制，空数组一个也不可达）每次调用读取，经 `agent_access` 取交集，读不到为 503，不在交集内与不存在同为 404，卡片同样受限。agent 凭证的 Databricks OAuth M2M 由凭证解析器签发，令牌只发往凭证所绑定的 workspace。actor 取自 `api_keys.agent_id`。**DESIGN-GAP**：会话预算账户在空闲 `session_ttl` 后的回收需要设计未定义的预算账户回收机制，未实现。
 
 **实现回写（E-P9T54-A2A，数据面装配）**
 - A2A 路由（卡片 `GET /a2a/{agent}/.well-known/agent-card.json|agent.json` 与 JSON-RPC `POST /a2a/{agent}`、`/a2a/{agent}/message/send`、`/v1/a2a/{agent}/message/send`）只挂在数据面，与推理路由共用认证、准入与计费服务；`AgentCaller` 由 `PgAgentRepo`（系统团队 sealer）、`HttpA2aClient`（出站池，`[http.egress] allow_private_cidrs` 作为 `PrivateAllowed` 后端可达的内部网络）、与 passthrough 相同的凭证解析器构成。

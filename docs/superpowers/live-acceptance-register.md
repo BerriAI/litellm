@@ -1244,3 +1244,9 @@ Bridge flow (`/{s}/authorize`, `/callback`, `/{s}/token`) against a real upstrea
 ## 105. MCP draft OAuth relay (2026-12-01, not compiled, no network)
 
 The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` and the `/callback` hand-off) is covered against `FakeOAuthServer` and in-memory fakes only. Not run against a real authorization server with dynamic registration (Keycloak, Okta, Auth0, a real MCP server's own AS): which `error` codes real servers answer a refused RFC 7591 request with, whether they accept the gateway callback as the only redirect, whether they hand out `client_secret_expires_at` and registration management fields the gateway must ignore, and RFC 9728 resource documents whose `resource` differs from the server URL by a trailing slash or path. The admin console page that drives the relay (opens `authorization_url`, returns to `return_to`) is not part of this branch.
+
+## (number at merge) policy templates and agent guardrails
+- Remote policy template list: needs a reachable public URL and the real list format; the refresh runs once at startup (no periodic job). Live check: configure `[policy] templates_url`, start, `GET /admin/v1/policy-templates` shows the remote ids; a private address is refused.
+- `SubCallAssist` billing end to end (origin `policy_template_assist` on the system team of the caller's organization) needs a live model; the budget-denied path is covered with a stand-in only.
+- Databricks OAuth M2M for agents needs a live workspace and service principal; an agent on a Databricks App host is refused by the workspace binding.
+- Agent guardrails check the message only (`pre_call`); the agent's answer is not checked.
