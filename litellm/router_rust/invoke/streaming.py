@@ -969,6 +969,17 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
             self._base_hidden_params = {**self._hidden_params, "response_cost": None}
         self.fallback_headers_adopted = True
 
+    def adopt_final_response_cost(self, served_stream: object) -> None:
+        served_hidden_params: Final = get_hidden_params(served_stream) or {}
+        if "response_cost" in served_hidden_params:
+            self._hidden_params["response_cost"] = served_hidden_params["response_cost"]
+
+
+def _adopt_final_response_cost(wrapper_ref: "weakref.ref[FallbackAwareStreamWrapper]", served_stream: object) -> None:
+    adopting_wrapper: Final = wrapper_ref()
+    if adopting_wrapper is not None:
+        adopting_wrapper.adopt_final_response_cost(served_stream)
+
 
 def _adopt_fallback_response_headers(
     wrapper_ref: "weakref.ref[FallbackAwareStreamWrapper]", fallback_response: object
@@ -1100,6 +1111,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
         try:
             async for item in _areported(attempt, _achunks_with_first(model_response, first_chunk), _chat_total_tokens):
                 yield item
+            _adopt_final_response_cost(wrapper_ref, model_response)
         except (MidStreamFallbackError, litellm_exceptions.ContextWindowExceededError) as stream_error:
             e: Final = (
                 _context_window_stream_fallback_error(
@@ -1152,6 +1164,8 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                                 continuation.usage if continuation is not None else None,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
                             )
                         yield fallback_item
+                    if continuation is None:
+                        _adopt_final_response_cost(wrapper_ref, fallback_response)
                 else:
                     # A fallback that answers without a stream yields None (an oddity kept as is).
                     yield None
@@ -1191,6 +1205,7 @@ def wrap_chat_stream_sync(
         fallback_response: object = None  # rebind-ok: tracked for cleanup
         try:
             yield from _reported(attempt, _chunks_with_first(model_response, first_chunk))
+            _adopt_final_response_cost(wrapper_ref, model_response)
         except (MidStreamFallbackError, litellm_exceptions.ContextWindowExceededError) as stream_error:
             e: Final = (
                 _context_window_stream_fallback_error(
@@ -1225,6 +1240,7 @@ def wrap_chat_stream_sync(
                         ):
                             _combine_fallback_usage(fallback_item, None)
                         yield fallback_item
+                    _adopt_final_response_cost(wrapper_ref, fallback_response)
                 else:
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises

@@ -691,6 +691,7 @@ class CustomStreamWrapper:
         )  # GUARANTEE OPENAI HEADERS IN RESPONSE
 
         self._response_headers = _response_headers
+        self._response_cost_pending = False
         self.response_id: str | None = None
         self._ollama_response_ids = OllamaResponseIdNormalizer()
         self.received_model_id: str | None = None
@@ -2709,12 +2710,22 @@ class CustomStreamWrapper:
         if self.sent_last_chunk is True and not self.send_stream_usage:
             self._set_final_chunk_usage(chunk)
 
+    def defer_response_cost_to_stream_end(self) -> None:
+        self._response_cost_pending = True
+
     def _record_final_response_cost(
         self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
     ) -> None:
-        if self._hidden_params.get("response_cost") is None:
-            self._hidden_params["response_cost"] = (get_hidden_params(complete_streaming_response) or {}).get(
-                "response_cost"
+        if not self._response_cost_pending:
+            return
+        self._response_cost_pending = False
+        built_cost: Final = (get_hidden_params(complete_streaming_response) or {}).get("response_cost")
+        if built_cost is not None:
+            self._hidden_params["response_cost"] = built_cost
+            return
+        with self.logging_obj.pricing_left_unrecorded():
+            self._hidden_params["response_cost"] = self.logging_obj.response_cost_calculator(
+                result=complete_streaming_response
             )
 
     def __next__(self) -> "ModelResponseStream":
