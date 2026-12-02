@@ -531,10 +531,14 @@ def model_excludes_effort(
     )
 
 
-def _cost_map_model(model: str, deployment_model_info: object) -> str:
+def deployment_base_model(deployment_model_info: object) -> str | None:
     own_info: Final = as_str_mapping(deployment_model_info)
     base_model: Final = own_info.get("base_model") if own_info is not None else None
-    return base_model if isinstance(base_model, str) and base_model else model
+    return base_model if isinstance(base_model, str) and base_model else None
+
+
+def _cost_map_model(model: str, deployment_model_info: object) -> str:
+    return deployment_base_model(deployment_model_info) or model
 
 
 def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> bool:

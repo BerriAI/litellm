@@ -1030,7 +1030,7 @@ def test_a_custom_named_deployment_gets_a_bare_effort_when_its_base_model_reason
     effort_for_the_base_model: Final = sent_effort("azure/o4-mini", {})
 
     assert effort_for_the_base_model is not None
-    assert sent_effort("azure/my-o4-deployment", base_model_kwargs) == effort_for_the_base_model
+    assert sent_effort("azure/my-deployment", base_model_kwargs) == effort_for_the_base_model
 
 
 @pytest.mark.parametrize(

@@ -21,6 +21,7 @@ from litellm.llms.anthropic.pass_through.utils import (
     REASONING_EFFORT_OFF,
     RESPONSES_API_PROVIDERS,
     ClientEffort,
+    deployment_base_model,
     is_between_tool_calls,
     is_reasoning_auto_summary_enabled,
     json_copy_or_original,
@@ -1100,7 +1101,9 @@ class LiteLLMAnthropicMessagesAdapter:
         return "prompt_cache_key" in (supported_params or ())
 
     @staticmethod
-    def _target_declares_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
+    def _target_declares_reasoning_effort(
+        model: str, custom_llm_provider: str | None, *, base_model: str | None = None
+    ) -> bool:
         """Whether the target declares ``reasoning_effort`` among its supported params.
 
         A Claude-family target is recognized by name, which says nothing about the carrier the
@@ -1120,7 +1123,7 @@ class LiteLLMAnthropicMessagesAdapter:
         if not model or not custom_llm_provider:
             return False
         supported_params: Final = litellm.get_supported_openai_params(
-            model=model, custom_llm_provider=custom_llm_provider
+            model=model, custom_llm_provider=custom_llm_provider, base_model=base_model
         )
         return "reasoning_effort" in (supported_params or ())
 
@@ -1445,7 +1448,9 @@ class LiteLLMAnthropicMessagesAdapter:
             )
             if translate_bare_output_effort
             and self._target_declares_reasoning_effort(
-                local_model_name(model, custom_llm_provider), custom_llm_provider
+                local_model_name(model, custom_llm_provider),
+                custom_llm_provider,
+                base_model=deployment_base_model(base_model_info),
             )
             else None
         )
