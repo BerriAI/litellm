@@ -25,7 +25,7 @@ use litellm_domain::mcp::session::RouteScope;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::McpServerRow;
 use litellm_ports::mcp::{
-    CallContext, CallerScope, McpCatalogRepo, ResolvedCredential, UpstreamConnector,
+    CallContext, CallerScope, McpCatalogRepo, ResolvedCredential, UpstreamClient, UpstreamConnector,
 };
 use litellm_ports::mcp_catalog::ToolPolicy;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
@@ -290,6 +290,51 @@ where
         row: &McpServerRow,
     ) -> Result<ServerAccess, AccessIssue> {
         self.credentials.resolve(principal, row).await
+    }
+
+    /// A connection to one server for a caller that reaches it (subscriptions and log levels): the
+    /// server must be live in the caller's own scope or global, the credential is the one a listing
+    /// would use, and the connection is the pool's, so nothing is opened for a server the caller
+    /// cannot reach.
+    pub async fn upstream_client(
+        &self,
+        principal: &McpPrincipal,
+        server: McpServerId,
+    ) -> Option<Arc<dyn UpstreamClient>> {
+        if !principal.access.servers.contains(&server) {
+            return None;
+        }
+        let snapshot = self.snapshot.load();
+        let own = snapshot
+            .orgs
+            .get(&principal.principal.org)
+            .map(|org| org.mcp.servers.as_slice())
+            .unwrap_or_default();
+        let row = snapshot
+            .global
+            .mcp
+            .servers
+            .iter()
+            .chain(own)
+            .find(|row| row.id == server)?;
+        let access = self.credentials.resolve(principal, row).await.ok()?;
+        let cancel = CancellationToken::new();
+        let ctx = CallContext {
+            request_id: self.ids.ulid().to_string(),
+            principal_ref: None,
+            deadline: row.timeout,
+            cancel,
+            caller: principal.caller_scope(),
+            server_requests: None,
+        };
+        tokio::time::timeout(
+            row.timeout,
+            self.connector
+                .connect(&row.def, &access.credential, None, &ctx),
+        )
+        .await
+        .ok()?
+        .ok()
     }
 
     pub fn hooks(&self) -> &H {

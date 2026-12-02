@@ -109,6 +109,30 @@ pub struct IdentifiedSession {
     pub summary: SessionSummary,
 }
 
+/// The resources a downstream session subscribed to, kept with the session record so that the
+/// instance that takes over its stream can listen again. A session that is gone has none: `add`
+/// is `Fenced` for it and `list` is empty.
+pub trait McpSubscriptions: Send + Sync {
+    fn add(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    fn remove(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    fn list(
+        &self,
+        sid: &SessionId,
+    ) -> impl Future<Output = Result<Vec<(McpServerId, String)>, McpStoreError>> + Send;
+}
+
 /// Session records in Redis. Atomicity exists only inside one session (`claim_stream`, `create`,
 /// `lease_in_flight`, `terminate`); the owner and organization indexes are advisory, so
 /// `enforce_cap` is best effort and may be overshot by concurrent `initialize` calls.
@@ -424,6 +448,20 @@ pub enum UpstreamNotice {
     ResourceUpdated,
 }
 
+/// A server as an upstream connection knows it: its owner and name, which identify it in the
+/// configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamServerRef {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+}
+
+/// Where the notifications of pooled upstream connections go. A call's own connection answers to
+/// its handler instead.
+pub trait UpstreamNoticeSink: Send + Sync {
+    fn notice(&self, server: &UpstreamServerRef, kind: UpstreamNotice, params: Value);
+}
+
 /// The answers to the requests an upstream makes during one call. Parameters and results are the
 /// MCP JSON as it came, so the gateway never reshapes what it does not decide.
 pub trait ServerRequestHandler: Send + Sync + fmt::Debug {
@@ -668,6 +706,19 @@ pub trait UpstreamClient: Send + Sync {
 
     /// Tells the upstream to stop the request with this id.
     fn cancel<'a>(&'a self, request_id: &'a str) -> BoxFuture<'a, Result<(), UpstreamError>>;
+
+    /// `logging/setLevel` at the upstream. A transport without logging refuses it.
+    fn set_level<'a>(
+        &'a self,
+        _level: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), UpstreamError>> {
+        Box::pin(async {
+            Err(UpstreamError::Protocol(
+                "logging is not supported".to_owned(),
+            ))
+        })
+    }
 }
 
 /// Proof of holding a [`TokenLock`]; only the holder can release it.
