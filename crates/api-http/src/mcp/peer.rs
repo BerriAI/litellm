@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_app::mcp::features::{
-    ClientCaps, DownstreamPeer, ELICITATION_METHOD, MESSAGE_NOTIFICATION, PeerError,
-    RESOURCE_UPDATED, ROOTS_METHOD, SAMPLING_METHOD,
+    ClientCaps, DownstreamPeer, ELICITATION_METHOD, MESSAGE_NOTIFICATION, PROGRESS_NOTIFICATION,
+    PeerError, RESOURCE_UPDATED, ROOTS_METHOD, SAMPLING_METHOD,
 };
 use rmcp::model::{
     CreateMessageRequestParams, ElicitRequestParams, LoggingMessageNotificationParam,
@@ -22,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 
 pub const TOOLS_LIST_CHANGED: &str = "notifications/tools/list_changed";
 pub const RESOURCES_LIST_CHANGED: &str = "notifications/resources/list_changed";
-pub const PROGRESS: &str = "notifications/progress";
 
 #[derive(Clone)]
 pub struct RmcpPeer {
@@ -115,7 +114,7 @@ impl RmcpPeer {
                 let params: ResourceUpdatedNotificationParam = typed(params, "update")?;
                 self.peer.notify_resource_updated(params).await
             }
-            PROGRESS => {
+            PROGRESS_NOTIFICATION => {
                 let params: ProgressNotificationParam = typed(params, "progress")?;
                 self.peer.notify_progress(params).await
             }

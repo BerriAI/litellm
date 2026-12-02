@@ -631,11 +631,26 @@ impl UpstreamClient for Pooled {
         resume: Option<&'a ToolResume>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
+        self.call_tool_with_meta(name, arguments, resume, None, cancel)
+    }
+
+    fn call_tool_with_meta<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
+        meta: Option<Value>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         Box::pin(async move {
-            let request = params(with_resume(
+            let mut body = with_resume(
                 json!({ "name": name, "arguments": arguments_object(arguments)? }),
                 resume,
-            ))?;
+            );
+            if let (Some(meta), Value::Object(map)) = (meta, &mut body) {
+                map.insert("_meta".to_owned(), meta);
+            }
+            let request = params(body)?;
             let result = self
                 .run(cancel, self.service.peer().call_tool(request))
                 .await?;

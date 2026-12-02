@@ -84,9 +84,12 @@ impl CallSource {
 }
 
 /// The `_meta` of a downstream request that the pipeline acts on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RequestMeta {
     pub trace: Option<TraceRef>,
+    /// The `progressToken` the downstream client sent. Upstream progress is forwarded under it
+    /// for a server that has a connection of its own for the call.
+    pub progress_token: Option<Value>,
     /// The caller asked for diagnostics (`x-litellm-mcp-debug`) and holds `admin:read`; the
     /// transport decides that, the pipeline only honours it.
     pub debug: bool,
@@ -459,7 +462,7 @@ impl DebugTrace {
         row: &McpServerRow,
         access: &super::catalog::ServerAccess,
     ) -> DebugTrace {
-        let enabled = req.meta.is_some_and(|meta| meta.debug);
+        let enabled = req.meta.as_ref().is_some_and(|meta| meta.debug);
         let mut secrets = Vec::new();
         if enabled {
             for (_, value) in access.credential.headers.iter() {
@@ -624,7 +627,7 @@ where
             source = req.source.name(),
             traceparent = tracing::field::Empty,
         );
-        if let Some(trace) = req.meta.and_then(|meta| meta.trace) {
+        if let Some(trace) = req.meta.as_ref().and_then(|meta| meta.trace) {
             span.record("traceparent", traceparent_of(&trace).as_str());
         }
         self.call_in_scope(p, scope, req, cancel)
@@ -879,6 +882,7 @@ where
         p: &McpPrincipal,
         target: &Target,
         cancel: &CancellationToken,
+        progress: Option<Arc<super::features::ProgressMap>>,
     ) -> Option<litellm_ports::mcp::ServerRequests> {
         let row = &target.resolved.row;
         let features = &row.features;
@@ -892,6 +896,7 @@ where
             parent: target.key.request_id,
             cancel: cancel.clone(),
             deadline: std::time::Instant::now() + row.timeout,
+            progress,
         });
         Some(litellm_ports::mcp::ServerRequests {
             ledger_request: target.key.request_id,
@@ -998,7 +1003,26 @@ where
             caller: p.caller_scope(),
             server_requests: None,
         };
-        ctx.server_requests = self.server_requests(p, target, &upstream_cancel);
+        let progress = req
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.progress_token.clone())
+            .map(|token| {
+                let map = Arc::new(super::features::ProgressMap::default());
+                let issued = map.issue(token);
+                (map, issued)
+            });
+        ctx.server_requests = self.server_requests(
+            p,
+            target,
+            &upstream_cancel,
+            progress.as_ref().map(|(map, _)| Arc::clone(map)),
+        );
+        // The token goes upstream only on a connection of the call's own: a pooled connection
+        // cannot tell whose progress a notification is.
+        let upstream_meta = progress
+            .filter(|_| ctx.server_requests.is_some())
+            .map(|(_, issued)| json!({ "progressToken": issued }));
         let mut connected = self
             .connect(row, &access, &ctx, deadline, &cancel, trace)
             .await;
@@ -1051,10 +1075,11 @@ where
             arguments: &arguments,
         };
         let race = async {
-            let upstream = client.call_tool(
+            let upstream = client.call_tool_with_meta(
                 original,
                 Some(Value::Object(arguments.clone())),
                 req.resume.as_ref(),
+                upstream_meta,
                 &upstream_cancel,
             );
             let during = async {
@@ -1244,7 +1269,7 @@ where
             outcome_label(fate, error),
         );
         let meta = EventMeta {
-            trace: req.meta.and_then(|meta| meta.trace),
+            trace: req.meta.as_ref().and_then(|meta| meta.trace),
             error,
             ..EventMeta::default()
         };
