@@ -7,7 +7,7 @@ from typing import Final, Generic, NoReturn, TypeAlias, TypeVar
 from typing_extensions import assert_never
 
 from litellm.exceptions import APIError
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 from litellm.rust_bridge.bindings import NativeBinding
 from litellm.rust_bridge.catalog import RouteContext, Rules, decision
 from litellm.rust_bridge.configuration import Decision
@@ -156,9 +156,9 @@ def attempt(
         return RustUnavailable()
     try:
         value: Final = native_call()
-    except _native.RustBridgeDeclined as error:
+    except _rust.RustBridgeDeclined as error:
         return RustDeclined(reason=_decline_reason(error))
-    except _native.RustUpstreamError as error:
+    except _rust.RustUpstreamError as error:
         _raise_upstream(error, context)
     return RustHandled(adapt(value))
 
@@ -173,9 +173,9 @@ async def aattempt(
         return RustUnavailable()
     try:
         value: Final = await native_call()
-    except _native.RustBridgeDeclined as error:
+    except _rust.RustBridgeDeclined as error:
         return RustDeclined(reason=_decline_reason(error))
-    except _native.RustUpstreamError as error:
+    except _rust.RustUpstreamError as error:
         _raise_upstream(error, context)
     return RustHandled(adapt(value))
 

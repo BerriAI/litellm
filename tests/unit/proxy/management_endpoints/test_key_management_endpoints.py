@@ -115,7 +115,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
 from litellm.proxy.proxy_server import app, budget_windows_absent_cache_key
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.cache_invalidation import PythonCaches
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 
 @pytest.mark.parametrize("value", ("false", 0, 1, [], {}))
@@ -168,6 +168,7 @@ from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     BulkUpdateKeyResponse,
     CustomKeyPolicyRequest,
 )
+from litellm.types.proxy.management_endpoints.ui_sso import LiteLLM_UpperboundKeyGenerateParams
 from litellm.types.utils import CredentialItem
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
@@ -4824,6 +4825,116 @@ def test_check_team_key_model_specific_limits_team_model_tpm_overallocation():
     )
 
 
+def _io_team_table(limit: str, tpm_limit: int | None = None) -> LiteLLM_TeamTableCachedObj:
+    return LiteLLM_TeamTableCachedObj(
+        team_id="io-team",
+        tpm_limit=tpm_limit,
+        max_budget=100.0,
+        spend=0.0,
+        models=[],
+        blocked=False,
+        members_with_roles=[],
+        metadata={limit: {"gpt-4": 1000}},
+    )
+
+
+def _io_team_key(limit: str, value: object) -> LiteLLM_VerificationToken:
+    return LiteLLM_VerificationToken(token="io-existing", team_id="io-team", metadata={limit: {"gpt-4": value}})
+
+
+@pytest.mark.parametrize(("limit", "label"), [("model_itpm_limit", "ITPM"), ("model_otpm_limit", "OTPM")])
+def test_a_key_io_limit_over_the_team_io_limit_left_unallocated_is_refused(limit: str, label: str):
+    with pytest.raises(HTTPException) as refused:
+        check_team_key_model_specific_limits(
+            keys=[_io_team_key(limit, 700)],
+            team_table=_io_team_table(limit),
+            data=GenerateKeyRequest(metadata={limit: {"gpt-4": 400}}),
+        )
+
+    assert refused.value.status_code == 400
+    assert f"Allocated {label} limit=700 + Key {label} limit=400 is greater than team {label} limit=1000" in str(
+        refused.value.detail
+    )
+
+
+@pytest.mark.parametrize(("limit", "label"), [("model_itpm_limit", "ITPM"), ("model_otpm_limit", "OTPM")])
+def test_a_key_io_limit_within_the_team_io_limit_but_over_the_team_tpm_limit_is_refused(limit: str, label: str):
+    with pytest.raises(HTTPException) as refused:
+        check_team_key_model_specific_limits(
+            keys=[_io_team_key(limit, 700)],
+            team_table=_io_team_table(limit, tpm_limit=800),
+            data=GenerateKeyRequest(metadata={limit: {"gpt-4": 200}}),
+        )
+
+    assert refused.value.status_code == 400
+    assert f"Allocated {label} limit=700 + Key {label} limit=200 is greater than team TPM limit=800" in str(
+        refused.value.detail
+    )
+
+
+@pytest.mark.parametrize(("limit", "label"), [("model_itpm_limit", "ITPM"), ("model_otpm_limit", "OTPM")])
+def test_a_key_io_limit_within_the_team_tpm_limit_but_over_the_team_io_limit_is_refused(limit: str, label: str):
+    with pytest.raises(HTTPException) as refused:
+        check_team_key_model_specific_limits(
+            keys=[_io_team_key(limit, 700)],
+            team_table=_io_team_table(limit, tpm_limit=100000),
+            data=GenerateKeyRequest(metadata={limit: {"gpt-4": 400}}),
+        )
+
+    assert f"is greater than team {label} limit=1000" in str(refused.value.detail)
+
+
+def test_the_team_keys_io_allocations_are_summed_per_model():
+    keys: Final = [
+        LiteLLM_VerificationToken(token="a", metadata={"model_otpm_limit": {"gpt-4": 300, "claude": 900}}),
+        LiteLLM_VerificationToken(token="b", metadata={"model_otpm_limit": {"claude": 50, "gpt-4": 400}}),
+    ]
+    with pytest.raises(HTTPException) as refused:
+        check_team_key_model_specific_limits(
+            keys=keys,
+            team_table=_io_team_table("model_otpm_limit"),
+            data=GenerateKeyRequest(metadata={"model_otpm_limit": {"gpt-4": 400}}),
+        )
+
+    assert "Allocated OTPM limit=700 + Key OTPM limit=400 is greater than team OTPM limit=1000" in str(
+        refused.value.detail
+    )
+
+
+@pytest.mark.parametrize("limit", ["model_itpm_limit", "model_otpm_limit"])
+def test_a_key_io_limit_the_team_can_fit_is_accepted(limit: str):  # test-quality-ok: accepting means not raising
+    check_team_key_model_specific_limits(
+        keys=[_io_team_key(limit, 700), _io_team_key(limit, "not a number")],
+        team_table=_io_team_table(limit, tpm_limit=1000),
+        data=GenerateKeyRequest(metadata={limit: {"gpt-4": 300}}),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit_type", "refused"), [("guaranteed_throughput", True), (None, False)], ids=["guaranteed", "default"]
+)
+async def test_only_a_guaranteed_throughput_key_has_its_io_limits_checked_against_the_team(
+    limit_type: Literal["guaranteed_throughput"] | None, refused: bool
+):
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
+        return_value=[_io_team_key("model_otpm_limit", 700)]
+    )
+    check: Final = _check_team_key_limits(
+        team_table=_io_team_table("model_otpm_limit"),
+        data=GenerateKeyRequest(tpm_limit_type=limit_type, metadata={"model_otpm_limit": {"gpt-4": 400}}),
+        prisma_client=prisma_client,
+    )
+
+    if refused:
+        with pytest.raises(HTTPException) as exc:
+            await check
+        assert "greater than team OTPM limit=1000" in str(exc.value.detail)
+    else:
+        await check
+
+
 @pytest.mark.asyncio
 async def test_generate_key_with_object_permission():
     """
@@ -8005,6 +8116,24 @@ async def test_bulk_update_keys_explicit_null_still_clears_the_field(monkeypatch
 
     assert written["max_budget"] is None
     assert not {"team_id", "budget_id"} & written.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["max_budget", "budget_duration"])
+async def test_bulk_update_keys_explicit_null_cannot_remove_a_capped_limit(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "upperbound_key_generate_params",
+        LiteLLM_UpperboundKeyGenerateParams(max_budget=500.0, budget_duration="60d", tpm_limit=1000),
+    )
+    response, prisma = await _run_bulk_update_on_one_key(monkeypatch, {field: None})
+
+    assert response.successful_updates == []
+    assert [update.key for update in response.failed_updates] == [_BULK_UPDATE_TOKEN]
+    assert f"{field} cannot be removed" in response.failed_updates[0].failed_reason
+    prisma.update_data.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -13804,6 +13933,65 @@ def test_enforce_upperbound_allows_within_limit_on_update(monkeypatch):
     assert data.tpm_limit == 500
     assert data.rpm_limit == 50
     assert data.max_budget == 5.0
+
+
+_CAPS_ON_EVERY_FIELD: Final = LiteLLM_UpperboundKeyGenerateParams(
+    duration="2h",
+    max_budget=100.0,
+    max_parallel_requests=10,
+    tpm_limit=1000,
+    rpm_limit=100,
+    budget_duration="60d",
+)
+_KEY_STORING_EVERY_LIMIT: Final = LiteLLM_VerificationToken(
+    token="hashed-limited",
+    expires=datetime(2099, 1, 1, tzinfo=timezone.utc),
+    max_budget=10.0,
+    max_parallel_requests=5,
+    tpm_limit=100,
+    rpm_limit=10,
+    budget_duration="30d",
+)
+_CAPPED_KEY_FIELDS: Final = (
+    "duration",
+    "max_budget",
+    "max_parallel_requests",
+    "tpm_limit",
+    "rpm_limit",
+    "budget_duration",
+)
+
+
+@pytest.mark.parametrize("field", _CAPPED_KEY_FIELDS)
+def test_enforce_upperbound_rejects_null_removing_a_stored_capped_limit(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    monkeypatch.setattr(litellm, "upperbound_key_generate_params", _CAPS_ON_EVERY_FIELD)
+
+    with pytest.raises(HTTPException) as exc_info:
+        _enforce_upperbound_key_params(
+            UpdateKeyRequest(key="sk-test", **{field: None}),
+            fill_defaults=False,
+            existing_key_row=_KEY_STORING_EVERY_LIMIT,
+        )
+
+    cap: Final = getattr(_CAPS_ON_EVERY_FIELD, field)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == {"error": f"{field} cannot be removed, max limit set in config - max_value={cap}"}
+
+
+@pytest.mark.parametrize("field", _CAPPED_KEY_FIELDS)
+def test_enforce_upperbound_allows_null_on_a_field_with_no_cap(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "upperbound_key_generate_params",
+        _CAPS_ON_EVERY_FIELD.model_copy(update={field: None}),
+    )
+    data: Final = UpdateKeyRequest(key="sk-test", **{field: None})
+
+    _enforce_upperbound_key_params(data, fill_defaults=False, existing_key_row=_KEY_STORING_EVERY_LIMIT)
+
+    assert getattr(data, field) is None
 
 
 def test_enforce_upperbound_duration_over_limit(monkeypatch):
@@ -24316,7 +24504,7 @@ async def test_invalidate_cached_object_permissions_broadcasts_to_other_workers(
         invalidate_cached_object_permissions,
     )
 
-    user_api_key_cache, _ = shared_cache(FakeAuthCache(fail=NativeRedisStoreError("transport", "redis down")))
+    user_api_key_cache, _ = shared_cache(FakeAuthCache(fail=RedisStoreError("transport", "redis down")))
 
     with patch(
         "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",

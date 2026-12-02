@@ -123,7 +123,7 @@ mod serde_impls {
         }
     }
 
-    fn checked<'de, D: Deserializer<'de>, T>(
+    fn deserialize_checked<'de, D: Deserializer<'de>, T>(
         deserializer: D,
         expected: Number,
         new: fn(f64) -> Option<T>,
@@ -135,13 +135,13 @@ mod serde_impls {
 
     impl<'de> Deserialize<'de> for UnitPrice {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            checked(deserializer, Number("a non-negative USD amount"), Self::new)
+            deserialize_checked(deserializer, Number("a non-negative USD amount"), Self::new)
         }
     }
 
     impl<'de> Deserialize<'de> for Multiplier {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            checked(
+            deserialize_checked(
                 deserializer,
                 Number("a multiplier of at least 1"),
                 Self::new,

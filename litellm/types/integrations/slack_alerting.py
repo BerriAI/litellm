@@ -308,6 +308,7 @@ class Litellm_EntityType(enum.Enum):
     END_USER = "end_user"
     TEAM = "team"
     TEAM_MEMBER = "team_member"
+    TEAM_MEMBER_AI_TOOL = "team_member_ai_tool"
     ORGANIZATION = "organization"
     ORGANIZATION_MEMBER = "organization_member"
     PROJECT = "project"

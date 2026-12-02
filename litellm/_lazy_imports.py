@@ -130,7 +130,11 @@ _LITELLM_FACTORIES: Final[Mapping[str, Callable[[], object]]] = MappingProxyType
         "logging_callback_manager": _instance_of("LoggingCallbackManager"),
         "provider_list": _provider_list,
         "proxy": _submodule("litellm.proxy"),
+        "fine_tuning": _submodule("litellm.fine_tuning"),
         "guardrails": _submodule("litellm.guardrails"),
+        "anthropic": _submodule("litellm.anthropic_interface"),
+        "anthropic_interface": _submodule("litellm.anthropic_interface"),
+        "messages": _submodule("litellm.messages"),
         "harness": _submodule("litellm.harness"),
         "_service_logger": _submodule("litellm._service_logger"),
     }
