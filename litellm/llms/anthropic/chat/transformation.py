@@ -3703,6 +3703,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         return None
 
+    def response_body_overrides(self, body: Mapping[str, object]) -> Mapping[str, object] | None:
+        return None
+
     def transform_response(
         self,
         model: str,
@@ -3747,8 +3750,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         response_format_schema: Final = (
             JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None
         )
+        body: Final = response_body(completion_response)
+        overrides: Final = self.response_body_overrides(body)
         model_response = self.transform_parsed_response(
-            completion_response=response_body(completion_response),
+            completion_response={**body, **overrides} if overrides else body,
             raw_response=raw_response,
             model_response=model_response,
             json_mode=json_mode,
