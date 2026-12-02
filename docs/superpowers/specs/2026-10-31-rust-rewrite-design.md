@@ -5493,6 +5493,7 @@ pipeline 执行器：
 - 公开发现：组织级开关 `public_skills_index`，默认关闭。
   - **[设计方决定]** 只公开 `visibility=public` 的 skill，且只公开全局 skill，或开启该开关的组织的 skill。路径改为 `/.well-known/skills/index.json?org=<slug>`，无参数时只列全局 skill。
   - archive 只能经该索引下载，响应设 `Cache-Control: max-age=3600`。
+  - 匿名公开的 skill 路由（index 与 archive）按来源 IP 限流，与匿名透传端点共用 `passthrough.anonymous_per_minute`，不另设配置键。
 
 ---
 
