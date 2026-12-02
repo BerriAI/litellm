@@ -1180,6 +1180,11 @@ async fn the_scope_read_never_consults_credentials() {
                     team: p.team,
                     project: p.project,
                     key: Some(unknown),
+                    key_limits: Some(litellm_ports::billing::KeyLimits {
+                        lineage_root: unknown,
+                        policy: None,
+                        version: 0,
+                    }),
                     user: None,
                     end_user: None,
                 };
@@ -1203,6 +1208,43 @@ async fn the_scope_read_never_consults_credentials() {
             key,
             Some(litellm_infra_postgres::ids::to_uuid(unknown.ulid())),
             "billed to the recorded key lineage root without looking the key up"
+        );
+        b.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_key_over_its_hard_budget_gets_no_check_while_its_org_and_team_are_under_budget() {
+    bounded(async {
+        // The only budget in the setup is the key's. It is below the cost of any check, and the
+        // organization and the team have none, so they cannot be what refuses the check.
+        let b = billed_with(
+            "gr_logging_only_key_budget",
+            "0.0000000001",
+            PRICED_ROW,
+            |rig, _| ledger(rig),
+        )
+        .await;
+        let request = main_operation(&b).await;
+        let mut usage = b.usage(44);
+        usage.request_id = request;
+        b.handle(44, usage).await;
+        let written = b.writer.written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].status, GuardrailStatus::NotRun);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 0, "the check did not run");
+        assert_eq!(
+            b.operations().await,
+            1,
+            "only the main operation is in the ledger"
+        );
+        let alerts = b.alerts.taken();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].alert_type,
+            litellm_domain::alerting::AlertType::BudgetAlerts
         );
         b.rig.close().await;
     })

@@ -21,7 +21,7 @@ use litellm_domain::ids::{
     ModelGroupId, OperationId, OrgId, ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::account::AccountKey;
-use litellm_domain::limits::{Budget, LimitScope};
+use litellm_domain::limits::{Budget, LimitPolicy, LimitScope};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
@@ -1017,10 +1017,22 @@ pub trait PricingRepo: Send + Sync {
     ) -> impl Future<Output = Result<(), PricingError>> + Send;
 }
 
+/// The limits of the key a request was billed to: the policy and version of its lineage root, which
+/// hold the key's budgets and rate limits (a template's policy when the root has none of its own).
+/// No secret and no key hash is part of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyLimits {
+    pub lineage_root: ApiKeyId,
+    pub policy: Option<LimitPolicy>,
+    pub version: u64,
+}
+
 /// Who a request was billed to, as its main operation recorded it in the ledger. `key` is the
-/// key lineage root the operation was attributed to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// key the operation was attributed to, and `key_limits` the limits of its lineage root; a request
+/// attributed to a key has both or is not a scope at all.
+#[derive(Debug, Clone, PartialEq)]
 pub struct BillingScope {
+    pub key_limits: Option<KeyLimits>,
     pub org: OrgId,
     pub team: TeamId,
     pub project: Option<ProjectId>,
