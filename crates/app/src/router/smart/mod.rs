@@ -1,6 +1,9 @@
 //! Smart routing in the application layer (design §8.24).
 
+pub mod adaptive;
 pub mod admin;
+pub mod insight;
+pub mod rollup;
 pub mod embeddings_job;
 pub mod semantic;
 

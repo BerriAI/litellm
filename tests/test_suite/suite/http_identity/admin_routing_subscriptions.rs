@@ -6,21 +6,25 @@ use std::sync::Arc;
 use axum::Router;
 use http::{Method, StatusCode};
 use litellm_api_http::admin::extract::AdminAuthority;
-use litellm_api_http::admin::{agent_identity, router_profiles, subscription_accounts};
+use litellm_api_http::admin::{agent_identity, router_insight, router_profiles, subscription_accounts};
 use litellm_api_http::session::PublicEdge;
 use litellm_app::UlidGen;
 use litellm_app::agents::identity::{AgentIdentityAdmin, TrustedProviders};
 use litellm_app::identity::directory::LoadedProvider;
 use litellm_app::license::{Gate, GateCounters};
 use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
+use litellm_app::router::smart::adaptive::AdaptiveAccumulator;
 use litellm_app::router::smart::admin::RouterProfileAdmin;
+use litellm_app::router::smart::insight::RouterProfileInsight;
 use litellm_domain::authz::Role;
 use litellm_domain::identity::mapping::RoleSync;
 use litellm_domain::identity::provider::{
     JwtClaimMap, JwtConfig, ProviderConfig, ProviderKind, ProviderMode, Unregistered,
 };
 use litellm_domain::ids::{OrgId, RouterProfileId, UserId};
+use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
+use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
@@ -59,7 +63,15 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
         PgAgentIdentityRepo::admin(&base.pools),
         UlidGen,
     ));
+    let insight = Arc::new(RouterProfileInsight::new(
+        PgRouterProfileAdminRepo::new(&base.pools),
+        PgAdaptiveStore::new(&base.pools),
+        PgSmartInsightRepo::new(&base.pools),
+        Arc::new(AdaptiveAccumulator::default()),
+        base.license.clone(),
+    ));
     router_profiles::router(auth.clone(), profiles, edge.clone())
+        .merge(router_insight::router(auth.clone(), insight, edge.clone()))
         .merge(subscription_accounts::router(
             auth.clone(),
             accounts,
@@ -1569,4 +1581,217 @@ async fn a_microsoft_login_registers_the_person_and_the_first_account_keeps_the_
             .await
             .unwrap()
     );
+}
+
+async fn stored_profile(rig: &AdminRig, owner: Option<OrgId>, name: &str, kind: &str) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO router_profiles (id, owner_org, name, kind, config) VALUES ($1, $2, $3, $4, $5)",
+        to_uuid(id),
+        owner.map(|o| to_uuid(o.ulid())),
+        name,
+        kind,
+        json!({"available_models": ["fast"]}),
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// `GET /adaptive_router/state` at `GET /admin/v1/router-profiles/{id}/adaptive-state` and the
+/// list: the cells of a profile the caller may read, counters only; a profile of another
+/// organization, a gateway-wide one for an organization administrator and a profile of another
+/// kind are one 404.
+#[tokio::test]
+async fn adaptive_state_shows_cells_only_of_readable_adaptive_profiles() {
+    let rig = AdminRig::new("rp_adaptive_state").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let other = second_org(&rig).await;
+    let mine = stored_profile(&rig, Some(org), "mine", "adaptive").await;
+    let theirs = stored_profile(&rig, Some(other), "theirs", "adaptive").await;
+    let global = stored_profile(&rig, None, "global", "adaptive").await;
+    let quality = stored_profile(&rig, Some(org), "quality", "quality").await;
+    let fast = group(&rig, Some(org), "fast").await;
+    sqlx::query!(
+        "INSERT INTO adaptive_router_cells
+           (router_profile_id, request_type, model_group_id, alpha_delta, beta_delta, total_samples)
+         VALUES ($1, 'writing', $2, 3, 1.5, 4)",
+        to_uuid(mine),
+        to_uuid(fast),
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+
+    let (status, state, _) = get(&rig, &oa, &format!("{PROFILES}/{mine}/adaptive-state")).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(state["cells"][0]["request_type"], "writing");
+    assert_eq!(state["cells"][0]["model"], "fast");
+    assert_eq!(state["cells"][0]["total_samples"], 4);
+    assert_eq!(state["sessions"], json!([]));
+    assert!(state["instance"]["pending_updates"].is_number());
+    assert!(!state.to_string().contains("content"), "counters only: {state}");
+
+    for hidden in [theirs, global, quality] {
+        let (status, _, _) = get(&rig, &oa, &format!("{PROFILES}/{hidden}/adaptive-state")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
+    }
+    let (status, list, _) = get(&rig, &oa, &format!("{PROFILES}/adaptive-state")).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let ids: Vec<&str> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["profile_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [mine.to_string()], "only the visible adaptive profile");
+    let (_, all, _) = get(&rig, &admin, &format!("{PROFILES}/adaptive-state")).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 3, "{all}");
+    let anonymous = super::Req::new(Method::GET, &format!("{PROFILES}/adaptive-state"))
+        .send(&rig.app)
+        .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// `POST /auto_router/availability` [ENT] at `POST /admin/v1/router-profiles/availability`,
+/// unlicensed: each gated capability has one allowance and the check needs a writer of profiles
+/// at the owner.
+#[tokio::test]
+async fn availability_lists_the_gated_capabilities_and_needs_a_writer() {
+    let rig = AdminRig::new("rp_availability").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let other = second_org(&rig).await;
+    let uri = format!("{PROFILES}/availability");
+    let (status, reply) = post_plain(&rig, &admin, &uri, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let allowances = reply["allowances"].as_array().unwrap();
+    let keys: Vec<&str> = allowances.iter().map(|a| a["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["heuristic_v2", "capability", "llm_v2", "customization"]);
+    assert!(allowances.iter().all(|a| a["limit"] == 1), "unlicensed: one each");
+    assert!(allowances.iter().all(|a| a["used_by_this_router"] == false));
+    assert_eq!(reply["error"], Value::Null);
+
+    let (status, _) = post_plain(&rig, &oa, &uri, &json!({"org_id": other.to_string()})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) =
+        post_plain(&rig, &oa, &uri, &json!({"org_id": rig.base.org.to_string()})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_plain(&rig, &oa, &uri, &json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a gateway-wide check is the platform's");
+    let anonymous = super::Req::new(Method::POST, &uri)
+        .json(&json!({}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// `GET /auto_router/session` at `GET /admin/v1/router-profiles/session`: a caller with no
+/// flushed turn of the session gets 404, and the `session_id` is required.
+#[tokio::test]
+async fn session_summary_is_not_found_without_a_flushed_turn_and_needs_an_id() {
+    let rig = AdminRig::new("rp_session").await;
+    let (admin, _) = platform(&rig).await;
+    let (status, _, _) = get(&rig, &admin, &format!("{PROFILES}/session?session_id=s1")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = get(&rig, &admin, &format!("{PROFILES}/session")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let anonymous = super::Req::new(Method::GET, &format!("{PROFILES}/session?session_id=s1"))
+        .send(&rig.app)
+        .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// `GET /auto_router/benchmarks` at `GET /admin/v1/router-profiles/{id}/benchmarks`: the days of
+/// the window sum per router group of the profile, a key filter narrows them, a reversed window is
+/// 400, and a profile the caller cannot read is 404.
+#[tokio::test]
+async fn benchmarks_sum_the_days_of_the_window_per_router_group() {
+    let rig = AdminRig::new("rp_benchmarks").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let other = second_org(&rig).await;
+    let mine = stored_profile(&rig, Some(org), "mine", "complexity").await;
+    let theirs = stored_profile(&rig, Some(other), "theirs", "complexity").await;
+    let router = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO model_groups (id, owner_org, name, kind, router_profile_id)
+         VALUES ($1, $2, 'auto', 'smart_router', $3)",
+        to_uuid(router),
+        to_uuid(org.ulid()),
+        to_uuid(mine),
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    let (key_a, key_b) = (Ulid::new(), Ulid::new());
+    for (day, key, turns, cost) in [
+        ("2026-11-01", key_a, 2, "0.5"),
+        ("2026-11-02", key_a, 3, "1.5"),
+        ("2026-11-02", key_b, 4, "2"),
+        ("2026-10-01", key_a, 9, "9"),
+    ] {
+        sqlx::query!(
+            "INSERT INTO smart_router_daily_rollups
+               (day, principal_id, router_group_id, org_id, router_type, turns, cost,
+                total_tokens, token_recorded_turns)
+             VALUES ($1::text::date, $2, $3, $4, 'complexity', $5, $6::text::numeric, ($5 * 10)::bigint, $5)",
+            day,
+            to_uuid(key),
+            to_uuid(router),
+            to_uuid(org.ulid()),
+            turns,
+            cost,
+        )
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
+    }
+
+    let window = "start_date=2026-11-01&end_date=2026-11-30";
+    let (status, all, _) =
+        get(&rig, &oa, &format!("{PROFILES}/{mine}/benchmarks?{window}")).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["routers"].as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(all["routers"][0]["router"], "auto");
+    assert_eq!(all["routers"][0]["turns"], 9, "October is outside the window");
+    assert_eq!(all["routers"][0]["total_tokens"], 90);
+
+    let (_, one, _) = get(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/{mine}/benchmarks?{window}&api_key_id={key_a}"),
+    )
+    .await;
+    assert_eq!(one["routers"][0]["turns"], 5, "{one}");
+
+    let (status, _, _) = get(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/{mine}/benchmarks?start_date=2026-11-05&end_date=2026-11-01"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = get(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/{mine}/benchmarks?start_date=nope"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) =
+        get(&rig, &oa, &format!("{PROFILES}/{theirs}/benchmarks?{window}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another organization's profile");
+    let (status, empty, _) =
+        get(&rig, &admin, &format!("{PROFILES}/{theirs}/benchmarks?{window}")).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["routers"], json!([]));
+    let anonymous = super::Req::new(Method::GET, &format!("{PROFILES}/{mine}/benchmarks"))
+        .send(&rig.app)
+        .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }

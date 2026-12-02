@@ -81,7 +81,9 @@ use litellm_app::responses::background::BackgroundRegistry;
 use litellm_app::responses::{ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
 use litellm_app::router::budget_window::BudgetWindows;
+use litellm_app::router::smart::adaptive::{AdaptiveAccumulator, AdaptiveFlusher, FLUSH_PERIOD};
 use litellm_app::router::queue::QueueRuntime;
+use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
 use litellm_infra_redis::{RedisBudgetWindow, RedisPriorityQueue};
 use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
@@ -902,6 +904,8 @@ async fn start(
         Arc::clone(&metrics),
         life.tasks(),
     );
+    let adaptive = Arc::new(AdaptiveAccumulator::default());
+    adaptive_flush_loop(&pools, Arc::clone(&adaptive), life.tasks());
     let team_sealer = Arc::new(TeamSealer::new(
         Arc::clone(&secrets.keyring),
         PgTeamDekRepo::new(&pools),
@@ -1216,6 +1220,7 @@ async fn start(
         provider_credentials: probe_credentials,
         team_sealer: Arc::clone(&agents_sealer),
         vector_store_resources,
+        adaptive,
         beta_headers: p9_wiring::BetaHeadersParts {
             source: boot.beta_headers_source.clone(),
             limits: BetaHeaderLimits {
@@ -2930,6 +2935,18 @@ fn model_info_loop(
         metrics,
     };
     set.spawn(refresh.run(MODEL_INFO_PERIOD, stop.clone()));
+}
+
+/// The loop that adds this instance's adaptive router updates to the persisted cells; every
+/// instance flushes its own, the add is commutative (design 8.24.4).
+fn adaptive_flush_loop(
+    pools: &PgPools,
+    accumulator: Arc<AdaptiveAccumulator>,
+    tasks: Tasks<'_>,
+) {
+    let Tasks { stop, set } = tasks;
+    let flusher = AdaptiveFlusher::new(accumulator, PgAdaptiveStore::new(pools));
+    set.spawn(flusher.run(FLUSH_PERIOD, stop.clone()));
 }
 
 /// Inputs of the per-instance loops.
