@@ -100,6 +100,18 @@ pub trait ServiceImpl: Send + Sync {
         request
     }
 
+    /// Whether the upstream route can be built for `model`; a model that cannot be carried in it
+    /// is refused before anything is sent.
+    fn serves_model(&self, _model: &str) -> bool {
+        true
+    }
+
+    /// The whole path on the deployment's host that serves `model`, when it is not below the
+    /// service's declared path (`base_path` is the path of the deployment's base URL).
+    fn absolute_path(&self, _base_path: &str, _model: &str) -> Option<String> {
+        None
+    }
+
     /// The model the request body names for the deployment's `model`.
     fn request_model(&self, model: &str) -> String {
         model.to_owned()
@@ -725,9 +737,21 @@ impl CompatAdapter {
                 } else {
                     JSON
                 };
+                let absolute = native.and_then(|native| {
+                    native.absolute_path(env.d.base_url.path(), &model_of(env.d))
+                });
+                let on_host = absolute.map(|path| {
+                    let mut url = env.d.base_url.clone();
+                    url.set_path(&path);
+                    url.set_query(None);
+                    url
+                });
                 let request = ResourceRequest {
                     method: Method::POST,
-                    path: ResourcePath::Under(&segments),
+                    path: match &on_host {
+                        Some(url) => ResourcePath::Vendor(url),
+                        None => ResourcePath::Under(&segments),
+                    },
                     query: &query,
                     accept,
                     streaming: false,
@@ -1242,7 +1266,10 @@ impl CompatAdapter {
             .services
             .get(&SpecService::Decisions)
             .is_none_or(|service| service.models.is_empty() || service.models.contains(model));
-        if served {
+        let carried = self
+            .native(SpecService::Decisions)?
+            .is_none_or(|native| native.serves_model(model));
+        if served && carried {
             return Ok(());
         }
         Err(refusal(UpstreamErrorClass::BadRequest))
@@ -1285,6 +1312,10 @@ impl DecisionsProvider for CompatAdapter {
             self.serves_decisions_model(&model)?;
             let wire_model = self.wire_model(SpecService::Decisions, &model)?;
             let body = request_body(Wire::SystemOne, &wire_model, &request)?;
+            let body = match self.native(SpecService::Decisions)? {
+                Some(native) => native.request(body)?,
+                None => body,
+            };
             let bytes = self
                 .unary(
                     &env,

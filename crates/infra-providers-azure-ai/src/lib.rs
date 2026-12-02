@@ -15,6 +15,7 @@ use http::HeaderName;
 use http::header::AUTHORIZATION;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::decisions::ir::IrResponse;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
 use litellm_infra_cloud_auth::CloudAuthError;
@@ -23,6 +24,7 @@ pub use litellm_infra_providers_core::adapter::BuildError;
 use litellm_infra_providers_core::adapter::{CompatAdapter, CompatDeps, build_builtin};
 use litellm_infra_providers_core::azure_hosts::{COGNITIVE_SERVICES_SCOPE, ad_host_allowed};
 use litellm_infra_providers_core::quirks::QuirkRegistry;
+use litellm_ports::decisions::{DecisionsCall, DecisionsCaps, DecisionsProvider};
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CostBoundProvider, CountTokensProvider,
     DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest, ImageStreamEvent,
@@ -49,6 +51,10 @@ const RESPONSES_VERSION_KEY: &str = "responses_api_version";
 const GPT_IMAGE_PREFIX: &str = "gpt-image";
 const COHERE_RERANK_PREFIX: &str = "cohere-rerank";
 const MISTRAL_OCR_PREFIX: &str = "mistral-document-ai";
+const MICROSOFT_DECISION_PREFIX: &str = "microsoft-decision";
+/// The routes a Foundry base URL may end in; decisions are called at the resource root.
+const DECISIONS_ROUTES: [&str; 4] = ["/openai/v1", "/openai", "/models", "/v1"];
+const PROJECT_ROUTE: &str = "/api/projects/";
 const VERSION_KEY: &str = "api_version";
 const API_VERSION_PARAM: &str = "api-version";
 const API_KEY_HEADER: &str = "api-key";
@@ -132,6 +138,8 @@ pub fn family_protocols(model: &str) -> ProtocolSet {
         ProtocolSet::EMPTY.with(Protocol::Rerank)
     } else if model.starts_with(MISTRAL_OCR_PREFIX) {
         ProtocolSet::EMPTY.with(Protocol::Ocr)
+    } else if model.starts_with(MICROSOFT_DECISION_PREFIX) {
+        ProtocolSet::EMPTY.with(Protocol::Decisions)
     } else if sold_by_azure(&model) {
         ProtocolSet::EMPTY.with(Protocol::Responses)
     } else {
@@ -263,6 +271,26 @@ pub fn resource_base(d: &DeploymentView<'_>) -> Url {
         .find_map(|route| path.strip_suffix(route))
         .unwrap_or(path)
         .to_owned();
+    url.set_path(&root);
+    url.set_query(None);
+    url
+}
+
+/// The base URL of decisions: the resource root, without a trailing `/api/projects/{project}` and
+/// without one of the Foundry routes `/openai/v1`, `/openai`, `/models` or `/v1` before it, and
+/// without a query; the spec adds `/providers/microsoft/v1/systemone`.
+pub fn decisions_base(d: &DeploymentView<'_>) -> Url {
+    let mut url = d.base_url.clone();
+    let path = url.path().trim_end_matches('/');
+    let route_free = DECISIONS_ROUTES
+        .iter()
+        .find_map(|route| path.strip_suffix(route))
+        .unwrap_or(path);
+    let root = match route_free.rsplit_once(PROJECT_ROUTE) {
+        Some((resource, project)) if !project.is_empty() && !project.contains('/') => resource,
+        _ => route_free,
+    }
+    .to_owned();
     url.set_path(&root);
     url.set_query(None);
     url
@@ -423,6 +451,7 @@ impl AzureAiAdapter {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
                 ocr: Some(Arc::clone(&adapter) as Arc<dyn OcrProvider>),
+                decisions: Some(Arc::clone(&adapter) as Arc<dyn DecisionsProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -666,4 +695,19 @@ impl OcrProvider for AzureAiAdapter {
 
 pub fn all(deps: &CompatDeps) -> Result<Vec<ProviderPorts>, BuildError> {
     Ok(vec![AzureAiAdapter::new(deps)?.ports()])
+}
+
+impl DecisionsProvider for AzureAiAdapter {
+    fn caps(&self, d: &DeploymentView<'_>) -> DecisionsCaps {
+        self.services.caps(d)
+    }
+
+    fn decide<'a>(&'a self, call: Call<'a, DecisionsCall>) -> UnaryResult<'a, IrResponse> {
+        Box::pin(async move {
+            guard_family!(call, Protocol::Decisions);
+            let base = decisions_base(call.deployment);
+            let mapped = chat_credentials(&base, call.credentials);
+            retarget!(call, base, mapped, self.services, decide)
+        })
+    }
 }

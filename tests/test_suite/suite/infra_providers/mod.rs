@@ -8,6 +8,7 @@ mod compat_response;
 mod core;
 mod decisions_a;
 mod decisions_b;
+mod decisions_hosted_providers;
 mod google;
 mod media_gate;
 mod ollama;

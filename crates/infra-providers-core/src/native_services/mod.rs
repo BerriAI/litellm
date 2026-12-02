@@ -4,6 +4,7 @@
 mod azure_speech;
 mod black_forest_labs_images;
 mod cloudflare_run;
+mod databricks_decisions;
 mod dataforseo_search;
 mod deepgram_transcription;
 mod deepseek_search;
@@ -32,6 +33,8 @@ static CLOUDFLARE_DECISIONS: cloudflare_run::CloudflareRun =
     cloudflare_run::CloudflareRun(SpecService::Decisions);
 static CLOUDFLARE_EXTRACTION: cloudflare_run::CloudflareRun =
     cloudflare_run::CloudflareRun(SpecService::Extraction);
+static DATABRICKS_DECISIONS: databricks_decisions::DatabricksDecisions =
+    databricks_decisions::DatabricksDecisions;
 static BLACK_FOREST_LABS_IMAGES: black_forest_labs_images::BlackForestLabsImages =
     black_forest_labs_images::BlackForestLabsImages;
 static DATAFORSEO_SEARCH: dataforseo_search::DataforseoSearch = dataforseo_search::DataforseoSearch;
@@ -269,6 +272,7 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "black_forest_labs_images" => &BLACK_FOREST_LABS_IMAGES,
     "cloudflare_decisions" => &CLOUDFLARE_DECISIONS,
     "cloudflare_extraction" => &CLOUDFLARE_EXTRACTION,
+    "databricks_decisions" => &DATABRICKS_DECISIONS,
     "dataforseo_search" => &DATAFORSEO_SEARCH,
     "deepgram_transcription" => &DEEPGRAM_TRANSCRIPTION,
     "deepseek_search" => &DEEPSEEK_SEARCH,

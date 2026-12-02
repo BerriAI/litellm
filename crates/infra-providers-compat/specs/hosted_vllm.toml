@@ -19,6 +19,7 @@ embeddings = "/v1/embeddings"
 models = "/v1/models"
 audio_transcriptions = "/v1/audio/transcriptions"
 rerank = "/v1/rerank"
+decisions = "/v1/systemone"
 
 [auth]
 kind = "header"
@@ -88,3 +89,9 @@ tools = true
 
 [model_listing]
 kind = "openai_models"
+
+# Decisions (plan P9 Task 15b, design §8.23.3) on the SystemOne wire at POST {server root}/v1/systemone (a base ending in /v1 is read as the server root). Evidence: reference litellm/llms/hosted_vllm/decisions/transformation.py and litellm/llms/base_llm/decisions/transformation.py. The reference takes images and inlines remote ones, as the gateway does for every provider (the edge fetches them after authentication and sends them inline, so the server is never made to fetch a client URL); it declares no image limit.
+[services.decisions]
+units = "tokens"
+
+[services.decisions.images]
