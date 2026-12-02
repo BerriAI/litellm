@@ -251,14 +251,10 @@ ADMIN = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 )
 @pytest.mark.parametrize("scope", ["personal", None])
 def test_only_an_uncapped_proxy_admin_sets_or_clears_scope(caller: UserAPIKeyAuth, scope: str | None):
+    check_allowed_scope_change(ADMIN, True, scope, "owner", {})
     with pytest.raises(ProxyException) as denied:
         check_allowed_scope_change(caller, True, scope, "owner", {})
     assert denied.value.code == "403"
-
-
-@pytest.mark.parametrize("scope", ["personal", None])
-def test_uncapped_proxy_admin_sets_and_clears_scope_on_a_user_key(scope: str | None):
-    check_allowed_scope_change(ADMIN, True, scope, "owner", {})
 
 
 @pytest.mark.parametrize(
@@ -271,14 +267,10 @@ def test_scope_needs_a_user_owned_key(user_id: str | None, metadata: dict[str, o
     assert refused.value.code == "400"
 
 
-def test_update_that_orphans_an_already_scoped_key_is_refused_for_any_caller():
+def test_member_updating_a_personal_key_must_preserve_its_owner():
+    member = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
+    check_allowed_scope_change(member, False, None, None, {})
+    check_allowed_scope_change(member, False, "personal", "owner", {})
     with pytest.raises(ProxyException) as refused:
-        check_allowed_scope_change(
-            UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER), False, "personal", None, {}
-        )
+        check_allowed_scope_change(member, False, "personal", None, {})
     assert refused.value.code == "400"
-
-
-def test_update_that_leaves_scope_alone_needs_no_admin():
-    check_allowed_scope_change(UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER), False, "personal", "owner", {})
-    check_allowed_scope_change(UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER), False, None, None, {})
