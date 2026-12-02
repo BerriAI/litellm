@@ -7463,8 +7463,11 @@ class PotentialModelNamesAndCustomLLMProvider(TypedDict):
     custom_llm_provider: str
 
 
-def cost_map_provider_matches(model_info: Mapping[str, object], custom_llm_provider: str | None) -> bool:
-    return _check_provider_match(dict(model_info), custom_llm_provider)
+def cost_map_entry_foreign_provider(entry: Mapping[str, object], custom_llm_provider: str | None) -> str | None:
+    provider: Final = entry.get("litellm_provider")
+    if not isinstance(provider, str) or _check_provider_match(dict(entry), custom_llm_provider):
+        return None
+    return provider
 
 
 def _first_registered_match(

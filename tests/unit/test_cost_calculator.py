@@ -2362,7 +2362,7 @@ def test_deployment_prices_apply_when_its_declared_provider_differs_from_the_cal
         model="deepseek-v4-flash",
         custom_llm_provider="anthropic",
         custom_pricing=True,
-        router_model_id=router.model_list[0]["model_info"]["id"],
+        router_model_id=router.registry().all()[0]["model_info"]["id"],
     )
 
     assert cost == pytest.approx(1000 * input_cost_per_token + 200 * output_cost_per_token)
