@@ -78,6 +78,7 @@ from litellm.types.utils import (
     EmbeddingResponse,
     ImageResponse,
     LlmProviders,
+    ModelInfoBase,
     LLMResponseTypes,
     ModelResponse,
     ModelResponseStream,
@@ -328,19 +329,184 @@ def test_prompt_tokens_details_cache_write_creation_stay_in_sync_on_assignment()
     assert details.cache_write_tokens == details.cache_creation_tokens == 375
 
 
-def test_potential_model_names_keeps_provider_prefixed_candidate():
-    """A provider whose own model ids repeat the litellm provider name (Perplexity's
-    Agent API serves `perplexity/glm-5.2`, mapped as `perplexity/perplexity/glm-5.2`)
-    needs the un-stripped `<provider>/<model>` candidate. Every other candidate reads
-    the leading `perplexity/` as the litellm prefix and strips it away."""
-    already_prefixed = get_potential_model_names(model="perplexity/glm-5.2", custom_llm_provider="perplexity")
-    assert already_prefixed["provider_prefixed_model_name"] == "perplexity/perplexity/glm-5.2"
-    assert already_prefixed["split_model"] == "glm-5.2"
-    assert already_prefixed["combined_model_name"] == "perplexity/glm-5.2"
-    assert already_prefixed["combined_stripped_model_name"] == "perplexity/glm-5.2"
-
-    bare = get_potential_model_names(model="glm-5.2", custom_llm_provider="perplexity")
-    assert bare["provider_prefixed_model_name"] == bare["combined_model_name"] == "perplexity/glm-5.2"
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "expected"),
+    [
+        pytest.param(
+            "claude-opus-5-5",
+            "anthropic",
+            {
+                "split_model": "claude-opus-5-5",
+                "combined_model_name": "anthropic/claude-opus-5-5",
+                "region_free_combined_model_name": "anthropic/claude-opus-5-5",
+                "stripped_model_name": "claude-opus-5-5",
+                "combined_stripped_model_name": "anthropic/claude-opus-5-5",
+                "provider_prefixed_model_name": "anthropic/claude-opus-5-5",
+                "custom_llm_provider": "anthropic",
+            },
+            id="a_bare_model",
+        ),
+        pytest.param(
+            "perplexity/glm-5.2",
+            "perplexity",
+            {
+                "split_model": "glm-5.2",
+                "combined_model_name": "perplexity/glm-5.2",
+                "region_free_combined_model_name": "perplexity/glm-5.2",
+                "stripped_model_name": "glm-5.2",
+                "combined_stripped_model_name": "perplexity/glm-5.2",
+                "provider_prefixed_model_name": "perplexity/perplexity/glm-5.2",
+                "custom_llm_provider": "perplexity",
+            },
+            id="a_provider_that_repeats_its_own_prefix",
+        ),
+        pytest.param(
+            "openai/gpt-4o-2024-08-06",
+            "openai",
+            {
+                "split_model": "gpt-4o-2024-08-06",
+                "combined_model_name": "openai/gpt-4o-2024-08-06",
+                "region_free_combined_model_name": "openai/gpt-4o-2024-08-06",
+                "stripped_model_name": "gpt-4o",
+                "combined_stripped_model_name": "openai/gpt-4o",
+                "provider_prefixed_model_name": "openai/openai/gpt-4o-2024-08-06",
+                "custom_llm_provider": "openai",
+            },
+            id="a_dated_snapshot",
+        ),
+        pytest.param(
+            "ft:gpt-4o-2024-08-06:my-org::id",
+            "openai",
+            {
+                "split_model": "ft:gpt-4o-2024-08-06:my-org::id",
+                "combined_model_name": "openai/ft:gpt-4o-2024-08-06:my-org::id",
+                "region_free_combined_model_name": "openai/ft:gpt-4o-2024-08-06:my-org::id",
+                "stripped_model_name": "ft:gpt-4o-2024-08-06",
+                "combined_stripped_model_name": "openai/ft:gpt-4o-2024-08-06",
+                "provider_prefixed_model_name": "openai/ft:gpt-4o-2024-08-06:my-org::id",
+                "custom_llm_provider": "openai",
+            },
+            id="an_openai_fine_tune",
+        ),
+        pytest.param(
+            "gemini-1.5-pro-002",
+            "vertex_ai",
+            {
+                "split_model": "gemini-1.5-pro-002",
+                "combined_model_name": "vertex_ai/gemini-1.5-pro-002",
+                "region_free_combined_model_name": "vertex_ai/gemini-1.5-pro-002",
+                "stripped_model_name": "gemini-1.5-pro",
+                "combined_stripped_model_name": "vertex_ai/gemini-1.5-pro",
+                "provider_prefixed_model_name": "vertex_ai/gemini-1.5-pro-002",
+                "custom_llm_provider": "vertex_ai",
+            },
+            id="a_vertex_digit_suffix",
+        ),
+        pytest.param(
+            "invoke/us.anthropic.claude-opus-5-5",
+            "bedrock",
+            {
+                "split_model": "us.anthropic.claude-opus-5-5",
+                "combined_model_name": "bedrock/invoke/us.anthropic.claude-opus-5-5",
+                "region_free_combined_model_name": "bedrock/invoke/us.anthropic.claude-opus-5-5",
+                "stripped_model_name": "anthropic.claude-opus-5-5",
+                "combined_stripped_model_name": "bedrock/anthropic.claude-opus-5-5",
+                "provider_prefixed_model_name": "bedrock/invoke/us.anthropic.claude-opus-5-5",
+                "custom_llm_provider": "bedrock",
+            },
+            id="a_bedrock_routing_prefix",
+        ),
+        pytest.param(
+            "us-east-1/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-5-5",
+            "bedrock_converse",
+            {
+                "split_model": "us.anthropic.claude-opus-5-5",
+                "combined_model_name": "bedrock_converse/us-east-1/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-5-5",
+                "region_free_combined_model_name": "bedrock_converse/us-east-1/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-5-5",
+                "stripped_model_name": "anthropic.claude-opus-5-5",
+                "combined_stripped_model_name": "bedrock_converse/anthropic.claude-opus-5-5",
+                "provider_prefixed_model_name": "bedrock_converse/us-east-1/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-5-5",
+                "custom_llm_provider": "bedrock_converse",
+            },
+            id="a_bedrock_arn_under_a_region",
+        ),
+        pytest.param(
+            "us-gov-west-1/anthropic.claude-opus-5-5-2025-11-01",
+            "bedrock_mantle",
+            {
+                "split_model": "anthropic.claude-opus-5-5-2025-11-01",
+                "combined_model_name": "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5-2025-11-01",
+                "region_free_combined_model_name": "bedrock_mantle/anthropic.claude-opus-5-5-2025-11-01",
+                "stripped_model_name": "us-gov-west-1/anthropic.claude-opus-5-5",
+                "combined_stripped_model_name": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "provider_prefixed_model_name": "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5-2025-11-01",
+                "custom_llm_provider": "bedrock_mantle",
+            },
+            id="a_mantle_region",
+        ),
+        pytest.param(
+            "fireworks_ai/glm-9-fast",
+            "fireworks_ai",
+            {
+                "split_model": "glm-9-fast",
+                "combined_model_name": "fireworks_ai/glm-9-fast",
+                "region_free_combined_model_name": "fireworks_ai/glm-9-fast",
+                "stripped_model_name": "glm-9-fast",
+                "combined_stripped_model_name": "fireworks_ai/glm-9-fast",
+                "provider_prefixed_model_name": "fireworks_ai/accounts/fireworks/routers/glm-9-fast",
+                "custom_llm_provider": "fireworks_ai",
+            },
+            id="a_fireworks_router",
+        ),
+        pytest.param(
+            "openai/gpt-4o-2024-08-06",
+            None,
+            {
+                "split_model": "gpt-4o-2024-08-06",
+                "combined_model_name": "openai/gpt-4o-2024-08-06",
+                "region_free_combined_model_name": "openai/gpt-4o-2024-08-06",
+                "stripped_model_name": "openai/gpt-4o",
+                "combined_stripped_model_name": "openai/gpt-4o",
+                "provider_prefixed_model_name": "openai/gpt-4o-2024-08-06",
+                "custom_llm_provider": "openai",
+            },
+            id="an_inferred_provider",
+        ),
+        pytest.param(
+            "fireworks_ai/glm-9-fast",
+            None,
+            {
+                "split_model": "glm-9-fast",
+                "combined_model_name": "fireworks_ai/glm-9-fast",
+                "region_free_combined_model_name": "fireworks_ai/glm-9-fast",
+                "stripped_model_name": "fireworks_ai/glm-9-fast",
+                "combined_stripped_model_name": "fireworks_ai/glm-9-fast",
+                "provider_prefixed_model_name": "fireworks_ai/accounts/fireworks/routers/glm-9-fast",
+                "custom_llm_provider": "fireworks_ai",
+            },
+            id="an_inferred_fireworks_router",
+        ),
+        pytest.param(
+            "no-such-provider-model",
+            None,
+            {
+                "split_model": "no-such-provider-model",
+                "combined_model_name": "no-such-provider-model",
+                "region_free_combined_model_name": "no-such-provider-model",
+                "stripped_model_name": "no-such-provider-model",
+                "combined_stripped_model_name": "no-such-provider-model",
+                "provider_prefixed_model_name": "no-such-provider-model",
+                "custom_llm_provider": None,
+            },
+            id="a_provider_inference_that_raises",
+        ),
+    ],
+)
+def test_potential_model_names_match_the_python_implementation_they_replace(
+    model: str, custom_llm_provider: str | None, expected: dict[str, str | None]
+) -> None:
+    """Each expected dict is what the Python `get_potential_model_names` returned before it read Rust's spellings."""
+    assert dict(get_potential_model_names(model, custom_llm_provider)) == expected
 
 
 @pytest.mark.parametrize("capability", [True, False, None])
@@ -393,10 +559,70 @@ def test_get_model_info_prefers_exact_dated_key_over_stripped(
 
 
 def test_get_model_info_internal_failure_is_not_reported_as_unmapped() -> None:
-    with patch("litellm.utils.get_potential_model_names", side_effect=RuntimeError("malformed metadata")):
+    with patch("litellm.utils.model_info_lookup_name", side_effect=RuntimeError("malformed metadata")):
         with pytest.raises(Exception, match="This model isn't mapped yet") as exc_info:
             litellm.utils.get_model_info_helper(model="gpt-4o", custom_llm_provider="openai")
     assert not isinstance(exc_info.value, litellm.ModelNotMappedError)
+
+
+@pytest.mark.parametrize(
+    ("row", "preserve_unset_costs", "expected"),
+    [
+        ({"input_cost_per_token": 1e-6}, True, (1e-6, None)),
+        ({"input_cost_per_token": 1e-6}, False, (1e-6, 0)),
+        ({"output_cost_per_token": None}, True, (None, None)),
+    ],
+)
+def test_model_info_reads_a_token_price_its_row_leaves_unset_as_none_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+    row: dict[str, object],
+    preserve_unset_costs: bool,
+    expected: tuple[float | None, float | None],
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, "tts-unset-prices-9", {"litellm_provider": "openai", "mode": "audio_speech", **row}
+    )
+    info: Final = litellm.utils.get_model_info_helper(
+        model="tts-unset-prices-9", custom_llm_provider="openai", preserve_unset_costs=preserve_unset_costs
+    )
+    assert (info["input_cost_per_token"], info["output_cost_per_token"]) == expected
+
+
+_MODEL_INFO_BASE_FIELDS_NEVER_BUILT: Final = frozenset(
+    {
+        "supports_part_media_resolution",
+        "supports_media_in_tool_response",
+        "supports_sampling_params",
+        "supports_output_config",
+        "cache_creation_input_token_cost_above_100k_tokens",
+        "cache_creation_input_token_cost_above_1hr_above_100k_tokens",
+        "cache_read_input_token_cost_above_100k_tokens",
+        "cache_read_input_token_cost_above_100k_tokens_batches",
+        "cache_creation_input_token_cost_above_100k_tokens_batches",
+        "input_cost_per_token_above_100k_tokens",
+        "input_cost_per_character_above_128k_tokens",
+        "input_cost_per_token_above_100k_tokens_batches",
+        "output_cost_per_token_above_100k_tokens_batches",
+        "output_cost_per_token_above_100k_tokens",
+        "output_cost_per_audio_per_second",
+        "output_cost_per_image_512",
+        "output_cost_per_image_1024",
+        "output_cost_per_image_1536",
+        "use_openai_responses_path",
+    }
+)
+
+
+def test_get_model_info_builds_the_model_info_base_fields_rust_lists(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A field added to ``ModelInfoBase`` reaches ``get_model_info`` only once Rust's build lists it, so this fails
+    until it does. The fields in ``_MODEL_INFO_BASE_FIELDS_NEVER_BUILT`` were never copied by Python's build either."""
+    monkeypatch.setitem(litellm.model_cost, "drift-check-9", {"litellm_provider": "openai", "mode": "embedding"})
+
+    info: Final = litellm.utils.get_model_info_helper(
+        model="drift-check-9", custom_llm_provider="openai", catalog_only=True
+    )
+
+    assert set(info) == set(ModelInfoBase.__annotations__) - _MODEL_INFO_BASE_FIELDS_NEVER_BUILT
 
 
 def test_check_provider_match_azure_ai_allows_openai_and_azure():
@@ -6382,7 +6608,9 @@ class _RomeReaskingDeploymentV2(CustomLoggerV2):
     @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response})
     async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | None:
         rome: Final = await _ReaskingDeploymentHook().async_post_call_success_deployment_hook(
-            {}, getattr(view, "response"), None  # noqa: B009  # the view's declared field
+            {},
+            getattr(view, "response"),
+            None,  # noqa: B009  # the view's declared field
         )
         return None if rome is None else Patch().set(Field.response, rome)
 
@@ -10707,7 +10935,9 @@ def test_validate_environment_takes_any_together_ai_key_name_for_bare_and_prefix
 def test_validate_environment_keeps_the_wandb_key_check_for_bare_ids_wandb_shares_with_together_ai(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    shared_bare_ids: Final = tuple(sorted(model for model in litellm.wandb_models if not _resolves_to_a_provider(model)))
+    shared_bare_ids: Final = tuple(
+        sorted(model for model in litellm.wandb_models if not _resolves_to_a_provider(model))
+    )
     monkeypatch.setattr(
         litellm,
         "together_ai_models",
@@ -11994,7 +12224,8 @@ def test_check_valid_key_never_counts_a_global_fallback_answer_as_a_valid_key(
 
     with respx.mock(assert_all_called=False) as upstream:
         _ = upstream.post("https://api.openai.com/v1/chat/completions").respond(
-            401, json={"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}}
+            401,
+            json={"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}},
         )
         fallback_route: Final = upstream.post("https://api.anthropic.com/v1/messages").respond(
             200,

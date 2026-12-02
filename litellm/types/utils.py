@@ -325,6 +325,16 @@ class OffPeakPricing(TypedDict, total=False):
     cache_creation_input_token_cost: ReadOnly[float]
 
 
+class PotentialModelNamesAndCustomLLMProvider(TypedDict):
+    split_model: ReadOnly[str]
+    combined_model_name: ReadOnly[str]
+    region_free_combined_model_name: ReadOnly[str]
+    stripped_model_name: ReadOnly[str]
+    combined_stripped_model_name: ReadOnly[str]
+    provider_prefixed_model_name: ReadOnly[str]
+    custom_llm_provider: ReadOnly[str]
+
+
 class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     key: Required[str]  # the key in litellm.model_cost which is returned
 

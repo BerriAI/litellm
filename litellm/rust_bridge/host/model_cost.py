@@ -55,6 +55,30 @@ def known_names() -> tuple[frozenset[str], frozenset[str]]:
     return frozenset(LlmProvidersSet), frozenset({**litellm.azure_llms, **litellm.azure_embedding_models})
 
 
+def capability_fields(name: str) -> Mapping[str, object] | None:
+    """The ``model_info`` of every capability rule matching ``name``, later rules winning."""
+    return fallback_generalizations.match_capability_generalizations(name)
+
+
+def filling_fields(key: str, provider: str) -> Mapping[str, object] | None:
+    """The capability rules flagged to fill ``provider``'s rows that match ``key``."""
+    return fallback_generalizations.match_fill_missing_generalizations(key, provider)
+
+
+def inferred_provider(model: str) -> tuple[str, str] | None:
+    """The split model and provider ``get_llm_provider`` reads ``model`` as, ``None`` when it raises."""
+    from litellm.utils import inferred_lookup_provider
+
+    return inferred_lookup_provider(model)
+
+
+def renamed_model(model: str, provider: str | None) -> str:
+    """The name ``get_model_info`` reads ``model`` as before it looks it up through ``provider``."""
+    from litellm.utils import model_info_lookup_name
+
+    return model_info_lookup_name(model, provider)
+
+
 def resolve(
     rows: Mapping[str, Mapping[str, object]] | None,
     key: str,

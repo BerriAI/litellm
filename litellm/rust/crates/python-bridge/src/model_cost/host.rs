@@ -1,6 +1,6 @@
 //! Calls into `litellm.rust_bridge.host.model_cost`
 
-use litellm_model_catalog::KnownNames;
+use litellm_model_catalog::{InferredProvider, KnownNames};
 use pyo3::call::PyCallArgs;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -117,6 +117,43 @@ pub(crate) fn known_names(py: Python<'_>) -> PyResult<KnownNames> {
         providers,
         renamed_models,
     })
+}
+
+/// `match_capability_generalizations(name)`
+pub(crate) fn capability_fields<'py>(
+    py: Python<'py>,
+    name: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let fields = call(py, "capability_fields", (name,))?;
+    Ok((!fields.is_none()).then_some(fields))
+}
+
+/// `match_fill_missing_generalizations(key, provider)`
+pub(crate) fn filling_fields<'py>(
+    py: Python<'py>,
+    key: &str,
+    provider: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let fields = call(py, "filling_fields", (key, provider))?;
+    Ok((!fields.is_none()).then_some(fields))
+}
+
+/// `get_llm_provider(model)` as the split model and provider, `None` when it raises
+pub(crate) fn inferred_provider(py: Python<'_>, model: &str) -> PyResult<Option<InferredProvider>> {
+    let inferred: Option<(String, String)> = call(py, "inferred_provider", (model,))?.extract()?;
+    Ok(inferred.map(|(split_model, provider)| InferredProvider {
+        split_model,
+        provider,
+    }))
+}
+
+/// The name `get_model_info` reads `model` as before it looks it up through `provider`
+pub(crate) fn renamed_model(
+    py: Python<'_>,
+    model: &str,
+    provider: Option<&str>,
+) -> PyResult<String> {
+    call(py, "renamed_model", (model, provider))?.extract()
 }
 
 pub(crate) fn find_published_table(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
