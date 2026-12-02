@@ -24,8 +24,8 @@ use litellm_ports::clock::Clock;
 use litellm_ports::mcp::{CredentialUser, CredentialUsers, TokenLock};
 pub use litellm_ports::mcp_server_ops::RelayFault;
 use litellm_ports::mcp_server_ops::{
-    DRAFT_TTL, DraftOAuthClient, DraftUpstream, FlowClient, FlowTarget, UpstreamClient,
-    UpstreamRegistration,
+    DRAFT_TTL, DraftClientSecret, DraftOAuthClient, DraftUpstream, FlowClient, FlowTarget,
+    UpstreamClient, UpstreamRegistration,
 };
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use litellm_ports::sessions::{FlowKind, FlowStore};
@@ -79,6 +79,21 @@ pub trait DraftSource: Send + Sync {
         client: Option<DraftOAuthClient>,
         token: Option<DraftOAuthToken>,
     ) -> impl Future<Output = Result<(), ServerAdminError>> + Send;
+
+    /// The definition of the saved server `id` when `actor` may register a client for it.
+    fn server_target(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<McpServerDef, ServerAdminError>> + Send;
+
+    /// Stores what a registration obtained as the client of the saved server `id`.
+    fn store_server_client(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        client: DraftOAuthClient,
+    ) -> impl Future<Output = Result<(), ServerAdminError>> + Send;
 }
 
 /// [`DraftSource`] over the server operations, which decide who may read a draft.
@@ -101,6 +116,23 @@ impl<S: ServerOpsFlows> DraftSource for OpsDrafts<S> {
         token: Option<DraftOAuthToken>,
     ) -> impl Future<Output = Result<(), ServerAdminError>> + Send {
         self.0.attach_draft_oauth(actor, id, client, token)
+    }
+
+    fn server_target(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+    ) -> impl Future<Output = Result<McpServerDef, ServerAdminError>> + Send {
+        self.0.oauth_client_target(actor, id)
+    }
+
+    fn store_server_client(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        client: DraftOAuthClient,
+    ) -> impl Future<Output = Result<(), ServerAdminError>> + Send {
+        self.0.register_oauth_client(actor, id, client)
     }
 }
 
@@ -125,6 +157,8 @@ pub enum DraftOAuthError {
     /// to mint one.
     #[error("no client is available for this draft")]
     NoClient,
+    #[error("the server already has an upstream OAuth client")]
+    AlreadyRegistered,
     #[error("another request is minting the client")]
     Busy,
     #[error(transparent)]
@@ -138,6 +172,7 @@ impl From<ServerAdminError> for DraftOAuthError {
         match error {
             ServerAdminError::NotFound => DraftOAuthError::NotFound,
             ServerAdminError::Forbidden => DraftOAuthError::Forbidden,
+            ServerAdminError::OauthClientExists => DraftOAuthError::AlreadyRegistered,
             _ => DraftOAuthError::Unavailable,
         }
     }
@@ -183,6 +218,15 @@ pub trait DraftOAuthFlows: Send + Sync + 'static {
         actor: &Actor,
         id: &str,
         def: &McpServerDef,
+        request: ClientRequest,
+    ) -> impl Future<Output = Result<RegisteredView, DraftOAuthError>> + Send;
+
+    /// Registers a client at the upstream of the saved server `id` and stores it as the server's
+    /// client, the way saving a draft stores the client of the draft.
+    fn register_saved(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
         request: ClientRequest,
     ) -> impl Future<Output = Result<RegisteredView, DraftOAuthError>> + Send;
 
@@ -463,6 +507,49 @@ where
         })
     }
 
+    /// Registers a client for `def` at its upstream authorization server and returns what was
+    /// registered, as stored with a draft or a saved server, with the redirect the upstream
+    /// recorded (the gateway's callback when it echoes none).
+    async fn register_upstream(
+        &self,
+        def: &McpServerDef,
+        request: ClientRequest,
+    ) -> Result<(UpstreamClient, DraftOAuthClient), DraftOAuthError> {
+        let registration = self.registration(def, request)?;
+        let client = self.upstream.register(def, &registration).await?;
+        let redirect_uris = if client.redirect_uris.is_empty() {
+            registration.redirect_uris
+        } else {
+            client.redirect_uris.clone()
+        };
+        let stored = DraftOAuthClient {
+            issuer: client.issuer.to_string(),
+            client_id: client.client_id.clone(),
+            redirect_uris,
+            expires_at: client.secret_expires_at,
+            token_endpoint_auth_method: client.token_endpoint_auth_method.clone(),
+            client_secret: client
+                .client_secret
+                .clone()
+                .map(|secret| DraftClientSecret {
+                    secret,
+                    token_endpoint: client.token_endpoint.clone(),
+                }),
+        };
+        Ok((client, stored))
+    }
+
+    /// The registered client as the creator sees it: never the secret.
+    fn registered_view(client: UpstreamClient, stored: DraftOAuthClient) -> RegisteredView {
+        RegisteredView {
+            issuer: stored.issuer,
+            client_id: stored.client_id,
+            redirect_uris: stored.redirect_uris,
+            token_endpoint_auth_method: client.token_endpoint_auth_method,
+            has_secret: client.client_secret.is_some(),
+        }
+    }
+
     async fn register_client(
         &self,
         actor: &Actor,
@@ -471,27 +558,11 @@ where
         request: ClientRequest,
     ) -> Result<RegisteredView, DraftOAuthError> {
         let (_, creator) = self.contents(actor, id, def).await?;
-        let registration = self.registration(def, request)?;
-        let client = self.upstream.register(def, &registration).await?;
+        let (client, stored) = self.register_upstream(def, request).await?;
         self.park_client(id, creator, &ParkedClient::of(&client))
             .await?;
-        let redirect_uris = if client.redirect_uris.is_empty() {
-            registration.redirect_uris
-        } else {
-            client.redirect_uris.clone()
-        };
         self.drafts
-            .attach(
-                actor,
-                id,
-                Some(DraftOAuthClient {
-                    issuer: client.issuer.to_string(),
-                    client_id: client.client_id.clone(),
-                    redirect_uris: redirect_uris.clone(),
-                    expires_at: client.secret_expires_at,
-                }),
-                None,
-            )
+            .attach(actor, id, Some(stored.clone()), None)
             .await?;
         tracing::info!(
             event = "mcp_draft_client_registered",
@@ -499,13 +570,30 @@ where
             user = %creator,
             has_secret = client.client_secret.is_some()
         );
-        Ok(RegisteredView {
-            issuer: client.issuer.to_string(),
-            client_id: client.client_id,
-            redirect_uris,
-            token_endpoint_auth_method: client.token_endpoint_auth_method,
-            has_secret: client.client_secret.is_some(),
-        })
+        Ok(Self::registered_view(client, stored))
+    }
+
+    /// Registers a client for a saved server and stores it the way saving a draft stores its
+    /// client. Only a caller who may write the server, and only while it has no client.
+    async fn register_saved_server(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        request: ClientRequest,
+    ) -> Result<RegisteredView, DraftOAuthError> {
+        let creator = acting_user(actor).ok_or(DraftOAuthError::Forbidden)?;
+        let def = self.drafts.server_target(actor, id).await?;
+        let (client, stored) = self.register_upstream(&def, request).await?;
+        self.drafts
+            .store_server_client(actor, id, stored.clone())
+            .await?;
+        tracing::info!(
+            event = "mcp_server_client_registered",
+            server = %id,
+            user = %creator,
+            has_secret = client.client_secret.is_some()
+        );
+        Ok(Self::registered_view(client, stored))
     }
 
     /// The ephemeral client of the draft: the one kept for reuse while it lasts, else one minted
@@ -817,6 +905,15 @@ where
         request: ClientRequest,
     ) -> impl Future<Output = Result<RegisteredView, DraftOAuthError>> + Send {
         self.register_client(actor, id, def, request)
+    }
+
+    fn register_saved(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+        request: ClientRequest,
+    ) -> impl Future<Output = Result<RegisteredView, DraftOAuthError>> + Send {
+        self.register_saved_server(actor, id, request)
     }
 
     fn authorize(

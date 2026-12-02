@@ -2517,7 +2517,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 | `GET /oauth/client-metadata.json` | 网关自身作为 OAuth client 的 CIMD 文档（向支持 CIMD 的上游注册时使用；要求 HTTPS 外部基址） | L3534 |
 | `GET /.well-known/litellm-cli-auth` | 原生 CLI 登录契约（§8.27.1，CLI 与 MCP 客户端共用本节授权服务器） | L2629 |
 | `POST /register`、`/{s}/register` | 下游动态注册（RFC 7591） | L3477 |
-| `GET /authorize`、`/{s}/authorize`、`/authorize/mcp-session` | 授权入口 | L2338-2366 |
+| `GET /authorize`、`/{s}/authorize`、`/authorize/mcp-session` | 授权入口。`/authorize/mcp-session` 是 `/authorize` 聚合授权的别名（旧 `authorize_mcp_session` 直接调用同一聚合授权函数，只是被某个元数据分支公告为 authorization_endpoint）：同一 handler、同样要求 S256 PKCE 与网关 UI 登录会话（未登录重定向到登录并带回本路径）、同样把连接流程绑定到会话用户，不另设契约 **[实现期回写 2026-12-02]** | L2338-2366 |
 | `GET /authorize/flow`、`POST /authorize/complete` | 连接页面（用户逐个 server 完成上游授权、选择 team）与签发授权码 | L2554、L2566 |
 | `GET /callback` | 上游授权回调 | L2678 |
 | `POST /oauth/device_authorization` | RFC 8628 device code（§8.27.1 CLI 的无浏览器登录） | 新增 |
@@ -2532,6 +2532,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - 聚合注册写 `oauth_clients`（`client_id`、`redirect_uris`（≤4 个，每个 ≤256 字符）、`client_name`、`software_id`、`created_at`、`last_used_at`），始终为公共 client。改为有状态是为了支持撤销、审计和按 client 统计，并让管理 UI 可以列出/删除；注册接口按 IP 限流，30 天未使用的记录由清理任务删除。也接受 CIMD（`client_id` 为 HTTPS URL，按需拉取并经 `UrlPolicy`，缓存 Redis 24 小时）。
 - redirect URI 规则（旧 `oauth_utils.py::validate_trusted_redirect_uri`、`validate_redirect_uri_shape`）：与网关同 origin、loopback（`127.0.0.1`/`[::1]`/`localhost`，任意端口）、配置的可信 https origin（host[:port] 或 `*.suffix`）、配置的原生回调（默认含 `cursor://anysphere.cursor-mcp/oauth/callback`）。拒绝 fragment、userinfo、反斜杠与缺失 host。回调时再次校验。BYOK 流只允许 loopback。
 - per-server relay（`discovery = per_server`）：注册请求转发上游（或使用已持久化的共享 client，存 `mcp_oauth_clients`，"首个注册者获胜"以 `INSERT … ON CONFLICT DO NOTHING` 实现）；`dcr = bridge` 的 relay 分支把客户端自己的注册与 redirect 原样中继；`dcr = ephemeral`（`TruePassthrough`/`OAuthDelegate` 无 bridge）临时生成上游 client，不落库，密封进 state 与授权码，旧系统的进程内缓存与 `asyncio.Lock` 改为 Redis（600s）与 Redis 单飞锁。
+  - **下游注册与机密上游 client [用户裁定 2026-12-02]**：`POST /{s}/register` 所在 server 的共享上游 client 为机密时，网关不与下游共享：失败关闭，返回 OAuth 错误 `invalid_client_metadata`（描述：网关不共享机密上游 client），不返回任何 client 或 secret；无法查询时同样拒绝。
 
 **聚合授权流程**（旧 `gateway_dcr_flow.py`）：
 
@@ -2552,11 +2553,14 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - `/callback` 把上游授权码与 user、server、nonce、scope、issuer 密封为网关授权码（Redis 单次使用记录，而非旧系统的自包含密文 `llm_bcode_`，便于强制单次使用）。
 - `/token` 用上游授权码换取上游 token，返回信封 access token：JWS（`iss = {public_base_url}#bridge`、`server_id`、`sub`/key id、`exp = min(上游 expires_in, 3600)`）内含以 AEAD 加密的上游 token（JWE 或 JWS 内嵌密文，加密密钥由 KEK 派生，purpose `mcp:bridge`）；refresh 信封（≤14 天）密封上游 refresh token。
 - 准入时打开信封、重新加载 key/user 并执行授权，把内层 token 作为该 server 的上游 `Authorization` 注入；双凭证模式（同时出示网关 key 与信封）要求二者 principal 一致，否则 403。刷新前重新验证 subject，上游 `invalid_grant` 返回 `invalid_grant`。
+- **bridge 信封的 team [用户裁定 2026-12-02]**：bridge 流程没有连接页面，授权请求可带 `team` 参数（必须是该用户所属 team，否则 403 `access_denied`），写入信封声明 `team_id` 并绑入 AEAD 的关联数据（改写或删除该声明得到有效签名的伪造信封也打不开），刷新信封续期时保持同一 team。准入时 `team_id` 作为所选 team，认证器照常重新核对用户仍是该 team 成员，已退出则 401；不带 `team_id` 的信封沿用"用户唯一 team 才可用、多 team 则必须同时出示网关凭证"的规则。
 - 信封密钥由 KEK 派生而非旧系统的 master key + scrypt，随 §8.13 KEK 轮换（旧 kid 在宽限期内可解）。
 
 **ID-JAG 与 IdP token exchange 授权**（网关作为资源授权服务器）：`POST /token` 接受 jwt-bearer（ID-JAG）：要求已配置 JWT 认证（§8.21）、请求方 app 在白名单内（Basic/`client_secret` 认证或公共）、assertion 经可信 issuer 验签，必需 `iss/sub/aud/exp/iat/jti/client_id`，`aud` 为网关基址或 `{base}/mcp`，拒绝带 `cnf` 的 assertion；`jti` 单次使用（Redis，保留到 `exp`；Redis 不可用时 fail closed）。scope `litellm:mcp`、`litellm:llm` 收窄签发凭证可用的路由。RFC 8693 token exchange：subject JWT 经 §8.21 的 JWT 认证验证后换取网关凭证，IdP/JWKS 不可用返回 `temporarily_unavailable`。两者都是 §8.17 的受控特性（旧系统要求 license）。
 
 **BYOK 页面流**：`GET /v1/mcp/oauth/authorize` 渲染输入页（console 提供的静态页面），`POST` 需要网关 UI 登录会话，把 `{api_key, server_id, code_challenge, redirect_uri, client_id, user_id}` 加密存 Redis（300s，替代旧进程内字典，修复跨实例失败），`/v1/mcp/oauth/token` 校验 S256 PKCE 后把 key 写入 `mcp_user_credentials`（kind `api_key`），返回 BYOK 会话 token（同"网关会话 token"格式，`scope = mcp:byok:{server}`，1 小时）。
+
+**连接页由控制台接管（引导配置 `[console] console_url`，P7 OD-1）[实现期回写 2026-12-02]**：配置后 `GET /authorize/flow` 以 302（`Cache-Control: no-store`）重定向到 `{console_url}/authorize/flow`；目标只由配置得出，请求里的任何参数（`next`、`redirect_uri` 等）都不参与，也不拼接查询串。`console_url` 必须是带主机的绝对 http(s) URL，不得含用户信息、查询串或片段，否则启动校验失败（`console.console_url`）；运行时若拿到不合规的值同样不保留，由内置页面应答，永不重定向。未配置时由内置的最小页面应答。
 
 **多实例**：旧系统中跨实例会失败或不一致的状态（BYOK 授权码字典、无 Redis 时的单次使用标记、进程内元数据缓存、临时 DCR client 缓存、client_credentials/OBO/ID-JAG token 缓存、SSO assertion 缓存、JWKS 缓存）全部改为 Redis（加密）或 PG；不存在只在进程内成立的 OAuth 状态。所有一次性记录用 `GETDEL`/Lua 原子消费。
 
@@ -2616,7 +2620,8 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - **server CRUD**：组织私有 server 由 `org_admin` 直接创建（`approval_status=active`），全局由 `platform_admin` 创建。写入时校验：名称/前缀字符集与冲突、URL 规范化与凭证 origin 绑定、`UrlPolicy`（组织私有 server 禁止内网地址；全局 server 可由 `platform_admin` 显式放行，与 §8.14 一致）、auth 变体与凭证类型匹配、`protocol_version` 与传输组合。
 - **import**：`POST /admin/v1/mcp-servers:import` 批量导入（JSON，结构同创建请求），整体在一个事务内，返回逐项结果；替代旧 `/server/import`。
 - **临时 server**（旧 `/server/oauth/session`）：用于 UI 在保存前完成 OAuth 授权测试。新系统存 Redis `lgw:mcp:draft:{id}`（TTL 5 分钟，加密），只对创建者可见，不进入任何主体的可见集合；保存时以 draft id 转为正式 server 并迁移已获得的 OAuth client/token。
-- **草稿的 OAuth 中继**（旧 `/server/oauth/{id}/{register,authorize}` 与回调，对临时 server 的用法；[设计方决定]）：`POST /admin/v1/mcp-server-drafts/{id}/oauth/register` 把 RFC 7591 注册转发给 server URL 经 RFC 9728 发现的授权服务器（`Purpose::Registration`，同一 `OAuthHttp` 的 `UrlPolicy`；redirect 恒为网关自己的 `/callback`，创建者写的 redirect 不出网关；`token_endpoint_auth_method` 只接受 `none`/`client_secret_basic`/`client_secret_post`，默认 `none`），结果（client_id、issuer、redirect）经 `attach_draft_oauth` 记入草稿，client secret 单独密封（`McpDraft` 子密钥，AAD 绑定草稿与创建者）停在 `FlowStore`，不进入草稿记录、不回显、不迁移。上游拒绝按旧 `classify_upstream_dcr_rejection` 归类：RFC 7591 `error` 码（`server_error`/`temporarily_unavailable`/`invalid_target` 除外）为 400 并只回显错误码、不回显上游文字，裸 401/403 为 403，其余与缺 `client_id` 为 502。`POST …/oauth/authorize` 返回上游授权 URL（S256，state 与 PKCE verifier 由 `AuthorizationCodeClient` 单次使用地存放），client 的选取顺序同旧系统：草稿已注册的 client，其次创建者给出的 `client_id`（公共 client），否则**临时 client**；`return_to` 必须是控制台的站内路径。上游回调到网关 `/callback`，`state` 属于某草稿时由草稿中继接手（先于聚合/bridge 流程判断，与浏览器是否持有连接流 cookie 无关），只有创建者本人可继续；换取的 token 经 `attach_draft_oauth` 记入草稿，浏览器带 `mcp_draft_oauth=connected|denied|failed` 回到 `return_to`。流程本身不写 server 行、client 行或凭证：草稿只经既有 `…/save`（需要 manage 能力、重新校验）才成为 server，并迁移 client 与 token（token 只迁移给组织草稿的创建者本人）。草稿流程使用的 client 只有这三种来源，没有任何平台凭证的回退，所以组织私有草稿从不以平台 client 身份出网；组织草稿的定义必须与草稿自身的 `owner_org` 一致。
+- **草稿的 OAuth 中继**（旧 `/server/oauth/{id}/{register,authorize}` 与回调，对临时 server 的用法；[设计方决定]）：`POST /admin/v1/mcp-server-drafts/{id}/oauth/register` 把 RFC 7591 注册转发给 server URL 经 RFC 9728 发现的授权服务器（`Purpose::Registration`，同一 `OAuthHttp` 的 `UrlPolicy`；redirect 恒为网关自己的 `/callback`，创建者写的 redirect 不出网关；`token_endpoint_auth_method` 只接受 `none`/`client_secret_basic`/`client_secret_post`，默认 `none`），结果（client_id、issuer、redirect）经 `attach_draft_oauth` 记入草稿，client secret 不回显：授权流程用的副本单独密封（`McpDraft` 子密钥，AAD 绑定草稿与创建者）停在 `FlowStore`；为保存时迁移，草稿记录（同一 `McpDraft` 子密钥与创建者 AAD 密封，与 token 同等待遇）另带一份 secret 与注册得到的 `token_endpoint`，读草稿时从不返回。上游拒绝按旧 `classify_upstream_dcr_rejection` 归类：RFC 7591 `error` 码（`server_error`/`temporarily_unavailable`/`invalid_target` 除外）为 400 并只回显错误码、不回显上游文字，裸 401/403 为 403，其余与缺 `client_id` 为 502。`POST …/oauth/authorize` 返回上游授权 URL（S256，state 与 PKCE verifier 由 `AuthorizationCodeClient` 单次使用地存放），client 的选取顺序同旧系统：草稿已注册的 client，其次创建者给出的 `client_id`（公共 client），否则**临时 client**；`return_to` 必须是控制台的站内路径。上游回调到网关 `/callback`，`state` 属于某草稿时由草稿中继接手（先于聚合/bridge 流程判断，与浏览器是否持有连接流 cookie 无关），只有创建者本人可继续；换取的 token 经 `attach_draft_oauth` 记入草稿，浏览器带 `mcp_draft_oauth=connected|denied|failed` 回到 `return_to`。流程本身不写 server 行、client 行或凭证：草稿只经既有 `…/save`（需要 manage 能力、重新校验）才成为 server，并迁移 client 与 token（token 只迁移给组织草稿的创建者本人）。机密 client 的 secret 在保存时封存为 server 所有者作用域（全局或该组织）的 `oauth_client_credentials` 凭证行（`mcp-oauth-client-{server_id}`，信封加密，活动 KEK 下），与 server 行、client 行（`mcp_oauth_clients.credential_id`）同一事务写入，并写 `credential.create` 审计；secret 此后只经凭证存储读取，不写日志、不返回、不进审计详情。以 `secret://` 开头的 secret 一律拒绝（否则会被当作引用解析，授权服务器可借此指名平台 secret），不能封存时保存失败为 422 `draft_client_unusable`，草稿保留以便重新注册。草稿流程使用的 client 只有这三种来源，没有任何平台凭证的回退，所以组织私有草稿从不以平台 client 身份出网；组织草稿的定义必须与草稿自身的 `owner_org` 一致。
+- **已保存 server 的上游 client 注册 [用户裁定 2026-12-02]**：`POST /admin/v1/mcp-servers/{id}/oauth-client/register` 复用草稿中继的同一实现（`DraftOAuth::register_upstream`），需要 server 所有者作用域的 `mcp_servers:write`（他组织管理员得 404，成员或平台 server 的组织管理员得 403），server 已有 client 时 409 `oauth_client_exists` 且不向上游发任何请求。结果与保存草稿时的迁移完全一致：机密 client 的 secret 封存为所有者作用域的 `oauth_client_credentials` 凭证行，client 行（含 `token_endpoint_auth_method`）、凭证行、`credential.create` 与 `mcp_server.oauth_client_register` 审计在同一事务；secret 不回显、不进日志与审计详情。`mcp_oauth_clients.token_endpoint_auth_method`（`none`/`client_secret_basic`/`client_secret_post`，非空）记录注册返回的方法，换取 token 时按该方法发送凭据（`client_secret_post` 进表单、`none` 不带 secret），方法与 secret 矛盾（`none` 配 secret，或 basic/post 无 secret）保存时拒绝、使用时失败关闭。
 - **临时 client**（旧 `mint_ephemeral_dcr_client`/`resolve_ephemeral_dcr_client`）：草稿无 client 且请求没有 `client_id` 时，在上游注册一个公共 client（`client_name = server 名`，redirect 为网关 `/callback`，`none`），不落库、不挂到草稿；密封后放 `FlowStore`（`McpCache`，TTL 600 秒，记录自带截止时间，存储多留或时钟偏差都不会交出过期 client），按草稿复用；并发 mint 由 Redis 单飞锁串行，等锁的请求在持锁者写入后直接复用，所以刷新页面或重试不会重复向上游注册。客户端随 state 一并密封，回调不依赖缓存，缓存过期只意味着下一次授权重新注册。上游没有注册端点且创建者未给 `client_id` 时为 422 `no_oauth_client`（旧 `missing_client_id`）。TruePassthrough 与 `OauthDelegate` 无 bridge 的草稿按 bridge 流程（无身份绑定与 token 规则）运行；`Oauth2AuthorizationCode` 草稿保留自身的 token 校验规则。
 - **测试**：`POST /admin/v1/mcp-servers:test-connection`、`:test-list-tools`（接受未保存的 server 定义或 draft id；OpenAPI 类型返回生成的工具预览），只允许有对应 manage 能力的角色；连接经 `UrlPolicy`，超时与页数上限同 §8.10.6，错误只返回脱敏分类。
 - **健康检查**：§8.16 新增任务"MCP 健康检查"（选主，周期可配，默认 5 分钟，并发批量 10），结果写 `mcp_server_health`；`GET /admin/v1/mcp-servers/{id}/health` 可触发单个即时检查（限流）。按用户凭证或引用用户变量的 server 不做无用户探测，状态为 `unknown`（旧 `_references_per_user_env_var` 规则）；`stdio` 只检查 runner 可用性与规格可拉取性，不为探测启动进程。
@@ -5068,7 +5073,7 @@ Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:e
 | new_virtual_key_created / virtual_key_updated / virtual_key_deleted | 事务型（管理写事务） | 管理函数调用后发送，消息包含操作者与**全部请求参数**（`P/management_helpers/utils.py:573-620`，SA:2058-2099） | key 签发、更新、删除事务写事件（与 §8.6 `KeyLifecycle` 同源） | 操作者（user、角色、key alias）、对象 id、**字段级差异，secret 与 hash 剔除**（**[设计方决定]** 旧系统把原始请求参数发给 Slack，属泄露风险） | 事件唯一 | High |
 | new_team_created / team_updated / team_deleted | 事务型 | 同上 | team 写事务 | 同上 | 同上 | High |
 | new_internal_user_created / internal_user_updated / internal_user_deleted | 事务型 | 同上 | user 写事务（含 SCIM、JIT 开户） | 同上（email 归入 identity 字段，可按渠道剔除） | 同上 | High |
-| mcp_tool_description_blocked | 事务型（目录快照事务） | tools/list 时扫描工具描述命中 guardrail，按 `(server, type)` 签名去重（`P/mcp_server/mcp_server_manager.py:5771-5824`），签名只在进程内 | MCP 目录刷新时在一个事务中写 `mcp_catalog_snapshots`（server、签名）与事件；签名持久化，跨实例与重启去重 | server、被拦截的工具名、命中类别 | `(server, type, signature)` 唯一 | Medium |
+| mcp_tool_description_blocked | 事务型（目录快照事务） | tools/list 时扫描工具描述命中 guardrail，按 `(server, type)` 签名去重（`P/mcp_server/mcp_server_manager.py:5771-5824`），签名只在进程内 | MCP 目录刷新时写一行 `kind = mcp` 的 outbox 事件，`dedup_key = {alert_type}:{server}:{signature}`；去重由 `event_outbox_dedup` 唯一索引、`event_dedup` 与 `alert_state (alert_type, dedup_key)` 持久化，跨实例与重启有效（**[设计方决定 2026-12-02]** 不另建 `mcp_catalog_snapshots`：它承载的签名与 pinned 清单已在 pin 行与 outbox 去重键里，单独建表无消费者，P7 计划 E-T1-3 与 P8 核对结论同此；实现 `app::mcp::discovery::{alert_drift, alert_blocked}`） | server、被拦截的工具名、命中类别 | `(server, type, signature)` 唯一 | Medium |
 | mcp_pinned_tools_changed | 事务型 | 固定（pinned）工具清单与上游不一致 | 同上 | server、新增/删除/描述变化的工具 | 同上 | Medium |
 
 另有非 27 种之列、但新系统必须新增的运维告警（经同一路由）：`integration_misconfigured`、`integration_stalled`（§8.19.3）、`guardrail_unavailable`（熔断打开）、`license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`（§8.17.12）、`scim_change_guard_tripped`（§8.21.7）、`request_log_write_failing`（§8.26.3）、`break_glass_used`（§8.1）、`job_failed`（§8.16）、`kek_rotation_blocked`（§8.13）、`uncertain_backlog`（§8.7）。它们进入 `AlertType` 枚举的 `ops_*` 组。
@@ -5114,7 +5119,7 @@ PG 不可用时无法写 outbox。实例内 `AlertSidecar` 维护有界队列（
 
 #### 8.22.6 管理 API 资源（集成、guardrail、策略、告警）
 
-集成、guardrail、策略与告警相关表（`event_outbox`、`event_log`、`event_log_watermark`、`event_payloads`、`integrations`、`integration_cursors`、`integration_dlq`、`integration_gaps`、`export_runs`、`guardrail_configs`、`guardrail_results`、`guardrail_rollups`、`content_filter_lists`、`policies`、`policy_attachments`、`alert_routes`、`alert_channels`、`alert_state`、`alert_silences`、`alert_deliveries`、`alert_detector_state`、`mcp_catalog_snapshots`、`email_event_settings`、`enqueued_token_reservations`）见 §9。
+集成、guardrail、策略与告警相关表（`event_outbox`、`event_log`、`event_log_watermark`、`event_payloads`、`integrations`、`integration_cursors`、`integration_dlq`、`integration_gaps`、`export_runs`、`guardrail_configs`、`guardrail_results`、`guardrail_rollups`、`content_filter_lists`、`policies`、`policy_attachments`、`alert_routes`、`alert_channels`、`alert_state`、`alert_silences`、`alert_deliveries`、`alert_detector_state`、`email_event_settings`、`enqueued_token_reservations`）见 §9。
 
 前缀 `/admin/v1`，约定同 §8.11（游标分页、`If-Match`、`Idempotency-Key`、RBAC）。"旧路径对应"一列只用于附录 A.2 的对等核对，新系统不提供旧路径。
 
@@ -7028,7 +7033,6 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `mcp_oauth_clients` | 上游 OAuth client（静态配置或 DCR 结果），加密 |
 | `mcp_user_credentials`、`mcp_user_variables`、`mcp_sso_assertions` | 按用户 BYOK key 与 OAuth token、按用户变量、token exchange 的 subject 来源，组织 DEK 加密 |
 | `oauth_clients`、`oauth_grants` | 网关授权服务器的下游 client 注册（DCR/CIMD，CLI 与 MCP 客户端共用）与授权记录（refresh token 摘要、family、client、subject、scopes、过期、撤销状态，§8.10.12、§8.27.1） |
-| `mcp_catalog_snapshots` | server 的工具清单 hash、pinned 签名、扫描签名（MCP 告警去重，§8.22.2） |
 | `sandbox.instances`、`sandbox.leases`（schema `sandbox`） | sandbox-runner 自有，独立 DB 角色，网关只有只读视图（§8.10.13） |
 
 **集成、guardrail 与告警（§8.19、§8.20、§8.22）**
@@ -8231,7 +8235,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | GET | `/authorize` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
 | POST | `/authorize/complete` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
 | GET | `/authorize/flow` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/authorize/mcp-session` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
+| GET | `/authorize/mcp-session` | `P/mcp_server/discoverable_endpoints.py` | 别名：与 `/authorize` 同一 handler（§8.10.12 授权入口行） | 实现中 |
 | GET | `/callback` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
 | GET | `/get/mcp_semantic_filter_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
 | GET | `/get/mcp_tool_search_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |

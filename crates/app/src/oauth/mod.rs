@@ -5,6 +5,7 @@
 //! PostgreSQL, where only hashes are stored. A secret never appears in a log, a span or a `Debug`
 //! rendering: tokens are `SecretValue`, records that hold one are sealed before they are parked.
 
+pub mod adapters;
 pub mod authorize;
 pub mod bridge;
 pub mod byok;
@@ -54,6 +55,10 @@ pub struct OAuthConfig {
     pub cimd_ttl: Duration,
     /// The poll interval a device authorization announces.
     pub device_interval: Duration,
+    /// The console that replaces the built-in connection page (plan OD-1): the one place
+    /// `/authorize/flow` may redirect to. Only a configured value ever is a target; nothing a
+    /// request carries is.
+    console_url: Option<Url>,
 }
 
 impl OAuthConfig {
@@ -66,7 +71,33 @@ impl OAuthConfig {
             manual_code_ttl: MANUAL_CODE_TTL,
             cimd_ttl: Duration::from_secs(24 * 3_600),
             device_interval: Duration::from_secs(5),
+            console_url: None,
         }
+    }
+
+    /// The configured console. A value that is not an absolute http(s) URL with a host, or that
+    /// carries a user, a query or a fragment, is not kept: the built-in page then serves, and
+    /// nothing redirects.
+    pub fn with_console(mut self, console: Option<Url>) -> OAuthConfig {
+        self.console_url = console.filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        self
+    }
+
+    /// Where the connection page of the console is, when a console is configured: its base with
+    /// the fixed path `authorize/flow`. Never built from a request.
+    pub fn console_flow_url(&self) -> Option<Url> {
+        let console = self.console_url.as_ref()?;
+        let mut target = console.clone();
+        let path = format!("{}/authorize/flow", console.path().trim_end_matches('/'));
+        target.set_path(&path);
+        Some(target)
     }
 
     /// The issuer: the external base without a trailing slash.
@@ -237,6 +268,14 @@ pub trait OAuthFlows: Send + Sync + 'static {
         &self,
         req: RegistrationRequest,
     ) -> impl Future<Output = Result<RegisteredClient, OAuthError>> + Send;
+
+    /// Whether a downstream client may register at the relay of `scope`. Refused (an
+    /// `invalid_client_metadata` error) where the server's shared upstream client is confidential:
+    /// the gateway does not share confidential upstream clients, and never returns their secret.
+    fn registration_allowed(
+        &self,
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<(), OAuthError>> + Send;
 
     fn authorize_start(
         &self,
@@ -567,6 +606,16 @@ where
         self.registration.register(req)
     }
 
+    async fn registration_allowed(&self, scope: &RouteScope) -> Result<(), OAuthError> {
+        if self.bridge.shares_confidential_client(scope).await? {
+            return Err(OAuthError::new(
+                OAuthErrorKind::InvalidClientMetadata,
+                "the gateway does not share confidential upstream clients",
+            ));
+        }
+        Ok(())
+    }
+
     async fn authorize_start(
         &self,
         req: AuthorizeRequest,
@@ -579,7 +628,12 @@ where
                 .await
                 .map_err(AuthorizeFailure::Page)?;
             if let Some(server) = bridged {
-                let to = self.bridge.start(req, user, server).await?;
+                let team = self
+                    .authorize
+                    .named_team(user, req.team.as_deref())
+                    .await
+                    .map_err(AuthorizeFailure::Page)?;
+                let to = self.bridge.start(req, user, server, team).await?;
                 return Ok(AuthorizeStep::Upstream { to });
             }
         }

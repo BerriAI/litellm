@@ -56,6 +56,7 @@ use litellm_app::mcp::session::{McpAdmission, McpGateway, ToolSearchPresentation
 use litellm_app::mcp::settings::SettingsService;
 use litellm_app::mcp::stdio_inputs::ServerStdioInputs;
 use litellm_app::mcp::stdio_specs::StdioSpecService;
+use litellm_app::oauth::authorize::SnapshotResources;
 use litellm_app::secrets::{CredentialService, OrgSealer};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::ids::{InstanceId, UserId};
@@ -80,6 +81,7 @@ use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::end_users::PgEndUserRepo;
+use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::mcp::{McpRepo, McpUsageOutbox};
 use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
 use litellm_infra_postgres::mcp_credentials::{
@@ -107,12 +109,12 @@ use zeroize::Zeroizing;
 use crate::config::BootstrapConfig;
 use crate::identity_wiring::{Identity, PgGate, public_base_url};
 use crate::mcp_adapters::{
-    CredentialByok, DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer,
-    OptionalRunner, PgTeams, Shared, SnapshotIdJagDirectory, SnapshotResources, StoredSpecs,
-    UpstreamConnect, UserActors, UserOAuthAdapter,
+    DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer, OptionalRunner, PgTeams,
+    Shared, SnapshotIdJagDirectory, StoredSpecs, UserOAuthAdapter,
 };
 use crate::mcp_wiring::redis_config;
 use crate::startup::{Exit, SCHEDULER, StartupError, Tasks, fail};
+use litellm_app::oauth::adapters::{CredentialByok, UpstreamConnect, UserActors};
 
 /// The admission service the inference pipeline and the MCP tool calls share.
 pub(crate) type PgAdmission = AdmissionService<
@@ -975,7 +977,11 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
         probe,
         RedisMcpDrafts::new(redis.clone(), keys.clone()),
         identity.subkeys(),
-        CredentialDraftTokens(PgUpstreamCredentials::new(pools, sealer.clone())),
+        CredentialDraftTokens::new(
+            PgUpstreamCredentials::new(pools, sealer.clone()),
+            Arc::clone(credential_service),
+            PgKekStore::new(pools),
+        ),
         ServerOpsConfig {
             instance: instance.to_string(),
             health_min_interval: HEALTH_MIN_INTERVAL,
@@ -1383,19 +1389,27 @@ async fn signing_keys(
 
 /// The deployment settings of the authorization server over the external base.
 fn oauth_config(cfg: &BootstrapConfig, public: url::Url) -> Arc<litellm_app::oauth::OAuthConfig> {
-    Arc::new(litellm_app::oauth::OAuthConfig::new(
-        public.clone(),
-        litellm_domain::oauth::redirect::RedirectPolicy {
-            gateway_origin: public,
-            trusted_https: cfg
-                .oauth
-                .trusted_redirect_origins
-                .iter()
-                .filter_map(|origin| litellm_domain::oauth::redirect::OriginPattern::parse(origin))
-                .collect(),
-            native_callbacks: cfg.oauth.native_callbacks.clone(),
-        },
-    ))
+    let console = (!cfg.console.console_url.is_empty())
+        .then(|| url::Url::parse(&cfg.console.console_url).ok())
+        .flatten();
+    Arc::new(
+        litellm_app::oauth::OAuthConfig::new(
+            public.clone(),
+            litellm_domain::oauth::redirect::RedirectPolicy {
+                gateway_origin: public,
+                trusted_https: cfg
+                    .oauth
+                    .trusted_redirect_origins
+                    .iter()
+                    .filter_map(|origin| {
+                        litellm_domain::oauth::redirect::OriginPattern::parse(origin)
+                    })
+                    .collect(),
+                native_callbacks: cfg.oauth.native_callbacks.clone(),
+            },
+        )
+        .with_console(console),
+    )
 }
 
 /// Admission of the gateway's own access tokens and bridge envelopes at the MCP routes. `None`

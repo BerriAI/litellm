@@ -912,6 +912,13 @@ fn mcp_admin_routes_name_their_bodies_replies_and_headers() {
             "McpDraftAuthorizeReply",
         ),
         (
+            "post",
+            "/admin/v1/mcp-servers/{id}/oauth-client/register",
+            "McpDraftClientBody",
+            "201",
+            "McpDraftClientView",
+        ),
+        (
             "put",
             "/admin/v1/mcp-toolsets/{id}",
             "McpToolsetReplaceBody",

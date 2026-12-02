@@ -7,7 +7,7 @@ use litellm_app::oauth::SharedKeys;
 use litellm_app::oauth::envelope::{
     BridgeEnvelopes, EnvelopeKind, EnvelopeRefusal, UpstreamTokens, same_principal,
 };
-use litellm_domain::ids::McpServerId;
+use litellm_domain::ids::{McpServerId, TeamId};
 use litellm_ports::oauth::EnvelopeJws;
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_util::secret::SecretValue;
@@ -56,6 +56,7 @@ fn tokens<'a>(
     UpstreamTokens {
         server,
         subject,
+        team: None,
         access,
         refresh,
         expires_in,
@@ -232,6 +233,77 @@ fn bridge_envelope_survives_kek_rotation_within_grace() {
     let after = envelopes_with(&rig, SharedKeys(Arc::new(Ring(vec![2]))));
     assert_eq!(
         after.open(&pair.access, EnvelopeKind::Access).unwrap_err(),
+        EnvelopeRefusal::Unreadable
+    );
+}
+
+#[test]
+fn a_team_is_bound_into_the_envelope_and_a_changed_team_claim_does_not_open() {
+    let rig = rig();
+    let envelopes = envelopes(&rig);
+    let server = McpServerId::new(Ulid::new());
+    let team = TeamId::new(Ulid::new());
+    let (access, refresh) = (
+        SecretValue::new(UPSTREAM_ACCESS),
+        SecretValue::new(UPSTREAM_REFRESH),
+    );
+    let pair = envelopes
+        .seal(UpstreamTokens {
+            server,
+            subject: "user-1",
+            team: Some(team),
+            access: &access,
+            refresh: Some(&refresh),
+            expires_in: Duration::from_secs(600),
+        })
+        .unwrap();
+    assert_eq!(payload(&pair.access)["team_id"], team.to_string());
+    let refresh_envelope = pair.refresh.clone().unwrap();
+    for (envelope, kind) in [
+        (&pair.access, EnvelopeKind::Access),
+        (&refresh_envelope, EnvelopeKind::Refresh),
+    ] {
+        assert_eq!(envelopes.open(envelope, kind).unwrap().team, Some(team));
+    }
+
+    // A validly signed forgery with another team, or with the team removed, fails the AEAD,
+    // whose associated data binds the team.
+    let other = TeamId::new(Ulid::new());
+    let mut elsewhere = payload(&pair.access).as_object().unwrap().clone();
+    elsewhere.insert("team_id".to_owned(), json!(other.to_string()));
+    let mut dropped = payload(&pair.access).as_object().unwrap().clone();
+    dropped.remove("team_id");
+    for claims in [elsewhere, dropped] {
+        let forged = SecretValue::new(rig.keys.sign(&claims).unwrap());
+        assert_eq!(
+            envelopes.open(&forged, EnvelopeKind::Access).unwrap_err(),
+            EnvelopeRefusal::Unreadable
+        );
+    }
+
+    // An envelope made without a team claims none, and one cannot be added to it.
+    let plain = envelopes
+        .seal(tokens(
+            server,
+            "user-1",
+            &access,
+            None,
+            Duration::from_secs(600),
+        ))
+        .unwrap();
+    assert!(payload(&plain.access).get("team_id").is_none());
+    assert_eq!(
+        envelopes
+            .open(&plain.access, EnvelopeKind::Access)
+            .unwrap()
+            .team,
+        None
+    );
+    let mut added = payload(&plain.access).as_object().unwrap().clone();
+    added.insert("team_id".to_owned(), json!(team.to_string()));
+    let forged = SecretValue::new(rig.keys.sign(&added).unwrap());
+    assert_eq!(
+        envelopes.open(&forged, EnvelopeKind::Access).unwrap_err(),
         EnvelopeRefusal::Unreadable
     );
 }

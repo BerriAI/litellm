@@ -1390,6 +1390,8 @@ pub enum ServerRepoError {
     NotReviewable,
     #[error("the idempotency key was used with a different request")]
     IdempotencyMismatch,
+    #[error("the server already has an upstream OAuth client")]
+    OauthClientExists,
     #[error("database error: {0}")]
     Db(String),
 }
@@ -1423,7 +1425,7 @@ pub trait McpServerRepo: Send + Sync {
         id: McpServerId,
         def: &McpServerDef,
         created_by: UserId,
-        client: Option<&crate::mcp_server_ops::DraftOAuthClient>,
+        client: Option<&crate::mcp_server_ops::PromotedOAuthClient>,
         idempotency: Option<&crate::idempotency::IdempotencyKey>,
     ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
 
@@ -1550,6 +1552,8 @@ pub struct UpstreamOAuthClient {
     pub client_id: String,
     pub credential_id: Option<litellm_domain::ids::CredentialId>,
     pub redirect_uris: Vec<String>,
+    /// How the client authenticates at the token endpoint, as registered.
+    pub auth_method: litellm_domain::mcp::auth::ClientAuthMethod,
 }
 
 /// Reads the registered upstream OAuth client of a server.

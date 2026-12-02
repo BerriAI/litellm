@@ -370,6 +370,7 @@ pub fn router<S: OAuthFlows, A: SessionFlows>(
         .route("/.well-known/litellm-cli-auth", get(cli_contract::<S, A>))
         .route("/register", post(register::<S, A>))
         .route("/authorize", get(authorize::<S, A>))
+        .route("/authorize/mcp-session", get(authorize::<S, A>))
         .route("/authorize/flow", get(flow_page::<S, A>))
         .route("/authorize/connect", post(connect::<S, A>))
         .route("/authorize/complete", post(complete::<S, A>))
@@ -701,10 +702,19 @@ async fn cli_contract<S: OAuthFlows, A: SessionFlows>(
 async fn register<S: OAuthFlows, A: SessionFlows>(
     State(st): State<OAuthState<S, A>>,
     _admitted: Admitted,
+    path: Option<Path<String>>,
     request: Request,
 ) -> Response {
     if let Err(response) = configured(st.service.as_ref()) {
         return response;
+    }
+    if let Some(Path(server)) = path
+        && let Err(error) = st
+            .service
+            .registration_allowed(&RouteScope::Server(server))
+            .await
+    {
+        return error_body(&error);
     }
     let (parts, body) = request.into_parts();
     let parsed: Result<Value, _> = match crate::session::read_body(body, BODY_LIMIT).await {
@@ -830,6 +840,7 @@ async fn authorize<S: OAuthFlows, A: SessionFlows>(
         scope: get("scope"),
         resource: get("resource"),
         route: route_of_path(parts.uri.path()),
+        team: get("team"),
     };
     let user = session_user(&st, &parts, &ctx, false, None).await;
     match st.service.authorize_start(request, user).await {
@@ -864,6 +875,14 @@ async fn flow_page<S: OAuthFlows, A: SessionFlows>(
     Admitted(ctx): Admitted,
     parts: Parts,
 ) -> Response {
+    // With a console configured the console serves the page (plan OD-1): the one redirect target
+    // is the configured console, never a value of the request.
+    if let Some(console) = st.service.config().console_flow_url() {
+        return no_store(crate::session::redirect(
+            StatusCode::FOUND,
+            console.as_str(),
+        ));
+    }
     let (Some(user), Some(handle)) = (
         session_user(&st, &parts, &ctx, false, None).await,
         flow_handle(&parts),
@@ -1582,6 +1601,7 @@ pub fn unconfigured_router() -> Router {
         "/oauth/device_authorization",
         "/register",
         "/authorize",
+        "/authorize/mcp-session",
         "/authorize/flow",
         "/authorize/connect",
         "/authorize/complete",

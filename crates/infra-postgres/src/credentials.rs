@@ -116,7 +116,7 @@ pub(crate) async fn insert_row(
 }
 
 /// The audit row of a credential write; it names the credential, never its payload.
-async fn audit_credential(
+pub(crate) async fn audit_credential(
     conn: &mut PgConnection,
     audit: &AuditEntry,
     action: &str,

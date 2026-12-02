@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use litellm_domain::ids::{McpServerId, TeamId, UserId};
+use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::client::ClientKind;
 use litellm_domain::oauth::grant::GrantKind;
@@ -33,6 +34,7 @@ use super::registration::{ClientRecord, ClientResolver};
 use super::{
     OAuthConfig, OAuthError, OAuthErrorKind, Sealer, SharedKeys, random_token, sha256_hex,
 };
+use crate::config::SnapshotHandle;
 
 /// Upstream servers a connection flow tracks at once; a flow that asks for more is refused.
 const MAX_PENDING_UPSTREAM: usize = 32;
@@ -171,6 +173,14 @@ pub trait UpstreamAuthorizer: Send + Sync {
         server: McpServerId,
         refresh: &SecretValue,
     ) -> impl Future<Output = Result<BridgedGrant, UpstreamAuthError>> + Send;
+
+    /// Whether the client the gateway shares with every caller of the platform server `name` at
+    /// its upstream is confidential. A server with no registered client, or an unknown name, is
+    /// not.
+    fn confidential_client(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, UpstreamAuthError>> + Send;
 }
 
 /// The parameters of `GET /authorize`; `route` is the route the request arrived on.
@@ -185,6 +195,9 @@ pub struct AuthorizeRequest {
     pub scope: Option<String>,
     pub resource: Option<String>,
     pub route: RouteScope,
+    /// The team a bridged authorization is made for (the bridge flow has no connect page to pick
+    /// one on); ignored by the aggregate flow, which picks the team when it completes.
+    pub team: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -712,6 +725,30 @@ where
         })
     }
 
+    /// The team a bridged authorization is made for: the one the request named, which has to be
+    /// one of the user's teams, or none when it named none (the envelope then serves the user's
+    /// only team, as an identity without a team claim does).
+    pub async fn named_team(
+        &self,
+        user: UserId,
+        named: Option<&str>,
+    ) -> Result<Option<TeamId>, OAuthError> {
+        let Some(named) = named else {
+            return Ok(None);
+        };
+        let team: TeamId = named
+            .parse()
+            .map_err(|_| OAuthError::invalid_request("`team` is not a team id"))?;
+        let teams = self.teams.teams(user).await?;
+        if teams.iter().any(|choice| choice.id == team) {
+            Ok(Some(team))
+        } else {
+            Err(OAuthError::access_denied(
+                "the team is not one of the user's",
+            ))
+        }
+    }
+
     /// Starts the upstream authorization of one server of the flow. Only a server the user needs
     /// to authorize for this flow's resource can be started, and the upstream `state` it returns is
     /// bound to this flow.
@@ -871,4 +908,119 @@ pub enum UpstreamResult<'a> {
     Denied {
         state: &'a str,
     },
+}
+
+/// The resources the authorization server serves, read from the configuration snapshot: the
+/// aggregate, and every active server by its name. A server that delegates its OAuth to the
+/// gateway's bridge is relayed per server, one that passes the client through serves the
+/// upstream's own protected resource document (RFC 9728, path appended to the origin).
+#[derive(Clone)]
+pub struct SnapshotResources(pub SnapshotHandle);
+
+impl SnapshotResources {
+    /// The organizations the teams belong to.
+    fn orgs_of(&self, teams: &[litellm_domain::ids::TeamId]) -> Vec<litellm_domain::ids::OrgId> {
+        let snapshot = self.0.load();
+        snapshot
+            .orgs
+            .iter()
+            .filter(|(_, org)| org.teams.iter().any(|team| teams.contains(&team.id)))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The active server called `name`: of the platform, and of the organizations in `orgs`.
+    fn server(
+        &self,
+        name: &str,
+        orgs: &[litellm_domain::ids::OrgId],
+    ) -> Option<litellm_ports::config::McpServerRow> {
+        let snapshot = self.0.load();
+        let owned = snapshot
+            .orgs
+            .iter()
+            .filter(|(id, _)| orgs.contains(id))
+            .flat_map(|(_, org)| org.mcp.servers.iter());
+        owned
+            .chain(snapshot.global.mcp.servers.iter())
+            .find(|row| {
+                row.def.name == name
+                    && row.def.approval_status
+                        == litellm_domain::mcp::server::ApprovalStatus::Active
+            })
+            .cloned()
+    }
+
+    /// Whether a toolset called `name` exists: one of the platform, and of the organizations in
+    /// `orgs`.
+    fn toolset(&self, name: &str, orgs: &[litellm_domain::ids::OrgId]) -> bool {
+        let snapshot = self.0.load();
+        let owned = snapshot
+            .orgs
+            .iter()
+            .filter(|(id, _)| orgs.contains(id))
+            .flat_map(|(_, org)| org.mcp.toolsets.iter());
+        owned
+            .chain(snapshot.global.mcp.toolsets.iter())
+            .any(|row| row.name == name)
+    }
+
+    fn served(
+        &self,
+        scope: &litellm_domain::mcp::session::RouteScope,
+        orgs: &[litellm_domain::ids::OrgId],
+    ) -> bool {
+        match scope {
+            RouteScope::Aggregate | RouteScope::Proxy => true,
+            RouteScope::Server(name) => self.server(name, orgs).is_some(),
+            RouteScope::Toolset(name) => self.toolset(name, orgs),
+        }
+    }
+}
+
+impl ResourceDirectory for SnapshotResources {
+    fn exists(
+        &self,
+        scope: &litellm_domain::mcp::session::RouteScope,
+        teams: &[litellm_domain::ids::TeamId],
+    ) -> bool {
+        self.served(scope, &self.orgs_of(teams))
+    }
+
+    fn public(&self, scope: &litellm_domain::mcp::session::RouteScope) -> bool {
+        self.served(scope, &[])
+    }
+
+    fn auth(&self, scope: &litellm_domain::mcp::session::RouteScope) -> ResourceAuth {
+        let RouteScope::Server(name) = scope else {
+            return ResourceAuth::Gateway;
+        };
+        let Some(row) = self.server(name, &[]) else {
+            return ResourceAuth::Gateway;
+        };
+        match &row.def.auth {
+            UpstreamAuth::OauthDelegate { .. } => ResourceAuth::Relay,
+            UpstreamAuth::OauthPassthrough => row
+                .def
+                .url
+                .as_ref()
+                .map(|url| {
+                    let mut metadata = url.clone();
+                    metadata.set_path(&format!(
+                        "/.well-known/oauth-protected-resource{}",
+                        url.path()
+                    ));
+                    metadata.set_query(None);
+                    metadata.set_fragment(None);
+                    metadata
+                })
+                .map_or(ResourceAuth::Gateway, |metadata| {
+                    ResourceAuth::Passthrough {
+                        metadata,
+                        org: row.def.owner_org,
+                    }
+                }),
+            _ => ResourceAuth::Gateway,
+        }
+    }
 }
