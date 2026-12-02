@@ -31,7 +31,6 @@
     "@headlessui/tailwindcss": "0.2.2",
     "@heroicons/react": "1.0.6",
     "@hookform/resolvers": "5.4.0",
-    "@litellm/lens-ui": "https://github.com/BerriAI/lens/releases/download/v0.1.0/litellm-lens-ui-0.1.0.tgz",
     "@shadcn/react": "0.3.1",
     "@tanstack/react-pacer": "0.22.1",
     "@tanstack/react-query": "5.100.7",
@@ -111,16 +110,13 @@
     "vitest": "4.1.12"
   },
   "overrides": {
-    "@litellm/lens-ui": {
-      "next": "$next"
-    },
     "zod": "$zod",
     "prismjs": "1.30.0",
     "js-yaml": "4.3.2",
     "brace-expansion": "5.0.12",
     "glob": "13.0.0",
-    "minimatch": "11.0.2",
-    "ws": "8.21.0",
+    "minimatch": "11.0.9",
+    "ws": "8.23.1",
     "braces": "3.0.3",
     "axios": "1.13.6",
     "postcss": "8.5.23",

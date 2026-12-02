@@ -1,0 +1,17 @@
+[package]
+name = "litellm-redaction"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+fancy-regex.workspace = true
+regex.workspace = true
+regex-automata.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+rstest.workspace = true
