@@ -100,7 +100,9 @@ fn group_view(group: PublicModelGroup) -> ModelHubGroupView {
 fn failure(error: HubError) -> Response {
     match error {
         HubError::Disabled => error_reply(StatusCode::NOT_FOUND, "not_found"),
-        HubError::Unavailable => error_reply(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+        HubError::Unavailable => {
+            error_reply(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
+        }
     }
 }
 
