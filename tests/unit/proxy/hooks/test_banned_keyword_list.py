@@ -10,6 +10,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import pytest
+from pathlib import Path
+from typing import Final
+from fastapi import HTTPException
+from pytest import MonkeyPatch
 import litellm
 from litellm.enterprise.enterprise_hooks.banned_keywords import (
     ENTERPRISE_BannedKeywords,
@@ -58,3 +62,56 @@ async def test_banned_keywords_check():
         )
     except Exception as e:
         pytest.fail(f"An error occurred - {str(e)}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contents", ["badword\n", "badword\n\n", "badword\r\n", "\nbadword\notherword\n"])
+async def test_keyword_file_empty_lines_allow_unrelated_text_and_still_block_keywords(
+    contents: str, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    keyword_file: Final = tmp_path / "keywords.txt"
+    keyword_file.write_text(contents, encoding="utf-8", newline="")
+    monkeypatch.setattr(litellm, "banned_keywords_list", str(keyword_file))
+    hook: Final = ENTERPRISE_BannedKeywords()
+    auth: Final = UserAPIKeyAuth()
+    cache: Final = DualCache()
+
+    await hook.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=cache,
+        call_type="completion",
+        data={"messages": [{"role": "user", "content": "innocent text"}]},
+    )
+    with pytest.raises(HTTPException) as caught:
+        await hook.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=cache,
+            call_type="completion",
+            data={"messages": [{"role": "user", "content": "contains badword"}]},
+        )
+    assert caught.value.status_code == 400
+    assert caught.value.detail == {"error": "Keyword banned. Keyword=badword"}
+
+
+@pytest.mark.parametrize("contents", ["", "\n", "\r\n\r\n"])
+def test_empty_keyword_file_allows_unrelated_text(contents: str, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    keyword_file: Final = tmp_path / "keywords.txt"
+    keyword_file.write_text(contents, encoding="utf-8", newline="")
+    monkeypatch.setattr(litellm, "banned_keywords_list", str(keyword_file))
+    hook: Final = ENTERPRISE_BannedKeywords()
+
+    assert hook.test_violation("innocent text") is None
+
+
+@pytest.mark.parametrize("keyword", [" badword ", " ", "\t"])
+def test_keyword_file_preserves_nonempty_whitespace(keyword: str, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    keyword_file: Final = tmp_path / "keywords.txt"
+    keyword_file.write_text(keyword, encoding="utf-8")
+    monkeypatch.setattr(litellm, "banned_keywords_list", str(keyword_file))
+    hook: Final = ENTERPRISE_BannedKeywords()
+
+    assert hook.test_violation("badword") is None
+    with pytest.raises(HTTPException) as caught:
+        hook.test_violation(f"before{keyword}after")
+    assert caught.value.status_code == 400
+    assert caught.value.detail == {"error": f"Keyword banned. Keyword={keyword}"}

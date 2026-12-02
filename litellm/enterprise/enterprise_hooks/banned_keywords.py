@@ -39,7 +39,7 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
             try:
                 with open(banned_keywords_list, "r") as file:
                     data = file.read()
-                    self.banned_keywords_list = data.split("\n")
+                    self.banned_keywords_list = [keyword for keyword in data.split("\n") if keyword]
             except FileNotFoundError:
                 raise Exception(
                     f"File not found. banned_keywords_list={banned_keywords_list}"
