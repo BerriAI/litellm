@@ -502,8 +502,8 @@ impl ModelAdminRepo for PgModelAdminRepo {
         sqlx::query!(
             "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, \
              credential_id, admin_state, rpm, tpm, ptu_count, cost_per_ptu_per_hour, \
-             upstream_model, protocol, weight, region, tags, params) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+             upstream_model, protocol, weight, region, tags, params, lar1_type) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
             to_uuid(d.id.ulid()),
             to_uuid(d.model_group_id.ulid()),
             org_uuid(d.owner_org),
@@ -523,7 +523,8 @@ impl ModelAdminRepo for PgModelAdminRepo {
             i32::try_from(d.weight).map_err(|_| ModelRepoError::Invalid)?,
             d.region,
             &d.tags,
-            encode("params", &d.params)?
+            encode("params", &d.params)?,
+            d.lar1_type
         )
         .execute(&mut *tx)
         .await
@@ -553,7 +554,7 @@ impl ModelAdminRepo for PgModelAdminRepo {
             "UPDATE deployments SET provider = $3, endpoint = $4, credential_id = $5, \
              admin_state = $6, rpm = $7, tpm = $8, ptu_count = $9, cost_per_ptu_per_hour = $10, \
              upstream_model = $11, protocol = $12, weight = $13, region = $14, tags = $15, \
-             params = $16, version = version + 1, updated_at = now() \
+             params = $16, lar1_type = $17, version = version + 1, updated_at = now() \
              WHERE id = $1 AND version = $2 AND deleted_at IS NULL RETURNING version",
             id,
             signed(expected_version)?,
@@ -573,7 +574,8 @@ impl ModelAdminRepo for PgModelAdminRepo {
             i32::try_from(d.weight).map_err(|_| ModelRepoError::Invalid)?,
             d.region,
             &d.tags,
-            encode("params", &d.params)?
+            encode("params", &d.params)?,
+            d.lar1_type
         )
         .fetch_optional(&mut *tx)
         .await

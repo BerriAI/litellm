@@ -76,6 +76,7 @@ pub(crate) fn deployment_json(d: &DeploymentRow) -> Value {
         tpm: d.tpm,
         ptu_count: d.ptu_count,
         cost_per_ptu_per_hour: d.cost_per_ptu_per_hour.map(|c| c.to_string()),
+        lar1_type: d.lar1_type.clone(),
         version: d.version,
     })
 }
@@ -165,6 +166,7 @@ pub(crate) struct CreateBody {
     tpm: Option<u64>,
     ptu_count: Option<u32>,
     cost_per_ptu_per_hour: Option<String>,
+    lar1_type: Option<String>,
 }
 
 fn params(value: Value) -> Result<DeploymentParams, AdminError> {
@@ -206,6 +208,7 @@ async fn create<Au: AdminAuthority, M: ModelsFlows>(
             .as_deref()
             .map(decimal)
             .transpose()?,
+        lar1_type: body.lar1_type,
     };
     let row = st.service.create_deployment(&caller.actor, draft).await?;
     Ok(with_etag(created(&deployment_json(&row)), row.version))
@@ -244,6 +247,9 @@ pub(crate) struct PatchBody {
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<String>)]
     cost_per_ptu_per_hour: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>)]
+    lar1_type: Option<Option<String>>,
 }
 
 impl PatchBody {
@@ -275,6 +281,7 @@ impl PatchBody {
                 .cost_per_ptu_per_hour
                 .map(|c| c.as_deref().map(decimal).transpose())
                 .transpose()?,
+            lar1_type: self.lar1_type,
         })
     }
 }
@@ -419,6 +426,7 @@ pub struct DeploymentView {
     pub tpm: Option<u64>,
     pub ptu_count: Option<u32>,
     pub cost_per_ptu_per_hour: Option<String>,
+    pub lar1_type: Option<String>,
     pub version: u64,
 }
 

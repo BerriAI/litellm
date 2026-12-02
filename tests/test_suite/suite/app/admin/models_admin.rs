@@ -847,3 +847,53 @@ fn a_family_is_priced_by_its_own_metered_units() {
     // A family that bills nothing is priced whatever the entry holds.
     assert!(family_priced(&tokens, EndpointFamily::Files));
 }
+
+#[tokio::test]
+async fn lar1_type_is_validated_stored_patched_and_cleared() {
+    let rig = Rig::new("models_lar1_type", false).await;
+    let group = rig.group(&rig.admin_a, Some(rig.org_a), "lar1-group").await;
+    // A value that is not one of the four deployment types is refused with its field path.
+    let mut bad = deployment_draft(group.id, "https://93.184.216.34/v1");
+    bad.lar1_type = Some("cloud-medium".to_owned());
+    assert_eq!(
+        paths(&rig.models.create_deployment(&rig.admin_a, bad).await.unwrap_err()),
+        ["lar1_type"]
+    );
+    let mut draft = deployment_draft(group.id, "https://93.184.216.34/v1");
+    draft.lar1_type = Some("local".to_owned());
+    let created = rig.models.create_deployment(&rig.admin_a, draft).await.unwrap();
+    assert_eq!(created.lar1_type.as_deref(), Some("local"));
+    // Patching: another valid type, an invalid one, then null clears it.
+    let patch = |value| DeploymentPatch {
+        lar1_type: Some(value),
+        ..DeploymentPatch::default()
+    };
+    let changed = rig
+        .models
+        .update_deployment(&rig.admin_a, created.id, created.version, patch(Some("deep".to_owned())))
+        .await
+        .unwrap();
+    assert_eq!(changed.lar1_type.as_deref(), Some("deep"));
+    assert_eq!(
+        paths(
+            &rig.models
+                .update_deployment(&rig.admin_a, created.id, changed.version, patch(Some("x".to_owned())))
+                .await
+                .unwrap_err()
+        ),
+        ["lar1_type"]
+    );
+    let cleared = rig
+        .models
+        .update_deployment(&rig.admin_a, created.id, changed.version, patch(None))
+        .await
+        .unwrap();
+    assert_eq!(cleared.lar1_type, None);
+    // Another organization's admin cannot write it: the same authority as every deployment field.
+    assert!(
+        rig.models
+            .update_deployment(&rig.admin_b, created.id, cleared.version, patch(Some("local".to_owned())))
+            .await
+            .is_err()
+    );
+}

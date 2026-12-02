@@ -179,3 +179,19 @@ pub fn select(
         .map(|index| (index, true))
         .or_else(|| (!deployments.is_empty()).then_some((0, false)))
 }
+
+/// The deployment types the strategy matches (§8.24.6).
+pub const DEPLOYMENT_TYPES: [&str; 4] = ["cloud-smart", "cloud-fast", "local", "deep"];
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("lar1_type must be one of cloud-smart, cloud-fast, local, deep")]
+pub struct DeploymentTypeError;
+
+/// A deployment's `lar1_type` must be one of the four types a request can be routed to.
+pub fn validate_type(value: &str) -> Result<(), DeploymentTypeError> {
+    if DEPLOYMENT_TYPES.contains(&value) {
+        Ok(())
+    } else {
+        Err(DeploymentTypeError)
+    }
+}

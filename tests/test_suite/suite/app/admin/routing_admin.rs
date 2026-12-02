@@ -394,3 +394,35 @@ async fn one_bad_group_never_breaks_the_whole_snapshot() {
         "every group of the snapshot decodes"
     );
 }
+
+#[tokio::test]
+async fn lar1_thresholds_are_422_with_the_routing_policy_path() {
+    let rig = Rig::new("routing_lar1", false).await;
+    let group = rig.group(&rig.root, None, "global").await;
+    let policy = |args: serde_json::Value| {
+        let mut policy = serde_json::to_value(RoutingPolicy::default()).unwrap();
+        policy["strategy"] = json!("lar1");
+        policy["strategy_args"] = args;
+        policy
+    };
+    for bad in [
+        json!({"confidence_threshold_low": 0.6, "confidence_threshold_medium": 0.5}),
+        json!({"confidence_threshold_low": 0.0}),
+        json!({"confidence_threshold_high": 1.0}),
+    ] {
+        let failure = rig
+            .routing
+            .put_routing_policy(&rig.root, group.id, 1, &policy(bad.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(validation_paths(&failure), ["routing_policy"], "{bad}");
+        assert!(
+            matches!(&failure, AdminFailure::Validation { fields } if fields[0].reason.contains("lar1 thresholds"))
+        );
+    }
+    // The defaults and a consistent custom set pass; the arguments are only checked for lar1.
+    rig.routing
+        .put_routing_policy(&rig.root, group.id, 1, &policy(json!({"confidence_threshold_high": 0.9})))
+        .await
+        .unwrap();
+}
