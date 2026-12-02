@@ -253,8 +253,14 @@ async fn a_sub_call_is_not_seen_by_a_gateway_plugin() {
 
 /// The request body of a rerun whose conversation holds `text` (a guardrail driver blocks the
 /// marker `BLOCKME`).
+/// A system message makes the body provably a chat request: user messages alone fit the Messages
+/// wire as well, and `proven_shape` then leaves the wire to Messages, which needs `max_tokens`.
 fn rerun_body(text: &str) -> Value {
     let mut body = chat_body("chat");
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({ "role": "system", "content": "be brief" }));
     body["messages"]
         .as_array_mut()
         .unwrap()

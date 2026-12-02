@@ -1894,8 +1894,10 @@ async fn connection_page_and_complete_issue_a_single_use_code_that_token_exchang
     assert_eq!(stranger_team.status, StatusCode::FORBIDDEN);
     assert!(!location_string(&stranger_team).contains("code="));
 
-    // The code is bound to its verifier and used once.
-    let exchange = |verifier: &str| {
+    // The code is bound to its verifier and used once. A code is spent by the attempt to redeem
+    // it (the store takes it before the verifier is checked), so a wrong verifier burns its code
+    // and the right verifier cannot redeem it afterwards; that runs on a code of its own.
+    let exchange = |code: &str, verifier: &str| {
         (
             "application/x-www-form-urlencoded",
             format!(
@@ -1903,23 +1905,53 @@ async fn connection_page_and_complete_issue_a_single_use_code_that_token_exchang
             ),
         )
     };
+    let third = call(
+        &app,
+        "GET",
+        &authorize_path("/authorize", &client),
+        PEER,
+        &[SESSION],
+        None,
+    )
+    .await;
+    let third_cookie = flow_cookie_header(&third);
+    let burned = call(
+        &app,
+        "POST",
+        "/authorize/complete",
+        PEER,
+        &[("cookie", third_cookie.as_str())],
+        Some(complete_form("c", None)),
+    )
+    .await;
+    let burned_code = query(&location(&burned), "code").unwrap();
     let wrong = call(
         &app,
         "POST",
         "/token",
         PEER,
         &[],
-        Some(exchange(&"v".repeat(43))),
+        Some(exchange(&burned_code, &"v".repeat(43))),
     )
     .await;
     assert_eq!(wrong.body["error"], "invalid_grant");
+    let after_wrong = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[],
+        Some(exchange(&burned_code, CLIENT_VERIFIER)),
+    )
+    .await;
+    assert_eq!(after_wrong.body["error"], "invalid_grant");
     let tokens = call(
         &app,
         "POST",
         "/token",
         PEER,
         &[],
-        Some(exchange(CLIENT_VERIFIER)),
+        Some(exchange(&code, CLIENT_VERIFIER)),
     )
     .await;
     assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
@@ -1930,7 +1962,7 @@ async fn connection_page_and_complete_issue_a_single_use_code_that_token_exchang
         "/token",
         PEER,
         &[],
-        Some(exchange(CLIENT_VERIFIER)),
+        Some(exchange(&code, CLIENT_VERIFIER)),
     )
     .await;
     assert_eq!(replay.body["error"], "invalid_grant");

@@ -37,6 +37,8 @@ const LEASE_WAIT: Duration = Duration::from_secs(90);
 /// How long the ledger recovery may take to settle the operation of a killed owner.
 const SETTLEMENT_WAIT: Duration = Duration::from_secs(240);
 const CASE_PREFIX: &str = "mcp_fault";
+/// The id of the priming event rmcp writes before a standalone stream.
+const PRIMING_EVENT_ID: &str = "0";
 /// The unit price of the tool `slow` of the registered upstream.
 const TOOL_PRICE: &str = "0.25";
 
@@ -104,16 +106,21 @@ impl Gateways {
             .await
             .unwrap()
             .key;
-        sqlx::query!(
-            "UPDATE api_keys SET scopes = ARRAY['inference', 'mcp']::text[] WHERE id = $1",
-            to_uuid(key_id)
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        TenantFixture::insert_org_team_key_with_secret(&pool, &second_key)
+        let second_key_id = TenantFixture::insert_org_team_key_with_secret(&pool, &second_key)
+            .await
+            .unwrap()
+            .key;
+        // Both principals may use MCP: a refusal of the second one must come from session
+        // ownership (404, the same body as an unknown session), not from a missing scope (403).
+        for id in [key_id, second_key_id] {
+            sqlx::query!(
+                "UPDATE api_keys SET scopes = ARRAY['inference', 'mcp']::text[] WHERE id = $1",
+                to_uuid(id)
+            )
+            .execute(&pool)
             .await
             .unwrap();
+        }
         if let Some(upstream) = upstream {
             register_upstream(&pool, upstream).await;
         }
@@ -127,6 +134,11 @@ impl Gateways {
                 "http.egress.allow_private_cidrs",
                 vec!["127.0.0.0/8"].into(),
             );
+            // The default lease is 600 s (`billing.lease_ttl`), longer than `SETTLEMENT_WAIT`:
+            // recovery takes a dispatched operation over only once its lease has expired.
+            set(&mut config, "billing.lease_ttl", "60s".into());
+            set(&mut config, "billing.pg_failover_rto", "5s".into());
+            set(&mut config, "billing.recovery_interval", "5s".into());
         }
         if let Some(urls) = cluster {
             let section = config
@@ -276,7 +288,9 @@ async fn ids_until_quiet(stream: &mut McpStream, quiet: Duration) -> Vec<String>
 }
 
 /// A resume delivers each event after `last_id` once: no id repeats and `last_id` itself is not
-/// sent again.
+/// sent again. The priming id `0` is the exception the design names (E-P7T16-2): the gateway takes
+/// it as "no event received yet" and serves a plain standalone stream, whose own first event is a
+/// new priming event with that same id and no payload.
 fn assert_replay_has_no_duplicates(ids: &[String], last_id: &str, what: &str) {
     let unique: BTreeSet<&String> = ids.iter().collect();
     assert_eq!(
@@ -285,7 +299,7 @@ fn assert_replay_has_no_duplicates(ids: &[String], last_id: &str, what: &str) {
         "{what}: an event id repeats: {ids:?}"
     );
     assert!(
-        !ids.iter().any(|id| id == last_id),
+        last_id == PRIMING_EVENT_ID || !ids.iter().any(|id| id == last_id),
         "{what}: the event {last_id} was delivered again: {ids:?}"
     );
 }

@@ -1917,7 +1917,9 @@ async fn openapi_spec_create_refresh_preview_and_rbac() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["getPet", "putPet"], "{preview}");
+    // Design §8.10 (OpenAPI tools): the tool name is the normalized `operationId`, which the
+    // legacy `sanitize_openapi_tool_name` lower-cases (`domain::mcp::openapi::sanitize_tool_name`).
+    assert_eq!(names, vec!["getpet", "putpet"], "{preview}");
     assert_eq!(
         preview["tools"][1]["input_schema"]["properties"]["body"]["properties"]["name"]["type"],
         "string",

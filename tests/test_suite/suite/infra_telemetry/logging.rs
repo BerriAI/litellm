@@ -149,3 +149,28 @@ fn invalid_directive_is_rejected_without_changing_the_level() {
     });
     assert_eq!(buf.lines().len(), 1);
 }
+
+#[test]
+fn a_session_id_logged_by_the_transport_library_is_never_written_whole() {
+    const SID: &str = "0b9d6c2e-6f0a-4f43-9d7e-3c1f8a5e7b21";
+    let buf = capture("info", |_| {
+        let _span = info_span!(target: "rmcp::transport::streamable_http_server::session::local", "streamable_http_session", id = SID).entered();
+        info!(target: "rmcp::transport::streamable_http_server::session::local", session_id = ?SID, "create new session");
+        info!(target: "rmcp::transport::streamable_http_server::tower", "Failed to close session {SID}: gone");
+        info!(request_id = SID, "a request id of the gateway itself");
+    });
+    let text = buf.text();
+    let lines = buf.lines();
+    assert_eq!(lines.len(), 3);
+    assert!(
+        !lines[..2].iter().any(|line| line.to_string().contains(SID)),
+        "{text}"
+    );
+    assert_eq!(lines[0]["fields"]["session_id"], "\"REDACTED\"");
+    assert_eq!(lines[0]["span"]["fields"]["id"], "REDACTED");
+    assert_eq!(
+        lines[1]["message"],
+        "Failed to close session REDACTED: gone"
+    );
+    assert_eq!(lines[2]["fields"]["request_id"], SID);
+}
