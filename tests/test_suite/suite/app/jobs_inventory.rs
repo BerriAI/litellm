@@ -53,14 +53,14 @@ const A3_10: [(u8, Backing); 22] = [
     (17, Scheduled(&["heartbeat_cleanup"])),
     (18, NotApplicable),
     (19, OnlyWhenConfigured(&["catalog_refresh"])),
-    (20, InstanceLoop("mcp_discovery_retry")),
+    (20, Scheduled(&["mcp_discovery_retry"])),
     (21, NotApplicable),
     (22, OnlyWhenConfigured(&["spend_capture_check"])),
 ];
 
 /// Every `JobName` of the code base with the words of the design row that owns it (a part of the
 /// first cell of a section 8.16 table row, or the section that defines it).
-const OWNERSHIP: [(&str, &str); 45] = [
+const OWNERSHIP: [(&str, &str); 52] = [
     ("partition_maintenance", "分区预创建"),
     ("partition_maintenance", "分区清理"),
     ("billing_archive", "billing 归档"),
@@ -106,19 +106,22 @@ const OWNERSHIP: [(&str, &str); 45] = [
     ("domain_claim_verify", "域名认领验证"),
     ("harness_reaper", "harness 会话回收"),
     ("router_embeddings", "router profile embedding"),
+    ("alert_detector_daily_report", "告警检测器"),
+    ("mcp_health_check", "MCP 健康检查"),
+    ("mcp_discovery_retry", "MCP 上游发现重试"),
+    ("oauth_record_cleanup", "OAuth 记录清理"),
+    ("openapi_spec_refresh", "OpenAPI 规格刷新"),
+    ("prompt_external_sync", "外部配置同步"),
+    ("provider_spec_review", "provider spec 复核"),
 ];
 
 /// Rows of the section 8.16 table that no `JobName` realises: loops of every instance, work done on
 /// demand and tasks that are not implemented yet. Each is an open item for its phase, not a job.
-const NOT_A_SCHEDULED_JOB: [&str; 10] = [
+const NOT_A_SCHEDULED_JOB: [&str; 6] = [
     "billing 恢复",
     "集成投递",
     "异步作业轮询",
     "托管资源补偿",
-    "MCP 健康检查",
-    "MCP 上游发现重试",
-    "OAuth 记录清理",
-    "外部配置同步",
     "Anthropic beta header",
     "shadow eval 收尾",
 ];
@@ -151,7 +154,8 @@ async fn running_server(case: &str) -> (Fixture, ServerProcess, BTreeSet<String>
     (fx, server, jobs)
 }
 
-/// The cells of the A.3.10 table row numbered `number`: old task, new mapping, status.
+/// The cells of the A.3.10 table row numbered `number`: old task, new mapping, status (the table
+/// also has a column for the old behaviour between the old task and the new mapping).
 fn a3_10_cells(design: &str, number: u8) -> (String, String, String) {
     let table = design
         .lines()
@@ -166,8 +170,8 @@ fn a3_10_cells(design: &str, number: u8) -> (String, String, String) {
         {
             return (
                 (*cells.get(2).unwrap_or(&"")).to_owned(),
-                (*cells.get(3).unwrap_or(&"")).to_owned(),
                 (*cells.get(4).unwrap_or(&"")).to_owned(),
+                (*cells.get(5).unwrap_or(&"")).to_owned(),
             );
         }
     }

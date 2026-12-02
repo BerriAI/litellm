@@ -259,6 +259,17 @@ pub(crate) fn attach(router: axum::Router, edge: Option<LogEdge>) -> axum::Route
     }
 }
 
+/// Puts the log layer around the public routes of the platform plane that are served beside the
+/// inference surface (design §8.26.1: every HTTP request that reaches the data plane is logged);
+/// without a hook the router is left as it is.
+pub fn log_platform_routes(
+    router: axum::Router,
+    hook: Option<Arc<RequestLogHook>>,
+    trusted_proxies: TrustedProxies,
+) -> axum::Router {
+    attach(router, hook.map(|hook| LogEdge::new(hook, trusted_proxies)))
+}
+
 /// The request's log context, when the request is logged.
 pub(crate) fn context_of(extensions: &http::Extensions) -> Option<Arc<RequestLogContext>> {
     extensions.get::<Arc<RequestLogContext>>().cloned()

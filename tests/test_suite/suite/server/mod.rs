@@ -80,6 +80,13 @@ impl Fixture {
         }
     }
 
+    /// This fixture with the KEK `k1` of another one: a database restored from that fixture's
+    /// backup holds secrets wrapped under it, so its servers must run with the same material.
+    pub(crate) fn with_kek(mut self, material: &str) -> Fixture {
+        self.kek = material.to_owned();
+        self
+    }
+
     /// The base64 key material of the KEK `k1` the fixture hands to its servers (test only).
     pub(crate) fn kek_material(&self) -> &str {
         &self.kek

@@ -20,8 +20,8 @@ use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
     AttemptOutcome, DeliveryOutcome, DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS,
-    Metrics, OrgBudgetBalance, PlatformCounts, PlatformStats, RequestLabels, RequestOutcome,
-    ScrapeSource, ServiceMetrics, StatsError, StatusClass, Surface, TenantDims,
+    McpMetrics, Metrics, OrgBudgetBalance, PlatformCounts, PlatformStats, RequestLabels,
+    RequestOutcome, ScrapeSource, ServiceMetrics, StatsError, StatusClass, Surface, TenantDims,
 };
 use rust_decimal::Decimal;
 use ulid::Ulid;
@@ -363,8 +363,8 @@ const TABLE_ABSENT: [&str; 11] = [
 const FAMILY_LABELS: &[&str] = &["server"];
 
 fn register_other_phase_families(registry: &MetricsRegistry) {
+    registry.tool_call("s1", "success");
     for (name, help) in [
-        ("litellm_mcp_tool_calls_total", "MCP tool calls."),
         ("litellm_mcp_tool_call_spend_metric", "MCP tool call spend."),
         ("litellm_managed_file_created_total", "Managed files."),
         ("litellm_managed_batch_created_total", "Managed batches."),
@@ -973,15 +973,15 @@ fn registered_families_are_idempotent_and_limited_to_the_reserved_prefixes() {
     let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
     let first = registry
         .register_family(
-            "litellm_mcp_tool_calls_total",
-            "MCP tool calls.",
+            "litellm_managed_file_created_total",
+            "Managed files.",
             FAMILY_LABELS,
         )
         .unwrap();
     let second = registry
         .register_family(
-            "litellm_mcp_tool_calls_total",
-            "MCP tool calls.",
+            "litellm_managed_file_created_total",
+            "Managed files.",
             FAMILY_LABELS,
         )
         .unwrap();
@@ -989,14 +989,18 @@ fn registered_families_are_idempotent_and_limited_to_the_reserved_prefixes() {
     second.with_label_values(&["a"]).inc();
     let text = registry.render();
     assert!(
-        text.contains(r#"litellm_mcp_tool_calls_total{server="a"} 2"#),
+        text.contains(r#"litellm_managed_file_created_total{server="a"} 2"#),
         "{text}"
     );
     assert_eq!(
         registry
-            .register_family("litellm_mcp_tool_calls_total", "MCP tool calls.", &["tool"])
+            .register_family(
+                "litellm_managed_file_created_total",
+                "Managed files.",
+                &["tool"]
+            )
             .unwrap_err(),
-        MappingError::FamilyLabelMismatch("litellm_mcp_tool_calls_total".to_owned())
+        MappingError::FamilyLabelMismatch("litellm_managed_file_created_total".to_owned())
     );
     assert_eq!(
         registry

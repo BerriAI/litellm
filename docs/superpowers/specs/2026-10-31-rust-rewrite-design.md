@@ -3137,7 +3137,9 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | 导出产物清理 | 每日 | 删除 7 天前的 `spend_export_chunks`；telemetry 报告、autorouter baseline、smart router rollup 的保留期清理 |
 | 延迟 crypto-shred `dek_crypto_shred` | 每小时 | 已删除且责任结清的 team 的 DEK（§6.1），前提是无未决 operation 且托管资源已全部 `deleted` 或 `orphaned`（§8.18.6.7）；**[实现期回写]** 效果行在 `deferred_effects`，与级联同事务写入，单事务检查并销毁，见 §6.1 回写；组织私有凭证的销毁未实现 |
 | 实例心跳清理 | 每分钟 | 移除过期的 `instance_heartbeats` |
-| 外部配置同步 | 按配置 | prompt 外部源（GitLab、Bitbucket，§8.23.1）与 OpenAPI 规格刷新（§8.10.14）；MCP server 与 search tools 属于配置快照，不需要重载任务 |
+| 外部配置同步 `prompt_external_sync` | 按配置（`[prompts] sync_interval`，默认 5 分钟），`admin_only` 选主 | prompt 外部源（GitLab、Bitbucket，§8.23.1）的跟踪 ref 同步；MCP server 与 search tools 属于配置快照，不需要重载任务 |
+| OpenAPI 规格刷新 `openapi_spec_refresh` | 按配置（`mcp.openapi_refresh_interval`，默认 1 小时），所有 role 选主 | 重新下载带来源地址的已存 OpenAPI 文档，内容哈希变化时在以 fence 开头的事务中替换（§8.10.14）；单个文档失败只记录，不中断其余文档 |
+| provider spec 复核 `provider_spec_review` | 每 60 秒，`admin_only` 选主 | 停用其 provider spec 已不存在的 deployment；合同超额后暂停的 deployment 所用 spec 的认证标记为未验证，直到重新认证（§7.4.6） |
 | 授权时钟 `license_clock_tick` | 每 5 分钟 | 推进 `license_clock.high_water_at`（§8.17.7）。**实现期回写（P6，D35）**：`admin_only = false`，所有 role 的实例都参与选主 |
 | 授权状态记录 `license_state_record` | 每 60 秒，选主 | **实现期回写（P6，D6、E-T12-1、E-T14-1）**：比较内存评估与 `license_state` 行，状态变化时在以 `fence` 开头的事务中写 `license_state`、`audit_log`（`license.state_changed`）与 `license` outbox 事件；每日告警（`license_expiring`、`license_grace`、`license_over_limit`，进入 `lapsed` 时一次 `license_lapsed`）按 `dedup_key = <type>:<UTC 日期>` 写入，日期取 `t_eval` 的日期。比较基准 `from` 取自评估所用的同一份 `LicenseInputs` 快照，记录时只在库中状态等于 `from` 才写入，否则什么都不写（`Stale`）。`admin_only = false` |
 | 授权计数对账 `license_usage_reconcile` | 每日 00:30 UTC | 重新计数并修正 `license_usage`（§8.17.9），随后清除已回到上限以内的 `over_limit_since`（无有效授权时跳过）。**实现期回写（P6，E-T14-1）**：`admin_only = true`（DB 管理类工作，与 D35 原写的"全部 false"相比唯一的例外） |
@@ -9867,9 +9869,9 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 
 #### A.3.11 管理 UI
 
-共 87 项（页面 55 项，UI 能力 32 项）。
+共 86 项（页面 54 项，UI 能力 32 项）。
 
-页面清单（9 个顶层页、7 个顶层子页、39 个控制台页，共 55 项）以 `legacyPageRoutes.ts` 与 `ui/litellm-dashboard/src/app/(dashboard)/` 目录（41 个子目录去掉 `components/`、`hooks/`）为准，下表逐页一行；Rust 系统的 `console/` 需覆盖全部页面的能力，页面到新 API 的映射与验收见 §8.25.2、§8.25.3。
+页面清单（9 个顶层页、6 个顶层子页、39 个控制台页，共 54 项；`/mcp/oauth/callback` 页面已取消，见 §8.25.2 的页面取消说明）以 `legacyPageRoutes.ts` 与 `ui/litellm-dashboard/src/app/(dashboard)/` 目录（41 个子目录去掉 `components/`、`hooks/`）为准，下表逐页一行；Rust 系统的 `console/` 需覆盖全部页面的能力，页面到新 API 的映射与验收见 §8.25.2、§8.25.3。
 
 | 页面 | 类别 | 状态 |
 |---|---|---|

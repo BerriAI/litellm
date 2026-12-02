@@ -287,6 +287,7 @@ fn a_second_native_adapter_registers_without_touching_server_providers() {
             litellm_infra_providers_native::watsonx::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::watsonx::TEXT_PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::gigachat::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::reducto::PROVIDER_ID.to_owned(),
             "another_native".to_owned(),
         ])
     );

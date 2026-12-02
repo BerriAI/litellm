@@ -1074,7 +1074,12 @@ async fn only_consumed_kinds_leave_and_a_poisoned_event_is_named() {
 
     let kinds_without_usage: Vec<IntegrationEvent> = EventKind::ALL
         .iter()
-        .filter(|kind| !matches!(kind, EventKind::Usage | EventKind::UsageFailed))
+        .filter(|kind| {
+            !matches!(
+                kind,
+                EventKind::Usage | EventKind::UsageFailed | EventKind::RequestEnd
+            )
+        })
         .enumerate()
         .map(|(n, kind)| other_event(*kind, u64::try_from(n).unwrap()))
         .collect();

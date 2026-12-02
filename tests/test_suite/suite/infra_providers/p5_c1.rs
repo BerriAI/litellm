@@ -1441,13 +1441,19 @@ async fn lm_studio_takes_a_json_schema_response_format_and_refuses_json_object()
 }
 
 #[test]
-fn lm_studio_declares_chat_and_embeddings_and_no_decision_service() {
+fn lm_studio_declares_chat_and_embeddings_and_the_decision_service_only() {
     let spec = ProviderSpec::from_toml(spec_text("lm_studio")).unwrap();
     assert_eq!(
         spec.protocols.declared().collect::<Vec<_>>(),
         [SpecProtocol::Chat, SpecProtocol::Embeddings]
     );
-    assert!(spec.services.is_empty());
+    assert_eq!(
+        spec.services
+            .keys()
+            .map(|service| service.name())
+            .collect::<Vec<_>>(),
+        ["decisions"]
+    );
 }
 
 #[tokio::test]
