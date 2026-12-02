@@ -76,7 +76,9 @@ mod infra_license;
 
 mod e2e;
 
-mod server;
+pub(crate) mod server;
+
+mod p9_regression;
 
 mod protocol;
 
