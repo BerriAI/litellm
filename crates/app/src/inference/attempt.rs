@@ -15,7 +15,7 @@ use litellm_domain::router::retry::next_delay;
 use litellm_domain::router::timeouts::{RequestBudget, budget_allows};
 use litellm_domain::router::{ContinuityDomain, UpstreamErrorClass};
 use litellm_domain::usage::Usage;
-use litellm_domain::usage::event::{ErrorClass, RequestEnd, Timeline};
+use litellm_domain::usage::event::{ErrorClass, EventControls, RequestEnd, Timeline};
 use litellm_ports::billing::{OperationKey, SettleOutcome};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
@@ -249,15 +249,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// Records that every attempt of the request failed upstream, from the one place that knows
     /// the retries and fallbacks are over: no attempt's own event can say it is the last, so a
     /// trace closes the request's root span from this event (design §8.19.4). A request that asked
-    /// to be left out of logging or of some destinations leaves no such event, since the event
-    /// is not scoped to a destination by those controls. A failed write is logged and the request
+    /// to be left out of logging (`no_log`) leaves no such event; one that disabled some
+    /// destinations carries those controls, and delivery filters it like its usage events. A failed write is logged and the request
     /// goes on with its error.
     async fn record_request_end(
         &self,
         f: &Frozen<E>,
         error: &litellm_ports::provider::UpstreamError,
     ) {
-        if f.event_controls.no_log || !f.event_controls.disabled.is_empty() {
+        if f.event_controls.no_log {
             return;
         }
         let end = RequestEnd {
@@ -268,6 +268,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .map(|parent| parent.request_id),
             org: f.principal.org,
             team: f.principal.team,
+            key: f.principal.key,
+            controls: (f.event_controls != EventControls::default())
+                .then(|| f.event_controls.clone()),
             trace: f.trace,
             received: f.received,
             completed: self.svc.clock.now(),

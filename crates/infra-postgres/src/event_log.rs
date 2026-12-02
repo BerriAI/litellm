@@ -268,9 +268,9 @@ async fn set_watermark(
     Ok(())
 }
 
-/// The key of a usage event; other kinds carry none.
+/// The key of a usage or request-end event; other kinds carry none.
 fn key_of(row: &OutboxRow) -> Uuid {
-    if row.kind != EventKind::Usage {
+    if !matches!(row.kind, EventKind::Usage | EventKind::RequestEnd) {
         return NO_KEY;
     }
     row.metadata

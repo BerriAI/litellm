@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::{ApiKeyId, EventId, IntegrationId, OrgId, TeamId};
-use crate::usage::event::UsageEvent;
+use crate::usage::event::{RequestEnd, UsageEvent};
 
 /// Names match the `event_outbox.kind` CHECK one for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -121,15 +121,21 @@ pub const MASKED: &str = "[REDACTED]";
 
 impl IntegrationEvent {
     /// Whether the request this event belongs to leaves the destination `id` out (§8.19.5). Only a
-    /// usage event carries the request's controls, so audit, alert and every other event reach the
-    /// destination whatever a request asked.
+    /// usage event and a request-end event carry the request's controls, so audit, alert and every
+    /// other event reach the destination whatever a request asked.
     pub fn left_out_of(&self, id: IntegrationId) -> bool {
-        match &self.body {
-            EventBody::Usage(usage) => usage
+        match (&self.body, self.kind) {
+            (EventBody::Usage(usage), _) => usage
                 .controls
                 .as_ref()
                 .is_some_and(|controls| controls.disables(id)),
-            EventBody::Other(_) => false,
+            (EventBody::Other(value), EventKind::RequestEnd) => {
+                serde_json::from_value::<RequestEnd>(value.clone())
+                    .ok()
+                    .and_then(|end| end.controls)
+                    .is_some_and(|controls| controls.disables(id))
+            }
+            (EventBody::Other(_), _) => false,
         }
     }
 
