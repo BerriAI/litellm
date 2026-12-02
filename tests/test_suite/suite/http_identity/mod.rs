@@ -29,6 +29,7 @@ mod admin_sandbox;
 mod admin_scim;
 mod admin_search_tools;
 mod admin_settings;
+mod admin_settings_legacy_equivalents;
 mod admin_spend;
 mod admin_spend_exports;
 mod admin_teams;
