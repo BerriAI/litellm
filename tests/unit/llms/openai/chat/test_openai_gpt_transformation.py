@@ -3014,3 +3014,43 @@ def test_mid_stream_error_chunk_keeps_the_provider_fields_and_the_logged_code() 
     assert mapped.value.param == "temperature"
     assert relayed_provider_specific_fields(mapped.value) == {"detail": "kept"}
     assert mapped.value.code is None
+
+
+@pytest.mark.parametrize(
+    "provider_finish_reason, expected_finish_reason",
+    [
+        ("tool_calls", "stop"),
+        ("function_call", "stop"),
+        ("length", "length"),
+        ("stop", "stop"),
+    ],
+)
+def test_transform_choices_json_mode_reports_stop_only_for_tool_call_reasons(
+    provider_finish_reason, expected_finish_reason
+):
+    """json_mode folds a tool call into JSON content. Only tool-call reasons become
+    'stop'; a truncated ('length') or already-final reason must survive untouched."""
+    choice = [
+        {
+            "finish_reason": provider_finish_reason,
+            "index": 0,
+            "logprobs": None,
+            "message": {
+                "content": None,
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "json_tool_call", "arguments": '{"a": 1}'},
+                    }
+                ],
+            },
+        }
+    ]
+
+    out = OpenAIGPTConfig()._transform_choices(choices=choice, json_mode=True)
+
+    assert out[0].message.content == '{"a": 1}'
+    assert out[0].message.tool_calls is None
+    assert out[0].finish_reason == expected_finish_reason
