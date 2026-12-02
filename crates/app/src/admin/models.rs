@@ -22,6 +22,7 @@ use litellm_domain::ids::{CredentialId, DeploymentId, EventId, ModelGroupId, Org
 use litellm_domain::integrations::binding::origin_matches;
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
+use litellm_domain::router::lar1::validate_type as validate_lar1_type;
 use litellm_domain::router::policy::{
     Endpoint, check_extra_endpoints, validate_deployment_tags, validate_upstream_model,
 };
@@ -182,6 +183,7 @@ pub struct DeploymentDraft {
     pub tpm: Option<u64>,
     pub ptu_count: Option<u32>,
     pub cost_per_ptu_per_hour: Option<Decimal>,
+    pub lar1_type: Option<String>,
 }
 
 /// The fields of a deployment a write may change; an absent field stays as it is, and the nested
@@ -201,6 +203,7 @@ pub struct DeploymentPatch {
     pub tpm: Option<Option<u64>>,
     pub ptu_count: Option<Option<u32>>,
     pub cost_per_ptu_per_hour: Option<Option<Decimal>>,
+    pub lar1_type: Option<Option<String>>,
 }
 
 /// What a connection check is run against.
@@ -710,7 +713,7 @@ where
             tpm: draft.tpm,
             ptu_count: draft.ptu_count,
             cost_per_ptu_per_hour: draft.cost_per_ptu_per_hour,
-            lar1_type: None,
+            lar1_type: draft.lar1_type.clone(),
         }
     }
 
@@ -770,6 +773,9 @@ where
         }
         if let Some(cost) = patch.cost_per_ptu_per_hour {
             next.cost_per_ptu_per_hour = cost;
+        }
+        if let Some(lar1_type) = patch.lar1_type {
+            next.lar1_type = lar1_type;
         }
         self.check_deployment(&next, &group).await?;
         next.version = self
@@ -863,6 +869,7 @@ where
                     tpm: None,
                     ptu_count: None,
                     cost_per_ptu_per_hour: None,
+                    lar1_type: None,
                 };
                 let row = self.row_of(&draft, owner_org, DeploymentId::new(self.ids.ulid()), 1);
                 let mut fields = Fields::default();
@@ -905,6 +912,9 @@ where
             validate_upstream_model(group.kind, &d.upstream_model),
         );
         fields.check("tags", validate_deployment_tags(&d.tags));
+        if let Some(lar1_type) = &d.lar1_type {
+            fields.check("lar1_type", validate_lar1_type(lar1_type));
+        }
         fields.check("params", d.params.validate());
         fields.check(
             "params.extra_endpoints",
