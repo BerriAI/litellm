@@ -11,6 +11,7 @@ use litellm_ports::billing::{
     AdmissionBatch, AdmitError, ArmedTurn, BillingError, BillingRepo, BudgetScope, Lease,
     PeriodAnchor, SettlementBatch,
 };
+use litellm_test_suite::spans::SpanCapture;
 use ulid::Ulid;
 
 use super::{Ledger, Table, bounded, dec, monthly, settlement};
@@ -275,6 +276,34 @@ async fn a_turn_to_arm_needs_an_operation() {
             matches!(refused, AdmitError::InvalidBatch(_)),
             "{refused:?}"
         );
+        l.close().await;
+    })
+    .await;
+}
+
+/// adr_007 §5 measures G4 from the raw `billing.session_turn_txn` spans: the turn boundary ends
+/// exactly one such span and no span of the separate settle or admit transactions.
+#[tokio::test]
+async fn settle_and_arm_ends_one_session_turn_span_with_statement_counts() {
+    bounded(async {
+        let l = Ledger::open("billing_settle_and_arm_span", 2).await;
+        let request = session();
+        let first = arm(&l, turn(&l, request, 0, "0.40", "10.00")).await;
+        let op0 = first.admitted.ops[0].id;
+        let cap = SpanCapture::install();
+        l.repo
+            .settle_and_arm(
+                settle_turn(&l, op0, first.dispatched.lease, "0.25"),
+                turn(&l, request, 1, "0.40", "10.00"),
+                owner(),
+            )
+            .await
+            .unwrap();
+        let spans = cap.closed("billing.session_turn_txn");
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].contains_key("db.statements"), "{spans:?}");
+        assert!(cap.closed("billing.admit_txn").is_empty());
+        assert!(cap.closed("billing.settle_txn").is_empty());
         l.close().await;
     })
     .await;
