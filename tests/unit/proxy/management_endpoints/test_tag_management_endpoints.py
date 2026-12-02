@@ -226,6 +226,47 @@ async def test_update_tag():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent_fields", "written"),
+    [
+        ({}, {}),
+        ({"description": "new"}, {"description": "new"}),
+        ({"models": ["m-2"]}, {"models": ["m-2"], "model_info": "{}"}),
+        ({"description": None, "models": []}, {"description": None, "models": [], "model_info": "{}"}),
+    ],
+)
+async def test_update_tag_writes_description_and_models_only_when_the_request_sends_them(
+    sent_fields: Mapping[str, object], written: Mapping[str, object]
+) -> None:
+    from litellm.proxy.management_endpoints.tag_management_endpoints import update_tag
+    from litellm.types.tag_management import TagUpdateRequest
+
+    stored_tag: Final = SimpleNamespace(
+        tag_name="kept-tag",
+        description="keep me",
+        models=["m-1"],
+        budget_id=None,
+        created_at=datetime(2024, 1, 1),
+        updated_at=datetime(2024, 1, 1),
+        created_by="admin",
+    )
+    update_row: Final = AsyncMock(return_value=stored_tag)
+    mock_prisma: Final = SimpleNamespace(
+        db=SimpleNamespace(
+            litellm_tagtable=SimpleNamespace(find_unique=AsyncMock(return_value=stored_tag), update=update_row),
+            litellm_proxymodeltable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        )
+    )
+    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma), _tag_cache_doubles():
+        await update_tag(
+            tag=TagUpdateRequest.model_validate({"name": "kept-tag", **sent_fields}),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    update_row.assert_awaited_once_with(where={"tag_name": "kept-tag"}, data=dict(written))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("spend_fields", [{"spend": 0}, {}, {"spend": None}])
 async def test_update_tag_changes_spend_and_counter_only_when_provided(
     spend_fields: Mapping[str, float | None],
@@ -268,12 +309,7 @@ async def test_update_tag_changes_spend_and_counter_only_when_provided(
     assert response["message"] == "Tag reset-tag updated successfully"
     update_row.assert_awaited_once_with(
         where={"tag_name": "reset-tag"},
-        data={
-            "description": None,
-            "models": [],
-            "model_info": "{}",
-            **({"spend": spend_fields["spend"]} if spend_fields.get("spend") is not None else {}),
-        },
+        data={"spend": spend_fields["spend"]} if spend_fields.get("spend") is not None else {},
     )
     if spend_fields.get("spend") is not None:
         assert spend.memory["spend:tag:reset-tag"] == 0
@@ -489,7 +525,7 @@ async def test_update_tag_clears_or_sets_only_provided_budget_fields(
     from litellm.proxy.management_endpoints.tag_management_endpoints import update_tag
     from litellm.types.tag_management import TagUpdateRequest
 
-    existing_tag: Final = SimpleNamespace(budget_id="budget-1")
+    existing_tag: Final = SimpleNamespace(budget_id="budget-1", models=[])
     updated_tag: Final = SimpleNamespace(
         tag_name="budget-tag",
         description=None,
@@ -560,7 +596,7 @@ async def test_update_tag_explicit_null_clears_budget_duration():
     from litellm.types.tag_management import TagUpdateRequest
 
     budget_state = _BudgetState({"budget_id": "budget-1", "budget_duration": "30d"})
-    existing_tag = SimpleNamespace(budget_id="budget-1")
+    existing_tag = SimpleNamespace(budget_id="budget-1", models=[])
     updated_tag = SimpleNamespace(
         tag_name="budget-tag",
         description=None,

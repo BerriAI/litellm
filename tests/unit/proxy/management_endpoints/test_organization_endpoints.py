@@ -1825,3 +1825,80 @@ def test_organization_info_response_keeps_budget_reset_at():
     )
 
     assert response.model_dump()["litellm_budget_table"]["budget_reset_at"] == reset_at
+
+
+async def _run_legacy_budget_reassignment(
+    monkeypatch: pytest.MonkeyPatch, *, body: dict[str, object], user_role: str, budget_exists: bool = True
+) -> AsyncMock:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints import organization_endpoints
+    from litellm.proxy.management_endpoints.organization_endpoints import update_organization
+    from litellm.proxy.utils import jsonify_object
+
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.jsonify_object = jsonify_object
+    existing_org = MagicMock()
+    existing_org.budget_id = "budget-old"
+    existing_org.metadata = {}
+    mock_prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(return_value=existing_org)
+    mock_prisma_client.db.litellm_organizationtable.update = AsyncMock(return_value=MagicMock())
+    mock_prisma_client.db.litellm_budgettable.update = AsyncMock()
+    mock_prisma_client.writer_db = MagicMock()
+    mock_prisma_client.writer_db.litellm_budgettable.find_unique = AsyncMock(
+        return_value=MagicMock(model_dump=lambda: {"budget_id": "budget-new"}) if budget_exists else None
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    monkeypatch.setattr(organization_endpoints, "verify_org_access", AsyncMock())
+
+    request = MagicMock()
+    request.json = AsyncMock(return_value=body)
+    await update_organization(
+        request=request, user_api_key_dict=UserAPIKeyAuth(user_role=user_role, user_id="user-1")
+    )
+    return mock_prisma_client
+
+
+@pytest.mark.asyncio
+async def test_legacy_update_points_the_organization_at_a_different_existing_budget(monkeypatch):
+    from litellm.proxy._types import LitellmUserRoles
+
+    prisma = await _run_legacy_budget_reassignment(
+        monkeypatch,
+        body={"organization_id": "org-1", "budget_id": "budget-new"},
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+
+    assert prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]["budget_id"] == "budget-new"
+    prisma.db.litellm_budgettable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_legacy_update_keeps_the_organization_budget_when_the_same_budget_id_is_sent(monkeypatch):
+    from litellm.proxy._types import LitellmUserRoles
+
+    prisma = await _run_legacy_budget_reassignment(
+        monkeypatch,
+        body={"organization_id": "org-1", "budget_id": "budget-old", "organization_alias": "renamed"},
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+
+    assert "budget_id" not in prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_role", "budget_exists", "status_code"),
+    [("org_admin", True, 403), ("proxy_admin", False, 400)],
+)
+async def test_legacy_update_refuses_a_budget_reassignment_it_cannot_honor(
+    monkeypatch, user_role, budget_exists, status_code
+):
+    with pytest.raises(HTTPException) as exc:
+        await _run_legacy_budget_reassignment(
+            monkeypatch,
+            body={"organization_id": "org-1", "budget_id": "budget-new"},
+            user_role=user_role,
+            budget_exists=budget_exists,
+        )
+
+    assert exc.value.status_code == status_code
