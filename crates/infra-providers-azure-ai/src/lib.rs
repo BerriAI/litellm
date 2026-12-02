@@ -34,6 +34,8 @@ use litellm_protocol::{chat, embeddings, images, messages, ocr, rerank, response
 use litellm_util::secret::SecretValue;
 use url::Url;
 
+mod doc_intelligence;
+
 pub const PROVIDER_ID: &str = "azure_ai";
 pub const DEFAULT_API_VERSION: &str = "2024-05-01-preview";
 const CHAT_SPEC: &str = include_str!("../specs/azure_ai.toml");
@@ -130,13 +132,17 @@ pub fn family_protocols(model: &str) -> ProtocolSet {
             .collect()
     } else if model.starts_with(COHERE_RERANK_PREFIX) {
         ProtocolSet::EMPTY.with(Protocol::Rerank)
-    } else if model.starts_with(MISTRAL_OCR_PREFIX) {
+    } else if model.starts_with(MISTRAL_OCR_PREFIX) || doc_intelligence::serves(&model) {
         ProtocolSet::EMPTY.with(Protocol::Ocr)
     } else if sold_by_azure(&model) {
         ProtocolSet::EMPTY.with(Protocol::Responses)
     } else {
         ProtocolSet::EMPTY
     }
+}
+
+fn is_doc_intelligence(d: &DeploymentView<'_>) -> bool {
+    doc_intelligence::serves(&upstream_model_of(d.row, d.captured_model).to_ascii_lowercase())
 }
 
 fn family_of_deployment(d: &DeploymentView<'_>) -> ProtocolSet {
@@ -363,6 +369,7 @@ pub struct AzureAiAdapter {
     chat_completion_tokens: Arc<CompatAdapter>,
     claude: Arc<CompatAdapter>,
     services: Arc<CompatAdapter>,
+    doc_intelligence: doc_intelligence::DocIntelligence,
     host: OnceLock<Arc<AzureAuth>>,
 }
 
@@ -378,6 +385,7 @@ impl AzureAiAdapter {
             )?),
             claude: Arc::new(build_builtin(CLAUDE_SPEC, &[], deps, &NO_QUIRKS)?),
             services: Arc::new(build_builtin(SERVICES_SPEC, &[], deps, &NO_QUIRKS)?),
+            doc_intelligence: doc_intelligence::DocIntelligence::new(deps),
             host: OnceLock::new(),
         })
     }
@@ -588,6 +596,9 @@ impl CostBoundProvider for AzureAiAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        if req.protocol() == Protocol::Ocr && is_doc_intelligence(d) {
+            return self.doc_intelligence.bound(d, req, price);
+        }
         if family_of_deployment(d).contains(req.protocol()) {
             return self.services.bound(d, req, price);
         }
@@ -657,6 +668,9 @@ impl OcrProvider for AzureAiAdapter {
     fn ocr<'a>(&'a self, call: Call<'a, ocr::Request>) -> UnaryResult<'a, ocr::Response> {
         Box::pin(async move {
             guard_family!(call, Protocol::Ocr);
+            if is_doc_intelligence(call.deployment) {
+                return self.doc_intelligence.ocr(call).await;
+            }
             let base = resource_base(call.deployment);
             let mapped = chat_credentials(&base, call.credentials);
             retarget!(call, base, mapped, self.services, ocr)

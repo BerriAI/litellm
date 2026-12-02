@@ -6,12 +6,19 @@ use std::future::Future;
 
 use litellm_domain::ids::{DeploymentId, UserId};
 
+use crate::jobs::{LeaderEpoch, LeaderLease};
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AttestationError {
     #[error("an attestation needs contract evidence: a non-empty list of objects")]
     EvidenceMissing,
     #[error("the attesting user does not exist")]
     UnknownUser,
+    #[error("leader epoch {mine} is stale, the current epoch is {current}")]
+    Fenced {
+        mine: LeaderEpoch,
+        current: LeaderEpoch,
+    },
     #[error("database error: {0}")]
     Persistence(String),
 }
@@ -55,14 +62,28 @@ pub trait SpecAttestationRepo: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<BTreeSet<(String, [u8; 32])>, AttestationError>> + Send;
 
-    /// Flags the attestation as breached by `deployment`'s overage; returns whether an attestation
-    /// that was not flagged yet was flagged.
+    /// Fenced by `lease`: flags the attestation as breached by `deployment`'s overage; returns
+    /// whether an attestation that was not flagged yet was flagged.
     fn flag_breach(
         &self,
+        lease: &LeaderLease,
         spec_id: &str,
         spec_hash: &[u8; 32],
         deployment: DeploymentId,
     ) -> impl Future<Output = Result<bool, AttestationError>> + Send;
+}
+
+/// Disables the deployments whose provider spec is gone (§7.4.6): they are never routed to
+/// another provider.
+pub trait SpecDependents: Send + Sync {
+    /// Fenced by `lease`: sets every listed deployment that is still live and enabled to disabled,
+    /// bumps the configuration revision of its scope and audits it in the same transaction.
+    /// Returns the deployments that changed.
+    fn disable(
+        &self,
+        lease: &LeaderLease,
+        deployments: &[DeploymentId],
+    ) -> impl Future<Output = Result<Vec<DeploymentId>, AttestationError>> + Send;
 }
 
 /// How a provider spec declares its trust (§7.4.3): `Builtin` ships with the gateway,
@@ -106,4 +127,17 @@ pub trait AttestationStates: Send + Sync {
     ) -> impl Future<
         Output = Result<std::collections::BTreeMap<(String, [u8; 32]), bool>, AttestationError>,
     > + Send;
+}
+
+/// A served spec that carries an attestation: its id and content hash.
+pub type AttestedSpec = (String, [u8; 32]);
+
+/// What the appended specs being served answer, read at each run of the spec review.
+pub trait ServedSpecs: Send + Sync {
+    /// The attested spec served under `name`, an id or an alias.
+    fn attested(&self, name: &str) -> Option<AttestedSpec>;
+
+    /// Whether `provider` still has its spec: false only for a name that an appended spec served
+    /// when the adapters were built and that no loaded spec carries now.
+    fn serves(&self, provider: &str) -> bool;
 }

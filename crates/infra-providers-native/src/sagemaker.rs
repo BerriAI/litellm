@@ -14,7 +14,7 @@
 //! identity are refused. NOT implemented: streaming (`invocations-response-stream`), `n` (the
 //! reference maps it to `best_of`), a zero temperature (the reference rewrites it to 0.01), the
 //! inference component and custom attribute headers, embeddings, the Messages API variant
-//! (`sagemaker_chat`) and Nova (`sagemaker_nova`). Usage is estimated, the cap is not treated as
+//! (`sagemaker_chat`) and Nova (`sagemaker_nova`) here: both are `infra-providers-aws`. Usage is estimated, the cap is not treated as
 //! enforced.
 
 use std::sync::Arc;
