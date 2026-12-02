@@ -692,7 +692,6 @@ impl AdminRig {
             .merge(routing_subscription_routes)
             .merge(beta_header_routes)
             .merge(provider_budget_routes)
-            .merge(health_routes)
             .merge(public);
         AdminRig {
             base,
