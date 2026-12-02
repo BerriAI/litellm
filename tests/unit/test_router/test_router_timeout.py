@@ -799,6 +799,7 @@ def _ttft_chat_chunk(delta: Mapping[str, object], finish: str | None = None) -> 
 _OMITTED: Final = object()
 
 
+@pytest.mark.usefixtures("stream_clock")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_value, expected",
@@ -810,6 +811,8 @@ _OMITTED: Final = object()
         (10**400, 0.2),
         ("nan", 0.2),
         ("1e400", 0.2),
+        (0, 0.2),
+        (-1, 0.2),
         ("0.3", 0.3),
     ),
     ids=(
@@ -820,6 +823,8 @@ _OMITTED: Final = object()
         "int-past-float-range",
         "nan",
         "infinite",
+        "zero",
+        "negative",
         "request-value",
     ),
 )
@@ -871,12 +876,16 @@ class _TTFTByteStream(httpx.AsyncByteStream):
     def __init__(self, clock: _ManualClock, frames: tuple[tuple[float, bytes], ...]) -> None:
         self.clock: Final = clock
         self.frames: Final = frames
+        self.closed: Final = asyncio.Event()
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for delay, frame in self.frames:
             if delay:
                 await self.clock.elapse(delay)
             yield frame
+
+    async def aclose(self) -> None:
+        self.closed.set()
 
 
 def _ttft_router(
@@ -1463,6 +1472,92 @@ async def test_stream_ttft_responses_holds_lifecycle_until_output_and_exempts_ba
     assert route.call_count == (1 if background else 2)
 
 
+def _ttft_reasoning_item_event(kind: str) -> bytes:
+    event: Final = {
+        "type": kind,
+        "output_index": 0,
+        "sequence_number": 1,
+        "item": {"type": "reasoning", "id": "rs-ttft", "summary": []},
+    }
+    return f"data: {json.dumps(event)}\n\n".encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text_after, served", ((0.3, "fallback"), (0.03, "primary")), ids=("silent-reasoning", "text-in-time")
+)
+async def test_stream_ttft_responses_counts_hidden_reasoning_items_as_no_output(
+    text_after: float,
+    served: str,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    route: Final = respx_mock.post("https://ttft.invalid/v1/responses").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                stream=_TTFTByteStream(
+                    stream_clock,
+                    (
+                        (0.0, _ttft_response_event("response.created", "primary")),
+                        (0.01, _ttft_reasoning_item_event("response.output_item.added")),
+                        (0.01, _ttft_reasoning_item_event("response.output_item.done")),
+                        (text_after, _ttft_response_event("response.output_text.delta", "primary")),
+                        (0.0, _ttft_response_event("response.completed", "primary")),
+                    ),
+                ),
+            ),
+            httpx.Response(200, content=_ttft_answer("responses", "fallback")),
+        ]
+    )
+    router: Final = _ttft_router()
+    response: Final = await router.aresponses(model="primary", input="hi", stream=True)
+    events: Final = tuple([event async for event in response])
+    reasoning_events: Final = ("response.output_item.added", "response.output_item.done") if served == "primary" else ()
+    assert tuple(event.type for event in events) == (
+        "response.created",
+        *reasoning_events,
+        "response.output_text.delta",
+        "response.completed",
+    )
+    assert tuple(event.delta for event in events if event.type == "response.output_text.delta") == (served,)
+    assert route.call_count == (2 if served == "fallback" else 1)
+
+
+@pytest.mark.asyncio
+async def test_stream_ttft_responses_expiry_closes_stalled_stream_before_fallback_answers(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    stalled: Final = _TTFTByteStream(
+        stream_clock,
+        (
+            (0.0, _ttft_response_event("response.created", "primary")),
+            (0.15, _ttft_response_event("response.output_text.delta", "primary")),
+            (0.0, _ttft_response_event("response.completed", "primary")),
+        ),
+    )
+    _ = respx_mock.post("https://ttft.invalid/v1/responses").mock(
+        side_effect=[
+            httpx.Response(200, stream=stalled),
+            httpx.Response(200, content=_ttft_answer("responses", "fallback")),
+        ]
+    )
+    router: Final = _ttft_router()
+    response: Final = await router.aresponses(model="primary", input="hi", stream=True)
+    response.outlive_consumer_until_settled()
+    text_and_primary_closed: Final = tuple(
+        [
+            (event.delta, stalled.closed.is_set())
+            async for event in response
+            if event.type == "response.output_text.delta"
+        ]
+    )
+    assert text_and_primary_closed == (("fallback", True),)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caller", (False, True), ids=("deployment", "caller"))
 async def test_stream_ttft_middle_hop_cools_only_deployment_deadline_with_shared_logging(
@@ -1561,6 +1656,7 @@ async def test_stream_ttft_timeout_cools_only_a_deployment_configured_stall(
     assert router.health().failures_this_minute("ttft-primary") == (0 if caller else 1)
 
 
+@pytest.mark.usefixtures("stream_clock")
 @pytest.mark.asyncio
 async def test_stream_ttft_timeout_and_caller_marker_are_in_logging_params(
     respx_mock: respx.MockRouter,

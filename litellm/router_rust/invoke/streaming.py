@@ -95,6 +95,9 @@ if TYPE_CHECKING:
 # hitting either cap commits the stream instead.
 MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS: Final = 200
 MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS: Final = 200
+_RESPONSES_EMPTY_ANNOUNCEMENT_EVENT_TYPES: Final = frozenset(
+    {"response.output_item.added", "response.content_part.added", "response.reasoning_summary_part.added"}
+)
 
 _RESPONSES_TERMINAL_EVENT_TYPES: Final = (
     ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
@@ -1853,6 +1856,27 @@ def _responses_stream_holds_event(item: object, held_event_count: int) -> bool:
     return getattr(item, "type", None) in PRE_OUTPUT_LIFECYCLE_EVENT_TYPES
 
 
+def _responses_output_item_type(event: object) -> object:
+    output_item: Final = getattr(event, "item", None)
+    fields: Final = as_str_mapping(output_item)
+    return fields.get("type") if fields is not None else getattr(output_item, "type", None)
+
+
+def _responses_event_is_model_output(item: object) -> bool:
+    from litellm.responses.streaming_iterator import PRE_OUTPUT_LIFECYCLE_EVENT_TYPES
+
+    event_type: Final = getattr(item, "type", None)
+    if event_type in PRE_OUTPUT_LIFECYCLE_EVENT_TYPES or event_type in _RESPONSES_EMPTY_ANNOUNCEMENT_EVENT_TYPES:
+        return False
+    return event_type != "response.output_item.done" or _responses_output_item_type(item) != "reasoning"
+
+
+def _responses_holds_before_output(item: object, held_event_count: int, first_output_timed: bool) -> bool:
+    if not first_output_timed:
+        return _responses_stream_holds_event(item, held_event_count)
+    return held_event_count < MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS and not _responses_event_is_model_output(item)
+
+
 def _responses_event_announces_background_run(item: object) -> bool:
     return getattr(getattr(item, "response", None), "background", None) is True
 
@@ -2159,9 +2183,8 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
 ) -> BaseResponsesAPIStreamingIterator:
     """``_aresponses_streaming_iterator``: pre-output lifecycle events are held while a fallback can take
     over; a mid-stream error falls back through the core, continuing after text."""
-    from litellm.responses.streaming_iterator import PRE_OUTPUT_LIFECYCLE_EVENT_TYPES
-
     source_iterator: Final = response
+    first_output_timed: Final = deadline is not None and expired is not None
     attempt.take_outcome()
 
     def background_stream_can_release(item: object) -> bool:
@@ -2183,12 +2206,7 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
         try:
             source: Final = cast("AsyncIterator[object]", source_iterator)  # cast-ok: an async stream
             items: Final = (
-                _until_first_output(
-                    source,
-                    deadline,
-                    lambda item: getattr(item, "type", None) not in PRE_OUTPUT_LIFECYCLE_EVENT_TYPES,
-                    expired,
-                )
+                _until_first_output(source, deadline, _responses_event_is_model_output, expired)
                 if deadline is not None and expired is not None
                 else source
             )
@@ -2199,7 +2217,11 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
             ):
                 if not response_id_exposed and background_stream_can_release(item):
                     response_id_exposed = True
-                if not output_started and not response_id_exposed and _responses_stream_holds_event(item, len(held)):
+                if (
+                    not output_started
+                    and not response_id_exposed
+                    and _responses_holds_before_output(item, len(held), first_output_timed)
+                ):
                     held = (*held, item)
                     continue
                 for held_event in held:
@@ -2334,6 +2356,14 @@ def _responses_stream_retries(
     return status_code is None or attempt.should_retry_status(status_code)
 
 
+async def _close_superseded_responses_source(source_iterator: BaseResponsesAPIStreamingIterator) -> None:
+    from litellm.responses.streaming_iterator import settle_responses_stream_after_consumer_left
+
+    with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+        _ = await settle_responses_stream_after_consumer_left(source_iterator, drain=False)
+        await aclose_if_supported(source_iterator)
+
+
 async def _responses_recover_stream_error(
     attempt: StreamAttempt,
     e: MidStreamFallbackError,
@@ -2347,9 +2377,7 @@ async def _responses_recover_stream_error(
     when a retry or a fallback answers."""
     last_error: MidStreamFallbackError = e  # rebind-ok: the newest failure once a retry also failed
     if _responses_stream_retries(attempt, e, source_iterator, output_started):
-        if hasattr(source_iterator, "aclose"):
-            with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                await aclose_if_supported(source_iterator)
+        await _close_superseded_responses_source(source_iterator)
         await attempt.failure_recorded()
         trigger: Final = _mid_stream_retry_trigger(e)
         retried: Final = await attempt.retry(trigger)
