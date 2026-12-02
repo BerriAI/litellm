@@ -9,7 +9,7 @@ use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
     agent_identity, agents, beta_headers, claude_code_plugins, compliance as admin_compliance,
-    mcp_settings, memories, policies, policy_templates, prompts, provider_budgets, router_profiles,
+    mcp_settings, memories, policies, policy_templates, prompts, provider_budgets, router_insight, router_profiles,
     sandbox, search_tools, skills, subscription_accounts, vector_stores,
     workflows as admin_workflows,
 };
@@ -57,7 +57,9 @@ use litellm_app::resources::{BindingSealer, Deleters, ManagedResourceService, Re
 use litellm_app::platform::compliance::ComplianceAdmin;
 use litellm_app::platform::workflows::WorkflowService;
 use litellm_app::router::smart::Embedder;
+use litellm_app::router::smart::adaptive::AdaptiveAccumulator;
 use litellm_app::router::smart::admin::RouterProfileAdmin;
+use litellm_app::router::smart::insight::RouterProfileInsight;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
 };
@@ -69,7 +71,9 @@ use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_documents::ZipInspector;
 use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
+use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
+use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::audit::PgAuditSink;
@@ -473,6 +477,9 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) team_sealer: Arc<PgTeamSealer>,
     pub(crate) vector_store_resources: VectorStoreResourceParts,
     pub(crate) beta_headers: BetaHeadersParts,
+    /// The adaptive router updates of this instance, shown by the state route and flushed by the
+    /// loop that startup spawns.
+    pub(crate) adaptive: Arc<AdaptiveAccumulator>,
 }
 
 /// What the beta header catalog management routes need besides the pools.
@@ -534,6 +541,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         team_sealer,
         vector_store_resources,
         beta_headers,
+        adaptive,
     } = parts;
     let resource_routes = platform_resource_routes(identity, pools, &team_sealer);
     let tools = Arc::new(SearchToolService::new(
@@ -657,6 +665,17 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         )),
         identity.edge(),
     );
+    let router_insight_routes = router_insight::router(
+        identity.admin_auth(),
+        Arc::new(RouterProfileInsight::new(
+            PgRouterProfileAdminRepo::new(pools),
+            PgAdaptiveStore::new(pools),
+            PgSmartInsightRepo::new(pools),
+            adaptive,
+            identity.license(),
+        )),
+        identity.edge(),
+    );
     let identity_routes = agent_identity::router(
         identity.admin_auth(),
         Arc::new(AgentIdentityAdmin::new(
@@ -693,6 +712,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(compliance_routes)
         .merge(subscription_routes)
         .merge(router_profile_routes)
+        .merge(router_insight_routes)
         .merge(identity_routes)
         .merge(provider_budget_routes)
         .merge(beta_header_routes)

@@ -3,11 +3,13 @@
 //! Trait contracts and shared wire types between the application layer and infrastructure.
 
 pub mod a2a;
+pub mod adaptive;
 pub mod agent_identity;
 pub mod admin;
 pub mod alerting;
 pub mod async_jobs;
 pub mod audit;
+pub mod autorouter_baseline;
 pub mod auth;
 pub mod billing;
 pub mod billing_import;
@@ -67,6 +69,7 @@ pub mod session;
 pub mod session_summary;
 pub mod sessions;
 pub mod settings;
+pub mod smart_insight;
 pub mod spec_attestation;
 pub mod spend;
 pub mod spend_exports;

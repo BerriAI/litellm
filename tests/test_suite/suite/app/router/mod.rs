@@ -6,6 +6,7 @@ mod health;
 mod p5_owner_filter;
 mod prefix_affinity;
 mod select;
+mod smart_adaptive;
 mod smart_semantic;
 mod budget_window;
 mod priority_queue;
