@@ -72,6 +72,10 @@ async def flush_accounting_deliveries(
                 proxy_logging_obj.internal_usage_cache.dual_cache,
                 windows=applied.windows,
             )
+        if result.deferred:
+            verbose_proxy_logger.info(
+                "Accounting delivery left %d requests for the next flush after a lock timeout", result.deferred
+            )
         if result.parked:
             verbose_proxy_logger.error(
                 "Accounting delivery parked %d requests after isolated failures", len(result.parked)

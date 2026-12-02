@@ -68,6 +68,7 @@ class DeliveryProjection:
 class DeliveryBatchResult:
     applied: int = 0
     failed: int = 0
+    deferred: int = 0
     parked: tuple[str, ...] = ()
     error: str | None = None
 
@@ -212,8 +213,8 @@ class AccountingDeliveryRepository:
         except Exception as error:  # noqa: BLE001  # roll back all destinations before recording a retry
             if not claimed:
                 raise
-            if _is_contention(error):
-                return DeliveryBatchResult(error=type(error).__name__)
+            if _is_contention(error) and all(row.attempts == 0 for row in claimed):
+                return DeliveryBatchResult(deferred=len(claimed), error=type(error).__name__)
             return await self._record_failure(claimed, error, max_attempts)
 
     async def _record_failure(

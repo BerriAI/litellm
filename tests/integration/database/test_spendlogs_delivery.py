@@ -227,8 +227,11 @@ async def test_worker_rolls_back_destinations_and_parks_only_isolated_failure(
 
 
 @pytest.mark.asyncio
-async def test_a_locked_database_never_parks_a_valid_delivery(delivery_database, delivery_client):
-    _insert(delivery_database, (_row("valid"),))
+async def test_a_locked_database_leaves_new_deliveries_untouched_and_never_parks_a_retried_one(
+    delivery_database, delivery_client
+):
+    _insert(delivery_database, (_row("new"), _row("retried")))
+    delivery_database.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 1 WHERE delivery_id = 'retried'""")
 
     async def apply(transaction, deliveries):
         await transaction.execute_raw("SET LOCAL lock_timeout = '50ms'")
@@ -241,15 +244,18 @@ async def test_a_locked_database_never_parks_a_valid_delivery(delivery_database,
         urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
     ) as locker:
         locker.execute("LOCK TABLE totals IN ACCESS EXCLUSIVE MODE")
-        for _ in range(4):
-            result = await repository.apply_pending(apply, max_attempts=2)
-            assert result.failed == 1 and result.parked == ()
+        for _ in range(3):
+            new = await repository.apply_pending(apply, max_attempts=2, retry_only=False)
+            assert (new.applied, new.failed, new.deferred, new.parked) == (0, 0, 1, ())
+            retried = await repository.apply_pending(apply, max_attempts=2, retry_only=True)
+            assert (retried.applied, retried.failed, retried.deferred, retried.parked) == (0, 1, 0, ())
             delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = CURRENT_TIMESTAMP')
-    assert delivery_database.execute('SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery"').fetchall() == [
-        ("pending", 4)
-    ]
-    assert (await repository.apply_pending(apply, max_attempts=2)).applied == 1
-    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
+    assert delivery_database.execute(
+        'SELECT delivery_id, state::text, attempts FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id'
+    ).fetchall() == [("new", "pending", 0), ("retried", "pending", 4)]
+    assert (await repository.apply_pending(apply, max_attempts=2, retry_only=False)).applied == 1
+    assert (await repository.apply_pending(apply, max_attempts=2, retry_only=True)).applied == 1
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
 
 
 @pytest.mark.asyncio
