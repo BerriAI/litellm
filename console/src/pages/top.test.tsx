@@ -36,6 +36,24 @@ async function openChat(who: 'member' | 'org_admin' = 'member') {
   return { gateway, user: userEvent.setup() };
 }
 
+/** The seeded gateway has no MCP server, so the list of the servers the caller may see is answered
+ * in the route's own shape; every other call is the live one. */
+function stubVisibleServers(names: string[]) {
+  const live = runtime.fetch;
+  runtime.fetch = async (input, init) => {
+    if (new URL(String(input)).pathname !== '/admin/v1/me/mcp-servers') return live(input, init);
+    const items = names.map((name) => ({
+      server_id: `id-${name}`,
+      name,
+      transport: 'http',
+      auth: 'none',
+      credential: null,
+      missing_variables: [],
+    }));
+    return new Response(JSON.stringify({ items }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+}
+
 async function ask(user: ReturnType<typeof userEvent.setup>, text: string) {
   await user.type(screen.getByLabelText(say('fields.message')), text);
   await user.click(screen.getByRole('button', { name: say('actions.send') }));
@@ -311,10 +329,58 @@ describe('top', () => {
     expect(document.body.textContent).not.toContain(typed);
   });
 
-  it('chat::mcp_attach', async () => {
+  it('chat::mcp_attach_says_when_no_server_is_visible', async () => {
     await openChat();
     const section = await sectionOf('chat', 'mcp_attach');
-    within(section).getByText(say('kit.unavailable'));
+    await within(section).findByText(say('pages.chat.mcp_none'));
+    expect(within(section).queryByRole('checkbox')).toBeNull();
+  });
+
+  it('chat::mcp_attach_offers_the_tools_of_the_checked_servers_and_returns_their_results_to_the_model', async () => {
+    const { user } = await openChat();
+    stubVisibleServers(['docs', 'billing']);
+    model.tools = [{ name: 'docs-search', description: 'search the docs', inputSchema: { type: 'object' } }];
+    model.replies.push(
+      { tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'docs-search', arguments: '{"q":"rust"}' } }] },
+      { content: 'found rust docs' },
+    );
+    cleanup();
+    renderApp('/chat');
+    await waitFor(() => expect(screen.getByLabelText(say('fields.model'))).toHaveValue('model-a'));
+    const section = await sectionOf('chat', 'mcp_attach');
+    const boxes = await within(section).findAllByRole('checkbox');
+    expect(boxes.map((box) => (box as HTMLInputElement).checked)).toEqual([false, false]);
+    await user.click(within(section).getByLabelText('docs'));
+    await ask(user, 'look it up');
+    await screen.findByText(/found rust docs/);
+    const listed = model.seen.filter((entry) => entry.url.startsWith('/mcp-rest/tools/list'));
+    expect(listed.map((entry) => entry.mcpServers)).toEqual(['docs']);
+    const called = model.seen.filter((entry) => entry.url === '/mcp-rest/tools/call');
+    expect(called.map((entry) => [entry.mcpServers, entry.body?.name, entry.body?.arguments])).toEqual([
+      ['docs', 'docs-search', { q: 'rust' }],
+    ]);
+    const [first, second] = model.completions();
+    expect(first?.body?.stream).toBe(false);
+    expect(first?.body?.tools?.map((tool) => tool.function.name)).toEqual(['docs-search']);
+    const sent = second?.body?.messages ?? [];
+    const back = sent[sent.length - 1];
+    expect([back?.role, back?.tool_call_id, back?.content]).toEqual(['tool', 'call-1', 'result of docs-search']);
+    await screen.findByText(/docs-search: result of docs-search/);
+    // The tool routes take the playground key as a Bearer and no session cookie.
+    for (const entry of [...listed, ...called]) {
+      expect(entry.authorization).toMatch(/^Bearer \S+/);
+      expect(entry.cookie).toBeUndefined();
+    }
+  });
+
+  it('chat::mcp_attach_sends_nothing_to_the_tool_routes_while_no_server_is_checked', async () => {
+    const { user } = await openChat();
+    model.says.push('plain answer');
+    await ask(user, 'hello');
+    await screen.findByText(/plain answer/);
+    expect(model.seen.filter((entry) => entry.url.startsWith('/mcp-rest'))).toEqual([]);
+    expect(model.completions()[0]?.body?.stream).toBe(true);
+    expect(model.completions()[0]?.body?.tools).toBeUndefined();
   });
 
   it('chat::attachments', async () => {
