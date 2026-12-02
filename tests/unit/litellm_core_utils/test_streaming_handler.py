@@ -1840,10 +1840,10 @@ async def test_in_body_server_error_frame_raises_a_fallback_error_with_the_frame
 async def test_in_body_timeout_frame_raises_litellm_timeout_like_a_read_timeout(
     async_stream: bool, route: str, prefix: str, code: int | str, logging_obj: Logging
 ) -> None:
-    error: Final = {"message": "Connection timed out.", "type": "invalid_request_error", "code": code}
+    error: Final = {"message": "Upstream gave up.", "type": "invalid_request_error", "code": code}
     response: Final = _error_frame_stream_wrapper(route, prefix, error, async_stream, logging_obj)
 
-    with pytest.raises(litellm.Timeout, match=r"Connection timed out\.") as excinfo:
+    with pytest.raises(litellm.Timeout, match=r"Upstream gave up\.") as excinfo:
         _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
 
     assert not isinstance(excinfo.value, MidStreamFallbackError)
