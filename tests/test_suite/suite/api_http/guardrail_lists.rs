@@ -784,3 +784,84 @@ async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() 
     })
     .await;
 }
+
+/// One settled usage event of an attached guardrail operation, as the ledger keeps it.
+async fn settled_guardrail_cost(
+    site: &Site,
+    request: RequestId,
+    resource: Ulid,
+    (attached_role, cost): (&str, &str),
+) {
+    sqlx::query(
+        "INSERT INTO spend_events
+           (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot, role,
+            attached_role, origin, org_id, team_id, resource_kind, resource_id, charge_policy,
+            status, catalog_version_id, overrides_revision, cost, price_missing, detail,
+            cost_breakdown)
+         VALUES (now(), $1, $2, $3, 0, 0, 1, 'attached', $4, 'user', $5, $6, 'guardrail', $7,
+                 'billable', 'settled', $8, 0, $9::numeric, false, '{}', '{}')",
+    )
+    .bind(Uuid::from(Ulid::new()))
+    .bind(Uuid::from(Ulid::new()))
+    .bind(Uuid::from(request.ulid()))
+    .bind(attached_role)
+    .bind(Uuid::from(site.a.org))
+    .bind(Uuid::from(site.a.team))
+    .bind(Uuid::from(resource))
+    .bind(Uuid::from(Ulid::new()))
+    .bind(cost)
+    .execute(&site.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn result_rows_carry_what_the_ledger_settled_for_the_check() {
+    bounded(async {
+        let site = Site::open("cfl_verdict_cost").await;
+        let guardrail = Ulid::new();
+        let writer = PgGuardrailVerdictWriter::new(&site.pools, Arc::new(SystemClock));
+        let billed = verdict(&site, guardrail, GuardrailStatus::Success, 7);
+        let unbilled = verdict(&site, guardrail, GuardrailStatus::Success, 9);
+        for v in [&billed, &unbilled] {
+            writer.write(v).await.unwrap();
+        }
+        settled_guardrail_cost(
+            &site,
+            billed.request,
+            guardrail,
+            ("guardrail_pre", "0.0123"),
+        )
+        .await;
+        settled_guardrail_cost(&site, billed.request, guardrail, ("guardrail_post", "5")).await;
+        settled_guardrail_cost(&site, billed.request, Ulid::new(), ("guardrail_pre", "9")).await;
+
+        let events = logged_events(&site).await;
+        GuardrailLogging::new(Arc::new(PgGuardrailResults::new(&site.pools)))
+            .handle(&events)
+            .await
+            .unwrap();
+        let cost = |request: RequestId| {
+            let pool = site.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, rust_decimal::Decimal>(
+                    "SELECT cost FROM guardrail_results WHERE request_id = $1",
+                )
+                .bind(Uuid::from(request.ulid()))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                .to_string()
+            }
+        };
+        assert_eq!(
+            cost(billed.request).await,
+            "0.0123",
+            "the check's own operation, not another mode's or another guardrail's"
+        );
+        assert_eq!(cost(unbilled.request).await, "0");
+        site.close().await;
+    })
+    .await;
+}
