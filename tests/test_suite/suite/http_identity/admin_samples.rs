@@ -11,6 +11,7 @@ use litellm_test_suite::workspace_root;
 use serde_json::{Value, json};
 
 use super::admin_identity::AdminRig;
+use super::admin_models::ensure_kek;
 use super::body_json_or_null;
 
 const CANARY: &str = "sk-closure-canary-5d7c13a9e2";
@@ -105,6 +106,7 @@ async fn audit_rows(rig: &AdminRig) -> i64 {
 /// Runs the scenario and returns every response body, in order.
 async fn run(case: &str) -> (AdminRig, Vec<String>) {
     let rig = AdminRig::new(case).await;
+    ensure_kek(&rig).await;
     let boss = rig
         .browser_with("closure-oa@example.test", None, true)
         .await;

@@ -309,7 +309,15 @@ async fn window_and_pages_are_bounded_and_the_retention_is_never_crossed() {
             )
             .await;
         }
-        let me = who(&env, user, team, vec![]);
+        let me = who(
+            &env,
+            user,
+            team,
+            vec![RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(team),
+            }],
+        );
         // Beyond the 30 day retention nothing is read, even when asked for.
         let now = jiff::Timestamp::now();
         let from = now

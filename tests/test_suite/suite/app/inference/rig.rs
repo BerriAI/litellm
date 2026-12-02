@@ -21,7 +21,9 @@ use litellm_app::cache::{
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
-use litellm_app::guardrails::binder::{BindCtx, BoundGuardrails, GuardrailBinder, NoGuardrails};
+use litellm_app::guardrails::binder::{
+    BindCtx, BoundGuardrails, EarlyBindCtx, GuardrailBinder, NoGuardrails,
+};
 use litellm_app::guardrails::resolver::GuardrailBindError;
 use litellm_app::identity::api_auth::ApiAuthenticator;
 use litellm_app::inference::{
@@ -644,6 +646,11 @@ impl GuardrailBinder for GuardrailSlot {
     ) -> BoxFuture<'a, Result<BoundGuardrails, GuardrailBindError>> {
         let inner = Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner));
         Box::pin(async move { inner.bind(ctx).await })
+    }
+
+    fn none_apply<'a>(&'a self, ctx: &'a EarlyBindCtx<'a>) -> BoxFuture<'a, bool> {
+        let inner = Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        Box::pin(async move { inner.none_apply(ctx).await })
     }
 }
 
