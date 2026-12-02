@@ -382,14 +382,27 @@ def _downloads_web_media(source: GeminiMediaSource, role: object, nested_inline_
     )
 
 
-def _message_media_sources(msg: Mapping[object, object]) -> Iterator[tuple[object, GeminiMediaSource]]:
+def _content_media_sources(msg: Mapping[object, object]) -> Iterator[GeminiMediaSource]:
     content: Final = msg.get("content")
     if not isinstance(content, list):
         return
     prefer_file_id: Final = msg.get("role") in ("user", "system")
     parts: Final = (as_str_mapping(item) for item in _MESSAGE_PARTS.validate_python(content))
     sources: Final = (gemini_media_source(part, prefer_file_id=prefer_file_id) for part in parts if part is not None)
-    yield from ((msg.get("role"), source) for source in sources if source is not None)
+    yield from (source for source in sources if source is not None)
+
+
+def _assistant_image_sources(msg: Mapping[object, object]) -> Iterator[GeminiMediaSource]:
+    if msg.get("role") != "assistant":
+        return
+    items: Final = (as_str_mapping(item) for item in as_object_list(msg.get("images")) or ())
+    sources: Final = (_assistant_image_source(item, drop_params=True) for item in items if item is not None)
+    yield from (source for source in sources if isinstance(source, GeminiMediaSource))
+
+
+def _message_media_sources(msg: Mapping[object, object]) -> Iterator[tuple[object, GeminiMediaSource]]:
+    role: Final = msg.get("role")
+    return ((role, source) for source in chain(_content_media_sources(msg), _assistant_image_sources(msg)))
 
 
 def _media_sources(messages: Sequence[object]) -> Iterator[tuple[object, GeminiMediaSource]]:

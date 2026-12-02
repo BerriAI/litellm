@@ -3387,6 +3387,33 @@ async def test_a_web_link_vertex_fetches_itself_leaves_the_turns_uncached_and_ca
     assert served_images == []
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_image_link_in_an_earlier_assistant_reply_leaves_the_turns_uncached(
+    local_model_cost_map: None, served_images: list[str], use_async: bool
+) -> None:
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    drawn_button: Final = cast(
+        AllMessageValues,
+        {
+            "role": "assistant",
+            "content": "Here is the button.",
+            "images": [
+                {"type": "image_url", "index": 0, "image_url": {"url": "https://images.example.com/button.png"}}
+            ],
+        },
+    )
+    turns: Final = _conversation_cached_through_notes({"role": "user", "content": "Draw a button."}, drawn_button)
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
+
+    created: Final = _created_caches(calls)
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns
+    assert [cache["system_instruction"] for cache in created] == [{"parts": [{"text": "house rules " * 3000}]}]
+    assert "images.example.com" not in json.dumps(created)
+    assert served_images == []
+
+
 _AUDIO_CLIP: Final = base64.b64encode(b"RIFF$\x00\x00\x00WAVEfmt ").decode()
 _AUDIO_PART: Final = {"type": "input_audio", "input_audio": {"data": _AUDIO_CLIP, "format": "wav"}}
 
