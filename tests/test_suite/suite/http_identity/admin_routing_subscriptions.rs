@@ -1,0 +1,901 @@
+//! `/admin/v1/router-profiles` and `/admin/v1/subscription-accounts` (design §8.24.1, §8.23.20,
+//! §8.11.4, §8.11.7) over the real authentication chain and the real tables.
+
+use std::sync::Arc;
+
+use axum::Router;
+use http::{Method, StatusCode};
+use litellm_api_http::admin::extract::AdminAuthority;
+use litellm_api_http::admin::{router_profiles, subscription_accounts};
+use litellm_api_http::session::PublicEdge;
+use litellm_app::UlidGen;
+use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
+use litellm_app::router::smart::admin::RouterProfileAdmin;
+use litellm_domain::authz::Role;
+use litellm_domain::ids::{OrgId, RouterProfileId, UserId};
+use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
+use litellm_ports::tenancy::NewOrg;
+use serde_json::{Value, json};
+use ulid::Ulid;
+
+use super::admin_identity::{AdminRig, Browser, code};
+use super::{Base, body_json, body_json_or_null, header};
+
+/// The two route groups over `base`, for the rig that merges them.
+pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge) -> Router {
+    let profiles = Arc::new(RouterProfileAdmin::new(
+        PgRouterProfileAdminRepo::new(&base.pools),
+        PgIdempotencyRepo::new(&base.pools),
+        UlidGen,
+    ));
+    let accounts = Arc::new(SubscriptionAccountAdmin::new(
+        PgSubscriptionAdminRepo::new(&base.pools),
+        PgIdempotencyRepo::new(&base.pools),
+        UlidGen,
+    ));
+    router_profiles::router(auth.clone(), profiles, edge.clone())
+        .merge(subscription_accounts::router(auth, accounts, edge))
+}
+
+async fn platform(rig: &AdminRig) -> (Browser, UserId) {
+    let admin = rig.bootstrap().await;
+    (rig.admin_browser().await, admin)
+}
+
+async fn org_admin(rig: &AdminRig) -> Browser {
+    rig.browser_with("org-admin@example.test", None, true).await
+}
+
+async fn second_org(rig: &AdminRig) -> OrgId {
+    let base = &rig.base;
+    base.tenancy
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "other-org".to_owned(),
+            },
+        )
+        .await
+        .unwrap()
+}
+
+async fn post(
+    rig: &AdminRig,
+    who: &Browser,
+    uri: &str,
+    idem: &str,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let resp = who
+        .write(Method::POST, uri)
+        .header("idempotency-key", idem)
+        .json(body)
+        .send(&rig.app)
+        .await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+async fn post_plain(rig: &AdminRig, who: &Browser, uri: &str, body: &Value) -> (StatusCode, Value) {
+    let resp = who.write(Method::POST, uri).json(body).send(&rig.app).await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+async fn get(rig: &AdminRig, who: &Browser, uri: &str) -> (StatusCode, Value, Option<String>) {
+    let resp = who.get(uri).send(&rig.app).await;
+    let status = resp.status();
+    let etag = header(&resp, "etag");
+    (status, body_json(resp).await, etag)
+}
+
+async fn patch(
+    rig: &AdminRig,
+    who: &Browser,
+    uri: &str,
+    if_match: Option<&str>,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let mut req = who.write(Method::PATCH, uri);
+    if let Some(version) = if_match {
+        req = req.header("if-match", version);
+    }
+    let resp = req.json(body).send(&rig.app).await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+async fn delete(rig: &AdminRig, who: &Browser, uri: &str) -> (StatusCode, Value) {
+    let resp = who.write(Method::DELETE, uri).send(&rig.app).await;
+    let status = resp.status();
+    (status, body_json_or_null(resp).await)
+}
+
+fn field_paths(body: &Value) -> Vec<&str> {
+    body["error"]["details"]["fields"]
+        .as_array()
+        .map(|fields| fields.iter().filter_map(|f| f["path"].as_str()).collect())
+        .unwrap_or_default()
+}
+
+fn field_reasons(body: &Value) -> Vec<&str> {
+    body["error"]["details"]["fields"]
+        .as_array()
+        .map(|fields| fields.iter().filter_map(|f| f["reason"].as_str()).collect())
+        .unwrap_or_default()
+}
+
+async fn audit_count(rig: &AdminRig, action: &str, target: &str) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = $1 AND target_id = $2"#,
+        action,
+        target
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap()
+}
+
+async fn org_revision(rig: &AdminRig, org: OrgId) -> i64 {
+    sqlx::query_scalar!(
+        "SELECT revision FROM config_revision WHERE org_id = $1",
+        to_uuid(org.ulid())
+    )
+    .fetch_optional(&rig.base.pool)
+    .await
+    .unwrap()
+    .unwrap_or(0)
+}
+
+async fn group(rig: &AdminRig, owner: Option<OrgId>, name: &str) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO model_groups (id, owner_org, name) VALUES ($1, $2, $3)",
+        to_uuid(id),
+        owner.map(|o| to_uuid(o.ulid())),
+        name,
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn grant_to_org(rig: &AdminRig, group: Ulid, org: OrgId, by: UserId) {
+    sqlx::query!(
+        "INSERT INTO grants (id, model_group_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+        to_uuid(Ulid::new()),
+        to_uuid(group),
+        to_uuid(org.ulid()),
+        to_uuid(by.ulid()),
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+}
+
+fn semantic(org: Option<OrgId>, name: &str, embedding: &str, default_target: &str) -> Value {
+    let mut body = json!({
+        "name": name,
+        "kind": "semantic",
+        "config": {
+            "routes": [{"name": "code", "utterances": ["write a function that sorts a list"]}],
+            "embedding_model": embedding,
+        },
+        "default_target": default_target,
+        "tags": ["team-a"],
+    });
+    if let Some(org) = org {
+        body["org_id"] = json!(org.to_string());
+    }
+    body
+}
+
+const PROFILES: &str = "/admin/v1/router-profiles";
+const ACCOUNTS: &str = "/admin/v1/subscription-accounts";
+
+#[tokio::test]
+async fn org_admin_profile_is_org_private_and_a_global_profile_is_platform_only() {
+    let rig = AdminRig::new("rp_scope").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let other = second_org(&rig).await;
+    group(&rig, Some(org), "org-embed").await;
+    group(&rig, Some(org), "org-default").await;
+    group(&rig, None, "global-embed").await;
+    group(&rig, None, "global-default").await;
+
+    let resp = oa
+        .write(Method::POST, PROFILES)
+        .header("idempotency-key", "p1")
+        .json(&semantic(Some(org), "org-router", "org-embed", "org-default"))
+        .send(&rig.app)
+        .await;
+    let status = resp.status();
+    let etag = header(&resp, "etag");
+    let made = body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(made["org_id"], json!(org.to_string()));
+    assert_eq!(made["kind"], "semantic");
+    assert_eq!(made["version"], 1);
+    assert_eq!(etag.as_deref(), Some("\"1\""));
+
+    // An organization administrator writes neither the gateway-wide profiles nor another
+    // organization's.
+    let (status, denied) = post(
+        &rig,
+        &oa,
+        PROFILES,
+        "p2",
+        &semantic(None, "global-router", "global-embed", "global-default"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code(&denied), "forbidden");
+    let (status, _) = post(
+        &rig,
+        &oa,
+        PROFILES,
+        "p3",
+        &semantic(Some(other), "other-router", "org-embed", "org-default"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, global) = post(
+        &rig,
+        &admin,
+        PROFILES,
+        "p4",
+        &semantic(None, "global-router", "global-embed", "global-default"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(global["org_id"], Value::Null);
+
+    // The list holds the caller's visible scope: an organization's administrator never sees the
+    // gateway-wide rows, the platform sees every row.
+    let (status, mine, _) = get(&rig, &oa, PROFILES).await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<&str> = mine["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["org-router"]);
+    let (_, all, _) = get(&rig, &admin, PROFILES).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 2);
+
+    // A gateway-wide row looks missing to an organization's administrator, who cannot change it
+    // either.
+    let global_id = global["id"].as_str().unwrap();
+    let (status, _, _) = get(&rig, &oa, &format!("{PROFILES}/{global_id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = patch(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/{global_id}"),
+        Some("\"1\""),
+        &json!({"tags": ["x"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = delete(&rig, &oa, &format!("{PROFILES}/{global_id}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_profile_points_only_at_groups_its_owner_can_use() {
+    let rig = AdminRig::new("rp_groups").await;
+    let (admin, by) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let other = second_org(&rig).await;
+    group(&rig, Some(org), "org-embed").await;
+    let shared = group(&rig, None, "global-embed").await;
+    group(&rig, None, "global-default").await;
+    group(&rig, Some(other), "foreign-embed").await;
+
+    // Another organization's group and an ungranted gateway-wide group are out of reach.
+    for (key, embedding, target) in [
+        ("g1", "foreign-embed", "org-embed"),
+        ("g2", "global-embed", "org-embed"),
+        ("g3", "org-embed", "global-default"),
+        ("g4", "org-embed", "missing"),
+    ] {
+        let (status, refused) = post(
+            &rig,
+            &oa,
+            PROFILES,
+            key,
+            &semantic(Some(org), "refused", embedding, target),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{key}");
+        assert!(
+            field_reasons(&refused).contains(&"unknown_group"),
+            "{key}: {refused}"
+        );
+    }
+
+    // A gateway-wide group granted to the whole organization is usable by it.
+    grant_to_org(&rig, shared, org, by).await;
+    let (status, _) = post(
+        &rig,
+        &oa,
+        PROFILES,
+        "g5",
+        &semantic(Some(org), "granted", "global-embed", "org-embed"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // A gateway-wide profile never points at an organization's private group.
+    let (status, refused) = post(
+        &rig,
+        &admin,
+        PROFILES,
+        "g6",
+        &semantic(None, "global", "org-embed", "global-default"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_paths(&refused), ["embedding_model"]);
+}
+
+#[tokio::test]
+async fn a_document_the_kind_does_not_define_is_refused_and_validate_writes_nothing() {
+    let rig = AdminRig::new("rp_validate").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    group(&rig, Some(org), "org-embed").await;
+    group(&rig, Some(org), "org-default").await;
+
+    let mut stray = semantic(Some(org), "stray", "org-embed", "org-default");
+    stray["config"]["default_model"] = json!("org-default");
+    let (status, refused) = post(&rig, &oa, PROFILES, "v1", &stray).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        field_reasons(&refused).contains(&"unknown_field"),
+        "{refused}"
+    );
+
+    // The reply itemizes every broken rule and nothing is stored.
+    let mut broken = semantic(Some(org), "broken", "missing-embed", "missing-default");
+    broken["config"]["routes"] = json!([]);
+    let (status, report) = post_plain(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/validate"),
+        &json!({
+            "org_id": org.to_string(),
+            "kind": "semantic",
+            "config": broken["config"],
+            "default_target": "missing-default",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["valid"], false);
+    assert!(report["issues"].as_array().unwrap().len() >= 2, "{report}");
+    let stored = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM router_profiles"#)
+        .fetch_one(&rig.base.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+
+    let (status, report) = post_plain(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/validate"),
+        &json!({
+            "org_id": org.to_string(),
+            "kind": "semantic",
+            "config": semantic(Some(org), "ok", "org-embed", "org-default")["config"],
+            "default_target": "org-default",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["valid"], true);
+
+    // A caller who may not write at the owner learns nothing about its groups.
+    let (status, _) = post_plain(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/validate"),
+        &json!({"kind": "semantic", "config": {}, "default_target": "x"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = post_plain(
+        &rig,
+        &admin,
+        &format!("{PROFILES}/validate"),
+        &json!({"kind": "adaptive", "config": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn updates_need_the_current_version_and_a_profile_in_use_is_not_deleted() {
+    let rig = AdminRig::new("rp_lifecycle").await;
+    platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    group(&rig, Some(org), "org-embed").await;
+    group(&rig, Some(org), "org-default").await;
+    let revision = org_revision(&rig, org).await;
+
+    let (status, made) = post(
+        &rig,
+        &oa,
+        PROFILES,
+        "l1",
+        &semantic(Some(org), "router", "org-embed", "org-default"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = made["id"].as_str().unwrap().to_owned();
+    let uri = format!("{PROFILES}/{id}");
+    assert_eq!(audit_count(&rig, "router_profile.create", &id).await, 1);
+    assert!(org_revision(&rig, org).await > revision);
+
+    // A replay of the create answers what the first one did.
+    let (status, replay) = post(
+        &rig,
+        &oa,
+        PROFILES,
+        "l1",
+        &semantic(Some(org), "router", "org-embed", "org-default"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["id"], made["id"]);
+
+    // A write without If-Match is refused, and so is one at a stale version.
+    let (status, _) = patch(&rig, &oa, &uri, None, &json!({"tags": ["a"]})).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+    let (status, updated) =
+        patch(&rig, &oa, &uri, Some("\"1\""), &json!({"tags": ["a", "b"]})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["version"], 2);
+    assert_eq!(updated["tags"], json!(["a", "b"]));
+    assert_eq!(updated["kind"], "semantic");
+    let (status, stale) = patch(&rig, &oa, &uri, Some("\"1\""), &json!({"tags": ["c"]})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&stale), "version_conflict");
+    assert_eq!(audit_count(&rig, "router_profile.update", &id).await, 1);
+
+    // The kind never changes: its default target rule stays the kind's own.
+    let (status, cleared) = patch(
+        &rig,
+        &oa,
+        &uri,
+        Some("\"2\""),
+        &json!({"default_target": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_paths(&cleared), ["default_target"]);
+
+    // A live model group that uses the profile keeps it.
+    let profile: RouterProfileId = id.parse().unwrap();
+    sqlx::query!(
+        "INSERT INTO model_groups (id, owner_org, name, kind, router_profile_id)
+         VALUES ($1, $2, 'smart', 'smart_router', $3)",
+        to_uuid(Ulid::new()),
+        to_uuid(org.ulid()),
+        to_uuid(profile.ulid()),
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    let (status, used) = delete(&rig, &oa, &uri).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&used), "cascade_conflict");
+    sqlx::query!("UPDATE model_groups SET deleted_at = now() WHERE name = 'smart'")
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
+    let (status, _) = delete(&rig, &oa, &uri).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(audit_count(&rig, "router_profile.delete", &id).await, 1);
+    let (status, _, _) = get(&rig, &oa, &uri).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+fn account(org: Option<OrgId>, name: &str, account_id: &str) -> Value {
+    let mut body = json!({
+        "name": name,
+        "provider": "chatgpt",
+        "account_id": account_id,
+        "label": "Pro",
+        "monthly_fee": "20.00",
+        "currency": "EUR",
+        "billing_period_start": "2026-01-31",
+    });
+    if let Some(org) = org {
+        body["org_id"] = json!(org.to_string());
+    }
+    body
+}
+
+#[tokio::test]
+async fn an_org_admin_account_is_org_private_and_a_global_account_is_platform_only() {
+    let rig = AdminRig::new("sa_scope").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let other = second_org(&rig).await;
+
+    let (status, mine) = post(
+        &rig,
+        &oa,
+        ACCOUNTS,
+        "a1",
+        &account(Some(org), "mine", "acct-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(mine["org_id"], json!(org.to_string()));
+    assert_eq!(mine["monthly_fee"], "20.00");
+    assert_eq!(mine["currency"], "EUR");
+    let (status, denied) =
+        post(&rig, &oa, ACCOUNTS, "a2", &account(None, "global", "acct-2")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code(&denied), "forbidden");
+    let (status, _) = post(
+        &rig,
+        &oa,
+        ACCOUNTS,
+        "a3",
+        &account(Some(other), "foreign", "acct-3"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, global) = post(
+        &rig,
+        &admin,
+        ACCOUNTS,
+        "a4",
+        &account(None, "global", "acct-2"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = post(
+        &rig,
+        &admin,
+        ACCOUNTS,
+        "a5",
+        &account(Some(other), "foreign", "acct-3"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Another organization's account and a gateway-wide one look missing to this administrator,
+    // in the list, the read and the usage alike.
+    let (_, listed, _) = get(&rig, &oa, ACCOUNTS).await;
+    let ids: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [mine["id"].as_str().unwrap()]);
+    let (_, all, _) = get(&rig, &admin, ACCOUNTS).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 3);
+    let global_id = global["id"].as_str().unwrap();
+    let (status, _, _) = get(&rig, &oa, &format!("{ACCOUNTS}/{global_id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = delete(&rig, &oa, &format!("{ACCOUNTS}/{global_id}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, usage, _) = get(
+        &rig,
+        &oa,
+        &format!("{ACCOUNTS}/usage?start_date=2026-02-01&end_date=2026-03-31"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(usage["accounts"].as_array().unwrap().len(), 1);
+    let (_, usage, _) = get(
+        &rig,
+        &admin,
+        &format!("{ACCOUNTS}/usage?start_date=2026-02-01&end_date=2026-03-31"),
+    )
+    .await;
+    assert_eq!(usage["accounts"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn the_platform_viewer_reads_accounts_and_usage_but_writes_nothing() {
+    let rig = AdminRig::new("sa_viewer").await;
+    let (admin, _) = platform(&rig).await;
+    let viewer = rig
+        .browser_with("pv@example.test", Some(Role::PlatformViewer), false)
+        .await;
+    let plain = rig.browser_with("plain@example.test", None, false).await;
+    let (status, _) = post(
+        &rig,
+        &admin,
+        ACCOUNTS,
+        "v1",
+        &account(None, "global", "acct-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, listed, _) = get(&rig, &viewer, ACCOUNTS).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    let (status, _, _) = get(
+        &rig,
+        &viewer,
+        &format!("{ACCOUNTS}/usage?start_date=2026-02-01&end_date=2026-02-28"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post(
+        &rig,
+        &viewer,
+        ACCOUNTS,
+        "v2",
+        &account(None, "other", "acct-2"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A user who holds no role that reads accounts is refused outright.
+    let (status, _, _) = get(&rig, &plain, ACCOUNTS).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = get(
+        &rig,
+        &plain,
+        &format!("{ACCOUNTS}/usage?start_date=2026-02-01&end_date=2026-02-28"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn usage_counts_the_fee_once_per_period_in_the_accounts_own_currency() {
+    let rig = AdminRig::new("sa_usage").await;
+    let (admin, _) = platform(&rig).await;
+    let (status, _) = post(
+        &rig,
+        &admin,
+        ACCOUNTS,
+        "u1",
+        &account(None, "eur", "acct-eur"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut usd = account(None, "usd", "acct-usd");
+    usd["currency"] = json!("USD");
+    usd["monthly_fee"] = json!("5");
+    usd["billing_period_start"] = json!("2026-02-15");
+    let (status, _) = post(&rig, &admin, ACCOUNTS, "u2", &usd).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, usage, _) = get(
+        &rig,
+        &admin,
+        &format!("{ACCOUNTS}/usage?start_date=2026-02-01&end_date=2026-03-31"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(usage["subscription_providers"], json!(["chatgpt"]));
+    let accounts = usage["accounts"].as_array().unwrap();
+    let eur = &accounts[0];
+    assert_eq!(eur["account"]["currency"], "EUR");
+    assert_eq!(
+        eur["billing_periods"],
+        json!([
+            {"start": "2026-02-28", "end": "2026-03-30"},
+            {"start": "2026-03-31", "end": "2026-04-29"},
+        ])
+    );
+    assert_eq!(eur["fixed_cost"], "40.00");
+    let dollars = &accounts[1];
+    assert_eq!(dollars["account"]["currency"], "USD");
+    assert_eq!(dollars["fixed_cost"], "10");
+
+    // Nothing is written to a ledger by reading a range.
+    let events = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM spend_events"#)
+        .fetch_one(&rig.base.pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 0);
+
+    for (query, path) in [
+        ("start_date=2026-03-01&end_date=2026-02-01", "end_date"),
+        ("start_date=2000-01-01&end_date=2026-02-01", "end_date"),
+        ("start_date=2026-02-01", "end_date"),
+        ("end_date=2026-02-01", "start_date"),
+        ("start_date=02-01-2026&end_date=2026-03-01", "start_date"),
+    ] {
+        let (status, refused, _) = get(&rig, &admin, &format!("{ACCOUNTS}/usage?{query}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        assert_eq!(field_paths(&refused), [path], "{query}");
+    }
+}
+
+#[tokio::test]
+async fn an_account_names_a_subscription_provider_and_is_unique_per_owner() {
+    let rig = AdminRig::new("sa_rules").await;
+    let (admin, _) = platform(&rig).await;
+    let mut other_provider = account(None, "plan", "acct-1");
+    other_provider["provider"] = json!("openai");
+    let (status, refused) = post(&rig, &admin, ACCOUNTS, "r1", &other_provider).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_paths(&refused), ["provider"]);
+    for (key, field, value) in [
+        ("r2", "currency", json!("eur")),
+        ("r3", "monthly_fee", json!("-1")),
+        ("r4", "name", json!("")),
+    ] {
+        let mut broken = account(None, "plan", "acct-1");
+        broken[field] = value;
+        let (status, refused) = post(&rig, &admin, ACCOUNTS, key, &broken).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+        assert_eq!(field_paths(&refused), [field]);
+    }
+    let (status, made) = post(
+        &rig,
+        &admin,
+        ACCOUNTS,
+        "r5",
+        &account(None, "plan", "acct-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, dup) = post(
+        &rig,
+        &admin,
+        ACCOUNTS,
+        "r6",
+        &account(None, "plan", "acct-9"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&dup), "conflict");
+    let (status, _) = post(
+        &rig,
+        &admin,
+        ACCOUNTS,
+        "r7",
+        &account(None, "other", "acct-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The provider account never changes; the fee does, at the current version only.
+    let id = made["id"].as_str().unwrap();
+    let uri = format!("{ACCOUNTS}/{id}");
+    let (status, _) = patch(
+        &rig,
+        &admin,
+        &uri,
+        Some("\"1\""),
+        &json!({"account_id": "x"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, updated) = patch(
+        &rig,
+        &admin,
+        &uri,
+        Some("\"1\""),
+        &json!({"monthly_fee": "25.50", "label": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["monthly_fee"], "25.50");
+    assert_eq!(updated["label"], Value::Null);
+    assert_eq!(updated["version"], 2);
+    let (status, stale) = patch(&rig, &admin, &uri, Some("\"1\""), &json!({"name": "late"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&stale), "version_conflict");
+    assert_eq!(audit_count(&rig, "subscription_account.create", id).await, 1);
+    assert_eq!(audit_count(&rig, "subscription_account.update", id).await, 1);
+
+    let (status, _) = delete(&rig, &admin, &uri).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(audit_count(&rig, "subscription_account.delete", id).await, 1);
+    let (status, _, _) = get(&rig, &admin, &uri).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The freed name and provider account are usable again.
+    let (status, _) = post(
+        &rig,
+        &admin,
+        ACCOUNTS,
+        "r8",
+        &account(None, "plan", "acct-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+async fn agent(rig: &AdminRig, owner: Option<OrgId>, name: &str) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url)
+         VALUES ($1, $2, $3, '{}'::jsonb, '1.0', 'a2a', 'https://agent.example.test')",
+        to_uuid(id),
+        owner.map(|o| to_uuid(o.ulid())),
+        name,
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// One rollup row of a call an agent served, in the scope of `scope_type`.
+async fn agent_rollup(rig: &AdminRig, scope_type: &str, scope_id: &str, agent: Ulid, cost: &str) {
+    sqlx::query!(
+        "INSERT INTO spend_rollups
+           (scope_type, scope_id, period_type, period_start, resource_kind, resource_id, provider,
+            cost, requests)
+         VALUES ($1, $2, 'day', '2026-03-10'::date, 'agent', $3, 'a2a', $4::text::numeric, 1)",
+        scope_type,
+        scope_id,
+        to_uuid(agent),
+        cost,
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn agent_spend_counts_each_call_once_and_is_read_as_its_owners() {
+    let rig = AdminRig::new("agent_spend").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let plain = rig.browser_with("plain@example.test", None, false).await;
+    let org = rig.base.org;
+    let team = rig.base.team;
+    let private = agent(&rig, Some(org), "private-agent").await;
+    let global = agent(&rig, None, "global-agent").await;
+    // One call is booked in every scope it counts for; only its `org_team` row is summed.
+    agent_rollup(&rig, "org_team", &format!("{org}:{team}"), private, "1.50").await;
+    agent_rollup(&rig, "org_team", &format!("{org}:{}", Ulid::new()), private, "2.25").await;
+    agent_rollup(&rig, "org", &org.to_string(), private, "3.75").await;
+    agent_rollup(&rig, "team", &team.to_string(), private, "3.75").await;
+    agent_rollup(&rig, "org_team", &format!("{org}:{team}"), global, "9").await;
+
+    let window = "from=2026-03-01&to=2026-04-01";
+    let uri = |agent: Ulid| format!("/admin/v1/spend?scope_type=agent&scope_id={agent}&{window}");
+    let (status, mine, _) = get(&rig, &oa, &uri(private)).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = mine["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{mine}");
+    assert_eq!(rows[0]["cost"], "3.75");
+    assert_eq!(rows[0]["requests"], 2);
+    assert_eq!(rows[0]["resource_kind"], "agent");
+    assert_eq!(rows[0]["period_start"], "2026-03-10");
+
+    // A gateway-wide agent is the platform's: its organization's administrator finds no such agent.
+    let (status, _, _) = get(&rig, &oa, &uri(global)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, all, _) = get(&rig, &admin, &uri(global)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(all["items"][0]["cost"], "9");
+    let (status, _, _) = get(&rig, &admin, &uri(Ulid::new())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A user who reads no spend is refused outright, and an agent has no provider grouping.
+    let (status, _, _) = get(&rig, &plain, &uri(private)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, refused, _) = get(&rig, &oa, &format!("{}&group_by=provider", uri(private))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_paths(&refused), ["group_by"]);
+}

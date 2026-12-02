@@ -70,5 +70,6 @@ mod smart_routing_profile;
 mod smart_semantic;
 mod state_key;
 mod state_lifecycle;
+mod subscription;
 mod usage;
 mod visible_scope;

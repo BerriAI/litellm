@@ -324,4 +324,42 @@ describe('usage', () => {
       }
     }
   });
+
+  it('pages_usage::subscription_accounts_show_their_fixed_cost_and_an_org_admin_cannot_write_a_global_account', async () => {
+    const gateway = wire();
+    await signIn(gateway.admin);
+    const made = await request<{ id: string }>('POST', '/admin/v1/subscription-accounts', {
+      body: {
+        name: 'console-plan',
+        provider: 'chatgpt',
+        account_id: 'console-acct',
+        monthly_fee: '20.00',
+        currency: 'EUR',
+        billing_period_start: '2026-01-31',
+      },
+      idempotencyKey: crypto.randomUUID(),
+    });
+    const usage = await request<{ accounts: { fixed_cost: string; account: { id: string } }[] }>(
+      'GET',
+      '/admin/v1/subscription-accounts/usage?start_date=2026-02-01&end_date=2026-03-31',
+    );
+    expect(usage.data.accounts.find((row) => row.account.id === made.data.id)?.fixed_cost).toBe('40.00');
+    cleanup();
+    clearBrowserCookies();
+    await openAs('org_admin', 'usage');
+    const section = await sectionOf('usage', 'subscription_accounts');
+    await settled(section);
+    expect(within(section).queryByText(say('shell.failed'))).toBeNull();
+    const refused = await request('POST', '/admin/v1/subscription-accounts', {
+      body: {
+        name: 'org-admin-global',
+        provider: 'chatgpt',
+        account_id: 'x',
+        monthly_fee: '1',
+        billing_period_start: '2026-01-01',
+      },
+      idempotencyKey: crypto.randomUUID(),
+    }).catch((error: unknown) => error);
+    expect((refused as { status?: number }).status).toBe(403);
+  });
 });

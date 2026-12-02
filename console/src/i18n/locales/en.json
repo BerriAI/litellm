@@ -527,7 +527,7 @@
   "widgets.export_progress": "Export progress",
   "logs.sampled_notice": "Some rows stand for several requests: the gateway keeps a sample of them. Counts are scaled by the sample weight; treat sampled rows as an estimate.",
   "logs.cost_display_note": "cost_display on a request is a display value for that request. Money is read from the spend views only and never summed from request logs.",
-  "usage.agent_spend_note": "Spend by agent is not part of the rollups: the gateway reports spend by team, organization, project, key, end user and tag.",
+  "usage.agent_spend_note": "Spend by agent is read with the scope type agent and the id of the agent; each call counts once.",
   "fields.alias": "Alias",
   "fields.allowed_harnesses": "Allowed harnesses",
   "fields.allowed_plugins": "Allowed plugins",

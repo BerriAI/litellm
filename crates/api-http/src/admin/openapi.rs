@@ -293,6 +293,18 @@ pub struct GrantBody {
         super::plugins::create,
         super::plugins::update,
         super::plugins::remove,
+        super::subscription_accounts::list,
+        super::subscription_accounts::usage,
+        super::subscription_accounts::read,
+        super::subscription_accounts::create,
+        super::subscription_accounts::update,
+        super::subscription_accounts::remove,
+        super::router_profiles::list,
+        super::router_profiles::validate,
+        super::router_profiles::read,
+        super::router_profiles::create,
+        super::router_profiles::update,
+        super::router_profiles::remove,
     ),
     components(schemas(
         ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, KeyView, KeyPage, VersionReply,
@@ -685,7 +697,8 @@ pub struct GrantBody {
         (name = "me"), (name = "console"), (name = "request-logs"), (name = "analytics"),
         (name = "billing"),
         (name = "pricing"), (name = "catalog"),
-        (name = "passthrough"), (name = "provider-specs"), (name = "plugins")
+        (name = "passthrough"), (name = "provider-specs"), (name = "plugins"),
+        (name = "subscription-accounts"), (name = "router-profiles")
     )
 )]
 pub struct AdminApi;

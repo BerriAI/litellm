@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
-use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::admin::{
+    agents, mcp_settings, policies, prompts, router_profiles, sandbox, search_tools,
+    subscription_accounts,
+};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
@@ -24,7 +27,9 @@ use litellm_app::inference::search::{
     SearchToolService,
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
+use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
 use litellm_app::platform::traces::TraceService;
+use litellm_app::router::smart::admin::RouterProfileAdmin;
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
@@ -35,9 +40,12 @@ use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
+use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
+use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
 use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
@@ -333,6 +341,24 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
         identity.edge(),
     );
+    let subscription_routes = subscription_accounts::router(
+        identity.admin_auth(),
+        Arc::new(SubscriptionAccountAdmin::new(
+            PgSubscriptionAdminRepo::new(pools),
+            PgIdempotencyRepo::new(pools),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
+    let router_profile_routes = router_profiles::router(
+        identity.admin_auth(),
+        Arc::new(RouterProfileAdmin::new(
+            PgRouterProfileAdminRepo::new(pools),
+            PgIdempotencyRepo::new(pools),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
     search
         .merge(probe_routes)
         .merge(allowance_routes)
@@ -340,6 +366,8 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(sandbox_routes)
         .merge(policy_routes)
         .merge(mcp_settings_routes)
+        .merge(subscription_routes)
+        .merge(router_profile_routes)
 }
 
 /// The harness session service over PostgreSQL, the sandbox runner and the sandbox billing.

@@ -5,5 +5,6 @@ pub mod prompt;
 pub mod scope;
 pub mod search;
 pub mod similarity;
+pub mod subscription;
 pub mod traces;
 pub mod workflow;

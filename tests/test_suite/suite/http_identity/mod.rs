@@ -24,6 +24,7 @@ mod admin_policies;
 mod admin_pricing;
 mod admin_prompts;
 mod admin_request_logs;
+mod admin_routing_subscriptions;
 mod admin_samples;
 mod admin_sandbox;
 mod admin_scim;

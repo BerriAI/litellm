@@ -1,11 +1,12 @@
 import type { ListPanel, PageSpec, WindowSpec } from '../kit/types';
-import { form, list, note, remove, report, unavailable, widget } from './helpers';
+import { form, id, list, note, remove, report, row, text, unavailable, widget } from './helpers';
 
 /** Contracts below mirror feature/p10-reqlogs (request-logs, sessions, analytics), feature/p10-spend
  * (spend, spend exports) and feature/p10-tenancy (audit-logs, deleted keys and teams); the generated
  * `schema.d.ts` has these routes only after those branches merge. */
 
 const REQUEST_LOGS = '/admin/v1/request-logs';
+const SUBSCRIPTION_ACCOUNTS = '/admin/v1/subscription-accounts';
 
 /** Analytics days, `to` included; the leak reports reach back at most 31 days. */
 export const DAYS: WindowSpec = { days: 7, maxDays: 366, inclusive: true };
@@ -112,7 +113,41 @@ export const usageSpecs: Readonly<Record<string, PageSpec>> = {
       note('usage.agent_spend_note'),
     ],
     user_agent_analytics: report('/admin/v1/analytics/user-agents', { window: DAYS }),
-    subscription_accounts: unavailable('/admin/v1/subscription-accounts'),
+    subscription_accounts: [
+      report(`${SUBSCRIPTION_ACCOUNTS}/usage`, { filters: ['start_date', 'end_date'] }),
+      list(SUBSCRIPTION_ACCOUNTS, {
+        columns: ['id', 'name', 'provider', 'account_id', 'label', 'monthly_fee', 'currency', 'billing_period_start', 'org_id', 'version'],
+        create: {
+          method: 'POST',
+          path: SUBSCRIPTION_ACCOUNTS,
+          needs: 'subscription_accounts:write',
+          fields: [
+            text('name', true),
+            text('provider', true),
+            text('account_id', true),
+            text('label'),
+            text('monthly_fee', true),
+            text('currency'),
+            text('billing_period_start', true),
+            text('org_id'),
+          ],
+        },
+        rowActions: [
+          row('delete', 'DELETE', `${SUBSCRIPTION_ACCOUNTS}/{id}`, {
+            confirm: true,
+            etagFrom: `${SUBSCRIPTION_ACCOUNTS}/{id}`,
+            needs: 'subscription_accounts:write',
+          }),
+        ],
+      }),
+      form('save', {
+        method: 'PATCH',
+        path: `${SUBSCRIPTION_ACCOUNTS}/{id}`,
+        etagFrom: `${SUBSCRIPTION_ACCOUNTS}/{id}`,
+        needs: 'subscription_accounts:write',
+        fields: [id, text('name'), text('label'), text('monthly_fee'), text('currency'), text('billing_period_start')],
+      }),
+    ],
     export_with_progress: widget('spend_export', 'spend:read'),
   },
   'model-insights': {
