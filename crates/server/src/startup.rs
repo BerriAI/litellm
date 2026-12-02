@@ -861,6 +861,26 @@ async fn start(
     for job in p8.jobs() {
         jobs.register(job);
     }
+    let mcp_admin = mcp_gateway::admin(
+        mcp_gateway::AdminParts {
+            cfg,
+            http: &boot.http,
+            pools: &pools,
+            snapshot: &snapshot,
+            redis: &mcp_redis,
+            keys: &mcp_keys,
+            instance,
+            identity: &identity,
+            credentials: mcp_credentials.clone(),
+            credential_service: &credential_service,
+            resolver: &secrets.resolver,
+        },
+        life.tasks(),
+    )
+    .await?;
+    for job in mcp_admin.jobs {
+        jobs.register(job);
+    }
     metrics.register_source(
         "sandbox_instances",
         Arc::new(
@@ -964,7 +984,7 @@ async fn start(
                     keys: &mcp_keys,
                     instance,
                     identity: &identity,
-                    credentials: mcp_credentials.clone(),
+                    credentials: mcp_credentials,
                     credential_service: &credential_service,
                     resolver: &secrets.resolver,
                     admission: Arc::clone(&inference.mcp_admission),
@@ -1024,23 +1044,6 @@ async fn start(
         team_sealer: Arc::clone(&agents_sealer),
         vector_store_resources,
     });
-    let mcp_admin = mcp_gateway::admin(
-        mcp_gateway::AdminParts {
-            cfg,
-            http: &boot.http,
-            pools: &pools,
-            snapshot: &snapshot,
-            redis: &mcp_redis,
-            keys: &mcp_keys,
-            instance,
-            identity: &identity,
-            credentials: mcp_credentials,
-            credential_service: &credential_service,
-            resolver: &secrets.resolver,
-        },
-        life.tasks(),
-    )
-    .await?;
     let ops_routes = ops_wiring::routes(OpsParts {
         identity: &identity,
         cfg,
@@ -1135,7 +1138,7 @@ async fn start(
                 .surfaces()
                 .merge(p8.surfaces())
                 .merge(admin_routes)
-                .merge(mcp_admin)
+                .merge(mcp_admin.router)
                 .merge(mcp_wiring::admin_routes(mcp_wiring::McpAdminParts {
                     cfg: &cfg.mcp,
                     identity: &identity,

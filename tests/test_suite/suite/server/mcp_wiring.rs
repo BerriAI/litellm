@@ -323,3 +323,80 @@ async fn public_catalog_rate_limit_from_the_config_file_refuses_the_third_reques
     let (status, _, _) = server.get_with_head("/public/agent_hub").await.unwrap();
     assert_eq!(status, 429);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn bad_mcp_config_exits_2_with_only_the_key_path() {
+    let fx = Fixture::new("server_mcp_bad_config");
+    for (case, key, value) in [
+        (
+            "replay_window",
+            "mcp.replay_window_secs",
+            toml::Value::from(0),
+        ),
+        (
+            "session_cap",
+            "mcp.per_owner_session_cap",
+            toml::Value::from(0),
+        ),
+        ("health_interval", "mcp.health_check_interval", "1s".into()),
+        (
+            "openapi_interval",
+            "mcp.openapi_refresh_interval",
+            "1s".into(),
+        ),
+    ] {
+        let (code, stderr) = check_config(
+            &format!("server_mcp_bad_{case}"),
+            &mcp_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+        assert!(!stderr.contains("1s"), "the value is not echoed: {stderr}");
+    }
+}
+
+/// The leader-elected jobs of the MCP side: no role is excluded from them.
+const MCP_JOBS: [&str; 4] = [
+    "mcp_health_check",
+    "mcp_discovery_retry",
+    "oauth_record_cleanup",
+    "openapi_spec_refresh",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn jobs_are_registered_and_elected_on_every_role() {
+    for role in ["all", "data-plane", "admin"] {
+        let case = format!("server_mcp_jobs_{}", role.replace('-', "_"));
+        let fx = Fixture::new(&case);
+        let server = fx.spawn(&case, &fx.config(), &["--role", role]);
+        server.wait_ready(STARTUP).await.unwrap();
+        let pool = fx.db.pool().await.unwrap();
+        let names: Vec<String> = MCP_JOBS.iter().map(|name| (*name).to_owned()).collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let led = sqlx::query!(
+                "SELECT job_name FROM job_runs WHERE job_name = ANY($1) AND leader_instance_id IS NOT NULL",
+                &names[..]
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            if led.len() == MCP_JOBS.len() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{role}: {} of {} MCP jobs elected: {:?}",
+                led.len(),
+                MCP_JOBS.len(),
+                led.iter()
+                    .map(|row| row.job_name.as_str())
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        pool.close().await;
+    }
+}

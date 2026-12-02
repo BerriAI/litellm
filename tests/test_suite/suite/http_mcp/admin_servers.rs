@@ -1550,6 +1550,13 @@ impl ProbeCredentials for GatewayCredentials {
             })
         })
     }
+
+    fn resolve_service<'a>(
+        &'a self,
+        server: &'a litellm_ports::config::McpServerRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredential, CredentialIssue>> {
+        self.resolve(server, UserId::new(ulid::Ulid::new()))
+    }
 }
 
 struct DownRunner;

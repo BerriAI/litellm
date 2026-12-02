@@ -9,6 +9,7 @@ pub mod event_id;
 pub mod exposure;
 pub mod filter;
 pub mod name;
+pub mod openapi;
 pub mod outcome;
 pub mod permission;
 pub mod pin;
