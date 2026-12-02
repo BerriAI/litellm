@@ -134,6 +134,7 @@ from litellm.utils import (
     cached_cost_map_key,
     cached_get_model_info_helper,
     cached_model_info_for_call,
+    cost_map_provider_matches,
     get_model_info_for_call,
     mapped_model_fill_missing,
     pricing_with_overrides,
@@ -2356,6 +2357,7 @@ def completion_cost(
         requested_model: Final = model
         request_pricing_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
         raw_candidates: Final = (
+            *_deployment_priced_under_own_provider(router_model_id, custom_pricing, request_pricing_provider),
             (
                 selected_model,
                 pricing_provider_override or request_pricing_provider,
@@ -3216,6 +3218,20 @@ def _priced_candidates_before_unpriced_rules(candidates: tuple[_CostCandidate, .
 def _raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
     raw_entry: Final = litellm.model_cost.get(key)
     return raw_entry if isinstance(raw_entry, Mapping) else None
+
+
+def _deployment_priced_under_own_provider(
+    router_model_id: str | None, custom_pricing: bool | None, request_provider: str | None
+) -> tuple[_CostCandidate, ...]:
+    if custom_pricing is not True or router_model_id is None:
+        return ()
+    entry: Final = _raw_cost_map_entry(router_model_id)
+    if entry is None or not _cost_map_entry_prices_anything(entry):
+        return ()
+    provider: Final = entry.get("litellm_provider")
+    if not isinstance(provider, str) or cost_map_provider_matches(entry, request_provider):
+        return ()
+    return ((router_model_id, provider),)
 
 
 def pricing_entry_for_cost_calc(

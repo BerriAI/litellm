@@ -2335,6 +2335,40 @@ def test_per_query_priced_rerank_deployment_completion_cost_is_nonzero():
 
 
 @pytest.mark.parametrize(
+    ("declared_provider", "input_cost_per_token", "output_cost_per_token"),
+    (("deepseek", 2.1e-6, 8.4e-6), ("bigmodel", 2.1e-6, 8.4e-6), ("deepseek", 0.0, 0.0)),
+)
+def test_deployment_prices_apply_when_its_declared_provider_differs_from_the_call(
+    declared_provider: str, input_cost_per_token: float, output_cost_per_token: float
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "cross-provider-priced",
+                "litellm_params": {
+                    "model": "anthropic/deepseek-v4-flash",
+                    "api_base": "https://example.invalid",
+                    "api_key": "sk-test",
+                    "input_cost_per_token": input_cost_per_token,
+                    "output_cost_per_token": output_cost_per_token,
+                },
+                "model_info": {"litellm_provider": declared_provider},
+            },
+        ]
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)),
+        model="deepseek-v4-flash",
+        custom_llm_provider="anthropic",
+        custom_pricing=True,
+        router_model_id=router.model_list[0]["model_info"]["id"],
+    )
+
+    assert cost == pytest.approx(1000 * input_cost_per_token + 200 * output_cost_per_token)
+
+
+@pytest.mark.parametrize(
     "model",
     (
         "vertex_ai/semantic-ranker-default",

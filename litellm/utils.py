@@ -7463,6 +7463,10 @@ class PotentialModelNamesAndCustomLLMProvider(TypedDict):
     custom_llm_provider: str
 
 
+def cost_map_provider_matches(model_info: Mapping[str, object], custom_llm_provider: str | None) -> bool:
+    return _check_provider_match(dict(model_info), custom_llm_provider)
+
+
 def _first_registered_match(
     candidates: Sequence[str], custom_llm_provider: str | None
 ) -> tuple[str | None, dict[str, object] | None]:
