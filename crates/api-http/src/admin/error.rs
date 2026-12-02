@@ -339,6 +339,12 @@ impl From<OnboardingError> for AdminError {
                 "password_breached",
                 "the password appears in a known breach",
             ),
+            OnboardingError::RateLimited { retry_after } => AdminError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many invitations",
+            )
+            .with_retry_after(retry_after),
             OnboardingError::DeliveryFailed | OnboardingError::Unavailable => {
                 AdminError::unavailable()
             }

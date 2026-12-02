@@ -29,7 +29,7 @@ use litellm_app::admin::me::MeService;
 use litellm_app::admin::settings::SettingsAdmin;
 use litellm_app::admin::spend::SpendAdmin;
 use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
-use litellm_app::admin::throttle::{AdminThrottle, AdminThrottleConfig};
+use litellm_app::admin::throttle::{AdminRateGate, AdminThrottle, AdminThrottleConfig};
 use litellm_app::admin::users::UserAdmin;
 use litellm_app::auth::bootstrap::Bootstrapper;
 use litellm_app::billing::ManualResolution;
@@ -357,6 +357,22 @@ pub(crate) async fn build(
             .await
             .map_err(fail(LICENSE_EVALUATION, Exit::Dependency, "postgres_error"))?;
     let subkeys = Arc::new(KeyRingSubkeys::new(Arc::clone(parts.keyring), &state));
+    // The management throttle only counts windowed calls; the permit lifetime of this limiter is
+    // never used.
+    let admin_limiter = Arc::new(RedisLimiter::new(
+        parts.redis.clone(),
+        parts.keys.clone(),
+        std::time::Duration::from_secs(30),
+    ));
+    let admin_throttle = Arc::new(AdminThrottle::new(
+        admin_limiter,
+        AdminThrottleConfig {
+            read_per_min: cfg.admin.rate_limit.read_per_min,
+            write_per_min: cfg.admin.rate_limit.write_per_min,
+            expensive_per_min: cfg.admin.rate_limit.expensive_per_min,
+            invitation_per_min: cfg.admin.rate_limit.invitation_per_min,
+        },
+    ));
     let invitations = Arc::new(Onboarding {
         invitations: PgInvitationRepo::new(parts.pools),
         delivery,
@@ -368,6 +384,7 @@ pub(crate) async fn build(
         clock: SystemClock,
         ids: UlidGen,
         license: parts.license.clone(),
+        invite_throttle: Arc::clone(&admin_throttle) as Arc<dyn AdminRateGate>,
         public_base_url: base_url.clone(),
     });
     let scim = Arc::new(Scim::new(
@@ -392,21 +409,6 @@ pub(crate) async fn build(
         Exit::Other,
         "dns_resolver_invalid",
     ))?;
-    // The management throttle only counts windowed calls; the permit lifetime of this limiter is
-    // never used.
-    let admin_limiter = Arc::new(RedisLimiter::new(
-        parts.redis.clone(),
-        parts.keys.clone(),
-        std::time::Duration::from_secs(30),
-    ));
-    let admin_throttle = Arc::new(AdminThrottle::new(
-        admin_limiter,
-        AdminThrottleConfig {
-            read_per_min: cfg.admin.rate_limit.read_per_min,
-            write_per_min: cfg.admin.rate_limit.write_per_min,
-            expensive_per_min: cfg.admin.rate_limit.expensive_per_min,
-        },
-    ));
     let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone())
         .with_throttle(admin_throttle);
     let license_api = Arc::new(LicenseApi::new(

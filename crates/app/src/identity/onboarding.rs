@@ -34,6 +34,7 @@ use litellm_ports::identity::{
     IdentityRepoError, InvitationClaim, InvitationDelivery, InvitationRepo, LoginRepo,
     NewInvitation, PasswordHasher, TokenRotation,
 };
+use litellm_ports::idempotency::principal_id;
 use litellm_ports::license::LimitContext;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
 use litellm_ports::sessions::SessionStore;
@@ -46,7 +47,9 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::sessions::{IssuedSession, Sessions, random_token, token_hash, well_formed};
+use crate::admin::failure::AdminFailure;
 use crate::admin::tenancy::audit_entry;
+use crate::admin::throttle::{AdminCallClass, AdminRateGate};
 use crate::auth::RequestContext;
 use crate::license::LicenseHandle;
 
@@ -92,6 +95,8 @@ pub enum OnboardingError {
     Breached,
     #[error("the licensed number of users is exceeded")]
     LicenseLimit,
+    #[error("too many invitations; retry after {retry_after} s")]
+    RateLimited { retry_after: u64 },
     #[error("the invitation could not be delivered")]
     DeliveryFailed,
     #[error("onboarding is unavailable")]
@@ -218,6 +223,8 @@ pub struct Onboarding<R, T, L, H, B, S, C, I, G, K, D> {
     pub clock: C,
     pub ids: G,
     pub license: LicenseHandle,
+    /// Counts the invitations each actor creates (`[admin.rate_limit] invitation_per_min`).
+    pub invite_throttle: Arc<dyn AdminRateGate>,
     pub public_base_url: Url,
 }
 
@@ -257,6 +264,7 @@ where
             return Err(OnboardingError::RoleAboveActor);
         }
         let email = invite_email(&req.email).map_err(OnboardingError::InvalidEmail)?;
+        self.admit_invitation(actor).await?;
         let sign_in = self.sign_in_url(req.org)?;
         let token = random_token();
         let now = self.clock.now();
@@ -301,6 +309,23 @@ where
             email: new.email,
             expires_at: new.expires_at,
         })
+    }
+
+    /// Counts this invitation against the actor's per-minute limit. It runs after the actor is
+    /// authorized and the request is valid, so a refused or malformed call does not use it up, and
+    /// before anything is stored or sent. A limiter that cannot answer refuses the call.
+    async fn admit_invitation(&self, actor: &Actor) -> Result<(), OnboardingError> {
+        match self
+            .invite_throttle
+            .check(&principal_id(actor), AdminCallClass::Invitation)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(AdminFailure::RateLimited { retry_after }) => {
+                Err(OnboardingError::RateLimited { retry_after })
+            }
+            Err(other) => Err(unavailable(format!("{other:?}"))),
+        }
     }
 
     /// Trades an invitation link token for an onboarding token valid for 15 minutes. The link
