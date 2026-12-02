@@ -95,6 +95,12 @@ pub(crate) struct PromptExpanderParts<'a> {
 /// through the agent outbound client (every address passes the URL policy, redirects are not
 /// followed) with the token of its own owner's credential, and a source that cannot be read is
 /// refused, never answered from a guess.
+///
+/// Merge note: this build wires only the on-demand read. `PromptSources::new` still takes the
+/// limits of the periodic sync, which no job runs here, so they are given `ON_DEMAND_LIMITS` (the
+/// only limits this path uses). `feature/vector-prompts` wires the prompt sync job and
+/// `[prompts] sync_interval`; at the merge its sync limits replace that argument and the expander
+/// keeps `ON_DEMAND_LIMITS` for the on-demand path alone.
 pub(crate) fn prompt_expander(parts: PromptExpanderParts<'_>) -> Arc<dyn PromptExpander> {
     let PromptExpanderParts {
         pools,
@@ -699,7 +705,8 @@ where
     );
     let preview_routes =
         policies::preview_router(identity.admin_auth(), Arc::new(preview), identity.edge());
-    let mut templates = PolicyTemplates::new(assist, ContentFilterTester::new(runner, guardrail_timeout));
+    let mut templates =
+        PolicyTemplates::new(assist, ContentFilterTester::new(runner, guardrail_timeout));
     let source = cfg.policy.templates_source();
     if let Some((url, timeout, mode)) = source {
         let outbound = HttpAgentOutbound::new(Arc::new(http.clone()), Vec::new());
@@ -713,7 +720,9 @@ where
         let refreshed = Arc::clone(&templates);
         let stop = tasks.stop.clone();
         let every = cfg.policy.templates_refresh_interval;
-        tasks.set.spawn(async move { refreshed.refresh_every(every, &stop).await });
+        tasks
+            .set
+            .spawn(async move { refreshed.refresh_every(every, &stop).await });
     }
     let template_routes = policy_templates::router(
         identity.admin_auth(),
@@ -735,7 +744,11 @@ pub(crate) fn policy_assist_with_pipeline<A>(
 where
     A: ApiAuthentication + 'static,
 {
-    let assist = SubCallAssist::new(services, parts.snapshot.clone(), parts.cfg.policy.assist_timeout);
+    let assist = SubCallAssist::new(
+        services,
+        parts.snapshot.clone(),
+        parts.cfg.policy.assist_timeout,
+    );
     policy_assist_routes(parts, assist, tasks)
 }
 

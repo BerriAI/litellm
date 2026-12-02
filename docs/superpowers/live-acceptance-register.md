@@ -1250,3 +1250,4 @@ The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` a
 - `SubCallAssist` billing end to end (origin `policy_template_assist` on the system team of the caller's organization) needs a live model; the budget-denied path is covered with a stand-in only.
 - Databricks OAuth M2M for agents needs a live workspace and service principal; an agent on a Databricks App host is refused by the workspace binding.
 - Agent guardrails check the message only (`pre_call`); the agent's answer is not checked.
+- A stream of an agent with a `post_call` guardrail is held whole before it is sent (the client sees no event until the agent has finished); a live check measures the added latency against an agent that streams for long.
