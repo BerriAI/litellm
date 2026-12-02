@@ -1867,3 +1867,312 @@ async fn a_platform_administrator_without_a_home_organization_is_refused_alike_o
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "a template is not an id");
 }
+
+/// `CredentialByok` and `UpstreamConnect` (the application side of the upstream OAuth ports) over
+/// the real directory, server repository and user lookup of PostgreSQL. Only the credential
+/// stores and the exchange with the upstream are doubles.
+mod pg_adapters {
+    use litellm_app::oauth::adapters::{
+        CredentialByok, UpstreamConnect, UpstreamUserOAuth, UserActors,
+    };
+    use litellm_app::oauth::authorize::{BridgedGrant, UpstreamAuthError, UpstreamAuthorizer};
+    use litellm_app::oauth::byok::ByokServers;
+    use litellm_domain::mcp::session::RouteScope;
+    use litellm_infra_postgres::ids::to_uuid;
+    use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
+    use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
+    use litellm_infra_postgres::mcp_user_directory::PgCredentialUsers;
+    use litellm_ports::tenancy::AuditActorKind;
+
+    use super::*;
+
+    /// The exchange with the upstream: records what it is asked and answers fixed values.
+    #[derive(Default)]
+    struct Exchange {
+        started: Mutex<Vec<(UserId, McpServerId)>>,
+        confidential: Mutex<Vec<String>>,
+    }
+
+    impl UpstreamUserOAuth for Exchange {
+        async fn start(
+            &self,
+            user: &CredentialUser,
+            server: McpServerId,
+            _: &Url,
+        ) -> Result<Url, UserOAuthError> {
+            self.started.lock().unwrap().push((user.id, server));
+            Ok(Url::parse("https://idp.example.test/authorize?state=s").unwrap())
+        }
+
+        async fn complete(
+            &self,
+            _: &CredentialUser,
+            _: McpServerId,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<(), UserOAuthError> {
+            Ok(())
+        }
+
+        async fn redeem(
+            &self,
+            _: &CredentialUser,
+            _: McpServerId,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<BridgedGrant, UpstreamAuthError> {
+            Err(UpstreamAuthError::Failed)
+        }
+
+        async fn renew(
+            &self,
+            _: &CredentialUser,
+            _: McpServerId,
+            _: &SecretValue,
+        ) -> Result<BridgedGrant, UpstreamAuthError> {
+            Err(UpstreamAuthError::Failed)
+        }
+
+        async fn confidential_client(&self, name: &str) -> Result<bool, UserOAuthError> {
+            Ok(self.confidential.lock().unwrap().iter().any(|n| n == name))
+        }
+    }
+
+    struct Seeded {
+        byok_public: McpServerId,
+        oauth_public: McpServerId,
+        bridge_public: McpServerId,
+        byok_alpha: McpServerId,
+    }
+
+    async fn insert(
+        repo: &PgMcpServerRepo,
+        creator: UserId,
+        name: &str,
+        tweak: impl FnOnce(&mut McpServerRow),
+    ) -> McpServerId {
+        let row = server_row(name, tweak);
+        repo.create(
+            &AuditEntry {
+                id: litellm_domain::ids::EventId::new(Ulid::new()),
+                actor_kind: AuditActorKind::System,
+                actor_id: "suite".to_owned(),
+            },
+            row.id,
+            &row.def,
+            creator,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        row.id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_application_adapters_judge_visibility_and_key_writes_over_real_postgres() {
+        let db = TestDb::fresh("http_mcp_pg_adapters").unwrap();
+        let pool = db.pool().await.unwrap();
+        let pools = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(5),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: "litellm-test-pg-adapters".to_owned(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let mut orgs = Vec::new();
+        for name in ["alpha", "beta"] {
+            let id = Ulid::new();
+            sqlx::query!(
+                "INSERT INTO organizations (id, name) VALUES ($1, $2)",
+                to_uuid(id),
+                name
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            orgs.push(OrgId::new(id));
+        }
+        let mut users = Vec::new();
+        for (email, org) in [
+            ("alice@example.test", orgs[0]),
+            ("carol@example.test", orgs[1]),
+        ] {
+            let id = UserId::new(Ulid::new());
+            sqlx::query!(
+                "INSERT INTO users (id, email, home_org_id, status) VALUES ($1, $2, $3, 'active')",
+                to_uuid(id.ulid()),
+                email,
+                to_uuid(org.ulid())
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            users.push(id);
+        }
+        let (alice, carol) = (users[0], users[1]);
+        let stranger = UserId::new(Ulid::new());
+        let repo = PgMcpServerRepo::new(&pools);
+        let ids = Seeded {
+            byok_public: insert(&repo, alice, "byok_public", |r| r.def.auth = byok()).await,
+            oauth_public: insert(&repo, alice, "oauth_public", |r| r.def.auth = auth_code()).await,
+            bridge_public: insert(&repo, alice, "bridge_public", |r| {
+                r.def.auth = UpstreamAuth::OauthDelegate { dcr_bridge: true };
+            })
+            .await,
+            byok_alpha: insert(&repo, alice, "byok_alpha", |r| {
+                r.def.auth = byok();
+                r.def.owner_org = Some(orgs[0]);
+                r.def.visibility = Visibility::Granted;
+            })
+            .await,
+        };
+
+        let creds = Creds::default();
+        let service = Arc::new(UserCredentialService::new(
+            creds.clone(),
+            Vars::default(),
+            NoOAuth,
+            Bus::default(),
+            SetupLinks::new(Url::parse("https://gw.example.test/").unwrap()).unwrap(),
+            CredentialConfig {
+                variable_ttl: Duration::from_secs(300),
+                variable_capacity: 100,
+            },
+        ));
+        let admin = Arc::new(CredentialAdminService::new(
+            service,
+            creds.clone(),
+            PgCredentialUsers::new(&pools),
+            PgMcpDirectory::new(&pools),
+            PgMcpServerRepo::new(&pools),
+            PgMcpCatalogRepo::new(&pools),
+            UlidGen,
+        ));
+        let byok_flow = CredentialByok {
+            credentials: Arc::clone(&admin),
+            actors: UserActors(PgMcpDirectory::new(&pools)),
+        };
+        let exchange = Arc::new(Exchange::default());
+        let connect = UpstreamConnect {
+            credentials: admin,
+            actors: UserActors(PgMcpDirectory::new(&pools)),
+            users: PgCredentialUsers::new(&pools),
+            upstream: Arc::clone(&exchange),
+        };
+
+        // A key is taken only for a visible server that takes one, and only for the user it is of.
+        let target = |user, server| byok_flow.target(user, server);
+        assert_eq!(
+            target(alice, ids.byok_public)
+                .await
+                .unwrap()
+                .map(|t| t.name),
+            Some("byok_public".to_owned())
+        );
+        assert!(target(alice, ids.oauth_public).await.unwrap().is_none());
+        assert_eq!(
+            target(alice, ids.byok_alpha).await.unwrap().map(|t| t.name),
+            Some("byok_alpha".to_owned())
+        );
+        assert!(
+            target(carol, ids.byok_alpha).await.unwrap().is_none(),
+            "another organization's private server is not offered"
+        );
+        assert!(target(stranger, ids.byok_public).await.is_err());
+        byok_flow
+            .store_key(alice, ids.byok_public, SecretValue::new("alice-key-1"))
+            .await
+            .unwrap();
+        assert!(creds.holds(alice, ids.byok_public, UserCredentialKind::ApiKey));
+        assert!(
+            byok_flow
+                .store_key(carol, ids.byok_alpha, SecretValue::new("carol-key-1"))
+                .await
+                .is_err()
+        );
+        assert!(!creds.holds(carol, ids.byok_alpha, UserCredentialKind::ApiKey));
+        assert!(
+            byok_flow
+                .store_key(alice, ids.oauth_public, SecretValue::new("alice-key-2"))
+                .await
+                .is_err()
+        );
+
+        // The connection page lists the OAuth servers of the scope the user can see.
+        let names = |servers: Vec<litellm_app::oauth::authorize::ConnectServer>| {
+            servers.into_iter().map(|s| s.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(
+                connect
+                    .pending(alice, &RouteScope::Aggregate)
+                    .await
+                    .unwrap()
+            ),
+            ["oauth_public"]
+        );
+        assert_eq!(
+            names(
+                connect
+                    .pending(alice, &RouteScope::Server("oauth_public".to_owned()))
+                    .await
+                    .unwrap()
+            ),
+            ["oauth_public"]
+        );
+        assert!(
+            connect
+                .pending(alice, &RouteScope::Server("byok_public".to_owned()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A bridged server is found by name for a user who may use it, and for nobody else.
+        assert_eq!(
+            connect.bridged(alice, "bridge_public").await.unwrap(),
+            Some(ids.bridge_public)
+        );
+        assert_eq!(connect.bridged(alice, "oauth_public").await.unwrap(), None);
+        assert_eq!(connect.bridged(carol, "byok_alpha").await.unwrap(), None);
+        // The upstream is asked only for a user the gateway resolves.
+        connect
+            .start(
+                alice,
+                ids.oauth_public,
+                &Url::parse("https://gw.example.test/callback").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *exchange.started.lock().unwrap(),
+            [(alice, ids.oauth_public)]
+        );
+        let unknown = connect
+            .start(
+                stranger,
+                ids.oauth_public,
+                &Url::parse("https://gw.example.test/callback").unwrap(),
+            )
+            .await;
+        assert_eq!(unknown.unwrap_err(), UpstreamAuthError::Unknown);
+        assert_eq!(exchange.started.lock().unwrap().len(), 1);
+        exchange
+            .confidential
+            .lock()
+            .unwrap()
+            .push("oauth_public".to_owned());
+        assert!(connect.confidential_client("oauth_public").await.unwrap());
+        assert!(!connect.confidential_client("byok_public").await.unwrap());
+
+        pool.close().await;
+        pools.close().await.unwrap();
+    }
+}

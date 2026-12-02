@@ -109,12 +109,12 @@ use zeroize::Zeroizing;
 use crate::config::BootstrapConfig;
 use crate::identity_wiring::{Identity, PgGate, public_base_url};
 use crate::mcp_adapters::{
-    CredentialByok, DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer,
-    OptionalRunner, PgTeams, Shared, SnapshotIdJagDirectory, StoredSpecs, UpstreamConnect,
-    UserActors, UserOAuthAdapter,
+    DirectoryIdpKinds, InstanceSink, LateDirectory, OidcAssertionRenewer, OptionalRunner, PgTeams,
+    Shared, SnapshotIdJagDirectory, StoredSpecs, UserOAuthAdapter,
 };
 use crate::mcp_wiring::redis_config;
 use crate::startup::{Exit, SCHEDULER, StartupError, Tasks, fail};
+use litellm_app::oauth::adapters::{CredentialByok, UpstreamConnect, UserActors};
 
 /// The admission service the inference pipeline and the MCP tool calls share.
 pub(crate) type PgAdmission = AdmissionService<
