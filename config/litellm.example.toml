@@ -641,3 +641,12 @@ default_timeout = "10s"
 [system]
 # The addresses outbound traffic leaves from, for customers who allow-list them.
 egress_ips = []
+
+[ui_plugins]
+# How long an identity claim of `GET /api/plugins/auth-token` is good (5s to 5m).
+# claim_lifetime = "30s"
+# The most one request or answer of the plugin proxy may carry (1KiB to 100MiB).
+# max_body_bytes = "10MiB"
+# Headers that carry keys in this deployment besides the gateway's own, in lowercase. The plugin
+# proxy never sends them on to a plugin.
+# custom_key_headers = []

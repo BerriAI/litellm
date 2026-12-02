@@ -841,3 +841,55 @@ async fn semantic_payload_cap_and_flush_bounds_are_validated() {
     });
     assert_ne!(code, Some(0), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn ui_plugins_section_accepts_its_bounds_and_refuses_values_outside_them() {
+    let fx = Fixture::new("server_check_config_ui_plugins");
+    let text = |key: &str, value: toml::Value| {
+        let mut config = fx.config();
+        set(&mut config, key, value);
+        toml::to_string(&config).unwrap()
+    };
+    let string = |value: &str| toml::Value::String(value.to_owned());
+    for (case, key, value) in [
+        ("lifetime_min", "ui_plugins.claim_lifetime", string("5s")),
+        ("lifetime_max", "ui_plugins.claim_lifetime", string("5m")),
+        ("body_min", "ui_plugins.max_body_bytes", string("1KiB")),
+        ("body_max", "ui_plugins.max_body_bytes", string("100MiB")),
+        (
+            "headers",
+            "ui_plugins.custom_key_headers",
+            toml::Value::Array(vec![string("x-deployment-key")]),
+        ),
+    ] {
+        let (code, stderr) = check_config(
+            &format!("server_check_config_ui_plugins_{case}"),
+            &text(key, value),
+        );
+        assert_eq!(code, Some(0), "{case}: {stderr}");
+    }
+    for (case, key, value) in [
+        ("lifetime_low", "ui_plugins.claim_lifetime", string("4s")),
+        ("lifetime_high", "ui_plugins.claim_lifetime", string("301s")),
+        ("body_low", "ui_plugins.max_body_bytes", string("0KiB")),
+        ("body_high", "ui_plugins.max_body_bytes", string("101MiB")),
+        (
+            "header_case",
+            "ui_plugins.custom_key_headers",
+            toml::Value::Array(vec![string("X-Deployment-Key")]),
+        ),
+        (
+            "header_name",
+            "ui_plugins.custom_key_headers",
+            toml::Value::Array(vec![string("not a header")]),
+        ),
+    ] {
+        let (code, stderr) = check_config(
+            &format!("server_check_config_ui_plugins_{case}"),
+            &text(key, value),
+        );
+        assert_eq!(code, Some(2), "{case}: {stderr}");
+        assert!(stderr.contains("ui_plugins"), "{case}: {stderr}");
+    }
+}

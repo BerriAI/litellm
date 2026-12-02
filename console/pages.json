@@ -188,20 +188,6 @@
       ]
     },
     {
-      "id": "mcp-oauth-callback",
-      "path": "/mcp/oauth/callback",
-      "group": "top",
-      "requires": [],
-      "gated": [],
-      "functions": [
-        "exchange_and_close"
-      ],
-      "api": [],
-      "depends": [
-        "P7"
-      ]
-    },
-    {
       "id": "model_hub",
       "path": "/model_hub",
       "group": "top",
@@ -534,11 +520,13 @@
         "/admin/v1/teams/{team_id}/logging-policy",
         "/admin/v1/settings/websearch-interception",
         "/admin/v1/system/secret-backends",
-        "/admin/v1/system/secret-backends:test"
+        "/admin/v1/system/secret-backends:test",
+        "/admin/v1/ui-plugins",
+        "/admin/v1/ui-plugins/{id}",
+        "/api/plugins",
+        "/api/plugins/auth-token"
       ],
-      "depends": [
-        "P9"
-      ]
+      "depends": []
     },
     {
       "id": "models-and-endpoints",

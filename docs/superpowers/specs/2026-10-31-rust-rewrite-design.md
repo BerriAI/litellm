@@ -6132,6 +6132,17 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 出站经 `UrlPolicy`（插件 URL 指向内网时由 platform_admin 显式放行）。
 - console 嵌入：插件以 iframe 嵌入，`src` 为插件 URL 根；每个插件单独调用 `GET /api/plugins/auth-token?plugin_name=` 获取声明，切换后重取；声明经 `postMessage({type:"litellm-auth", session_claim}, <插件 origin>)` 投递，`targetOrigin` 必须是该插件 URL 的 origin，只对当前挂载的插件发送，iframe `load` 时重发。**[设计方决定]** 旧 iframe 没有 `sandbox` 属性；新 console 加 `sandbox="allow-scripts allow-same-origin allow-forms allow-popups"` 与 `allow="clipboard-write"`，`ui_plugins.url` 的 origin 与 console origin 相同时拒绝保存（同源时 sandbox 失效）。
 
+
+**实现期回写（console-mcp-pages，2026-12-02，协调方裁定实现，装配差异如下）**
+- **管理面**：`/admin/v1/ui-plugins`（GET、POST，`{id}` 的 GET、PATCH、DELETE），读用 `ui_plugins:read`，写用 `ui_plugins:write`，授权规则沿用 `AdminResource::UiPlugins`（平台级，未改 `domain::authz`，矩阵新增该资源的行）。创建不要求 `Idempotency-Key`：名字在存活行里唯一（`ui_plugins_owner_name_live`），重复创建得 409 `conflict`。删除是软删，释放名字。`owner_org` 列恒为空，读写都带 `owner_org IS NULL`。
+- **名字与根**：名字取 `[a-z0-9][a-z0-9_-]{0,63}`（它是 `/plugin-proxy/{plugin}` 的路径段和声明的受众）；根必须是 http 或 https、带主机、不含用户信息、查询与片段，origin 不得等于 console origin。console origin 取 `server.public_base_url`，**未配置时一律拒绝保存**（无法证明不同源则不信任）。保存时还要过全局 `UrlPolicy`（内网地址须平台已显式放行）。`plugin_key` 的 credential 必须是网关级（`owner_org` 与 `owner_user_id` 皆空）的 `api_key`。
+- **声明**：`GET /api/plugins/auth-token?plugin_name=` 返回 `{"session_claim": <AEAD 令牌>}`，令牌用 `UiPluginToken` 子密钥密封，AAD 绑定插件名，载荷 `{plugin, user_id, user_role, exp}`，`exp = now + ui_plugins.claim_lifetime`（默认 30 s）；`user_role` 是调用者持有的最高角色名，无角色为空串。未启用或不存在的插件 404。`POST /api/plugins/verify-token` 由插件调用：`Authorization: Bearer <plugin_key>` 加 `{plugin_name, token}`；插件不存在、未启用、没有 key、key 不符一律 401 `unauthorized`（不区分，防枚举），令牌被改、被截断、属于别的插件或已过期 401 `invalid_token`。key 比较用摘要比较。
+- **代理**：`/plugin-proxy/{plugin}/{path}`（路径不带插件根时同样接受 `/plugin-proxy/{plugin}`）。角色检查（`Write(UiPlugins)`，即 platform_admin）先于插件查找；路径的点段（含百分号编码）、反斜杠、控制字符与编码斜杠一律 400，目标必须仍在插件的 origin 与根路径之下。客户端发来的 `x-litellm-user-id`、`x-litellm-user-role` 也被剥离，由网关按调用者重新注入。请求与响应体各以 `ui_plugins.max_body_bytes` 为上限（响应整体缓冲，超限 502，不截断）。出口是 `infra-http::ui_plugin::HttpPluginUpstream`：每次解析与连接过 `UrlPolicy`，重定向原样返回不跟随，连接绑定在插件自己的 origin 上。502 响应体不含插件地址，并写一条 `ui_plugin.proxy_failed` 审计行（原因只有 `refused`、`too_large`、`failed`）。
+- **会话 cookie 的写**：非安全方法（GET、HEAD、OPTIONS 之外）经会话 cookie 认证时，必须带 CSRF 头（与其他 cookie 写一致），或带调用者自己的、绑定该插件的声明，放在请求头 `x-litellm-plugin-claim`（不进 URL，也不转发给插件）：插件的脚本读不到 console 的 CSRF cookie，但拿到了声明。声明必须属于调用者本人（`user_id` 相符）、属于该插件、未过期，否则 403；cookie 单独永远不授权一次写。声明只代替认证里的 CSRF 检查（`AdminAuthority::authenticate_with` 的 `CsrfSubstitute`，在会话认证之后、放行之前验证），请求的方法、限流类别（写类）与其他检查都不变，网关从不改写请求方法，key 认证（Bearer）不是 cookie，不受此限。
+- **配置**：`[ui_plugins]` 段（`claim_lifetime` 默认 30s，范围 5s 至 5m；`max_body_bytes` 默认 10MiB，范围 1KiB 至 100MiB；`custom_key_headers` 默认空，小写头名，永不转发给插件），启动时校验，写在 `config/litellm.example.toml`。
+- **verify-token 的失败节流**：失败（缺 key、key 不符、令牌无效）按来源 IP 记入认证体系共用的 IP 失败节流（`check_ip_refused`、`count_ip_failure`），被拒的地址得 429，即使这一次的声明有效。
+- **方法**：代理接受 GET（HEAD 随 GET）、POST、PUT、PATCH、DELETE；OPTIONS 不转发（管理面 OpenAPI 只记录这五种方法，console 与插件同源代理不需要预检）。
+
 ---
 
 #### 8.23.22 Compliance
@@ -6629,18 +6640,22 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 |---|---|---|---|---|
 | `/login` | 本地密码登录，OIDC/SAML SSO 跳转，未初始化时进入 bootstrap 向导 | `GET /ui/v1/config`；`GET /auth/v1/providers`；`POST /auth/v1/local/login`；`GET /auth/v1/oidc/{provider_id}/login`、`/auth/v1/saml/{provider_id}/login`（§8.21.14）；`POST /admin/v1/bootstrap` | SAML：`saml_sso`；组织级 IdP：`org_idp`；受控 IdP 通道计入 limit `max_idp_users`（§8.17.9）；平台级 OIDC 与本地登录：—（核心） | `/v2/login`、`/fallback/login`、`/litellm/.well-known/litellm-ui-config`、`/sso/get/ui_settings` |
 | `/onboarding` | 受邀用户打开邀请链接，设置密码或绑定 SSO，然后进入控制台 | `GET /onboarding/get_token?invite_link=`；`POST /onboarding/claim_token`（P6 已交付的实际路径，§8.23.23；OD-10）；已登录的现有账户：`POST /admin/v1/me/invitations/accept` | — | `/onboarding/get_token`（ENT）、`/onboarding/claim_token` |
-| `/chat` | 面向普通用户的对话工作台：选择模型、多轮对话、挂接 MCP server、附件 | `POST me/playground-keys`；数据面 `/v1/chat/completions`、`/v1/responses`、`GET /v1/models`；`/mcp`；`GET me/mcp-servers` | — | `/model_group/info`、`/v1/mcp/server`、`/mcp-rest/tools/*` |
+| `/chat` | 面向普通用户的对话工作台：选择模型、多轮对话、挂接 MCP server、附件 | `POST me/playground-keys`；数据面 `/v1/chat/completions`、`/v1/responses`、`GET /v1/models`；`GET /mcp-rest/tools/list`、`POST /mcp-rest/tools/call`（带 `x-mcp-servers`，只收窄）；`GET me/mcp-servers` | — | `/model_group/info`、`/v1/mcp/server`、`/mcp-rest/tools/*` |
 | `/chat/api-keys` | 我的 key：列表、创建、吊销 | `keys?owner=me`、`POST keys`、`POST keys/{id}/revoke` | — | `/key/list`、`/key/generate` |
 | `/chat/usage` | 我的用量与预算余量 | `spend?scope_type=user&scope_id=me`、`budget-balances?scope=me` | — | `/user/daily/activity` |
 | `/chat/models` | 我可用的模型及其价格、上下文窗口 | 数据面 `GET /v1/models`（含 `x_litellm` 扩展字段，§8.27.2） | — | `/model_group/info` |
 | `/chat/integrations` | Claude Code、Codex、VS Code、CLI 的接入说明，以及一键生成专用 key | `POST keys`（名称前缀 `integration:`）；`GET /ui/v1/config`（取 base URL） | — | 静态内容加 `/key/generate` |
 | `/chat/logs` | 我的请求日志 | `request-logs?user_id=me`、`request-logs/{id}` | — | `/spend/logs/ui` |
 | `/chat/credentials` | 我的个人 provider 连接（个人 BYOK/OAuth 连接） | `me/provider-connections`（list/start/poll/delete） | —（核心，旧服务端无授权判定） | `/credentials/user_connections`、`userConnectionStartCall/PollCall` |
-| `/connect` | MCP 接入流程：选择 server，逐个完成 OAuth 或填写个人凭证，生成客户端连接配置 | `me/mcp-credentials`、`me/mcp-servers/{id}/{credential,oauth-credential,variables}`、`me/mcp-variables/status`（§8.10.23）；上游授权经 §8.10.12 的 `/authorize/flow` | — | `/authorize/flow`、`/v1/mcp/server/{x}/oauth-user-credential(/status)` |
-| `/mcp/oauth/callback` | MCP 上游 OAuth 回调落地页 | §8.10.12 的 `/callback` | — | `exchangeMcpOAuthToken` |
+| `/connect` | MCP 接入流程：选择 server，逐个完成 OAuth 或填写个人凭证，生成客户端连接配置（控制台本地生成，无服务端路由，见本节写回） | `me/mcp-credentials`、`me/mcp-servers/{id}/{credential,oauth-credential,variables}`、`me/mcp-variables/status`（§8.10.23）；上游授权经 §8.10.12 的 `/authorize/flow` | — | `/authorize/flow`、`/v1/mcp/server/{x}/oauth-user-credential(/status)` |
 | `/model_hub` | 公开模型目录（平台开启后无需登录）：模型、agent、MCP server、skill 的卡片与说明 | §8.23.17 的 `/public/model_hub(/info)`、`/public/v1/model_hub*`、`/public/{agent,mcp,skill}_hub` | — | `/public/model_hub(/info)`、`/public/agent_hub`、`/public/mcp_hub`、`/public/skill_hub` |
 | `/model_hub_table` | 公开目录的表格视图 | 同上 | — | 同上 |
 | `/moyai` | Moyai（BerriAI 外部产品）一次性连接码换 virtual key | 是否实现见附录 A.4（§16.1）；实现时为 §8.23.24 的 `connected-apps` | — | `/moyai/connect/start` |
+
+**实现期回写（console-mcp-pages，2026-12-02，协调方裁定，取推荐项）**
+- **`/mcp/oauth/callback` 页面取消**：每用户的上游 OAuth 流在服务端 §8.10.12 的 `/callback` 完成，落点是 `/authorize/flow`，或草稿的 `return_to` 加 `mcp_draft_oauth=<outcome>`；console 永远收不到 `code` 与 `state`，也没有授权码交换的管理路由，所以没有回调落地页。A.3.11 表、`pages.json`、页面规格与 `p10_closure` 的页面矩阵同步去掉该页（顶层页 13 个，控制台页 39 个，共 52 个；A.3.11 为 54 项）。
+- **`/chat` 挂接 MCP**：选 server 来自 `GET me/mcp-servers`；工具经 `GET /mcp-rest/tools/list` 与 `POST /mcp-rest/tools/call` 取得与调用，凭证是 playground key（Bearer，无 cookie），`x-mcp-servers` 只收窄、不扩大授权集合（§8.10.7）；浏览器里没有 JSON-RPC 会话。挂接了工具时对话不流式：模型的 `tool_calls` 经上述路由执行，结果回给模型，至多 8 轮。
+- **`/connect` 客户端配置**：不新增路由，由 console 用 `GET /ui/v1/config` 的 `data_plane_base_url` 与 `GET me/mcp-servers` 的 server 列表本地生成通用 MCP 客户端 JSON：`{"mcpServers": {"<server 名>": {"url": "<data_plane_base_url>/<server 名>/mcp", "headers": {"Authorization": "Bearer <YOUR_LITELLM_KEY>"}}}}`（路径取 §8.10.5 的 `/{server}/mcp`，名字按路径段转义）。key 永远是占位符，不取、不显示任何真实密钥；页面提供复制按钮。
 
 **B. 控制台页面（`app/(dashboard)/*`，39 个）**
 
@@ -9711,7 +9726,6 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 | chat/integrations | 顶层子页 | 未开始 |
 | chat/logs | 顶层子页 | 未开始 |
 | chat/credentials | 顶层子页 | 未开始 |
-| mcp/oauth/callback | 顶层子页 | 未开始 |
 | access-groups | 控制台页 | 未开始 |
 | admin-panel | 控制台页 | 未开始 |
 | agents | 控制台页 | 未开始 |

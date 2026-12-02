@@ -163,4 +163,19 @@ rows = [
   ["team_admin", "own_team", "ClaudeCodePlugins", "read", "deny"],
   ["member", "own_object", "ClaudeCodePlugins", "write", "deny"],
   ["viewer", "own_team", "ClaudeCodePlugins", "read", "deny"],
+
+  # ui plugins (design 8.23.21: gateway-wide, platform_admin writes and proxies, never an organization)
+  ["platform_admin", "platform", "UiPlugins", "write", "allow"],
+  ["platform_admin", "platform", "UiPlugins", "read", "allow"],
+  ["platform_viewer", "platform", "UiPlugins", "read", "allow"],
+  ["platform_viewer", "platform", "UiPlugins", "write", "deny"],
+  ["org_admin", "platform", "UiPlugins", "write", "deny"],
+  ["org_admin", "own_org", "UiPlugins", "write", "deny"],
+  ["org_admin", "other_org", "UiPlugins", "write", "deny"],
+  ["org_admin", "other_org", "UiPlugins", "read", "deny"],
+  ["billing_admin", "platform", "UiPlugins", "write", "deny"],
+  ["team_admin", "own_team", "UiPlugins", "write", "deny"],
+  ["project_admin", "own_project", "UiPlugins", "write", "deny"],
+  ["member", "own_object", "UiPlugins", "write", "deny"],
+  ["viewer", "own_team", "UiPlugins", "write", "deny"],
 ]

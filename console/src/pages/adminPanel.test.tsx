@@ -1,4 +1,4 @@
-import { cleanup, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -106,5 +106,81 @@ describe('admin-panel', () => {
     expect(sent).toEqual([{ confirm: null }]);
     await user.click(within(section).getByRole('button', { name: say('actions.confirm_lockout') }));
     await waitFor(() => expect(sent).toEqual([{ confirm: null }, { confirm: 'true' }]));
+  });
+
+  it('admin-panel::plugin_list_and_enable_sends_the_row_version_as_if_match_and_only_the_flag', async () => {
+    await openAs('admin', 'admin-panel', everyFeature());
+    const sent: { method: string; ifMatch: string | null; body: unknown }[] = [];
+    const live = runtime.fetch;
+    runtime.fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (path === '/admin/v1/ui-plugins' && (init?.method ?? 'GET') === 'GET') {
+        return json({
+          items: [{ id: 'pl-1', name: 'one', display_name: null, url: 'https://plugin.example.test/app', enabled: true, version: 3 }],
+          next_cursor: null,
+        });
+      }
+      if (path === '/admin/v1/ui-plugins/pl-1' && init?.method === 'PATCH') {
+        sent.push({
+          method: 'PATCH',
+          ifMatch: new Headers(init.headers).get('if-match'),
+          body: JSON.parse(String(init.body)),
+        });
+        return json({ id: 'pl-1', enabled: false, version: 4 });
+      }
+      return live(input, init);
+    };
+    const section = await sectionOf('admin-panel', 'plugin_list_and_enable');
+    const user = userEvent.setup();
+    await user.click(await within(section).findByRole('button', { name: say('actions.disable') }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({ method: 'PATCH', ifMatch: '"3"', body: { enabled: false } });
+  });
+
+  it('admin-panel::plugin_frame_is_sandboxed_and_the_claim_goes_only_to_the_plugin_origin', async () => {
+    const claim = 'claim-sealed-0123456789abcdef';
+    const asked: string[] = [];
+    await openAs('admin', 'admin-panel', everyFeature());
+    const live = runtime.fetch;
+    runtime.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (url.pathname === '/api/plugins') {
+        return json([{ name: 'one', display_name: 'Plugin One', url: 'https://plugin.example.test/app' }]);
+      }
+      if (url.pathname === '/api/plugins/auth-token') {
+        asked.push(url.searchParams.get('plugin_name') ?? '');
+        return json({ session_claim: claim });
+      }
+      return live(input, init);
+    };
+    cleanup();
+    renderApp('/admin-panel');
+    const section = await sectionOf('admin-panel', 'plugin_list_and_enable');
+    const user = userEvent.setup();
+    await user.selectOptions(await within(section).findByLabelText(say('fields.plugin')), 'one');
+    const frame = await within(section).findByTitle('Plugin One');
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-forms allow-popups');
+    expect(frame.getAttribute('allow')).toBe('clipboard-write');
+    expect(frame.getAttribute('src')).toBe('https://plugin.example.test/app/');
+    await waitFor(() => expect(asked).toEqual(['one']));
+    const posted: [unknown, string][] = [];
+    Object.defineProperty(frame, 'contentWindow', {
+      configurable: true,
+      value: { postMessage: (message: unknown, origin: string) => posted.push([message, origin]) },
+    });
+    fireEvent.load(frame);
+    expect(posted).toEqual([[{ type: 'litellm-auth', session_claim: claim }, 'https://plugin.example.test']]);
+    // The claim is in no URL, no storage and nowhere on the page.
+    expect(frame.getAttribute('src')).not.toContain(claim);
+    expect(window.location.href).not.toContain(claim);
+    const stored = [window.localStorage, window.sessionStorage].flatMap((storage) =>
+      Object.keys(storage).map((key) => `${key}=${storage.getItem(key) ?? ''}`),
+    );
+    expect(stored.join('\n')).not.toContain(claim);
+    expect(document.body.textContent).not.toContain(claim);
   });
 });

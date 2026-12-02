@@ -154,7 +154,9 @@ export type WidgetName =
   | 'transform_request'
   | 'release_notes'
   | 'trace_link'
-  | 'provider_connections';
+  | 'provider_connections'
+  | 'client_config'
+  | 'ui_plugins';
 
 /** A control that is more than a request: one component of the console, named. */
 export interface WidgetPanel {

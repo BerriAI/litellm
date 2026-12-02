@@ -1,0 +1,7 @@
+# Legacy UI plugin routes (appendix A.2, UI plugins) and where they went (design 8.23.21). The
+# proxy takes GET (which carries HEAD), POST, PUT, PATCH and DELETE; OPTIONS is not carried.
+rows = [
+  ["GET", "/api/plugins", "route", "GET /api/plugins"],
+  ["GET", "/api/plugins/auth-token", "route", "GET /api/plugins/auth-token"],
+  ["GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD", "/plugin-proxy/{plugin_name}/{path:path}", "route", "GET /plugin-proxy/{plugin}/{path}"],
+]

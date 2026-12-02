@@ -76,7 +76,7 @@ fn npmrc_disables_install_scripts() {
     assert!(lines.contains(&"audit-level=high"));
 }
 
-const TOP: [&str; 14] = [
+const TOP: [&str; 13] = [
     "login",
     "onboarding",
     "chat",
@@ -87,7 +87,6 @@ const TOP: [&str; 14] = [
     "chat-logs",
     "chat-credentials",
     "connect",
-    "mcp-oauth-callback",
     "model_hub",
     "model_hub_table",
     "moyai",
@@ -136,7 +135,7 @@ const DASHBOARD: [&str; 39] = [
 ];
 
 #[test]
-fn pages_json_lists_the_14_top_and_39_dashboard_pages_exactly() {
+fn pages_json_lists_the_13_top_and_39_dashboard_pages_exactly() {
     let pages = real_pages();
     let ids = |group: &str| -> Vec<String> {
         pages["pages"]
