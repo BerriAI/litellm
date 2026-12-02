@@ -52,8 +52,8 @@ struct Gateways {
 }
 
 /// Registers `upstream` as a platform server named `held_tools` visible to every key, with a
-/// catalog row and a unit price for its tool `slow`, and gives the key the `mcp` scope.
-async fn register_upstream(pool: &PgPool, key: Ulid, upstream: &HoldingMcpUpstream) {
+/// catalog row and a unit price for its tool `slow`.
+async fn register_upstream(pool: &PgPool, upstream: &HoldingMcpUpstream) {
     let (server, tool) = (Ulid::new(), Ulid::new());
     sqlx::query!(
         "INSERT INTO mcp_servers (id, name, transport, url, auth, visibility)
@@ -84,13 +84,6 @@ async fn register_upstream(pool: &PgPool, key: Ulid, upstream: &HoldingMcpUpstre
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query!(
-        "UPDATE api_keys SET scopes = ARRAY['inference', 'mcp']::text[] WHERE id = $1",
-        to_uuid(key)
-    )
-    .execute(pool)
-    .await
-    .unwrap();
 }
 
 impl Gateways {
@@ -111,11 +104,18 @@ impl Gateways {
             .await
             .unwrap()
             .key;
+        sqlx::query!(
+            "UPDATE api_keys SET scopes = ARRAY['inference', 'mcp']::text[] WHERE id = $1",
+            to_uuid(key_id)
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         TenantFixture::insert_org_team_key_with_secret(&pool, &second_key)
             .await
             .unwrap();
         if let Some(upstream) = upstream {
-            register_upstream(&pool, key_id, upstream).await;
+            register_upstream(&pool, upstream).await;
         }
         let redis = TestRedis::new(case).unwrap();
         let mut config = fx.config();
