@@ -6,22 +6,31 @@ use std::sync::Arc;
 use axum::Router;
 use http::{Method, StatusCode};
 use litellm_api_http::admin::extract::AdminAuthority;
-use litellm_api_http::admin::{router_profiles, subscription_accounts};
+use litellm_api_http::admin::{agent_identity, router_profiles, subscription_accounts};
 use litellm_api_http::session::PublicEdge;
 use litellm_app::UlidGen;
+use litellm_app::agents::identity::{AgentIdentityAdmin, TrustedProviders};
+use litellm_app::identity::directory::LoadedProvider;
 use litellm_app::license::{Gate, GateCounters};
-use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
 use litellm_app::router::smart::admin::RouterProfileAdmin;
 use litellm_domain::authz::Role;
+use litellm_domain::identity::mapping::RoleSync;
+use litellm_domain::identity::provider::{
+    JwtClaimMap, JwtConfig, ProviderConfig, ProviderKind, ProviderMode, Unregistered,
+};
 use litellm_domain::ids::{OrgId, RouterProfileId, UserId};
 use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
+use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
+use litellm_ports::identity::ProviderRow;
 use litellm_ports::tenancy::{NewMembership, NewOrg};
 use serde_json::{Value, json};
 use ulid::Ulid;
+use url::Url;
 
 use super::admin_identity::{AdminRig, Browser, code};
 use super::{Base, PASSWORD, body_json, body_json_or_null, header};
@@ -44,8 +53,19 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
         PgIdempotencyRepo::new(&base.pools),
         UlidGen,
     ));
+    let identities = Arc::new(AgentIdentityAdmin::new(
+        IssuersOf(base.org),
+        PgAgentIdentityRepo::new(&base.pools),
+        PgAgentIdentityRepo::admin(&base.pools),
+        UlidGen,
+    ));
     router_profiles::router(auth.clone(), profiles, edge.clone())
-        .merge(subscription_accounts::router(auth, accounts, edge))
+        .merge(subscription_accounts::router(
+            auth.clone(),
+            accounts,
+            edge.clone(),
+        ))
+        .merge(agent_identity::router(auth, identities, edge))
 }
 
 async fn platform(rig: &AdminRig) -> (Browser, UserId) {
@@ -1135,7 +1155,10 @@ fn complexity(org: OrgId, name: &str, extra: Value) -> Value {
 /// Every way to switch on a licensed capability: the key, and the members that do it.
 fn capability_paths() -> Vec<(&'static str, Value)> {
     vec![
-        ("heuristic_v2 classifier", json!({"classifier_type": "heuristic_v2"})),
+        (
+            "heuristic_v2 classifier",
+            json!({"classifier_type": "heuristic_v2"}),
+        ),
         (
             "heuristic_v2 threshold",
             json!({"classifier_type": "heuristic_v2", "heuristic_v2_success_threshold": 0.5}),
@@ -1162,7 +1185,10 @@ fn capability_paths() -> Vec<(&'static str, Value)> {
                 "questionComplexity": 0.02
             }}),
         ),
-        ("token thresholds", json!({"token_thresholds": {"simple": 10, "complex": 400}})),
+        (
+            "token thresholds",
+            json!({"token_thresholds": {"simple": 10, "complex": 400}}),
+        ),
     ]
 }
 
@@ -1251,7 +1277,8 @@ async fn licensed_router_capabilities_need_auto_router_and_defaults_and_narrowin
     let both = &made[0];
     let uri = format!("{PROFILES}/{}", both["id"].as_str().unwrap());
     let defaults = complexity(org, "x", json!({}))["config"].clone();
-    let (status, narrowed) = patch(&rig, &oa, &uri, Some("\"1\""), &json!({"config": defaults})).await;
+    let (status, narrowed) =
+        patch(&rig, &oa, &uri, Some("\"1\""), &json!({"config": defaults})).await;
     assert_eq!(status, StatusCode::OK, "{narrowed}");
     let uri = format!("{PROFILES}/{}", made[1]["id"].as_str().unwrap());
     let wider = complexity(
@@ -1271,4 +1298,223 @@ async fn licensed_router_capabilities_need_auto_router_and_defaults_and_narrowin
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{same}");
+}
+
+const ISSUER: &str = "https://login.example.test/tenant-1/v2.0";
+const ORG_ISSUER: &str = "https://login.example.test/org-tenant/v2.0";
+
+fn jwt_provider(owner: Option<OrgId>, issuer: &str) -> Arc<LoadedProvider> {
+    Arc::new(LoadedProvider {
+        row: ProviderRow {
+            id: litellm_domain::ids::IdentityProviderId::new(Ulid::new()),
+            owner_org: owner,
+            name: "entra".to_owned(),
+            kind: ProviderKind::Jwt,
+            enabled: true,
+            mode: ProviderMode::Active,
+            config: json!({}),
+            credential_id: None,
+            aux_credential_id: None,
+            max_role: Role::Member,
+            role_sync: RoleSync::Sync,
+            jit_enabled: false,
+            created_by_role: None,
+            version: 1,
+        },
+        config: ProviderConfig::Jwt(JwtConfig {
+            issuer: issuer.to_owned(),
+            audience: "gateway-api".to_owned(),
+            jwks_uri: Url::parse("https://login.example.test/keys").unwrap(),
+            tenant_claim: None,
+            claim_map: JwtClaimMap::default(),
+            max_token_lifetime_s: 86_400,
+            unregistered_behavior: Unregistered::Reject,
+            user_id_upsert: false,
+            allow_admin_scopes: false,
+            userinfo: None,
+        }),
+        mappings: Vec::new(),
+    })
+}
+
+/// The platform trusts `ISSUER`; the fixture organization trusts `ORG_ISSUER`.
+struct IssuersOf(OrgId);
+
+impl TrustedProviders for IssuersOf {
+    fn of(&self, owner: Option<OrgId>) -> Vec<Arc<LoadedProvider>> {
+        match owner {
+            None => vec![jwt_provider(None, ISSUER)],
+            Some(org) if org == self.0 => vec![jwt_provider(Some(org), ORG_ISSUER)],
+            Some(_) => Vec::new(),
+        }
+    }
+}
+
+fn binding(issuer: &str, client: &str, sp: Option<&str>) -> Value {
+    json!({
+        "provider": "entra", "issuer": issuer, "tenant_id": "tenant-1", "client_id": client,
+        "service_principal_id": sp, "required_roles": ["Agent.Invoke"], "required_scopes": [],
+    })
+}
+
+async fn put(rig: &AdminRig, who: &Browser, uri: &str, body: &Value) -> (StatusCode, Value) {
+    let resp = who.write(Method::PUT, uri).json(body).send(&rig.app).await;
+    let status = resp.status();
+    (status, body_json_or_null(resp).await)
+}
+
+#[tokio::test]
+async fn an_agent_is_bound_and_rebound_by_its_owner_with_the_revision_rising() {
+    let rig = AdminRig::new("agent_binding").await;
+    platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let mine = agent(&rig, Some(org), "bound").await;
+    let uri = format!("/admin/v1/agents/{mine}/identity");
+
+    let (status, first) = put(
+        &rig,
+        &oa,
+        &uri,
+        &binding(ORG_ISSUER, "client-1", Some("sp-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["identity_managed"], true);
+    assert_eq!(first["binding"]["revision"], 1);
+    assert_eq!(first["binding"]["active"], true);
+    assert_eq!(
+        audit_count(
+            &rig,
+            "agent.identity.bind",
+            &format!("{}", litellm_domain::ids::AgentId::new(mine))
+        )
+        .await,
+        1
+    );
+
+    // Rewriting the binding is a rotation: the revision rises and the earlier tokens stop.
+    let mut rotated = binding(ORG_ISSUER, "client-1", Some("sp-2"));
+    rotated["required_roles"] = json!(["Agent.Invoke", "Agent.Admin"]);
+    let (status, second) = put(&rig, &oa, &uri, &rotated).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["binding"]["revision"], 2);
+    assert_eq!(second["binding"]["service_principal_id"], "sp-2");
+    let (_, shown, _) = get(&rig, &oa, &uri).await;
+    assert_eq!(shown["binding"]["revision"], 2);
+    assert_eq!(shown["execution_mode"], "autonomous");
+
+    // Ending the binding disables the agent and raises the revision once more.
+    let (status, _) = delete(&rig, &oa, &uri).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, ended, _) = get(&rig, &oa, &uri).await;
+    assert_eq!(ended["binding"]["active"], false);
+    assert_eq!(ended["binding"]["revision"], 3);
+    assert_eq!(ended["enabled"], false);
+    assert_eq!(
+        audit_count(
+            &rig,
+            "agent.identity.unbind",
+            &litellm_domain::ids::AgentId::new(mine).to_string()
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_binding_needs_a_trusted_issuer_of_the_owner_scope_and_the_owners_authority() {
+    let rig = AdminRig::new("agent_binding_rules").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let other = second_org(&rig).await;
+    let mine = agent(&rig, Some(org), "mine").await;
+    let global = agent(&rig, None, "global").await;
+    let foreign = agent(&rig, Some(other), "foreign").await;
+    let uri = |agent: Ulid| format!("/admin/v1/agents/{agent}/identity");
+
+    // An organization's agent does not trust the platform's issuer, nor does a gateway-wide
+    // agent trust an organization's.
+    let (status, refused) = put(&rig, &oa, &uri(mine), &binding(ISSUER, "c", Some("sp"))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(field_paths(&refused), ["issuer"]);
+    let (status, refused) = put(
+        &rig,
+        &admin,
+        &uri(global),
+        &binding(ORG_ISSUER, "c", Some("sp")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let (status, _) = put(
+        &rig,
+        &admin,
+        &uri(global),
+        &binding(ISSUER, "c", Some("sp")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // An organization's administrator neither sees a gateway-wide agent nor another
+    // organization's, so neither can be bound by it.
+    for agent in [global, foreign] {
+        let (status, _) = put(
+            &rig,
+            &oa,
+            &uri(agent),
+            &binding(ORG_ISSUER, "c2", Some("sp2")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, _) = delete(&rig, &oa, &uri(global)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // An autonomous agent needs the service principal; another provider kind is refused.
+    let (status, refused) = put(&rig, &oa, &uri(mine), &binding(ORG_ISSUER, "c3", None)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_paths(&refused), ["service_principal_id"]);
+    let mut other_kind = binding(ORG_ISSUER, "c3", Some("sp3"));
+    other_kind["provider"] = json!("okta");
+    let (status, refused) = put(&rig, &oa, &uri(mine), &other_kind).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field_paths(&refused), ["provider"]);
+
+    // An application is bound to one agent only.
+    let second = agent(&rig, Some(org), "second").await;
+    let (status, _) = put(
+        &rig,
+        &oa,
+        &uri(mine),
+        &binding(ORG_ISSUER, "shared", Some("sp-a")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, dup) = put(
+        &rig,
+        &oa,
+        &uri(second),
+        &binding(ORG_ISSUER, "shared", Some("sp-b")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{dup}");
+    assert_eq!(code(&dup), "conflict");
+
+    // The issuers listed are the owner scope's own.
+    let (_, platform_list, _) = get(&rig, &admin, "/admin/v1/agents/identity-providers").await;
+    assert_eq!(platform_list["items"][0]["issuer"], ISSUER);
+    let (_, org_list, _) = get(
+        &rig,
+        &oa,
+        &format!("/admin/v1/agents/identity-providers?org_id={org}"),
+    )
+    .await;
+    assert_eq!(org_list["items"][0]["issuer"], ORG_ISSUER);
+    let (status, _, _) = get(&rig, &oa, "/admin/v1/agents/identity-providers").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the platform's issuers are not an organization's to read"
+    );
 }

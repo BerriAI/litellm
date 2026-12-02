@@ -367,6 +367,8 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(AgentIdentityAdmin::new(
             identity.directory.clone(),
             PgAgentIdentityRepo::new(pools),
+            PgAgentIdentityRepo::admin(pools),
+            UlidGen,
         )),
         identity.edge(),
     );

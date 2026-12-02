@@ -56,3 +56,51 @@ pub trait AgentIdentityRepo: Send + Sync {
         revision: i64,
     ) -> impl Future<Output = Result<(), AgentIdentityError>> + Send;
 }
+
+/// The application an agent is bound to, as an administrator writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingDraft {
+    pub provider: String,
+    pub issuer: String,
+    pub tenant_id: String,
+    pub client_id: String,
+    pub service_principal_id: Option<String>,
+    pub required_roles: Vec<String>,
+    pub required_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BindingWriteError {
+    #[error("no such agent")]
+    NotFound,
+    /// Another agent is already bound to the application or to the service principal.
+    #[error("the application is bound to another agent")]
+    Duplicate,
+    #[error("agent identity storage failed: {0}")]
+    Db(String),
+}
+
+/// Writes of an agent's identity binding. Every write records its audit row, bumps the owner's
+/// configuration revision and raises the binding's own revision, so a token judged against the
+/// earlier binding is refused (`StaleRevision`).
+pub trait AgentIdentityAdminRepo: Send + Sync {
+    /// Binds the agent (a first binding) or rewrites its binding (rotation): the revision rises,
+    /// the binding is active and has never authenticated; a replaced application is recorded as
+    /// retired. Returns the new revision.
+    fn bind(
+        &self,
+        audit: &crate::tenancy::AuditEntry,
+        agent: AgentId,
+        owner: Option<OrgId>,
+        draft: &BindingDraft,
+    ) -> impl Future<Output = Result<i64, BindingWriteError>> + Send;
+
+    /// Deactivates the binding (the revision rises, the application is recorded as retired) and
+    /// disables the agent. `NotFound` when the agent has no binding.
+    fn unbind(
+        &self,
+        audit: &crate::tenancy::AuditEntry,
+        agent: AgentId,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<(), BindingWriteError>> + Send;
+}
