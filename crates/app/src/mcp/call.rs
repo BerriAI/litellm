@@ -541,7 +541,8 @@ where
     }
 
     /// The request log record of this tool call, unless the call runs inside a request that is
-    /// logged already (a tool of a chat) or has no client address (nothing to attribute it to).
+    /// logged already (a tool of a chat). A caller without a client address is recorded with the
+    /// address left empty.
     /// One call is one record whatever carried it: a batch of calls writes one each, and the other
     /// methods of the protocol write none.
     fn tool_log(&self, p: &McpPrincipal, request_id: RequestId) -> Option<ToolCallLog> {
@@ -554,7 +555,7 @@ where
             .get(http::header::USER_AGENT)
             .and_then(|value| value.to_str().ok());
         let context = hook.begin(
-            p.client_ip?,
+            p.client_ip,
             user_agent,
             Surface::Mcp,
             RouteFamily::new("mcp")?,
