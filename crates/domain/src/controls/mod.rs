@@ -353,12 +353,58 @@ pub fn parse_controls(
     };
     let (from_headers, header_only) = header_controls(headers)?;
     let merged = merge(from_body, from_headers)?;
-    let controls = RequestControls {
+    let mut controls = RequestControls {
         headers: header_only_controls(&header_only),
         ..decode(&Value::Object(merged))?
     };
+    controls.cache.max_age = merge_max_age(controls.cache.max_age, cache_control_max_age(headers)?)?;
     validate(&controls)?;
     Ok(controls)
+}
+
+/// The `s-maxage` seconds of the standard `Cache-Control` request header (A.3.13.2): the same
+/// control as `litellm.cache.max_age`. Other directives are not gateway controls.
+fn cache_control_max_age(headers: &[(String, String)]) -> Result<Option<Duration>, ControlError> {
+    let name = ControlField::CacheMaxAge.path();
+    let mut found: Option<Duration> = None;
+    let directives = headers
+        .iter()
+        .filter(|(header, _)| header.eq_ignore_ascii_case("cache-control"))
+        .flat_map(|(_, value)| value.split(','));
+    for directive in directives {
+        let Some((key, value)) = directive.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("s-maxage") {
+            continue;
+        }
+        let seconds = value
+            .trim()
+            .trim_matches('"')
+            .parse::<u64>()
+            .map_err(|_| invalid(name))?;
+        let seconds = Duration::from_secs(seconds);
+        if found.is_some_and(|seen| seen != seconds) {
+            return Err(ControlError::Conflict {
+                name: name.to_owned(),
+            });
+        }
+        found = Some(seconds);
+    }
+    Ok(found)
+}
+
+/// A value in both the body and the header must be the same one.
+fn merge_max_age(
+    body: Option<Duration>,
+    header: Option<Duration>,
+) -> Result<Option<Duration>, ControlError> {
+    match (body, header) {
+        (Some(a), Some(b)) if a != b => Err(ControlError::Conflict {
+            name: ControlField::CacheMaxAge.path().to_owned(),
+        }),
+        (body, header) => Ok(body.or(header)),
+    }
 }
 
 /// Checks every set control against its rule; returns them in `ControlField::ALL` order.
