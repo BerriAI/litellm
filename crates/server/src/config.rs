@@ -317,6 +317,10 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) providers: ProvidersSection,
     #[serde(default)]
+    pub(crate) endpoints: EndpointsSection,
+    #[serde(default)]
+    pub(crate) routing: RoutingSection,
+    #[serde(default)]
     pub(crate) oauth: OauthSection,
     #[serde(default)]
     pub(crate) responses: ResponsesSection,
@@ -2703,6 +2707,10 @@ pub(crate) struct ProvidersSection {
     /// Directories of `*.toml` provider specs appended to the built-in ones (design §7.4.6); read
     /// at startup and re-read while running.
     pub(crate) spec_dirs: Vec<PathBuf>,
+    /// Provider ids (or aliases) switched off (design 13, "功能开关"): their deployments are left
+    /// out of the configuration snapshot, so a call to a group that only they serve is refused
+    /// before admission and nothing is billed. Every name must be a provider of this build.
+    pub(crate) disabled: BTreeSet<String>,
 }
 
 impl Default for ProvidersSection {
@@ -2711,6 +2719,32 @@ impl Default for ProvidersSection {
             anthropic: AnthropicSection::default(),
             model_info_refresh: true,
             spec_dirs: Vec::new(),
+            disabled: BTreeSet::new(),
+        }
+    }
+}
+
+/// `[endpoints]`: endpoint families switched off (design 13, "功能开关"). A request to a disabled
+/// family is refused with 503 `capability_disabled` before authentication and admission.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct EndpointsSection {
+    /// Families to switch off, from the closed set of `EndpointFamily`; an unknown name refuses the file.
+    pub(crate) disabled: BTreeSet<litellm_api_http::capability_switch::EndpointFamily>,
+}
+
+/// `[routing]`: switches of the routing features (design 13, "功能开关").
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RoutingSection {
+    /// `false` leaves the router profiles (smart routing) out of the configuration snapshot.
+    pub(crate) smart_enabled: bool,
+}
+
+impl Default for RoutingSection {
+    fn default() -> Self {
+        RoutingSection {
+            smart_enabled: true,
         }
     }
 }
@@ -2860,6 +2894,9 @@ impl Default for CostBoundSection {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct GuardrailsSection {
+    /// `false` leaves every guardrail instance and mount out of the configuration snapshot (design
+    /// 13, "功能开关"): calls run without guardrail evaluation. On by default.
+    pub(crate) enabled: bool,
     #[serde(deserialize_with = "de_output_chars_per_token")]
     pub(crate) output_chars_per_token: u64,
     #[serde(deserialize_with = "de_results_retention_days")]
@@ -2872,6 +2909,7 @@ pub(crate) struct GuardrailsSection {
 impl Default for GuardrailsSection {
     fn default() -> Self {
         GuardrailsSection {
+            enabled: true,
             output_chars_per_token: GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
             results_retention_days: 90,
             default_timeout: Duration::from_secs(10),

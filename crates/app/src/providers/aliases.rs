@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_ports::config::{
-    ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, OrgConfig,
-    PartialSnapshotData, RevisionVector, SnapshotError, SnapshotSource,
+    ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, GuardrailConfigs,
+    OrgConfig, PartialSnapshotData, RevisionVector, SnapshotError, SnapshotSource,
 };
 use litellm_ports::provider::{Protocol, ProviderId};
 
@@ -113,11 +113,64 @@ pub fn builtin_aliases() -> Vec<Declared> {
 pub struct AliasedSource<S> {
     inner: S,
     table: AliasTable,
+    switches: CapabilitySwitches,
+}
+
+/// The capabilities the bootstrap configuration switched off (design 13, "功能开关"), applied to the
+/// snapshot like the aliases: what is off is absent from the snapshot, so a request never reaches
+/// admission with it. The default is everything on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilitySwitches {
+    /// Provider ids whose deployments are left out.
+    disabled_providers: BTreeSet<String>,
+    /// `false` leaves the guardrail instances and mounts out.
+    guardrails: bool,
+    /// `false` leaves the router profiles (smart routing) out.
+    smart_routing: bool,
+}
+
+impl Default for CapabilitySwitches {
+    fn default() -> CapabilitySwitches {
+        CapabilitySwitches {
+            disabled_providers: BTreeSet::new(),
+            guardrails: true,
+            smart_routing: true,
+        }
+    }
+}
+
+impl CapabilitySwitches {
+    /// `disabled` may name a provider by an alias; it is switched off by its provider id.
+    pub fn new(
+        disabled: impl IntoIterator<Item = String>,
+        table: &AliasTable,
+        guardrails: bool,
+        smart_routing: bool,
+    ) -> CapabilitySwitches {
+        CapabilitySwitches {
+            disabled_providers: disabled
+                .into_iter()
+                .map(|name| table.canonical(&name).unwrap_or(name))
+                .collect(),
+            guardrails,
+            smart_routing,
+        }
+    }
 }
 
 impl<S> AliasedSource<S> {
     pub fn new(inner: S, table: AliasTable) -> AliasedSource<S> {
-        AliasedSource { inner, table }
+        AliasedSource {
+            inner,
+            table,
+            switches: CapabilitySwitches::default(),
+        }
+    }
+
+    /// Applies `switches` to every snapshot this source loads.
+    pub fn with_switches(mut self, switches: CapabilitySwitches) -> AliasedSource<S> {
+        self.switches = switches;
+        self
     }
 
     fn deployment(&self, row: &mut DeploymentRow) {
@@ -145,6 +198,15 @@ impl<S> AliasedSource<S> {
             .credentials
             .iter_mut()
             .for_each(|row| self.credential(row));
+        config
+            .deployments
+            .retain(|row| !self.switches.disabled_providers.contains(&row.provider));
+        if !self.switches.guardrails {
+            config.guardrails = GuardrailConfigs::default();
+        }
+        if !self.switches.smart_routing {
+            config.router_profiles.clear();
+        }
     }
 
     fn org(&self, config: &mut OrgConfig) {
@@ -156,6 +218,15 @@ impl<S> AliasedSource<S> {
             .credentials
             .iter_mut()
             .for_each(|row| self.credential(row));
+        config
+            .deployments
+            .retain(|row| !self.switches.disabled_providers.contains(&row.provider));
+        if !self.switches.guardrails {
+            config.guardrails = GuardrailConfigs::default();
+        }
+        if !self.switches.smart_routing {
+            config.router_profiles.clear();
+        }
     }
 }
 

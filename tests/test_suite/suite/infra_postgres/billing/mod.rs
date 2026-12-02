@@ -73,7 +73,7 @@ pub(crate) async fn activate_embedded_catalog(db: &TestDb) -> Uuid {
 /// The `application_name` of the ledger's pools (the backends a case may terminate).
 pub(crate) const LEDGER_APP: &str = "litellm-test-billing";
 
-fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
+pub(crate) fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
     PoolsConfig {
         url: SecretValue::new(db.url()),
         read_replica_url: None,

@@ -66,6 +66,18 @@ fn main() -> ExitCode {
         }) => block_on(startup::db_init(&cli.config)),
         Some(Command::Healthcheck { ready }) => block_on(probe::healthcheck(&cli.config, ready)),
         Some(Command::Drain) => block_on(probe::drain(&cli.config)),
+        Some(Command::RestoreGate { file, actor }) => {
+            match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(startup::restore_gate(&cli.config, &file, &actor)),
+                Err(error) => {
+                    eprintln!("cannot start the async runtime: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(Command::CheckConfig { file, seed }) => startup::check_config(&file, seed.as_deref()),
         None => block_on(startup::run(&cli.config, cli.role)),
     }

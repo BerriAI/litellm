@@ -54,6 +54,19 @@ fn header_safe(text: &str) -> String {
         .collect()
 }
 
+/// A policy that names a guardrail the snapshot does not have fails closed (design 8.23: a guardrail
+/// deleted from the snapshot makes the policy answer 503 `policy_unresolvable`, never a silent skip),
+/// whether the policy mounts the guardrail or only runs it as a pipeline step.
+fn unresolvable(policy: &str, guardrail: &str) -> PolicyFailure {
+    tracing::error!(
+        event = "policy_unresolvable",
+        policy,
+        guardrail,
+        "a policy names a guardrail that is not in the configuration"
+    );
+    PolicyFailure::Unresolvable
+}
+
 fn attachment(
     snapshot: &Snapshot,
     org: OrgId,
@@ -65,29 +78,28 @@ fn attachment(
         .map(|name| {
             guardrail(snapshot, org, name)
                 .map(|row| candidate(row, MountSource::Policy))
-                .ok_or_else(|| {
-                    tracing::error!(
-                        event = "policy_unresolvable",
-                        policy = policy.name.as_str(),
-                        guardrail = name.as_str(),
-                        "a policy names a guardrail that is not in the configuration"
-                    );
-                    PolicyFailure::Unresolvable
-                })
+                .ok_or_else(|| unresolvable(&policy.name, name))
         })
         .collect::<Result<Vec<MountCandidate>, _>>()?;
-    let pipeline = policy.pipeline.map(|pipeline| PipelinePlan {
-        policy: policy.name.clone(),
-        guardrails: pipeline
-            .steps
-            .iter()
-            .filter_map(|step| {
-                guardrail(snapshot, org, &step.guardrail)
-                    .map(|row| (step.guardrail.clone(), row.id))
+    let pipeline = policy
+        .pipeline
+        .map(|pipeline| -> Result<PipelinePlan, PolicyFailure> {
+            let guardrails = pipeline
+                .steps
+                .iter()
+                .map(|step| {
+                    guardrail(snapshot, org, &step.guardrail)
+                        .map(|row| (step.guardrail.clone(), row.id))
+                        .ok_or_else(|| unresolvable(&policy.name, &step.guardrail))
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(PipelinePlan {
+                policy: policy.name.clone(),
+                guardrails,
+                pipeline,
             })
-            .collect(),
-        pipeline,
-    });
+        })
+        .transpose()?;
     Ok(PolicyAttachment {
         policy: policy.name,
         via: header_safe(&policy.via),

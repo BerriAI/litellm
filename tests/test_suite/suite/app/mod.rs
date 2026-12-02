@@ -20,6 +20,7 @@ mod identity;
 pub(crate) mod inference;
 mod integrations;
 mod jobs;
+mod jobs_inventory;
 mod jobs_p2;
 mod jobs_p3;
 mod kek_rotation;

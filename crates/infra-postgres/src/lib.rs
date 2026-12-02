@@ -79,6 +79,7 @@ pub mod provider_connections;
 pub mod request_log;
 pub mod resources;
 pub mod responses;
+pub mod restore_gate;
 pub mod revision;
 pub mod router_embeddings;
 pub mod sandbox_profiles;

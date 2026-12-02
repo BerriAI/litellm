@@ -45,6 +45,7 @@ mod alerting;
 mod apply_guardrail;
 mod compliance_routes;
 mod claude_code_gateway;
+mod capability_switch;
 mod decisions;
 mod error;
 mod files_routes;

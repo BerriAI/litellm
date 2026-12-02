@@ -68,7 +68,7 @@ impl Fixture {
     }
 
     /// A fixture whose servers run on `db`, a database prepared by the caller.
-    fn with_db(case: &str, db: TestDb) -> Fixture {
+    pub(crate) fn with_db(case: &str, db: TestDb) -> Fixture {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
         Fixture {
@@ -77,6 +77,11 @@ impl Fixture {
             kek: STANDARD.encode(key),
             pg_password: format!("pw{}", ulid::Ulid::new()).to_lowercase(),
         }
+    }
+
+    /// The base64 key material of the KEK `k1` the fixture hands to its servers (test only).
+    pub(crate) fn kek_material(&self) -> &str {
+        &self.kek
     }
 
     fn pg_url(&self) -> String {
@@ -145,6 +150,20 @@ probe_interval = "1s"
         let env = self.env();
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         ServerProcess::spawn(case, &toml::to_string(config).unwrap(), args, &env).unwrap()
+    }
+
+    /// As [`Fixture::spawn`], with the given server binary (a previous release).
+    pub(crate) fn spawn_binary(
+        &self,
+        binary: &std::path::Path,
+        case: &str,
+        config: &toml::Table,
+        args: &[&str],
+    ) -> ServerProcess {
+        let env = self.env();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        ServerProcess::spawn_binary(binary, case, &toml::to_string(config).unwrap(), args, &env)
+            .unwrap()
     }
 }
 

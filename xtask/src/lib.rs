@@ -10,6 +10,7 @@ pub mod console;
 pub mod coverage_gate;
 pub mod db;
 pub mod deps;
+pub mod drill;
 pub mod gates;
 pub mod gen_integrations;
 pub mod host_probe;
@@ -90,4 +91,7 @@ pub enum XtaskError {
     /// A container image archive could not be read.
     #[error("image scan: {0}")]
     Image(String),
+    /// A drill target, attestation or timeline was refused or malformed.
+    #[error("drill error: {0}")]
+    Drill(String),
 }
