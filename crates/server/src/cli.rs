@@ -9,7 +9,7 @@ use litellm_ports::ops::Role;
 #[command(name = "litellm-server", version, about = "LiteLLM gateway server")]
 pub(crate) struct Cli {
     /// Bootstrap configuration file.
-    #[arg(long, default_value = "./litellm.toml")]
+    #[arg(long, default_value = "./litellm.toml", global = true)]
     pub(crate) config: PathBuf,
     /// Components this instance runs: all, data-plane or admin.
     #[arg(long, default_value = "all", value_parser = parse_role)]
@@ -38,6 +38,22 @@ pub(crate) enum Command {
         #[arg(long)]
         actor: String,
     },
+    /// Database maintenance.
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
+    /// Exits 0 when the instance at `server.listen` answers `/health/live` (`--ready`:
+    /// `/health/ready`), 1 otherwise. Reads only the `[server]` table of `--config`.
+    Healthcheck {
+        /// Probe readiness instead of liveness.
+        #[arg(long)]
+        ready: bool,
+    },
+    /// Calls `/health/drain` of the instance at `server.listen` with the token of the
+    /// `LITELLM_DRAIN_TOKEN` environment variable (a pre-stop hook). Reads only the `[server]`
+    /// table of `--config`.
+    Drain,
     /// Prints the hash of the database schema this binary was built for.
     SchemaHash,
     /// Prints an OpenAPI document (`xtask openapi` writes both for the console).
@@ -46,6 +62,13 @@ pub(crate) enum Command {
         #[arg(value_enum, default_value_t = OpenapiDocument::Admin)]
         document: OpenapiDocument,
     },
+}
+
+/// `db` actions.
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub(crate) enum DbAction {
+    /// Installs the schema into an empty database; a no-op on a database that already holds it.
+    Init,
 }
 
 /// The two OpenAPI documents the server can print.

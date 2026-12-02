@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::authz::{AuthMethod, KeyScope};
+use litellm_domain::authz::{AuthMethod, KeyScope, gateway_token_key_scopes};
 use litellm_domain::ids::{ApiKeyId, McpServerId, OAuthGrantId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::grant::{GrantKind, GrantRow, RefreshOutcome, access_ttl, refresh_ttl};
@@ -28,8 +28,8 @@ use url::Url;
 use super::envelope::{BridgeEnvelopes, EnvelopeKind, EnvelopeRefusal, Opened};
 use super::registration::ClientRecord;
 use super::{OAuthConfig, OAuthError, random_token, sha256};
-use crate::auth::{ApiCredentials, AuthError, Selected, Selection};
-use crate::identity::api_auth::GrantedMcp;
+use crate::auth::{ApiCredentials, AuthError, Credentials, Selected, Selection};
+use crate::identity::api_auth::{AdminTokens, GrantedMcp};
 use crate::mcp::session::{Admission, McpAdmission};
 
 /// What a grant is created for.
@@ -392,18 +392,20 @@ impl<G: GrantRepo> GatewayAdmission<G> {
         }
     }
 
-    async fn granted(
+    /// The grant a verified access token stands for, read again on every request: the token must
+    /// name the resource of `scope`, and its family must still stand (not revoked, refresh not
+    /// expired) for the same user, team, audience and at least the token's scopes. The one check
+    /// behind the MCP routes and the management API.
+    async fn live_grant(
         &self,
-        access: VerifiedAccess,
-        creds: &ApiCredentials,
+        access: &VerifiedAccess,
         scope: &RouteScope,
-    ) -> Result<Admission, AuthError> {
+    ) -> Result<GrantRecord, AuthError> {
         if !audience_ok(&access.aud, scope, &self.cfg.public_base) {
             tracing::info!(event = "mcp_token_refused", reason = "audience", grant = %access.grant_id);
             return Err(AuthError::Unauthenticated);
         }
-        let record = self
-            .grants
+        self.grants
             .get(access.grant_id)
             .await
             .map_err(|error| {
@@ -421,7 +423,16 @@ impl<G: GrantRepo> GatewayAdmission<G> {
             .ok_or_else(|| {
                 tracing::info!(event = "mcp_token_refused", reason = "grant", grant = %access.grant_id);
                 AuthError::Unauthenticated
-            })?;
+            })
+    }
+
+    async fn granted(
+        &self,
+        access: VerifiedAccess,
+        creds: &ApiCredentials,
+        scope: &RouteScope,
+    ) -> Result<Admission, AuthError> {
+        let record = self.live_grant(&access, scope).await?;
         let (full, only_server) = mcp_reach(&record.scopes);
         if !full && only_server.is_none() {
             return Err(AuthError::Forbidden);
@@ -539,6 +550,62 @@ fn mcp_reach(scopes: &BTreeSet<OAuthScope>) -> (bool, Option<McpServerId>) {
         _ => None,
     });
     (full, only)
+}
+
+impl<G: GrantRepo> GatewayAdmission<G> {
+    /// The management-API selection of a bearer gateway access token (design §8.21.8): the same
+    /// verification and grant reload as the MCP routes, for the CLI login grant only, resolving
+    /// to its user with the admin scopes of the token (`admin:read`, `admin:write`) and never
+    /// `mcp` or `inference`. The user's own roles judge what those scopes may do.
+    async fn admin_selection(&self, creds: &Credentials) -> Result<Selection, AuthError> {
+        let Credentials::Bearer(token) = creds else {
+            return Err(AuthError::Unauthenticated);
+        };
+        let access = self.verifier.verify(token, self.clock.now()).map_err(|_| {
+            tracing::info!(event = "admin_token_refused", reason = "claims");
+            AuthError::Unauthenticated
+        })?;
+        let record = self.live_grant(&access, &RouteScope::Aggregate).await?;
+        if record.kind != GrantKind::Cli || record.key.is_some() {
+            tracing::info!(event = "admin_token_refused", reason = "not_cli_grant", grant = %record.id);
+            return Err(AuthError::Forbidden);
+        }
+        let scopes: BTreeSet<KeyScope> = gateway_token_key_scopes(&access.scopes)
+            .into_iter()
+            .filter(|scope| matches!(scope, KeyScope::AdminRead | KeyScope::AdminWrite))
+            .collect();
+        if scopes.is_empty() {
+            tracing::info!(event = "admin_token_refused", reason = "no_admin_scope", grant = %record.id);
+            return Err(AuthError::Forbidden);
+        }
+        Ok(Selection {
+            method: AuthMethod::GatewayOAuth { grant: record.id },
+            entity: Selected::User {
+                user: record.user,
+                team: Some(record.team),
+                email: None,
+            },
+            scopes,
+            scope_org: None,
+        })
+    }
+}
+
+impl<G: GrantRepo + 'static> AdminTokens for GatewayAdmission<G> {
+    fn recognizes(&self, creds: &Credentials) -> bool {
+        let Credentials::Bearer(token) = creds else {
+            return false;
+        };
+        matches!(
+            self.verifier.verify(token, self.clock.now()),
+            Ok(_)
+                | Err(VerifyError::Expired | VerifyError::NotYetValid | VerifyError::WrongAudience)
+        )
+    }
+
+    fn select<'a>(&'a self, creds: &'a Credentials) -> BoxFuture<'a, Result<Selection, AuthError>> {
+        Box::pin(self.admin_selection(creds))
+    }
 }
 
 impl<G: GrantRepo + 'static> McpAdmission for GatewayAdmission<G> {

@@ -166,7 +166,8 @@ impl From<KeyError> for AdminError {
 }
 
 /// `POST /admin/v1/me/playground-keys` (design §8.11.3, §8.25.1; plan Task 13b): the calling
-/// console user's short-lived key for the playground and the assistant.
+/// console user's short-lived key for the playground and the assistant, and
+/// `POST /admin/v1/me/cli-keys` (design §8.11.3, §8.27.1): the CLI login key.
 pub fn playground_router<Au, P>(auth: Au, service: Arc<P>, edge: PublicEdge) -> Router
 where
     Au: AdminAuthority,
@@ -177,6 +178,7 @@ where
             "/admin/v1/me/playground-keys",
             post(playground_key::<Au, P>),
         )
+        .route("/admin/v1/me/cli-keys", post(cli_login_key::<Au, P>))
         .with_state(Group {
             auth,
             service,
@@ -204,6 +206,38 @@ async fn playground_key<Au: AdminAuthority, P: PlaygroundFlows>(
         "key_id": issued.key,
         "secret": issued.secret.expose(),
         "expires_at": issued.expires_at.to_string(),
+    })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct CliLoginKeyBody {
+    team_id: String,
+    /// `integration:<agent>:<host>`; issuing again under the same name replaces the earlier key.
+    name: String,
+    #[serde(default)]
+    admin_read: bool,
+}
+
+#[utoipa::path(post, path = "/admin/v1/me/cli-keys", tag = "me", request_body = CliLoginKeyBody, responses((status = 201, description = "A key with scope inference (and admin:read when asked for and allowed) that expires after the configured lifetime; no-store", body = crate::admin::openapi::CliLoginKeyReply), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn cli_login_key<Au: AdminAuthority, P: PlaygroundFlows>(
+    State(st): State<Group<Au, P>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: CliLoginKeyBody = json_body(&parts.headers, body).await?;
+    let team: TeamId = parsed(&body.team_id, "team_id")?;
+    let issued = st
+        .service
+        .issue_cli_login_key(&caller.actor, team, &body.name, body.admin_read)
+        .await?;
+    Ok(created(&json!({
+        "key_id": issued.key,
+        "secret": issued.secret.expose(),
+        "expires_at": issued.expires_at.to_string(),
+        "scopes": issued.scopes.iter().map(|scope| scope.name()).collect::<Vec<_>>(),
+        "replaced_key_ids": issued.replaced,
     })))
 }
 

@@ -4,7 +4,7 @@
 //! Each completed step logs INFO `startup_step = <name>`; a failed one logs ERROR
 //! `startup_failed` with `step` and `error_kind` and maps to the exit code of D30.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
@@ -128,7 +128,9 @@ use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::{PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
-use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
+use litellm_infra_postgres::schema::{
+    InitError, InitOutcome, SCHEMA_SHA256, SchemaError, init_empty, verify_schema,
+};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
@@ -186,8 +188,9 @@ use tower::ServiceExt;
 use crate::config::{
     self, BootstrapConfig, LoadedConfig, MetricsSection, OtlpSection, POSTGRES_LISTEN_URL,
     POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RedisTopology, SentrySection,
-    ServerSection, UrlKind, check_drain_token, check_master_key, check_metrics_token,
-    redis_node_key,
+    ServerSection, TASK_CONFIG_RELOADER, TASK_CONFIG_WATCHER, TASK_HEARTBEAT, TASK_READINESS_PROBE,
+    TASK_READINESS_PUBLISHER, TASK_SCHEDULER, UrlKind, check_drain_token, check_master_key,
+    check_metrics_token, redis_node_key,
 };
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
@@ -254,7 +257,7 @@ pub(crate) enum Exit {
 }
 
 impl Exit {
-    fn code(self) -> ExitCode {
+    pub(crate) fn code(self) -> ExitCode {
         ExitCode::from(match self {
             Exit::Other => 1,
             Exit::Config => 2,
@@ -308,6 +311,63 @@ pub(crate) fn check_config(path: &Path, seed: Option<&Path>) -> ExitCode {
         Err(error) => {
             eprintln!("{error}");
             Exit::Config.code()
+        }
+    }
+}
+
+/// `db init`: installs the schema into an empty database (design §8.27.4). The same full
+/// configuration load and secret resolution as startup; no other startup step runs. A database
+/// that already holds this binary's schema is left untouched and succeeds (nothing is executed);
+/// any other non-empty database is refused (exit 2), because upgrades never run DDL (§9).
+pub(crate) async fn db_init(path: &Path) -> ExitCode {
+    let log = match init_global(&LogConfig::default()) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("cannot initialize logging: {error}");
+            return Exit::Other.code();
+        }
+    };
+    match run_db_init(path, &log).await {
+        Ok(code) => code,
+        Err(error) => error.report(),
+    }
+}
+
+async fn run_db_init(path: &Path, log: &LogHandle) -> Result<ExitCode, StartupError> {
+    let boot = bootstrap(path, log)?;
+    let cfg = &boot.loaded.config;
+    let secrets = secrets_kek(cfg, &boot.http).await?;
+    let pools = PgPools::connect(&cfg.postgres.pools_config(
+        secrets.pg_url.clone(),
+        secrets.read_replica_url.clone(),
+        "litellm_db_init".to_owned(),
+    ))
+    .await
+    .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
+    let initialized = init_empty(pools.admin()).await;
+    if let Err(error) = pools.close().await {
+        tracing::warn!(%error, "postgres_pools_close_failed");
+    }
+    match initialized {
+        Ok(InitOutcome::Created) => {
+            tracing::info!(schema_sha256 = SCHEMA_SHA256, "schema_created");
+            println!("schema created");
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(InitOutcome::AlreadyInitialized) => {
+            tracing::info!(schema_sha256 = SCHEMA_SHA256, "schema_already_initialized");
+            println!("schema already initialized; nothing was executed");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error @ InitError::NotEmpty { .. }) => {
+            Err(fail(POSTGRES, Exit::Config, "database_not_empty")(format!(
+                "{error}; db init only installs into an empty database, rebuild or restore it as described in design section 9"
+            )))
+        }
+        Err(error @ InitError::Db(_)) => {
+            Err(fail(POSTGRES, Exit::Dependency, "schema_init_failed")(
+                error,
+            ))
         }
     }
 }
@@ -476,7 +536,10 @@ pub(crate) async fn run(path: &Path, role: Role) -> ExitCode {
     match outcome {
         Startup::Finished(Err(error)) => return error.report(),
         Startup::Finished(Ok(())) => {
-            let signal = signals.recv().await;
+            let signal = tokio::select! {
+                signal = signals.recv() => signal,
+                never = life.supervise() => match never {},
+            };
             tracing::info!(signal, "shutdown_started");
         }
         Startup::Interrupted(signal) => tracing::info!(
@@ -501,6 +564,9 @@ enum Startup {
     Interrupted(&'static str),
 }
 
+/// Reported name of a background task that panicked and is not one of the supervised loops.
+const UNNAMED_TASK: &str = "background_task";
+
 /// What has been started so far: startup fills it step by step, shutdown stops whatever is set.
 struct Lifecycle {
     instance: InstanceId,
@@ -517,6 +583,8 @@ struct Lifecycle {
     inference: Option<InferenceHandles>,
     background_stop: CancellationToken,
     background: JoinSet<()>,
+    /// The supervised loops of `background` by task id; other tasks are not in it.
+    task_names: BTreeMap<tokio::task::Id, &'static str>,
     lock: Option<PgJobLock>,
     pools: Option<PgPools>,
 }
@@ -535,6 +603,7 @@ impl Lifecycle {
             inference: None,
             background_stop: CancellationToken::new(),
             background: JoinSet::new(),
+            task_names: BTreeMap::new(),
             lock: None,
             pools: None,
         }
@@ -543,6 +612,42 @@ impl Lifecycle {
     fn completed(&mut self, name: &'static str) {
         tracing::info!(startup_step = name, instance_id = %self.instance, "startup step completed");
         self.last_step = Some(name);
+    }
+
+    /// Polls the background set while the gateway serves; never resolves. A supervised loop that
+    /// ends or panics before shutdown logs ERROR with its name and turns readiness off for good
+    /// (fail closed): none of them is restarted, because each consumes state it owns once (the
+    /// scheduler its leader locks, the heartbeat its registration, the reloader its feed), so a
+    /// replacement instance is the only safe recovery. Any other task is reported only when it
+    /// panics, since some legitimately return early.
+    async fn supervise(&mut self) -> std::convert::Infallible {
+        loop {
+            match self.background.join_next_with_id().await {
+                None => return std::future::pending().await,
+                Some(done) => self.background_ended(done),
+            }
+        }
+    }
+
+    fn background_ended(&mut self, done: Result<(tokio::task::Id, ()), tokio::task::JoinError>) {
+        let (id, outcome) = match done {
+            Ok((id, ())) => (id, "ended"),
+            Err(error) if error.is_panic() => (error.id(), "panicked"),
+            Err(error) => (error.id(), "cancelled"),
+        };
+        let task = match self.task_names.remove(&id) {
+            Some(name) => name,
+            None if outcome == "panicked" => UNNAMED_TASK,
+            None => return,
+        };
+        tracing::error!(
+            task,
+            outcome,
+            "background_task_ended: the instance stops reporting ready"
+        );
+        if let Some(readiness) = &self.readiness {
+            readiness.set_task_ended(task);
+        }
     }
 
     /// The background task set with its stop token.
@@ -747,6 +852,7 @@ async fn start(
     )
     .await?;
     mcp_credentials.attach(&identity);
+    mcp_gateway::attach_admin_tokens(cfg, &pools, &secrets.resolver, &identity).await?;
     let end_users = Arc::new(EndUserCache::new(
         PgEndUserRepo::new(&pools, Arc::new(UlidGen)),
         END_USER_CACHE_TTL,
@@ -760,7 +866,12 @@ async fn start(
     );
     identity.follow(&snapshot, life.tasks());
     let stop = life.background_stop.clone();
-    life.background.spawn(reloader.run(stop));
+    life.task_names.extend([spawn_supervised(
+        &mut life.background,
+        TASK_CONFIG_RELOADER,
+        cfg.server.fault_end_task.as_deref(),
+        reloader.run(stop),
+    )]);
     identity.license_evaluation(cfg, &secrets.resolver).await;
     life.completed(LICENSE_EVALUATION);
     let readiness = readiness(cfg, &heartbeat, &snapshot);
@@ -1191,7 +1302,8 @@ async fn start(
         log,
         path,
     };
-    spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
+    let supervised = spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
+    life.task_names.extend(supervised);
     life.completed(SCHEDULER);
     life.http = Some(
         http_listen(
@@ -2824,40 +2936,74 @@ fn spawn_tasks(
     loops: Loops<'_>,
     readiness: &ReadinessPair,
     tasks: Tasks<'_>,
-) {
+) -> Vec<(tokio::task::Id, &'static str)> {
     let cfg = &boot.loaded.config;
+    let fault = cfg.server.fault_end_task.as_deref();
     let Tasks { stop, set } = tasks;
-    set.spawn(jobs.run(stop.clone()));
-    set.spawn(HeartbeatLoop::run(
-        PgInstanceRegistry::new(pools),
-        loops.heartbeat,
-        loops.snapshot,
-        readiness.handle.watch(),
-        Arc::clone(&readiness.writer),
-        cfg.heartbeat.interval,
-        stop.clone(),
-    ));
-    set.spawn(probe_loop(
-        Probes {
-            writer: Arc::clone(&readiness.writer),
-            pg_health: loops.pg_health,
-            metrics: loops.metrics,
-            pools: pools.clone(),
-            required: cfg.postgres.durability,
-            redis: loops.redis,
-            sidecar: loops.sidecar,
-            interval: cfg.readiness.probe_interval,
-            timeout: cfg.readiness.probe_timeout,
-        },
-        stop.clone(),
-    ));
-    set.spawn(run_publisher(
-        readiness.handle.clone(),
-        PUBLISH_INTERVAL,
-        stop.clone(),
-    ));
     let watcher = ConfigWatcher::new(loops.path.to_owned(), &boot.loaded, loops.log);
-    set.spawn(watcher.run(stop.clone()));
+    vec![
+        spawn_supervised(set, TASK_SCHEDULER, fault, jobs.run(stop.clone())),
+        spawn_supervised(
+            set,
+            TASK_HEARTBEAT,
+            fault,
+            HeartbeatLoop::run(
+                PgInstanceRegistry::new(pools),
+                loops.heartbeat,
+                loops.snapshot,
+                readiness.handle.watch(),
+                Arc::clone(&readiness.writer),
+                cfg.heartbeat.interval,
+                stop.clone(),
+            ),
+        ),
+        spawn_supervised(
+            set,
+            TASK_READINESS_PROBE,
+            fault,
+            probe_loop(
+                Probes {
+                    writer: Arc::clone(&readiness.writer),
+                    pg_health: loops.pg_health,
+                    metrics: loops.metrics,
+                    pools: pools.clone(),
+                    required: cfg.postgres.durability,
+                    redis: loops.redis,
+                    sidecar: loops.sidecar,
+                    interval: cfg.readiness.probe_interval,
+                    timeout: cfg.readiness.probe_timeout,
+                },
+                stop.clone(),
+            ),
+        ),
+        spawn_supervised(
+            set,
+            TASK_READINESS_PUBLISHER,
+            fault,
+            run_publisher(readiness.handle.clone(), PUBLISH_INTERVAL, stop.clone()),
+        ),
+        spawn_supervised(set, TASK_CONFIG_WATCHER, fault, watcher.run(stop.clone())),
+    ]
+}
+
+/// Spawns one supervised loop and returns its id with its name. The `server.fault_end_task`
+/// test hook replaces the named loop by one that ends at once.
+fn spawn_supervised(
+    set: &mut JoinSet<()>,
+    name: &'static str,
+    fault: Option<&str>,
+    task: impl Future<Output = ()> + Send + 'static,
+) -> (tokio::task::Id, &'static str) {
+    let handle = if fault == Some(name) {
+        tracing::warn!(
+            task = name,
+            "fault_end_task: the loop is replaced by one that ends at once"
+        );
+        set.spawn(async {})
+    } else {
+        set.spawn(task)
+    };
+    (handle.id(), name)
 }
 
 /// What the readiness probe loop probes and where it reports.

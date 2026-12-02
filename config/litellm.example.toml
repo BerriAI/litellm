@@ -28,6 +28,10 @@ header_read_timeout = "10s"
 # drain_token = "secret://env/LITELLM_DRAIN_TOKEN"
 # Longest /health/drain waits for the work in flight.
 drain_timeout = "30s"
+# TEST HOOK, operators must not set it: ends one background loop at start (scheduler, heartbeat,
+# readiness_probe, readiness_publisher, config_watcher, config_reloader) so that the supervisor
+# turns /health/ready off. It can only make an instance fail closed.
+# fault_end_task = "config_watcher"
 # Requests per minute and client address that the unauthenticated event_logging route admits
 # (1 to 100000); beyond it 429. Without a readable counter the route answers 503.
 event_logging_per_minute = 600
@@ -297,6 +301,9 @@ month_margin = "1h"
 # A rotated key keeps working this long; a pending key must be claimed within claim_window.
 rotation_grace = "24h"
 claim_window = "7d"
+# How long a key issued by the CLI login (litellm login, configure, up) lives. Positive and at
+# most 365d; such a key never has an unlimited lifetime.
+cli_login_ttl = "30d"
 
 [http]
 # Outbound HTTP (secret backends, catalog refresh).
