@@ -251,6 +251,10 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
         AppError::Bridge(e) => (StatusCode::BAD_REQUEST, bridge_code(e)),
         AppError::BridgeUnavailable { .. } => (StatusCode::NOT_IMPLEMENTED, "bridge_unavailable"),
         AppError::PayloadTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+        AppError::PdfTooLargeForInlineExtraction { .. } => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "pdf_too_large_for_inline_extraction",
+        ),
         AppError::BodyTimeout => (StatusCode::REQUEST_TIMEOUT, "request_timeout"),
         AppError::EdgeRateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
         AppError::LimiterUnavailable => {

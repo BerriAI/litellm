@@ -2163,3 +2163,4 @@ async fn a_provider_margin_prices_the_vector_store_search_bound_and_settlement()
 }
 
 mod rag_retrieval;
+mod rag_ingest;

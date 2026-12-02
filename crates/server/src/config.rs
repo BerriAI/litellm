@@ -2999,6 +2999,7 @@ pub(crate) struct RagSection {
     pub(crate) query_default_top_n: u32,
     pub(crate) query_context_max_bytes: usize,
     pub(crate) query_context_max_chunks: usize,
+    pub(crate) query_rerank_max_bytes: usize,
     pub(crate) query_rerank_timeout_seconds: u64,
     pub(crate) pdf_max_pages: usize,
     pub(crate) pdf_max_chars: usize,
@@ -3020,6 +3021,7 @@ impl Default for RagSection {
             query_default_top_n: 5,
             query_context_max_bytes: 32 * 1024,
             query_context_max_chunks: 20,
+            query_rerank_max_bytes: 256 * 1024,
             query_rerank_timeout_seconds: 30,
             pdf_max_pages: 5000,
             pdf_max_chars: 50_000_000,
@@ -3092,6 +3094,12 @@ impl RagSection {
             MAX_RAG_CHUNKS,
         )?;
         within(
+            "rag.query_rerank_max_bytes",
+            self.query_rerank_max_bytes,
+            1024,
+            MAX_RAG_CONTEXT_BYTES,
+        )?;
+        within(
             "rag.query_rerank_timeout_seconds",
             self.query_rerank_timeout_seconds,
             1,
@@ -3138,6 +3146,7 @@ impl RagSection {
             default_top_n: self.query_default_top_n,
             context_max_bytes: self.query_context_max_bytes,
             context_max_chunks: self.query_context_max_chunks,
+            rerank_max_bytes: self.query_rerank_max_bytes,
             rerank_timeout: Duration::from_secs(self.query_rerank_timeout_seconds),
         }
     }

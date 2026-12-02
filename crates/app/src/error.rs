@@ -81,6 +81,9 @@ pub enum AppError {
     /// The request body exceeds the edge's limit (413).
     #[error("the request body exceeds the limit of {limit_bytes} bytes")]
     PayloadTooLarge { limit_bytes: usize },
+    /// A PDF is over `[rag] pdf_buffer_limit`, the most that is buffered for extraction (413).
+    #[error("the PDF is larger than the {limit_bytes} bytes that are buffered for extraction")]
+    PdfTooLargeForInlineExtraction { limit_bytes: usize },
     /// The body stopped arriving before it was complete (408).
     #[error("the request body did not arrive in time")]
     BodyTimeout,
@@ -140,6 +143,7 @@ impl AppError {
             | AppError::Bridge(_)
             | AppError::Cancelled
             | AppError::PayloadTooLarge { .. }
+            | AppError::PdfTooLargeForInlineExtraction { .. }
             | AppError::BodyTimeout
             | AppError::EdgeRateLimited { .. }
             | AppError::GuardrailBlocked(_)
@@ -267,6 +271,7 @@ impl AppError {
             | AppError::Bridge(_)
             | AppError::BridgeUnavailable { .. }
             | AppError::PayloadTooLarge { .. }
+            | AppError::PdfTooLargeForInlineExtraction { .. }
             | AppError::BodyTimeout
             | AppError::EdgeRateLimited { .. }
             | AppError::ShuttingDown => self.to_string(),
