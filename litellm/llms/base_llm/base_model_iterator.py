@@ -149,6 +149,11 @@ class StreamErrorFrame:
     body: Mapping[str, object] | None
 
 
+def _error_status_code(code: object) -> int:
+    status: Final = code if isinstance(code, int) else int(code) if isinstance(code, str) and code.isdecimal() else 500
+    return status if 400 <= status < 600 else 500
+
+
 def stream_error_frame(chunk: Mapping[str, object]) -> StreamErrorFrame | None:
     error: Final = chunk.get("error")
     if not error:
@@ -157,9 +162,8 @@ def stream_error_frame(chunk: Mapping[str, object]) -> StreamErrorFrame | None:
     if error_object is None:
         return StreamErrorFrame(status_code=500, message=str(error), body=None)
     message: Final = error_object.get("message")
-    code: Final = error_object.get("code")
     return StreamErrorFrame(
-        status_code=code if isinstance(code, int) and 400 <= code < 600 else 500,
+        status_code=_error_status_code(error_object.get("code")),
         message=message if isinstance(message, str) else json.dumps(error),
         body=error_object,
     )
