@@ -51,7 +51,6 @@ from litellm.constants import (
     TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.audio_utils.utils import AUDIO_BYTES_PER_TOKEN, DEFAULT_AUDIO_TOKEN_ESTIMATE
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     OPENAI_TOOL_CHOICE_TOKENS,
@@ -2194,34 +2193,12 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
     return count_function(tool_name) if tool_name else 0
 
 
-def _count_input_audio_content_block(c: Mapping[str, object]) -> int:
-    """
-    Estimate tokens for an OpenAI ``input_audio`` content block (audio
-    understanding), e.g. {"type": "input_audio", "input_audio": {"data":
-    "<base64>", "format": "wav"}}. The real token cost is the provider's
-    server-side audio tokenization and cannot be derived exactly client-side;
-    when the block carries a base64 payload, derive the estimate from the
-    decoded byte count at a conservative low bitrate, otherwise use the flat
-    per-block floor -- the same numbers ``parallel_request_limiter_v3``
-    already uses for its audio reservations (issue #38459).
-    """
-    input_audio: Final = as_str_mapping(c.get("input_audio"))
-    b64_data: Final = input_audio.get("data") if input_audio is not None else None
-    if isinstance(b64_data, str) and b64_data:
-        decoded_bytes: Final = len(b64_data) * 3 // 4
-        return max(decoded_bytes // AUDIO_BYTES_PER_TOKEN, DEFAULT_AUDIO_TOKEN_ESTIMATE)
-    return DEFAULT_AUDIO_TOKEN_ESTIMATE
-
-
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
     """
     True when any message carries an OpenAI ``input_audio`` content block.
 
-    Callers that use ``token_counter`` for reservations or rate limits must
-    check this first: an audio block's contribution is a size-derived
-    ESTIMATE at a deliberately low assumed bitrate (see
-    ``_count_input_audio_content_block``), not a measurement, so the count
-    for such a message must not be trusted as an upper bound.
+    ``token_counter`` has no deployment to price such a block against, so it counts the audio at the default
+    audio token rate, which some providers exceed. Reservations that must not undercount check this first.
     """
     for message in as_object_list(messages) or ():
         message_mapping = as_str_mapping(message)
@@ -2328,7 +2305,7 @@ def _count_content_list(
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
             elif c["type"] == "input_audio":
-                num_tokens += _count_input_audio_content_block(c)
+                num_tokens += estimate_media_block_tokens(c, (), None)
             else:
                 content_type = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__
                 raise UnsupportedContentTypeError(

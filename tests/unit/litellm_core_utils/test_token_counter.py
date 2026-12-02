@@ -9,6 +9,7 @@ import json
 import sys
 import threading
 import time
+import wave
 from collections.abc import Callable, Collection, Mapping, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import chain
@@ -44,6 +45,7 @@ from litellm.litellm_core_utils.token_counter import (
     _resolve_exact_count,
     calculate_img_tokens,
     estimate_image_tokens,
+    estimate_media_block_tokens,
     has_only_text_content,
     high_detail_image_token_upper_bound,
     inline_pdf_token_delta,
@@ -4296,10 +4298,6 @@ def test_token_counter_with_input_audio_content_block():
     every caller that swallows counter errors failed open (router
     context-window pre-call check, prompt-caching deployment check), while
     /utils/token_counter returned HTTP 500.
-
-    The estimate mirrors parallel_request_limiter_v3's audio reservation:
-    decoded-base64 byte count at AUDIO_BYTES_PER_TOKEN, floored at
-    DEFAULT_AUDIO_TOKEN_ESTIMATE per block.
     """
     from litellm.litellm_core_utils.audio_utils.utils import AUDIO_BYTES_PER_TOKEN, DEFAULT_AUDIO_TOKEN_ESTIMATE
 
@@ -4338,6 +4336,26 @@ def test_token_counter_with_input_audio_content_block():
     )
     assert tokens_bare >= DEFAULT_AUDIO_TOKEN_ESTIMATE
 
+
+
+def test_token_counter_counts_input_audio_like_the_tpm_limiter():
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 16000 * 30)
+    audio: Final = {
+        "type": "input_audio",
+        "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"},
+    }
+    prompt: Final = {"type": "text", "text": "Transcribe this recording."}
+    model: Final = "gpt-4o-audio-preview"
+
+    with_audio: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, audio]}])
+    text_only: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt]}])
+
+    assert with_audio - text_only == estimate_media_block_tokens(audio, (model,), model)
 
 def test_trim_messages_with_input_audio_content_block():
     """Companion to issue #38459, same shape as the `file`-block case

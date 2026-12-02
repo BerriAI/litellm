@@ -691,16 +691,8 @@ async def test_a_gemini_body_with_a_raw_body_is_counted_in_python_when_rust_decl
 
 
 def test_input_audio_requests_reserve_at_least_the_serialised_fallback() -> None:
-    """
-    Budget reservation counts an ``input_audio`` block as a size-derived
-    estimate at a deliberately low bitrate, priced at the text rate. Before
-    #38459 the same request raised inside ``token_counter`` and reserved
-    from the serialised-messages fallback, which tokenises the base64
-    payload itself. Floor audio-bearing requests at that fallback so a
-    caller cannot be admitted against a budget more cheaply than before
-    the blocks became countable (compressed audio carries far more duration
-    per byte than the estimate assumes).
-    """
+    """Budget reservation prices an ``input_audio`` block at the text rate, so audio-bearing requests keep the
+    serialised-messages reservation they had before token_counter could count the block (#38459)."""
     model: Final = "gpt-4o-audio-preview"
     audio_b64: Final = base64.b64encode(bytes(range(256)) * 400).decode()
     audio_messages: Final = [

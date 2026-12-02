@@ -289,13 +289,8 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
                 )
             except ValueError:
                 return _count_text_tokens(model=model, text=messages)
-            # An ``input_audio`` block counts as a size-derived estimate at a
-            # deliberately low assumed bitrate, and this reservation prices it
-            # at the text rate. Before such blocks were countable (#38459) an
-            # audio request RAISED in token_counter and reserved from the
-            # serialised-messages fallback above; floor it there again so a
-            # large or highly compressed audio payload cannot be admitted
-            # against a budget more cheaply than it was before.
+            # token_counter counts input_audio at a default audio rate and this reservation prices it at the text
+            # rate, so keep the serialised-messages reservation these requests had before the block was countable.
             if messages_contain_input_audio_content_blocks(messages):
                 return max(counted, _count_text_tokens(model=model, text=messages))
             return counted

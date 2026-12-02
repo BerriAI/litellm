@@ -2698,16 +2698,8 @@ async def test_disable_flag_still_skips_batch_processing_with_enqueued_limits():
 
 @pytest.mark.asyncio
 async def test_input_audio_row_reserves_size_based_floor():
-    """A chat row carrying an OpenAI `input_audio` content block must reserve
-    at least the size-based estimate (serialized bytes / 4).
-
-    token_counter's audio contribution is a size-derived estimate at a
-    deliberately low assumed bitrate (decoded bytes / AUDIO_BYTES_PER_TOKEN),
-    far below the raw-bytes fallback. Before audio blocks were countable
-    (#38459) such a row RAISED inside token_counter and fell back to the
-    size-based estimate; the floor restores exactly that conservatism so a
-    large base64 audio payload cannot slide the batch under the TPM limit.
-    """
+    """A chat row carrying an OpenAI `input_audio` content block keeps the size-based estimate (serialized bytes / 4)
+    it reserved before token_counter could count the block (#38459)."""
     import json as _json
 
     import httpx

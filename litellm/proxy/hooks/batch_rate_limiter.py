@@ -148,16 +148,8 @@ IncrementAmounts: TypeAlias = dict[Literal["requests", "tokens"], int]
 
 def _floor_audio_row_tokens(counted: int, entry: Mapping[str, object], raw_line: bytes) -> int:
     """
-    Floor the count of a batch row that carries ``input_audio`` at the
-    size-based estimate.
-
-    An ``input_audio`` block's contribution is a size-derived estimate at a
-    deliberately low assumed bitrate (see
-    ``token_counter._count_input_audio_content_block``), far below the
-    raw-bytes fallback. Before such blocks were countable (#38459) an audio row
-    RAISED inside token_counter and fell back to that size-based estimate;
-    floor it there again so a row carrying a large base64 audio payload cannot
-    slide the batch under the TPM limit.
+    Keep the size-based estimate an ``input_audio`` row reserved before token_counter could count the block
+    (#38459), since the counter prices audio at a default rate the row's model may exceed.
     """
     if batch_entry_contains_input_audio_content_blocks(entry):
         return max(counted, estimate_batch_entry_tokens(raw_line))
