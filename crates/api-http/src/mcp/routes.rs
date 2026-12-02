@@ -31,6 +31,7 @@ use crate::client_ip::request_context;
 const MCP_PATH: &str = "/mcp";
 const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const X_MCP_SERVERS: &str = "x-mcp-servers";
+const LAST_EVENT_ID_HEADER: &str = "last-event-id";
 /// Scope headers a client can send but never decides: the toolset scope comes from the route alone
 /// (design §8.10.5).
 const FORGEABLE_SCOPE_HEADERS: [&str; 3] = ["x-mcp-toolset-id", "x-mcp-toolset", "x-mcp-scope"];
@@ -367,11 +368,16 @@ async fn serve<F: McpFlows>(
     if !version_fits_transport(&st.config.protocol, &parts.headers, &body, kind, mode) {
         return refusal(StatusCode::BAD_REQUEST, "unsupported_protocol_transport");
     }
+    // A resume without a session has no stateless meaning (no stateless response is stored): the
+    // ownership layer of the stateful path refuses it as a foreign session (design E-P7T16-1)
+    // where the stateless service would answer 405.
+    let resumes_without_session =
+        parts.method == Method::GET && parts.headers.contains_key(LAST_EVENT_ID_HEADER);
     parts.extensions.insert(origin);
     parts.extensions.insert(authenticated);
     let backend = match mode {
-        SessionMode::Stateful => &st.stateful,
-        SessionMode::Stateless => &st.stateless,
+        SessionMode::Stateless if !resumes_without_session => &st.stateless,
+        SessionMode::Stateful | SessionMode::Stateless => &st.stateful,
     };
     let response = backend
         .call(Request::from_parts(parts, Full::new(body)))
