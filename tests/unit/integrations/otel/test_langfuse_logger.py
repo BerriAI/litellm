@@ -19,6 +19,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import SpanKind  # noqa: E402
 
 import litellm  # noqa: E402
+from litellm.constants import REDACTED_BY_LITELLM  # noqa: E402
 from litellm.caching.dual_cache import DualCache  # noqa: E402
 from litellm.integrations.otel.logger import OpenTelemetryV2, build_otel_v2_logger  # noqa: E402
 from litellm.integrations.otel.model.config import OpenTelemetryV2Config, is_otel_v2_enabled  # noqa: E402
@@ -346,18 +347,18 @@ def test_unrenderable_output_never_raises_into_the_request():
     assert INPUT_ATTR not in attrs and OUTPUT_ATTR not in attrs
 
 
-def _chat_data_with_redaction_headers(headers: Mapping[str, str]) -> dict[str, object]:
+def _chat_data(litellm_params: Mapping[str, object]) -> dict[str, object]:
     logging_obj: Final = Logging(
         model="gpt-5.4-mini",
         messages=CHAT_DATA["messages"],
         stream=False,
         call_type="acompletion",
         start_time=datetime.now(),
-        litellm_call_id="redaction-headers",
+        litellm_call_id="chat-data",
         function_id="fn",
     )
     logging_obj.update_environment_variables(
-        litellm_params={"metadata": {"headers": dict(headers)}}, optional_params={}, model="gpt-5.4-mini"
+        litellm_params=dict(litellm_params), optional_params={}, model="gpt-5.4-mini"
     )
     return {**CHAT_DATA, "litellm_logging_obj": logging_obj}
 
@@ -408,13 +409,78 @@ def test_the_request_redaction_headers_decide_the_root_observation_content(
 
     _run_request(
         logger,
-        _chat_data_with_redaction_headers(headers),
+        _chat_data({"metadata": {"headers": dict(headers)}}),
         "acompletion",
         ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
     )
 
     attrs = _root_attrs(exporter)
     assert (INPUT_ATTR in attrs, OUTPUT_ATTR in attrs) == (stamped, stamped)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("litellm_params", "masked"),
+    [
+        pytest.param({"metadata": {"mask_input": True}}, (True, False), id="body-input"),
+        pytest.param({"metadata": {"mask_output": True}}, (False, True), id="body-output"),
+        pytest.param(
+            {"proxy_server_request": {"headers": {"langfuse_mask_input": "true", "langfuse_mask_output": "true"}}},
+            (True, True),
+            id="headers",
+        ),
+        pytest.param(
+            {
+                "metadata": {"mask_input": True, "mask_output": True},
+                "proxy_server_request": {"headers": {"langfuse_mask_input": "false", "langfuse_mask_output": "False"}},
+            },
+            (False, False),
+            id="false-headers-over-body",
+        ),
+    ],
+)
+def test_mask_flags_redact_the_root_observation_input_and_output(
+    litellm_params: Mapping[str, object], masked: tuple[bool, bool], stream: bool
+) -> None:
+    logger, exporter = _logger()
+    data: Final = _chat_data(litellm_params)
+
+    if stream:
+        _run_stream(logger, data, (_chat_chunk("po"), _chat_chunk("ng"), _chat_chunk(None, finish_reason="stop")))
+    else:
+        _run_request(
+            logger,
+            data,
+            "acompletion",
+            ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
+        )
+
+    attrs = _root_attrs(exporter)
+    assert (attrs[INPUT_ATTR] == REDACTED_BY_LITELLM, attrs[OUTPUT_ATTR] == REDACTED_BY_LITELLM) == masked
+    assert ("ping" in attrs[INPUT_ATTR], "pong" in attrs[OUTPUT_ATTR]) == (not masked[0], not masked[1])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_root_another_vendor_started_gets_no_root_observation_io(stream: bool) -> None:
+    logger, langfuse_exporter = _logger()
+    other_vendor, other_exporter = _logger(mappers=("genai",))
+    root: Final = _start_root(other_vendor)
+
+    if stream:
+        asyncio.run(_relay(logger, (_chat_chunk("pong"), _chat_chunk(None, finish_reason="stop")), dict(CHAT_DATA)))
+    else:
+        asyncio.run(
+            logger.async_post_call_success_hook(
+                data=dict(CHAT_DATA),
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
+            )
+        )
+    root.end()
+
+    attrs = _root_attrs(other_exporter)
+    assert INPUT_ATTR not in attrs and OUTPUT_ATTR not in attrs
+    assert not langfuse_exporter.get_finished_spans()
 
 
 def _inbound_traceparent() -> Context:

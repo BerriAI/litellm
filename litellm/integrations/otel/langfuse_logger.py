@@ -1,9 +1,11 @@
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from opentelemetry.sdk.trace import ReadableSpan
 
 from litellm._logging import verbose_logger
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel.emitter import attribute_budget, carried_keys
 from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.otel.mappers.langfuse import (
@@ -108,12 +110,18 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
         self._stamp_root_io(request_data, lambda: stream_output(tuple(relayed), request_data))
 
     def _stamps_root_io(self, data: Mapping[str, object]) -> bool:
+        root: Final = request_root_span()
         return (
-            self._capture_span_content()
+            root is not None
+            and self._owns(root)
+            and self._capture_span_content()
             and self.message_logging is True
             and not self.turn_off_message_logging
             and not _redacts_messages(data)
         )
+
+    def _owns(self, root: "Span") -> bool:
+        return isinstance(root, ReadableSpan) and root.resource is self.tracer_provider.resource
 
     def _stamp_root_io(self, data: Mapping[str, object], render_output: Callable[[], str | None]) -> None:
         if not self._stamps_root_io(data):
@@ -121,11 +129,12 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
         root: Final = request_root_span()
         if root is None or not root.is_recording():
             return
+        masks: Final = caller_trace_controls(_call_details(data))
         try:
             output: Final = render_output()
             if output is None:
                 return
-            root.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, output)
+            root.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, REDACTED_BY_LITELLM if masks.mask_output else output)
             rendered_input: Final = request_input(data)
         except Exception:  # noqa: BLE001  # telemetry must never fail the request it describes
             verbose_logger.debug(
@@ -133,7 +142,12 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
             )
             return
         if rendered_input is not None:
-            root.set_attribute(LANGFUSE_OBSERVATION_INPUT, rendered_input)
+            root.set_attribute(LANGFUSE_OBSERVATION_INPUT, REDACTED_BY_LITELLM if masks.mask_input else rendered_input)
+
+
+def _call_details(data: Mapping[str, object]) -> Mapping[str, object]:
+    logging_obj: Final = data.get("litellm_logging_obj")
+    return logging_obj.model_call_details if isinstance(logging_obj, Logging) else MappingProxyType({})
 
 
 def _redacts_messages(data: Mapping[str, object]) -> bool:
