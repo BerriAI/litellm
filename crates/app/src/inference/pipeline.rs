@@ -808,6 +808,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         )
         .ok_or(AppError::ModelUnavailable { group: row.id })?;
         let used = check_controls(controls, &ctx).map_err(|error| self.control_refused(error))?;
+        if controls.logging.redact == Some(true) {
+            crate::request_log::RequestLogContext::with_current(|log| log.set_redact_bodies());
+        }
         let controls_used = used
             .iter()
             .filter(|control| matches!(control.rule, ControlRule::Capability(_)))

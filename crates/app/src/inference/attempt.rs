@@ -1186,6 +1186,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         attach_content(
             &*svc.content,
             &f.principal,
+            f.controls.logging.redact,
             &f.body,
             &resp,
             admitted.op,

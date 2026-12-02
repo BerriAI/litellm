@@ -577,6 +577,7 @@ pub(crate) struct Rig {
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
     pub(in crate::app) attached: Arc<super::attached::ScriptedAttached>,
     pub(in crate::app) event_controls: Arc<EventControlSlot>,
+    pub(in crate::app) content: Arc<ContentSlot>,
     pub(crate) stub: Arc<StubChat>,
     pub(in crate::app) stub_messages: Arc<StubMessages>,
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
@@ -625,6 +626,39 @@ impl PromptGate {
 impl RuntimeGate for PromptGate {
     fn runtime(&self, _: FeatureId, _: &str) -> RuntimeDecision {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The content store of the rig: keeps nothing until a test installs one.
+pub(in crate::app) struct ContentSlot(Mutex<Arc<dyn litellm_app::integrations::CallContent>>);
+
+impl ContentSlot {
+    pub(in crate::app) fn install(&self, content: Arc<dyn litellm_app::integrations::CallContent>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = content;
+    }
+
+    fn current(&self) -> Arc<dyn litellm_app::integrations::CallContent> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl litellm_app::integrations::CallContent for ContentSlot {
+    fn plan(
+        &self,
+        principal: &litellm_app::auth::Principal,
+        request: Option<litellm_domain::integrations::policy::RequestOverride>,
+    ) -> Option<litellm_app::integrations::ContentPlan> {
+        self.current().plan(principal, request)
+    }
+
+    fn seal<'a>(
+        &'a self,
+        plan: &'a litellm_app::integrations::ContentPlan,
+        request: &'a serde_json::Value,
+        response: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Option<litellm_ports::event_payloads::SealedPayload>> {
+        let inner = self.current();
+        Box::pin(async move { inner.seal(plan, request, response).await })
     }
 }
 
@@ -855,6 +889,9 @@ impl Rig {
         let event_controls = Arc::new(EventControlSlot(Mutex::new(Arc::new(
             litellm_app::integrations::NoEventControls,
         ))));
+        let content = Arc::new(ContentSlot(Mutex::new(Arc::new(
+            litellm_app::integrations::NoContent,
+        ))));
         let guardrails = Arc::new(GuardrailSlot(Mutex::new(Arc::new(NoGuardrails))));
         let prompt_gate = Arc::new(PromptGate(Mutex::new(RuntimeDecision::Allowed)));
         let prompt_creds = Arc::new(crate::app::prompts::peer::Creds::default());
@@ -1025,7 +1062,7 @@ impl Rig {
             responses,
             resources,
             jobs,
-            content: Arc::new(litellm_app::integrations::NoContent),
+            content: Arc::clone(&content) as Arc<_>,
             event_controls: Arc::clone(&event_controls) as Arc<_>,
             cfg,
             sessions: Arc::new(SessionSummaries::new(
@@ -1041,6 +1078,7 @@ impl Rig {
             pipe: CallPipeline::new(Arc::clone(&svc)),
             attached,
             event_controls,
+            content,
             svc,
             sealer,
             responses_repo,

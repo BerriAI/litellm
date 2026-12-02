@@ -19,6 +19,7 @@ mod prompt;
 mod rerank_ocr;
 mod request_control_effects;
 mod request_control_rows;
+mod request_redaction;
 mod search;
 mod search_allowances;
 mod search_call;
