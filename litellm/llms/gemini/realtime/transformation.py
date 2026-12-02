@@ -18,6 +18,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_cost_table import published
+from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.realtime.transcription_protocol import new_event_id
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
@@ -215,6 +216,7 @@ def _base64_decoded_byte_count(data: str) -> int:
 
 
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -449,6 +451,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "voice",
             "avatar",
             "avatar_video_bitrate_bps",
+            "reasoning",
         ]
 
     def map_openai_params(self, optional_params: dict, non_default_params: dict, *, model: str) -> dict:
@@ -488,11 +491,31 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 )
                 if speech_config:
                     optional_params["generationConfig"]["speechConfig"] = speech_config
-        if len(optional_params["generationConfig"]) == 0:
-            optional_params.pop("generationConfig")
         session: Final = cast(object, non_default_params)  # cast-ok: the inherited signature takes an untyped dict
-        avatar_config: Final = self._avatar_config(as_str_mapping(session) or {})
-        return {**optional_params, "avatarConfig": dict(avatar_config)} if avatar_config else optional_params
+        session_params: Final = as_str_mapping(session) or {}
+        thinking_level: Final = self._thinking_level(model, session_params.get("reasoning"))
+        generation_config: Final = {
+            **_JSON_OBJECT.validate_python(optional_params.pop("generationConfig")),
+            **({"thinkingConfig": {"thinkingLevel": thinking_level}} if thinking_level else {}),
+        }
+        avatar_config: Final = self._avatar_config(session_params)
+        return {
+            **optional_params,
+            **({"generationConfig": generation_config} if generation_config else {}),
+            **({"avatarConfig": dict(avatar_config)} if avatar_config else {}),
+        }
+
+    @staticmethod
+    def _requested_reasoning_effort(reasoning: object) -> object:
+        return (as_str_mapping(reasoning) or {}).get("effort")
+
+    @classmethod
+    def _thinking_level(cls, model: str, reasoning: object) -> str | None:
+        effort: Final = cls._requested_reasoning_effort(reasoning)
+        levels: Final = declared_reasoning_efforts(cls._model_cost_entry(model))
+        if not isinstance(effort, str) or levels is None or effort not in levels:
+            return None
+        return effort.upper()
 
     def _avatar_config(self, session: Mapping[str, object]) -> Mapping[str, object]:
         if not self._supports_avatars():
@@ -667,6 +690,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             self._avatar_rejection(session)
             or self._modality_rejection(model, session)
             or self._voice_rejection(model, session)
+            or self._reasoning_rejection(model, session)
         )
 
     def _avatar_rejection(self, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
@@ -698,6 +722,20 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 f"{', '.join(modality.lower() for modality in unsupported)} output. Set drop_params to drop it instead"
             ),
             param=f"session.{param}",
+        )
+
+    def _reasoning_rejection(self, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        effort: Final = self._requested_reasoning_effort(session.get("reasoning"))
+        levels: Final = declared_reasoning_efforts(self._model_cost_entry(model))
+        if effort is None or levels is None or effort in levels:
+            return None
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=(
+                f"Invalid value for 'session.reasoning.effort': {model} accepts "
+                f"{', '.join(levels) or 'no reasoning effort'}, not {effort}. Set drop_params to drop it instead"
+            ),
+            param="session.reasoning.effort",
         )
 
     def _voice_rejection(self, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:

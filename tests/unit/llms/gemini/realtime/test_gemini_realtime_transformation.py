@@ -3010,3 +3010,77 @@ def test_gemini_transcript_opened_response_is_closed_by_generation_complete() ->
     assert "response.output_audio.done" in types and "response.output_item.done" in types, types
     item_done: Final = next(e for e in done["response"] if e["type"] == "response.output_item.done")
     assert item_done["item"]["id"] == first["current_output_item_id"]
+
+
+_THINKING_LIVE_MODEL: Final = "gemini-synthetic-thinking-live"
+
+
+@pytest.fixture
+def thinking_live_cost_map_entry(monkeypatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"gemini/{_THINKING_LIVE_MODEL}",
+        {"litellm_provider": "gemini", "mode": "realtime", "reasoning_effort_levels": ["minimal", "low", "high"]},
+    )
+
+
+def _setup_generation_config(config: GeminiRealtimeConfig, model: str, session: dict[str, object]) -> Mapping[str, object]:
+    messages: Final = config.transform_realtime_request(
+        json.dumps({"type": "session.update", "session": session}), model, session_configuration_request=None
+    )
+    return json.loads(messages[0])["setup"]["generationConfig"]
+
+
+@pytest.mark.parametrize(("effort", "thinking_level"), [("minimal", "MINIMAL"), ("low", "LOW"), ("high", "HIGH")])
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_gemini_live_sends_a_declared_reasoning_effort_as_the_thinking_level(
+    effort, thinking_level, drop_params, thinking_live_cost_map_entry
+):
+    config: Final = GeminiRealtimeConfig(drop_params=drop_params)
+    session: Final[dict[str, object]] = {"type": "realtime", "reasoning": {"effort": effort}}
+
+    assert config.setup_session_update_rejection(_THINKING_LIVE_MODEL, session, setup_sent=False) is None
+    generation_config: Final = _setup_generation_config(config, _THINKING_LIVE_MODEL, session)
+    assert generation_config["thinkingConfig"] == {"thinkingLevel": thinking_level}
+
+
+@pytest.mark.parametrize("effort", ["medium", "xhigh"])
+def test_gemini_live_rejects_a_reasoning_effort_the_model_does_not_declare(effort, thinking_live_cost_map_entry):
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _THINKING_LIVE_MODEL, {"reasoning": {"effort": effort}}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.reasoning.effort")
+
+
+@pytest.mark.parametrize("effort", ["medium", "xhigh"])
+def test_gemini_live_drops_an_undeclared_reasoning_effort_with_drop_params(effort, thinking_live_cost_map_entry):
+    config: Final = GeminiRealtimeConfig(drop_params=True)
+    session: Final[dict[str, object]] = {"reasoning": {"effort": effort}}
+
+    assert config.setup_session_update_rejection(_THINKING_LIVE_MODEL, session, setup_sent=False) is None
+    assert "thinkingConfig" not in _setup_generation_config(config, _THINKING_LIVE_MODEL, session)
+
+
+def test_gemini_live_rejects_every_reasoning_effort_when_the_model_declares_none(monkeypatch):
+    monkeypatch.setitem(
+        litellm.model_cost, f"gemini/{_THINKING_LIVE_MODEL}", {"mode": "realtime", "reasoning_effort_levels": []}
+    )
+
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _THINKING_LIVE_MODEL, {"reasoning": {"effort": "low"}}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert rejection.param == "session.reasoning.effort"
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_gemini_live_leaves_reasoning_unsent_when_the_cost_map_declares_no_levels(drop_params, monkeypatch):
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{_THINKING_LIVE_MODEL}", {"mode": "realtime"})
+    config: Final = GeminiRealtimeConfig(drop_params=drop_params)
+    session: Final[dict[str, object]] = {"reasoning": {"effort": "high"}}
+
+    assert config.setup_session_update_rejection(_THINKING_LIVE_MODEL, session, setup_sent=False) is None
+    assert "thinkingConfig" not in _setup_generation_config(config, _THINKING_LIVE_MODEL, session)
