@@ -142,3 +142,49 @@ fn guardrail_families_reach_only_their_core_and_never_each_other() {
         assert_eq!(check(&g), vec![forbidden(from, to)], "{from} -> {to}");
     }
 }
+
+#[test]
+fn semantic_cache_may_use_the_redis_crate_and_nothing_else_may_cross_infra() {
+    let allowed = CrateGraph::from_edges(
+        &[],
+        &[
+            ("litellm-infra-cache-semantic", "litellm-infra-redis"),
+            ("litellm-infra-cache-semantic", "litellm-infra-http"),
+            ("litellm-infra-cache-object", "litellm-infra-cloud-auth"),
+        ],
+    );
+    assert_eq!(check(&allowed), vec![]);
+    let refused = CrateGraph::from_edges(
+        &[],
+        &[
+            ("litellm-infra-cache-object", "litellm-infra-redis"),
+            ("litellm-infra-cache-semantic", "litellm-infra-cache-object"),
+            ("litellm-infra-redis", "litellm-infra-cache-semantic"),
+        ],
+    );
+    assert_eq!(
+        check(&refused),
+        vec![
+            forbidden("litellm-infra-cache-object", "litellm-infra-redis"),
+            forbidden("litellm-infra-cache-semantic", "litellm-infra-cache-object"),
+            forbidden("litellm-infra-redis", "litellm-infra-cache-semantic"),
+        ]
+    );
+}
+
+#[test]
+fn cache_backend_crates_are_workspace_members_and_classified() {
+    let metadata = workspace_metadata();
+    let names: Vec<&str> = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    for krate in ["litellm-infra-cache-semantic", "litellm-infra-cache-object"] {
+        assert!(names.contains(&krate), "{krate} is not a workspace member");
+        assert!(layer_of(krate).is_some(), "{krate} is not classified");
+    }
+    let graph = CrateGraph::from_metadata(&metadata).unwrap();
+    assert_eq!(check(&graph), vec![]);
+}
