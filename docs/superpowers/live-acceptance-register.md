@@ -1244,3 +1244,13 @@ Bridge flow (`/{s}/authorize`, `/callback`, `/{s}/token`) against a real upstrea
 ## 105. MCP draft OAuth relay (2026-12-01, not compiled, no network)
 
 The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` and the `/callback` hand-off) is covered against `FakeOAuthServer` and in-memory fakes only. Not run against a real authorization server with dynamic registration (Keycloak, Okta, Auth0, a real MCP server's own AS): which `error` codes real servers answer a refused RFC 7591 request with, whether they accept the gateway callback as the only redirect, whether they hand out `client_secret_expires_at` and registration management fields the gateway must ignore, and RFC 9728 resource documents whose `resource` differs from the server URL by a trailing slash or path. The admin console page that drives the relay (opens `authorization_url`, returns to `return_to`) is not part of this branch.
+
+## (number at merge) Managed agent identity (Entra)
+
+Debt of P9 Task 31, 2026-12-02. The verification path (JWKS fetch, claim classification, owner-scope issuer trust, route allowlist) is covered by a local scripted provider; nothing ran against Microsoft Entra.
+
+| Case | What a live run must show | Needs |
+|---|---|---|
+| Application token of a registered Enterprise application | `azp`, `tid`, `oid` equal to the binding's service principal and `roles` carrying the required roles are accepted, on a JWK Set the real tenant publishes | An Entra tenant, an app registration with an app role, a service principal |
+| Delegated token | `scp` covers the required scopes and the person was registered as a verified subject by an interactive Microsoft login | The same tenant and a user |
+| Native agent-user token | `xms_sub_fct` containing 13 is refused | An Entra agent-user identity |
