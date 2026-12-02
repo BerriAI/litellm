@@ -1811,6 +1811,19 @@ impl<S: SubscriptionStore, A: ListenAdmission, U: UpstreamListen> SubscriptionMa
         }
     }
 
+    /// The server a subscription of `sid` to `uri` is held at, when it is exactly one.
+    pub async fn held_server(&self, sid: &SessionId, uri: &str) -> Option<McpServerId> {
+        let held = self.store.list(sid).await.ok()?;
+        let mut servers = held
+            .iter()
+            .filter(|(_, held)| held == uri)
+            .map(|(server, _)| *server);
+        match (servers.next(), servers.next()) {
+            (Some(server), None) => Some(server),
+            _ => None,
+        }
+    }
+
     /// Permits this instance holds, for diagnostics and tests.
     pub fn held_permits(&self) -> usize {
         locked(&self.listeners).len()
@@ -2494,10 +2507,10 @@ pub enum SessionFeatureError {
     Store(#[from] FeatureError),
     #[error(transparent)]
     Logging(#[from] LoggingError),
-    /// `resources/subscribe` names a resource of the server its route names; an aggregate route
-    /// has no way to say which server a resource belongs to.
-    #[error("subscriptions need a route that names one server")]
-    NeedsServerRoute,
+    /// The uri is no resource of a server the caller reaches, or more than one server shows it.
+    /// Both read the same, so the answer never tells a server the caller cannot reach exists.
+    #[error("the resource is unknown")]
+    UnknownResource,
 }
 
 /// `resources/subscribe`, `resources/unsubscribe` and `logging/setLevel` of a downstream session.
@@ -2521,32 +2534,36 @@ pub trait SessionFlows: Send + Sync + std::fmt::Debug + 'static {
     ) -> BoxFuture<'a, Result<(), SessionFeatureError>>;
 }
 
-pub struct SessionServices<R, S, A, U, L, K> {
+pub struct SessionServices<R, S, A, U, L, K, X> {
     authorizer: Arc<super::authz::McpAuthorizer<R>>,
     subscriptions: Arc<SubscriptionManager<S, A, U>>,
     logging: Arc<LoggingRelay<L>>,
     changes: Arc<ListChangedRouter<K>>,
+    resources: Arc<X>,
 }
 
-impl<R, S, A, U, L, K> SessionServices<R, S, A, U, L, K> {
+impl<R, S, A, U, L, K, X> SessionServices<R, S, A, U, L, K, X> {
     pub fn new(
         authorizer: Arc<super::authz::McpAuthorizer<R>>,
         subscriptions: Arc<SubscriptionManager<S, A, U>>,
         logging: Arc<LoggingRelay<L>>,
         changes: Arc<ListChangedRouter<K>>,
-    ) -> SessionServices<R, S, A, U, L, K> {
+        resources: Arc<X>,
+    ) -> SessionServices<R, S, A, U, L, K, X> {
         SessionServices {
             authorizer,
             subscriptions,
             logging,
             changes,
+            resources,
         }
     }
 }
 
-impl<R, S, A, U, L, K> SessionServices<R, S, A, U, L, K>
+impl<R, S, A, U, L, K, X> SessionServices<R, S, A, U, L, K, X>
 where
     R: litellm_ports::mcp::McpPermissionRepo + 'static,
+    X: ResourceServers + 'static,
 {
     fn captured(&self, ctx: SessionCtx) -> (SessionId, Arc<CapturedSession<R>>) {
         let session = Arc::new(CapturedSession {
@@ -2557,6 +2574,22 @@ where
             peer: ctx.peer,
         });
         (ctx.sid, session)
+    }
+
+    /// The server a subscription to `uri` is for. A server route names it; on an aggregate or toolset
+    /// route it is the one server of those the caller reaches whose listing shows the uri.
+    async fn server_of(&self, session: &CapturedSession<R>, uri: &str) -> Option<McpServerId> {
+        if let Some(server) = self.route_server(session) {
+            return Some(server);
+        }
+        match session.scope {
+            RouteScope::Aggregate | RouteScope::Toolset(_) => {
+                self.resources
+                    .server_of(&session.captured, &session.scope, uri)
+                    .await
+            }
+            RouteScope::Server(_) | RouteScope::Proxy => None,
+        }
     }
 
     /// The server a server route names among those the caller reaches.
@@ -2586,8 +2619,9 @@ where
     }
 }
 
-impl<R, S, A, U, L, K> SessionFlows for SessionServices<R, S, A, U, L, K>
+impl<R, S, A, U, L, K, X> SessionFlows for SessionServices<R, S, A, U, L, K, X>
 where
+    X: ResourceServers + 'static,
     R: litellm_ports::mcp::McpPermissionRepo + 'static,
     S: SubscriptionStore + 'static,
     A: ListenAdmission + 'static,
@@ -2603,8 +2637,9 @@ where
         Box::pin(async move {
             let (sid, session) = self.captured(session);
             let server = self
-                .route_server(&session)
-                .ok_or(SessionFeatureError::NeedsServerRoute)?;
+                .server_of(&session, uri)
+                .await
+                .ok_or(SessionFeatureError::UnknownResource)?;
             self.changes.register(sid.clone(), session.clone());
             self.subscriptions
                 .subscribe(&sid, session, server, uri)
@@ -2621,8 +2656,10 @@ where
         Box::pin(async move {
             let (sid, session) = self.captured(session);
             let server = self
-                .route_server(&session)
-                .ok_or(SessionFeatureError::NeedsServerRoute)?;
+                .subscriptions
+                .held_server(&sid, uri)
+                .await
+                .ok_or(SessionFeatureError::UnknownResource)?;
             self.subscriptions
                 .unsubscribe(&sid, server, uri)
                 .await
@@ -2654,7 +2691,7 @@ where
     }
 }
 
-impl<R, S, A, U, L, K> std::fmt::Debug for SessionServices<R, S, A, U, L, K> {
+impl<R, S, A, U, L, K, X> std::fmt::Debug for SessionServices<R, S, A, U, L, K, X> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SessionServices(..)")
     }
@@ -2836,5 +2873,32 @@ impl litellm_ports::mcp::SessionEndHook for EndHooks {
                 hook.session_ended(session_id).await;
             }
         })
+    }
+}
+
+/// The server a resource uri belongs to, for a resource the caller is shown.
+pub trait ResourceServers: Send + Sync {
+    fn server_of<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        scope: &'a RouteScope,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Option<McpServerId>>;
+}
+
+impl<K, C, H, R> ResourceServers for super::catalog::CatalogService<K, C, H, R>
+where
+    K: SubkeySource + 'static,
+    C: super::catalog::CatalogCredentials + 'static,
+    H: super::McpCallHooks + 'static,
+    R: litellm_ports::mcp::McpCatalogRepo + 'static,
+{
+    fn server_of<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        scope: &'a RouteScope,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Option<McpServerId>> {
+        Box::pin(async move { self.resource_server(principal, scope, uri).await.ok() })
     }
 }
