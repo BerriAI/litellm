@@ -25,6 +25,32 @@ const SHARED_MEMORY_KEY: &str = "shared-memory-key";
 const SHARED_SKILL_NAME: &str = "shared-skill-name";
 const SHARED_WORKFLOW_TYPE: &str = "shared-workflow-type";
 
+/// Lets the key of `ids` write workflow runs: design §8.23.14 grants a write only to a key with
+/// `workflows:write` held by a platform admin, an organization admin or a service account, so the
+/// fixture key (a team member with `inference`) is given the scope and its user the organization
+/// admin role.
+async fn may_write_workflows(pool: &sqlx::PgPool, ids: &litellm_test_suite::tenant::FixtureIds) {
+    sqlx::query!(
+        "UPDATE api_keys SET scopes = $2 WHERE id = $1",
+        to_uuid(ids.key),
+        &["inference".to_owned(), "workflows:write".to_owned()]
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO memberships (id, user_id, org_id, team_id, role) VALUES ($1, $2, $3, $4, $5)",
+        to_uuid(Ulid::new()),
+        to_uuid(ids.user),
+        to_uuid(ids.org),
+        None::<uuid::Uuid>,
+        "org_admin"
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 /// Every key of the server's Redis namespace, by `SCAN`.
 async fn redis_keys(url: &str, prefix: &str) -> Vec<String> {
     let client = redis::Client::open(url).unwrap();
@@ -61,6 +87,8 @@ async fn matrix_covers_every_p9_store_and_redis_keyspace() {
     let one = live.key().to_owned();
     let org_one = *live.ids();
     let (org_two, two) = with_second_org(&mut live, "p9_tenant_matrix_restart").await;
+    may_write_workflows(live.pool(), &org_one).await;
+    may_write_workflows(live.pool(), &org_two).await;
     let port = live.server().port();
 
     // memory: the same key in both organizations is two rows, neither a conflict nor a leak
