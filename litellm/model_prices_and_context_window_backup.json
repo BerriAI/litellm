@@ -128864,5 +128864,12 @@
         "supports_response_schema": false,
         "supports_web_search": false,
         "tpm": 100000.0
+    },
+    "runwayml/eleven_v4_turbo": {
+        "input_cost_per_character": 3e-05,
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"3 credits per 1,000 characters @ $0.01 per credit = $0.00003 per character; 1 credit minimum not modeled"},
+        "mode": "audio_speech",
+        "source": "https://docs.dev.runwayml.com/guides/pricing/"
     }
 }
