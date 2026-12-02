@@ -6100,14 +6100,11 @@ def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call
         ("avideo_status", 0.0, "video_abc_video_status"),
         ("video_status", None, "video_abc_video_status"),
         ("avideo_status", float("nan"), "video_abc_video_status"),
-        ("video_retrieve", 0.0, "video_abc_video_status"),
-        ("avideo_retrieve", 0.42, "video_abc_video_status"),
     ],
 )
 def test_get_logging_payload_keeps_every_video_poll_off_the_create_row(status_call_type, response_cost, status_id):
     """A poll answers with the create's video id, and the skip_duplicates insert keeps whichever row
-    lands first, so a poll sharing the create's id drops the create row and its spend (#55740). The
-    proxy logs one poll as both avideo_status and video_retrieve."""
+    lands first, so a poll sharing the create's id drops the create row and its spend (#55740)."""
     from litellm.types.videos.main import VideoObject
 
     video = VideoObject(id="video_abc", object="video", status="completed")

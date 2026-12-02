@@ -97,7 +97,7 @@ from litellm.types.utils import (
 from litellm.types.vector_stores import VectorStoreResultContent, VectorStoreSearchResult
 from litellm.types.videos.utils import (
     VIDEO_COST_REQUEST_ID_SUFFIX,
-    VIDEO_POLL_CALL_TYPES,
+    VIDEO_STATUS_CALL_TYPES,
     VIDEO_STATUS_REQUEST_ID_SUFFIX,
 )
 
@@ -416,7 +416,7 @@ def _cost_row_request_id_suffix(call_type: str, metadata: Mapping[str, object], 
         return BATCH_COST_REQUEST_ID_SUFFIX
     if settles_background_response(call_type, metadata, kwargs):
         return BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
-    if call_type in VIDEO_POLL_CALL_TYPES:
+    if call_type in VIDEO_STATUS_CALL_TYPES:
         return VIDEO_STATUS_REQUEST_ID_SUFFIX
     return ""
 
