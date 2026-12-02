@@ -421,7 +421,8 @@ const CLIENT_MANIFEST_PATH: &str = "crates/client/Cargo.toml";
 
 /// Reads the versions of the artifacts in the checkout at `root`. The client takes the workspace
 /// version when its manifest says `version.workspace = true`, and is `None` while the crate does
-/// not exist. The provider has no version file yet, so it is always `None`.
+/// not exist. The provider declares no version in the tree (goreleaser injects it with
+/// `-X main.version` from the release tag), so it is always `None`.
 pub fn collect_versions(root: &std::path::Path) -> Result<ArtifactVersions, XtaskError> {
     let read =
         |relative: &str| std::fs::read_to_string(root.join(relative)).map_err(XtaskError::from);
