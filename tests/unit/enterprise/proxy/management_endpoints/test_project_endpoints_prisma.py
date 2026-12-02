@@ -2193,3 +2193,50 @@ async def test_project_update_with_only_top_level_fields_keeps_the_stored_metada
     )
 
     assert _written_project_data(mock_prisma)["metadata"] == {**_stored_project_metadata(), **top_level_fields}
+
+
+def _project_budget_reassignment_mocks(monkeypatch: pytest.MonkeyPatch, budget_exists: bool) -> mock.MagicMock:
+    mock_prisma: Final = _project_update_mocks(monkeypatch, {})
+    mock_prisma.db.litellm_projecttable.find_unique.return_value.budget_id = "budget-old"
+    mock_prisma.db.litellm_budgettable.update = mock.AsyncMock()
+    mock_prisma.writer_db.litellm_budgettable.find_unique = mock.AsyncMock(
+        return_value=mock.MagicMock(model_dump=lambda: {"budget_id": "budget-new"}) if budget_exists else None
+    )
+    return mock_prisma
+
+
+@pytest.mark.asyncio
+async def test_update_project_points_the_project_at_a_different_existing_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma: Final = _project_budget_reassignment_mocks(monkeypatch, budget_exists=True)
+
+    await _run_project_update("project-budget-reassign", budget_id="budget-new")
+
+    assert _written_project_data(mock_prisma)["budget_id"] == "budget-new"
+    mock_prisma.db.litellm_budgettable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_project_writes_limits_sent_with_a_new_budget_id_to_that_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma: Final = _project_budget_reassignment_mocks(monkeypatch, budget_exists=True)
+
+    await _run_project_update("project-budget-reassign", budget_id="budget-new", max_budget=25)
+
+    budget_write: Final = mock_prisma.db.litellm_budgettable.update.await_args.kwargs
+    assert budget_write["where"] == {"budget_id": "budget-new"}
+    assert "budget_id" not in budget_write["data"]
+    assert budget_write["data"]["max_budget"] == 25
+
+
+@pytest.mark.asyncio
+async def test_update_project_rejects_a_budget_id_that_does_not_exist(monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_prisma: Final = _project_budget_reassignment_mocks(monkeypatch, budget_exists=False)
+
+    with pytest.raises(ProxyException) as error:
+        await _run_project_update("project-budget-reassign", budget_id="budget-new")
+
+    assert error.value.code == "400"
+    mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
