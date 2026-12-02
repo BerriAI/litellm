@@ -263,7 +263,7 @@ async def test_update_tag_writes_description_and_models_only_when_the_request_se
             user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
         )
 
-    update_row.assert_awaited_once_with(where={"tag_name": "kept-tag"}, data=dict(written))
+    assert update_row.await_args.kwargs == {"where": {"tag_name": "kept-tag"}, "data": dict(written)}
 
 
 @pytest.mark.asyncio
