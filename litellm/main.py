@@ -4772,6 +4772,8 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     elif bedrock_route == "converse":
         model = without_bedrock_route_prefix(model)
         converse_model: Final = model
+        extra_body_drops: Final = frozenset(additional_drop_params or ())
+        converse_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
 
         def converse_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
             return bedrock_converse_chat_completion.completion(
@@ -4779,7 +4781,9 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
                 messages=messages,
                 custom_prompt_dict=custom_prompt_dict,
                 model_response=model_response,
-                optional_params=optional_params if fallback is None else dict(fallback.optional_params),
+                optional_params=AmazonConverseConfig.without_extra_body_fields(
+                    converse_params if fallback is None else fallback.optional_params, extra_body_drops
+                ),
                 litellm_params=litellm_params if fallback is None else dict(fallback.litellm_params),
                 logger_fn=logger_fn,
                 encoding=_get_encoding(),
@@ -4792,7 +4796,6 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
                 api_key=api_key,
             )
 
-        converse_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
         converse_uses_native_output: Final = AmazonConverseConfig().uses_native_output(
             converse_model, converse_params, litellm_params
         )
@@ -9767,27 +9770,32 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider == "gradium" and text_to_speech_provider_config is not None:
+    elif custom_llm_provider in ("gnani", "gradium") and text_to_speech_provider_config is not None:
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
             litellm_params_dict["api_key"] = api_key
 
-        response = base_llm_http_handler.text_to_speech_handler(  # rebind-ok: set per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared TTS handler, as for every provider branch
-            model=model,
-            input=input,
-            voice=voice if isinstance(voice, str) else None,
-            text_to_speech_provider_config=text_to_speech_provider_config,
-            text_to_speech_optional_params=optional_params,
-            custom_llm_provider=custom_llm_provider,
-            litellm_params=litellm_params_dict,
-            logging_obj=logging_obj,
-            timeout=http_timeout,
-            extra_headers=extra_headers,  # pyright: ignore[reportUnknownArgumentType]  # speech() takes these untyped
-            client=client,  # pyright: ignore[reportUnknownArgumentType]  # speech() takes these untyped
-            _is_async=aspeech or False,
-            stream=stream_audio,
-        )
+        try:
+            response = base_llm_http_handler.text_to_speech_handler(  # rebind-ok: set per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared TTS handler, as for every provider branch
+                model=model,
+                input=input,
+                voice=voice if isinstance(voice, str) else None,
+                text_to_speech_provider_config=text_to_speech_provider_config,
+                text_to_speech_optional_params=optional_params,
+                custom_llm_provider=custom_llm_provider,
+                litellm_params=litellm_params_dict,
+                logging_obj=logging_obj,
+                timeout=http_timeout,
+                extra_headers=extra_headers,  # pyright: ignore[reportUnknownArgumentType]  # speech() takes these untyped
+                client=client,  # pyright: ignore[reportUnknownArgumentType]  # speech() takes these untyped
+                _is_async=aspeech or False,
+                stream=stream_audio,
+            )
+        except BaseLLMException as exc:
+            if custom_llm_provider != "gnani":
+                raise
+            raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "vertex_ai_beta":
         from litellm.llms.vertex_ai.text_to_speech.transformation import (
             VertexAILyriaTextToSpeechConfig,

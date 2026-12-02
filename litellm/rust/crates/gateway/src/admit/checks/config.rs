@@ -159,6 +159,7 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         litellm_rate_limit_window_size: _,
         max_base64_length_for_logging: _,
         litellm_tpm_token_reservation_enabled: _,
+        store_prompts_in_spend_logs,
         proxy_batch_write_at: _,
         spend_log_queue_max_bytes: _,
         spend_log_write_batch_max_bytes: _,
@@ -213,7 +214,8 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
             default_max_retries,
             default_allowed_fails,
             default_cooldown_time_seconds,
-        ]
+        ],
+        on: [store_prompts_in_spend_logs]
     )
     .map(|field| field.to_uppercase().into())
 }
@@ -315,7 +317,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             max_response_size_mb,
             proxy_batch_write_at,
             disable_error_logs,
-            store_prompts_in_spend_logs,
             maximum_spend_logs_retention_period,
             maximum_spend_logs_retention_interval,
             plugins,
@@ -339,7 +340,8 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             cancel_on_disconnect,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
-        ]
+        ],
+        by: [store_prompts_in_spend_logs => stores_prompts]
     )
     .chain(other(
         "general_settings.",
@@ -347,6 +349,12 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
+}
+
+/// Python stores prompts only for a `general_settings` value of `True` or `"true"` in any case, which
+/// the lax flag reads as on too. Any other value leaves it to `STORE_PROMPTS_IN_SPEND_LOGS`.
+fn stores_prompts(value: &Option<Option<bool>>) -> bool {
+    *value == Some(Some(true))
 }
 
 /// The settings router-core never reads. It reads every other one as Python's router does, and
@@ -452,6 +460,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
+        return_response_headers: _,
         blog_posts_url: _,
         autorouter_presets_url: _,
         priority_reservation: _,
@@ -633,12 +642,12 @@ mod tests {
         "general_settings:\n  disable_error_logs: \"invalid\"\n",
         "general_settings.disable_error_logs"
     )]
-    #[case::store_prompts_in_spend_logs_is_null(
-        "general_settings:\n  store_prompts_in_spend_logs: null\n",
+    #[case::store_prompts_in_spend_logs_is_true_text(
+        "general_settings:\n  store_prompts_in_spend_logs: \"TRUE\"\n",
         "general_settings.store_prompts_in_spend_logs"
     )]
-    #[case::store_prompts_in_spend_logs_is_true_text(
-        "general_settings:\n  store_prompts_in_spend_logs: \"true\"\n",
+    #[case::store_prompts_in_spend_logs_is_one(
+        "general_settings:\n  store_prompts_in_spend_logs: 1\n",
         "general_settings.store_prompts_in_spend_logs"
     )]
     #[case::use_redis_transaction_buffer_is_false(
@@ -757,6 +766,12 @@ mod tests {
     #[case::a_request_timeout_beside_the_routers_timeout(
         "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  timeout: 10\n"
     )]
+    #[case::response_headers_on("litellm_settings:\n  return_response_headers: true\n")]
+    #[case::response_headers_off("litellm_settings:\n  return_response_headers: false\n")]
+    #[case::response_headers_on_as_text("litellm_settings:\n  return_response_headers: \"True\"\n")]
+    #[case::response_headers_off_as_text(
+        "litellm_settings:\n  return_response_headers: \"false\"\n"
+    )]
     #[case::s3_v2_alone("litellm_settings:\n  callbacks: [s3_v2]\n")]
     #[case::s3_v2_beside_the_dynamic_rate_limiter(
         "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, s3_v2]\n"
@@ -778,6 +793,42 @@ mod tests {
                 messages_only(&Config::from_yaml(yaml).unwrap())
             ),
             (vec![], None)
+        );
+    }
+
+    #[rstest]
+    #[case::false_("false")]
+    #[case::false_text("\"false\"")]
+    #[case::zero("0")]
+    #[case::null("null")]
+    #[case::a_word_that_is_no_flag("\"maybe\"")]
+    fn prompts_kept_out_of_spend_logs_are_honored(#[case] value: &str) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  store_prompts_in_spend_logs: {value}\n"
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[rstest]
+    #[case::on("true", vec!["STORE_PROMPTS_IN_SPEND_LOGS"])]
+    #[case::on_as_any_case(" True ", vec!["STORE_PROMPTS_IN_SPEND_LOGS"])]
+    #[case::off("false", vec![])]
+    fn the_prompt_storage_variable_is_named_when_on(
+        #[case] value: &'static str,
+        #[case] named: Vec<&str>,
+    ) {
+        let lookup =
+            move |name: &str| (name == "STORE_PROMPTS_IN_SPEND_LOGS").then(|| value.to_owned());
+        let config =
+            Config::from_yaml("general_settings:\n  store_prompts_in_spend_logs: false\n").unwrap();
+
+        assert_eq!(
+            unhonored_settings(&config, &Environment::read(&lookup).unwrap())
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            named
         );
     }
 

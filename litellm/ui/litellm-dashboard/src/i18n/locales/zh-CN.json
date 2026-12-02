@@ -5759,6 +5759,12 @@
           "label": "启用聊天页面（页面将刷新）",
           "description": "启用后，在 UI 侧边栏显示聊天页面，用户可与 LLM 对话，并通过 OAuth 连接自己的 MCP 服务器凭据。"
         },
+        "enableMoyai": {
+          "ariaLabel": "启用 Moyai",
+          "label": "[BETA] 启用 Moyai",
+          "description": "启用 Moyai 页面和管理设置中的连接链接。",
+          "managedByConfig": "此设置由配置文件中的 general_settings.enable_moyai_ui 管理。请在配置文件中修改。"
+        },
         "disableAgents": {
           "label": "禁止内部用户使用智能体"
         },
@@ -5782,6 +5788,7 @@
       },
       "moyai": {
         "connectedTo": "已连接到 {{url}}",
+        "disabled": "已禁用",
         "notConnected": "未连接",
         "disconnect": "断开连接",
         "connectLink": "前往 Moyai 页面连接"
@@ -12017,12 +12024,19 @@
       "characters": "字符数：<length/>",
       "metadataLabel": "元数据（可选）",
       "metadataTooltip": "此 JSON 对象将作为 request_data['metadata'] 转发给护栏，自定义护栏可从中读取每次请求的配置。",
+      "imageLabel": "图片（可选）",
+      "imageTooltip": "一张 PNG 或 JPEG 图片，最大 {{maxMb}} MB。无法扫描图片的护栏会返回错误。",
+      "attachImage": "添加图片",
+      "removeImage": "移除图片",
       "errors": {
         "metadataNotObject": "元数据必须是 JSON 对象",
-        "invalidJson": "JSON 格式无效"
+        "invalidJson": "JSON 格式无效",
+        "imageUnsupportedType": "图片必须为 PNG 或 JPEG 格式",
+        "imageTooLarge": "图片不得超过 {{maxMb}} MB",
+        "imageUnreadable": "无法读取图片"
       },
       "toast": {
-        "emptyText": "请输入要测试的文本",
+        "emptyText": "请输入要测试的文本或添加图片",
         "metadataError": "元数据：{{error}}",
         "copied": "输入已复制到剪贴板",
         "copyFailed": "复制输入失败"
@@ -12063,6 +12077,7 @@
       "outputLabel": "输出文本",
       "charactersLabel": "字符数：",
       "errorTitle": "<name/> - 错误",
+      "passedWithoutText": "已通过。护栏未返回文本。",
       "toast": {
         "copied": "结果已复制到剪贴板",
         "copyFailed": "复制结果失败"
@@ -15859,7 +15874,8 @@
         "userActivity": "用户活动",
         "mcpServerActivity": "MCP 服务器活动",
         "endpointActivity": "端点活动",
-        "errors": "错误"
+        "errors": "错误",
+        "providerCostReconciliation": "提供商成本对账 (Beta)"
       },
       "exportData": "导出数据",
       "gatewayByEndpoint": {
@@ -15900,6 +15916,10 @@
       "view": "查看用户记录"
     },
     "clientPanel": {
+      "allAITools": "所有 AI 工具",
+      "toolMemberFilter": "正在显示 {{team}} 中 {{member}} 的 {{tool}} 用量",
+      "toolTeamFilter": "正在显示 {{team}} 中的 {{tool}} 用量",
+      "clearFilters": "清除筛选条件",
       "tokenBreakdown": {
         "unavailable": "暂无数据",
         "cacheReads": "缓存读取",
@@ -16100,6 +16120,8 @@
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
         "opencode": "开源终端编程智能体",
+        "antigravity": "Google 的智能体开发平台",
+        "geminiCli": "Google 的终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
         "hermes": "开源智能体",
@@ -16804,6 +16826,60 @@
       "loadingHint": "正在获取数据"
     }
   },
+  "spendCaptureRate": {
+    "filters": {
+      "end": "最后一个 UTC 日",
+      "start": "第一个 UTC 日",
+      "threshold": "低于此比率时告警",
+      "upper": "高于此比率时告警",
+      "window": "范围",
+      "customWindow": "自定义",
+      "lastDays_other": "最近 {{count}} 天",
+      "settle": "结算天数"
+    },
+    "page": {
+      "adminOnly": "提供商成本对账仅对代理管理员开放",
+      "description": "按 UTC 日对比每个提供商的账单与 LiteLLM 记录的支出",
+      "invalidFilters": "请选择不晚于结束日的开始日、介于 0 和 1 之间的下限，以及大于 1 的上限",
+      "loading": "正在读取提供商账单...",
+      "pendingNote_other": "提供商账单大约需要 {{count}} 天才能最终确定，因此卡片、差额和提供商合计仅涵盖截至 {{day}} 的日期",
+      "pendingTitle_other": "{{first}} 至 {{last}} 尚未计入。"
+    },
+    "status": {
+      "above": "高于账单",
+      "below": "低于账单",
+      "healthy": "在范围内",
+      "noBill": "无账单"
+    },
+    "summary": {
+      "billed": "账单金额",
+      "captureRate": "捕获率",
+      "captured": "LiteLLM 记录",
+      "difference": "差额",
+      "gapOver": "LiteLLM 记录高于账单",
+      "gapUnder": "账单高于 LiteLLM 记录",
+      "gapNone": "账单与 LiteLLM 记录一致",
+      "notConnected": "未连接",
+      "through": "截至 {{day}}"
+    },
+    "chart": {
+      "title": "账单与 LiteLLM 记录对比",
+      "description": "柱形：LiteLLM 每天按提供商记录的支出。折线：账单金额。下方：差额。颜色较浅的日期尚未最终确定",
+      "billed": "账单金额",
+      "tracked": "LiteLLM 记录 · {{provider}}",
+      "differenceNote": "高于零：提供商账单高于 LiteLLM 记录。低于零：LiteLLM 记录更多",
+      "difference": "账单减去 LiteLLM 记录"
+    },
+    "table": {
+      "title": "按提供商",
+      "description": "提供商合计仅涵盖已最终确定的日期，与上方卡片一致。展开提供商可查看每日明细",
+      "provider": "提供商",
+      "status": "状态",
+      "notFinal": "未最终确定",
+      "pending": "待定",
+      "toggleDays": "显示 {{provider}} 的每日明细"
+    }
+  },
   "telemetry": {
     "destinationText": {
       "every": "每 {{seconds}} 秒",
@@ -17439,6 +17515,68 @@
         "description": "筛选 {{team}} 的密钥",
         "userIdPlaceholder": "按用户 ID 筛选…",
         "keyIdPlaceholder": "输入密钥 ID…"
+      },
+      "bulkActions": {
+        "limit": "一次最多选择 {{limit}} 个密钥。",
+        "noResult": "服务器未返回此密钥的结果。",
+        "menu": {
+          "budget": "设置预算",
+          "rateLimits": "设置速率限制",
+          "expiry": "更改过期时间",
+          "block": "封禁",
+          "unblock": "解除封禁",
+          "delete": "删除"
+        },
+        "titles": {
+          "budget_one": "为 {{count}} 个密钥设置预算",
+          "budget_other": "为 {{count}} 个密钥设置预算",
+          "rateLimits_one": "为 {{count}} 个密钥设置速率限制",
+          "rateLimits_other": "为 {{count}} 个密钥设置速率限制",
+          "expiry_one": "更改 {{count}} 个密钥的过期时间",
+          "expiry_other": "更改 {{count}} 个密钥的过期时间",
+          "block_one": "封禁 {{count}} 个密钥",
+          "block_other": "封禁 {{count}} 个密钥",
+          "unblock_one": "解除封禁 {{count}} 个密钥",
+          "unblock_other": "解除封禁 {{count}} 个密钥",
+          "delete_one": "删除 {{count}} 个密钥",
+          "delete_other": "删除 {{count}} 个密钥"
+        },
+        "descriptions": {
+          "budget": "每个密钥都会以此预算作为自己的上限。已有支出和重置周期保持不变。",
+          "rateLimits": "每个密钥都会应用这些限制。留空的限制保持不变。",
+          "expiry": "每个密钥将在从现在起的这段时间后过期，并替换其当前的过期时间。",
+          "block": "被封禁的密钥在解除封禁前无法通过请求认证。",
+          "unblock": "解除封禁的密钥可以再次通过请求认证。"
+        },
+        "fields": {
+          "budget": "每个密钥的预算 (USD)",
+          "tpm": "每分钟令牌数 (TPM)",
+          "rpm": "每分钟请求数 (RPM)",
+          "rateLimitsHint": "填写其中一项或两项限制。",
+          "duration": "过期时间",
+          "durationHint": "一个数字加一个单位，例如 14d、12h 或 2w。"
+        },
+        "invalid": {
+          "budget": "请输入大于或等于 0 的有限金额。",
+          "rateLimits": "请输入大于或等于 0 的整数。",
+          "expiry": "请输入时长，例如 30s、15m、12h、14d、2w 或 1mo。"
+        },
+        "partialFailure_one": "{{count}} 个密钥无法更改。请查看下方原因后重试。",
+        "partialFailure_other": "{{count}} 个密钥无法更改。请查看下方原因后重试。",
+        "success": {
+          "budget_one": "已为 {{count}} 个密钥设置预算",
+          "budget_other": "已为 {{count}} 个密钥设置预算",
+          "rateLimits_one": "已为 {{count}} 个密钥设置速率限制",
+          "rateLimits_other": "已为 {{count}} 个密钥设置速率限制",
+          "expiry_one": "已更改 {{count}} 个密钥的过期时间",
+          "expiry_other": "已更改 {{count}} 个密钥的过期时间",
+          "block_one": "已封禁 {{count}} 个密钥",
+          "block_other": "已封禁 {{count}} 个密钥",
+          "unblock_one": "已解除封禁 {{count}} 个密钥",
+          "unblock_other": "已解除封禁 {{count}} 个密钥",
+          "delete_one": "已删除 {{count}} 个密钥",
+          "delete_other": "已删除 {{count}} 个密钥"
+        }
       }
     },
     "adminSettingsForm": {
@@ -17512,6 +17650,48 @@
         "allowAccess": "允许访问"
       },
       "empty": "无可用权限"
+    },
+    "aiToolBudgets": {
+      "title": "各 AI 工具的限额",
+      "column": "AI 工具",
+      "viewDetails": "查看 AI 工具支出和限额",
+      "setLimits": "设置限额",
+      "addLimit": "添加限额",
+      "emptyDescription": "为 {{tool1}}、{{tool2}} 或 {{tool3}} 等 AI 工具设置支出限额。",
+      "description": "为每个工具设置支出限额和可选的重置周期。",
+      "teamDescription": "设置团队共享的工具限额和成员默认限额。",
+      "resetPeriod": "重置周期",
+      "lifetime": "从不",
+      "period1d": "每天",
+      "period7d": "每周",
+      "period30d": "每月",
+      "resetsAt": "重置时间：{{date}}",
+      "teamDefault": "团队默认值",
+      "override": "成员自定义限额",
+      "memberDefaultLimit": "每位成员的默认限额（美元）",
+      "memberDefaultSummary": "每位成员默认限额 {{limit}}",
+      "balance": "{{spend}} / {{limit}}",
+      "withoutLimit": "已支出 {{spend}} · 无限制",
+      "atLimit": "已达限额",
+      "nearLimit": "接近限额",
+      "limit": "限额（美元）",
+      "limitFor": "{{tool}} 的限额（美元）",
+      "unlimited": "无限额",
+      "set": "设置限额",
+      "setFor": "设置 {{tool}} 的限额",
+      "edit": "编辑限额",
+      "editFor": "编辑 {{tool}} 的限额",
+      "cancel": "取消",
+      "save": "保存",
+      "saveFor": "保存 {{tool}} 的限额",
+      "saved": "已保存 AI 工具预算",
+      "saveError": "无法保存 AI 工具预算。请重试。",
+      "moreTools": "无支出或限额的工具",
+      "allToolsUsage": "查看所有 AI 工具的用量",
+      "viewUsage": "查看用量",
+      "clientUsage": "查看 {{tool}} 的用量",
+      "loadError": "无法加载 AI 工具预算。",
+      "loading": "正在加载 AI 工具预算…"
     },
     "memberTab": {
       "budgetSource": {
@@ -17615,6 +17795,66 @@
         "title": "模型范围",
         "tooltip": "您在此团队内可访问的模型。",
         "allTeamModels": "所有团队模型"
+      }
+    },
+    "bulkGenerateKeys": {
+      "open": "为成员创建密钥",
+      "title": "为每位成员创建密钥",
+      "description": "此团队中尚无有效密钥的每位成员都会获得一个自己的密钥。已有密钥的成员会被跳过，因此可以放心地重复运行。",
+      "cancel": "取消",
+      "create": "创建密钥",
+      "creating": "正在创建密钥...",
+      "fields": {
+        "alias": {
+          "label": "密钥别名模式",
+          "description": "可选。{user_id} 会替换为每位成员的用户 ID，{team_id} 会替换为此团队的 ID。",
+          "needsUserId": "模式必须包含 {user_id}，这样每个密钥的别名才不相同"
+        },
+        "duration": {
+          "label": "过期时间",
+          "description": "可选，例如 30d 或 12h。留空则使用代理的默认过期时间，未设置默认值时密钥永不过期。"
+        },
+        "maxBudget": {
+          "label": "最高预算（美元）",
+          "invalid": "请输入不小于 0 的数字"
+        },
+        "tpmLimit": {
+          "label": "TPM 限制"
+        },
+        "rpmLimit": {
+          "label": "RPM 限制"
+        },
+        "wholeNumber": "请输入不小于 0 的整数",
+        "sendEmail": {
+          "label": "通过邮件将密钥发送给每位成员",
+          "noEmailTitle_other": "{{count}} 位成员在此团队中没有邮箱地址",
+          "noEmailDescription": "在此为他们创建的密钥无法通过邮件发送。请先取消并在内部用户页面添加他们的邮箱，或继续并自行转交密钥。"
+        }
+      },
+      "results": {
+        "summary": "已创建 {{created}} 个，{{skipped}} 个因已有密钥而跳过，{{failed}} 个失败",
+        "saveNow": {
+          "title": "请立即保存这些密钥",
+          "description": "密钥只在此处显示一次。请在关闭此窗口前下载或逐个复制。"
+        },
+        "columns": {
+          "member": "成员",
+          "key": "密钥",
+          "email": "邮件"
+        },
+        "emailStatus": {
+          "sent": "已发送",
+          "notSent": "未发送",
+          "notRequested": "未请求"
+        },
+        "copyKey": "复制 {{member}} 的密钥",
+        "keyCopied": "密钥已复制到剪贴板",
+        "notEmailedTitle_other": "{{count}} 个密钥未通过邮件发送",
+        "notEmailedDescription": "请自行将密钥转交给这些成员。原因显示在每个密钥旁。",
+        "failedTitle": "未能为以下成员创建密钥",
+        "remaining_other": "还有 {{count}} 位成员没有密钥。请再次运行以创建。",
+        "downloadCsv": "下载 CSV",
+        "done": "完成"
       }
     },
     "resetMemberBudgets": {
