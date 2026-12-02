@@ -2653,6 +2653,12 @@ class TestProxyBaseLLMRequestProcessing:
                 "llm_provider-x-amzn-requestid": "req-1",
                 "llm_provider-x-provider-region": "東京リージョン",
                 "llm_provider-x-provider-city": "Zürich",
+                "llm_provider-x-provider-note": "a\tb",
+                "x-litellm-model-group": "openai/gpt-5.4-mini\nfoo",
+                "llm_provider-x-provider-split": "a\r\nX-Injected: 1",
+                "llm_provider-x-provider-nul": "a\x00b",
+                "llm_provider-x-provider-del": "a\x7fb",
+                "llm_provider-x-provider-padded": " a b\t",
             },
         )
         response: Final = Response()
@@ -2660,7 +2666,16 @@ class TestProxyBaseLLMRequestProcessing:
 
         assert response.headers["llm_provider-x-amzn-requestid"] == "req-1"
         assert response.headers["llm_provider-x-provider-city"] == "Zürich"
-        assert "llm_provider-x-provider-region" not in response.headers
+        assert response.headers["llm_provider-x-provider-note"] == "a\tb"
+        assert response.headers["llm_provider-x-provider-del"] == "a\x7fb"
+        assert response.headers["llm_provider-x-provider-padded"] == "a b"
+        assert {
+            "llm_provider-x-provider-region",
+            "x-litellm-model-group",
+            "llm_provider-x-provider-split",
+            "x-injected",
+            "llm_provider-x-provider-nul",
+        }.isdisjoint(response.headers.keys())
 
     def test_get_cost_breakdown_from_logging_obj_prefers_finalized_cost_on_cache_hit(self):
         from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -12753,7 +12768,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
         if router is not None:
-            assert await router.get_model_group_usage("m") == (2050, 1)
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("client_read_the_usage_chunk", [False, True])
@@ -12775,7 +12790,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         )
 
         assert router is not None
-        assert await router.get_model_group_usage("m") == (2050, 1)
+        assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("drain_cap", [0, 1])
@@ -12834,7 +12849,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
         if router is not None:
-            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
         assert provider.tail_streamed is False
         assert provider.stream_closed is True, "the stalled provider read was left running past the drain limit"
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
@@ -12863,7 +12878,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
         if router is not None:
-            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
         assert provider.tail_streamed is False
         assert provider.stream_closed is True
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
@@ -12880,6 +12895,22 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert recorder.success_events == []
         assert len(recorder.failure_events) == 1
         assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
+
+
+async def _usage_counted_within_the_last_minute(
+    monkeypatch: pytest.MonkeyPatch, router: Router
+) -> tuple[int | None, int | None]:
+    """The router keys usage by wall-clock minute, so a count written just before a minute ends is read from the
+    minute before."""
+    from litellm.router_rust.surface import model_info
+
+    this_minute: Final = await router.get_model_group_usage("m")
+    if this_minute != (None, None):
+        return this_minute
+    a_minute_ago: Final = model_info.get_utc_datetime() - datetime.timedelta(minutes=1)
+    with monkeypatch.context() as patched:
+        patched.setattr(model_info, "get_utc_datetime", lambda: a_minute_ago)
+        return await router.get_model_group_usage("m")
 
 
 def _apply_stream_usage_tracking(

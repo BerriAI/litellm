@@ -35,7 +35,7 @@ pub enum Error {
     /// The host holds what a step asked for and does not serve it, so its caller answers the
     /// request another way. No read treats it as absent.
     #[error("the auth host does not serve this request")]
-    HostDeclined,
+    NeedsPython,
 }
 
 impl Error {
@@ -45,7 +45,7 @@ impl Error {
         read: Result<Option<T>, Self>,
     ) -> Result<Option<T>, Self> {
         match read {
-            Err(Self::HostDeclined) => Err(Self::HostDeclined),
+            Err(Self::NeedsPython) => Err(Self::NeedsPython),
             read => Ok(read.ok().flatten()),
         }
     }
@@ -53,7 +53,7 @@ impl Error {
     /// The host could not answer, so the caller surfaces the host's own failure instead of a denial.
     pub fn is_host_failure(&self) -> bool {
         match self {
-            Self::HostFailed | Self::HostDeclined => true,
+            Self::HostFailed | Self::NeedsPython => true,
             Self::PremiumRequired(_)
             | Self::Key(_)
             | Self::Jwt(_)
@@ -68,7 +68,7 @@ impl Error {
             Self::PremiumRequired(_) | Self::EndUserBudgetExceeded(_) => true,
             Self::Key(denial) => denial.failed_authentication(),
             Self::Jwt(denial) => denial.failed_authentication(),
-            Self::BudgetExceeded(_) | Self::HostFailed | Self::HostDeclined => false,
+            Self::BudgetExceeded(_) | Self::HostFailed | Self::NeedsPython => false,
         }
     }
 
@@ -220,7 +220,7 @@ mod tests {
     #[rstest]
     #[case::key_budget(Error::BudgetExceeded(over_budget()))]
     #[case::host_failed(Error::HostFailed)]
-    #[case::host_declined(Error::HostDeclined)]
+    #[case::host_declined(Error::NeedsPython)]
     #[case::scope_claim_type(ClaimDenial::UnmappedScopeType { kind: "number" }.into())]
     #[case::rbac(RbacDenial::UnmatchedRole.into())]
     #[case::team(TeamDenial::NoTeamsInToken.into())]

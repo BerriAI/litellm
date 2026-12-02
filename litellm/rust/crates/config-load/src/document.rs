@@ -36,7 +36,7 @@ impl Document {
     pub async fn resolve(self, secrets: SecretResolver) -> Result<Config, Error> {
         let process = secrets.environment();
         let (document, _) = environ::resolve(self.0, secrets).await?;
-        typed(document, process)
+        into_config(document, process)
     }
 
     /// [`Self::resolve`] with `models` added to the model list and every model's named credential
@@ -68,7 +68,10 @@ impl Document {
                 "a model calls a host its credential's oidc/ api_key is not bound to, so the key is left out and python answers the model"
             );
         }
-        Ok((typed(merged.document, process)?, merged.missing_credentials))
+        Ok((
+            into_config(merged.document, process)?,
+            merged.missing_credentials,
+        ))
     }
 
     /// The document with the stored settings rows under it, and the stored keys the file
@@ -92,7 +95,7 @@ impl Document {
     /// `general_settings.supported_db_objects` as the document sets it, which after
     /// [`Self::overlay`] is the stored value when the file leaves it unset.
     pub fn supported_db_objects(&self) -> SupportedDbObjects {
-        SupportedDbObjects::written(
+        SupportedDbObjects::from_yaml_value(
             self.0
                 .get("general_settings")
                 .and_then(|general| general.get("supported_db_objects")),
@@ -103,7 +106,7 @@ impl Document {
 /// The resolved `document` as the typed config, with its `environment_variables` in front of
 /// `process` under it, so a key the config leaves unset is read from its variable, and `process`
 /// alone under the keys the proxy reads before it exports `environment_variables`.
-fn typed(document: Value, process: Arc<dyn Lookup + Send + Sync>) -> Result<Config, Error> {
+fn into_config(document: Value, process: Arc<dyn Lookup + Send + Sync>) -> Result<Config, Error> {
     let config = Config::from_value(document)?;
     let environment = ConfigEnvironment::new(
         environment_values(&config.environment_variables)?,

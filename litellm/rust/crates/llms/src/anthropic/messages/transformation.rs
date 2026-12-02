@@ -293,10 +293,10 @@ pub fn should_retry_anthropic_messages_on_http_error(
     if drops_rejected_strict_tools {
         return true;
     }
-    let caller_asked_for_this_error =
+    let caller_requested_this_error =
         anthropic_request_errors_on_thinking_binding_mismatch(request_body)
             && is_anthropic_thinking_binding_mismatch_error(error_text);
-    !caller_asked_for_this_error
+    !caller_requested_this_error
         && is_anthropic_invalid_thinking_block_error(error_text)
         && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
             != *request_body
@@ -579,9 +579,9 @@ fn context_management_betas(
     context_management: Option<&Recognized<ContextManagement>>,
 ) -> impl Iterator<Item = AnthropicBeta> {
     let edits = context_management
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .and_then(|context_management| context_management.edits.as_ref())
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .map(Vec::as_slice)
         .unwrap_or_default();
     let compact = edits.iter().any(is_compact_edit);
@@ -597,7 +597,7 @@ fn uses_structured_output(params: &MessagesOptionalParams) -> bool {
         || params
             .output_config
             .as_ref()
-            .and_then(Recognized::known)
+            .and_then(Recognized::as_known)
             .is_some_and(|config| {
                 config
                     .format
@@ -621,12 +621,12 @@ fn messages_carry_output_config(messages: &[Recognized<Message>]) -> bool {
 }
 
 fn uses_thinking_display_updates(params: &MessagesOptionalParams) -> bool {
-    let display = match params.thinking.as_ref().and_then(Recognized::known) {
+    let display = match params.thinking.as_ref().and_then(Recognized::as_known) {
         Some(ThinkingConfig::Enabled(thinking)) => thinking.display.as_ref(),
         Some(ThinkingConfig::Adaptive(thinking)) => thinking.display.as_ref(),
         _ => None,
     };
-    display.and_then(Recognized::known) == Some(&ThinkingDisplay::Updates)
+    display.and_then(Recognized::as_known) == Some(&ThinkingDisplay::Updates)
 }
 
 /// `AnthropicModelInfo.thinking_betas`: any thinking object carrying `block_binding`.
@@ -1632,7 +1632,7 @@ mod tests {
     struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
     impl litellm_tracing::Sink for Warnings {
-        fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
             *metadata.level() == litellm_tracing::Level::WARN
         }
 
