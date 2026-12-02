@@ -215,6 +215,14 @@ const NOT_FAMILIES: &[(&str, &str)] = &[
         "no switch ruled (register open item)",
     ),
     ("compliance", "no switch ruled (register open item)"),
+    (
+        "ui-plugins",
+        "browser plugin surface of the console: no switch ruled (register open item)",
+    ),
+    (
+        "console",
+        "public metadata the console and the model hub read: no switch ruled (register open item)",
+    ),
 ];
 
 /// The routes of the `inference` and `media` tags that are not endpoint families: the model list,
