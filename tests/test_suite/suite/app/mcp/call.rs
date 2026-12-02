@@ -1606,7 +1606,9 @@ async fn tool_calls_and_upstream_latency_are_counted_by_server_and_outcome() {
                 (name.clone(), "refused".to_owned())
             ]
         );
-        assert_eq!(rig.metrics.latencies.lock().unwrap().len(), 2);
+        // `litellm_mcp_upstream_latency_seconds` (design 8.10 metrics list) measures the time with the
+        // upstream: the call the pre hook refused never reached it and records no sample.
+        assert_eq!(rig.metrics.latencies.lock().unwrap().len(), 1);
         rig.close().await;
     })
     .await;
@@ -1937,6 +1939,9 @@ async fn resource_budget_by_mcp_server() {
             .set_team(&server_budget(server, "0.30"), None)
             .await;
         rig.stack.publish().await;
+        // The limit policy rides on the principal: the one resolved before the budget existed does
+        // not carry it.
+        rig.principal.principal = rig.stack.principal().await;
         // The first call fits the server's hard budget, the second would pass it.
         let first = rig.call(json!({"text": "a"})).await.unwrap();
         assert!(!first.is_error);
