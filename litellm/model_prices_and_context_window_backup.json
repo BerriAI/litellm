@@ -49853,6 +49853,7 @@
         "supports_function_calling": true
     },
     "perplexity/perplexity/deepseek-v4-pro-0813": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -76902,6 +76903,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5-nano": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -76911,6 +76913,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-5.3-codex": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -76964,6 +76967,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/google/gemini-4-argon": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -76973,6 +76977,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/google/gemini-4-hydrogen": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -76982,6 +76987,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/google/gemini-4-carbon": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -77120,6 +77126,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/perplexity/nemotron-3.5-super-120b-a12b": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82541,6 +82548,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/anthropic/claude-fable-5-2": {
+        "supports_web_search": true,
         "cache_creation_input_token_cost": 1e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
@@ -82551,6 +82559,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/anthropic/claude-fable-5-1": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82560,6 +82569,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/anthropic/claude-opus-5-5": {
+        "supports_web_search": true,
         "cache_creation_input_token_cost": 5e-06,
         "litellm_provider": "perplexity",
         "mode": "responses",
@@ -82570,6 +82580,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6.1-terra": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82584,6 +82595,7 @@
         "source": "https://docs.perplexity.ai/docs/orchestrator/models"
     },
     "perplexity/openai/gpt-6.2-astra": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82598,6 +82610,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6.2-sol": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82612,6 +82625,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6.1-sol": {
+        "supports_web_search": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "litellm_provider": "perplexity",
@@ -82626,6 +82640,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6-sol": {
+        "supports_web_search": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "litellm_provider": "perplexity",
@@ -82640,6 +82655,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6-astra": {
+        "supports_web_search": true,
         "cache_creation_input_token_cost_above_272k_tokens": 2.5e-05,
         "litellm_provider": "perplexity",
         "mode": "responses",
@@ -82654,6 +82670,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6-luna": {
+        "supports_web_search": true,
         "cache_creation_input_token_cost": 1.25e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
         "litellm_provider": "perplexity",
@@ -82668,6 +82685,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/google/gemini-3.8-flash": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
@@ -82678,6 +82696,8 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/google/gemini-4-neon": {
+        "supports_function_calling": true,
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "input_cost_per_token": 3e-06,
@@ -82689,6 +82709,7 @@
         ]
     },
     "perplexity/xai/grok-4.7": {
+        "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
         "supports_function_calling": true,
