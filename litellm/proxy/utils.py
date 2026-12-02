@@ -92,6 +92,7 @@ from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsPayload,
 )
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.fips import fips_mode_active
@@ -1950,7 +1951,7 @@ def _deployment_attribution_for_model_group(model_group: object, team_id: str | 
     ``custom_llm_provider`` when every deployment in the group resolves to the same
     provider, plus ``model_info`` and ``deployment`` when the group has exactly one.
     ``team_id`` picks the key's team deployments over a global group of the same public name."""
-    if not isinstance(model_group, str):
+    if not isinstance(model_group, str) or model_name_holds_a_newline(model_group):
         return _EMPTY_LIFT
 
     from litellm.proxy.proxy_server import llm_router

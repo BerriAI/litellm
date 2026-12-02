@@ -223,6 +223,7 @@ from litellm.router_rust.surface.registry import (
     default_deployment_call_error,
     default_deployment_copy,
     default_deployment_copy_error,
+    escaped_lone_surrogate_name,
     hosted_registry_view,
     index_document,
     served_default_deployment,
@@ -2839,6 +2840,7 @@ class RustCore(
         name: Final = (
             model if isinstance(model, str) else self._no_model_name() if model is None else self.routed_name(model)
         )
+        _refuse_a_name_holding_a_lone_surrogate(name)
         field: Final = plan.prepare_field or "metadata"
         if request.get(field) is not None and not isinstance(request.get(field), Mapping):
             raise TypeError(f"{field} must be a mapping")
@@ -4302,6 +4304,19 @@ class _NotSynchronous(TypeError):
 _MEMBER_READ_PICKS: Final = frozenset({"healthy", "pass_through", "sync_pick"})
 
 
+def _refuse_a_name_holding_a_lone_surrogate(name: object) -> None:
+    shown: Final = escaped_lone_surrogate_name(name)
+    if shown is None:
+        return
+    import litellm.exceptions as litellm_exceptions
+
+    raise litellm_exceptions.BadRequestError(
+        message=f"You passed in model={shown}. {RouterErrors.no_healthy_deployments.value}",
+        model=shown,
+        llm_provider="",
+    )
+
+
 class _Selection:
     """One ``select``: the Rust selection call, its select and cache steps answered on the host."""
 
@@ -4326,6 +4341,7 @@ class _Selection:
         self._model: Final = (
             model if isinstance(model, str) else core.routed_name(model, read_as_member=kind in _MEMBER_READ_PICKS)
         )
+        _refuse_a_name_holding_a_lone_surrogate(self._model)
         self._request: Final = request
         self._kind: Final = kind
         self._messages: Final = messages

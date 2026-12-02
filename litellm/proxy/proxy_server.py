@@ -499,6 +499,7 @@ from litellm.proxy.auth.auth_utils import (
     is_request_body_safe,
     log_model_access_denial,
     log_once_if_budget_reservation_disabled,
+    model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
@@ -16561,7 +16562,7 @@ async def _with_content_errors(
 
 
 def _routable_count_deployments(served: str, select_request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    if llm_router is None:
+    if llm_router is None or model_name_holds_a_newline(served):
         return ()
     return tuple(llm_router.registry().deployments(served, source="routable", request=select_request))
 

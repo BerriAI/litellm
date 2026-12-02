@@ -27,7 +27,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
-from litellm.proxy.auth.auth_utils import request_fallback_model_names
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
     carries_explicit_credentials,
@@ -497,13 +497,12 @@ def _validated_deployment_litellm_params(deployment: Mapping[str, object]) -> di
 
 
 def raise_if_a_model_name_holds_a_newline(route_type: str, data: Mapping[str, object]) -> None:
-    requested: Final = (data.get("model"), *request_fallback_model_names(data))
-    newline_name: Final = next((name for name in requested if isinstance(name, str) and "\n" in name), None)
-    if newline_name is None:
+    model: Final = data.get("model")
+    if not model_name_holds_a_newline(model):
         return
     raise ProxyModelNotFoundError(
         route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
-        model_name=newline_name,
+        model_name=str(model),
         retryable_with_model_read_through=False,
     )
 

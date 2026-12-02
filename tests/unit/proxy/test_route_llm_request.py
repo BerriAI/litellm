@@ -2027,14 +2027,7 @@ async def test_route_request_streams_comma_separated_models_with_fastest_respons
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "requested",
-    [
-        pytest.param({"model": "openai/gpt-5.4-mini\nfoo"}, id="model"),
-        pytest.param({"model": "openai/gpt-5.4-mini", "fallbacks": ["openai/gpt-5.4-mini\nfoo"]}, id="fallback"),
-    ],
-)
-async def test_route_request_refuses_a_model_name_holding_a_newline(requested: dict[str, object]) -> None:
+async def test_route_request_refuses_a_model_name_holding_a_newline() -> None:
     llm_router: Final = litellm.Router(
         model_list=[
             {
@@ -2046,12 +2039,17 @@ async def test_route_request_refuses_a_model_name_holding_a_newline(requested: d
     messages: Final = [{"role": "user", "content": "hi"}]
 
     with pytest.raises(ProxyModelNotFoundError) as exc_info:
-        await route_request({**requested, "messages": messages}, llm_router, None, "acompletion")
+        await route_request({"model": "openai/gpt-5.4-mini\nfoo", "messages": messages}, llm_router, None, "acompletion")
 
     assert exc_info.value.status_code == 400
     assert "model=openai/gpt-5.4-mini\nfoo" in exc_info.value.detail["error"]
     served: Final = await (
-        await route_request({"model": "openai/gpt-5.4-mini", "messages": messages}, llm_router, None, "acompletion")
+        await route_request(
+            {"model": "openai/gpt-5.4-mini", "fallbacks": ["openai/gpt-5.4-mini\nfoo"], "messages": messages},
+            llm_router,
+            None,
+            "acompletion",
+        )
     )
     assert served.choices[0].message.content == "served"
 

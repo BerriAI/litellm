@@ -406,3 +406,26 @@ def test_wildcard_deployments_substitute_asterisks_once_and_stop_at_newline(
     assert available["litellm_params"]["model"] == expected_upstream
     assert [row["litellm_params"]["model"] for row in wildcard_matches] == [expected_upstream]
     assert [row["litellm_params"]["model"] for row in routable] == [expected_upstream]
+
+
+@pytest.mark.asyncio
+async def test_a_wildcard_request_naming_a_lone_surrogate_gets_the_unknown_model_error() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "test-key", "mock_response": "served"},
+            }
+        ]
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    with pytest.raises(litellm.BadRequestError, match=r"model=openai/\\ud800\. There are no healthy deployments"):
+        router.get_available_deployment("openai/\ud800")
+    with pytest.raises(litellm.BadRequestError, match=r"model=openai/\\ud800\. There are no healthy deployments"):
+        await router.acompletion(model="openai/\ud800", messages=messages)
+    with pytest.raises(litellm.BadRequestError, match=r"model=openai/\\ud800\. There are no healthy deployments"):
+        await router.aembedding(model="openai/\ud800", input=["hi"])
+    assert router.get_model_list(model_name="openai/\ud800") == []
+    served: Final = await router.acompletion(model="openai/gpt-4o", messages=messages)
+    assert served.choices[0].message.content == "served"
