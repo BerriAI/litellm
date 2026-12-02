@@ -207,6 +207,13 @@ def test_built_in_gateway_settings_are_all_still_read_by_the_rust_gateway() -> N
     assert _GATEWAY_GENERAL_SETTINGS - _rust_general_settings() == frozenset()
 
 
+def test_typo_of_a_gateway_only_general_setting_suggests_that_setting(tmp_path: Path) -> None:
+    assert _lint(tmp_path, "general_settings:\n  database_statment_timeout: 5\n") == [
+        'config.yaml:2: warning: general_settings.database_statment_timeout: unknown key, '
+        'did you mean "database_statement_timeout"?'
+    ]
+
+
 def test_fallback_targets_that_are_not_a_list_are_an_error(tmp_path: Path) -> None:
     assert _lint(tmp_path, VALID.replace('["backup"]', "backup")) == [
         'config.yaml:15: error: litellm_settings.fallbacks[0]: fallbacks for "chat" must be a list of model groups, '

@@ -221,8 +221,10 @@ def _known_top_level_keys() -> frozenset[str]:
 def _known_general_settings() -> frozenset[str]:
     from litellm.proxy._types import ConfigGeneralSettings
 
-    return frozenset(ConfigGeneralSettings.model_fields) | _source_keys(
-        r'general_settings(?:\.get\(|\[)\s*"(\w+)"', "proxy/**/*.py", "router.py"
+    return (
+        frozenset(ConfigGeneralSettings.model_fields)
+        | _source_keys(r'general_settings(?:\.get\(|\[)\s*"(\w+)"', "proxy/**/*.py", "router.py")
+        | _GATEWAY_GENERAL_SETTINGS
     )
 
 
@@ -232,11 +234,7 @@ def _quoted_names(*relative_globs: str) -> frozenset[str]:
 
 
 def _is_general_setting(key: str) -> bool:
-    return (
-        key in _known_general_settings()
-        or key in _quoted_names("proxy/**/*.py", "router.py")
-        or key in _GATEWAY_GENERAL_SETTINGS
-    )
+    return key in _known_general_settings() or key in _quoted_names("proxy/**/*.py", "router.py")
 
 
 @cache
