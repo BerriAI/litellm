@@ -73,6 +73,7 @@ use litellm_app::mcp::settings::SettingsService;
 use litellm_app::mcp::stdio_inputs::ServerStdioInputs;
 use litellm_app::mcp::stdio_specs::StdioSpecService;
 use litellm_app::oauth::authorize::SnapshotResources;
+use litellm_app::oauth::grants::GatewayAdmission;
 use litellm_app::secrets::{CredentialService, OrgSealer};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::ids::{InstanceId, UserId};
@@ -111,6 +112,7 @@ use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
 use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::mcp_stdio_specs::PgStdioSpecRepo;
 use litellm_infra_postgres::mcp_user_directory::{PgCredentialUsers, PgUpstreamOAuthClients};
+use litellm_infra_postgres::oauth::PgGrants;
 use litellm_infra_postgres::org_dek::PgOrgDeks;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::sandbox_view::SandboxInstancesView;
@@ -745,7 +747,7 @@ pub(crate) async fn gateway(
     );
     let flows_gateway = Arc::new(
         match gateway_admission(cfg, pools, resolver, identity).await? {
-            Some(admission) => flows_gateway.with_admission(admission),
+            Some(admission) => flows_gateway.with_admission(admission as Arc<dyn McpAdmission>),
             None => flows_gateway,
         },
     );
@@ -1574,7 +1576,7 @@ async fn gateway_admission(
     pools: &PgPools,
     resolver: &Arc<Resolver>,
     identity: &Identity,
-) -> Result<Option<Arc<dyn McpAdmission>>, StartupError> {
+) -> Result<Option<Arc<GatewayAdmission<PgGrants>>>, StartupError> {
     let Some(public) = cfg.server.public_base_url().cloned() else {
         return Ok(None);
     };
@@ -1591,18 +1593,35 @@ async fn gateway_admission(
         Arc::clone(&clock),
         Arc::clone(&oauth_cfg),
     ));
-    Ok(Some(Arc::new(
-        litellm_app::oauth::grants::GatewayAdmission::new(
-            litellm_infra_postgres::oauth::PgGrants::new(pools),
-            Arc::new(litellm_infra_identity::GatewayTokenVerifier::new(
-                keys,
-                oauth_cfg.issuer(),
-            )),
-            envelopes,
-            clock,
-            oauth_cfg,
-        ),
-    )))
+    Ok(Some(Arc::new(GatewayAdmission::new(
+        PgGrants::new(pools),
+        Arc::new(litellm_infra_identity::GatewayTokenVerifier::new(
+            keys,
+            oauth_cfg.issuer(),
+        )),
+        envelopes,
+        clock,
+        oauth_cfg,
+    ))))
+}
+
+/// Admits the gateway's own access tokens at the management API (design §8.21.8): the CLI login
+/// grants carry `admin:read` and `admin:write`. Runs on every role, because the management API is
+/// served by the admin role, and attaches the same admission the MCP routes use to the one
+/// authenticator. Without an authorization server (no external base or no signing keys) nothing
+/// is attached and such a token is not recognized.
+pub(crate) async fn attach_admin_tokens(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    resolver: &Arc<Resolver>,
+    identity: &Identity,
+) -> Result<(), StartupError> {
+    if let Some(admission) = gateway_admission(cfg, pools, resolver, identity).await?
+        && !identity.api.attach_admin_tokens(admission)
+    {
+        tracing::error!("admin_tokens_attached_twice");
+    }
+    Ok(())
 }
 
 /// What the exchange grants are assembled from.

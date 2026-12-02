@@ -77,6 +77,9 @@ pub(super) struct AdminRig {
     pub(super) app: Router,
     pub(super) delivery: Recording,
     pub(super) plugins: super::admin_ui_plugins::Handles,
+    /// The gateway authorization server's grants and keys; its admission is attached to the
+    /// authenticator, so a token it issues is admitted at `/admin/v1`.
+    pub(super) oauth: crate::app::oauth::support::Rig,
 }
 
 struct NoWebhookSecrets;
@@ -278,6 +281,8 @@ impl AdminRig {
         ));
         let (invitations, delivery) = build_onboarding(&base);
         let api = Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator)));
+        let oauth = crate::app::oauth::support::rig();
+        assert!(api.attach_admin_tokens(Arc::new(crate::app::oauth::admission::admission(&oauth))));
         let admin_auth = AdminAuth::new(
             Arc::clone(&api),
             Arc::clone(&base.sessions),
@@ -681,6 +686,7 @@ impl AdminRig {
             app,
             delivery,
             plugins,
+            oauth,
         }
     }
 

@@ -76,12 +76,14 @@ pub struct NewKey {
     pub origin: KeyOrigin,
 }
 
-/// How a key came to exist: through the management API (`Manual`) or minted for the console's
-/// playground and assistant (`Playground`: short-lived, one live key per user and team).
+/// How a key came to exist: through the management API (`Manual`), minted for the console's
+/// playground and assistant (`Playground`: short-lived, one live key per user and team) or issued
+/// to a user by the CLI login flow (`CliLogin`: one live key per user and integration name).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyOrigin {
     Manual,
     Playground,
+    CliLogin,
 }
 
 impl KeyOrigin {
@@ -89,8 +91,18 @@ impl KeyOrigin {
         match self {
             KeyOrigin::Manual => "manual",
             KeyOrigin::Playground => "playground",
+            KeyOrigin::CliLogin => "cli_login",
         }
     }
+}
+
+/// Which keys of the same owner, origin and name a new session-issued key replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceScope {
+    /// Only those of the same team (the playground: one key per user and team).
+    SameTeam,
+    /// Those of every team (the CLI login: one key per user and integration name).
+    AnyTeam,
 }
 
 /// What a key is for: `SandboxSession` keys are issued with a harness session and are never
@@ -272,15 +284,16 @@ pub trait KeyRepo: Send + Sync {
         idem: &IdempotencyKey,
     ) -> impl Future<Output = Result<(), KeyError>> + Send;
 
-    /// Issues the playground key `k` (origin `Playground`) after revoking every other live
-    /// playground key of the same owner and team, in one transaction serialized per owner and
-    /// team. `next_write` supplies the audit and event ids of each revocation. Returns the keys
-    /// it revoked.
-    fn replace_playground(
+    /// Issues the user-owned key `k` (origin `Playground` or `CliLogin`) after revoking every
+    /// other live key of the same owner, origin and name (`scope` says whether the team must match
+    /// too), in one transaction serialized per owner and name. `next_write` supplies the audit and
+    /// event ids of each revocation. Returns the keys it revoked.
+    fn replace_session_key(
         &self,
         w: &KeyWrite,
         k: &NewKey,
         s: &IssuedSecret,
+        scope: ReplaceScope,
         next_write: &(dyn Fn() -> KeyWrite + Send + Sync),
     ) -> impl Future<Output = Result<Vec<ApiKeyId>, KeyError>> + Send;
 

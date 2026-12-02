@@ -20,7 +20,7 @@ use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::keys::{
     DueKey, IssuedSecret, KeyError, KeyNetworkUse, KeyOwner, KeyRepo, KeyWrite, NewKey,
-    ServiceAccountInfo, StoredKey, TeamTags,
+    ReplaceScope, ServiceAccountInfo, StoredKey, TeamTags,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -688,23 +688,29 @@ impl KeyRepo for PgKeyRepo {
         commit(tx).await
     }
 
-    async fn replace_playground(
+    async fn replace_session_key(
         &self,
         w: &KeyWrite,
         k: &NewKey,
         s: &IssuedSecret,
+        scope: ReplaceScope,
         next_write: &(dyn Fn() -> KeyWrite + Send + Sync),
     ) -> Result<Vec<ApiKeyId>, KeyError> {
         let KeyOwner::User(owner) = k.owner else {
             return Err(KeyError::Validation(
-                "a playground key belongs to a user".to_owned(),
+                "a session-issued key belongs to a user".to_owned(),
             ));
         };
         let mut tx = begin(&self.pool).await?;
-        // One issue per owner and team at a time: the second waits and then revokes the first's key.
+        // One issue per owner and name (and team, for `SameTeam`) at a time: the second waits and
+        // then revokes the first's key.
+        let lock = match scope {
+            ReplaceScope::SameTeam => format!("{}:{owner}:{}:{}", k.origin.name(), k.name, k.team),
+            ReplaceScope::AnyTeam => format!("{}:{owner}:{}", k.origin.name(), k.name),
+        };
         sqlx::query!(
             r#"SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0)) AS "locked""#,
-            format!("playground:{owner}:{}", k.team)
+            lock
         )
         .execute(&mut *tx)
         .await
@@ -713,13 +719,16 @@ impl KeyRepo for PgKeyRepo {
         insert_key(&mut tx, w, k, s).await?;
         let others = sqlx::query_scalar!(
             "SELECT id FROM api_keys
-              WHERE owner_user_id = $1 AND team_id = $2 AND origin = 'playground'
+              WHERE owner_user_id = $1 AND ($6 OR team_id = $2) AND origin = $4 AND name = $5
                 AND deleted_at IS NULL AND id <> $3
                 AND state IN ('active', 'rotating', 'blocked', 'pending_claim')
               ORDER BY id",
             to_uuid(owner.ulid()),
             to_uuid(k.team.ulid()),
-            to_uuid(k.id.ulid())
+            to_uuid(k.id.ulid()),
+            k.origin.name(),
+            k.name,
+            matches!(scope, ReplaceScope::AnyTeam)
         )
         .fetch_all(&mut *tx)
         .await

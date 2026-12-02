@@ -1120,6 +1120,7 @@ CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialize
 | `d_s1` | `agent_session` 作用域预算剩余 0.01、上界 0.05 → `BudgetExceeded { scope: agent_session }`（错误码 `session_budget_exceeded` 的 domain 映射；agent session 的来源在 P9，本用例以 `LimitScope::owner(AgentSession, "<session>")` 直接构造预算作用域） |
 | `d_i1` | 两组织相同 session_id、max_iterations 3 → 计数按组织隔离（`iter:{org:session}`），各自第 4 次被拒 |
 | `d_ptu1` | team `ptu_share = 0.25`、group 中 PTU deployment（`ptu_count` 非空）的 `tpm` 之和 = 1000 → 估算 300 tokens 的请求被 Task 5 的 `ptu_share_check` 拒绝为 `request_exceeds_ptu_share`（400），250 通过 |
+| E-P1H-1 | P1 交接闭环（M-8 后台任务监督） | P1 计划"P2 交接"最后一条已由分支 `feature/server-cli` 落地，细节与不重启理由见 P1 计划 E29。就绪新增 `tasks` 检查（任务结束时出现，值 `task_ended`），状态 `not_ready`。验收：`server::task_supervision::a_loop_that_ends_early_is_named_and_readiness_goes_off`（六个循环逐个）、`healthy_loops_keep_readiness_and_log_no_ended_task`、`unknown_fault_task_name_is_a_configuration_error`。待合并后一次编译验证 | `crates/server/src/{startup,config}.rs`、`crates/app/src/ops/readiness.rs` |
 
 不在 P2 覆盖、在附录中标注归属阶段的行：`d_p4`（未授权的 `priority_reservation` 按 §8.17.4 表 C `skip_with_alert`，需要授权机制 → P6）、`d_bt1`/`d_bt2`（batch 文件解析与 `enqueued_tokens` 释放 → P4；P2 交付 `enqueued_tokens` 作用域的 `ScopeKind` 与 tpd 计数原语，P4 接入）。A.3.3 表中 `batch_redis_get`、`model_budget_shared_windows` 记"不适用（附理由）"（Task 24）；`model_max_budget_limiter` 的 `budget_fallbacks`（预算类错误触发 fallback）在 P3 随 fallback 链实现，P2 交付其前提（402 `BudgetExceeded` 携带作用域）。
 
