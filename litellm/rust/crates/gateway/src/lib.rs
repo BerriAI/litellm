@@ -25,6 +25,7 @@ pub use admit::{Admit, Reason, Refused};
 pub use callbacks::{
     Callbacks, Registered, Unregistrable,
     budget_check::BudgetCheck,
+    budget_reservation::BudgetReservations,
     flushing::FlushSupervisor,
     model_capacity::{self, ModelCapacity},
     parallel_request_limiter::{self, KeyLimiter},
@@ -167,7 +168,16 @@ pub(crate) async fn inference_over(
         }));
         ModelCapacity::new(read, counters, active, router.clone())
     });
-    let budget_check = spend_log.map(|spend_log| spend_log.budget_check(free));
+    let prices = Arc::new(host::HoldPrices::read(&catalog, &router.registry()).await);
+    let budget_check = spend_log.map(|spend_log| spend_log.budget_check(free.clone()));
+    let reserves = !config.general_settings.disable_budget_reservation;
+    let budget_reservations = spend_log.filter(|_| reserves).map(|spend_log| {
+        spend_log.budget_reservations(
+            free,
+            prices,
+            boot::request_timeout(&config.litellm_settings),
+        )
+    });
     let s3_log = callbacks::s3_log::build(config, resources, variables, flushes).await?;
     let configured = in_config_order(
         config,
@@ -193,6 +203,11 @@ pub(crate) async fn inference_over(
         budget_check
             .iter()
             .map(BudgetCheck::to_registered)
+            .chain(
+                budget_reservations
+                    .iter()
+                    .map(BudgetReservations::to_registered),
+            )
             .chain(configured)
             .chain([key_limiter.to_registered()])
             .chain(spend_log.map(SpendLog::to_registered))

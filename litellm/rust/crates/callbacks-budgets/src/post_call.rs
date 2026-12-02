@@ -55,6 +55,18 @@ pub async fn release(
     reservation: &mut BudgetReservation,
     window_resets: &[Option<String>],
 ) -> Result<(), EngineError> {
+    reconcile(budgets, host, reservation, window_resets, 0.0).await
+}
+
+/// `reconcile_budget_reservation`: settle every held entry at `actual` and finalize. A finalized
+/// reservation is left alone.
+pub async fn reconcile(
+    budgets: &Budgets,
+    host: &Host,
+    reservation: &mut BudgetReservation,
+    window_resets: &[Option<String>],
+    actual: f64,
+) -> Result<(), EngineError> {
     if reservation.finalized == Some(true) {
         return Ok(());
     }
@@ -67,7 +79,7 @@ pub async fn release(
             reservation,
             window_resets,
             observed: &observed,
-            actual: 0.0,
+            actual,
             apply_consistent: true,
         },
         &Moment::now(),

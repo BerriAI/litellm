@@ -1,9 +1,14 @@
 //! What the gateway knows of one call so far, as typed entries. How a callback reads and writes
 //! them by contract field is the callbacks' own view (`gateway/src/callbacks/fields.rs`).
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
+use litellm_callbacks::BudgetReservation;
 use litellm_gateway_auth_core::record::Label;
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 
 use super::{AttemptRecord, CallFailure, RequestFacts, ServedDeployment, ServedMessage};
@@ -118,6 +123,32 @@ pub struct Charged {
     pub team_max_budget: Option<f64>,
 }
 
+/// The budget reservation admission held for a call, shared with the callback that took it, so
+/// that callback can release what no hook settled once the call is dropped. Each hook reads and
+/// writes the reservation as the spend log last left it.
+#[derive(Clone, Debug, Default)]
+pub struct HeldReservation(Arc<Mutex<BudgetReservation>>);
+
+impl HeldReservation {
+    pub fn new(reservation: BudgetReservation) -> Self {
+        Self(Arc::new(Mutex::new(reservation)))
+    }
+
+    pub fn get(&self) -> BudgetReservation {
+        self.0.lock().clone()
+    }
+
+    pub fn set(&self, reservation: BudgetReservation) {
+        *self.0.lock() = reservation;
+    }
+
+    /// `bind_budget_reservation_to_callbacks`: the call went to its provider, so its success or
+    /// failure handler settles the reservation.
+    pub fn bind(&self) {
+        self.0.lock().callback_bound = Some(true);
+    }
+}
+
 /// One call as it stands.
 pub struct CallState {
     /// The route the call came in on, which the route names once it runs.
@@ -172,6 +203,8 @@ pub struct CallState {
     pub logged_request: super::LoggedRequest,
     /// The answer that served a `/v1/messages` call, for its logging payload's `response`.
     pub served_message: Option<ServedMessage>,
+    /// The budget reservation the pre-call hook held for the call.
+    pub budget_reservation: Option<HeldReservation>,
 }
 
 /// `at` in seconds since the Unix epoch.
@@ -215,6 +248,7 @@ impl CallState {
             request_facts: RequestFacts::default(),
             logged_request: super::LoggedRequest::default(),
             served_message: None,
+            budget_reservation: None,
         }
     }
 
