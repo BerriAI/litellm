@@ -2071,10 +2071,9 @@ class TestToolMessageImageHoisting:
         assert result[3]["content"] == self.HOISTED_USER_CONTENT
 
 
-class TestToolReferenceStripping:
-    """transform_request drops tool_reference parts from tool messages: OpenAI's
-    chat API rejects them, and the reference names an already-declared tool
-    rather than carrying content (#37462 round trip)."""
+class TestToolReferenceAsText:
+    """transform_request rewrites tool_reference parts in tool messages as text, since OpenAI's
+    chat API rejects them (#37462) and the model still needs to read which tools loaded (#36540)."""
 
     def setup_method(self):
         self.config = OpenAIGPTConfig()
@@ -2096,7 +2095,7 @@ class TestToolReferenceStripping:
             },
         ]
 
-    def test_transform_request_keeps_text_and_drops_reference(self):
+    def test_transform_request_keeps_text_and_names_the_loaded_tool(self):
         request = self.config.transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(extra_parts=({"type": "text", "text": "loaded"},)),
@@ -2106,10 +2105,13 @@ class TestToolReferenceStripping:
         )
 
         tool_message = request["messages"][2]
-        assert tool_message["content"] == [{"type": "text", "text": "loaded"}]
+        assert tool_message["content"] == [
+            {"type": "text", "text": "loaded"},
+            {"type": "text", "text": "Loaded tool WebFetch."},
+        ]
         assert tool_message["tool_call_id"] == "call_1"
 
-    def test_transform_request_reference_only_keeps_tool_message_with_empty_text(self):
+    def test_transform_request_reference_only_result_names_the_loaded_tool(self):
         request = self.config.transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(),
@@ -2119,10 +2121,10 @@ class TestToolReferenceStripping:
         )
 
         assert [m.get("role") for m in request["messages"]] == ["user", "assistant", "tool"]
-        assert request["messages"][2]["content"] == ""
+        assert request["messages"][2]["content"] == [{"type": "text", "text": "Loaded tool WebFetch."}]
 
     @pytest.mark.asyncio
-    async def test_async_transform_request_drops_reference(self):
+    async def test_async_transform_request_names_the_loaded_tool(self):
         request = await self.config.async_transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(),
@@ -2131,7 +2133,7 @@ class TestToolReferenceStripping:
             headers={},
         )
 
-        assert request["messages"][2]["content"] == ""
+        assert request["messages"][2]["content"] == [{"type": "text", "text": "Loaded tool WebFetch."}]
 
 
 class TestSystemMessagesFirst:

@@ -88,6 +88,7 @@ from .common_utils import (
     native_redacted_thinking_data,
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
+    tool_reference_text,
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
@@ -1921,6 +1922,8 @@ def convert_to_gemini_tool_call_result(
                 content_type = content.get("type", "")
                 if content_type == "text":
                     content_str += content.get("text", "")
+                elif (reference_text := tool_reference_text(content)) is not None:
+                    content_str += reference_text
                 elif (
                     media_part := _gemini_tool_media_part(
                         content,

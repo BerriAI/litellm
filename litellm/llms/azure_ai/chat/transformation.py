@@ -24,9 +24,9 @@ from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     content_parts,
     convert_content_list_to_str,
-    drop_tool_reference_parts_from_tool_messages,
     filter_value_from_dict,
     is_pdf_file_part,
+    tool_reference_parts_as_text_in_tool_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_for_wire,
@@ -635,7 +635,7 @@ class AzureAIStudioConfig(OpenAIConfig):
             if reads_breakpoints is None
             else reads_breakpoints
         )
-        copied_messages: Final = copy.deepcopy(drop_tool_reference_parts_from_tool_messages(messages))
+        copied_messages: Final = copy.deepcopy(tool_reference_parts_as_text_in_tool_messages(messages))
         stripped_messages: Final = (
             [_with_breakpoints_for_foundry(message, drop_params) for message in copied_messages]
             if deployment_reads_breakpoints

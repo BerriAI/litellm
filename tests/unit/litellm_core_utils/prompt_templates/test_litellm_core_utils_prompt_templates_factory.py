@@ -7252,14 +7252,15 @@ def test_convert_to_anthropic_tool_result_keeps_tool_reference_blocks():
 
 
 def test_convert_gemini_tool_call_result_answers_tool_reference_only_result():
-    """Every Gemini function call needs a function response, even when the tool result carries no text.
-    Fixes: https://github.com/BerriAI/litellm/issues/37462
+    """Every Gemini function call needs a function response, and a tool_reference names the tool it
+    loaded so the model can read it, while a nameless reference adds no text.
+    Fixes: https://github.com/BerriAI/litellm/issues/37462 and https://github.com/BerriAI/litellm/issues/36540
     """
     result = convert_to_gemini_tool_call_result(
         message=ChatCompletionToolMessage(
             role="tool",
             tool_call_id="toolu_01",
-            content=[{"type": "tool_reference", "tool_name": "WebFetch"}],
+            content=[{"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "tool_reference", "tool_name": ""}],
         ),
         last_message_with_tool_calls={
             "role": "assistant",
@@ -7273,7 +7274,7 @@ def test_convert_gemini_tool_call_result_answers_tool_reference_only_result():
         },
     )
 
-    assert result == {"function_response": {"name": "ToolSearch", "response": {"content": ""}}}
+    assert result == {"function_response": {"name": "ToolSearch", "response": {"content": "Loaded tool WebFetch."}}}
 
 
 def test_convert_to_anthropic_tool_invoke_degrades_unpaired_server_tool_use():
