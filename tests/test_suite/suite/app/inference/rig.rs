@@ -1632,6 +1632,10 @@ pub(crate) struct StubChat {
     pub(in crate::app) no_prefill: AtomicBool,
     /// What each input token adds to the cost bound the stub reports (zero: a fixed bound).
     pub(in crate::app) bound_per_input_token: Mutex<rust_decimal::Decimal>,
+    /// The assistant messages the next complete calls answer with, one per call (a message that
+    /// carries `tool_calls` makes the call a tool-calling turn); a call with none left answers
+    /// with the plain text `original`.
+    pub(in crate::app) answers: Mutex<VecDeque<Value>>,
 }
 
 /// One step of a scripted upstream stream.
@@ -1716,6 +1720,7 @@ impl Default for StubChat {
             stream_options: AtomicBool::new(true),
             no_prefill: AtomicBool::new(false),
             bound_per_input_token: Mutex::new(rust_decimal::Decimal::ZERO),
+            answers: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -1923,10 +1928,21 @@ impl litellm_ports::provider::ChatProvider for StubChat {
         if call.request.stream == Some(true) {
             return Box::pin(std::future::ready(Ok(self.stream())));
         }
+        let message = self
+            .answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_else(|| json!({"role": "assistant", "content": "original"}));
+        let finish_reason = if message.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
         let response = serde_json::from_value(json!({
             "id": "stub-1", "object": "chat.completion", "created": 1, "model": call.request.model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "original"},
-                         "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": finish_reason}],
         }));
         let mut usage = self
             .reported
