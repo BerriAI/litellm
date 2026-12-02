@@ -7,6 +7,7 @@
 
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy, RateLimits};
 use litellm_domain::money::Money;
+use litellm_test_suite::fake_anthropic::{FakeAnthropic, documented_stream};
 use litellm_test_suite::fake_ollama::{Behavior, FakeOllama, Step};
 use litellm_test_suite::faults::{Fault, FaultProxy};
 use litellm_test_suite::sdk;
@@ -20,8 +21,7 @@ use url::Url;
 use crate::e2e::ollama::{
     Gateway as StreamGateway, Group, frame, last, quick_stream, reason_of, usage_of,
 };
-use crate::e2e::recorded;
-use crate::server::p3_wiring::{Gateway, Reply, post_request, send, test_key};
+use crate::server::p3_wiring::{Gateway, Reply, UPSTREAM_KEY, post_request, send, test_key};
 
 const NO_UPSTREAM: &str = "http://127.0.0.1:9/v1";
 const MODEL: &str = "chat-main";
@@ -649,19 +649,102 @@ async fn cancel_mid_stream_settles_partial() {
     assert_eq!(reason_of(&ops[0]), Some("client_cancelled"));
 }
 
-fn anthropic_stream_case(test: &str) {
-    let test = format!("sdk::{test}");
-    if recorded::cells_recorded(&test, &["anthropic/msg/stream"]) {
-        recorded::driver_pending(&test);
+fn anthropic_seed(upstream: &str) -> String {
+    format!(
+        r#"
+[[credentials]]
+name = "anthropic-main"
+kind = "api_key"
+payload = {{ api_key = "{UPSTREAM_KEY}" }}
+
+[[model_groups]]
+name = "{MODEL}"
+
+[[deployments]]
+model_group = "{MODEL}"
+provider = "anthropic"
+endpoint = {{ kind = "url", base_url = "{upstream}" }}
+upstream_model = "claude-sonnet-4-20250514"
+credential = "anthropic-main"
+"#
+    )
+}
+
+async fn anthropic_gateway(case: &str, upstream: &str) -> Gateway {
+    Gateway::open_seeded(case, &anthropic_seed(upstream), None, |_| {}).await
+}
+
+fn anthropic_report(test: &str, gateway: &Gateway) -> Option<Value> {
+    if !sdk::ensure_installed(test).unwrap() {
+        return None;
     }
+    let base = Url::parse(&format!("http://127.0.0.1:{}", gateway.port())).unwrap();
+    let args = json!({"model": MODEL});
+    Some(
+        sdk::run_case(
+            "stream_anthropic",
+            &base,
+            &SecretValue::new(gateway.key().to_owned()),
+            &args,
+        )
+        .unwrap(),
+    )
 }
 
-#[test]
-fn stream_anthropic_parses_events() {
-    anthropic_stream_case("stream_anthropic_parses_events");
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn stream_anthropic_parses_events() {
+    let upstream = FakeAnthropic::start(documented_stream(11, 3))
+        .await
+        .unwrap();
+    let gateway = anthropic_gateway("sdk_stream_anthropic", &upstream.base_url()).await;
+    let Some(report) = anthropic_report("sdk::stream_anthropic_parses_events", &gateway) else {
+        return;
+    };
+    assert_eq!(report["class"], Value::Null, "{report}");
+    assert_eq!(report["text"], "Hello world", "{report}");
+    let events: Vec<&str> = report["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(events.first().copied(), Some("message_start"), "{report}");
+    assert_eq!(events.last().copied(), Some("message_stop"), "{report}");
+    assert_eq!(report["usage"]["output_tokens"], 3, "{report}");
+    assert_eq!(upstream.requests().len(), 1);
 }
 
-#[test]
-fn stream_post_commit_error_anthropic() {
-    anthropic_stream_case("stream_post_commit_error_anthropic");
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn stream_post_commit_error_anthropic() {
+    let upstream = FakeAnthropic::start(documented_stream(11, 3))
+        .await
+        .unwrap();
+    // The cut passes the response head and the first events, so the client has content and the
+    // stream is past its commit point when the connection is reset.
+    let proxy = FaultProxy::start(upstream.addr(), Fault::CutAfterFrames(CUT_AFTER_FRAMES))
+        .await
+        .unwrap();
+    let gateway = anthropic_gateway(
+        "sdk_stream_error_anthropic",
+        &format!("http://{}", proxy.addr()),
+    )
+    .await;
+    let Some(report) = anthropic_report("sdk::stream_post_commit_error_anthropic", &gateway) else {
+        return;
+    };
+    assert_ne!(
+        report["class"],
+        Value::Null,
+        "the SDK threw while iterating: {report}"
+    );
+    assert_eq!(report["is_api_error"], true, "{report}");
+    let events: Vec<&str> = report["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!events.contains(&"message_stop"), "{report}");
 }

@@ -32,7 +32,7 @@ use url::Url;
 
 use crate::config::{CredentialRow, DeploymentRow};
 use crate::decisions::{DecisionsProvider, ExtractionProvider};
-use crate::media::MediaBody;
+use crate::media::{MediaBody, StagedFile};
 use crate::search::SearchProvider;
 use crate::session::RealtimeProvider;
 
@@ -722,10 +722,21 @@ pub enum ImageStreamEvent {
 }
 
 /// The request that creates a video job: a new clip, a remix, an edit or an extension of an
-/// existing one. `source` is the upstream's own id of that video, never one the client wrote.
+/// existing one, or a character made from a clip. `source` is the upstream's own id of that
+/// video, never one the client wrote.
 #[derive(Debug, Clone)]
 pub enum VideoRequest {
     Create(video::CreateRequest),
+    /// A new clip that starts from an uploaded image or clip (`input_reference`).
+    CreateFromReference {
+        request: video::CreateRequest,
+        reference: StagedFile,
+    },
+    /// A character made from an uploaded clip.
+    Character {
+        name: String,
+        clip: StagedFile,
+    },
     Remix {
         source: ProviderResourceRef,
         request: video::RemixRequest,
@@ -1002,6 +1013,23 @@ pub trait VideoProvider: Provider {
         c: &'a ResolvedCredentials,
         job: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, BoxStream<'static, Result<Bytes, UpstreamError>>>;
+
+    /// A character the upstream made from an uploaded clip. An adapter whose upstream has no
+    /// characters keeps this refusal, so a character request never reaches it as another call.
+    fn character_on<'a>(
+        &'a self,
+        _d: &'a DeploymentView<'a>,
+        _c: &'a ResolvedCredentials,
+        _character: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, video::Character> {
+        Box::pin(std::future::ready(Err(UpstreamError {
+            class: UpstreamErrorClass::BadRequest,
+            status: Some(501),
+            provider_code: None,
+            retry_after: None,
+            sent: false,
+        })))
+    }
 }
 
 pub trait AssistantsProvider: Provider {
