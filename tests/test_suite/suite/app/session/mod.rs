@@ -38,6 +38,8 @@ pub(super) const MODEL: &str = "gpt-realtime";
 
 pub(super) struct World {
     pub(super) rig: Rig,
+    /// The one deployment of the `realtime` group (the rig seeds another one for its own group).
+    pub(super) deployment: litellm_domain::ids::DeploymentId,
 }
 
 impl World {
@@ -51,10 +53,11 @@ impl World {
             max_response_output_tokens: cap.and_then(std::num::NonZeroU32::new),
             ..DeploymentParams::default()
         };
-        rig.deployment_with(group, STUB_REALTIME, closed_base(), model, &params)
+        let deployment = rig
+            .deployment_with(group, STUB_REALTIME, closed_base(), model, &params)
             .await;
         rig.publish().await;
-        World { rig }
+        World { rig, deployment }
     }
 
     pub(super) fn stub(&self) -> &Arc<StubRealtimeProvider> {

@@ -919,17 +919,7 @@ async fn a_session_prices_under_the_margin_in_force_when_it_connected() {
 async fn a_window_on_a_covered_deployment_is_admitted_metered_only() {
     bounded(async {
         let mut w = open("rt_covered").await;
-        let deployment = sqlx::query_scalar!("SELECT id FROM deployments LIMIT 1")
-            .fetch_one(w.rig.pg())
-            .await
-            .unwrap();
-        crate::app::inference::subscription_coverage::cover(
-            &w.rig,
-            litellm_domain::ids::DeploymentId::new(litellm_infra_postgres::ids::from_uuid(
-                deployment,
-            )),
-        )
-        .await;
+        crate::app::inference::subscription_coverage::cover(&w.rig, w.deployment).await;
         w.rig.publish().await;
         let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
         w.until(run.request, "window 0 armed", |r| {
