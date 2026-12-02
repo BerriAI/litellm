@@ -1847,6 +1847,7 @@ def test_optional_params_image_gen_with_aspect_ratio():
         ("gemini", "imagen-4.0-generate-001"),
         ("vertex_ai", "gemini-3.1-flash-image"),
         ("vertex_ai", "imagen-4.0-generate-001"),
+        ("azure_ai", "FLUX.1-Kontext-pro"),
     ],
 )
 def test_image_gen_accepts_b64_json_from_providers_that_only_return_base64(
@@ -1883,6 +1884,44 @@ def test_image_gen_accepts_b64_json_from_providers_that_only_return_base64(
             custom_llm_provider=custom_llm_provider,
             provider_config=provider_config,
             drop_params=True,
+        )
+        == without_response_format
+    )
+
+
+def test_azure_ai_flux2_image_gen_still_rejects_response_format() -> None:
+    model = "FLUX.2-pro"
+    provider_config = litellm.ProviderConfigManager.get_provider_image_generation_config(
+        model=model, provider=litellm.LlmProviders.AZURE_AI
+    )
+    with pytest.raises(UnsupportedParamsError, match="response_format"):
+        get_optional_params_image_gen(
+            model=model, response_format="b64_json", custom_llm_provider="azure_ai", provider_config=provider_config
+        )
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "amazon.nova-canvas-v1:0",
+        "amazon.titan-image-generator-v2:0",
+        "stability.sd3-5-large-v1:0",
+        "stability.stable-diffusion-xl-v1",
+    ],
+)
+def test_bedrock_image_gen_accepts_b64_json_and_still_rejects_url(model: str) -> None:
+    without_response_format = get_optional_params_image_gen(model=model, custom_llm_provider="bedrock")
+    assert (
+        get_optional_params_image_gen(model=model, response_format="b64_json", custom_llm_provider="bedrock")
+        == without_response_format
+    )
+
+    with pytest.raises(UnsupportedParamsError, match="response_format"):
+        get_optional_params_image_gen(model=model, response_format="url", custom_llm_provider="bedrock")
+
+    assert (
+        get_optional_params_image_gen(
+            model=model, response_format="url", custom_llm_provider="bedrock", drop_params=True
         )
         == without_response_format
     )

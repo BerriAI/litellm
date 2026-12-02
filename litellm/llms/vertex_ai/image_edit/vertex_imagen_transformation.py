@@ -4,7 +4,7 @@ import os
 from collections.abc import Mapping, Sequence
 from io import BufferedRandom, BufferedReader, BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import httpx
 from httpx._types import RequestFiles
@@ -63,6 +63,9 @@ class VertexAIImagenImageEditConfig(BaseImageEditConfig, VertexLLM):
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         return list(self.SUPPORTED_PARAMS)
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
 
     def map_openai_params(
         self,
