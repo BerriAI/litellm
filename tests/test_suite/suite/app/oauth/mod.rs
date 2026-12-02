@@ -7,4 +7,5 @@ mod byok;
 mod envelope;
 mod exchange;
 mod flows;
+mod resources;
 pub(crate) mod support;
