@@ -2276,6 +2276,15 @@ const TABLE_ROUTES: &[TableRoute] = &[
     ),
     (
         "POST",
+        "/admin/v1/policy-templates/enrich/stream",
+        "policy-templates",
+        "enrich_stream",
+        Request::Schema("EnrichBody"),
+        Reply::Raw("text/event-stream"),
+        NO_HEADERS,
+    ),
+    (
+        "POST",
         "/admin/v1/policy-templates/suggest",
         "policy-templates",
         "suggest",

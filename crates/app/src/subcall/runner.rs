@@ -118,6 +118,8 @@ impl From<AppError> for SubCallError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubCallReply {
     pub text: String,
+    /// The arguments of the first tool call the model made, when it made one.
+    pub tool_arguments: Option<String>,
     pub tokens_in: u64,
     pub tokens_out: u64,
 }
@@ -288,10 +290,18 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
 }
 
 fn reply_of(response: &Value) -> Option<SubCallReply> {
-    let text = response
-        .pointer("/choices/0/message/content")?
-        .as_str()?
-        .to_owned();
+    let message = response.pointer("/choices/0/message")?;
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let tool_arguments = message
+        .pointer("/tool_calls/0/function/arguments")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if text.is_none() && tool_arguments.is_none() {
+        return None;
+    }
     let count = |pointer: &str| {
         response
             .pointer(pointer)
@@ -299,7 +309,8 @@ fn reply_of(response: &Value) -> Option<SubCallReply> {
             .unwrap_or_default()
     };
     Some(SubCallReply {
-        text,
+        text: text.unwrap_or_default(),
+        tool_arguments,
         tokens_in: count("/usage/prompt_tokens"),
         tokens_out: count("/usage/completion_tokens"),
     })

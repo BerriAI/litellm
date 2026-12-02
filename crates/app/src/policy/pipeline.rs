@@ -26,6 +26,7 @@ use litellm_ports::telemetry::ServiceMetrics;
 use tokio::time::error::Elapsed;
 
 use crate::guardrails::plugin::{BLOCKED_CODE, GuardrailPlugin};
+use super::preview::DryRun;
 use crate::plugins::{DuringScope, FailureMode, PluginBinding, PluginMode};
 
 pub const PIPELINE_ERROR_CODE: &str = "guardrail_pipeline_error";
@@ -273,19 +274,20 @@ impl StepRunner<ResponseView> for PostRunner<'_> {
     }
 }
 
-/// Runs the steps of a `post_call` pipeline over the complete text of a stream.
-struct TextRunner<'a>(Steps<'a>);
+/// Runs the steps of a pipeline over a text with no protocol body: the complete text of a stream,
+/// or the text of a dry run. The steps check in the mode of the pipeline.
+struct TextRunner<'a>(Steps<'a>, Mode);
 
 impl StepRunner<String> for TextRunner<'_> {
     fn run<'b>(&'b self, step: &'b Step, data: &'b String) -> BoxFuture<'b, StepRun<String>> {
         Box::pin(async move {
-            let plugin = match self.0.plugin(step, Mode::PostCall) {
+            let plugin = match self.0.plugin(step, self.1) {
                 Ok(plugin) => plugin,
                 Err(outcome) => return StepRun::of(outcome),
             };
             let mut working = data.clone();
             let limit = plugin.binding(PluginMode::Blocking).timeout;
-            let result = tokio::time::timeout(limit, plugin.post_text(&mut working)).await;
+            let result = tokio::time::timeout(limit, plugin.text_in(self.1, &mut working)).await;
             classify(result, working)
         })
     }
@@ -362,14 +364,45 @@ impl PipelinePlugin {
     /// failure of the pipeline itself is a refusal too, never a pass.
     pub async fn check_text(&self, text: &str) -> Result<String, PluginOutcome> {
         let owned = text.to_owned();
-        let runner = TextRunner(Steps {
-            plugins: &self.steps,
-        });
-        let run = self
-            .executor
-            .run(&self.policy, &self.pipeline, &owned, &runner)
-            .await;
+        let run = self.run_text(&owned).await;
         Ok(self.conclude(run)?.unwrap_or(owned))
+    }
+
+    /// Runs the pipeline over `text` and reports how it ended, step by step, without refusing
+    /// anything: the dry run of the policy preview.
+    pub async fn dry_run(&self, text: &str) -> DryRun {
+        let owned = text.to_owned();
+        let run = self.run_text(&owned).await;
+        let (terminal, message) = match run.verdict {
+            PipelineVerdict::Allow => ("allow", None),
+            PipelineVerdict::Block { refusal } => (
+                "block",
+                Some(refusal_message(refusal.as_ref()).unwrap_or_else(|| {
+                    format!("Content blocked by guardrail pipeline '{}'", self.policy)
+                })),
+            ),
+            PipelineVerdict::ModifyResponse { message, .. } => (
+                "modify_response",
+                Some(message.unwrap_or_else(|| REPLACED_MESSAGE.to_owned())),
+            ),
+        };
+        DryRun {
+            terminal,
+            message,
+            steps: run.steps,
+        }
+    }
+
+    async fn run_text(&self, text: &String) -> PipelineRun<String> {
+        let runner = TextRunner(
+            Steps {
+                plugins: &self.steps,
+            },
+            self.mode(),
+        );
+        self.executor
+            .run(&self.policy, &self.pipeline, text, &runner)
+            .await
     }
 
     fn guardrail_of(&self, step: usize) -> Option<GuardrailId> {

@@ -950,7 +950,7 @@ fn scoped(scopes: &[MountScope]) -> BTreeSet<String> {
         .collect()
 }
 
-fn trial_input(texts: &[String], mode: Mode, id: GuardrailId) -> GuardrailInput {
+pub(crate) fn trial_input(texts: &[String], mode: Mode, id: GuardrailId) -> GuardrailInput {
     use litellm_domain::guardrails::input::{Direction, TextPath, TextRef};
     GuardrailInput {
         direction: if matches!(mode, Mode::PostCall | Mode::PostMcpCall) {
