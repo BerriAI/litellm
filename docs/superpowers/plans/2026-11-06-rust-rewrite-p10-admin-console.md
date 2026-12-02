@@ -1834,12 +1834,12 @@
 | 15 | done（有限制） | 带 key 创建的邀请（`created_by` 非用户 id）现有账户不可接受（失败关闭）；邮件真实投递是 live 欠账；Aria 邀请成功路径在无邮件传输的被测网关上无法端到端 |
 | 16、17、18、19、20 | done | Task 19 的 `StorageMeter` 与 `jobs/ptu` 按设计不走目录价（台账 Billing-path anchor rework）；价格路径的其他欠账见台账 Task 19 与"Billing-path"各段 |
 | 21 | done | 手动检查的 `org-system` 计费变体在本机不可测（组织私有 deployment 不能指向本机假上游） |
-| 22 | partial | **`SystemProbe::dropped_request_logs` 恒返回 `None`（`crates/server/src/ops_wiring.rs:133`），"请求日志正在丢弃"的系统警告永不触发**，设计 §8.26.6 要求该警告；需要代码把写入器的丢弃计数接进来（见"需要代码改动的项"） |
+| 22 | done（待检查点） | `SystemProbe::dropped_request_logs` 读请求日志丢弃计数（同一 Prometheus 计数器，`ServiceMetrics::request_log_dropped_total`），窗口与阈值是 `[request_log] drop_warning_window`、`drop_warning_threshold`；用例 `app::admin::system_admin::drops_inside_the_window_above_the_threshold_raise_the_warning_and_zero_drops_none`、`infra_telemetry::metrics::request_log_drops_are_read_back_from_the_counter_over_every_reason` |
 | 23 | done | `L2NamespaceRetired` 在主树无执行器，flush 自行做有界 SCAN 加 UNLINK |
 | 24、25、26 | done（有限制） | `scope_type=agent` 为 422（`spend_rollups` 无 agent 维度，待 P9 Task 30 的 agent rollup）；导出不加 csv crate（手写 RFC 4180 写入器，对计划的偏离）；`g33-spend.toml` 中 `aggregated/*` 与 spend logs 的处置为"other_phase"，待复核 |
 | 27、28 | done | 池大小、队列、写入器参数已成 `[request_log]` 与 `[postgres.pools] logging` 配置键 |
 | 29 | done | 护栏知识三态、掩码代数、block 清空（设计 §8.26.5 回写）；MCP 入站路由端到端的请求日志用例是否覆盖，以检查点为准（台账 Task 29 写作"债"） |
-| 30 | partial | **trace 读取路由 blocked**：`TraceReadRepo`（P9 Task 53b）不在树内（`crates/` 无该符号）。**`GET /admin/v1/tools/{id}/logs` 是桩**：恒返回空页与 `source: "request_logs_not_available_until_observability"`（`crates/api-http/src/admin/tools.rs:345-357`），没有接到请求日志查询；需要代码改动 |
+| 30 | done（待检查点） | `GET /admin/v1/tools/{id}/logs` 读请求日志（`api_http::admin::tools::logs_router`，用例 `http_mcp::admin_catalog::tool_logs_return_that_tools_calls_inside_the_visible_scope_and_the_window`）；trace 读取路由（P9 Task 53b 的端口、用例、路由与 PG 实现）已写：`domain::platform::traces`、`ports::platform::TraceReadRepo`、`app::platform::traces`、`infra_postgres::traces`、`api_http::inference::traces`，用例 `domain::traces::`、`app::platform::traces::`、`api_http::traces_routes::` |
 | 31 | done | `analytics/overview`、`requests`、`errors`（含 `top_deployments`）、`cache`、`model-insights`、`tags`、`user-agents`、`tools`、`guardrails(/{id})`、`prompt-caching(/leaky-keys)` 均已有路由 |
 | 32 | done | 四个后台任务加擦除任务；`default_partition_data_is_visible_to_the_system_warning_input` 未写 |
 | 33 | done | org 覆盖仅 `request-logging`（只收紧）；从未写入的设置 404（D21） |
@@ -1857,7 +1857,7 @@
 | 46 | done | 九个计划用例已写（`p10_wiring`）；`rbac_capabilities_replace_the_platform_table` 改写为 `app::inference::controls` 下的平台表形态用例（D28）；`/admin/v1/access-groups` 只挂租户路由（集成笔记 Second pass 2）；agent 路由挂在管理侧（D22） |
 | 46b | done | 只有 platform_admin 可导入（D24）；`billing_import_records` 摘要表；已知限制：`shadow_eval_job` 作用域 id 假设为 job ULID，无生产者可核对 |
 | 47 | done（文档） | 设计回写已落入设计各处、计划 D21 至 D28、路线图 P10 节与 live 表、`adr_046`；附录 A 的行状态保持"实现中"（见开头说明） |
-| 48 | partial | 文档部分完成（本节）。**未做**：`tests/test_suite/suite/p10_closure.rs` 及其九个聚合用例不存在（`suite/` 下无该文件；`fixtures/admin/samples/` 目录与 g50 的文档行夹具也不存在）；Step 4 全量门禁的数字待填；Step 4b 的 `xtask parity` 依赖 P12 Task 5 的工具层，顺延 |
+| 48 | done（待检查点） | `tests/test_suite/suite/p10_closure.rs`（九个聚合用例中的八个）与 `fixtures/admin/samples/audit.toml` 已写；需要运行网关的两个用例（每个写样例写一条审计、secret canary）在 `http_identity::admin_samples`，因为其 rig 只在该模块可见；Step 4 数字待填，Step 4b 的 `xtask parity` 工具层已在树内（`xtask::parity`），回填 `docs/parity/ledger.toml` 未做 |
 
 ### 控制台未提供的功能键（来源：`console/src/pages/specs/*.ts` 中的 `unavailable(...)`）
 
@@ -1873,10 +1873,10 @@
 - 附录 A.2、A.3.11 行状态：未改。回填 `docs/parity/ledger.toml`（现仅 31 字节）与运行 `xtask parity --profile rc` 依赖 P12 Task 5 的工具层，**工具层落地后补做**（Task 48 Step 4b 的顺延记录）；阶段退出条件含本步的顺延记录。
 - 待复核的处置（台账原文）：`g33-spend.toml` 中 `aggregated/*` 与 spend logs 行；`/tag/{distinct,list,new,update,delete,info}` 指向 `branch:p10-tenancy`，合并后需核对目标存在；`/management/v1/teams/{id}/members/bulk_delete|bulk_update`、`/team/permissions_*`、`/team/metadata_schema`、`/access_group/{g}/budget`、`/budget/settings` 为 `not_applicable`；`/provider/budgets` 为 `other_phase`。
 
-### 需要代码改动的项（本任务不做，交协调者）
+### 需要代码改动的项（2026-12-02 已写，等待检查点编译与运行）
 
-1. `crates/server/src/ops_wiring.rs:133`：`dropped_request_logs` 恒 `None`，系统警告"请求日志正在丢弃"（设计 §8.26.6）不会触发；应读写入器的丢弃计数。
-2. `crates/api-http/src/admin/tools.rs:345-357`：`GET /admin/v1/tools/{id}/logs` 是空页桩，应接到 Task 30 的请求日志查询（按 `tool_name` 与 `mcp_server_id` 过滤）。
-3. `tests/test_suite/suite/p10_closure.rs` 与 `suite/main.rs` 的挂接，以及 `fixtures/admin/samples/*.toml`（Task 48）。
-4. `AdminResource::McpAccessGroups` 及其权限名 `mcp_access_groups` 已无使用者（集成笔记 Second pass 2），清理会动授权矩阵测试，留给矩阵的负责人。
+1. 已写：`ops_wiring.rs` 的 `ServerProbe` 读丢弃计数（`DropWindow`），配置键 `[request_log] drop_warning_window`、`drop_warning_threshold`。
+2. 已写：`tools/{id}/logs` 接到请求日志查询（`tools::logs_router`），trace 读取路由按 P9 Task 53b 写成。
+3. 已写：`p10_closure.rs`、`suite/main.rs` 挂接、`fixtures/admin/samples/audit.toml`、`http_identity::admin_samples`。
+4. `AdminResource::McpAccessGroups`：集成笔记写它无使用者，核对当前树（`git grep McpAccessGroups -- crates tests` 无命中）该变体已不存在，无需处理。
 5. 设计与代码对照：agent 管理路由挂在 `Role::All` 与 `Role::Admin`（`crates/server/src/startup.rs:923-933`、`1033`、`2655-2665`），不是只有 `Role::All`；设计与 D22 已按代码写。若要收紧到只有 `Role::All`，需改 `startup.rs`。
