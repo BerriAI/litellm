@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Shared helpers for the single `test_suite` target.
 
+pub mod async_job_seed;
 pub mod bench_dataset;
 pub mod billing;
 pub mod browser;

@@ -429,7 +429,7 @@ pub(crate) fn job_store_error(error: JobStoreError) -> AppError {
 }
 
 /// The data a provider job reference is sealed to: the job.
-pub(crate) fn job_aad(job: &ManagedId) -> Vec<u8> {
+pub fn job_aad(job: &ManagedId) -> Vec<u8> {
     format!("job:{job}").into_bytes()
 }
 
