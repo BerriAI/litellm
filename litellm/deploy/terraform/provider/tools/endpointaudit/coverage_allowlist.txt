@@ -172,3 +172,11 @@ DELETE /team/{team_id}/callback/{callback_name}   # known gap: team callback res
 GET /access_group/{access_group}/budget           # known gap: budget attributes on litellm_access_group
 PUT /access_group/{access_group}/budget           # known gap: budget attributes on litellm_access_group
 DELETE /access_group/{access_group}/budget        # known gap: budget attributes on litellm_access_group
+
+# Per AI tool budgets for teams and team members, added to the proxy in #55520;
+# whether the provider should manage them is undecided, so they are neither
+# "never" nor a committed known gap yet
+GET /team/{team_id}/ai_tool_budgets
+PUT /team/{team_id}/ai_tool_budgets
+GET /team/{team_id}/member/{user_id}/ai_tool_budgets
+PUT /team/{team_id}/member/{user_id}/ai_tool_budgets
