@@ -73,7 +73,16 @@ fn opts() -> SubCallOpts {
 }
 
 pub(crate) async fn stocked(name: &str, setup: Setup) -> Rig {
-    let mut rig = Rig::open(name, setup).await;
+    stocked_with(name, setup, Vec::new()).await
+}
+
+/// As [`stocked`], with gateway plugins in the pipeline.
+pub(crate) async fn stocked_with(
+    name: &str,
+    setup: Setup,
+    plugins: Vec<litellm_app::plugins::PluginBinding>,
+) -> Rig {
+    let mut rig = Rig::open_full(name, setup, false, plugins).await;
     let backup = rig
         .group("backup", ModelGroupKind::Exact, quick(Vec::new()))
         .await;
