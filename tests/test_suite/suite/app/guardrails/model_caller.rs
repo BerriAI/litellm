@@ -122,6 +122,32 @@ struct Run {
     rig: Rig,
     replies: Arc<Mutex<Vec<Reply>>>,
     request: litellm_domain::ids::RequestId,
+    /// The one request log record of the client's call.
+    record: litellm_domain::request_log::RequestLogRecord,
+}
+
+#[derive(Default)]
+struct LogRecords(Mutex<Vec<litellm_domain::request_log::RequestLogRecord>>);
+
+impl litellm_ports::request_log::RequestLogSink for LogRecords {
+    fn try_record(
+        &self,
+        record: litellm_domain::request_log::RequestLogRecord,
+        _: Option<litellm_ports::request_log::BodyPayload>,
+    ) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(record);
+    }
+}
+
+struct Fixed0;
+
+impl litellm_ports::clock::RandomDraw for Fixed0 {
+    fn draw(&self) -> u64 {
+        0
+    }
 }
 
 async fn through_the_pipeline(case: &str, ask: Ask, tweak: impl FnOnce(&Rig)) -> Run {
@@ -160,13 +186,66 @@ async fn through_the_pipeline(case: &str, ask: Ask, tweak: impl FnOnce(&Rig)) ->
     rig.attached.delegate(Arc::new(GuardrailAttached::new(
         GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
     )));
-    let (request, outcome) = call(&rig, body("home-asked", "hi", None)).await;
+    // The call runs under the request log context the HTTP edge would have made, so the model
+    // caller's own calls are admitted inside it, as they are in production.
+    let sink = Arc::new(LogRecords::default());
+    let hook = litellm_app::request_log::RequestLogHook::new(
+        sink.clone(),
+        Arc::new(litellm_app::request_log::PolicyCache::new()),
+        litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+        litellm_domain::request_log::AuthFailureDetailLimiter::new(50, 20),
+        Arc::new(Fixed0),
+        Arc::new(litellm_app::SystemClock),
+        uuid::Uuid::nil(),
+    );
+    let ctx = hook.begin(
+        std::net::IpAddr::from([10, 1, 1, 1]),
+        Some("suite"),
+        litellm_domain::request_log::Surface::Inference,
+        litellm_domain::request_log::RouteFamily::new("chat").unwrap(),
+    );
+    ctx.set_principal(rig.stack.principal().await.as_ref());
+    let (request, outcome) = ctx.scope(call(&rig, body("home-asked", "hi", None))).await;
     assert!(reached_upstream(&outcome), "{outcome:?}");
+    ctx.finish(litellm_app::request_log::ResponseEnd {
+        request_id: Some(request),
+        http_status: 502,
+        ended_at: jiff::Timestamp::now(),
+        cancelled_by_client: false,
+        ttft_ms: None,
+    });
+    let record = sink
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop()
+        .expect("the client's call is recorded once");
     Run {
         rig,
         replies,
         request,
+        record,
     }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_judge_call_made_for_the_request_never_replaces_the_requested_model_of_its_record() {
+    bounded(async {
+        let run = through_the_pipeline("mc_log_model", Ask::Embed(vec!["1"]), |_| {}).await;
+        {
+            let replies = run.replies.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(matches!(replies.as_slice(), [Reply::Embed(Ok(_))]), "{replies:?}");
+        }
+        assert_eq!(
+            run.record.requested_model.as_deref(),
+            Some("home-asked"),
+            "the embedding group the guardrail asked for is not the model the client asked for"
+        );
+        assert_eq!(system_children(&run).await, 1, "the judge call did run");
+        run.rig.close().await;
+    })
+    .await;
 }
 
 async fn system_children(run: &Run) -> i64 {

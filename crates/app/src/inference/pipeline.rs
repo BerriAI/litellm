@@ -590,7 +590,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 Resolution::NotFound => None,
             };
             crate::request_log::RequestLogContext::with_current(|log| {
-                log.set_requested(E::model(&req), asked);
+                log.set_route(E::model(&req), asked, None, None, None);
                 log.set_session(
                     controls.session_id.as_deref(),
                     origin.3.map(|t| hex::encode(t.trace_id)).as_deref(),

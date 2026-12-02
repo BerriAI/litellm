@@ -298,6 +298,9 @@ impl RequestLogContext {
         }
     }
 
+    /// The route of the call: what the client asked for (always set, so a refused call still says
+    /// what it asked for) and, when known, what served it. A `None` of the serving side never
+    /// erases what an earlier round of the same request or a settlement already recorded.
     pub fn set_route(
         &self,
         requested_model: &str,
@@ -309,9 +312,9 @@ impl RequestLogContext {
         self.with(|f| {
             f.requested_model = Some(truncate_text(requested_model, MAX_REQUESTED_MODEL_BYTES));
             f.requested_group = requested;
-            f.served_group = served;
-            f.deployment = deployment;
-            f.provider = provider.map(str::to_owned);
+            f.served_group = served.or(f.served_group);
+            f.deployment = deployment.or(f.deployment);
+            f.provider = provider.map(str::to_owned).or_else(|| f.provider.take());
         });
     }
 
@@ -320,16 +323,6 @@ impl RequestLogContext {
             f.attempts = f.attempts.saturating_add(1);
             f.upstream_status = upstream_status.or(f.upstream_status);
             f.fallback_used |= fallback;
-        });
-    }
-
-    /// The model the client asked for and the group it resolved to, as the pipeline first sees
-    /// them: a refused call (unknown model, no access) still says what it asked for. Route facts
-    /// of what served the call come from the settlement, not from here.
-    pub fn set_requested(&self, requested_model: &str, requested: Option<ModelGroupId>) {
-        self.with(|f| {
-            f.requested_model = Some(truncate_text(requested_model, MAX_REQUESTED_MODEL_BYTES));
-            f.requested_group = requested;
         });
     }
 
