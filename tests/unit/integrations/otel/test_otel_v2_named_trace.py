@@ -119,13 +119,13 @@ async def _spend_session(request: fastapi.Request):
     }
 
 
-def _instrumented(monkeypatch, route=None, paths=PATHS, **instrument_kwargs):
+def _instrumented(monkeypatch, route=None, paths=PATHS, root_path="", **instrument_kwargs):
     monkeypatch.setenv("LITELLM_OTEL_V2", "1")
     is_otel_v2_enabled.cache_clear()
     logger, exported = _logger()
     provider: Final = logger._tracer_provider
     tracer: Final = provider.get_tracer("test")
-    app: Final = fastapi.FastAPI()
+    app: Final = fastapi.FastAPI(root_path=root_path)
 
     async def llm_route(request: fastapi.Request):
         body: Final = await request.body()
@@ -616,18 +616,19 @@ def test_a_body_the_proxy_parses_as_json_or_as_a_form_names_its_trace(proxy, req
     assert _trace_ids(proxy.langfuse) == [UUID_HEX, UUID_HEX]
 
 
+@pytest.mark.parametrize("root_path", ["", "/lpr"], ids=["root-mounted", "server-root-path"])
 @pytest.mark.parametrize("request_filename", [None, "request.json"], ids=["request-field", "request-file"])
 def test_only_a_route_reading_its_json_from_the_request_part_joins_the_trace_that_part_names(
-    monkeypatch, request_filename
+    monkeypatch, request_filename, root_path
 ):
-    proxy: Final = _instrumented(monkeypatch, paths=("/v1/systemone", PATHS[0]))
+    proxy: Final = _instrumented(monkeypatch, paths=("/v1/systemone", PATHS[0]), root_path=root_path)
     request_part: Final = json.dumps({"model": "jev", "metadata": {"trace_id": UUID}}).encode()
     files: Final = {
         "request": (request_filename, request_part, "application/json"),
         "asset-0": ("cat.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 64, "image/png"),
     }
 
-    responses: Final = [proxy.client.post(path, files=files) for path in ("/v1/systemone", PATHS[0])]
+    responses: Final = [proxy.client.post(root_path + path, files=files) for path in ("/v1/systemone", PATHS[0])]
 
     assert [response.status_code for response in responses] == [200, 200]
     systemone_trace, chat_trace = _trace_ids(proxy.langfuse)
@@ -876,7 +877,12 @@ def test_a_compressed_body_expanding_past_the_proxy_ratio_names_no_trace(proxy, 
     assert server.attributes[LiteLLM.TRACE_ID_SKIPPED] == "decoded_too_large"
 
 
-JSON_POST: Final = {"type": "http", "method": "POST", "headers": [(b"content-type", b"application/json")]}
+JSON_POST: Final = {
+    "type": "http",
+    "method": "POST",
+    "path": PATHS[0],
+    "headers": [(b"content-type", b"application/json")],
+}
 GZIP_JSON_POST: Final = {**JSON_POST, "headers": [*JSON_POST["headers"], (b"content-encoding", b"gzip")]}
 
 

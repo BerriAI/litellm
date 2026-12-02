@@ -9,6 +9,7 @@ from typing import Annotated, Final, Literal, TypeAlias
 from fastapi import APIRouter, Depends, Request, Response, Security
 from fastapi.responses import ORJSONResponse  # pyright: ignore[reportDeprecated]  # required endpoint contract
 from pydantic import JsonValue, TypeAdapter, ValidationError
+from python_multipart.multipart import parse_options_header
 from starlette.datastructures import FormData, UploadFile
 
 from litellm.exceptions import BadRequestError
@@ -196,7 +197,7 @@ def _fallback_entry_without_deployment_only_fields(entry: JsonValue) -> JsonValu
 @dataclass(frozen=True, slots=True)
 class _FormBody:
     data: Mapping[str, JsonValue]
-    files: Mapping[str, UploadFile | str]
+    files: Mapping[str, UploadFile | bytes]
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,27 +214,38 @@ async def _part_bytes(part: UploadFile | str) -> bytes:
     return await part.read()
 
 
-def _latin1_bytes(text: str) -> bytes | None:
+def _form_charset(content_type: str) -> str:
+    _, params = parse_options_header(content_type)
+    charset: Final = params.get(b"charset")
+    return "utf-8" if charset is None else charset.decode("latin-1")
+
+
+def _encoded(text: str, charset: str) -> bytes | None:
     try:
-        return text.encode("latin-1")
-    except UnicodeEncodeError:
+        return text.encode(charset)
+    except (UnicodeError, LookupError):
         return None
 
 
-def _is_utf8(data: bytes) -> bool:
+def _decodes(data: bytes, charset: str) -> bool:
     try:
-        data.decode()
-    except UnicodeDecodeError:
+        data.decode(charset)
+    except (UnicodeDecodeError, LookupError):
         return False
     return True
 
 
-async def _asset_bytes(part: UploadFile | str) -> bytes:
-    if isinstance(part, UploadFile):
-        return await part.read()
-    # Starlette decodes a part sent without a filename as UTF-8, or as Latin-1 when its bytes are not UTF-8
-    latin1: Final = _latin1_bytes(part)
-    return latin1 if latin1 is not None and not _is_utf8(latin1) else part.encode()
+def _text_part_bytes(text: str, charset: str) -> bytes:
+    # Starlette decodes a part sent without a filename with the request's charset, or as Latin-1 when that fails
+    latin1: Final = _encoded(text, "latin-1")
+    if latin1 is not None and not _decodes(latin1, charset):
+        return latin1
+    declared: Final = _encoded(text, charset)
+    return text.encode() if declared is None else declared
+
+
+async def _asset_bytes(part: UploadFile | bytes) -> bytes:
+    return part if isinstance(part, bytes) else await part.read()
 
 
 def _claimed_part(asset: Mapping[str, JsonValue]) -> str | None:
@@ -249,7 +261,7 @@ def _form_assets(assets: JsonValue) -> Mapping[str, Mapping[str, JsonValue]]:
 
 
 async def _inline_asset(
-    asset: Mapping[str, JsonValue], files: Mapping[str, UploadFile | str]
+    asset: Mapping[str, JsonValue], files: Mapping[str, UploadFile | bytes]
 ) -> Mapping[str, JsonValue]:
     part: Final = _claimed_part(asset)
     if part is None:
@@ -264,7 +276,7 @@ async def _inline_asset(
 
 
 async def _inlined_form_data(
-    data: Mapping[str, JsonValue], files: Mapping[str, UploadFile | str]
+    data: Mapping[str, JsonValue], files: Mapping[str, UploadFile | bytes]
 ) -> Mapping[str, JsonValue]:
     if len(files) == 0:
         return data
@@ -276,7 +288,7 @@ async def _inlined_form_data(
 
 
 def _paired_form_body(
-    body: Mapping[str, JsonValue], parts: tuple[tuple[str, UploadFile | str], ...]
+    body: Mapping[str, JsonValue], parts: tuple[tuple[str, UploadFile | bytes], ...]
 ) -> _FormBody | _InvalidFormBody:
     repeated: Final = sorted(name for name, count in Counter(name for name, _ in parts).items() if count > 1)
     if len(repeated) > 0:
@@ -291,7 +303,7 @@ def _paired_form_body(
     return _FormBody(body, MappingProxyType(dict(parts)))
 
 
-async def _form_body(form: FormData) -> _FormBody | _InvalidFormBody:
+async def _form_body(form: FormData, charset: str) -> _FormBody | _InvalidFormBody:
     items: Final = form.multi_items()
     request_parts: Final = tuple(value for name, value in items if name == FORM_JSON_PART)
     if len(request_parts) != 1:
@@ -300,7 +312,12 @@ async def _form_body(form: FormData) -> _FormBody | _InvalidFormBody:
         body: Final = _REQUEST_DATA_ADAPTER.validate_json(await _part_bytes(request_parts[0]))
     except ValidationError as error:
         return _InvalidFormBody(f"the `{FORM_JSON_PART}` part must be a JSON object: {error}")
-    return _paired_form_body(body, tuple((name, value) for name, value in items if name != FORM_JSON_PART))
+    parts: Final = tuple(
+        (name, value if isinstance(value, UploadFile) else _text_part_bytes(value, charset))
+        for name, value in items
+        if name != FORM_JSON_PART
+    )
+    return _paired_form_body(body, parts)
 
 
 async def _systemone_form_body(
@@ -315,7 +332,7 @@ async def _systemone_form_body(
         await read_request_body(request, uncapped_form_fields=True)
     except ProxyException as unreadable:
         return _InvalidFormBody(unreadable.message)
-    form_body: Final = await _form_body(await request.form())
+    form_body: Final = await _form_body(await request.form(), _form_charset(request.headers.get("content-type", "")))
     if isinstance(form_body, _FormBody):
         cache_form_as_served_body(request, copy.deepcopy(form_body.data))
     return form_body

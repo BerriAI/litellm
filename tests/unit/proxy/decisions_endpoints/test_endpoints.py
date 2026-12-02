@@ -2295,6 +2295,11 @@ def test_a_multipart_systemone_request_reaches_typesafe_with_its_image_inline(
 
 
 @pytest.mark.parametrize(
+    "charset",
+    (None, "iso-8859-15", "cp1252", "mac-roman", "no-such-charset"),
+    ids=("default-charset", "iso-8859-15", "cp1252", "mac-roman", "unknown-charset"),
+)
+@pytest.mark.parametrize(
     "image",
     (_PNG, _JPEG, _PNG + bytes(range(256))),
     ids=("png", "jpeg", "png-with-every-byte"),
@@ -2304,13 +2309,17 @@ def test_an_image_part_sent_without_a_filename_reaches_typesafe_byte_for_byte(
     typesafe_router: None,
     respx_mock: respx.MockRouter,
     image: bytes,
+    charset: str | None,
 ) -> None:
     upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    declared_charset: Final = (
+        {} if charset is None else {"Content-Type": f"multipart/form-data; boundary=litellm-test; charset={charset}"}
+    )
 
     response: Final = client.post(
         "/v1/systemone",
         files={**_multipart(_IMAGE_REQUEST), "asset-0": (None, image, "image/png")},
-        headers=_IMAGES_HEADER,
+        headers={**_IMAGES_HEADER, **declared_charset},
     )
 
     assert response.status_code == 200, response.text

@@ -373,8 +373,10 @@ def _loads(body: bytes) -> object:
     return _DECODED_BODY.validate_python(orjson.loads(body))
 
 
-def _route_of(scope: Mapping[str, object]) -> str:
-    return str(scope.get("path", ""))
+def _route_of(scope: Scope) -> str:
+    from starlette._utils import get_route_path
+
+    return get_route_path(scope)
 
 
 async def _form_object(scope: Scope, body: bytes) -> Mapping[str, object]:
