@@ -649,44 +649,29 @@ async fn dispatched_op(repo: &PgBillingRepo, batch: AdmissionBatch) -> Operation
 fn worker_is_gone_rules() {
     let owner = InstanceId::new(Ulid::new());
     let other = InstanceId::new(Ulid::new());
-    let op = ExpiredOp {
-        id: OperationId::new(Ulid::new()),
-        state: BillingOpState::Dispatched,
-        contract: SettlementContract::Metered,
-        generation: 1,
-        lease_owner: Some(owner),
-        org: OrgId::new(Ulid::new()),
-        deployment: Some(DeploymentId::new(Ulid::new())),
-        response: None,
-    };
     let ttl = Duration::from_secs(600);
     let now = Timestamp::from_second(1_800_000_000).unwrap();
     let ago = |secs: i64| now - jiff::SignedDuration::from_secs(secs);
     let live_owner: BTreeSet<InstanceId> = [owner, other].into();
     let others: BTreeSet<InstanceId> = [other].into();
-    let unowned = ExpiredOp {
-        lease_owner: None,
-        ..op
-    };
     let cases = [
         // The old owner is not live: gone, taken over or not.
-        (&op, &others, None, true),
-        (&op, &others, Some(ago(10)), true),
+        (Some(owner), &others, None, true),
+        (Some(owner), &others, Some(ago(10)), true),
         // Live and not taken over, or taken over less than one TTL ago: not proven gone.
-        (&op, &live_owner, None, false),
-        (&op, &live_owner, Some(ago(10)), false),
-        (&op, &live_owner, Some(ago(600)), false),
+        (Some(owner), &live_owner, None, false),
+        (Some(owner), &live_owner, Some(ago(10)), false),
+        (Some(owner), &live_owner, Some(ago(600)), false),
         // Live but taken over more than one full TTL ago: gone.
-        (&op, &live_owner, Some(ago(601)), true),
+        (Some(owner), &live_owner, Some(ago(601)), true),
         // No owner (never dispatched): no worker to wait for.
-        (&unowned, &live_owner, None, true),
+        (None, &live_owner, None, true),
     ];
-    for (op, live, taken_over_at, gone) in cases {
+    for (lease_owner, live, taken_over_at, gone) in cases {
         assert_eq!(
-            worker_is_gone(op, live, taken_over_at, now, ttl),
+            worker_is_gone(lease_owner, live, taken_over_at, now, ttl),
             gone,
-            "{:?} {live:?} {taken_over_at:?}",
-            op.lease_owner
+            "{lease_owner:?} {live:?} {taken_over_at:?}"
         );
     }
 }

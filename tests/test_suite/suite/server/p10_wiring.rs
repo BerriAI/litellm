@@ -116,6 +116,45 @@ async fn admin_and_console_routes_exist_for_all_and_admin_roles_and_are_absent_f
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
+async fn vector_store_admin_routes_are_served_by_all_and_admin_and_not_by_data_plane() {
+    let fx = Fixture::new("server_p10_vector_store_roles");
+    let all = fx.spawn("server_p10_vs_roles_all", &fx.config(), &["--role", "all"]);
+    let admin = fx.spawn(
+        "server_p10_vs_roles_admin",
+        &fx.config(),
+        &["--role", "admin"],
+    );
+    let data_plane = fx.spawn(
+        "server_p10_vs_roles_data_plane",
+        &fx.config(),
+        &["--role", "data-plane"],
+    );
+    for server in [&all, &admin, &data_plane] {
+        server.wait_ready(STARTUP).await.unwrap();
+    }
+    for server in [&all, &admin] {
+        for path in [
+            "/admin/v1/vector-stores",
+            "/admin/v1/vector-stores/vs-lgw_x",
+        ] {
+            let (status, body) = http(server, "GET", path, &[], "").await;
+            assert_eq!(status, 401, "{path} asks for credentials: {body}");
+        }
+    }
+    for path in [
+        "/admin/v1/vector-stores",
+        "/admin/v1/vector-stores/vs-lgw_x",
+    ] {
+        let (status, body) = http(&data_plane, "GET", path, &[], "").await;
+        assert_eq!(
+            status, 404,
+            "{path} must not exist on the data plane: {body}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
 async fn console_toggle_off_removes_ui_routes_but_keeps_the_admin_api() {
     let fx = Fixture::new("server_p10_console_off");
     let mut config = fx.config();

@@ -746,6 +746,8 @@ CREATE TABLE billing_operations (
   lease_owner uuid, lease_generation bigint NOT NULL DEFAULT 0 CHECK (lease_generation >= 0), lease_until timestamptz,
   -- 恢复领取时写入的下次尝试时刻（E-FR-1 ⑥）：处理失败的行在此之前不再被领取，不阻塞其他行
   recovery_retry_at timestamptz,
+  -- 租约首次被接管（恢复或人工核对）时记录的前任属主与接管时刻；`worker_is_gone` 以此判定原 worker 已终止（设计 §8.7、E-T11-1）。bump_lease 覆盖 lease_owner，故前任属主必须另存；只记第一次接管
+  taken_over_from uuid, taken_over_at timestamptz,
   dispatched_at timestamptz, terminal_at timestamptz,
   settled_amount numeric CHECK (settled_amount >= 0), evidence jsonb, response_saved boolean NOT NULL DEFAULT false,
   async_job_id uuid, session_id text,

@@ -4,7 +4,9 @@
 //! refused, whatever the operation's organization). A resolution is idempotent per key, its
 //! evidence is redacted before it is stored or audited, and it is audited as `billing.resolve`.
 
-use crate::billing::ManualResolution;
+use std::sync::Arc;
+
+use crate::billing::{ManualResolution, WorkerCheck};
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource, Decision, Subject, Target, authorize};
 use litellm_domain::ids::{EventId, OperationId, OrgId};
@@ -139,6 +141,7 @@ pub struct BillingOpsAdmin<O, B: BillingRepo, I, G> {
     idem: I,
     ids: G,
     redactor: SecretRedactor,
+    worker: Arc<dyn WorkerCheck>,
 }
 
 impl<O, B, I, G> BillingOpsAdmin<O, B, I, G>
@@ -154,6 +157,7 @@ where
         idem: I,
         ids: G,
         redactor: SecretRedactor,
+        worker: Arc<dyn WorkerCheck>,
     ) -> Self {
         BillingOpsAdmin {
             reads,
@@ -161,6 +165,7 @@ where
             idem,
             ids,
             redactor,
+            worker,
         }
     }
 
@@ -312,6 +317,7 @@ where
             }
             IdemState::InFlightOrCompleted { response: None, .. } | IdemState::New => {}
         }
+        self.require_worker_gone(op, &view.state).await?;
         let (user, lease) = self
             .resolution
             .prepare(&actor.subject, op)
@@ -353,6 +359,36 @@ where
             }),
             ResolveOutcome::Mismatch => Err(AdminFailure::IdempotencyMismatch),
             ResolveOutcome::InProgress => Err(AdminFailure::IdempotencyInProgress),
+        }
+    }
+
+    /// An uncertain operation is taken over only once the worker that held its lease has
+    /// certainly stopped (design §8.7: resolving it earlier could cut off a settlement still in
+    /// flight). Operations in any other state fall through to the take-over, which refuses them.
+    async fn require_worker_gone(&self, op: OperationId, state: &str) -> Result<(), AdminFailure> {
+        if state != "uncertain" {
+            return Ok(());
+        }
+        let facts = self
+            .reads
+            .worker_facts(op)
+            .await
+            .map_err(failure)?
+            .ok_or(AdminFailure::NotFound)?;
+        let gone = self
+            .worker
+            .is_gone(facts.owner, facts.taken_over_at)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "the worker of an uncertain operation could not be checked");
+                AdminFailure::Persistence
+            })?;
+        if gone {
+            Ok(())
+        } else {
+            Err(AdminFailure::StateConflict {
+                reason: "the worker that held the operation may still be running",
+            })
         }
     }
 

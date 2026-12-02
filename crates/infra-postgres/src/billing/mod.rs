@@ -973,7 +973,9 @@ pub(super) async fn bump_lease(
     let generation = sqlx::query_scalar!(
         "UPDATE billing_operations
             SET lease_owner = $2, lease_generation = lease_generation + 1,
-                lease_until = clock_timestamp() + $3::bigint * interval '1 microsecond'
+                lease_until = clock_timestamp() + $3::bigint * interval '1 microsecond',
+                taken_over_from = COALESCE(taken_over_from, lease_owner),
+                taken_over_at = COALESCE(taken_over_at, clock_timestamp())
           WHERE id = $1
          RETURNING lease_generation",
         id,
