@@ -6014,6 +6014,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 **新设计**
 - 路径全部对等，无鉴权，按 IP 限流，响应带 `Cache-Control`。
 - 公开范围 **[设计方决定]**：只有全局资源能被公开。全局 ModelGroup、agent 各增加 `public: bool` 列，MCP server 使用 `public_listing`（§8.10.4）（替代 `public_model_groups`、`public_agent_groups` 等配置项），由 platform_admin 设置。组织私有资源永远不出现在公共目录中。
+- **P10 回写（模型目录）**：`/public/model_hub` 与 `/public/model_hub/info` 已按此实现（`api_http::model_hub`）。目录由 hub-settings 的 `public_catalog` 开关决定，从未写入视同关闭（404，失败关闭）；只列存活的全局且 `public` 的模型组，每项只含组名、启用 deployment 的 provider 列表与最近一次探活的状态和时间，不含价格、ID、endpoint、凭据、探活错误文本和归属；按客户端地址限流（超限 429 与 `Retry-After`），200 带 `Cache-Control: public, max-age=30`。`/public/model_hub_table` 不存在，表格视图读同一路由；`/public/v1/model_hub*`、`agent_hub`、`skill_hub` 尚未实现。
 - cost map 返回当前 active 的 `catalog_versions` 内容，以及全局价格覆盖。`catalog_only=true` 时只返回目录本身。组织私有的价格覆盖不公开。
 - 健康状态来自 §8.3 的共享健康态（Redis `hs:`）与最近一次探活结果，不新增表。
 - 内置 JSON（providers fields、endpoints、agents fields、blog posts、autorouter presets、fuse presets）以 `include_str!` 编译进二进制，与 §8.8 价格目录的 last-good 机制一致。远程 URL（RSS、presets）的拉取经 `UrlPolicy`，在实例内缓存，离线模式只用内置数据（对等）。
