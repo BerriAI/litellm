@@ -218,6 +218,7 @@ def _clears_the_cache_floor(
         tools=None if tools is None else list(tools),
         custom_llm_provider=custom_llm_provider,
         min_token_count=_prompt_cache_min_tokens((deployment_model, cache_model), custom_llm_provider),
+        unreadable_block_tokens=0,
     )
 
 

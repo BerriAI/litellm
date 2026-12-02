@@ -11437,6 +11437,7 @@ def test_is_prompt_caching_valid_prompt_counts_past_audio_it_cannot_read(message
         model=model,
         messages=messages,
         min_token_count=litellm.token_counter(model=model, messages=[_NOTES]),
+        unreadable_block_tokens=0,
     )
 
 
