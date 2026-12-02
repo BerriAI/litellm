@@ -460,17 +460,16 @@ impl AdminRig {
                                     >(row.value)
                                     .ok()
                             });
-                        let hub =
-                            settings
-                                .get("hub", None, None)
-                                .await
-                                .map_err(|_| ())?
-                                .and_then(|row| {
-                                    serde_json::from_value::<
+                        let hub = settings
+                            .get("hub", None, None)
+                            .await
+                            .map_err(|_| ())?
+                            .and_then(|row| {
+                                serde_json::from_value::<
                                         litellm_domain::admin::settings::HubSettings,
                                     >(row.value)
                                     .ok()
-                                });
+                            });
                         Ok(litellm_api_http::ui_config::UiConfigView {
                             theme: ui.as_ref().and_then(|u| u.theme.clone()),
                             banner: ui.as_ref().and_then(|u| u.banner.clone()),
