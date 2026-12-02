@@ -73,6 +73,7 @@ fn permissive() -> ControlContext {
             Capability::DeploymentPin,
             Capability::ByokRequest,
             Capability::RedactionOptOut,
+            Capability::SemanticFilterOptOut,
         ]),
         group_flags: BTreeSet::from([
             GroupFlag::RequestFallbacks,
@@ -207,6 +208,11 @@ fn rule_table_is_static_per_field() {
             F::SemanticFilterTools,
             "x-litellm-semantic-filter-tools",
             Open,
+        ),
+        (
+            F::SemanticFilterOptOut,
+            "x-litellm-semantic-filter",
+            ControlRule::Capability(C::SemanticFilterOptOut),
         ),
     ];
     assert_eq!(
@@ -665,7 +671,9 @@ fn parse_accepts_every_field() {
         .filter(|f| {
             !matches!(
                 f,
-                ControlField::CacheNamespace | ControlField::LoggingRedactOptOut
+                ControlField::CacheNamespace
+                    | ControlField::LoggingRedactOptOut
+                    | ControlField::SemanticFilterOptOut
             )
         })
         .collect();
@@ -1667,4 +1675,48 @@ fn open_fields_need_no_grant() {
     .unwrap();
     assert!(used.iter().all(|u| u.rule == ControlRule::Open));
     assert_eq!(used.len(), 23);
+}
+
+#[test]
+fn semantic_filter_off_header_needs_the_opt_out_capability() {
+    for value in ["off", "OFF", " Off "] {
+        let parsed = from_headers(&[("x-litellm-semantic-filter", value)]).unwrap();
+        assert!(parsed.headers.semantic_filter_off(), "{value}");
+        assert_eq!(
+            check_controls(&parsed, &ctx()),
+            Err(ControlError::NotPermitted {
+                name: name("x-litellm-semantic-filter"),
+                rule: ControlRule::Capability(Capability::SemanticFilterOptOut),
+            }),
+            "{value}"
+        );
+        let others = ControlContext {
+            capabilities: BTreeSet::from([Capability::Mock, Capability::RedactionOptOut]),
+            ..ctx()
+        };
+        assert!(check_controls(&parsed, &others).is_err(), "{value}");
+        let granted = ControlContext {
+            capabilities: BTreeSet::from([Capability::SemanticFilterOptOut]),
+            ..ctx()
+        };
+        let used = check_controls(&parsed, &granted).unwrap();
+        assert!(used.contains(&UsedControl {
+            field: ControlField::SemanticFilterOptOut,
+            rule: ControlRule::Capability(Capability::SemanticFilterOptOut),
+        }));
+    }
+}
+
+#[test]
+fn semantic_filter_other_values_do_not_switch_the_filter_off() {
+    for value in ["on", "true", "offline"] {
+        let parsed = from_headers(&[("x-litellm-semantic-filter", value)]).unwrap();
+        assert!(!parsed.headers.semantic_filter_off(), "{value}");
+        let used = check_controls(&parsed, &ctx()).unwrap();
+        assert_eq!(
+            used.iter().map(|u| u.field).collect::<Vec<_>>(),
+            vec![ControlField::SemanticFilter],
+            "{value}"
+        );
+    }
 }

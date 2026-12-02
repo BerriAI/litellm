@@ -1244,3 +1244,7 @@ Bridge flow (`/{s}/authorize`, `/callback`, `/{s}/token`) against a real upstrea
 ## 105. MCP draft OAuth relay (2026-12-01, not compiled, no network)
 
 The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` and the `/callback` hand-off) is covered against `FakeOAuthServer` and in-memory fakes only. Not run against a real authorization server with dynamic registration (Keycloak, Okta, Auth0, a real MCP server's own AS): which `error` codes real servers answer a refused RFC 7591 request with, whether they accept the gateway callback as the only redirect, whether they hand out `client_secret_expires_at` and registration management fields the gateway must ignore, and RFC 9728 resource documents whose `resource` differs from the server URL by a trailing slash or path. The admin console page that drives the relay (opens `authorization_url`, returns to `return_to`) is not part of this branch.
+
+## (number at merge) Semantic tool filter (2026-12-02, not compiled)
+
+The filter is covered only against a scripted embedding model, an in-memory index and a scripted tool source; the Redis index has its own test. Not run: a real embedding model group (context-overflow wording of each provider, which error maps to `EmbedFailure::ContextOverflow`), the Redis index under a real tool catalog, and the production tool source and embedder, which do not exist yet (see the P7 ledger).

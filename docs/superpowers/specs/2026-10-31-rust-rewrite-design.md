@@ -2491,6 +2491,8 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - **proxy 模式**（`/mcp/proxy`）：只暴露 `search_tools`、`get_tool_schema`、`call_tool`；工具以不透明 id（`HMAC(状态密钥, server_id ∥ tool 原名)` 截断）引用，不暴露 server 名。`call_tool` 先按 schema 校验参数再走 §8.10.8。
 - 设置读写替代旧 `/get|update/mcp_semantic_filter_settings`、`mcp_tool_search_settings`：管理资源 `mcp-settings`（§8.10 管理 API 表）。
 
+**实现期裁定（E-T24-4）**：过滤是 `pre` 阶段的附属 operation 而非插件，嵌入按嵌入模型组目录价预留上界（无价拒绝），失败开放，`off` 头需要能力 `semantic_filter_opt_out`，索引键按组织与嵌入模型组隔离；详见计划 E-T24-4。
+
 **实现期裁定（E-T24b-1）**：虚拟工具服务在 `app::mcp::features`，目录与调用经 `ToolCatalog`、`ToolInvoker` 两个端口，后者由 `ToolCallPipeline` 实现，所以授权只在管道里决定。proxy 的不透明 id 用对客户端可见的前缀名（目录条目不带原名），密钥环里最新的签发、全部可解析。`core_tools` 由调用方以谓词传入。语义打分、设置读写路由随 Task 24 落地后接入。
 
 #### 8.10.12 网关作为 OAuth 授权服务器与受保护资源

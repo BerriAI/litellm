@@ -2121,7 +2121,7 @@ fn de_capabilities<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<Capabilit
         .collect::<Result<_, _>>()
         .map_err(|_| {
             de::Error::custom(
-                "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out)",
+                "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out, semantic_filter_opt_out)",
             )
         })
 }

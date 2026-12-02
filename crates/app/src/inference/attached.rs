@@ -11,6 +11,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::billing::{
     AttachedRole, CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
 };
+use litellm_domain::controls::RequestControls;
 use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::guardrails::block::GuardrailBlocked;
@@ -167,6 +168,24 @@ impl AttachedPlan {
         Ok(AttachedPlan { items })
     }
 
+    /// The plan with `extra` operations mounted after the ones it holds, numbered again in the
+    /// fixed role order.
+    pub fn with(self, extra: Vec<AttachedDraft>) -> Result<AttachedPlan, AttachedError> {
+        let mut drafts: Vec<AttachedDraft> = self
+            .items
+            .into_iter()
+            .map(|item| AttachedDraft {
+                role: item.role,
+                resource: item.resource,
+                bound: item.bound,
+                charge: item.charge,
+                phase: item.phase,
+            })
+            .collect();
+        drafts.extend(extra);
+        AttachedPlan::freeze(drafts)
+    }
+
     pub fn items(&self) -> &[AttachedItem] {
         &self.items
     }
@@ -234,6 +253,8 @@ pub struct AttachedCall<'a> {
     pub request: &'a Value,
     /// The guardrails bound to the request.
     pub guardrails: &'a BoundGuardrails,
+    /// The controls the request carried, judged against its principal at step 1.
+    pub controls: &'a RequestControls,
     /// The catalog and price version the call is priced by.
     pub snapshot: &'a Snapshot,
     pub price: PriceVersion,
@@ -359,6 +380,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         group: ModelGroupId,
         request: &Value,
         guardrails: &BoundGuardrails,
+        controls: &RequestControls,
         (snapshot, price, max_output, priced_at): (&Snapshot, PriceVersion, u64, jiff::Timestamp),
     ) -> Result<AttachedPlan, AppError> {
         let call = AttachedCall {
@@ -366,6 +388,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             group,
             request,
             guardrails,
+            controls,
             snapshot,
             price,
             priced_at,
@@ -465,6 +488,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             group: f.requested.group,
             request: &f.body,
             guardrails: &f.guardrails,
+            controls: &f.controls,
             snapshot: &f.snapshot,
             price: f.price,
             priced_at: f.frozen.priced_at,
@@ -563,6 +587,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 group: f.requested.group,
                 request: &body,
                 guardrails: &f.guardrails,
+                controls: &f.controls,
                 snapshot: &f.snapshot,
                 price: f.price,
                 priced_at: f.frozen.priced_at,
