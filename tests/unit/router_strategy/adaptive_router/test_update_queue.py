@@ -5,7 +5,7 @@ import pytest
 
 from litellm.router_strategy.adaptive_router.config import MIN_BETA_SHAPE
 from litellm.router_strategy.adaptive_router.update_queue import (
-    AdaptiveRouterUpdateQueue
+    AdaptiveRouterUpdateQueue,
 )
 
 
