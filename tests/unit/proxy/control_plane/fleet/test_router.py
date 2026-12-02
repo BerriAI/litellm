@@ -25,6 +25,22 @@ US_TEAMS: Final = "https://us.test/team/list"
 EU_USER_INFO: Final = f"https://eu.test{USER_INFO_PATH}"
 
 
+@pytest.mark.parametrize("suffix", ["managed", "example/desired"])
+def test_managed_model_reads_require_fleet_read(suffix: str) -> None:
+    client, transport, minter = rig({})
+    result: Final = client.get(f"/api/v1/fleet/models/{suffix}", headers=minter.headers(role=USAGE_VIEWER_ROLE))
+    assert result.status_code == 403, result.text
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize("suffix", ["", "/" + "a" * 32 + "/desired"])
+def test_managed_key_reads_require_fleet_read(suffix: str) -> None:
+    client, transport, minter = rig({})
+    result: Final = client.get(f"/api/v1/fleet/keys{suffix}", headers=minter.headers(role=USAGE_VIEWER_ROLE))
+    assert result.status_code == 403, result.text
+    assert transport.calls == []
+
+
 def test_managed_team_routes_have_typed_openapi_contracts() -> None:
     client, _, _ = rig({})
     schema: Final = client.get("/api/v1/openapi.json").json()
@@ -78,6 +94,92 @@ def test_managed_team_budget_rejects_json_boolean() -> None:
         json={"max_budget": True},
     )
     assert response.status_code == 422, response.text
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    (
+        {"api_key": "literal-forbidden-credential"},
+        {"aws_secret_access_key": "literal-forbidden-credential"},
+        {"extra_headers": {"Authorization": "literal-forbidden-credential"}},
+        {"extras": [{"privateKey": "literal-forbidden-credential"}]},
+    ),
+)
+def test_fleet_model_rejects_raw_credentials_without_echoing_them(params: dict[str, object]) -> None:
+    client, transport, _ = rig({})
+    response: Final = client.put(
+        "/api/v1/fleet/models/example",
+        headers={"Authorization": f"Bearer {MASTER_KEY}"},
+        json={"model_name": "example", "litellm_params": {"model": "openai/example", **params}, "dataplanes": ["eu"]},
+    )
+    assert response.status_code == 422, response.text
+    assert "literal-forbidden-credential" not in response.text
+    assert transport.calls == []
+
+
+def test_fleet_model_allows_credential_references_but_requires_runtime_storage() -> None:
+    client, transport, minter = rig({})
+    path: Final = "/api/v1/fleet/models/example"
+    body: Final = {
+        "model_name": "example",
+        "litellm_params": {
+            "model": "openai/example",
+            "api_key": "os.environ/EXAMPLE_API_KEY",
+            "litellm_credential_name": "regional-credential",
+            "oauth_client_credentials": True,
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+        },
+        "dataplanes": ["eu"],
+    }
+    denied: Final = client.put(path, headers=minter.headers("eu", role=EDITOR_ROLE), json=body)
+    unavailable: Final = client.put(path, headers={"Authorization": f"Bearer {MASTER_KEY}"}, json=body)
+    assert denied.status_code == 403, denied.text
+    assert unavailable.status_code == 503, unavailable.text
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        {"tpm_limit": True},
+        {"rpm_limit": -1},
+        {"max_budget": "10"},
+        {"models": None},
+        {"key": "literal-forbidden-credential", "rpm_limit": 2},
+        {"token": "literal-forbidden-credential", "rpm_limit": 2},
+        {},
+    ),
+)
+def test_fleet_key_update_rejects_invalid_or_unmanaged_fields_without_echoing_them(payload: dict[str, object]) -> None:
+    client, transport, _ = rig({})
+    result: Final = client.put(
+        "/api/v1/fleet/keys/" + "a" * 32,
+        headers={"Authorization": f"Bearer {MASTER_KEY}"},
+        json={"dataplanes": ["eu"], **payload},
+    )
+    assert result.status_code == 422, result.text
+    assert "literal-forbidden-credential" not in result.text
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    (
+        ("POST", "/adopt", {"key_alias": "finance", "dataplanes": ["eu"]}),
+        ("PUT", "/" + "a" * 32, {"tpm_limit": 0, "models": [], "max_budget": None, "dataplanes": ["eu"]}),
+    ),
+)
+def test_fleet_key_writes_require_fleet_write_and_runtime_storage(
+    method: str, path: str, payload: dict[str, object]
+) -> None:
+    client, transport, minter = rig({})
+    url: Final = f"/api/v1/fleet/keys{path}"
+    denied: Final = client.request(method, url, headers=minter.headers(role="viewer"), json=payload)
+    unavailable: Final = client.request(method, url, headers={"Authorization": f"Bearer {MASTER_KEY}"}, json=payload)
+    assert denied.status_code == 403, denied.text
+    assert unavailable.status_code == 503, unavailable.text
     assert transport.calls == []
 
 

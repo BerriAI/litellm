@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from litellm.proxy.control_plane.store.migrate import ADVISORY_LOCK, VERSION_TABLE, engine_for, head_revision
 from litellm.proxy.control_plane.store.models import Entry, Kind
-from litellm.proxy.control_plane.store.schema import dataplanes, fleet_teams, roles
+from litellm.proxy.control_plane.store.schema import dataplanes, fleet_keys, fleet_models, fleet_teams, roles
 
 
 class Transaction(Protocol):
@@ -103,12 +103,22 @@ class PostgresStore:
             return tuple(result.scalars()) == (head_revision(),)
 
     @asynccontextmanager
-    async def transaction(self, *, fleet_team_id: str | None = None) -> AsyncGenerator[PostgresTransaction]:
+    async def transaction(
+        self, *, fleet_team_id: str | None = None, fleet_model_id: str | None = None, fleet_key_id: str | None = None
+    ) -> AsyncGenerator[PostgresTransaction]:
         async with self.engine.begin() as connection:
             if fleet_team_id is not None:
                 # Wait for the team's reconciler before taking the global configuration lock.
                 await connection.execute(
                     select(fleet_teams.c.id).where(fleet_teams.c.id == fleet_team_id).with_for_update()
+                )
+            if fleet_model_id is not None:
+                await connection.execute(
+                    select(fleet_models.c.id).where(fleet_models.c.id == fleet_model_id).with_for_update()
+                )
+            if fleet_key_id is not None:
+                await connection.execute(
+                    select(fleet_keys.c.id).where(fleet_keys.c.id == fleet_key_id).with_for_update()
                 )
             await connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": ADVISORY_LOCK})
             yield PostgresTransaction(connection)
