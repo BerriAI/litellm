@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO autorouter_baseline_comparisons\n               (scope, team_id, key_id, session_hash, router_group_id, initial_equivalent)\n             VALUES ($1, $2, $3, $4, $5, $6)\n             ON CONFLICT (scope) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d35412fc3789edfc435926cb4c9d3800a3b0b7de682848e38fe2513ea9a6c7f8"
+}

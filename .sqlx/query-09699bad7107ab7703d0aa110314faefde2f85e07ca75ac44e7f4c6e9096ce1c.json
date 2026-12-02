@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE smart_router_session_rollups SET\n           first_turn_at = timestamptz 'epoch' + $5::bigint * interval '1 microsecond',\n           last_turn_at = timestamptz 'epoch' + $6::bigint * interval '1 microsecond',\n           last_group = $7, models = $8, turns = $9, unordered_turns = $10, covered_turns = $11,\n           cache_hits = $12, same_turns = $13, same_hits = $14, first_visit_turns = $15,\n           first_visit_hits = $16, return_turns = $17, return_hits = $18,\n           return_expired_misses = $19, return_within_ttl_misses = $20, ttl_5m_turns = $21,\n           ttl_1h_turns = $22, total_tokens = $23, cost = $24, saved_cost = $25,\n           classifier_cost = $26, classifier_cost_recorded_turns = $27, tier_turns = $28,\n           baseline_models = $29\n         WHERE router_group_id = $1 AND principal_kind = $2 AND principal_id = $3\n           AND session_hash = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Int8",
+        "Numeric",
+        "Numeric",
+        "Numeric",
+        "Int4",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "09699bad7107ab7703d0aa110314faefde2f85e07ca75ac44e7f4c6e9096ce1c"
+}
