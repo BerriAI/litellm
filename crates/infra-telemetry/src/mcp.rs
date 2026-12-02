@@ -4,8 +4,7 @@
 use std::time::Duration;
 
 use litellm_ports::telemetry::McpMetrics;
-use prometheus::{CounterVec, Gauge, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry};
-use rust_decimal::prelude::ToPrimitive;
+use prometheus::{CounterVec, Gauge, HistogramOpts, HistogramVec, Opts, Registry};
 
 use crate::metrics::MetricsRegistry;
 
@@ -20,7 +19,6 @@ pub(crate) struct McpFamilies {
     stream_handoffs: prometheus::Counter,
     replay_gaps: prometheus::Counter,
     oauth_refreshes: CounterVec,
-    sandbox_instances: GaugeVec,
 }
 
 fn register<C: prometheus::core::Collector + Clone + 'static>(
@@ -86,16 +84,6 @@ impl McpFamilies {
                     &["result"],
                 )?,
             )?,
-            sandbox_instances: register(
-                registry,
-                GaugeVec::new(
-                    Opts::new(
-                        "litellm_sandbox_instances",
-                        "Sandbox instances the runner reports, by state.",
-                    ),
-                    &["state"],
-                )?,
-            )?,
         })
     }
 }
@@ -133,12 +121,5 @@ impl McpMetrics for MetricsRegistry {
 
     fn oauth_refresh(&self, result: &'static str) {
         self.mcp.oauth_refreshes.with_label_values(&[result]).inc();
-    }
-
-    fn sandbox_instances(&self, state: &'static str, count: u64) {
-        self.mcp
-            .sandbox_instances
-            .with_label_values(&[state])
-            .set(count.to_f64().unwrap_or(f64::MAX));
     }
 }

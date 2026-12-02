@@ -418,7 +418,8 @@ macro_rules! user_stack {
         redis: $redis:ident, keys: $keys:ident, identity: $identity:ident,
         credentials: $credentials:ident, credential_service: $credential_service:ident,
         resolver: $resolver:ident, stop: $stop:ident, set: $set:ident,
-        clock: $clock:ident, ids: $ids:ident, stdio: $stdio:ident;
+        clock: $clock:ident, ids: $ids:ident, stdio: $stdio:ident,
+        metrics: $metrics:expr;
         tokens: $tokens:ident, user_credentials: $user_credentials:ident,
         upstream_credentials: $upstream_credentials:ident, connector: $connector:ident
     ) => {
@@ -461,7 +462,8 @@ macro_rules! user_stack {
                 Arc::clone(&$clock),
                 Arc::clone(&$ids),
                 token_config,
-            ),
+            )
+            .with_metrics(Arc::clone(&$metrics)),
             TokenExchangeClient::new(
                 oauth_http.clone(),
                 flows(),
@@ -469,7 +471,8 @@ macro_rules! user_stack {
                 lock(),
                 Arc::clone(&$clock),
                 token_config,
-            ),
+            )
+            .with_metrics(Arc::clone(&$metrics)),
             IdJagClient::new(
                 oauth_http.clone(),
                 flows(),
@@ -478,7 +481,8 @@ macro_rules! user_stack {
                 Arc::clone(&$clock),
                 Arc::clone(&$ids),
                 token_config,
-            ),
+            )
+            .with_metrics(Arc::clone(&$metrics)),
         ));
         let authorization_code = AuthorizationCodeClient::new(
             oauth_http.clone(),
@@ -601,7 +605,8 @@ pub(crate) async fn gateway(
     user_stack! {
         cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
         identity: identity, credentials: credentials, credential_service: credential_service,
-        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio;
+        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio,
+        metrics: metrics;
         tokens: _tokens, user_credentials: _user_credentials,
         upstream_credentials: upstream_credentials, connector: connector
     }
@@ -981,10 +986,12 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
     })
     .await?
     .map(|(connector, _)| connector);
+    let admin_metrics: Arc<dyn McpMetrics> = Arc::new(litellm_ports::telemetry::NoopMcpMetrics);
     user_stack! {
         cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
         identity: identity, credentials: credentials, credential_service: credential_service,
-        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio;
+        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio,
+        metrics: admin_metrics;
         tokens: _tokens, user_credentials: user_credentials,
         upstream_credentials: upstream_credentials, connector: connector
     }
