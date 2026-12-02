@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.thinking_text_layout import (
     TextRun,
     ThinkingRun,
     ThinkingTextLayout,
+    delta_thinking_run,
     interleaved_layout,
     layout_hidden_param,
 )
@@ -176,14 +177,6 @@ def _delta_carries_output(delta: ChatCompletionDelta) -> bool:
 
 def _delta_carries_reasoning_and_answer(delta: ChatCompletionDelta) -> bool:
     return _delta_opens_reasoning(delta) and bool(delta.content or delta.tool_calls)
-
-
-def _delta_thinking_run(delta: ChatCompletionDelta) -> ThinkingRun:
-    reasoning: Final = attribute_or_none(delta, "reasoning_content")
-    return ThinkingRun(
-        blocks=sum(map(_is_signed_thinking_block, attribute_items(delta, "thinking_blocks"))),
-        chars=len(reasoning) if isinstance(reasoning, str) else 0,
-    )
 
 
 _CLIENT_TOOL_TYPES: Final = frozenset({"function", "custom", "namespace"})
@@ -1066,10 +1059,19 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 dict[str, object], response_hidden_params.setdefault("provider_specific_fields", {})
             )
             provider_specific_fields.update(self._accumulated_provider_specific_fields)
-        streamed_layout: Final = self._streamed_layout()
-        if response is not None and streamed_layout is not None:
-            get_or_create_hidden_params(response)[THINKING_TEXT_LAYOUT_KEY] = layout_hidden_param(streamed_layout)
+        if response is not None:
+            self._apply_streamed_layout(response)
         return response
+
+    def _apply_streamed_layout(self, response: ModelResponse) -> None:
+        hidden_params: Final = get_hidden_params(response) or {}
+        layout: Final = self._streamed_layout()
+        if layout is None and THINKING_TEXT_LAYOUT_KEY not in hidden_params:
+            return
+        kept: Final = {name: value for name, value in hidden_params.items() if name != THINKING_TEXT_LAYOUT_KEY}
+        set_hidden_params(
+            response, kept if layout is None else {**kept, THINKING_TEXT_LAYOUT_KEY: layout_hidden_param(layout)}
+        )
 
     @staticmethod
     def _snapshot_chunk_for_stream_chunk_builder(
@@ -1419,7 +1421,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
         if _delta_opens_reasoning(delta) and self._segment_text and self._rolls_over_in_plain_stream():
             self._roll_over_to_next_reasoning_item()
-        run: Final = _delta_thinking_run(delta)
+        run: Final = delta_thinking_run(delta)
         self._segment_thinking = ThinkingRun(
             blocks=self._segment_thinking.blocks + run.blocks, chars=self._segment_thinking.chars + run.chars
         )
@@ -1884,6 +1886,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         if not isinstance(built, ModelResponse):
             return None
+        self._apply_streamed_layout(built)
         responses_api_response: Final = (
             LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
                 request_input=self.request_input,

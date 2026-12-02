@@ -13,7 +13,7 @@ from pydantic import BaseModel
 import litellm
 from litellm import CustomLLM
 from litellm.constants import REDACTED_BY_LITELLM
-from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
@@ -3096,3 +3096,91 @@ def test_responses_over_anthropic_keep_structured_output_in_one_message_when_thi
 
     assert [item.type for item in output] == ["reasoning", "message"]
     assert json.loads(output[1].content[0].text) == json.loads("".join(json_halves))
+
+
+def _stored_story_turn(content: Sequence[Mapping[str, object]], stream: bool) -> Mapping[str, object]:
+    completion: Final = litellm.completion(
+        model=_MODEL,
+        messages=list(_STORY_REQUEST),
+        tools=[{"type": "function", "function": {k: v for k, v in _STORY_WEATHER_TOOL.items() if k != "type"}}],
+        stream=stream,
+        api_key="mock_api_key",
+    )
+    chat_completion: Final = litellm.stream_chunk_builder(list(completion)) if stream else completion
+    return {
+        "request_id": "chatcmpl-story-turn",
+        "call_type": "aresponses",
+        "session_id": "session-story",
+        "proxy_server_request": {"model": _MODEL, "input": list(_STORY_REQUEST), "tools": [_STORY_WEATHER_TOOL]},
+        "response": StandardLoggingPayloadSetup.get_final_response_obj(
+            response_obj=chat_completion.model_dump(), init_response_obj=chat_completion, kwargs={}
+        ),
+    }
+
+
+def _story_follow_up(content: Sequence[Mapping[str, object]]) -> list[object]:
+    if content[-1]["type"] == "tool_use":
+        return [{"type": "function_call_output", "call_id": content[-1]["id"], "output": "Sunny"}]
+    return list(_STORY_FOLLOW_UP)
+
+
+@_INTERLEAVED_TURNS
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.asyncio
+async def test_previous_response_id_sends_a_stored_interleaved_turn_back_in_its_original_order(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool
+) -> None:
+    route: Final = _story_output(respx_mock, content, stream)
+    stored_turn: Final = _stored_story_turn(content, stream)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-story-turn",
+            input=_story_follow_up(content),
+            tools=[_STORY_WEATHER_TOOL],
+            api_key="mock_api_key",
+            client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
+        )
+
+    assert _sent_assistant_content(route) == [
+        {key: value for key, value in block.items() if key != "citations"} for block in content
+    ]
+
+
+def test_streamed_interleaved_thinking_that_stays_merged_completes_with_the_items_it_streamed(
+    respx_mock: respx.MockRouter,
+) -> None:
+    _story_output(respx_mock, _INTERLEAVED_SUMMARIZED, stream=True)
+
+    events: Final = tuple(
+        litellm.responses(
+            model=_MODEL,
+            input=list(_STORY_REQUEST),
+            tools=[{"type": "web_search"}, _STORY_WEATHER_TOOL],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    added: Final = [
+        (event.item.type, event.item.id)
+        for _, event in _item_events(events, ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED)
+    ]
+    assert added[0][0] == "reasoning"
+    assert [(item.type, item.id) for item in events[-1].response.output] == added
+
+
+def test_logging_a_responses_api_turn_with_interleaved_thinking_keeps_its_output_items(
+    respx_mock: respx.MockRouter,
+) -> None:
+    _story_output(respx_mock, _INTERLEAVED_SUMMARIZED, stream=False)
+    response: Final = litellm.responses(
+        model=_MODEL, input=list(_STORY_REQUEST), tools=[_STORY_WEATHER_TOOL], api_key="mock_api_key"
+    )
+
+    logged: Final = StandardLoggingPayloadSetup.get_final_response_obj(
+        response_obj=response.model_dump(), init_response_obj=response, kwargs={}
+    )
+
+    assert logged == response.model_dump()

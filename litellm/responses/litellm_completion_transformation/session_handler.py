@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.thinking_text_layout import replay_messages
 from litellm.litellm_core_utils.tool_fields import (
     SentToolNames,
     chat_member_name,
@@ -918,7 +919,9 @@ class ResponsesSessionHandler:
             declared_tool_names,
         )
         chat_completion_messages: Final = tuple(
-            choice.message for choice in model_response.choices if hasattr(choice, "message")
+            chain.from_iterable(
+                replay_messages(choice.message) for choice in model_response.choices if hasattr(choice, "message")
+            )
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message)
