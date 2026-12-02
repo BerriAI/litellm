@@ -104,3 +104,23 @@ pub trait AgentIdentityAdminRepo: Send + Sync {
         owner: Option<OrgId>,
     ) -> impl Future<Output = Result<(), BindingWriteError>> + Send;
 }
+
+/// A person who completed an interactive login at a tenant-pinned Microsoft provider, as the
+/// provider asserted them (design §8.23.7): the issuer of the tenant, the tenant, and the person's
+/// object id (`oid`) there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSubjectLogin {
+    pub user: litellm_domain::ids::UserId,
+    pub issuer: String,
+    pub tenant_id: String,
+    pub oid: String,
+}
+
+/// Told about every such login, so a delegated token of that person can be accepted later. It
+/// cannot fail the login, so it reports nothing back.
+pub trait VerifiedSubjectSink: Send + Sync {
+    fn register<'a>(
+        &'a self,
+        login: VerifiedSubjectLogin,
+    ) -> futures_util::future::BoxFuture<'a, ()>;
+}

@@ -1,12 +1,13 @@
 //! The identity check's reads of the agent registry (design §8.23.7): an agent with its binding,
 //! the verified subjects, and the record that an identity authenticated.
 
+use futures_util::future::BoxFuture;
 use litellm_domain::ids::{AgentId, OrgId};
 use litellm_domain::platform::agent::identity::IdentityBinding;
 use litellm_domain::platform::agent::record::ExecutionMode;
 use litellm_ports::agent_identity::{
     AgentIdentityAdminRepo, AgentIdentityError, AgentIdentityRepo, BindingDraft, BindingWriteError,
-    ManagedAgentRow,
+    ManagedAgentRow, VerifiedSubjectLogin, VerifiedSubjectSink,
 };
 use litellm_ports::config::ConfigScope;
 use litellm_ports::tenancy::AuditEntry;
@@ -314,5 +315,30 @@ impl AgentIdentityAdminRepo for PgAgentIdentityRepo {
         .map_err(write_db)?;
         audit_and_bump(&mut tx, audit, "agent.identity.unbind", agent, owner).await?;
         tx.commit().await.map_err(write_db)
+    }
+}
+
+impl VerifiedSubjectSink for PgAgentIdentityRepo {
+    fn register<'a>(&'a self, login: VerifiedSubjectLogin) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // The first user an object id is linked to keeps it: another account that arrives
+            // with the same object id only refreshes nothing.
+            let written = sqlx::query!(
+                "INSERT INTO verified_subjects (id, issuer, tenant_id, oid, kind, user_id, verified_via)
+                 VALUES ($1, $2, $3, $4, 'human', $5, 'sso_interactive')
+                 ON CONFLICT (issuer, tenant_id, oid) DO UPDATE SET verified_at = now()
+                   WHERE verified_subjects.user_id IS NOT DISTINCT FROM EXCLUDED.user_id",
+                to_uuid(ulid::Ulid::new()),
+                login.issuer,
+                login.tenant_id,
+                login.oid,
+                to_uuid(login.user.ulid())
+            )
+            .execute(&self.pool)
+            .await;
+            if let Err(error) = written {
+                tracing::error!(%error, "a verified subject could not be recorded");
+            }
+        })
     }
 }
