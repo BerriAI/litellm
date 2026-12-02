@@ -699,6 +699,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 requested.group,
                 &value,
                 &guardrails,
+                &controls,
                 (&snapshot, price, max_output, priced_at),
             )
             .await?;

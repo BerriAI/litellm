@@ -19,6 +19,7 @@ pub mod round;
 pub mod sandbox_instances;
 pub mod server_credentials;
 pub mod server_ops;
+pub mod semantic_filter;
 pub mod servers;
 pub mod session;
 pub mod sessions;

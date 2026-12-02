@@ -120,6 +120,16 @@ pub struct HeaderControls {
     pub semantic_filter_tools: Vec<String>,
 }
 
+impl HeaderControls {
+    /// Whether `x-litellm-semantic-filter` asks to switch the filter off, which widens the tool
+    /// set the request sends and so needs a capability.
+    pub fn semantic_filter_off(&self) -> bool {
+        self.semantic_filter
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case("off"))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CacheControls {
@@ -752,6 +762,7 @@ fn is_set(field: ControlField, c: &RequestControls) -> bool {
         ControlField::AgentId => c.headers.agent_id.is_some(),
         ControlField::SemanticFilter => c.headers.semantic_filter.is_some(),
         ControlField::SemanticFilterTools => !c.headers.semantic_filter_tools.is_empty(),
+        ControlField::SemanticFilterOptOut => c.headers.semantic_filter_off(),
     }
 }
 
