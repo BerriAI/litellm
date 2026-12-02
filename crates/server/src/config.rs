@@ -467,6 +467,18 @@ impl BootstrapConfig {
                     "overlaps link-local, metadata, multicast or unspecified addresses",
                 ));
             }
+            if self
+                .catalog
+                .beta_headers
+                .allow_private_cidrs
+                .iter()
+                .any(overlaps)
+            {
+                return Err(invalid(
+                    "catalog.beta_headers.allow_private_cidrs",
+                    "overlaps link-local, metadata, multicast or unspecified addresses",
+                ));
+            }
         }
         Ok(())
     }
