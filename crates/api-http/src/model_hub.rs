@@ -61,10 +61,10 @@ pub struct ModelHubInfoReply {
     pub useful_links: Vec<String>,
 }
 
-struct HubState<S> {
-    service: Arc<S>,
-    limiter: Arc<IpLimiter>,
-    edge: PublicEdge,
+pub(crate) struct HubState<S> {
+    pub(crate) service: Arc<S>,
+    pub(crate) limiter: Arc<IpLimiter>,
+    pub(crate) edge: PublicEdge,
 }
 
 impl<S> Clone for HubState<S> {
@@ -108,7 +108,7 @@ fn group_view(group: PublicGroup) -> ModelHubGroupView {
     }
 }
 
-fn failure(error: HubError) -> Response {
+pub(crate) fn failure(error: HubError) -> Response {
     match error {
         HubError::Disabled => error_reply(StatusCode::NOT_FOUND, "not_found"),
         HubError::Unavailable => {
@@ -117,7 +117,7 @@ fn failure(error: HubError) -> Response {
     }
 }
 
-fn cacheable(mut reply: Response) -> Response {
+pub(crate) fn cacheable(mut reply: Response) -> Response {
     reply
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static(CATALOG_MAX_AGE));
@@ -414,7 +414,7 @@ fn problem_failure(error: HubError) -> Response {
     }
 }
 
-fn admitted<S>(st: &HubState<S>, parts: &Parts) -> Result<(), Response> {
+pub(crate) fn admitted<S>(st: &HubState<S>, parts: &Parts) -> Result<(), Response> {
     admit_public(parts, &st.edge, &st.limiter)
 }
 

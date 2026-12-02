@@ -396,3 +396,28 @@ pub struct PublicAgent {
 pub trait PublicAgents: Send + Sync {
     fn list(&self) -> impl Future<Output = Result<Vec<PublicAgent>, ModelRepoError>> + Send;
 }
+
+/// What the public cost map is made of: the active price catalog document and the gateway-wide
+/// price overrides. An organization's own overrides are not readable through it.
+pub trait PublicCostMapSource: Send + Sync {
+    /// The active price catalog document as stored; `None` while no version is active.
+    fn active_price_catalog(
+        &self,
+    ) -> impl Future<Output = Result<Option<serde_json::Value>, ModelRepoError>> + Send;
+
+    /// The gateway-wide entries (`model -> price fields`) of the newest override version.
+    fn global_price_overrides(
+        &self,
+    ) -> impl Future<Output = Result<serde_json::Map<String, serde_json::Value>, ModelRepoError>> + Send;
+}
+
+/// A remote document that could not be fetched.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("remote document: {0}")]
+pub struct RemoteDocumentError(pub String);
+
+/// One configured remote document (an RSS feed, a preset catalog), fetched through the outbound
+/// URL policy with a time and size bound.
+pub trait RemoteDocument: Send + Sync {
+    fn fetch(&self) -> impl Future<Output = Result<Vec<u8>, RemoteDocumentError>> + Send;
+}

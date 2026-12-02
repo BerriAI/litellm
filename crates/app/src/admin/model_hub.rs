@@ -92,6 +92,29 @@ pub struct HubPage<T> {
     pub has_more: bool,
 }
 
+/// The hub settings while the public catalog is on: the one switch every public catalog route
+/// obeys. A hub setting that was never written, or cannot be read as one, is off; a settings
+/// store that cannot answer is `Unavailable`.
+pub async fn enabled_hub_settings<S: SettingsRepo>(settings: &S) -> Result<HubSettings, HubError> {
+    let stored = settings
+        .get("hub", None, None)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "public_hub_settings_read_failed");
+            HubError::Unavailable
+        })?
+        .ok_or(HubError::Disabled)?;
+    let hub = serde_json::from_value::<HubSettings>(stored.value).map_err(|error| {
+        tracing::error!(%error, "public_hub_settings_unreadable");
+        HubError::Disabled
+    })?;
+    if hub.public_catalog {
+        Ok(hub)
+    } else {
+        Err(HubError::Disabled)
+    }
+}
+
 /// Whether `held` has any of `wanted` (everything matches an empty `wanted`).
 fn any_of(held: &[String], wanted: &[String]) -> bool {
     wanted.is_empty() || held.iter().any(|value| wanted.contains(value))
@@ -228,24 +251,7 @@ impl<G: PublicModelGroups, A: PublicAgents, S: SettingsRepo> PublicModelHub<G, A
 
     /// The hub settings, once the catalog is on.
     async fn enabled_settings(&self) -> Result<HubSettings, HubError> {
-        let stored = self
-            .settings
-            .get("hub", None, None)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, "public_hub_settings_read_failed");
-                HubError::Unavailable
-            })?
-            .ok_or(HubError::Disabled)?;
-        let hub = serde_json::from_value::<HubSettings>(stored.value).map_err(|error| {
-            tracing::error!(%error, "public_hub_settings_unreadable");
-            HubError::Disabled
-        })?;
-        if hub.public_catalog {
-            Ok(hub)
-        } else {
-            Err(HubError::Disabled)
-        }
+        enabled_hub_settings(&self.settings).await
     }
 
     /// The union of the catalog's mode and capability names over the group's deployments.

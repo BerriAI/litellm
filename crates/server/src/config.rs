@@ -1863,7 +1863,8 @@ fn de_cookie_domain<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
 }
 
 /// `[public_catalog]` (design §8.23.17): the per client address limit of the unauthenticated catalog
-/// routes (the model and agent hubs and the MCP registry). Each route group counts its own window.
+/// routes (the model and agent hubs and the reference documents share one window per address; the
+/// MCP registry counts its own) and the remote documents the catalog may fetch.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct PublicCatalogSection {
@@ -1873,6 +1874,17 @@ pub(crate) struct PublicCatalogSection {
     pub(crate) rate_limit_window: Duration,
     /// How many addresses one limiter tracks; a new address is refused while the table is full.
     pub(crate) tracked_addresses: usize,
+    /// `true` serves the bundled blog posts and auto-router presets only and never fetches.
+    pub(crate) offline: bool,
+    /// The docs RSS feed of the blog posts; empty serves the bundled posts only.
+    pub(crate) blog_posts_url: String,
+    /// The auto-router preset catalog, fetched once per process; empty serves the bundled one.
+    pub(crate) autorouter_presets_url: String,
+    /// The longest one remote document fetch may take.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) remote_timeout: Duration,
+    /// The largest remote document accepted, in bytes.
+    pub(crate) remote_max_bytes: usize,
 }
 
 impl Default for PublicCatalogSection {
@@ -1881,6 +1893,11 @@ impl Default for PublicCatalogSection {
             rate_limit_per_window: 60,
             rate_limit_window: Duration::from_secs(60),
             tracked_addresses: 10_000,
+            offline: false,
+            blog_posts_url: "https://docs.litellm.ai/blog/rss.xml".to_owned(),
+            autorouter_presets_url: "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/proxy/public_endpoints/autorouter_presets.json".to_owned(),
+            remote_timeout: Duration::from_secs(5),
+            remote_max_bytes: 4 << 20,
         }
     }
 }
@@ -1904,10 +1921,87 @@ impl PublicCatalogSection {
             self.rate_limit_window.as_secs(),
             1,
             86_400,
-        )
+        )?;
+        within(
+            "public_catalog.remote_timeout",
+            self.remote_timeout.as_secs(),
+            1,
+            60,
+        )?;
+        within(
+            "public_catalog.remote_max_bytes",
+            self.remote_max_bytes,
+            1024,
+            64 << 20,
+        )?;
+        for (key, url) in [
+            ("public_catalog.blog_posts_url", &self.blog_posts_url),
+            (
+                "public_catalog.autorouter_presets_url",
+                &self.autorouter_presets_url,
+            ),
+        ] {
+            Self::checked_url(key, url)?;
+        }
+        Ok(())
     }
 
-    /// A fresh limiter with the configured window; every route group takes its own.
+    /// The `https` URL `raw` names; `None` when it is empty (no remote document).
+    fn checked_url(key: &str, raw: &str) -> Result<Option<url::Url>, ConfigError> {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let url = url::Url::parse(raw)
+            .map_err(|_| invalid(key, "must be an absolute https URL or empty"))?;
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid(key, "must be an https URL without userinfo"));
+        }
+        Ok(Some(url))
+    }
+
+    /// The remote documents the catalog may fetch: the blog feed and the preset catalog, none when
+    /// offline or when the URL is empty.
+    pub(crate) fn remote_documents(
+        &self,
+        http: &litellm_infra_http::HttpClients,
+    ) -> Result<
+        (
+            Option<litellm_infra_catalog::public_documents::HttpDocument>,
+            Option<litellm_infra_catalog::public_documents::HttpDocument>,
+        ),
+        ConfigError,
+    > {
+        let source = |key: &str,
+                      raw: &str|
+         -> Result<
+            Option<litellm_infra_catalog::public_documents::HttpDocument>,
+            ConfigError,
+        > {
+            if self.offline {
+                return Ok(None);
+            }
+            match Self::checked_url(key, raw)? {
+                None => Ok(None),
+                Some(url) => litellm_infra_catalog::public_documents::HttpDocument::new(
+                    http,
+                    url,
+                    self.remote_timeout,
+                    self.remote_max_bytes,
+                )
+                .map(Some)
+                .map_err(|error| invalid(key, error)),
+            }
+        };
+        Ok((
+            source("public_catalog.blog_posts_url", &self.blog_posts_url)?,
+            source(
+                "public_catalog.autorouter_presets_url",
+                &self.autorouter_presets_url,
+            )?,
+        ))
+    }
+
+    /// A fresh limiter with the configured window.
     pub(crate) fn limiter(&self) -> litellm_api_http::mcp::public::IpLimiter {
         litellm_api_http::mcp::public::IpLimiter::new(
             litellm_api_http::mcp::public::PublicRateLimit {

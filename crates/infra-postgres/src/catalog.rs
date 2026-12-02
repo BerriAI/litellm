@@ -20,6 +20,7 @@ use crate::ids::{from_uuid, to_uuid, ts_to_micros};
 use crate::jobs::fence;
 use crate::pools::PgPools;
 use crate::revision::bump;
+use crate::sandbox_profiles::OVERRIDES_KEY;
 
 /// Reads catalog versions through the admin pool; new version ids come from `ids` (D5).
 #[derive(Clone)]
@@ -408,4 +409,59 @@ pub(crate) fn kind_name(kind: DocKind) -> &'static str {
 
 fn db(e: sqlx::Error) -> CatalogStoreError {
     CatalogStoreError::Db(e.to_string())
+}
+
+/// The sources of the public cost map through the admin pool: the active price catalog as stored
+/// and the gateway-wide entries of the newest override version, never an organization's own.
+#[derive(Debug, Clone)]
+pub struct PgPublicCostMap {
+    pool: PgPool,
+}
+
+impl PgPublicCostMap {
+    pub fn new(pools: &PgPools) -> PgPublicCostMap {
+        PgPublicCostMap {
+            pool: pools.admin().clone(),
+        }
+    }
+}
+
+fn cost_map_db(error: impl std::fmt::Display) -> litellm_ports::admin::ModelRepoError {
+    litellm_ports::admin::ModelRepoError::Persistence(error.to_string())
+}
+
+impl litellm_ports::admin::PublicCostMapSource for PgPublicCostMap {
+    async fn active_price_catalog(
+        &self,
+    ) -> Result<Option<serde_json::Value>, litellm_ports::admin::ModelRepoError> {
+        let Some(row) = sqlx::query!(
+            "SELECT content_gz FROM catalog_versions WHERE doc_kind = 'price_catalog' AND is_active"
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(cost_map_db)?
+        else {
+            return Ok(None);
+        };
+        let bytes = gunzip_limited(&row.content_gz, MAX_CATALOG_BYTES).map_err(cost_map_db)?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(cost_map_db)
+    }
+
+    async fn global_price_overrides(
+        &self,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, litellm_ports::admin::ModelRepoError>
+    {
+        let content = sqlx::query_scalar!(
+            "SELECT content FROM price_override_versions ORDER BY revision DESC LIMIT 1"
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(cost_map_db)?;
+        Ok(match content.as_ref().and_then(|c| c.get(OVERRIDES_KEY)) {
+            Some(serde_json::Value::Object(entries)) => entries.clone(),
+            _ => serde_json::Map::new(),
+        })
+    }
 }
