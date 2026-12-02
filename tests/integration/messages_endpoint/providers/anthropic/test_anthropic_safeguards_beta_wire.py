@@ -677,7 +677,7 @@ def test_github_copilot_messages_forward_safeguards_without_deriving_the_beta(
             model: Final = scenario.model(model="github_copilot/claude-sonnet-4-5", api_base=peers.api.url)
             response: Final = _post(owned, messages_body(model, marker), beta=_CLIENT_BETAS_WITH_DANGEROUS)
             _assert_answered(response, marker)
-            observed: Final = _only(peers.api.secure)
+            observed: Final = _only(peers.api.plain)
             _expect_messages(
                 observed,
                 target="/v1/messages",
@@ -712,6 +712,7 @@ def test_github_copilot_accepts_per_message_effort_with_the_client_beta(gateway:
             model: Final = scenario.model(
                 name="claude-opus-5-5",
                 model="github_copilot/claude-opus-5.5",
+                api_base=peers.api.url,
                 model_info={"supports_reasoning": True, "supports_adaptive_thinking": True},
             )
             messages: Final[tuple[JsonValue, ...]] = (
@@ -725,7 +726,7 @@ def test_github_copilot_accepts_per_message_effort_with_the_client_beta(gateway:
                 {"model": model, "max_tokens": 64, "output_config": {"effort": "high"}, "messages": list(messages)},
                 beta=beta,
             )
-            (request,) = peers.api.secure.drain()
+            (request,) = peers.api.plain.drain()
             assert (request.method, request.target) == ("POST", "/v1/messages")
             body: Final = _JSON_OBJECT.validate_json(request.body)
             assert body["messages"] == list(messages)
