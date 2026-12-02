@@ -524,6 +524,20 @@ impl ServiceMetrics for MetricsRegistry {
             .inc_by(records as f64);
     }
 
+    fn request_log_dropped_total(&self) -> u64 {
+        litellm_ports::request_log::DropReason::ALL
+            .iter()
+            .map(|reason| {
+                self.service
+                    .request_log_dropped
+                    .with_label_values(&[reason.name()])
+                    .get()
+            })
+            .sum::<f64>()
+            .to_u64()
+            .unwrap_or(0)
+    }
+
     fn request_log_written(&self, rows: u64) {
         self.service.request_log_written.inc_by(rows as f64);
     }

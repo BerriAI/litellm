@@ -4071,6 +4071,11 @@ pub(crate) struct RequestLogSection {
     /// Days the rollup tables and the health checks are kept.
     pub(crate) rollup_days: u32,
     pub(crate) health_check_days: u32,
+    /// The system warning "request logs are being dropped" (design §8.26.6) fires when more than
+    /// `drop_warning_threshold` records were dropped within the last `drop_warning_window`.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) drop_warning_window: Duration,
+    pub(crate) drop_warning_threshold: u64,
 }
 
 impl Default for RequestLogSection {
@@ -4094,6 +4099,8 @@ impl Default for RequestLogSection {
             query_statement_timeout: Duration::from_secs(10),
             rollup_days: 400,
             health_check_days: 90,
+            drop_warning_window: Duration::from_secs(300),
+            drop_warning_threshold: 0,
         }
     }
 }
@@ -4131,6 +4138,12 @@ impl RequestLogSection {
             if value == 0 {
                 return Err(invalid(key, "must be at least 1"));
             }
+        }
+        if self.drop_warning_window.is_zero() {
+            return Err(invalid(
+                "request_log.drop_warning_window",
+                "must be greater than zero",
+            ));
         }
         if self.batch_interval > self.shutdown_grace {
             return Err(invalid(
