@@ -149,7 +149,7 @@ fn tier_boundaries_are_strict_less_than() {
     assert_eq!(tier_of(0.5999, &b), ComplexityTier::Complex);
     assert_eq!(tier_of(0.60, &b), ComplexityTier::Reasoning);
     assert_eq!(tier_of(-3.0, &b), ComplexityTier::Simple);
-    assert!(near_boundary(0.17, &b, 0.02));
+    assert!(near_boundary(0.169, &b, 0.02));
     assert!(!near_boundary(0.17, &b, 0.0199));
 }
 

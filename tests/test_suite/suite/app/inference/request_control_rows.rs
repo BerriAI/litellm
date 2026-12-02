@@ -636,7 +636,8 @@ fn at_root(name: &str) -> Value {
 async fn legacy_root_body_field_is_refused_naming_its_successor_or_as_rejected() {
     bounded(async {
         let (rig, _) = world("rows_root_fields").await;
-        for (row, old, new) in SUCCESSORS {
+        // A root `caching` is the legacy flag (A.3.13.2), judged by `apply_caching_flag`, not a renamed field.
+        for (row, old, new) in SUCCESSORS.iter().filter(|(_, old, _)| *old != "caching") {
             let error = refusal(rig.call(at_root(old), &[]).await, row);
             assert_eq!(
                 error,
@@ -657,6 +658,13 @@ async fn legacy_root_body_field_is_refused_naming_its_successor_or_as_rejected()
                 "{row}: root {old}"
             );
         }
+        let malformed = refusal(rig.call(at_root("caching"), &[]).await, "A.3.13.2 caching");
+        assert_eq!(
+            malformed,
+            ControlError::Invalid {
+                name: "caching".to_owned(),
+            }
+        );
         assert_eq!(
             rig.stub.calls.load(Ordering::SeqCst),
             0,

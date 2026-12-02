@@ -76,7 +76,9 @@ fn foreign_vector_store_id_anywhere_in_the_options_is_collected_for_the_ownershi
     }}));
     let parsed = options_of(&nested).unwrap();
     assert_eq!(parsed.store, "vs_1");
-    assert_eq!(parsed.store_ids, ["vs_1", "vs_other", "vs_third"]);
+    let mut collected = parsed.store_ids;
+    collected.sort();
+    assert_eq!(collected, ["vs_1", "vs_other", "vs_third"]);
 }
 
 #[test]

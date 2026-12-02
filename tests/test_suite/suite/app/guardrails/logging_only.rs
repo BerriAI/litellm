@@ -888,8 +888,9 @@ impl Billed {
 async fn priced_check_is_run_and_settled_on_the_original_request() {
     bounded(async {
         let b = billed("gr_logging_only_billed", "100.00", PRICED_ROW, true).await;
-        let usage = b.usage(31);
-        let request = usage.request_id;
+        let request = main_operation(&b, None).await;
+        let mut usage = b.usage(31);
+        usage.request_id = request;
         b.handle(31, usage).await;
         assert_eq!(b.calls.load(Ordering::SeqCst), 2, "both sides were checked");
         let written = b.writer.written();
@@ -954,7 +955,9 @@ async fn priced_check_is_run_and_settled_on_the_original_request() {
 async fn hard_budget_exceeded_only_alerts_and_blocks_new_admissions() {
     bounded(async {
         let b = billed("gr_logging_only_budget", "0.0000000001", PRICED_ROW, true).await;
-        b.handle(32, b.usage(32)).await;
+        let mut usage = b.usage(32);
+        usage.request_id = main_operation(&b, None).await;
+        b.handle(32, usage).await;
         let written = b.writer.written();
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].status, GuardrailStatus::NotRun);
@@ -1199,7 +1202,9 @@ async fn the_scope_read_never_consults_credentials() {
             },
         )
         .await;
-        b.handle(43, b.usage(43)).await;
+        let mut usage = b.usage(43);
+        usage.request_id = main_operation(&b, None).await;
+        b.handle(43, usage).await;
         let key = sqlx::query_scalar!(
             "SELECT key_id FROM billing_operations
               WHERE resource_kind = 'guardrail' AND resource_id = $1",
