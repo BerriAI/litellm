@@ -720,6 +720,29 @@ def test_build_responses_kwargs_sends_a_custom_named_deployment_the_effort_its_b
     assert sent_reasoning("azure/my-pro-deployment", base_model_kwargs) == sent_reasoning("azure/gpt-5.4-pro", {})
 
 
+@pytest.mark.parametrize(
+    "base_model_kwargs",
+    [{"base_model": "openai/gpt-5"}, {"model_info": {"base_model": "openai/gpt-5"}}],
+    ids=["litellm_params", "model_info"],
+)
+def test_build_responses_kwargs_sends_a_bare_effort_to_a_custom_named_deployment_whose_base_model_reasons(
+    base_model_kwargs: dict[str, object],
+) -> None:
+    def sent_reasoning(model: str, deployment_kwargs: Mapping[str, object]) -> object:
+        return _build_responses_kwargs(
+            max_tokens=8000,
+            messages=MESSAGES,
+            model=model,
+            output_config={"effort": "high"},
+            extra_kwargs={"custom_llm_provider": "openai", **deployment_kwargs},
+        ).get("reasoning")
+
+    effort_for_the_base_model: Final = sent_reasoning("openai/gpt-5", {})
+
+    assert effort_for_the_base_model is not None
+    assert sent_reasoning("openai/my-gpt5-deployment", base_model_kwargs) == effort_for_the_base_model
+
+
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
 @pytest.mark.parametrize(
     "model_info",

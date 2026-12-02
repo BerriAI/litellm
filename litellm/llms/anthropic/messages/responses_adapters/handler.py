@@ -519,7 +519,9 @@ def _maps_reasoning(
 ) -> bool:
     return bool(thinking) or (
         forwarded_kwargs.get("reasoning_effort") is None
-        and maps_bare_output_effort(model, provider, deployment_model_info=forwarded_kwargs.get("model_info"))
+        and maps_bare_output_effort(
+            model, provider, deployment_model_info=model_info_with_request_base_model(forwarded_kwargs)
+        )
     )
 
 
