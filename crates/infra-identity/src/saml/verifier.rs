@@ -12,6 +12,7 @@ use litellm_domain::identity::provider::SamlConfig;
 use litellm_ports::identity::{
     IdpMetadataStatus, SamlExpectations, SamlRejection, SamlVerifier, SpKeys, VerifiedSaml,
 };
+use litellm_util::jws::MIN_RSA_BITS;
 use rsa::pkcs8::DecodePublicKey;
 use rsa::traits::PublicKeyParts;
 use uppsala::{Document, NodeId};
@@ -28,7 +29,6 @@ const MAX_ENCODED_BYTES: usize = MAX_RESPONSE_BYTES / 3 * 4 + 1024;
 /// Past [`require_coverage`] the consumed assertion is covered by a verified signature, so the
 /// email it carries is the identity provider's own statement.
 const ASSERTION_COVERED: bool = true;
-const MIN_RSA_BITS: usize = 2048;
 const TRUSTED_KEY_ALGORITHMS: [&str; 4] = ["RSA", "EC-P256", "EC-P384", "EC-P521"];
 
 #[derive(Debug, Clone, Copy, Default)]
