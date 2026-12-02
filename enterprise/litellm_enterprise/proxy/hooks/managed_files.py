@@ -25,6 +25,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 from fastapi import HTTPException
+from litellm_enterprise.proxy.common_utils.check_batch_cost import UNPOLLED_BATCH_STATUSES
 from openai import APIConnectionError, AsyncOpenAI
 from openai.types.file_deleted import FileDeleted
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
@@ -41,6 +42,7 @@ from litellm.constants import (
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     MAX_FILE_LIST_LIMIT,
     PENDING_RESPONSE_STATUSES,
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
 from litellm.files.types import FileRetrieveCallOptions, FileRetrieveProvider
 from litellm.integrations.custom_logger import CustomLogger
@@ -146,6 +148,15 @@ else:
     Span = Any
     InternalUsageCache = Any
     PrismaClient = Any
+
+
+def _status_would_hide_batch_from_cost_poller(request_metadata: object, batch: LiteLLMBatch) -> bool:
+    metadata: Final = as_str_mapping(request_metadata)
+    return (
+        metadata is not None
+        and metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is True
+        and batch.status in UNPOLLED_BATCH_STATUSES
+    )
 
 
 def _sanitized_parse_error(e: Exception) -> str:
@@ -2178,19 +2189,22 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                             owner=user_api_key_dict,
                             litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
                         )
-            request_metadata: Final = data.get("litellm_metadata")
-            await self.store_unified_object_id(
-                unified_object_id=response.id,
-                file_object=response,
-                litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-                model_object_id=original_response_id,
-                file_purpose="batch",
-                user_api_key_dict=user_api_key_dict,
-                request_tags=request_tags_from_metadata(request_metadata if isinstance(request_metadata, dict) else {}),
-                persist_attribution=is_batch_create,
-                create_if_missing=is_batch_create,
-                creating_model_id=model_id if is_batch_create else None,
-            )
+            request_metadata: Final = cast(object, data.get("litellm_metadata"))
+            if not _status_would_hide_batch_from_cost_poller(request_metadata, response):
+                await self.store_unified_object_id(
+                    unified_object_id=response.id,
+                    file_object=response,
+                    litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+                    model_object_id=original_response_id,
+                    file_purpose="batch",
+                    user_api_key_dict=user_api_key_dict,
+                    request_tags=request_tags_from_metadata(
+                        request_metadata if isinstance(request_metadata, dict) else {}
+                    ),
+                    persist_attribution=is_batch_create,
+                    create_if_missing=is_batch_create,
+                    creating_model_id=model_id if is_batch_create else None,
+                )
             if not is_batch_create:
                 await self.store_batch_output_file_ownership(
                     response=response,
