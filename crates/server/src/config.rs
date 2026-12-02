@@ -1874,6 +1874,9 @@ pub(crate) struct ConsoleSection {
     pub(crate) root_redirect: String,
     /// The data plane's base URL when it is served from another origin; empty is the same origin.
     pub(crate) data_plane_url: String,
+    /// The console that serves the OAuth connection page when it is not the built-in one (plan
+    /// P7 OD-1); empty keeps the built-in page. The only place `/authorize/flow` redirects to.
+    pub(crate) console_url: String,
     /// Origins of the UI plugins the console may frame.
     pub(crate) frame_origins: Vec<String>,
 }
@@ -1885,6 +1888,7 @@ impl Default for ConsoleSection {
             dist_dir: None,
             root_redirect: "/ui".to_owned(),
             data_plane_url: String::new(),
+            console_url: String::new(),
             frame_origins: Vec::new(),
         }
     }
@@ -1906,6 +1910,22 @@ impl ConsoleSection {
             return Err(invalid(
                 "console.data_plane_url",
                 "must be empty or an absolute http(s) URL",
+            ));
+        }
+        let clean = |url: &str| {
+            Url::parse(url).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.host().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+            })
+        };
+        if !self.console_url.is_empty() && !clean(&self.console_url) {
+            return Err(invalid(
+                "console.console_url",
+                "must be empty or an absolute http(s) URL without user, query or fragment",
             ));
         }
         if self.frame_origins.iter().any(|origin| !absolute(origin)) {

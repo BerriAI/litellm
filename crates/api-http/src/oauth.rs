@@ -370,6 +370,7 @@ pub fn router<S: OAuthFlows, A: SessionFlows>(
         .route("/.well-known/litellm-cli-auth", get(cli_contract::<S, A>))
         .route("/register", post(register::<S, A>))
         .route("/authorize", get(authorize::<S, A>))
+        .route("/authorize/mcp-session", get(authorize::<S, A>))
         .route("/authorize/flow", get(flow_page::<S, A>))
         .route("/authorize/connect", post(connect::<S, A>))
         .route("/authorize/complete", post(complete::<S, A>))
@@ -874,6 +875,14 @@ async fn flow_page<S: OAuthFlows, A: SessionFlows>(
     Admitted(ctx): Admitted,
     parts: Parts,
 ) -> Response {
+    // With a console configured the console serves the page (plan OD-1): the one redirect target
+    // is the configured console, never a value of the request.
+    if let Some(console) = st.service.config().console_flow_url() {
+        return no_store(crate::session::redirect(
+            StatusCode::FOUND,
+            console.as_str(),
+        ));
+    }
     let (Some(user), Some(handle)) = (
         session_user(&st, &parts, &ctx, false, None).await,
         flow_handle(&parts),
@@ -1592,6 +1601,7 @@ pub fn unconfigured_router() -> Router {
         "/oauth/device_authorization",
         "/register",
         "/authorize",
+        "/authorize/mcp-session",
         "/authorize/flow",
         "/authorize/connect",
         "/authorize/complete",

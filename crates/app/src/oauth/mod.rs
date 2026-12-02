@@ -55,6 +55,10 @@ pub struct OAuthConfig {
     pub cimd_ttl: Duration,
     /// The poll interval a device authorization announces.
     pub device_interval: Duration,
+    /// The console that replaces the built-in connection page (plan OD-1): the one place
+    /// `/authorize/flow` may redirect to. Only a configured value ever is a target; nothing a
+    /// request carries is.
+    console_url: Option<Url>,
 }
 
 impl OAuthConfig {
@@ -67,7 +71,33 @@ impl OAuthConfig {
             manual_code_ttl: MANUAL_CODE_TTL,
             cimd_ttl: Duration::from_secs(24 * 3_600),
             device_interval: Duration::from_secs(5),
+            console_url: None,
         }
+    }
+
+    /// The configured console. A value that is not an absolute http(s) URL with a host, or that
+    /// carries a user, a query or a fragment, is not kept: the built-in page then serves, and
+    /// nothing redirects.
+    pub fn with_console(mut self, console: Option<Url>) -> OAuthConfig {
+        self.console_url = console.filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        self
+    }
+
+    /// Where the connection page of the console is, when a console is configured: its base with
+    /// the fixed path `authorize/flow`. Never built from a request.
+    pub fn console_flow_url(&self) -> Option<Url> {
+        let console = self.console_url.as_ref()?;
+        let mut target = console.clone();
+        let path = format!("{}/authorize/flow", console.path().trim_end_matches('/'));
+        target.set_path(&path);
+        Some(target)
     }
 
     /// The issuer: the external base without a trailing slash.

@@ -290,7 +290,7 @@ async fn full_request_step_order_with_request_log_enqueue() {
 #[serial(pg_heavy)]
 async fn bad_p10_config_exits_2_with_key_paths_only() {
     let fx = Fixture::new("server_p10_bad_config");
-    let cases: [(&str, toml::Value, &str); 9] = [
+    let cases: [(&str, toml::Value, &str); 11] = [
         (
             "request_log.batch_interval",
             text("30s"),
@@ -320,6 +320,16 @@ async fn bad_p10_config_exits_2_with_key_paths_only() {
             "console.data_plane_url",
             text("ftp://evil-host.example"),
             "console.data_plane_url",
+        ),
+        (
+            "console.console_url",
+            text("https://user:secret@console.example.test/"),
+            "console.console_url",
+        ),
+        (
+            "console.console_url",
+            text("https://console.example.test/?next=elsewhere"),
+            "console.console_url",
         ),
         (
             "request_log.queue_capacity",
