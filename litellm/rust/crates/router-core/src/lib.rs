@@ -141,12 +141,15 @@ pub use crate::{
     },
     call::RouterResponse,
     config::{Op, RouterConfig, RouterDynamicConfig},
-    error::{AttemptError, ConfigError, Error, FailureKind, RaisedAt, RaisedBy, Refused},
+    error::{
+        AttemptError, BilledResponse, ConfigError, Error, FailureKind, RaisedAt, RaisedBy, Refused,
+    },
     health::{Clock, Health, Outcome, SystemClock},
     host::{
         Attempt, AttemptFailure, Blocked, BuildPath, Built, CallError, CallbackFiltered,
-        DeploymentBuildCall, Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost,
-        RouterRequest, RoutingContext, SecretAt, SecretRef, SelectStage, Served,
+        DeploymentBuildCall, Modalities, Provided, Raised, RegistryHost, RetryCause, RouterEvent,
+        RouterHost, RouterRequest, RoutingContext, SecretAt, SecretRef, SelectStage, Served,
+        TokenUsage, TokensUsed,
     },
     outcome::{OutcomeCallbacks, OutcomeWrite},
     prerouting::{PreRoute, PreRouted},
@@ -562,14 +565,8 @@ impl Router {
         outcome: Outcome,
     ) -> Result<bool, Error> {
         match outcome {
-            Outcome::Success { total_tokens } => self
-                .report_success(
-                    cache,
-                    id,
-                    total_tokens as f64,
-                    1.0,
-                    SuccessReport::default(),
-                )
+            Outcome::Success { used } => self
+                .report_success(cache, id, used, None, SuccessReport::default())
                 .await
                 .map(|_| false),
             Outcome::Failure(failure) => self
@@ -579,22 +576,25 @@ impl Router {
         }
     }
 
-    /// A success a logging callback saw (`deployment_callback_on_success`): counted for a
-    /// configured deployment, with its tokens and requests when it tracks usage. Returns the
-    /// window it added usage to (`_increment_deployment_usage`), else `None`.
+    /// A success a logging callback saw (`deployment_callback_on_success`), or a stream's that
+    /// ended: counted for a configured deployment, with its tokens and request when it tracks
+    /// usage. `counted` is the part of `used` its attempt already counted along with its request,
+    /// so only the rest is added; the checks' token windows settle on all of `used`, since an
+    /// attempt that reports its success later settles nothing itself. Returns the window it added
+    /// usage to (`_increment_deployment_usage`), else `None`.
     pub async fn report_success<C: RouterCache>(
         &self,
         cache: &C,
         id: &str,
-        total_tokens: f64,
-        requests: f64,
+        used: Option<TokensUsed>,
+        counted: Option<u64>,
         report: SuccessReport,
     ) -> Result<Option<UsageWindow>, Error> {
         report
             .callbacks
             .record(
                 OutcomeWrite::Success,
-                self.reported_success(cache, id, total_tokens, requests, &report),
+                self.reported_success(cache, id, used, counted, &report),
             )
             .await
     }
@@ -603,26 +603,15 @@ impl Router {
         &self,
         cache: &C,
         id: &str,
-        total_tokens: f64,
-        requests: f64,
+        used: Option<TokensUsed>,
+        counted: Option<u64>,
         report: &SuccessReport,
     ) -> Result<Option<UsageWindow>, Error> {
         let snapshot = self.core.snapshot.load_full();
         let Some(deployment) = snapshot.registry.deployment(id) else {
             return Ok(None);
         };
-        self.core
-            .config
-            .pre_call_checks
-            .settle(
-                cache,
-                pre_call_checks::Settled::LoggedUsage {
-                    deployment: &deployment,
-                    total_tokens: total_tokens as u64,
-                },
-                self.core.clock.now(),
-            )
-            .await;
+        self.settle_used(cache, &deployment, used).await;
         let health = self.health(cache);
         health.count_success(id).await?;
         if !report
@@ -631,29 +620,60 @@ impl Router {
         {
             return Ok(None);
         }
+        let total = used.map_or(0, |used| used.total);
+        let (tokens, requests) = match counted {
+            Some(counted) => (total.saturating_sub(counted), 0.0),
+            None => (total, 1.0),
+        };
         health
             .add_usage(
                 &deployment,
                 report.usage_model.as_deref(),
-                total_tokens,
+                tokens as f64,
                 requests,
             )
             .await
     }
 
-    /// `sync_deployment_callback_on_success`: count a success against `id`, configured or not.
-    /// Returns whether it counted one.
+    /// `sync_deployment_callback_on_success`: count a success against `id`, configured or not,
+    /// and settle the checks' token windows on what a sync stream that ended `used`. Returns
+    /// whether it counted one.
     pub async fn count_success<C: RouterCache>(
         &self,
         cache: &C,
         id: &str,
+        used: Option<TokensUsed>,
         callbacks: OutcomeCallbacks,
     ) -> Result<bool, Error> {
+        if let Some(deployment) = self.core.snapshot.load().registry.deployment(id) {
+            self.settle_used(cache, &deployment, used).await;
+        }
         callbacks
             .record(OutcomeWrite::Success, async {
                 self.health(cache).count_success(id).await.map(|()| true)
             })
             .await
+    }
+
+    /// The `settle` stage of the checks the core runs, for tokens an attempt did not settle itself.
+    async fn settle_used<C: RouterCache>(
+        &self,
+        cache: &C,
+        deployment: &Deployment,
+        used: Option<TokensUsed>,
+    ) {
+        let Some(used) = used else {
+            return;
+        };
+        self.core
+            .config
+            .pre_call_checks
+            .settle(
+                cache,
+                pre_call_checks::Settled::LoggedUsage { deployment, used },
+                self.core.clock.now(),
+            )
+            .await;
     }
 
     /// A failure the router did not see itself: counted against `id` (known or not), then

@@ -29,6 +29,7 @@ from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
 from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.redis.stores.router_session_pins.keys import PinKey
+from litellm.router_rust.tokens_used import TokensUsed
 from litellm.rust_bridge.database import NativeClientIdentity, NativeDatabaseEvents
 from litellm.rust_bridge.execution import Execution
 from litellm.rust_bridge.public_call import NativeCall
@@ -3445,18 +3446,21 @@ class RouterCoreHandle:
         batch_api: bool = False,
     ) -> RouterCall[_FailureReportSteps]: ...
     # A success a logging callback saw, driven like `report_failure`; `done` carries `key`.
+    # `used` is the answer's `TokensUsed`, None when it used none; `counted` is the part of its total the attempt already counted
+    # with its request.
     def report_success(
         self,
         id: str,
-        total_tokens: float,
-        requests: float,
+        used: TokensUsed | None,
+        counted: int | None = None,
         usage_model: str | None = None,
         tracks_usage: bool | None = None,
         callbacks: Mapping[str, bool] | None = None,
     ) -> RouterCall[_SuccessReportSteps]: ...
-    # Count a success against any id, driven like `report_failure`; `done` carries `counted`.
+    # Count a success against any id, driven like `report_failure`; `done` carries `counted`. `used`
+    # (the answer's `TokensUsed`) settles a sync stream's tokens.
     def count_success(
-        self, id: str, callbacks: Mapping[str, bool] | None = None
+        self, id: str, used: TokensUsed | None, callbacks: Mapping[str, bool] | None = None
     ) -> RouterCall[_SuccessReportSteps]: ...
     # Every deployment as a `model_list` entry, in config order.
     def deployments(self) -> list[dict[str, JsonValue]]: ...

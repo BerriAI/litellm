@@ -259,6 +259,7 @@ from litellm.router_rust.surface.settings import (
     request_timeout,
     settings_view,
 )
+from litellm.router_rust.tokens_used import BilledResponse, reply_tokens
 from litellm.router_strategy.least_busy import (
     CALL_IDENTITY,
     call_id_of,
@@ -642,12 +643,6 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "llm_provider": bool(getattr(error, "llm_provider", "")),
         "agentic_followup": is_agentic_followup_failure(error),
     }
-
-
-def total_tokens(response: object) -> int:
-    usage: Final = getattr(response, "usage", None)
-    tokens: Final = getattr(usage, "total_tokens", None)
-    return tokens if isinstance(tokens, int) else 0
 
 
 # --- settings -----------------------------------------------------------------------------------
@@ -5489,14 +5484,18 @@ class _Driver:
             "uncounted_request": self._plan.sync
             or is_batch_retrieve_call_type(logged.get("call_type"))
             or _raised_before_provider(error),
-            "billed_response_tokens": self._billed_response_tokens(call, error),
+            "billed_response": self._billed_response(call, error),
         }
 
-    def _billed_response_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
+    def _billed_response(self, call: "AttemptCall | None", error: BaseException) -> BilledResponse | None:
+        """An answer the provider billed although the attempt failed on it (``billed_answer``)."""
         billed_answer: Final[object] = getattr(error, "billed_answer", None)
-        if call is None or billed_answer is None or not self._tracks_usage(call, billed_answer, False):
-            return 0
-        return total_tokens(billed_answer)
+        if call is None or billed_answer is None:
+            return None
+        used: Final = reply_tokens(billed_answer)
+        if used is None:
+            return None
+        return BilledResponse(used=used, tracks_usage=self._tracks_usage(call, billed_answer, False))
 
     def _records_blocked(
         self, failed: Mapping[str, object], call: "AttemptCall | None", error: BaseException, in_call: bool
@@ -5544,16 +5543,16 @@ class _Driver:
             # One line per `run_async_fallback` the served hop returns through.
             for _ in range(self._fallback_depth):
                 verbose_router_logger.info("Successful fallback b/w models.")
-        tokens: Final = total_tokens(response)
+        used: Final = reply_tokens(response)
         # A wrapped stream reports its success or failure when it ends; the attempt counts the
         # request and the tokens read so far, which the end's report leaves out.
         # A realtime attempt counts its session's success itself (`attempt`), when it ended cleanly.
         deferred: Final = (stream is not None and stream.reports_outcome) or reports_own_success(call)
         if stream is not None and deferred:
-            stream.counted_tokens = tokens  # rebind-ok: what the end's report leaves out
+            stream.counted_tokens = 0 if used is None else used["total"]  # rebind-ok: counted with its request
         return {
             "ok": True,
-            "total_tokens": tokens,
+            "used": used,
             "blocked": self._blocked(response, host_op),
             "deferred": deferred,
             "tracks_usage": self._tracks_usage(call, response, deferred),
@@ -5666,7 +5665,7 @@ class _Driver:
             return {**self._failed(step, {}, None, error), "recorded": True}
         self._last_response = answered
         self._served = (name, self._request)
-        return {"ok": True, "total_tokens": total_tokens(answered)}
+        return {"ok": True, "used": reply_tokens(answered)}
 
     async def prepare_attempt(self, step: Mapping[str, object]) -> Mapping[str, object] | None:
         """Ready the attempt up to its send, or the failure that ended it unsent."""
@@ -6340,6 +6339,5 @@ __all__ = [
     "RustSettings",
     "attempt_failure",
     "failure_kind",
-    "total_tokens",
     "unsupported_arguments",
 ]

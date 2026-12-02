@@ -94,6 +94,8 @@ pub(super) fn recover(
                     .await
             }
         };
-        response.map(Finish::Call).map_err(|ended| ended.error)
+        response
+            .map(|response| Finish::Call(Box::new(response)))
+            .map_err(|ended| ended.error)
     }))
 }
