@@ -69,7 +69,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
@@ -9725,7 +9725,7 @@ async def test_increment_spend_counter_invalidates_stale_cache_on_redis_failure(
     spend = FakeSpendCounters(memory={"spend:team:redis-fail": 4.0}, fail=True)
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())
 
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await ps.increment_spend_counter_cache(counter_key="spend:team:redis-fail", increment=0.5)
 
     assert spend.memory == {}
@@ -11517,6 +11517,45 @@ class TestTransformRequestOffEventLoop:
         assert response.status_code == 200, response.text
         assert response.json()["raw_request_body"]["model"] == "gpt-5.6-sol"
         assert seen == {"on_event_loop": False}, "return_raw_request ran on the event loop thread"
+
+
+@pytest.mark.parametrize(
+    ("field", "direction", "expected_ids"),
+    [
+        ("created_at", "asc", ("deployment-b", "deployment-c", "deployment-a", "deployment-d")),
+        ("created_at", "desc", ("deployment-a", "deployment-c", "deployment-b", "deployment-d")),
+        ("id", "asc", ("deployment-a", "deployment-b", "deployment-c", "deployment-d")),
+        ("id", "desc", ("deployment-d", "deployment-c", "deployment-b", "deployment-a")),
+    ],
+)
+def test_model_info_sort_agrees_across_replicas(field: str, direction: str, expected_ids: tuple[str, ...]) -> None:
+    def model(deployment_id: str, created_at: str | None) -> dict[str, object]:
+        return {"model_info": {"id": deployment_id, "created_at": created_at}}
+
+    first_replica: Final = [
+        model("deployment-c", "2026-01-01T00:00:00Z"),
+        model("deployment-d", None),
+        model("deployment-b", "2025-12-31T19:00:00-05:00"),
+        model("deployment-a", "2026-01-02T00:00:00Z"),
+    ]
+    second_replica: Final = list(reversed(first_replica))
+
+    def ids(rows: Sequence[Mapping[str, object]]) -> tuple[object, ...]:
+        return tuple(info.get("id") for row in rows if isinstance(info := row["model_info"], Mapping))
+
+    first_sorted: Final = proxy_server_module._sort_models(first_replica, field, direction)
+    second_sorted: Final = proxy_server_module._sort_models(second_replica, field, direction)
+    assert ids(first_sorted) == ids(second_sorted) == expected_ids
+
+
+@pytest.mark.parametrize("field", [None, "model_name"])
+def test_model_info_sort_preserves_input_order_for_default_and_tied_names(field: str | None) -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "shared", "model_info": {"id": "deployment-b"}},
+        {"model_name": "shared", "model_info": {"id": "deployment-a"}},
+    ]
+
+    assert proxy_server_module._sort_models(models, field) == models
 
 
 class TestSortModelsByDisplayName:
@@ -16168,7 +16207,7 @@ async def test_token_counter_loads_a_custom_tokenizer_off_the_event_loop(monkeyp
 
 async def test_token_counter_loads_a_custom_tokenizer_once_per_identifier_revision_and_token(monkeypatch):
     from litellm import Router
-    from litellm.rust_bridge._native import Tokenizer
+    from litellm.rust_bridge._rust import Tokenizer
     from litellm.types.router import DeploymentTypedDict
 
     claude_tokenizer: Final[Tokenizer] = litellm.utils.select_tokenizer("claude-fable-5")["tokenizer"]
@@ -16730,6 +16769,9 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
     assert prometheus.set_spend_capture_rate.call_args_list == [
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
+        call(api_provider="bedrock", capture_rate=None),
+        call(api_provider="azure", capture_rate=None),
+        call(api_provider="vertex_ai", capture_rate=None),
     ]
 
 

@@ -24,9 +24,9 @@ from litellm.proxy.auth.user_api_key_auth import (
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.http_parsing_utils import (
+    cache_form_as_served_body,
     is_form_content_type,
     read_request_body,
-    safe_set_request_parsed_body,
 )
 from litellm.types.decisions import (
     DecisionsRequest,
@@ -287,7 +287,7 @@ async def _systemone_form_body(
         return _InvalidFormBody(unreadable.message)
     form_body: Final = await _form_body(await request.form())
     if isinstance(form_body, _FormBody):
-        safe_set_request_parsed_body(request, form_body.data)
+        cache_form_as_served_body(request, form_body.data)
     return form_body
 
 

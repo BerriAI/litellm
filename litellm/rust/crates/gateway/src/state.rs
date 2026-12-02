@@ -26,7 +26,7 @@ use crate::{
     db,
     gateway_requests::GatewayRequests,
     host::{
-        self, NativeRows,
+        self, RustRows,
         auth::{AuthStore, JwtIo},
     },
     license::build_license,
@@ -47,7 +47,7 @@ pub struct AppState {
     /// Where a virtual key is read from: the auth cache in front of the proxy's database. `None`
     /// without a database.
     pub auth_store: Option<Arc<AuthStore>>,
-    /// HTTP client and document cache for native JWT verification (JWKS, OIDC discovery).
+    /// HTTP client and document cache for Rust JWT verification (JWKS, OIDC discovery).
     pub jwt_io: Arc<JwtIo>,
     pub entitlements: Arc<Entitlements>,
     /// The proxy's `parallel_request_limiter_v3`, which the inference routes' callback stage runs
@@ -220,10 +220,10 @@ impl AppState {
         })
     }
 
-    /// Who the inference routes and `admit` authenticate, which the core decides over the native
+    /// Who the inference routes and `admit` authenticate, which the core decides over the Rust
     /// host: the master key of `config`, and with a database a virtual key it holds. A key's own
     /// budget is checked only with the spend logs, whose counters the budget checks read.
-    pub(crate) fn auth(&self, config: &Config) -> Auth<NativeRows> {
+    pub(crate) fn auth(&self, config: &Config) -> Auth<RustRows> {
         host::auth::auth_over(
             config,
             self.auth_store.clone(),
@@ -286,7 +286,7 @@ pub(crate) fn auth_store(
     AuthStore::new(cache, database)
 }
 
-/// Drops from this process's memory every key a pod evicts, Python or native, for as long as
+/// Drops from this process's memory every key a pod evicts, Python or Rust, for as long as
 /// `cache` lives. The store keeps a copy of each key it reads there, and without this a blocked
 /// key would keep answering from it until the copy expired. A spend reset's counter and floor
 /// reach `spend_counters`, so a spend read never answers the spend from before the reset.
@@ -502,8 +502,8 @@ mod tests {
 
         assert_eq!(
             (
-                keys.cached(&hash("sk-first")).await.is_some(),
-                keys.cached(&hash("sk-second")).await.is_some()
+                keys.find_cached_key(&hash("sk-first")).await.is_some(),
+                keys.find_cached_key(&hash("sk-second")).await.is_some()
             ),
             (first_kept, true)
         );

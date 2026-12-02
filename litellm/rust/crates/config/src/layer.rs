@@ -64,42 +64,42 @@ impl Origins {
 
 /// What a key holds when its variable sets it, `None` for text the key is not read from.
 trait Written: Sized {
-    fn written(text: String) -> Option<Self>;
+    fn from_env_text(text: String) -> Option<Self>;
 }
 
 impl Written for bool {
-    fn written(text: String) -> Option<Self> {
+    fn from_env_text(text: String) -> Option<Self> {
         lax_bool(&text.as_str().into())
     }
 }
 
 impl Written for i64 {
-    fn written(text: String) -> Option<Self> {
+    fn from_env_text(text: String) -> Option<Self> {
         text.trim().parse().ok()
     }
 }
 
 impl Written for String {
-    fn written(text: String) -> Option<Self> {
+    fn from_env_text(text: String) -> Option<Self> {
         Some(text)
     }
 }
 
 impl Written for SecretValue {
-    fn written(text: String) -> Option<Self> {
+    fn from_env_text(text: String) -> Option<Self> {
         Some(Self::new(text))
     }
 }
 
 impl Written for Spelled<f64> {
-    fn written(text: String) -> Option<Self> {
+    fn from_env_text(text: String) -> Option<Self> {
         float(&text).map(Self::Value)
     }
 }
 
 /// The config's `own` value of `key` when it set one, else what `variable` holds, with what the
 /// variable did to the key. A blank variable is unset.
-fn filled<T: Written>(
+fn fill_from_env<T: Written>(
     own: Option<T>,
     environment: &dyn Lookup,
     key: &'static str,
@@ -114,7 +114,7 @@ fn filled<T: Written>(
     else {
         return (None, None);
     };
-    match T::written(text) {
+    match T::from_env_text(text) {
         Some(value) => (Some(value), Some((key, Origin::Set(variable)))),
         None => (None, Some((key, Origin::Unread(variable)))),
     }
@@ -142,7 +142,7 @@ macro_rules! layered {
     ($section:ident, $settings:expr, $environment:expr, $key:literal, [$($field:ident),+ $(,)?]) => {{
         let settings = $settings;
         $(
-            let $field = filled(
+            let $field = fill_from_env(
                 settings.$field,
                 $environment,
                 concat!($key, ".", stringify!($field)),
@@ -178,7 +178,7 @@ impl Config {
         );
         let (reasoning_auto_summary, summarized) =
             reasoning_auto_summary(litellm_settings.reasoning_auto_summary, environment);
-        let (proxy_config_reload_interval_seconds, interval_origin) = filled(
+        let (proxy_config_reload_interval_seconds, interval_origin) = fill_from_env(
             self.general_settings.proxy_config_reload_interval_seconds,
             environment,
             "general_settings.proxy_config_reload_interval_seconds",
@@ -209,7 +209,7 @@ impl Config {
     /// This config with the process's own environment, `process`, under the keys the proxy reads
     /// only from it.
     pub fn with_process_environment(self, process: &dyn Lookup) -> Self {
-        let (request_timeout, timed) = filled(
+        let (request_timeout, timed) = fill_from_env(
             self.litellm_settings.request_timeout,
             process,
             "litellm_settings.request_timeout",

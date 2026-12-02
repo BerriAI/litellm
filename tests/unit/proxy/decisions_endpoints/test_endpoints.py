@@ -24,6 +24,7 @@ import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.decisions_pricing import apply_decisions_pricing
+from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.proxy._lazy_features import LAZY_FEATURES, LazyFeature, attach_lazy_features
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -2398,6 +2399,22 @@ def _serve_cached_key(monkeypatch: pytest.MonkeyPatch, user_key: str, cached_key
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", prisma_with_empty_config())
 
 
+def _inline_image_request(request: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **request,
+        "assets": {"photo-1": {"type": "image", "format": "png", "data_base64": base64.b64encode(_PNG).decode()}},
+    }
+
+
+def _post_image_request(
+    client: TestClient, request: Mapping[str, object], user_key: str, body_kind: Literal["multipart", "json"]
+) -> httpx.Response:
+    headers: Final = {**_IMAGES_HEADER, "authorization": f"Bearer {user_key}"}
+    if body_kind == "multipart":
+        return client.post("/v1/systemone", files=_multipart(request, ("asset-0", _PNG, "image/png")), headers=headers)
+    return client.post("/v1/systemone", json=_inline_image_request(request), headers=headers)
+
+
 @pytest.mark.parametrize("body_kind", ("multipart", "json"))
 def test_a_key_over_its_model_budget_reaches_typesafe_on_its_budget_fallback_model(
     client: TestClient,
@@ -2426,20 +2443,86 @@ def test_a_key_over_its_model_budget_reaches_typesafe_on_its_budget_fallback_mod
         ),
     )
     upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
-    inline_request: Final = {
-        **_IMAGE_REQUEST,
-        "assets": {"photo-1": {"type": "image", "format": "png", "data_base64": base64.b64encode(_PNG).decode()}},
+
+    response: Final = _post_image_request(client, _IMAGE_REQUEST, user_key, body_kind)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **_inline_image_request(_IMAGE_REQUEST),
+        "model": "jev-1.13.0",
     }
-    headers: Final = {**_IMAGES_HEADER, "authorization": f"Bearer {user_key}"}
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_a_key_model_group_alias_reaches_typesafe_as_the_model_it_names(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[{"model_name": "jev", "litellm_params": {"model": "typesafe/jev-1.14.0", "api_key": "k"}}]
+        ),
+    )
+    user_key: Final = "sk-jev-alias"
+    _serve_cached_key(
+        monkeypatch,
+        user_key,
+        UserAPIKeyAuth(
+            token=hash_token(user_key), models=["jev"], router_settings={"model_group_alias": {"jev-stable": "jev"}}
+        ),
+    )
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    request: Final = {**_IMAGE_REQUEST, "model": "jev-stable"}
+
+    response: Final = _post_image_request(client, request, user_key, body_kind)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**_inline_image_request(request), "model": "jev-1.14.0"}
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_a_key_allowed_the_versioned_model_reaches_it_through_its_latest_alias(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    versioned: Final = expand_model_latest_alias("perplexity/pplx-decider-latest")[-1]
+    assert versioned != "perplexity/pplx-decider-latest"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "decider-latest",
+                    "litellm_params": {"model": "perplexity/pplx-decider-latest", "api_key": "k"},
+                },
+                {"model_name": "decider-pinned", "litellm_params": {"model": versioned, "api_key": "k"}},
+            ]
+        ),
+    )
+    user_key: Final = "sk-decider-latest"
+    _serve_cached_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), models=["decider-pinned"]))
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
+    request: Final = {**_REQUEST, "model": "decider-latest"}
+    headers: Final = {"authorization": f"Bearer {user_key}"}
 
     response: Final = (
-        client.post("/v1/systemone", files=_multipart(_IMAGE_REQUEST, ("asset-0", _PNG, "image/png")), headers=headers)
+        client.post("/v1/systemone", files=_multipart(request), headers=headers)
         if body_kind == "multipart"
-        else client.post("/v1/systemone", json=inline_request, headers=headers)
+        else client.post("/v1/systemone", json=request, headers=headers)
     )
 
     assert response.status_code == 200, response.text
-    assert json.loads(upstream.calls[0].request.content) == {**inline_request, "model": "jev-1.13.0"}
+    assert json.loads(upstream.calls[0].request.content) == {
+        **request,
+        "model": versioned.removeprefix("perplexity/"),
+    }
 
 
 async def _status_and_whether_the_body_was_read(multipart: httpx.Request, user_key: str) -> tuple[int, bool]:
