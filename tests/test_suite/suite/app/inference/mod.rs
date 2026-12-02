@@ -16,6 +16,7 @@ mod p8_events;
 mod moderations;
 mod pipeline;
 mod prompt;
+mod rag_query;
 mod rerank_ocr;
 mod search;
 mod search_allowances;

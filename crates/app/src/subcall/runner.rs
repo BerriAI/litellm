@@ -12,7 +12,7 @@ use litellm_domain::billing::{Slot, UsageOrigin};
 use litellm_domain::ids::{OrgId, RequestId};
 use litellm_ports::billing::OperationKey;
 use litellm_ports::provider::UpstreamError;
-use litellm_protocol::{chat, embeddings};
+use litellm_protocol::{chat, embeddings, rerank};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +25,7 @@ use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
     CallPipeline, CallResponse, ChatEndpoint, EmbeddingsEndpoint, Inbound, InternalCall,
-    PipelineServices, ResponseBody,
+    PipelineServices, RerankEndpoint, ResponseBody,
 };
 
 /// The request a subcall belongs to: whose principal it runs as, which request it is a child of,
@@ -126,6 +126,13 @@ pub struct SubCallReply {
 pub struct EmbedReply {
     pub vectors: Vec<Vec<f32>>,
     pub tokens_in: u64,
+}
+
+/// The documents of a rerank in the order the model ranked them: `(index into the request's
+/// documents, relevance score)`, best first as the upstream returned them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerankReply {
+    pub ranked: Vec<(usize, f64)>,
 }
 
 /// The inbound of a call the gateway makes itself: it names no credentials and no client, and
@@ -284,6 +291,26 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
             vectors,
             tokens_in: response.usage.prompt_tokens.unwrap_or_default(),
         })
+    }
+
+    /// `request.documents` ranked against `request.query`, as a child of `parent`.
+    pub async fn rerank(
+        &self,
+        parent: &SubCallParent,
+        request: rerank::Request,
+        opts: SubCallOpts,
+    ) -> Result<RerankReply, SubCallError> {
+        let CallResponse { body, .. } = self.run::<RerankEndpoint>(parent, request, opts).await?;
+        let ResponseBody::Complete(response) = body else {
+            return Err(SubCallError::Internal("not_complete"));
+        };
+        let ranked = response
+            .results
+            .into_iter()
+            .map(|result| Some((usize::try_from(result.index).ok()?, result.relevance_score)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(SubCallError::Internal("unreadable_reply"))?;
+        Ok(RerankReply { ranked })
     }
 }
 
