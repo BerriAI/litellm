@@ -68,7 +68,7 @@ from ..common_utils import (
 )
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
-from litellm.llms.bedrock.chat.converse_transformation import NOVA_GROUNDING_TOOL_NAME, AmazonConverseConfig
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig, is_nova_grounding_tool_use
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
@@ -542,7 +542,9 @@ class AWSEventStreamDecoder:
                 _response_tool_name: Final = start_obj["toolUse"]["name"]
                 response_tool_name: Final = get_bedrock_tool_name(response_tool_name=_response_tool_name)
                 self._current_tool_name = response_tool_name
-                self._used_nova_grounding = self._used_nova_grounding or _response_tool_name == NOVA_GROUNDING_TOOL_NAME
+                self._used_nova_grounding = self._used_nova_grounding or is_nova_grounding_tool_use(
+                    start_obj["toolUse"]
+                )
 
                 # When json_mode is True, suppress the internal json_tool_call
                 # and convert its content to text in delta events instead

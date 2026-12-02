@@ -13788,7 +13788,14 @@ _GROUNDED_TEST_MODEL: Final = "amazon.nova-grounding-cost-test-v1:0"
 
 
 def _nova_grounding_tool_use(tool_use_id: str) -> dict[str, object]:
-    return {"toolUse": {"toolUseId": tool_use_id, "name": "nova_grounding", "input": {"query": "python"}}}
+    return {
+        "toolUse": {
+            "toolUseId": tool_use_id,
+            "name": "nova_grounding",
+            "type": "server_tool_use",
+            "input": {"query": "python"},
+        }
+    }
 
 
 @pytest.mark.parametrize(
@@ -13803,6 +13810,11 @@ def _nova_grounding_tool_use(tool_use_id: str) -> dict[str, object]:
         ),
         pytest.param(
             [{"toolUse": {"toolUseId": "a", "name": "get_weather", "input": {}}}], 0.0, id="caller's own tool"
+        ),
+        pytest.param(
+            [{"toolUse": {"toolUseId": "a", "name": "nova_grounding", "input": {}}}],
+            0.0,
+            id="caller's own tool named nova_grounding",
         ),
     ],
 )
@@ -13850,18 +13862,24 @@ def test_nova_grounding_response_is_charged_once_per_converse_call(
 
 
 @pytest.mark.parametrize(
-    "tool_names, expected_web_search_requests",
-    [((), None), (("get_weather",), None), (("nova_grounding",), 1), (("nova_grounding", "nova_grounding"), 1)],
+    "tool_uses, expected_web_search_requests",
+    [
+        pytest.param((), None, id="no tool"),
+        pytest.param(({"name": "get_weather"},), None, id="caller's own tool"),
+        pytest.param(({"name": "nova_grounding"},), None, id="caller's own tool named nova_grounding"),
+        pytest.param(({"name": "nova_grounding", "type": "server_tool_use"},), 1, id="one search"),
+        pytest.param(({"name": "nova_grounding", "type": "server_tool_use"},) * 2, 1, id="two searches in one call"),
+    ],
 )
 def test_streamed_nova_grounding_reports_one_web_search_request(
-    tool_names: tuple[str, ...], expected_web_search_requests: int | None
+    tool_uses: tuple[dict[str, str], ...], expected_web_search_requests: int | None
 ) -> None:
     from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
 
     decoder: Final = AWSEventStreamDecoder(model="us.amazon.nova-2-lite-v1:0")
-    for index, name in enumerate(tool_names):
+    for index, tool_use in enumerate(tool_uses):
         decoder.converse_chunk_parser(
-            {"start": {"toolUse": {"toolUseId": f"tool-{index}", "name": name}}, "contentBlockIndex": index}
+            {"start": {"toolUse": {"toolUseId": f"tool-{index}", **tool_use}}, "contentBlockIndex": index}
         )
     usage: Final = decoder.converse_chunk_parser(
         {"usage": {"inputTokens": 11, "outputTokens": 4, "totalTokens": 15}}

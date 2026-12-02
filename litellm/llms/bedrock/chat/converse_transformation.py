@@ -184,6 +184,11 @@ BEDROCK_COMPUTER_USE_TOOLS: Final = [
 BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS: Final = 16
 NOVA_GROUNDING_TOOL_NAME: Final = "nova_grounding"
 
+
+def is_nova_grounding_tool_use(tool_use: ToolUseBlock | ToolUseBlockStartEvent) -> bool:
+    return tool_use["name"] == NOVA_GROUNDING_TOOL_NAME and "type" in tool_use
+
+
 # Beta header patterns that are not supported by Bedrock Converse API
 # These will be filtered out to prevent errors
 UNSUPPORTED_BEDROCK_CONVERSE_BETA_PATTERNS: Final = [
@@ -3699,7 +3704,7 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         if message is not None and any(
-            "toolUse" in block and block["toolUse"]["name"] == NOVA_GROUNDING_TOOL_NAME for block in message["content"]
+            "toolUse" in block and is_nova_grounding_tool_use(block["toolUse"]) for block in message["content"]
         ):
             usage.server_tool_use = ServerToolUse(web_search_requests=1)
 
