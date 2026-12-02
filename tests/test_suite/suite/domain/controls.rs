@@ -1720,3 +1720,111 @@ fn semantic_filter_other_values_do_not_switch_the_filter_off() {
         );
     }
 }
+
+#[test]
+fn cache_control_s_maxage_header_is_the_cache_max_age_control() {
+    use std::time::Duration;
+    let seconds = |pairs: &[(&str, &str)]| from_headers(pairs).map(|c| c.cache.max_age);
+    assert_eq!(
+        seconds(&[("Cache-Control", "no-transform, s-maxage=30")]),
+        Ok(Some(Duration::from_secs(30)))
+    );
+    assert_eq!(seconds(&[("cache-control", "max-age=30")]), Ok(None));
+    // the header and the body agree: one control
+    let same = parse_controls(
+        &headers(&[("cache-control", "s-maxage=5")]),
+        Some(&json!({ "cache": { "max_age": 5 } })),
+    );
+    assert_eq!(same.map(|c| c.cache.max_age), Ok(Some(Duration::from_secs(5))));
+    let different = parse_controls(
+        &headers(&[("cache-control", "s-maxage=5")]),
+        Some(&json!({ "cache": { "max_age": 6 } })),
+    );
+    assert_eq!(
+        different,
+        Err(ControlError::Conflict {
+            name: name("cache.max_age")
+        })
+    );
+    assert_eq!(
+        seconds(&[("cache-control", "s-maxage=1, s-maxage=2")]),
+        Err(ControlError::Conflict {
+            name: name("cache.max_age")
+        })
+    );
+    assert_eq!(
+        seconds(&[("cache-control", "s-maxage=soon")]),
+        Err(ControlError::Invalid {
+            name: name("cache.max_age")
+        })
+    );
+}
+
+#[test]
+fn root_body_fields_name_their_successor_and_wire_parameters_pass() {
+    use litellm_domain::controls::check_root_fields;
+    let root = |v: Value| check_root_fields(v.as_object().unwrap());
+    assert_eq!(
+        root(json!({"num_retries": 1})),
+        Err(ControlError::Unknown {
+            name: name("num_retries"),
+            replacement: Some("litellm.num_retries"),
+        })
+    );
+    assert_eq!(
+        root(json!({"max_retries": 1})),
+        Err(ControlError::Rejected {
+            name: name("max_retries"),
+        })
+    );
+    assert_eq!(
+        root(json!({"aws_region_name": "x"})),
+        Err(ControlError::Rejected {
+            name: name("aws_region_name"),
+        })
+    );
+    assert_eq!(
+        root(json!({"model": "m", "messages": [], "user": "u", "metadata": {}, "stream": true})),
+        Ok(())
+    );
+}
+
+#[test]
+fn disable_message_redaction_header_is_the_opt_out_of_logging_redact() {
+    let header = "litellm-disable-message-redaction";
+    assert_eq!(
+        from_headers(&[(header, "true")]).unwrap().logging.redact,
+        Some(false)
+    );
+    assert_eq!(
+        from_headers(&[(header, "TRUE")]).unwrap().logging.redact,
+        Some(false),
+        "the value is read case-insensitively"
+    );
+    assert_eq!(
+        from_headers(&[(header, "false")]).unwrap().logging.redact,
+        None,
+        "false asks for nothing"
+    );
+    assert_eq!(
+        from_headers(&[(header, "yes")]).unwrap_err(),
+        ControlError::Invalid { name: name(header) }
+    );
+    assert_eq!(
+        parse_controls(
+            &headers(&[(header, "true")]),
+            Some(&json!({"logging": {"redact": true}}))
+        )
+        .unwrap_err(),
+        ControlError::Conflict {
+            name: name("logging.redact")
+        },
+        "a body that asks for redaction and a header that switches it off conflict"
+    );
+    let asked = from_headers(&[(header, "true")]).unwrap();
+    assert!(matches!(
+        check_controls(&asked, &ctx()),
+        Err(ControlError::NotPermitted { .. })
+    ));
+    assert!(check_controls(&asked, &permissive()).is_ok());
+}

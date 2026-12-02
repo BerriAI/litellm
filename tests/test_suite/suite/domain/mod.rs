@@ -1,6 +1,7 @@
 mod admission;
 mod agent;
 mod alerting;
+mod alerting_types;
 mod async_jobs;
 mod audit_action;
 mod authz;

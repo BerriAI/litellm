@@ -3116,3 +3116,86 @@ async fn only_a_global_invalidation_triggers_an_evaluation() {
     })
     .await;
 }
+
+/// The `[ENT]` rows of A.3.12 that have a licensed feature: projects and project quotas, key
+/// management enhancements, route checks, the email event destinations and UI customization.
+/// Deny-new-config features refuse a create without a license and allow it with one; skip
+/// features are skipped (with an alert) without a license and run with one.
+#[tokio::test]
+async fn enterprise_capability_rows_are_refused_or_skipped_unlicensed_and_served_licensed() {
+    bounded(async {
+        let env = setup("license_enterprise_rows").await;
+        let deny: [(&str, FeatureId, GatedConfig); 5] = [
+            ("projects and project model quota", FeatureId::Projects, GatedConfig::Count(5)),
+            (
+                "internal user / key enhancement: enforced params",
+                FeatureId::EnforcedParams,
+                GatedConfig::Mounts(["chat".to_owned()].into()),
+            ),
+            (
+                "internal user / key enhancement: key duration",
+                FeatureId::KeyDurationPolicy,
+                GatedConfig::DurationCap(Some(3600)),
+            ),
+            (
+                "route checks: key route acl",
+                FeatureId::KeyRouteAcl,
+                GatedConfig::Routes(["/v1/chat/completions".to_owned()].into()),
+            ),
+            (
+                "route checks: passthrough route acl",
+                FeatureId::PassthroughRouteAcl,
+                GatedConfig::Routes(["/anthropic".to_owned()].into()),
+            ),
+        ];
+        let skip: [(&str, FeatureId); 5] = [
+            ("email event settings: branding", FeatureId::EmailBranding),
+            ("email event settings: sendgrid", FeatureId::AlertEmailSendgrid),
+            ("email event settings: resend", FeatureId::AlertEmailResend),
+            ("UI CRUD: ui customization", FeatureId::UiCustomization),
+            ("route checks: custom public routes", FeatureId::CustomPublicRoutes),
+        ];
+        for (row, feature, config) in &deny {
+            let refused = env
+                .gate
+                .check_write(&env.root, *feature, None, Some(config), &object("ent"))
+                .await;
+            assert_eq!(
+                refused,
+                Err(LicenseError::LicenseRequired { feature: *feature }),
+                "{row}"
+            );
+        }
+        for (row, feature) in &skip {
+            assert_eq!(env.gate.runtime(*feature, row), RuntimeDecision::Skip, "{row}");
+        }
+
+        let mut spec = env.spec(env.pg_now().await + DAY * 100).await;
+        spec.features = vec![
+            "projects",
+            "enforced_params",
+            "key_duration_policy",
+            "key_route_acl",
+            "passthrough_route_acl",
+            "email_branding",
+            "alert.email_sendgrid",
+            "alert.email_resend",
+            "ui_customization",
+            "custom_public_routes",
+        ];
+        env.import(env.license(&spec)).await;
+        env.evaluator.evaluate_once().await.unwrap();
+        for (row, feature, config) in &deny {
+            let created = env
+                .gate
+                .check_write(&env.root, *feature, None, Some(config), &object("ent"))
+                .await;
+            assert_eq!(created, Ok(WriteClass::Create), "{row}");
+        }
+        for (row, feature) in &skip {
+            assert_eq!(env.gate.runtime(*feature, row), RuntimeDecision::Allowed, "{row}");
+        }
+        env.close().await;
+    })
+    .await;
+}

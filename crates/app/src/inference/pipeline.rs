@@ -14,7 +14,9 @@ use litellm_domain::admission::models::{
 };
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
 use litellm_domain::controls::rules::{ControlField, ControlRule};
-use litellm_domain::controls::{ControlError, RequestControls, check_controls, parse_controls};
+use litellm_domain::controls::{
+    ControlError, RequestControls, check_controls, check_root_fields, parse_controls,
+};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::guardrails::mounts::RequestGuardrails;
@@ -45,6 +47,7 @@ use super::call_scope::CallScope;
 use super::continuity::unwrap_request;
 use super::controls::{
     CallPolicy, bypass, cache_controls, call_policy, control_context, keyed_controls,
+    with_agentic_cli_default,
 };
 use super::prompt::ExpandedPrompt;
 use super::services::PipelineServices;
@@ -536,6 +539,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .as_object_mut()
             .ok_or_else(|| invalid("the request body must be a JSON object"))?;
         let litellm = object.remove("litellm");
+        check_root_fields(object).map_err(|error| self.control_refused(error))?;
         let guardrails = RequestGuardrails::take_from(object)
             .map_err(|_| invalid("the guardrails or policies field of the request is malformed"))?;
         let mut controls = parse_controls(&inbound.headers, litellm.as_ref())
@@ -662,6 +666,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
+        let controls = with_agentic_cli_default(controls, &settings, origin.5);
         let guardrails = if origin.4.is_some_and(|call| !call.guarded) {
             BoundGuardrails::none()
         } else {
@@ -880,6 +885,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         )
         .ok_or(AppError::ModelUnavailable { group: row.id })?;
         let used = check_controls(controls, &ctx).map_err(|error| self.control_refused(error))?;
+        if controls.logging.redact == Some(true) {
+            crate::request_log::RequestLogContext::with_current(|log| log.set_redact_bodies());
+        }
         let controls_used = used
             .iter()
             .filter(|control| matches!(control.rule, ControlRule::Capability(_)))

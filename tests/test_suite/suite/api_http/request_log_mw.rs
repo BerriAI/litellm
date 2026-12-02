@@ -409,6 +409,53 @@ async fn bodies_are_stored_only_under_a_policy_that_keeps_them_and_a_masked_only
     .await;
 }
 
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_request_that_asks_for_redaction_keeps_no_body_in_the_log_under_a_policy_that_keeps_bodies()
+ {
+    use litellm_domain::admin::settings::BodyMode;
+    use litellm_domain::request_log::RetentionPolicy;
+    bounded(async {
+        let mut site = Site::open("rl_mw_redact_request", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let sink = Arc::new(Bodies::default());
+        let all = RetentionPolicy {
+            body_mode: BodyMode::All,
+            ..RetentionPolicy::default()
+        };
+        let mut redacted = chat("alpha");
+        redacted["litellm"] = serde_json::json!({"logging": {"redact": true}});
+        let resp = site
+            .app_with_request_log(hook_with_policy(sink.clone(), all.clone()))
+            .oneshot(post_json(CHAT, Some(site.key()), &redacted))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let mut found = None;
+        for _ in 0..100 {
+            if let Some(item) = sink.0.lock().unwrap().pop() {
+                found = Some(item);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (record, payload) = found.expect("the record arrived");
+        assert!(
+            payload.is_none() && !record.body_stored,
+            "a request that asks for redaction keeps no body"
+        );
+        let (record, payload) =
+            one_call_with(&site, hook_with_policy(sink.clone(), all), &sink).await;
+        assert!(
+            payload.is_some() && record.body_stored,
+            "the same policy keeps the body of a request that does not ask"
+        );
+        site.close().await;
+    })
+    .await;
+}
+
 struct NoAlerts;
 
 impl litellm_ports::alerting::OpsAlertWriter for NoAlerts {

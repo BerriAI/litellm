@@ -363,12 +363,109 @@ pub fn parse_controls(
     };
     let (from_headers, header_only) = header_controls(headers)?;
     let merged = merge(from_body, from_headers)?;
-    let controls = RequestControls {
+    let mut controls = RequestControls {
         headers: header_only_controls(&header_only),
         ..decode(&Value::Object(merged))?
     };
+    controls.cache.max_age =
+        merge_max_age(controls.cache.max_age, cache_control_max_age(headers)?)?;
+    controls.logging.redact =
+        merge_redact(controls.logging.redact, disable_message_redaction(headers)?)?;
     validate(&controls)?;
     Ok(controls)
+}
+
+/// The header that asks for message redaction to be switched off (A.3.13.8): it has no
+/// `x-litellm-` prefix, and what it asks for is `litellm.logging.redact = false`, so the opt-out
+/// capability and the team's data policy judge it like the body form. `true` asks; `false` asks
+/// for nothing; any other value is invalid.
+const DISABLE_MESSAGE_REDACTION_HEADER: &str = "litellm-disable-message-redaction";
+
+fn disable_message_redaction(headers: &[(String, String)]) -> Result<Option<bool>, ControlError> {
+    let mut asked = false;
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(DISABLE_MESSAGE_REDACTION_HEADER))
+    {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "true" => asked = true,
+            "false" => {}
+            _ => return Err(invalid(DISABLE_MESSAGE_REDACTION_HEADER)),
+        }
+    }
+    Ok(asked.then_some(false))
+}
+
+/// The header may only repeat the body's opt-out; a body that asks for redaction and a header
+/// that asks to switch it off conflict.
+fn merge_redact(body: Option<bool>, header: Option<bool>) -> Result<Option<bool>, ControlError> {
+    match (body, header) {
+        (Some(true), Some(false)) => Err(ControlError::Conflict {
+            name: ControlField::LoggingRedact.path().to_owned(),
+        }),
+        (body, header) => Ok(body.or(header)),
+    }
+}
+
+/// The `s-maxage` seconds of the standard `Cache-Control` request header (A.3.13.2): the same
+/// control as `litellm.cache.max_age`. Other directives are not gateway controls.
+fn cache_control_max_age(headers: &[(String, String)]) -> Result<Option<Duration>, ControlError> {
+    let name = ControlField::CacheMaxAge.path();
+    let mut found: Option<Duration> = None;
+    let directives = headers
+        .iter()
+        .filter(|(header, _)| header.eq_ignore_ascii_case("cache-control"))
+        .flat_map(|(_, value)| value.split(','));
+    for directive in directives {
+        let Some((key, value)) = directive.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("s-maxage") {
+            continue;
+        }
+        let seconds = value
+            .trim()
+            .trim_matches('"')
+            .parse::<u64>()
+            .map_err(|_| invalid(name))?;
+        let seconds = Duration::from_secs(seconds);
+        if found.is_some_and(|seen| seen != seconds) {
+            return Err(ControlError::Conflict {
+                name: name.to_owned(),
+            });
+        }
+        found = Some(seconds);
+    }
+    Ok(found)
+}
+
+/// A value in both the body and the header must be the same one.
+fn merge_max_age(
+    body: Option<Duration>,
+    header: Option<Duration>,
+) -> Result<Option<Duration>, ControlError> {
+    match (body, header) {
+        (Some(a), Some(b)) if a != b => Err(ControlError::Conflict {
+            name: ControlField::CacheMaxAge.path().to_owned(),
+        }),
+        (body, header) => Ok(body.or(header)),
+    }
+}
+
+/// Refuses a legacy control name at the root of a request body (§8.4.1.2 item 2, A.3.13): the
+/// gateway no longer reads these fields, and a refusal names the successor (`Unknown`) or says
+/// the name has none (`Rejected`) instead of letting the field travel to the provider. Wire
+/// parameters are not in the migration table and pass.
+pub fn check_root_fields(body: &Map<String, Value>) -> Result<(), ControlError> {
+    body.keys()
+        .try_for_each(|name| match legacy::replacement_of(name) {
+            None => Ok(()),
+            Some(legacy::REJECTED) => Err(ControlError::Rejected { name: name.clone() }),
+            Some(successor) => Err(ControlError::Unknown {
+                name: name.clone(),
+                replacement: Some(successor),
+            }),
+        })
 }
 
 /// Checks every set control against its rule; returns them in `ControlField::ALL` order.

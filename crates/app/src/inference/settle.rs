@@ -12,6 +12,7 @@ use litellm_domain::cost::price::{Adjustments, Prices};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::OperationId;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
+use litellm_domain::integrations::policy::{ContentMode, RequestOverride};
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_ports::billing::{OperationKey, SettleItem, Settled};
@@ -249,17 +250,29 @@ pub(crate) async fn settle_with_retries(
 /// settlement item of `op`, so the settlement transaction stores it beside the usage event. A
 /// call whose policy keeps no content costs nothing here: the request and response are not
 /// serialized.
+///
+/// `redact` is the request's `litellm.logging.redact` (A.3.13.8): `true` keeps at most redacted
+/// content whatever the policy allows (it only tightens); `false` asks to relax, which the
+/// logging policy honours only when it allows request overrides and never past redacted
+/// content (the capability to ask was judged with the controls).
 pub(super) async fn attach_content(
     content: &dyn CallContent,
     principal: &Principal,
+    redact: Option<bool>,
     request: &serde_json::Value,
     response: &(impl serde::Serialize + Sync),
     op: OperationId,
     items: &mut [SettleItem],
 ) {
-    let Some(plan) = content.plan(principal, None) else {
+    let relax = (redact == Some(false)).then_some(RequestOverride {
+        content: ContentMode::Full,
+    });
+    let Some(mut plan) = content.plan(principal, relax) else {
         return;
     };
+    if redact == Some(true) {
+        plan.mode = plan.mode.min(ContentMode::Redacted);
+    }
     let Ok(response) = serde_json::to_value(response) else {
         tracing::warn!(
             event = "event_content_not_kept",

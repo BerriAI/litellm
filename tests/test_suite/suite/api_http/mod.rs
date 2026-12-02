@@ -69,6 +69,7 @@ mod realtime_routes;
 mod request_log_mw;
 mod resources_routes;
 mod responses_routes;
+mod rag_routes;
 mod search_routes;
 mod session_summary;
 mod skills_routes;
