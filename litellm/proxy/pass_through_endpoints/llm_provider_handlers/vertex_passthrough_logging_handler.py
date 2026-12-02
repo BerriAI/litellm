@@ -78,6 +78,9 @@ else:
 
 _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/?$")
 _VERTEX_INTERACTION_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/([^/:]+)/?$")
+_VERTEX_API_HOST: Final = re.compile(
+    r"(?:[a-z][a-z0-9-]*-)?aiplatform\.googleapis\.com|aiplatform\.[a-z][a-z0-9-]*\.rep\.googleapis\.com"
+)
 _INTERACTIONS_RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
@@ -134,9 +137,19 @@ def vertex_interaction_left_unfinished_by_stream(all_chunks: Sequence[str]) -> M
     return next((interaction for interaction in map(_interaction, all_chunks) if _has_id(interaction)), None)
 
 
+def _on_vertex_api_host(url_route: str) -> bool:
+    return _VERTEX_API_HOST.fullmatch(urlparse(url_route).hostname or "") is not None
+
+
 def vertex_interaction_id(url_route: str) -> str | None:
+    if not _on_vertex_api_host(url_route):
+        return None
     found: Final = _VERTEX_INTERACTION_PATH.search(urlparse(url_route).path)
     return None if found is None else unquote(found.group(1))
+
+
+def is_vertex_interactions_collection(url_route: str) -> bool:
+    return _on_vertex_api_host(url_route) and VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
 
 
 def is_settled_vertex_interaction(response_body: Mapping[str, object]) -> bool:
@@ -145,10 +158,7 @@ def is_settled_vertex_interaction(response_body: Mapping[str, object]) -> bool:
 
 
 def creates_vertex_interaction_in_background(url_route: str, request_body: Mapping[str, object]) -> bool:
-    return (
-        VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
-        and request_body.get("background") is True
-    )
+    return is_vertex_interactions_collection(url_route) and request_body.get("background") is True
 
 
 def creates_pollable_vertex_interaction(
@@ -229,7 +239,7 @@ class VertexPassthroughLoggingHandler:
         request_body: Mapping[str, object] | None,
         logging_obj: LiteLLMLoggingObj,
         url_route: str,
-        kwargs: dict[str, object],
+        kwargs: Mapping[str, object],
         start_time: datetime,
         end_time: datetime,
     ) -> PassThroughEndpointLoggingTypedDict:
@@ -237,7 +247,7 @@ class VertexPassthroughLoggingHandler:
             httpx_response=httpx_response,
             request_body=request_body,
             logging_obj=logging_obj,
-            kwargs=kwargs,
+            kwargs=dict(kwargs),
             start_time=start_time,
             end_time=end_time,
             custom_llm_provider="vertex_ai",

@@ -4554,21 +4554,74 @@ async def test_a_resumed_background_response_poll_has_no_headers_without_an_open
 
 
 @pytest.mark.asyncio
-async def test_a_vertex_interaction_poll_gets_no_token_when_the_proxy_holds_no_vertex_credential(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_a_vertex_interaction_poll_gets_no_token_when_the_proxy_holds_no_vertex_credential() -> None:
     from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 
-    monkeypatch.setattr(
-        "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router",
-        PassthroughEndpointRouter(),
-    )
+    minted_with: Final[list[object]] = []
+
+    async def mint(
+        credentials: object, project: str | None, location: str | None
+    ) -> tuple[str | None, str | None]:
+        minted_with.append(credentials)
+        return "unexpected-token", project
 
     headers: Final = await vertex_passthrough_poll_headers(
-        httpx.URL("https://aiplatform.googleapis.com/v1beta1/projects/proj-caller/locations/global/interactions/v1_abc")
+        httpx.URL(
+            "https://aiplatform.googleapis.com/v1beta1/projects/proj-caller/locations/global/interactions/v1_abc"
+        ),
+        router=PassthroughEndpointRouter(),
+        mint=mint,
     )
 
     assert headers is None
+    assert minted_with == []
+
+
+def _two_vertex_projects() -> "PassthroughEndpointRouter":
+    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+
+    router: Final = PassthroughEndpointRouter()
+    router.add_vertex_credentials(project_id="proj-a", location="global", vertex_credentials='{"sa": "a"}')
+    router.add_vertex_credentials(project_id="proj-b", location="us-central1", vertex_credentials='{"sa": "b"}')
+    return router
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_interaction_poll_mints_a_token_from_the_credential_of_its_own_project_and_location() -> None:
+    minted_with: Final[list[tuple[object, str | None, str | None]]] = []
+
+    async def mint(
+        credentials: object, project: str | None, location: str | None
+    ) -> tuple[str | None, str | None]:
+        minted_with.append((credentials, project, location))
+        return f"token-for-{project}", project
+
+    headers: Final = await vertex_passthrough_poll_headers(
+        httpx.URL(
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj-b/locations/us-central1"
+            "/interactions/v1_b"
+        ),
+        router=_two_vertex_projects(),
+        mint=mint,
+    )
+
+    assert headers == {"Authorization": "Bearer token-for-proj-b"}
+    assert minted_with == [('{"sa": "b"}', "proj-b", "us-central1")]
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_interaction_poll_whose_token_mint_fails_raises_for_its_caller_to_contain() -> None:
+    async def failing_mint(
+        credentials: object, project: str | None, location: str | None
+    ) -> tuple[str | None, str | None]:
+        raise RuntimeError("service account token exchange failed")
+
+    with pytest.raises(RuntimeError, match="token exchange failed"):
+        await vertex_passthrough_poll_headers(
+            httpx.URL("https://aiplatform.googleapis.com/v1beta1/projects/proj-a/locations/global/interactions/v1_a"),
+            router=_two_vertex_projects(),
+            mint=failing_mint,
+        )
 
 
 DELETED_RESPONSE_ID: Final = "resp_080b10ff5d740c69006ad3de732e5087"

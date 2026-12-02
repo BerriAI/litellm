@@ -2122,6 +2122,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
             openai_passthrough_base_url,
             openai_passthrough_poll_headers,
+            vertex_passthrough_poll_headers,
         )
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_endpoint_logging
 
@@ -2129,6 +2130,13 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             database_runtime.background_task(
                 pass_through_endpoint_logging.sweep_background_response_polls_periodically(
                     api_base=openai_passthrough_base_url(), poll_headers=openai_passthrough_poll_headers
+                )
+            )
+        )
+        await resources.enter_async_context(
+            database_runtime.background_task(
+                pass_through_endpoint_logging.sweep_vertex_interaction_polls_periodically(
+                    poll_headers=vertex_passthrough_poll_headers
                 )
             )
         )

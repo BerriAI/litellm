@@ -1,5 +1,8 @@
 import asyncio
+import contextlib
 import json
+from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,14 +16,27 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import SpendLogsPayload
+from litellm.proxy.pass_through_endpoints.background_response_creator import PrismaBackgroundResponseCreatorStore
+from litellm.proxy.pass_through_endpoints.background_response_polling import (
+    BackgroundResponsePoller,
+    BackgroundResponsePollRequest,
+    Fetched,
+    FetchOutcome,
+)
+from litellm.proxy.pass_through_endpoints.background_response_settlement import (
+    PrismaBackgroundResponseSettlementStore,
+)
 from litellm.proxy.pass_through_endpoints.streaming_handler import (
     PassThroughStreamingHandler,
 )
 from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -866,3 +882,574 @@ async def test_completed_passthrough_cancellation_preserves_accounting(
     assert reservation["finalized"] is True
     for key in ("spend:key:pass-through-key", "spend:team:pass-through-team"):
         assert counters.get_local(key) == pytest.approx(1.98)
+
+
+_BACKGROUND_MODEL: Final = "gemini-omni-1.2-flash"
+_CREATOR_COLLECTION: Final = (
+    "https://aiplatform.googleapis.com/v1beta1/projects/proj-creator/locations/global/interactions"
+)
+_INTERACTION_ID: Final = "v1_ChdpbnRlcmFjdGlvbi1iYWNrZ3JvdW5k"
+_INTERACTION_URL: Final = f"{_CREATOR_COLLECTION}/{_INTERACTION_ID}"
+_CREATE_CALL_ID: Final = "0d4b7e19-6a2c-4f83-9e51-2c8a7f3b6d40"
+_READ_CALL_ID: Final = "c71e5a93-2f0d-4b68-a4c9-8e3d1b7f2a05"
+_UPSTREAM_AUTHORIZATION: Final = "Bearer ya29.creator-token"
+_DISPATCH_TIME: Final = datetime(2026, 12, 2, 17, 52, 47)
+_POLLS: Final = PollSchedule(initial_interval_seconds=0.001, max_interval_seconds=0.001, timeout_seconds=5.0)
+_CREATOR_METADATA: Final = {
+    "user_api_key": "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b",
+    "user_api_key_team_id": "team-creator",
+    "user_api_key_user_id": "user-creator",
+}
+_READER_METADATA: Final = {
+    "user_api_key": "4a5ec0ad6c1e9b3fd0a8b2c7e91f3d6a5b4c2e1f0a9b8c7d6e5f4a3b2c1d0e9f",
+    "user_api_key_team_id": "team-reader",
+    "user_api_key_user_id": "user-reader",
+}
+_BACKGROUND_USAGE: Final = {
+    "total_input_tokens": 8,
+    "input_tokens_by_modality": [{"modality": "text", "tokens": 8}],
+    "total_output_tokens": 32,
+    "output_tokens_by_modality": [{"modality": "text", "tokens": 32}],
+    "total_thought_tokens": 986,
+    "total_tokens": 1026,
+}
+_BACKGROUND_REQUEST: Final = {"model": _BACKGROUND_MODEL, "input": "Write a haiku", "background": True, "store": True}
+
+
+def _interaction(status: str, usage: Mapping[str, object] | None = None) -> dict[str, object]:
+    body: Final = {"id": _INTERACTION_ID, "model": _BACKGROUND_MODEL, "object": "interaction", "status": status}
+    return body if usage is None else {**body, "service_tier": "standard", "steps": [], "usage": dict(usage)}
+
+
+class _SettlementTable:
+    def __init__(self) -> None:
+        self.claimed: Final[set[str]] = set()
+
+    async def create_many(self, data: Sequence[Mapping[str, str]], *, skip_duplicates: bool) -> int:
+        new_ids: Final = {row["response_id"] for row in data} - self.claimed
+        self.claimed.update(new_ids)
+        return len(new_ids)
+
+    async def delete_many(self, *, where: Mapping[str, str]) -> int:
+        released: Final = where["response_id"] in self.claimed
+        self.claimed.discard(where["response_id"])
+        return int(released)
+
+    def unblock(self) -> None:
+        return None
+
+
+class _ClaimsMeet(_SettlementTable):
+    def __init__(self, parties: int) -> None:
+        super().__init__()
+        self.parties: Final = parties
+        self.attempts: Final[list[str]] = []
+        self.all_arrived: Final = asyncio.Event()
+
+    async def create_many(self, data: Sequence[Mapping[str, str]], *, skip_duplicates: bool) -> int:
+        self.attempts.extend(row["response_id"] for row in data)
+        if len(self.attempts) >= self.parties:
+            self.all_arrived.set()
+        await self.all_arrived.wait()
+        return await super().create_many(data, skip_duplicates=skip_duplicates)
+
+    def unblock(self) -> None:
+        self.all_arrived.set()
+
+
+class _FirstClaimHeld(_SettlementTable):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_inserted: Final = asyncio.Event()
+        self.release: Final = asyncio.Event()
+        self.later_claim_lost: Final = asyncio.Event()
+
+    async def create_many(self, data: Sequence[Mapping[str, str]], *, skip_duplicates: bool) -> int:
+        inserted: Final = await super().create_many(data, skip_duplicates=skip_duplicates)
+        if self.first_inserted.is_set():
+            if not inserted:
+                self.later_claim_lost.set()
+            return inserted
+        self.first_inserted.set()
+        await self.release.wait()
+        return inserted
+
+    def unblock(self) -> None:
+        self.release.set()
+
+
+@dataclass(frozen=True, slots=True)
+class _CreatorRow:
+    response_id: str
+    upstream_url: str
+    create_context: object
+
+
+class _CreatorTable:
+    def __init__(self, lookups_fail: bool = False) -> None:
+        self.rows: Final[dict[str, _CreatorRow]] = {}
+        self.lookups_fail: Final = lookups_fail
+
+    async def create(self, *, data: Mapping[str, object]) -> _CreatorRow:
+        stored_context: Final = data["create_context"]
+        row: Final = _CreatorRow(
+            response_id=str(data["response_id"]),
+            upstream_url=str(data["upstream_url"]),
+            create_context=json.loads(json.dumps(getattr(stored_context, "data", stored_context))),
+        )
+        self.rows[row.response_id] = row
+        return row
+
+    async def find_unique(self, *, where: Mapping[str, str]) -> _CreatorRow | None:
+        if self.lookups_fail:
+            raise ConnectionResetError("server closed the connection unexpectedly")
+        return self.rows.get(where["response_id"])
+
+    async def update_many(self, *, data: Mapping[str, object], where: Mapping[str, object]) -> int:
+        return int(str(where["response_id"]) in self.rows)
+
+    async def delete_many(self, *, where: Mapping[str, object]) -> int:
+        return int(self.rows.pop(str(where["response_id"]), None) is not None)
+
+
+class _ScriptedFetch:
+    def __init__(self) -> None:
+        self.outcomes: Final[asyncio.Queue[FetchOutcome]] = asyncio.Queue()
+        self.requests: Final[list[BackgroundResponsePollRequest]] = []
+        self.entered: Final = asyncio.Event()
+
+    async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
+        self.requests.append(request)
+        self.entered.set()
+        return await self.outcomes.get()
+
+
+class _SpendRows:
+    def __init__(self) -> None:
+        self.rows: Final[list[SpendLogsPayload]] = []
+
+    async def __call__(
+        self,
+        *,
+        logging_obj: LiteLLMLoggingObj,
+        standard_logging_response_object: object,
+        result: str,
+        start_time: datetime,
+        end_time: datetime,
+        cache_hit: bool,
+        **kwargs: object,
+    ) -> None:
+        await PassThroughEndpointLogging().handle_logging(
+            logging_obj=logging_obj,
+            standard_logging_response_object=standard_logging_response_object,
+            result=result,
+            start_time=start_time,
+            end_time=end_time,
+            cache_hit=cache_hit,
+            **kwargs,
+        )
+        await GLOBAL_LOGGING_WORKER.flush()
+        self.rows.append(
+            get_logging_payload(
+                kwargs=logging_obj.model_call_details,
+                response_obj=standard_logging_response_object,
+                start_time=start_time,
+                end_time=end_time,
+            )
+        )
+
+    def billed(self) -> tuple[SpendLogsPayload, ...]:
+        return tuple(row for row in self.rows if row["spend"])
+
+    def logged_for(self, team_id: str) -> tuple[SpendLogsPayload, ...]:
+        return tuple(row for row in self.rows if row["team_id"] == team_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _BackgroundInteractions:
+    rows: _SpendRows
+    settlements: _SettlementTable
+    settlement_store: PrismaBackgroundResponseSettlementStore
+    creators: _CreatorTable
+    fetch: _ScriptedFetch
+    logging: PassThroughEndpointLogging
+
+    def poll(self) -> "asyncio.Task[None]":
+        return self.logging.background_response_poller.active[_INTERACTION_ID]
+
+
+def _background_interactions(
+    polls: bool, settlements: _SettlementTable | None = None, creators: _CreatorTable | None = None
+) -> _BackgroundInteractions:
+    rows: Final = _SpendRows()
+    settlement_table: Final = _SettlementTable() if settlements is None else settlements
+    settlement_store: Final = PrismaBackgroundResponseSettlementStore(table=lambda: settlement_table, timeout_seconds=5)
+    creator_table: Final = _CreatorTable() if creators is None else creators
+    fetch: Final = _ScriptedFetch()
+    return _BackgroundInteractions(
+        rows=rows,
+        settlements=settlement_table,
+        settlement_store=settlement_store,
+        creators=creator_table,
+        fetch=fetch,
+        logging=PassThroughEndpointLogging(
+            log_dispatch=rows,
+            background_response_settlement=settlement_store,
+            background_response_creators=PrismaBackgroundResponseCreatorStore(
+                table=lambda: creator_table, timeout_seconds=5
+            ),
+            background_response_poller=BackgroundResponsePoller(
+                fetch=fetch, schedule=_POLLS, database_configured=lambda: polls, now=lambda: _DISPATCH_TIME
+            ),
+        ),
+    )
+
+
+@contextlib.asynccontextmanager
+async def _cancelled_on_exit(
+    interactions: _BackgroundInteractions, *tasks: "asyncio.Task[None]"
+) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        interactions.settlements.unblock()
+        pending: Final = (*tasks, *interactions.logging.background_response_poller.active.values())
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*interactions.settlement_store.late_claims, return_exceptions=True)
+
+
+def _keyed_logging_obj(litellm_call_id: str, metadata: Mapping[str, object]) -> LiteLLMLoggingObj:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=_DISPATCH_TIME,
+        litellm_call_id=litellm_call_id,
+        function_id="vertex-interactions",
+    )
+    logging_obj.update_environment_variables(
+        model="unknown",
+        user="unknown",
+        optional_params={},
+        litellm_params={"metadata": dict(metadata)},
+        call_type="pass_through_endpoint",
+    )
+    return logging_obj
+
+
+async def _passed_through(
+    interactions: _BackgroundInteractions,
+    request: httpx.Request,
+    request_body: dict[str, object],
+    response_body: dict[str, object],
+    litellm_call_id: str,
+    metadata: Mapping[str, object],
+) -> None:
+    url_route: Final = str(request.url)
+    await interactions.logging.pass_through_async_success_handler(
+        httpx_response=httpx.Response(200, json=response_body, request=request),
+        response_body=response_body,
+        logging_obj=_keyed_logging_obj(litellm_call_id, metadata),
+        url_route=url_route,
+        result="",
+        start_time=_DISPATCH_TIME,
+        end_time=_DISPATCH_TIME,
+        cache_hit=False,
+        request_body=request_body,
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url=url_route, request_body=request_body, request_method=request.method
+        ),
+        custom_llm_provider=None,
+        finalize_before_dispatch=True,
+    )
+
+
+async def _created(
+    interactions: _BackgroundInteractions, request_body: Mapping[str, object] = _BACKGROUND_REQUEST
+) -> None:
+    created_body: Final = (
+        _interaction("in_progress")
+        if request_body.get("background") is True
+        else _interaction("completed", _BACKGROUND_USAGE)
+    )
+    await _passed_through(
+        interactions,
+        httpx.Request(
+            "POST", _CREATOR_COLLECTION, headers={"authorization": _UPSTREAM_AUTHORIZATION}, json=dict(request_body)
+        ),
+        dict(request_body),
+        created_body,
+        _CREATE_CALL_ID,
+        _CREATOR_METADATA,
+    )
+
+
+async def _read(
+    interactions: _BackgroundInteractions, response_body: dict[str, object], url: str = _INTERACTION_URL
+) -> None:
+    await _passed_through(
+        interactions,
+        httpx.Request("GET", url, headers={"authorization": "Bearer ya29.reader-token"}),
+        {},
+        response_body,
+        _READ_CALL_ID,
+        _READER_METADATA,
+    )
+
+
+async def _bounded(awaitable: Awaitable[object]) -> None:
+    await asyncio.wait_for(awaitable, timeout=5)
+
+
+async def _foreground_spend() -> float:
+    foreground: Final = _background_interactions(polls=False)
+    await _created(foreground, {**_BACKGROUND_REQUEST, "background": False})
+    (row,) = foreground.rows.rows
+    return row["spend"]
+
+
+def _assert_billed_once_to_the_creator(interactions: _BackgroundInteractions, foreground_spend: float) -> None:
+    (billed,) = interactions.rows.billed()
+    create_row: Final = interactions.rows.rows[0]
+    assert billed["team_id"] == _CREATOR_METADATA["user_api_key_team_id"]
+    assert billed["user"] == _CREATOR_METADATA["user_api_key_user_id"]
+    assert billed["api_key"] == create_row["api_key"]
+    assert billed["request_id"] == f"{create_row['request_id']}_background_cost"
+    assert (billed["prompt_tokens"], billed["completion_tokens"], billed["total_tokens"]) == (8, 1018, 1026)
+    assert billed["spend"] == pytest.approx(foreground_spend)
+    assert foreground_spend > 0
+    assert not any(row["spend"] for row in interactions.rows.logged_for(_READER_METADATA["user_api_key_team_id"]))
+
+
+class TestVertexBackgroundInteractionCreatorBilling:
+    @pytest.mark.asyncio
+    async def test_a_finished_read_by_another_key_bills_the_creator_once(self, local_model_cost_map):
+        interactions: Final = _background_interactions(polls=False)
+
+        await _created(interactions)
+        await _read(interactions, _interaction("in_progress"))
+        await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+        await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+
+        _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+        assert len(interactions.rows.logged_for(_READER_METADATA["user_api_key_team_id"])) == 3
+        assert interactions.creators.rows == {}
+
+    @pytest.mark.asyncio
+    async def test_readers_that_both_reach_the_claim_bill_the_creator_once(self, local_model_cost_map):
+        claims: Final = _ClaimsMeet(parties=2)
+        interactions: Final = _background_interactions(polls=False, settlements=claims)
+        await _created(interactions)
+        readers: Final = tuple(
+            asyncio.create_task(_read(interactions, _interaction("completed", _BACKGROUND_USAGE))) for _ in range(2)
+        )
+
+        async with _cancelled_on_exit(interactions, *readers):
+            await _bounded(claims.all_arrived.wait())
+            await _bounded(asyncio.gather(*readers))
+
+        assert claims.attempts == [_INTERACTION_ID, _INTERACTION_ID]
+        _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+
+    @pytest.mark.asyncio
+    async def test_a_read_that_loses_the_claim_to_the_poll_bills_nothing_while_the_poll_bills_the_creator(
+        self, local_model_cost_map
+    ):
+        claims: Final = _FirstClaimHeld()
+        interactions: Final = _background_interactions(polls=True, settlements=claims)
+        await _created(interactions)
+
+        async with _cancelled_on_exit(interactions):
+            await _bounded(interactions.fetch.entered.wait())
+            poll: Final = interactions.poll()
+            interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", _BACKGROUND_USAGE)))
+            await _bounded(claims.first_inserted.wait())
+
+            await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+
+            assert claims.later_claim_lost.is_set()
+            assert interactions.rows.billed() == ()
+            claims.release.set()
+            await _bounded(poll)
+
+        _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+
+    @pytest.mark.asyncio
+    async def test_a_poll_that_loses_the_claim_to_a_read_ends_while_the_read_bills_the_creator(
+        self, local_model_cost_map
+    ):
+        claims: Final = _FirstClaimHeld()
+        interactions: Final = _background_interactions(polls=True, settlements=claims)
+        await _created(interactions)
+
+        async with _cancelled_on_exit(interactions):
+            await _bounded(interactions.fetch.entered.wait())
+            poll: Final = interactions.poll()
+            reader: Final = asyncio.create_task(_read(interactions, _interaction("completed", _BACKGROUND_USAGE)))
+            async with _cancelled_on_exit(interactions, reader):
+                await _bounded(claims.first_inserted.wait())
+                interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", _BACKGROUND_USAGE)))
+                await _bounded(poll)
+
+                assert claims.later_claim_lost.is_set()
+                assert interactions.rows.billed() == ()
+                claims.release.set()
+                await _bounded(reader)
+
+        _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+
+    @pytest.mark.asyncio
+    async def test_a_background_interaction_nobody_reads_is_billed_once_by_its_poll(self, local_model_cost_map):
+        interactions: Final = _background_interactions(polls=True)
+        await _created(interactions)
+
+        async with _cancelled_on_exit(interactions):
+            await _bounded(interactions.fetch.entered.wait())
+            poll: Final = interactions.poll()
+            interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("in_progress")))
+            interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", _BACKGROUND_USAGE)))
+            await _bounded(poll)
+
+        _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+        assert [request.url for request in interactions.fetch.requests] == [httpx.URL(_INTERACTION_URL)] * 2
+        assert ("authorization", _UPSTREAM_AUTHORIZATION) in interactions.fetch.requests[0].headers
+        assert interactions.creators.rows == {}
+
+    @pytest.mark.asyncio
+    async def test_a_poll_that_finds_the_interaction_ended_without_usage_forgets_it_unbilled(
+        self, local_model_cost_map
+    ):
+        interactions: Final = _background_interactions(polls=True)
+        await _created(interactions)
+
+        async with _cancelled_on_exit(interactions):
+            await _bounded(interactions.fetch.entered.wait())
+            poll: Final = interactions.poll()
+            interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("cancelled")))
+            await _bounded(poll)
+
+        assert interactions.rows.billed() == ()
+        assert interactions.settlements.claimed == set()
+        assert interactions.creators.rows == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "usage", "bills"),
+        [
+            ("cancelled", _BACKGROUND_USAGE, True),
+            ("incomplete", _BACKGROUND_USAGE, True),
+            ("failed", _BACKGROUND_USAGE, True),
+            ("cancelled", None, False),
+            ("failed", None, False),
+            ("queued", None, False),
+        ],
+    )
+    async def test_a_read_bills_the_creator_only_when_the_interaction_stopped_with_usage(
+        self, local_model_cost_map, status: str, usage: Mapping[str, object] | None, bills: bool
+    ):
+        interactions: Final = _background_interactions(polls=False)
+        await _created(interactions)
+
+        await _read(interactions, _interaction(status, usage))
+
+        if bills:
+            _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+            return
+        assert interactions.rows.billed() == ()
+        assert interactions.settlements.claimed == set()
+        assert set(interactions.creators.rows) == {_INTERACTION_ID}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("recorded", ["foreground_create", "unknown_to_the_proxy", "creator_lookup_fails"])
+    async def test_a_finished_read_without_a_recorded_background_creator_bills_nobody(
+        self, local_model_cost_map, recorded: str
+    ):
+        interactions: Final = _background_interactions(
+            polls=False, creators=_CreatorTable(lookups_fail=recorded == "creator_lookup_fails")
+        )
+        if recorded == "foreground_create":
+            await _created(interactions, {**_BACKGROUND_REQUEST, "background": False})
+        if recorded == "creator_lookup_fails":
+            await _created(interactions)
+
+        await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+
+        (read_row,) = interactions.rows.logged_for(_READER_METADATA["user_api_key_team_id"])
+        assert not read_row["spend"]
+        assert len(interactions.rows.billed()) == (1 if recorded == "foreground_create" else 0)
+        assert interactions.settlements.claimed == set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "read_url",
+        [
+            _INTERACTION_URL.replace("aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com"),
+            _INTERACTION_URL.replace("proj-creator", "proj-reader"),
+            _INTERACTION_URL.replace("locations/global", "locations/us-central1"),
+        ],
+        ids=["other_host", "same_host_other_project", "same_host_other_location"],
+    )
+    async def test_a_finished_read_of_another_collection_does_not_bill_the_creator(
+        self, local_model_cost_map, read_url: str
+    ):
+        interactions: Final = _background_interactions(polls=False)
+        await _created(interactions)
+
+        await _read(interactions, _interaction("completed", _BACKGROUND_USAGE), url=read_url)
+
+        assert interactions.rows.billed() == ()
+        assert interactions.settlements.claimed == set()
+        assert set(interactions.creators.rows) == {_INTERACTION_ID}
+
+    @pytest.mark.asyncio
+    async def test_a_finished_interaction_deleted_through_the_proxy_bills_its_creator_first(
+        self, local_model_cost_map
+    ):
+        interactions: Final = _background_interactions(polls=False)
+        await _created(interactions)
+        interactions.fetch.outcomes.put_nowait(Fetched(body=_interaction("completed", _BACKGROUND_USAGE)))
+
+        await interactions.logging.settle_background_response_before_delete(
+            "DELETE", _INTERACTION_URL, {"authorization": "Bearer ya29.reader-token"}
+        )
+
+        _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
+        assert [request.url for request in interactions.fetch.requests] == [httpx.URL(_INTERACTION_URL)]
+
+    @pytest.mark.asyncio
+    async def test_a_delete_of_another_projects_interaction_does_not_settle_the_creator(self, local_model_cost_map):
+        interactions: Final = _background_interactions(polls=False)
+        await _created(interactions)
+
+        await interactions.logging.settle_background_response_before_delete(
+            "DELETE", _INTERACTION_URL.replace("proj-creator", "proj-reader"), {}
+        )
+
+        assert interactions.fetch.requests == []
+        assert interactions.rows.billed() == ()
+        assert set(interactions.creators.rows) == {_INTERACTION_ID}
+
+    @pytest.mark.asyncio
+    async def test_without_a_proxy_database_a_background_create_is_never_polled_or_billed(self, local_model_cost_map):
+        rows: Final = _SpendRows()
+        fetch: Final = _ScriptedFetch()
+        settlement_store: Final = PrismaBackgroundResponseSettlementStore(table=lambda: None)
+        passthrough_logging: Final = PassThroughEndpointLogging(
+            log_dispatch=rows,
+            background_response_settlement=settlement_store,
+            background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: None),
+            background_response_poller=BackgroundResponsePoller(fetch=fetch, database_configured=lambda: False),
+        )
+        interactions: Final = _BackgroundInteractions(
+            rows, _SettlementTable(), settlement_store, _CreatorTable(), fetch, passthrough_logging
+        )
+
+        await _created(interactions)
+        await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+
+        assert passthrough_logging.background_response_poller.active == {}
+        assert fetch.requests == []
+        assert rows.billed() == ()

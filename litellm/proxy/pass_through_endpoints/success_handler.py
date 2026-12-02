@@ -53,12 +53,14 @@ from .background_response_polling import (
     BackgroundResponsePollRequest,
     Fetched,
     PollHeaders,
+    VertexPollHeaders,
     is_pollable_response_id,
     poll_request_for_create,
     pollable_at,
     response_url,
     sweep_background_response_polls,
     sweep_periodically,
+    sweep_vertex_interaction_polls,
 )
 from .background_response_settlement import (
     BackgroundResponseSettlementStore,
@@ -110,6 +112,7 @@ from .llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
     creates_pollable_vertex_interaction,
     is_settled_vertex_interaction,
+    is_vertex_interactions_collection,
     vertex_interaction_id,
 )
 from .managed_id_codec import decode as decode_managed_id
@@ -156,7 +159,15 @@ def _run_window(response_body: Mapping[str, object], start_time: datetime) -> tu
 
 
 def _is_vertex_interaction_creator(creator: BackgroundResponseCreator) -> bool:
-    return VertexPassthroughLoggingHandler.is_vertex_interactions_route(creator.upstream_url)
+    return is_vertex_interactions_collection(creator.upstream_url)
+
+
+def _targets_creators_response(creator: BackgroundResponseCreator, url: httpx.URL) -> bool:
+    if not pollable_at(creator, url):
+        return False
+    if not _is_vertex_interaction_creator(creator):
+        return True
+    return url.path.rstrip("/") == response_url(httpx.URL(creator.upstream_url), creator.response_id).path
 
 
 def _finished_for_creator(creator: BackgroundResponseCreator, response_body: Mapping[str, object]) -> bool:
@@ -172,7 +183,7 @@ def _may_settle_background_response(url_route: str) -> bool:
 
     return (
         OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route)
-        or VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
+        or is_vertex_interactions_collection(url_route)
         or vertex_interaction_id(url_route) is not None
     )
 
@@ -467,7 +478,9 @@ class PassThroughEndpointLogging:
         if method != "GET" or not is_settled_vertex_interaction(response_body):
             return NOT_A_SETTLEMENT
         creator: Final = await self.background_response_creators.creator(interaction_id)
-        if not isinstance(creator, BackgroundResponseCreator) or not pollable_at(creator, httpx.URL(url_route)):
+        if not isinstance(creator, BackgroundResponseCreator) or not _targets_creators_response(
+            creator, httpx.URL(url_route)
+        ):
             return NOT_A_SETTLEMENT
         return await self._creator_settlement(creator, response_body)
 
@@ -658,6 +671,20 @@ class PassThroughEndpointLogging:
             BACKGROUND_RESPONSE_SWEEP_INTERVAL_SECONDS,
         )
 
+    async def sweep_vertex_interaction_polls(self, poll_headers: VertexPollHeaders) -> tuple["asyncio.Task[None]", ...]:
+        return await sweep_vertex_interaction_polls(
+            creators=self.background_response_creators,
+            poller=self.background_response_poller,
+            settle=self.settle_polled_background_response,
+            resumable=_is_vertex_interaction_creator,
+            poll_headers=poll_headers,
+        )
+
+    async def sweep_vertex_interaction_polls_periodically(self, poll_headers: VertexPollHeaders) -> None:
+        await sweep_periodically(
+            lambda: self.sweep_vertex_interaction_polls(poll_headers), BACKGROUND_RESPONSE_SWEEP_INTERVAL_SECONDS
+        )
+
     async def settle_background_response_before_delete(
         self, method: str, target_url: str, headers: Mapping[str, str]
     ) -> None:
@@ -679,7 +706,7 @@ class PassThroughEndpointLogging:
         if response_id is None:
             return
         creator: Final = await self.background_response_creators.creator(_upstream_response_id(response_id))
-        if not isinstance(creator, BackgroundResponseCreator) or not pollable_at(creator, target_url):
+        if not isinstance(creator, BackgroundResponseCreator) or not _targets_creators_response(creator, target_url):
             return
         match await self.background_response_poller.fetch(
             BackgroundResponsePollRequest(

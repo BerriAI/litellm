@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import Final, TypeAlias
 from urllib.parse import quote
 
@@ -405,6 +406,88 @@ async def _sweep(
     leased: Final = tuple(creator for creator, took in zip(resumable, taken, strict=True) if took)
     started: Final = (
         poller.start(creator, _resumed_poll_request(creator, headers), settle, creators) for creator in leased
+    )
+    return tuple(task for task in started if task is not None)
+
+
+async def _credential_or_none(
+    poll_headers: VertexPollHeaders, collection_url: str, timeout_seconds: float
+) -> Mapping[str, str] | None:
+    try:
+        return await asyncio.wait_for(poll_headers(httpx.URL(collection_url)), timeout=timeout_seconds)
+    except Exception as e:  # noqa: BLE001  # one collection's credential failure must not hold back other polls
+        verbose_proxy_logger.warning(
+            "Could not get a Vertex credential to resume background interaction polls for %s, so the next sweep or "
+            "a later read through the proxy bills the key that created each: %s",
+            collection_url,
+            e,
+        )
+        return None
+
+
+async def sweep_vertex_interaction_polls(
+    creators: BackgroundResponseCreatorStore,
+    poller: BackgroundResponsePoller,
+    settle: SettlePolledResponse,
+    resumable: Callable[[BackgroundResponseCreator], bool],
+    poll_headers: VertexPollHeaders,
+    credential_timeout_seconds: float = BACKGROUND_RESPONSE_FETCH_TIMEOUT_SECONDS,
+) -> tuple["asyncio.Task[None]", ...]:
+    try:
+        return await _sweep_vertex(creators, poller, settle, resumable, poll_headers, credential_timeout_seconds)
+    except Exception as e:  # noqa: BLE001  # a failed sweep must not end the sweeps; an unpolled row waits for the next
+        verbose_proxy_logger.warning(
+            "Could not resume Vertex background interaction polls, so the next sweep or a later read through the "
+            "proxy bills the key that created each: %s",
+            e,
+        )
+        return ()
+
+
+def _resumes_here(
+    creator: BackgroundResponseCreator,
+    resumable: Callable[[BackgroundResponseCreator], bool],
+    poller: BackgroundResponsePoller,
+) -> bool:
+    return resumable(creator) and is_pollable_response_id(creator.response_id) and not poller.polls(creator.response_id)
+
+
+async def _sweep_vertex(
+    creators: BackgroundResponseCreatorStore,
+    poller: BackgroundResponsePoller,
+    settle: SettlePolledResponse,
+    resumable: Callable[[BackgroundResponseCreator], bool],
+    poll_headers: VertexPollHeaders,
+    credential_timeout_seconds: float,
+) -> tuple["asyncio.Task[None]", ...]:
+    with background_job_span("sweep_vertex_interaction_polls"):
+        now: Final = poller.now()
+        unleased: Final = await creators.unleased(now - timedelta(seconds=poller.schedule.timeout_seconds), now)
+        candidates: Final = tuple(creator for creator in unleased if _resumes_here(creator, resumable, poller))
+        if not candidates:
+            return ()
+        collections: Final = tuple(dict.fromkeys(creator.upstream_url for creator in candidates))
+        credentials: Final = MappingProxyType(
+            dict(
+                zip(
+                    collections,
+                    await asyncio.gather(
+                        *(_credential_or_none(poll_headers, url, credential_timeout_seconds) for url in collections)
+                    ),
+                    strict=True,
+                )
+            )
+        )
+        credentialed: Final = tuple(
+            (creator, headers) for creator in candidates if (headers := credentials[creator.upstream_url]) is not None
+        )[: poller.free_poll_slots()]
+        taken: Final = await asyncio.gather(
+            *(creators.take_lease(creator.response_id, now, poller.lease_until()) for creator, _ in credentialed)
+        )
+    started: Final = (
+        poller.start(creator, _resumed_poll_request(creator, headers), settle, creators)
+        for (creator, headers), took in zip(credentialed, taken, strict=True)
+        if took
     )
     return tuple(task for task in started if task is not None)
 

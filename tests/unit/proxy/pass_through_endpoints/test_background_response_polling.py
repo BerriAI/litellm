@@ -26,6 +26,10 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import (
     poll_request_for_create,
     sweep_background_response_polls,
     sweep_periodically,
+    sweep_vertex_interaction_polls,
+)
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
+    is_vertex_interactions_collection,
 )
 
 RESUMED_AT: Final = datetime(2026, 10, 17, 16, 0, 0, tzinfo=timezone.utc)
@@ -660,3 +664,186 @@ async def test_a_read_refused_for_another_reason_keeps_its_credential(status_cod
 
     assert outcome == StopPolling(status_code=status_code)
     assert len(provider.requests) == 1
+
+
+VERTEX_GLOBAL_COLLECTION: Final = (
+    "https://aiplatform.googleapis.com/v1beta1/projects/proj-global/locations/global/interactions"
+)
+VERTEX_REGIONAL_COLLECTION: Final = (
+    "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj-regional/locations/us-central1/interactions"
+)
+VERTEX_OTHER_COLLECTION: Final = (
+    "https://aiplatform.googleapis.com/v1beta1/projects/proj-other/locations/global/interactions"
+)
+VERTEX_COMPLETED: Final = {"status": "completed", "usage": {"total_input_tokens": 8, "total_output_tokens": 32}}
+
+
+def _is_creator(creator: BackgroundResponseCreator) -> bool:
+    return is_vertex_interactions_collection(creator.upstream_url)
+
+
+def _vertex_tokens(
+    tokens: Mapping[str, Mapping[str, str] | None | Exception],
+) -> tuple[Callable[[httpx.URL], object], list[str]]:
+    asked_for: Final[list[str]] = []
+
+    async def poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+        asked_for.append(str(url))
+        answer: Final = tokens[str(url)]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return poll_headers, asked_for
+
+
+async def _vertex_swept(
+    provider: _Provider,
+    settled: _Settled,
+    table: _CreatorTable,
+    poll_headers: Callable[[httpx.URL], object],
+    poller: BackgroundResponsePoller | None = None,
+    credential_timeout_seconds: float = 5,
+) -> int:
+    polls: Final = await sweep_vertex_interaction_polls(
+        creators=_store(table),
+        poller=poller or provider.poller(),
+        settle=settled,
+        resumable=_is_vertex_creator,
+        poll_headers=poll_headers,
+        credential_timeout_seconds=credential_timeout_seconds,
+    )
+    try:
+        await asyncio.wait_for(asyncio.gather(*polls), timeout=5)
+    finally:
+        for poll in polls:
+            poll.cancel()
+        await asyncio.gather(*polls, return_exceptions=True)
+    return len(polls)
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_sweep_resumes_each_lapsed_interaction_poll_with_its_collections_credential():
+    provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
+    settled: Final = _Settled()
+    table: Final = _CreatorTable(
+        _row(_creator("v1_global", VERTEX_GLOBAL_COLLECTION)),
+        _row(_creator("v1_regional", VERTEX_REGIONAL_COLLECTION)),
+        _row(_creator()),
+    )
+    poll_headers, asked_for = _vertex_tokens(
+        {
+            VERTEX_GLOBAL_COLLECTION: {"Authorization": "Bearer global-token"},
+            VERTEX_REGIONAL_COLLECTION: {"Authorization": "Bearer regional-token"},
+        }
+    )
+
+    resumed: Final = await _vertex_swept(provider, settled, table, poll_headers)
+
+    assert resumed == 2
+    assert sorted(asked_for) == sorted([VERTEX_GLOBAL_COLLECTION, VERTEX_REGIONAL_COLLECTION])
+    assert {str(read.url): read.headers["authorization"] for read in provider.requests} == {
+        f"{VERTEX_GLOBAL_COLLECTION}/v1_global": "Bearer global-token",
+        f"{VERTEX_REGIONAL_COLLECTION}/v1_regional": "Bearer regional-token",
+    }
+    assert {response_id for response_id, _ in settled.bodies} == {"v1_global", "v1_regional"}
+    assert table.rows[RESPONSE_ID].poll_lease_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_vertex_collections_without_a_credential_do_not_take_the_poll_slots_of_one_that_has_it():
+    provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
+    settled: Final = _Settled()
+    table: Final = _CreatorTable(
+        _row(_creator("v1_failing", VERTEX_GLOBAL_COLLECTION)),
+        _row(_creator("v1_uncredentialed", VERTEX_REGIONAL_COLLECTION)),
+        _row(_creator("v1_credentialed", VERTEX_OTHER_COLLECTION)),
+    )
+    poll_headers, _ = _vertex_tokens(
+        {
+            VERTEX_GLOBAL_COLLECTION: RuntimeError("token exchange failed"),
+            VERTEX_REGIONAL_COLLECTION: None,
+            VERTEX_OTHER_COLLECTION: {"Authorization": "Bearer other-token"},
+        }
+    )
+
+    resumed: Final = await _vertex_swept(
+        provider, settled, table, poll_headers, poller=provider.poller(max_active_polls=1)
+    )
+
+    assert resumed == 1
+    assert [str(read.url) for read in provider.requests] == [f"{VERTEX_OTHER_COLLECTION}/v1_credentialed"]
+    assert table.rows["v1_failing"].poll_lease_expires_at is None
+    assert table.rows["v1_uncredentialed"].poll_lease_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_credential_lookup_that_never_answers_does_not_hold_back_another_collection():
+    provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
+    settled: Final = _Settled()
+    table: Final = _CreatorTable(
+        _row(_creator("v1_stuck", VERTEX_GLOBAL_COLLECTION)),
+        _row(_creator("v1_answered", VERTEX_REGIONAL_COLLECTION)),
+    )
+    never_answers: Final = asyncio.Event()
+
+    async def poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+        if str(url) == VERTEX_GLOBAL_COLLECTION:
+            await never_answers.wait()
+        return {"Authorization": "Bearer regional-token"}
+
+    resumed: Final = await _vertex_swept(provider, settled, table, poll_headers, credential_timeout_seconds=0.01)
+
+    assert resumed == 1
+    assert [str(read.url) for read in provider.requests] == [f"{VERTEX_REGIONAL_COLLECTION}/v1_answered"]
+    assert table.rows["v1_stuck"].poll_lease_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_the_openai_sweep_leaves_vertex_interactions_to_the_vertex_sweep():
+    provider: Final = _Provider((httpx.Response(200, json=COMPLETED),))
+    settled: Final = _Settled()
+    asked_for: Final[list[str]] = []
+
+    async def openai_credential(api_base: str) -> Mapping[str, str]:
+        asked_for.append(api_base)
+        return await _credential(api_base)
+
+    resumed: Final = await _resume(
+        provider,
+        settled,
+        (_creator("v1_global", VERTEX_GLOBAL_COLLECTION), RESUMED_AT),
+        poll_headers=openai_credential,
+    )
+
+    assert resumed == 0
+    assert asked_for == []
+    assert provider.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_interaction_read_whose_token_refresh_fails_stops_without_asking_openai():
+    provider: Final = _Provider((httpx.Response(401), httpx.Response(200, json=VERTEX_COMPLETED)))
+    client: Final = httpx.AsyncClient(transport=httpx.MockTransport(provider.handle))
+    openai_asked_for: Final[list[str]] = []
+
+    async def failing_vertex_credential(url: httpx.URL) -> Mapping[str, str] | None:
+        raise RuntimeError("service account token exchange failed")
+
+    async def openai_credential(api_base: str) -> Mapping[str, str] | None:
+        openai_asked_for.append(api_base)
+        return await _fresh_token(api_base)
+
+    outcome: Final = await HttpxBackgroundResponseFetch(
+        client=lambda: client,
+        current_credential=openai_credential,
+        current_vertex_credential=failing_vertex_credential,
+    )(
+        BackgroundResponsePollRequest(
+            url=httpx.URL(f"{VERTEX_GLOBAL_COLLECTION}/v1_global"), headers=(("Authorization", "Bearer expired"),)
+        )
+    )
+
+    assert outcome == StopPolling(status_code=401)
+    assert len(provider.requests) == 1
+    assert openai_asked_for == []

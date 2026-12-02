@@ -3626,16 +3626,25 @@ async def _vertex_access_token(
     return auth_header, resolved_project
 
 
-async def vertex_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+VertexTokenMint: TypeAlias = Callable[
+    [VERTEX_CREDENTIALS_TYPES | None, str | None, str | None], Awaitable[tuple[str | None, str | None]]
+]
+
+
+async def vertex_passthrough_poll_headers(
+    url: httpx.URL,
+    router: PassthroughEndpointRouter | None = None,
+    mint: VertexTokenMint = _vertex_access_token,
+) -> Mapping[str, str] | None:
     from litellm.llms.vertex_ai.common_utils import get_vertex_location_from_url, get_vertex_project_id_from_url
 
     vertex_location: Final = get_vertex_location_from_url(url.path)
-    vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
+    vertex_credentials: Final = (passthrough_endpoint_router if router is None else router).get_vertex_credentials(
         project_id=get_vertex_project_id_from_url(url.path), location=vertex_location
     )
     if vertex_credentials is None or vertex_credentials.vertex_project is None:
         return None
-    auth_header, _ = await _vertex_access_token(
+    auth_header, _ = await mint(
         vertex_credentials.vertex_credentials,
         vertex_credentials.vertex_project,
         vertex_credentials.vertex_location or vertex_location,

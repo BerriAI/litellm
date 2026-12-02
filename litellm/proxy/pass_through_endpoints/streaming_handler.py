@@ -52,6 +52,7 @@ from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
 from .llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
     creates_vertex_interaction_in_background,
+    is_vertex_interactions_collection,
     vertex_interaction_left_unfinished_by_stream,
 )
 from .success_handler import PassThroughEndpointLogging
@@ -422,9 +423,9 @@ class PassThroughStreamingHandler:
     @staticmethod
     def _background_create_left_unfinished_by_stream(
         url_route: str, raw_bytes: Sequence[bytes]
-    ) -> dict[str, object] | None:
+    ) -> Mapping[str, object] | None:
         all_chunks: Final = PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(raw_bytes)
-        if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route):
+        if is_vertex_interactions_collection(url_route):
             interaction: Final = vertex_interaction_left_unfinished_by_stream(all_chunks)
             return None if interaction is None else _REQUEST_FIELDS.validate_python(interaction)
         created: Final = OpenAIPassthroughLoggingHandler.background_response_left_unfinished_by_stream(all_chunks)

@@ -493,13 +493,16 @@ class _FirstPoll:
         return StopPolling(status_code=404)
 
 
+BACKGROUND_STREAM_STARTED_AT: Final = datetime(2026, 12, 2, 17, 52, 54)
+
+
 def _background_create_logging_obj(custom_llm_provider: str | None) -> LiteLLMLoggingObj:
     logging_obj: Final = LiteLLMLoggingObj(
         model="unknown",
         messages=[],
         stream=True,
         call_type="pass_through_endpoint",
-        start_time=datetime.now(),
+        start_time=BACKGROUND_STREAM_STARTED_AT,
         litellm_call_id="0d4b7e19-6a2c-4f83-9e51-2c8a7f3b6d40",
         function_id="background-stream",
     )
@@ -528,13 +531,14 @@ async def _streamed_background_create(
     create_url: str = RESPONSES_URL,
     request_body: Mapping[str, object] = BACKGROUND_STREAM_REQUEST,
     endpoint_type: EndpointType = EndpointType.OPENAI,
-) -> None:
+) -> PassThroughEndpointLogging:
     passthrough_logging: Final = PassThroughEndpointLogging(
         background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
         background_response_poller=BackgroundResponsePoller(
             fetch=fetch,
             schedule=PollSchedule(initial_interval_seconds=0.001, max_interval_seconds=0.001, timeout_seconds=5.0),
             database_configured=lambda: True,
+            now=lambda: BACKGROUND_STREAM_STARTED_AT,
         ),
     )
     create_request: Final = httpx.Request(
@@ -545,7 +549,7 @@ async def _streamed_background_create(
         request_body=dict(request_body),
         litellm_logging_obj=_background_create_logging_obj(custom_llm_provider),
         endpoint_type=endpoint_type,
-        start_time=datetime.now(),
+        start_time=BACKGROUND_STREAM_STARTED_AT,
         passthrough_success_handler_obj=passthrough_logging,
         url_route=create_url,
         route_streaming_logging=_no_stream_end_logging,
@@ -555,6 +559,7 @@ async def _streamed_background_create(
         await stream.aclose()
     assert relayed == list(chunks[: len(relayed)])
     await GLOBAL_LOGGING_WORKER.flush()
+    return passthrough_logging
 
 
 @pytest.mark.asyncio
@@ -624,10 +629,20 @@ def _interaction_event(event_type: str, interaction: Mapping[str, object]) -> by
     return f"event: {event_type}\ndata: {json.dumps(event)}\n\n".encode()
 
 
+async def _finished_polls(passthrough_logging: PassThroughEndpointLogging) -> None:
+    polls: Final = tuple(passthrough_logging.background_response_poller.active.values())
+    try:
+        await asyncio.wait_for(asyncio.gather(*polls), timeout=5)
+    finally:
+        for poll in polls:
+            poll.cancel()
+        await asyncio.gather(*polls, return_exceptions=True)
+
+
 async def _streamed_background_interaction(
     chunks: tuple[bytes, ...], creators: _CreatorRows, fetch: _FirstPoll, client_disconnects: bool
-) -> None:
-    await _streamed_background_create(
+) -> PassThroughEndpointLogging:
+    return await _streamed_background_create(
         chunks,
         creators,
         fetch,
@@ -648,9 +663,14 @@ async def test_a_streamed_background_interaction_the_client_leaves_early_records
         b'event: step.delta\ndata: {"event_type": "step.delta", "index": 0, "delta": {"text": "Autumn"}}\n\n',
     )
 
-    await _streamed_background_interaction(chunks, creators, fetch, client_disconnects=True)
+    passthrough_logging: Final = await _streamed_background_interaction(
+        chunks, creators, fetch, client_disconnects=True
+    )
 
-    polled: Final = await asyncio.wait_for(fetch.request, timeout=5)
+    try:
+        polled: Final = await asyncio.wait_for(fetch.request, timeout=5)
+    finally:
+        await _finished_polls(passthrough_logging)
     assert set(creators.rows) == {VERTEX_INTERACTION_ID}
     assert polled.url == httpx.URL(f"{VERTEX_INTERACTIONS_URL}/{VERTEX_INTERACTION_ID}")
     assert ("authorization", "Bearer upstream-openai-key") in polled.headers
@@ -669,8 +689,11 @@ async def test_a_streamed_background_interaction_that_ran_to_completion_records_
         ),
     )
 
-    await _streamed_background_interaction(chunks, creators, fetch, client_disconnects=False)
+    passthrough_logging: Final = await _streamed_background_interaction(
+        chunks, creators, fetch, client_disconnects=False
+    )
 
+    assert passthrough_logging.background_response_poller.active == {}
     assert creators.rows == {}
     assert not fetch.request.done()
 
@@ -683,7 +706,7 @@ async def test_a_streamed_foreground_interaction_the_client_leaves_early_records
         _interaction_event("interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}),
     )
 
-    await _streamed_background_create(
+    passthrough_logging: Final = await _streamed_background_create(
         chunks,
         creators,
         fetch,
@@ -694,5 +717,6 @@ async def test_a_streamed_foreground_interaction_the_client_leaves_early_records
         endpoint_type=EndpointType.GENERIC,
     )
 
+    assert passthrough_logging.background_response_poller.active == {}
     assert creators.rows == {}
     assert not fetch.request.done()
