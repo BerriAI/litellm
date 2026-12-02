@@ -328,6 +328,7 @@ impl McpServerRepo for Servers {
         _: &AuditEntry,
         _: McpServerId,
         _: &McpServerDef,
+        _: &litellm_ports::config::ServerSettings,
         _: u64,
         _: UserId,
     ) -> Result<McpServerRow, ServerRepoError> {

@@ -5,14 +5,17 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
-use litellm_app::mcp::servers::{IdempotencyRequest, McpServerRow, ServerAdminError, ServerFlows};
-use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, McpStdioSpecId, OrgId};
+use litellm_app::mcp::servers::{
+    IdempotencyRequest, McpServerRow, ServerAdminError, ServerFlows, ServerSettingsPatch,
+};
+use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, McpStdioSpecId, ModelGroupId, OrgId};
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport,
@@ -72,6 +75,12 @@ impl From<ServerAdminError> for AdminError {
                 "the server definition is not valid",
             )
             .with_details(json!({"reason": reason.to_string()})),
+            ServerAdminError::InvalidSettings(field) => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_server_settings",
+                "the server settings are not valid",
+            )
+            .with_details(json!({"field": field})),
             ServerAdminError::NameTaken => AdminError::new(
                 StatusCode::CONFLICT,
                 "name_taken",
@@ -153,9 +162,70 @@ pub(super) struct ServerBody {
     visibility: Option<String>,
     #[serde(default)]
     network_exposure: Option<String>,
+    /// Written by an update only; a create, submission or import that carries it is refused.
+    #[serde(default)]
+    settings: Option<SettingsBody>,
+}
+
+/// Reads a field whose `null` means "remove" apart from an absent field, which means "keep".
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// The settings of a server an update changes; an absent field keeps its value and a `null` limit
+/// removes it.
+#[derive(Deserialize, utoipa::ToSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SettingsBody {
+    #[serde(default)]
+    allow_sampling: Option<bool>,
+    #[serde(default)]
+    allow_elicitation: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
+    sampling_default_model_group: Option<Option<String>>,
+    #[serde(default)]
+    retry_read_only: Option<bool>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<u64>)]
+    rpm: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<u32>)]
+    max_concurrent_requests: Option<Option<u32>>,
+}
+
+fn settings_patch(body: SettingsBody) -> Result<ServerSettingsPatch, AdminError> {
+    Ok(ServerSettingsPatch {
+        allow_sampling: body.allow_sampling,
+        allow_elicitation: body.allow_elicitation,
+        sampling_default_model_group: body
+            .sampling_default_model_group
+            .map(|group| {
+                group
+                    .as_deref()
+                    .map(|raw| parsed::<ModelGroupId>(raw, "sampling_default_model_group"))
+                    .transpose()
+            })
+            .transpose()?,
+        retry_read_only: body.retry_read_only,
+        timeout: body.timeout_ms.map(Duration::from_millis),
+        rpm: body.rpm,
+        max_concurrent_requests: body.max_concurrent_requests,
+    })
 }
 
 pub(super) fn definition(body: ServerBody) -> Result<McpServerDef, AdminError> {
+    if body.settings.is_some() {
+        return Err(AdminError::bad_request(
+            "`settings` can only be written by an update",
+        ));
+    }
     let protocol = match body.protocol_version.as_deref() {
         None | Some("auto") => ProtocolPin::Auto,
         Some(raw) => ProtocolPin::Fixed(parsed::<ProtocolVersion>(raw, "protocol_version")?),
@@ -261,6 +331,13 @@ pub struct McpServerView {
     pub network_exposure: String,
     pub approval_status: String,
     pub version: u64,
+    pub allow_sampling: bool,
+    pub allow_elicitation: bool,
+    pub sampling_default_model_group: Option<String>,
+    pub retry_read_only: bool,
+    pub timeout_ms: u64,
+    pub rpm: Option<u64>,
+    pub max_concurrent_requests: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_listing: Option<bool>,
 }
@@ -297,6 +374,16 @@ pub(super) fn row_view(row: &McpServerRow) -> Result<McpServerView, AdminError> 
         network_exposure: def.network_exposure.name().to_owned(),
         approval_status: def.approval_status.name().to_owned(),
         version: row.version,
+        allow_sampling: row.features.allow_sampling,
+        allow_elicitation: row.features.allow_elicitation,
+        sampling_default_model_group: row
+            .features
+            .sampling_default_model_group
+            .map(|group| group.to_string()),
+        retry_read_only: row.features.retry_read_only,
+        timeout_ms: u64::try_from(row.timeout.as_millis()).unwrap_or(u64::MAX),
+        rpm: row.rpm,
+        max_concurrent_requests: row.max_concurrent_requests,
         public_listing: None,
     })
 }
@@ -388,10 +475,16 @@ async fn update<Au: AdminAuthority, S: ServerFlows>(
     let id: McpServerId = path_id(&id)?;
     let version = if_match.require()?;
     let (parts, body) = request.into_parts();
-    let body: ServerBody = json_body(&parts.headers, body).await?;
+    let mut body: ServerBody = json_body(&parts.headers, body).await?;
+    let patch = body
+        .settings
+        .take()
+        .map(settings_patch)
+        .transpose()?
+        .unwrap_or_default();
     let row = st
         .service
-        .update(&caller.actor, id, definition(body)?, version)
+        .update(&caller.actor, id, definition(body)?, version, patch)
         .await?;
     Ok(ok(&row_json(&row)?))
 }
