@@ -6,4 +6,5 @@ pub mod scope;
 pub mod search;
 pub mod similarity;
 pub mod traces;
+pub mod ui_plugin;
 pub mod workflow;

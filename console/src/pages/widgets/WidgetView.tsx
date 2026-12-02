@@ -8,6 +8,7 @@ import { ProviderConnections } from './ProviderConnections';
 import { ReleaseNotes } from './ReleaseNotes';
 import { SpendExport } from './SpendExport';
 import { TraceLink } from './TraceLink';
+import { UiPlugins } from './UiPlugins';
 import { TransformRequest } from './TransformRequest';
 
 function Body({ name }: { name: WidgetPanel['name'] }) {
@@ -24,6 +25,8 @@ function Body({ name }: { name: WidgetPanel['name'] }) {
       return <ProviderConnections />;
     case 'client_config':
       return <ClientConfig />;
+    case 'ui_plugins':
+      return <UiPlugins />;
     case 'trace_link':
       return <TraceLink />;
   }

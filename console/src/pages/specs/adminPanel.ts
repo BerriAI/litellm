@@ -1,8 +1,9 @@
 import type { PageSpec } from '../kit/types';
-import { body, form, list, remove, row, setting, text, unavailable } from './helpers';
+import { body, form, list, remove, row, setting, text, widget } from './helpers';
 
 const IDP = '/admin/v1/identity-providers';
 const AUTH = '/admin/v1/platform-settings/auth';
+const UI_PLUGINS = '/admin/v1/ui-plugins';
 
 /** The admin panel's tabs, one section per function. */
 export const adminPanelSpecs: Readonly<Record<string, PageSpec>> = {
@@ -89,7 +90,23 @@ export const adminPanelSpecs: Readonly<Record<string, PageSpec>> = {
       list('/admin/v1/system/secret-backends', { idField: 'name', columns: ['name', 'configured', 'reachable', 'latency_ms'] }),
       form('test', { method: 'POST', path: '/admin/v1/system/secret-backends:test', needs: 'system:write' }),
     ],
-    plugin_list_and_enable: unavailable('/admin/v1/ui-plugins'),
+    plugin_list_and_enable: [
+      list(UI_PLUGINS, {
+        columns: ['id', 'name', 'display_name', 'url', 'enabled', 'version'],
+        create: {
+          method: 'POST',
+          path: UI_PLUGINS,
+          needs: 'ui_plugins:write',
+          fields: [text('name', true), text('display_name'), text('url', true), text('credential_id')],
+        },
+        rowActions: [
+          row('enable', 'PATCH', `${UI_PLUGINS}/{id}`, { body: { enabled: true }, ifMatchFrom: 'version', needs: 'ui_plugins:write' }),
+          row('disable', 'PATCH', `${UI_PLUGINS}/{id}`, { body: { enabled: false }, ifMatchFrom: 'version', needs: 'ui_plugins:write' }),
+          remove(`${UI_PLUGINS}/{id}`, 'ui_plugins:write'),
+        ],
+      }),
+      widget('ui_plugins'),
+    ],
     settings_read_write: setting('/admin/v1/settings/websearch-interception', { value: 'value', needs: 'settings:write' }),
   },
 };

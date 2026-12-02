@@ -293,6 +293,15 @@ pub struct GrantBody {
         super::plugins::create,
         super::plugins::update,
         super::plugins::remove,
+        super::ui_plugins::list,
+        super::ui_plugins::read,
+        super::ui_plugins::create,
+        super::ui_plugins::update,
+        super::ui_plugins::remove,
+        crate::ui_plugins::list_public,
+        crate::ui_plugins::auth_token,
+        crate::ui_plugins::verify_token,
+        crate::ui_plugins::proxy,
     ),
     components(schemas(
         ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, KeyView, KeyPage, VersionReply,
@@ -685,7 +694,7 @@ pub struct GrantBody {
         (name = "me"), (name = "console"), (name = "request-logs"), (name = "analytics"),
         (name = "billing"),
         (name = "pricing"), (name = "catalog"),
-        (name = "passthrough"), (name = "provider-specs"), (name = "plugins")
+        (name = "passthrough"), (name = "provider-specs"), (name = "plugins"), (name = "ui-plugins")
     )
 )]
 pub struct AdminApi;

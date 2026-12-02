@@ -68,4 +68,5 @@ pub mod system_admin;
 pub mod telemetry;
 pub mod tenancy;
 pub mod tokenizer;
+pub mod ui_plugins;
 pub mod upload;

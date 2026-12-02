@@ -155,7 +155,8 @@ export type WidgetName =
   | 'release_notes'
   | 'trace_link'
   | 'provider_connections'
-  | 'client_config';
+  | 'client_config'
+  | 'ui_plugins';
 
 /** A control that is more than a request: one component of the console, named. */
 export interface WidgetPanel {
