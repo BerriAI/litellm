@@ -49,6 +49,7 @@ mod capability_switch;
 mod decisions;
 mod error;
 mod files_routes;
+mod gateway_headers;
 mod gemini_routes;
 mod guardrail_errors;
 mod guardrail_lists;
