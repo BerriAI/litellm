@@ -3453,3 +3453,204 @@ tests = [
 kind = "replay"
 fresh = "hours72"
 note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a4-01"
+rows = [
+  "A4:lite CLI（Python）",
+]
+tests = [
+  "cli::surface::command_tree_matches_design_8_27_1",
+  "cli::surface::argv0_lite_behaves_like_litellm",
+  "cli::keys::create_prints_plaintext_once_to_stdout_only",
+  "cli::output::json_when_not_a_tty_and_table_when_tty",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid; test on unmerged branch feature/p11-client-cli: resolves after the merge"
+
+[[evidence]]
+id = "a4-02"
+rows = [
+  "A4:CLI PKCE 登录与 /.well-known/litellm-cli-auth",
+]
+tests = [
+  "cli::login::loopback_login_exchanges_the_code_with_the_verifier",
+  "cli::login::device_flow_handles_pending_slow_down_expired_and_denied",
+  "cli::login::pkce_challenge_matches_rfc7636_vector",
+  "cli::login::refresh_reuse_error_clears_credentials_and_exits_3",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid; test on unmerged branch feature/p11-client-cli: resolves after the merge"
+
+[[evidence]]
+id = "a4-03"
+rows = [
+  "A4:Claude Code / Codex 配置生成，up/down，statusline，Codex Stop hook",
+]
+tests = [
+  "cli::configure::json_merge_touches_only_declared_keys_and_preserves_order",
+  "cli::updown::up_restores_settings_on_sigterm_and_sigint",
+  "cli::statusline::codex_hook_mode_never_fails_the_hook_when_the_gateway_is_down",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid; test on unmerged branch feature/p11-client-cli: resolves after the merge"
+
+[[evidence]]
+id = "a4-04"
+rows = [
+  "A4:lite debug claude",
+]
+tests = [
+  "cli::debug::report_includes_bodies_only_with_read_body_permission",
+  "cli::debug::install_claude_command_is_idempotent_and_backed_up",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid; test on unmerged branch feature/p11-client-cli: resolves after the merge"
+
+[[evidence]]
+id = "a4-05"
+rows = [
+  "A4:管理 UI（Next.js）",
+]
+tests = [
+  "console::serving::spa_fallback_serves_index_for_deep_links_but_not_for_missing_assets",
+  "console::serving::security_headers_are_present_on_every_console_response",
+  "console::supply_chain::pages_json_lists_the_13_top_and_39_dashboard_pages_exactly",
+  "console::e2e::session_flow_with_real_cookies",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid; test on unmerged branch feature/console-mcp-pages: resolves after the merge"
+
+[[evidence]]
+id = "a4-06"
+rows = [
+  "A4:VS Code 扩展",
+]
+tests = [
+  "client::vscode::node_unit_tests_pass",
+  "client::vscode_package::package_script_builds_a_vsix_whose_manifest_matches_package_json",
+  "client::vscode_package::vsix_contains_no_source_maps_tests_or_node_modules_secrets",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid"
+
+[[evidence]]
+id = "a4-07"
+rows = [
+  "A4:Terraform provider",
+]
+tests = [
+  "client::terraform::go_unit_tests_pass",
+  "client::terraform::provider_never_logs_or_prints",
+  "client::terraform::acceptance_against_a_containerized_gateway",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid; test on unmerged branch feature/p11-terraform: resolves after the merge"
+
+[[evidence]]
+id = "a4-08"
+rows = [
+  "A4:Terraform 部署模块（AWS、GCP）",
+]
+tests = [
+  "deploy::terraform_modules::terraform_validate_passes",
+  "deploy::terraform_modules::aws_deploys_a_single_server_image_variable",
+  "deploy::terraform_modules::gcp_deploys_a_single_server_image_variable",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid"
+
+[[evidence]]
+id = "a4-09"
+rows = [
+  "A4:Helm chart",
+]
+tests = [
+  "deploy::helm::defaults_meet_the_security_baseline",
+  "deploy::helm_render::render_default_and_every_mode_validates_with_kubeconform",
+  "deploy::helm_render::rendered_pod_spec_meets_the_baseline",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid"
+
+[[evidence]]
+id = "a4-10"
+rows = [
+  "A4:Docker 镜像（含 Python）",
+]
+tests = [
+  "deploy::docker::final_stage_is_nonroot_distroless_without_shell",
+  "deploy::docker::every_base_image_is_pinned_by_digest_or_required_arg",
+  "deploy::docker::real_image_build_and_run_is_skipped_without_docker",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid"
+
+[[evidence]]
+id = "a4-11"
+rows = [
+  "A4:docker compose 快速开始",
+]
+tests = [
+  "deploy::compose::defaults_expose_only_the_gateway_port",
+  "deploy::compose::bootstrap_config_in_compose_passes_check_config",
+  "deploy::compose::real_compose_up_serves_ready",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid"
+
+[[evidence]]
+id = "a4-12"
+rows = [
+  "A4:Homebrew formula",
+]
+tests = [
+  "deploy::homebrew::formula_installs_litellm_and_lite_symlink_only",
+  "deploy::homebrew::formula_has_no_python_or_pypi_references",
+  "deploy::homebrew::formula_sha256_matches_release_checksums_file",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid"
+
+[[evidence]]
+id = "a41-01"
+rows = [
+  "A41:BudgetManager（litellm/budget_manager.py）",
+  "A41:Cache（litellm.caching.Cache）",
+  "A41:Router（litellm/router.py，作为库使用）",
+  "A41:acount_tokens（litellm/main.py）、token_counter（litellm/utils.py）",
+  "A41:batch_completion（多模型）、abatch_completion_fastest_response",
+  "A41:completion_cost、cost_per_token（litellm/cost_calculator.py）",
+  "A41:completion_with_retries、responses_with_retries",
+  "A41:encode、decode（litellm/utils.py）",
+  "A41:get_model_info、get_max_tokens、get_llm_provider、get_supported_regions、get_provider_info",
+  "A41:get_optional_params 及各 transform_request（ProviderConfigManager）",
+  "A41:get_supported_openai_params、get_standard_openai_params",
+  "A41:get_valid_models",
+  "A41:health_check/ahealth_check",
+  "A41:mock_completion",
+  "A41:register_model、model_cost（全局 dict）、get_bundled_model_cost_map",
+  "A41:register_prompt_template",
+  "A41:supports_* 全部 35 个（supports_function_calling、supports_vision、supports_reasoning、supports_prompt_caching、supports_response_schema、supports_web_search、supports_pdf_input、supports_audio_input/output、supports_tool_choice、supports_parallel_function_calling、supports_computer_use、supports_url_context、supports_native_streaming、supports_system_messages、supports_embedding_image_input 等，litellm/utils.py）",
+  "A41:validate_environment、check_valid_key",
+  "A41:自定义 CustomLLM、CustomLogger、CustomGuardrail、自定义 adapter（adapter_completion）",
+]
+tests = [
+  "client::sdk_replacement::replacement_table_equals_the_design_table",
+  "client::sdk_replacement::every_a41_replacement_endpoint_is_reachable_through_the_client",
+]
+kind = "local"
+fresh = "hours72"
+note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid; test on unmerged branch feature/p11-client-cli: resolves after the merge"
