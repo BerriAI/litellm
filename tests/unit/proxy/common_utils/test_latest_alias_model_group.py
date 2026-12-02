@@ -9,7 +9,12 @@ from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_
 from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_UserTable, ScopeMapping, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_model_from_request
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
-from litellm.proxy.auth.user_api_key_auth import normalize_model_for_auth, user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import (
+    _auth_request,  # pyright: ignore[reportPrivateUsage]  # the request facts the auth core is handed
+    _authorize_authenticated_request,  # pyright: ignore[reportPrivateUsage]  # the checks that follow the rewrite
+    normalize_model_for_auth,
+    user_api_key_auth,
+)
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -155,19 +160,19 @@ _ROLE_MODELS = LiteLLM_JWTAuth(enforce_rbac=True, user_id_jwt_field="sub")
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("jwt_auth", "role_models", "claims"),
+    ("jwt_auth", "role_models", "key"),
     [
-        pytest.param(_SCOPE_MODELS, None, {"scope": "latest"}, id="scope models"),
-        pytest.param(_ROLE_MODELS, ["flash-latest"], {"sub": "u"}, id="role models"),
+        pytest.param(_SCOPE_MODELS, None, UserAPIKeyAuth(jwt_claims={"scope": "latest"}), id="scope models"),
+        pytest.param(_ROLE_MODELS, ["flash-latest"], UserAPIKeyAuth(jwt_claims={"sub": "u"}), id="role models"),
     ],
 )
 async def test_a_jwt_allowed_only_the_latest_alias_is_refused_the_versioned_config_model(
-    monkeypatch: pytest.MonkeyPatch, jwt_auth: LiteLLM_JWTAuth, role_models: list[str] | None, claims: dict[str, str]
+    monkeypatch: pytest.MonkeyPatch, jwt_auth: LiteLLM_JWTAuth, role_models: list[str] | None, key: UserAPIKeyAuth
 ) -> None:
     _jwt_auth_on(monkeypatch, jwt_auth, role_models)
     router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED))
     with pytest.raises(ModelAccessDeniedHTTPException) as refused:
-        await _model_auth_sees(monkeypatch, router, "flash-latest", UserAPIKeyAuth(jwt_claims=claims))
+        await _model_auth_sees(monkeypatch, router, "flash-latest", key)
     assert (refused.value.status_code, "model=b" in refused.value.internal_message) == (403, True)
 
 
@@ -444,3 +449,82 @@ async def test_startup_is_silent_when_no_latest_alias_is_served_as_another_confi
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         await warn_of_settings_on_latest_aliases(_router(("flash-latest", ALIAS, {"rpm": 2})), _Db())
     assert [record.getMessage() for record in caplog.records] == []
+
+
+def _facts_for_auth(request: Request, body: dict[str, object], *, model_checks_follow: bool) -> bool:
+    return _auth_request(
+        "jwt",
+        "/v1/chat/completions",
+        request,
+        body,
+        pass_through_open=False,
+        from_custom_auth=False,
+        model_checks_follow=model_checks_follow,
+    ).model_resolves_later
+
+
+@pytest.mark.parametrize(
+    ("requested", "model_checks_follow", "expected"),
+    [
+        pytest.param("flash-latest", True, True, id="a latest alias whose checks follow the rewrite"),
+        pytest.param("flash-latest", False, False, id="a caller that runs no checks after the rewrite"),
+        pytest.param("a", True, False, id="a versioned config model"),
+    ],
+)
+def test_the_auth_core_leaves_role_and_scope_models_to_the_rewrite_only_for_a_latest_alias(
+    monkeypatch: pytest.MonkeyPatch, requested: str, model_checks_follow: bool, expected: bool
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _router(("flash-latest", ALIAS), ("a", VERSIONED)))
+    request, body = _chat_request(requested)
+    assert _facts_for_auth(request, body, model_checks_follow=model_checks_follow) is expected
+
+
+async def _authorized_model(
+    monkeypatch: pytest.MonkeyPatch, router: litellm.Router, requested: str, key: UserAPIKeyAuth
+) -> object:
+    """The model the request is served as once the checks the auth core left to the rewrite have run."""
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    request, body = _chat_request(requested)
+    assert _facts_for_auth(request, body, model_checks_follow=True) is True
+    await _authorize_authenticated_request(key, request, body, "/v1/chat/completions", "jwt")
+    return body["model"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("jwt_auth", "role_models", "claims"),
+    [
+        pytest.param(_SCOPE_MODELS, None, {"scope": "b"}, id="scope models"),
+        pytest.param(_ROLE_MODELS, ["b"], {"sub": "u"}, id="role models"),
+    ],
+)
+async def test_a_jwt_allowed_only_the_versioned_config_model_is_served_through_the_latest_alias(
+    monkeypatch: pytest.MonkeyPatch, jwt_auth: LiteLLM_JWTAuth, role_models: list[str] | None, claims: dict[str, str]
+) -> None:
+    _jwt_auth_on(monkeypatch, jwt_auth, role_models)
+    router = _router(("flash-latest", ALIAS), ("a", VERSIONED), ("b", VERSIONED))
+    key = UserAPIKeyAuth(jwt_claims=claims, user_id="u")
+    assert await _authorized_model(monkeypatch, router, "flash-latest", key) == "b"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra_body", "expected_model"),
+    [
+        pytest.param({}, "model 'a'", id="rewritten to the versioned model"),
+        pytest.param({"user_config": {}}, "model 'flash-latest'", id="a body the rewrite leaves alone"),
+    ],
+)
+async def test_a_jwt_the_auth_core_left_to_the_rewrite_is_refused_a_model_its_scopes_do_not_allow(
+    monkeypatch: pytest.MonkeyPatch, extra_body: dict[str, object], expected_model: str
+) -> None:
+    _jwt_auth_on(monkeypatch, _SCOPE_MODELS)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _router(("flash-latest", ALIAS), ("a", VERSIONED)))
+    request, chat_body = _chat_request("flash-latest")
+    body = {**chat_body, **extra_body}
+    assert _facts_for_auth(request, body, model_checks_follow=True) is True
+    with pytest.raises(litellm.proxy._types.ProxyException) as refused:
+        await _authorize_authenticated_request(
+            UserAPIKeyAuth(jwt_claims={"scope": "b"}, user_id="u"), request, body, "/v1/chat/completions", "jwt"
+        )
+    assert (str(refused.value.code), expected_model in str(refused.value.message)) == ("403", True)

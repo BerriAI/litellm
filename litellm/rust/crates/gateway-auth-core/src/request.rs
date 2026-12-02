@@ -15,6 +15,10 @@ pub enum Model<'a> {
     #[default]
     Unread,
     Named(Option<&'a str>),
+    /// A name the host rewrites to another model once it knows the caller. The role's models and
+    /// the scope mappings are then the host's to check on the result, through
+    /// [`crate::authz::check_resolved_model`], and every other decision reads this name.
+    ResolvedLater(&'a str),
 }
 
 impl<'a> Model<'a> {
@@ -22,6 +26,16 @@ impl<'a> Model<'a> {
         match self {
             Self::Unread => Err(Error::NeedsPython),
             Self::Named(model) => Ok(model),
+            Self::ResolvedLater(model) => Ok(Some(model)),
+        }
+    }
+
+    /// The model the credential's own lists are checked on here, which is none for a name the
+    /// host checks them on after it resolves it.
+    pub(crate) fn checked_on_credential(self) -> Result<Option<&'a str>, Error> {
+        match self {
+            Self::ResolvedLater(_) => Ok(None),
+            Self::Unread | Self::Named(_) => self.read(),
         }
     }
 }

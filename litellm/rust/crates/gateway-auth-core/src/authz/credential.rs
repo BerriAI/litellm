@@ -153,9 +153,9 @@ pub fn check_rbac_role(
     can_role_call_route(role, route, settings)
 }
 
-/// The role's models and the scope mappings for a model the host resolved the request to after
-/// [`RoutePolicy::credential`] passed the name the request sent, so a token is refused the resolved
-/// model exactly as if it had asked for it by name. A token that maps to no role was refused there.
+/// The role's models and the scope mappings on the model the host resolved the request to, for a
+/// request whose name [`RoutePolicy::credential`] left to the host as `Model::ResolvedLater`. A
+/// token that maps to no role was refused there.
 pub fn check_resolved_model(
     claims: &Claims,
     model: &str,
@@ -209,7 +209,7 @@ impl RoutePolicy<'_> {
         }
         let mappings = self.jwt.enforced_scope_mappings();
         let model = match self.jwt.config.enforce_rbac || mappings.is_some() {
-            true => target.model.read()?,
+            true => target.model.checked_on_credential()?,
             false => None,
         };
         check_rbac_role(caller.rbac_role, model, target.route, self.jwt)?;
@@ -451,6 +451,59 @@ mod tests {
                 model,
                 &resolved_model_settings(enforce_rbac, enforce_scope_based_access)
             ),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::named_role_denies(
+        true,
+        Some(RbacRole::Team),
+        Model::Named(Some("gpt-b")),
+        Err(RbacDenial::RoleModel { role: RbacRole::Team, model: "gpt-b".to_owned(), allowed: strings(&["gpt-a"]) }.into())
+    )]
+    #[case::resolved_later_role_is_left_to_the_host(true, Some(RbacRole::Team), Model::ResolvedLater("gpt-b"), Ok(()))]
+    #[case::named_scope_denies(
+        false,
+        None,
+        Model::Named(Some("gpt-b")),
+        Err(RbacDenial::ScopeModel { model: "gpt-b".to_owned(), allowed: vec!["gpt-a".to_owned()] }.into())
+    )]
+    #[case::resolved_later_scope_is_left_to_the_host(false, None, Model::ResolvedLater("gpt-b"), Ok(()))]
+    #[case::resolved_later_still_needs_a_role(
+        true,
+        None,
+        Model::ResolvedLater("gpt-a"),
+        Err(RbacDenial::UnmatchedRole.into())
+    )]
+    fn a_model_the_host_resolves_later_skips_only_the_role_and_scope_models(
+        #[case] enforce_rbac: bool,
+        #[case] rbac_role: Option<RbacRole>,
+        #[case] model: Model<'_>,
+        #[case] expected: Result<(), Error>,
+    ) {
+        let (key, jwt) = (
+            KeySettings::default(),
+            resolved_model_settings(enforce_rbac, !enforce_rbac),
+        );
+        let caller = Caller::<Labels> {
+            kind: CallerKind::Jwt,
+            rbac_role,
+            scopes: vec!["read".to_owned()],
+            agent: None,
+            agent_id: None,
+            issuer: serde_json::Value::Null,
+        };
+        let target = Target {
+            route: "/chat/completions",
+            method: None,
+            model,
+            forwarded_routes: ForwardedRoutes::default(),
+            auth_enforced_pass_through: false,
+        };
+
+        assert_eq!(
+            RoutePolicy::new(&key, &jwt).credential(&caller, &target),
             expected
         );
     }

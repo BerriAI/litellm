@@ -555,7 +555,8 @@ async def _resolve_latest_alias_model(
     if not candidates or await read_raw_json_body(request=request) is None:
         return
     target: Final = await _first_callable_model(candidates, valid_token, llm_router)
-    _raise_if_jwt_may_not_call_resolved_model(target, valid_token)
+    if not _jwt_model_check_follows_rewrite(request):
+        _raise_if_jwt_may_not_call_resolved_model(target, valid_token)
     if _sets_something_on(valid_token, requested):
         _warn_once_of_settings_on_latest_alias(
             valid_token.key_alias or valid_token.key_name, valid_token.team_id, requested, target
@@ -565,9 +566,16 @@ async def _resolve_latest_alias_model(
         request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
 
 
+_JWT_MODEL_CHECK_FOLLOWS_REWRITE_SCOPE_KEY: Final = "litellm_jwt_model_check_follows_rewrite"
+
+
+def _jwt_model_check_follows_rewrite(request: Request) -> bool:
+    return request.scope.get(_JWT_MODEL_CHECK_FOLLOWS_REWRITE_SCOPE_KEY) is True
+
+
 def _raise_if_jwt_may_not_call_resolved_model(model: str, valid_token: UserAPIKeyAuth) -> None:
-    """A JWT's role and scope models were checked on the name the request sent. A JWT that maps to a virtual key
-    and an autonomous managed agent are never held to them.
+    """A JWT's role and scope models are checked on the model a latest alias resolves to. A JWT that maps
+    to a virtual key and an autonomous managed agent are never held to them.
     """
     claims: Final = valid_token.jwt_claims
     agent: Final = valid_token.managed_agent_context
@@ -576,6 +584,23 @@ def _raise_if_jwt_may_not_call_resolved_model(model: str, valid_token: UserAPIKe
     denial: Final = RustAuth.jwt_resolved_model_denial(claims, model, core.proxy_settings())
     if denial is not None:
         raise auth_denial.denial_error(denial)
+
+
+def _raise_if_jwt_may_not_call_rewritten_model(
+    request_data: dict[str, object],  # mutable-ok: the request body the normalizers rewrote in place
+    valid_token: UserAPIKeyAuth,
+    request: Request,
+    route: str,
+) -> None:
+    from litellm.proxy.proxy_server import llm_router
+
+    if not _jwt_model_check_follows_rewrite(request):
+        return
+    model: Final = get_model_from_request_context(
+        request_data, route, request, llm_router=llm_router, team_id=valid_token.team_id
+    )
+    if isinstance(model, str):
+        _raise_if_jwt_may_not_call_resolved_model(model, valid_token)
 
 
 async def _first_callable_model(
@@ -1411,12 +1436,21 @@ def _auth_request(
     *,
     pass_through_open: bool,
     from_custom_auth: bool,
+    model_checks_follow: bool,
 ) -> core.AuthRequest:
     from litellm.proxy.proxy_server import llm_router  # noqa: PLC0415  # runtime globals
 
     model: Final = get_model_from_request_context(
         request_data=dict(request_data), route=route, request=request, llm_router=llm_router
     )
+    model_resolves_later: Final = (
+        model_checks_follow
+        and isinstance(model, str)
+        and llm_router is not None
+        and bool(latest_alias_versioned_models(model, llm_router))
+    )
+    if model_resolves_later:
+        request.scope.update({_JWT_MODEL_CHECK_FOLLOWS_REWRITE_SCOPE_KEY: True})
     headers: Final = safe_get_request_headers(request)
     return core.request(
         api_key,
@@ -1427,6 +1461,7 @@ def _auth_request(
         end_user_id=get_end_user_id_from_request_body(request_data, headers),
         pass_through_open=pass_through_open,
         from_custom_auth=from_custom_auth,
+        model_resolves_later=model_resolves_later,
     )
 
 
@@ -2292,6 +2327,7 @@ async def user_api_key_auth_builder(
             request_data,
             pass_through_open=pass_through_auth_off(route, pass_through_endpoints),
             from_custom_auth=handed_key,
+            model_checks_follow=defer_team_checks,
         )
         match RustAuth.plan(auth_request, settings):
             case RustDenial() as denial:
@@ -3359,6 +3395,7 @@ async def _authorize_authenticated_request(
     RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
     try:
         await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
+        _raise_if_jwt_may_not_call_rewritten_model(request_data, user_api_key_auth_obj, request, route)
     except ModelAccessDeniedHTTPException as denied:
         return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
             e=denied,

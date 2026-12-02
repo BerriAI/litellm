@@ -52,6 +52,8 @@ pub(crate) struct RequestFacts {
     #[pyo3(attribute)]
     model: Option<String>,
     #[pyo3(attribute)]
+    model_resolves_later: bool,
+    #[pyo3(attribute)]
     end_user_id: Option<String>,
     #[pyo3(attribute)]
     team_header: Option<String>,
@@ -79,7 +81,10 @@ impl RequestFacts {
             route: &self.route,
             method: self.method.as_ref(),
             token: self.token.as_ref(),
-            model: Model::Named(self.model.as_deref()),
+            model: match (self.model_resolves_later, self.model.as_deref()) {
+                (true, Some(model)) => Model::ResolvedLater(model),
+                (_, model) => Model::Named(model),
+            },
             end_user_id: self.end_user_id.as_deref(),
             team_header: self.team_header.as_deref(),
             is_llm_api_route: self.is_llm_api_route,

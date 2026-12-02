@@ -79,6 +79,7 @@ class AuthRequest:
     pass_through_open: bool = False
     from_custom_auth: bool = False
     end_user_id: str | None = None
+    model_resolves_later: bool = False
 
 
 def team_header(headers: Mapping[str, str] | None) -> str | None:
@@ -98,6 +99,7 @@ def request(
     end_user_id: str | None = None,
     pass_through_open: bool = False,
     from_custom_auth: bool = False,
+    model_resolves_later: bool = False,
 ) -> AuthRequest:
     return AuthRequest(
         route=route,
@@ -116,6 +118,7 @@ def request(
         now=time.time(),
         pass_through_open=pass_through_open,
         from_custom_auth=from_custom_auth,
+        model_resolves_later=model_resolves_later,
     )
 
 
