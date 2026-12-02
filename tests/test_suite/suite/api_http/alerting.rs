@@ -772,3 +772,132 @@ async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() 
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn channel_listing_and_removal_stay_available_when_the_license_lapses() {
+    bounded(async {
+        let s = Site::open("alerting_api_lapsed_listing").await;
+        let (status, created) = s
+            .post(
+                ORG_A,
+                "/admin/v1/alert-channels",
+                json!({ "kind": "pagerduty", "owner_org": s.a.to_string() }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap().to_owned();
+        let slack = s.channel(ORG_A, Some(s.a)).await;
+        *s.licence.0.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeDecision::Block;
+        let (status, listed) = s.get(ORG_A, "/admin/v1/alert-channels").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "reading the settings is never gated"
+        );
+        let kinds: Vec<&str> = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds.len(), 2, "{listed}");
+        assert!(kinds.contains(&"pagerduty") && kinds.contains(&"slack"));
+        assert_eq!(
+            s.get(ORG_A, &format!("/admin/v1/alert-channels/{id}"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            s.delete(ORG_A, &format!("/admin/v1/alert-channels/{id}"))
+                .await,
+            StatusCode::NO_CONTENT,
+            "a lapsed license never traps a channel the organization wants gone"
+        );
+        assert_eq!(
+            s.delete(ORG_A, &format!("/admin/v1/alert-channels/{slack}"))
+                .await,
+            StatusCode::NO_CONTENT
+        );
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn email_event_template_needs_the_branding_license_and_switching_does_not() {
+    bounded(async {
+        let s = Site::open("alerting_api_email_branding").await;
+        let org = s.a.to_string();
+        let patch = |body: Value| {
+            let org = org.clone();
+            let s = &s;
+            async move {
+                let mut body = body;
+                body["org_id"] = Value::String(org);
+                s.patch(ORG_A, "/admin/v1/email-event-settings", body).await
+            }
+        };
+        let (status, row) =
+            patch(json!({ "event": "key_created", "enabled": true, "template": "branded-1" }))
+                .await;
+        assert_eq!(status, StatusCode::OK, "licensed: {row}");
+        assert_eq!(row["template"], "branded-1");
+        let (_, listed) = s
+            .get(
+                ORG_A,
+                &format!("/admin/v1/email-event-settings?org_id={org}"),
+            )
+            .await;
+        assert_eq!(listed["data"][0]["template"], "branded-1");
+        for bad in ["", "Upper", "has space", "dot.name", &"a".repeat(65)] {
+            let (status, answer) =
+                patch(json!({ "event": "key_created", "enabled": true, "template": bad })).await;
+            assert_eq!(
+                (status, code(&answer)),
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_template"),
+                "template {bad:?}"
+            );
+        }
+        *s.licence.0.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeDecision::Block;
+        let (status, row) = patch(json!({ "event": "user_invited", "enabled": false })).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "an on/off switch is not branding: {row}"
+        );
+        assert_eq!(row["enabled"], false);
+        let (status, answer) =
+            patch(json!({ "event": "user_invited", "enabled": true, "template": "other" })).await;
+        assert_eq!(
+            (status, code(&answer)),
+            (StatusCode::FORBIDDEN, "license_required")
+        );
+        let (status, listed) = s
+            .get(
+                ORG_A,
+                &format!("/admin/v1/email-event-settings?org_id={org}"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "reading is never gated");
+        let stored: Vec<&Value> = listed["data"].as_array().unwrap().iter().collect();
+        assert!(
+            stored
+                .iter()
+                .any(|row| row["event"] == "key_created" && row["template"] == "branded-1"),
+            "a lapsed license keeps the stored template: {listed}"
+        );
+        assert!(
+            stored
+                .iter()
+                .all(|row| !(row["event"] == "user_invited" && row["template"] == "other")),
+            "the refused template was not stored: {listed}"
+        );
+        s.close().await;
+    })
+    .await;
+}
+
+mod settings_read;
