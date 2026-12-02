@@ -770,3 +770,56 @@ async fn job_routes_authenticate_list_refuse_bad_bodies_and_answer_unknown_ids_a
         }
     }
 }
+
+/// The interactions and assistants-run routes over the real server: they authenticate first,
+/// refuse a body that does not decode, and answer an id the caller does not own with a 404.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn interaction_and_run_routes_authenticate_refuse_bad_bodies_and_hide_unknown_ids() {
+    let live = Live::open("server_run_routes", Setup::default()).await;
+    let port = live.server.port();
+    let key = live.gateway.key().to_owned();
+    let managed = |prefix: &str| {
+        litellm_domain::managed::ManagedId::generate(prefix, ulid::Ulid::new())
+            .unwrap()
+            .to_string()
+    };
+
+    for path in [
+        "/v1beta/interactions",
+        "/v1/threads/thread_x/runs",
+        "/threads/thread_x/runs",
+    ] {
+        let anonymous = send(port, &call_request("POST", path, None, "{}")).await;
+        assert_eq!(anonymous.status, 401, "POST {path}");
+        let malformed = send(port, &call_request("POST", path, Some(&key), "not json")).await;
+        assert_eq!(malformed.status, 400, "POST {path}: {}", malformed.body);
+    }
+
+    let interaction = managed("interaction");
+    for (method, tail) in [
+        ("GET", String::new()),
+        ("DELETE", String::new()),
+        ("POST", "/cancel".to_owned()),
+    ] {
+        let path = format!("/v1beta/interactions/{interaction}{tail}");
+        let anonymous = send(port, &call_request(method, &path, None, "")).await;
+        assert_eq!(anonymous.status, 401, "{method} {path}");
+        let unknown = send(port, &call_request(method, &path, Some(&key), "")).await;
+        assert_eq!(unknown.status, 404, "{method} {path}: {}", unknown.body);
+    }
+
+    let (thread, run) = (managed("thread"), managed("run"));
+    for prefix in ["/v1", ""] {
+        for (method, tail) in [
+            ("GET", format!("/threads/{thread}/runs/{run}")),
+            ("POST", format!("/threads/{thread}/runs/{run}/cancel")),
+        ] {
+            let path = format!("{prefix}{tail}");
+            let anonymous = send(port, &call_request(method, &path, None, "")).await;
+            assert_eq!(anonymous.status, 401, "{method} {path}");
+            let unknown = send(port, &call_request(method, &path, Some(&key), "")).await;
+            assert_eq!(unknown.status, 404, "{method} {path}: {}", unknown.body);
+        }
+    }
+}
