@@ -1039,6 +1039,9 @@ pub struct BillingScope {
     pub key: Option<ApiKeyId>,
     pub user: Option<UserId>,
     pub end_user: Option<EndUserId>,
+    /// The external id of `end_user`, which is what an admission resolves an end user by. An
+    /// attribution to an end user whose row cannot be read is not a scope at all.
+    pub end_user_external: Option<String>,
 }
 
 /// Reads the billing scope of a request from its main operation. This reads stored billing facts
