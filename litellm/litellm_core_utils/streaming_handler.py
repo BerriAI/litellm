@@ -29,7 +29,7 @@ from litellm.litellm_core_utils.model_response_utils import (
 )
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject
 from litellm.litellm_core_utils.thread_pool_executor import executor
-from litellm.llms.base_llm.base_model_iterator import InBodyStreamError, UpstreamAbortError, upstream_abort_error
+from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import OpenAIChatCompletionChunk
@@ -148,15 +148,6 @@ def _keep_single_upstream_choice_extras(
     for key, value in upstream_extras.items():
         if value is not None and key not in _CHOICE_EXTRAS_NOT_CARRIED_TO_FINISH:
             setattr(finish_choice, key, value)
-
-
-def _is_in_body_stream_timeout(error: BaseException) -> bool:
-    cause: Final = error.__cause__
-    return isinstance(cause, InBodyStreamError) and cause.frame.status_code == 408
-
-
-def _skips_stream_fallback(status_code: int | None) -> bool:
-    return status_code is not None and 400 <= status_code < 500 and status_code != 429
 
 
 def is_async_iterable(obj: object) -> bool:
@@ -2626,9 +2617,9 @@ class CustomStreamWrapper:
         # Raise non-retriable client errors directly (skip fallback).
         # Exception: 429 (rate-limit) IS retriable/transient — allow it
         # through so the Router can switch to a different model group.
-        if not _is_in_body_stream_timeout(e) and (
-            _skips_stream_fallback(mapped_status_code) or _skips_stream_fallback(original_status_code)
-        ):
+        if mapped_status_code is not None and 400 <= mapped_status_code < 500 and mapped_status_code != 429:
+            raise mapped_exception
+        if original_status_code is not None and 400 <= original_status_code < 500 and original_status_code != 429:
             raise mapped_exception
 
         raise MidStreamFallbackError(

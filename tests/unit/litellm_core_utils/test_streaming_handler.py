@@ -1812,7 +1812,7 @@ def _error_frame_stream_wrapper(
 @pytest.mark.parametrize("async_stream", [False, True])
 @pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
 @pytest.mark.parametrize("prefix", ["", "Partial answer"])
-@pytest.mark.parametrize(("code", "status_code"), [(503, 503), ("408", 408)])
+@pytest.mark.parametrize(("code", "status_code"), [(503, 503), ("503", 503)])
 async def test_in_body_server_error_frame_raises_a_fallback_error_with_the_frame_status_and_message(
     async_stream: bool, route: str, prefix: str, code: int | str, status_code: int, logging_obj: Logging
 ) -> None:
@@ -1831,6 +1831,23 @@ async def test_in_body_server_error_frame_raises_a_fallback_error_with_the_frame
     assert excinfo.value.is_pre_first_chunk is (not prefix)
     assert excinfo.value.generated_content == prefix
     assert getattr(excinfo.value.original_exception, "status_code", None) == status_code
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize("prefix", ["", "Partial answer"])
+@pytest.mark.parametrize("code", [408, "408"])
+async def test_in_body_timeout_frame_raises_litellm_timeout_like_a_read_timeout(
+    async_stream: bool, route: str, prefix: str, code: int | str, logging_obj: Logging
+) -> None:
+    error: Final = {"message": "Connection timed out.", "type": "invalid_request_error", "code": code}
+    response: Final = _error_frame_stream_wrapper(route, prefix, error, async_stream, logging_obj)
+
+    with pytest.raises(litellm.Timeout, match=r"Connection timed out\.") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert not isinstance(excinfo.value, MidStreamFallbackError)
+    assert excinfo.value.status_code == 408
 
 
 @pytest.mark.parametrize("async_stream", [False, True])
