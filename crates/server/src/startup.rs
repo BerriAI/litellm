@@ -1629,6 +1629,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         edge: &edge,
         sealer: Arc::clone(&team_sealer),
         credentials: Arc::clone(&passthrough_credentials),
+        runner: p8.runner(),
+        guardrail_timeout: p8.default_timeout(),
     })
     .map(|(router, chat)| {
         edge.agents = Some(chat);

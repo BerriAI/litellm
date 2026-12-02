@@ -30,9 +30,6 @@ use litellm_app::guardrails::binder::{RequestModelsFactory, SnapshotGuardrailBin
 use litellm_app::guardrails::content_lists::ContentFilterLists;
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers};
-use litellm_app::policy::{PolicyResolver, SnapshotPolicySource};
-use litellm_infra_guardrails_local::cel::PolicyCelRunner;
-use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_app::guardrails::runner::RequestModels;
 use litellm_app::guardrails::runner::{BoundInstanceSecrets, GuardrailRunner};
 use litellm_app::guardrails::stream::StreamLimits;
@@ -46,6 +43,7 @@ use litellm_app::integrations::{
 };
 use litellm_app::jobs::{DynJob, Job, Schedule};
 use litellm_app::license::{RuntimeDecision, RuntimeGate};
+use litellm_app::policy::{PolicyResolver, SnapshotPolicySource};
 use litellm_app::secrets::CredentialService;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::ids::InstanceId;
@@ -55,6 +53,7 @@ use litellm_infra_alerting::{
     OpenAiCosts, PagerDutyChannel, ResendChannel, SendGridChannel, SlackChannel, SmtpChannel,
     SmtpSender, SmtpSettings, TeamsChannel, WebhookChannel, smtp::SmtpConfig,
 };
+use litellm_infra_guardrails_local::cel::PolicyCelRunner;
 use litellm_infra_guardrails_local::content_filter::data::BuiltinCatalog;
 use litellm_infra_http::HttpClients;
 use litellm_infra_integrations_core::schema::ManifestSchemas;
@@ -70,6 +69,7 @@ use litellm_infra_postgres::guardrails_admin::PgGuardrailAdmin;
 use litellm_infra_postgres::integrations::{
     PgDeferredBacklog, PgIntegrations, PgOpsAlertWriter, PgSidecarLedger,
 };
+use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::spend_alerts::PgSpendAlerts;
 use litellm_infra_redis::{

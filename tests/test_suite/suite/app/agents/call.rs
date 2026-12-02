@@ -17,12 +17,14 @@ use futures_util::future::BoxFuture;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::agents::{
     AgentBody, AgentCallConfig, AgentCallParts, AgentCaller, AgentChatBody, AgentChatRequest,
-    AgentChatResponse, AgentRequest, AgentResponse,
+    AgentChatResponse, AgentGuardrails, AgentRequest, AgentResponse, GuardrailAnswer,
 };
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
-use litellm_domain::ids::{AgentId, CredentialId, GrantId, OrgId, RequestId, UserId};
+use litellm_domain::ids::{
+    AgentId, ApiKeyId, CredentialId, GrantId, OrgId, RequestId, TeamId, UserId,
+};
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::money::{Money, UnitPrice};
 use litellm_domain::platform::agent::price::AgentPrice;
@@ -36,7 +38,10 @@ use litellm_ports::billing::SettleItem;
 use litellm_ports::config::Grantee;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
-use litellm_ports::platform::{AgentGrant, AgentRepo, AgentRepoError, AgentScope, Created};
+use litellm_ports::platform::{
+    AgentGrant, AgentGrantError, AgentGrantFacts, AgentGrants, AgentRepo, AgentRepoError,
+    AgentScope, Created,
+};
 use litellm_ports::provider::ResolvedCredentials;
 use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
@@ -58,6 +63,49 @@ const GATEWAY: &str = "https://gw.example.com/a2a/planner";
 
 pub(super) fn dec(text: &str) -> Decimal {
     text.parse().unwrap()
+}
+
+/// The grants of the caller's key and team, as a test states them.
+struct Grants(Result<AgentGrantFacts, AgentGrantError>);
+
+impl AgentGrants for Grants {
+    fn facts(
+        &self,
+        _key: Option<ApiKeyId>,
+        _team: TeamId,
+    ) -> BoxFuture<'_, Result<AgentGrantFacts, AgentGrantError>> {
+        Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+
+/// What the guardrails of an agent answer, and the texts they were asked about.
+struct Guards {
+    answer: GuardrailAnswer,
+    seen: Mutex<Vec<(Vec<String>, String)>>,
+}
+
+impl Guards {
+    fn answering(answer: GuardrailAnswer) -> Arc<Guards> {
+        Arc::new(Guards {
+            answer,
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl AgentGuardrails for Guards {
+    fn check_input<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        names: &'a [String],
+        text: &'a str,
+    ) -> BoxFuture<'a, GuardrailAnswer> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((names.to_vec(), text.to_owned()));
+        Box::pin(std::future::ready(self.answer.clone()))
+    }
 }
 
 struct Creds {
@@ -113,6 +161,8 @@ fn parts_of(
         client: client(limits),
         bridges: Vec::new(),
         credentials: Arc::clone(&creds) as Arc<dyn PassthroughCredentials>,
+        grants: Arc::new(Grants(Ok(AgentGrantFacts::default()))),
+        guardrails: Guards::answering(GuardrailAnswer::Unavailable),
         admission: Arc::clone(&services.admission),
         snapshot: services.snapshot.clone(),
         tasks: services.tasks.clone(),
@@ -528,6 +578,8 @@ async fn a_registry_that_cannot_answer_is_a_503_and_nothing_is_sent() {
             client: parts.client,
             bridges: parts.bridges,
             credentials: parts.credentials,
+            grants: parts.grants,
+            guardrails: parts.guardrails,
             admission: parts.admission,
             snapshot: parts.snapshot,
             tasks: parts.tasks,
@@ -1278,6 +1330,204 @@ async fn settlement_total_equals_the_sum_of_events_for_a_bridged_agent() {
             Money::ZERO,
             "an agent error bills nothing"
         );
+        w.close().await;
+    })
+    .await;
+}
+
+/// A world whose caller reads `grants` and asks `guards` about the messages agents receive.
+async fn world_with_policy(
+    case: &str,
+    grants: Result<AgentGrantFacts, AgentGrantError>,
+    guards: Arc<Guards>,
+) -> World {
+    let mut w = world(case).await;
+    let (mut parts, _) = parts_of(&w.env, A2aLimits::default(), Duration::from_secs(60));
+    parts.grants = Arc::new(Grants(grants));
+    parts.guardrails = guards;
+    w.caller = AgentCaller::new(parts);
+    w
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn message_send_is_denied_for_an_agent_outside_the_key_and_team_intersection() {
+    bounded(async {
+        let w = world("a2a_grants").await;
+        let allowed = w.add(w.spec_of("allowed")).await;
+        let key_only = w.add(w.spec_of("key-only")).await;
+        let team_only = w.add(w.spec_of("team-only")).await;
+        let neither = w.add(w.spec_of("neither")).await;
+        let facts = AgentGrantFacts {
+            key: Some(vec![allowed, key_only]),
+            team: Some(vec![allowed, team_only]),
+            actor: None,
+        };
+        let mut w = w;
+        let (mut parts, _) = parts_of(&w.env, A2aLimits::default(), Duration::from_secs(60));
+        parts.grants = Arc::new(Grants(Ok(facts)));
+        w.caller = AgentCaller::new(parts);
+
+        for name in ["key-only", "team-only", "neither"] {
+            let result = w.call(name, &message("message/send"), &[]).await;
+            assert!(
+                matches!(result, Err(AppError::NotFound)),
+                "{name}: {result:?}"
+            );
+            let card = w.caller.card(&w.principal, name, GATEWAY, &[]).await;
+            assert!(matches!(card, Err(AppError::NotFound)), "{name}");
+        }
+        assert!(w.server.requests().is_empty(), "nothing reached an agent");
+        w.server.queue(Reply::json(200, &answer()));
+        let (status, _) = json_body(
+            w.call("allowed", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        let _ = (key_only, team_only, neither);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn grants_that_cannot_be_read_or_are_empty_deny_every_agent() {
+    bounded(async {
+        let blind = world_with_policy(
+            "a2a_grants_unreadable",
+            Err(AgentGrantError::Db("down".to_owned())),
+            Guards::answering(GuardrailAnswer::Allow),
+        )
+        .await;
+        blind.add(blind.spec_of("planner")).await;
+        let result = blind.call("planner", &message("message/send"), &[]).await;
+        assert!(
+            matches!(
+                result,
+                Err(AppError::Admission(
+                    AdmissionFailure::PersistenceUnavailable
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(blind.server.requests().is_empty());
+        blind.close().await;
+
+        let empty = world_with_policy(
+            "a2a_grants_empty",
+            Ok(AgentGrantFacts {
+                key: Some(Vec::new()),
+                ..AgentGrantFacts::default()
+            }),
+            Guards::answering(GuardrailAnswer::Allow),
+        )
+        .await;
+        empty.add(empty.spec_of("planner")).await;
+        let result = empty.call("planner", &message("message/send"), &[]).await;
+        assert!(matches!(result, Err(AppError::NotFound)), "{result:?}");
+        empty.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn agent_guardrails_check_the_message_and_refuse_when_they_block_or_cannot_run() {
+    bounded(async {
+        for (answer, status) in [
+            (GuardrailAnswer::Blocked("pii".to_owned()), 400),
+            (GuardrailAnswer::Unavailable, 503),
+        ] {
+            let guards = Guards::answering(answer);
+            let w = world_with_policy(
+                "a2a_guardrails_refuse",
+                Ok(AgentGrantFacts::default()),
+                Arc::clone(&guards),
+            )
+            .await;
+            let mut guarded = w.spec_of("guarded");
+            guarded.guardrails = vec!["pii".to_owned()];
+            w.add(guarded).await;
+            let (got, value) = json_body(
+                w.call("guarded", &message("message/send"), &[])
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(got, status);
+            assert!(value["error"]["code"].is_i64());
+            assert!(
+                w.server.requests().is_empty(),
+                "a refused message is never sent"
+            );
+            let seen = guards
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            assert_eq!(seen, [(vec!["pii".to_owned()], "hello agent".to_owned())]);
+            w.close().await;
+        }
+
+        let guards = Guards::answering(GuardrailAnswer::Allow);
+        let w = world_with_policy(
+            "a2a_guardrails_allow",
+            Ok(AgentGrantFacts::default()),
+            Arc::clone(&guards),
+        )
+        .await;
+        let mut guarded = w.spec_of("guarded");
+        guarded.guardrails = vec!["pii".to_owned()];
+        w.add(guarded).await;
+        w.add(w.spec_of("plain")).await;
+        w.server.queue(Reply::json(200, &answer()));
+        let (status, _) = json_body(
+            w.call("guarded", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status, 200);
+        w.server.queue(Reply::json(200, &answer()));
+        w.call("plain", &message("message/send"), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            guards
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1,
+            "an agent that names no guardrail is not checked"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_agent_a_key_acts_as_is_the_actor_of_the_settlement() {
+    bounded(async {
+        let w = world("a2a_actor").await;
+        let target = w.add(w.spec_of("planner")).await;
+        let actor = AgentId::new(Ulid::new());
+        let mut w = w;
+        let (mut parts, _) = parts_of(&w.env, A2aLimits::default(), Duration::from_secs(60));
+        parts.grants = Arc::new(Grants(Ok(AgentGrantFacts {
+            actor: Some(actor),
+            ..AgentGrantFacts::default()
+        })));
+        w.caller = AgentCaller::new(parts);
+        w.server.queue(Reply::json(200, &answer()));
+        w.call("planner", &message("message/send"), &[])
+            .await
+            .unwrap();
+        let items = w.settled_count(1).await;
+        let attribution = items[0].meta.agent.as_ref().unwrap();
+        assert_eq!(attribution.actor, Some(actor));
+        assert_eq!(attribution.target, Some(target));
         w.close().await;
     })
     .await;

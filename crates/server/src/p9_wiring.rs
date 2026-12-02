@@ -16,7 +16,7 @@ use litellm_api_http::inference::traces::{self, TracesApi};
 use litellm_api_http::search::{self, SearchApi};
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
-    SystemTeamSealer,
+    SnapshotAgentGuardrails, SystemTeamSealer,
 };
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::SnapshotHandle;
@@ -36,7 +36,7 @@ use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
-use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
+use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
@@ -51,18 +51,16 @@ use litellm_util::secret::SecretValue;
 use url::Url;
 
 use futures_util::future::BoxFuture;
+use litellm_app::guardrails::runner::GuardrailRunner;
 use litellm_app::inference::PromptExpander;
 use litellm_app::license::RuntimeGate;
 use litellm_app::mcp::settings::SettingsService;
-use litellm_app::guardrails::runner::GuardrailRunner;
 use litellm_app::policy::admin::PolicyAdmin;
 use litellm_app::policy::preview::{self as policy_preview, SnapshotPipelineDryRun};
 use litellm_app::policy::templates::{
     ContentFilterTester, OutboundTemplateSource, PolicyTemplates, SubCallAssist,
 };
-use litellm_app::prompts::{
-    ON_DEMAND_LIMITS, PromptService, PromptSources, RepoPromptExpander,
-};
+use litellm_app::prompts::{ON_DEMAND_LIMITS, PromptService, PromptSources, RepoPromptExpander};
 use litellm_app::sandbox::profiles::SandboxProfileService;
 use litellm_app::secrets::CredentialService;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
@@ -113,7 +111,11 @@ pub(crate) fn prompt_expander(parts: PromptExpanderParts<'_>) -> Arc<dyn PromptE
             Arc::new(http.clone()),
             cfg.http.private_networks(),
         )),
-        SnapshotAgentCredentials::new(Arc::clone(credentials), Arc::clone(resolver), snapshot.clone()),
+        SnapshotAgentCredentials::new(
+            Arc::clone(credentials),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
         MiniJinjaEngine::new(limits),
         UlidGen,
         ON_DEMAND_LIMITS,
@@ -212,6 +214,8 @@ pub(crate) struct A2aParts<'a, A: ApiAuthentication, S> {
     pub(crate) edge: &'a Edge,
     pub(crate) sealer: Arc<S>,
     pub(crate) credentials: Arc<dyn PassthroughCredentials>,
+    pub(crate) runner: Arc<GuardrailRunner>,
+    pub(crate) guardrail_timeout: std::time::Duration,
 }
 
 /// The A2A data plane: the card of a registered agent and the JSON-RPC forward to it, for the
@@ -232,6 +236,8 @@ where
         edge,
         sealer,
         credentials,
+        runner,
+        guardrail_timeout,
     } = parts;
     let Some(public_base_url) = cfg.server.public_base_url() else {
         tracing::warn!(
@@ -253,6 +259,12 @@ where
         bridges: litellm_infra_a2a::all_bridges(&client),
         client,
         credentials,
+        grants: Arc::new(PgAgentGrants::new(pools)),
+        guardrails: Arc::new(SnapshotAgentGuardrails::new(
+            services.snapshot.clone(),
+            runner,
+            guardrail_timeout,
+        )),
         admission: Arc::clone(&services.admission),
         snapshot: services.snapshot.clone(),
         tasks: services.tasks.clone(),
@@ -661,11 +673,8 @@ where
         crate::p8_wiring::policy_resolver(cfg, pools, gate),
         SnapshotPipelineDryRun::new(snapshot.clone(), Arc::clone(&runner), guardrail_timeout),
     );
-    let preview_routes = policies::preview_router(
-        identity.admin_auth(),
-        Arc::new(preview),
-        identity.edge(),
-    );
+    let preview_routes =
+        policies::preview_router(identity.admin_auth(), Arc::new(preview), identity.edge());
     let mut templates = PolicyTemplates::new(
         SubCallAssist::new(services, snapshot.clone(), cfg.policy.assist_timeout),
         ContentFilterTester::new(runner, guardrail_timeout),
