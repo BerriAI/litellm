@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
     make_valid_bedrock_tool_name,
+    original_bedrock_tool_names,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
@@ -131,7 +132,6 @@ from ..common_utils import (
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
     get_anthropic_beta_from_headers,
-    get_bedrock_tool_name,
     is_bedrock_application_inference_profile_arn,
     normalize_bedrock_opus_output_config_effort,
 )
@@ -167,6 +167,7 @@ _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _TOOLS_AS_RECEIVED: Final = TypeAdapter(list[object])
+_MESSAGES: Final = TypeAdapter(tuple[object, ...])
 CLAUDE_ON_BEDROCK_INVOKE_REMEDY: Final = " This model runs tool search on Bedrock through `bedrock/invoke/<model>`."
 _DEPLOYMENT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
@@ -232,6 +233,15 @@ def _with_the_response_format_tool(
         if _JSON_OBJECT.validate_python(tool.get("function", {})).get("name") == RESPONSE_FORMAT_TOOL_NAME
     )
     return {"tools": [*response_format_tools, *sent_tools]} if response_format_tools else {}
+
+
+def converse_original_tool_names(
+    optional_params: Mapping[str, object], messages: Iterable[object]
+) -> Mapping[str, str]:
+    tools: Final = _with_extra_body_fields(optional_params, True).get("tools")
+    return original_bedrock_tool_names(
+        _TOOLS_AS_RECEIVED.validate_python(tools) if isinstance(tools, list) else (), messages
+    )
 
 
 def _bad_request(message: str) -> litellm.exceptions.BadRequestError:
@@ -2934,7 +2944,7 @@ class AmazonConverseConfig(BaseConfig):
         return message, returned_finish_reason
 
     def _translate_message_content(
-        self, content_blocks: list[ContentBlock]
+        self, content_blocks: list[ContentBlock], original_tool_names: Mapping[str, str]
     ) -> tuple[
         str,
         list[ChatCompletionToolCallChunk],
@@ -2967,11 +2977,9 @@ class AmazonConverseConfig(BaseConfig):
                 if _content_str is not None:
                     content_str += _content_str
             if "toolUse" in content:
-                ## check tool name was formatted by litellm
                 _response_tool_name = content["toolUse"]["name"]
-                response_tool_name = get_bedrock_tool_name(response_tool_name=_response_tool_name)
                 _function_chunk = ChatCompletionToolCallFunctionChunk(
-                    name=response_tool_name,
+                    name=original_tool_names.get(_response_tool_name, _response_tool_name),
                     arguments=json.dumps(content["toolUse"]["input"]),
                 )
 
@@ -3155,6 +3163,7 @@ class AmazonConverseConfig(BaseConfig):
         messages: list,
         encoding,
         json_mode: bool | None = None,
+        original_tool_names: Mapping[str, str] | None = None,
     ) -> ModelResponse:
         ## LOGGING
         if logging_obj is not None:
@@ -3226,7 +3235,16 @@ class AmazonConverseConfig(BaseConfig):
                 tools,
                 reasoningContentBlocks,
                 citationsContentBlocks,
-            ) = self._translate_message_content(message["content"])
+            ) = self._translate_message_content(
+                message["content"],
+                (
+                    converse_original_tool_names(
+                        _JSON_OBJECT.validate_python(optional_params), _MESSAGES.validate_python(messages)
+                    )
+                    if original_tool_names is None
+                    else original_tool_names
+                ),
+            )
 
         # Initialize provider_specific_fields if we have any special content blocks
         provider_specific_fields: Final[dict] = {}
