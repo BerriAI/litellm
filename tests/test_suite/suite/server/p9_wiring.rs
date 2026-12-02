@@ -862,3 +862,365 @@ async fn sandbox_client_keys_that_cannot_work_exit_2_with_the_key_path_only() {
     }
     rig.stop().await;
 }
+
+/// One request over its own connection, with the key in `Authorization` when given.
+fn raw(method: &str, path: &str, key: Option<&str>, body: &str) -> String {
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    if let Some(key) = key {
+        head.push_str(&format!("Authorization: Bearer {key}\r\n"));
+    }
+    if !body.is_empty() {
+        head.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    format!("{head}\r\n{body}")
+}
+
+/// A second organization with its own key, in the database of the running gateway, and a restart so
+/// that the server knows it.
+async fn with_second_org(
+    live: &mut Live,
+    case: &str,
+) -> (litellm_test_suite::tenant::FixtureIds, String) {
+    let key = super::p3_wiring::test_key();
+    let ids = litellm_test_suite::tenant::TenantFixture::insert_org_team_key_with_secret(
+        live.pool(),
+        &key,
+    )
+    .await
+    .unwrap();
+    live.restart(case, |_| {}).await;
+    (ids, key)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn memory_routes_answer_and_one_organization_never_sees_anothers_rows() {
+    let mut live = Live::open("server_p9_memory_plane", Setup::default()).await;
+    let one = live.key().to_owned();
+    let (_, two) = with_second_org(&mut live, "server_p9_memory_plane_restart").await;
+    let port = live.server().port();
+    let canary = "org-one-memory-canary";
+    let created = send(
+        port,
+        &raw(
+            "POST",
+            "/v1/memory",
+            Some(&one),
+            &serde_json::json!({"key": "shared-name", "value": canary}).to_string(),
+        ),
+    )
+    .await;
+    assert!(
+        created.status == 200 || created.status == 201,
+        "{}",
+        created.body
+    );
+    let read = send(port, &raw("GET", "/v1/memory/shared-name", Some(&one), "")).await;
+    assert_eq!(read.status, 200, "{}", read.body);
+    assert!(read.body.contains(canary));
+    // the other organization neither reads the row nor learns that the key exists
+    let foreign = send(port, &raw("GET", "/v1/memory/shared-name", Some(&two), "")).await;
+    assert_eq!(foreign.status, 404, "{}", foreign.body);
+    let listed = send(port, &raw("GET", "/v1/memory", Some(&two), "")).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert!(!listed.body.contains(canary) && !listed.body.contains("shared-name"));
+    let reuse = send(
+        port,
+        &raw(
+            "POST",
+            "/v1/memory",
+            Some(&two),
+            &serde_json::json!({"key": "shared-name", "value": "org-two"}).to_string(),
+        ),
+    )
+    .await;
+    assert!(reuse.status == 200 || reuse.status == 201, "{}", reuse.body);
+    let still = send(port, &raw("GET", "/v1/memory/shared-name", Some(&one), "")).await;
+    assert!(still.body.contains(canary) && !still.body.contains("org-two"));
+    let anonymous = send(port, &raw("GET", "/v1/memory", None, "")).await;
+    assert_eq!(anonymous.status, 401);
+    assert!(!live.server().output_text().contains(canary));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn skill_routes_answer_and_one_organization_never_sees_anothers_skills() {
+    let mut live = Live::open("server_p9_skills_plane", Setup::default()).await;
+    let one = live.key().to_owned();
+    let owner = format!("user:{}", live.ids().user);
+    let skill = ulid::Ulid::new();
+    sqlx::query!(
+        "INSERT INTO skills (id, owner_org, name, team_id, owner_principal)
+         VALUES ($1, $2, 'org-one-skill', $3, $4)",
+        to_uuid(skill),
+        to_uuid(live.ids().org),
+        to_uuid(live.ids().team),
+        owner
+    )
+    .execute(live.pool())
+    .await
+    .unwrap();
+    let (_, two) = with_second_org(&mut live, "server_p9_skills_plane_restart").await;
+    let port = live.server().port();
+    let local = "?custom_llm_provider=litellm_proxy";
+    let mine = send(
+        port,
+        &raw("GET", &format!("/v1/skills{local}"), Some(&one), ""),
+    )
+    .await;
+    assert_eq!(mine.status, 200, "{}", mine.body);
+    assert!(mine.body.contains("org-one-skill"), "{}", mine.body);
+    let theirs = send(
+        port,
+        &raw("GET", &format!("/v1/skills{local}"), Some(&two), ""),
+    )
+    .await;
+    assert_eq!(theirs.status, 200, "{}", theirs.body);
+    assert!(!theirs.body.contains("org-one-skill"), "{}", theirs.body);
+    let foreign = send(
+        port,
+        &raw(
+            "GET",
+            &format!("/v1/skills/litellm_skill_{skill}{local}"),
+            Some(&two),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(foreign.status, 404, "{}", foreign.body);
+    let anonymous = send(port, &raw("GET", &format!("/v1/skills{local}"), None, "")).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    // the public index answers without a key and lists nothing private
+    let index = send(
+        port,
+        &raw("GET", "/.well-known/skills/index.json", None, ""),
+    )
+    .await;
+    assert_eq!(index.status, 200, "{}", index.body);
+    assert!(!index.body.contains("org-one-skill"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn marketplace_serves_by_reader_and_auth_required_refuses_anonymous_and_url_keys() {
+    let mut live = Live::open("server_p9_marketplace_plane", Setup::default()).await;
+    let one = live.key().to_owned();
+    let org_one = live.ids().org;
+    for (owner, name) in [(None, "global-plugin"), (Some(org_one), "org-one-plugin")] {
+        sqlx::query!(
+            "INSERT INTO claude_code_plugins (id, owner_org, name, manifest)
+             VALUES ($1, $2, $3, $4)",
+            to_uuid(ulid::Ulid::new()),
+            owner.map(to_uuid),
+            name,
+            serde_json::json!({"source": {"source": "github", "repo": "o/r"}})
+        )
+        .execute(live.pool())
+        .await
+        .unwrap();
+    }
+    let (_, two) = with_second_org(&mut live, "server_p9_marketplace_plane_restart").await;
+    let port = live.server().port();
+    let path = "/claude-code/marketplace.json";
+    let anonymous = send(port, &raw("GET", path, None, "")).await;
+    assert_eq!(anonymous.status, 200, "{}", anonymous.body);
+    assert!(anonymous.body.contains("global-plugin") && !anonymous.body.contains("org-one-plugin"));
+    let mine = send(port, &raw("GET", path, Some(&one), "")).await;
+    assert!(mine.body.contains("global-plugin") && mine.body.contains("org-one-plugin"));
+    let theirs = send(port, &raw("GET", path, Some(&two), "")).await;
+    assert!(theirs.body.contains("global-plugin") && !theirs.body.contains("org-one-plugin"));
+    let in_url = send(port, &raw("GET", &format!("{path}?key={one}"), None, "")).await;
+    assert_eq!(in_url.status, 200, "{}", in_url.body);
+    assert!(in_url.body.contains("org-one-plugin"));
+    let bad = send(port, &raw("GET", path, Some("sk-not-a-gateway-key"), "")).await;
+    assert_eq!(bad.status, 401);
+
+    sqlx::query!(
+        "INSERT INTO settings (namespace, value) VALUES ('claude-code-marketplace', $1)",
+        serde_json::json!({"auth_required": true})
+    )
+    .execute(live.pool())
+    .await
+    .unwrap();
+    let refused = send(port, &raw("GET", path, None, "")).await;
+    assert_eq!(refused.status, 401, "{}", refused.body);
+    assert_eq!(refused.header("www-authenticate"), Some("Bearer"));
+    let refused_url = send(port, &raw("GET", &format!("{path}?key={one}"), None, "")).await;
+    assert_eq!(refused_url.status, 401, "{}", refused_url.body);
+    assert_eq!(refused_url.header("www-authenticate"), Some("Bearer"));
+    let allowed = send(port, &raw("GET", path, Some(&one), "")).await;
+    assert_eq!(allowed.status, 200, "{}", allowed.body);
+    assert!(!live.server().output_text().contains(&one));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn the_skill_hub_is_off_until_the_hub_settings_publish_it_and_lists_global_plugins_only() {
+    let live = Live::open("server_p9_skill_hub", Setup::default()).await;
+    let port = live.server().port();
+    for (owner, name) in [
+        (None, "global-plugin"),
+        (Some(live.ids().org), "private-plugin"),
+    ] {
+        sqlx::query!(
+            "INSERT INTO claude_code_plugins (id, owner_org, name, manifest)
+             VALUES ($1, $2, $3, $4)",
+            to_uuid(ulid::Ulid::new()),
+            owner.map(to_uuid),
+            name,
+            serde_json::json!({"source": {"source": "github", "repo": "o/r"}})
+        )
+        .execute(live.pool())
+        .await
+        .unwrap();
+    }
+    let off = send(port, &raw("GET", "/public/skill_hub", None, "")).await;
+    assert_eq!(off.status, 404, "{}", off.body);
+    sqlx::query!(
+        "INSERT INTO settings (namespace, value) VALUES ('hub', $1)",
+        serde_json::json!({"public_catalog": true, "introduction": null, "useful_links": []})
+    )
+    .execute(live.pool())
+    .await
+    .unwrap();
+    let on = send(port, &raw("GET", "/public/skill_hub", None, "")).await;
+    assert_eq!(on.status, 200, "{}", on.body);
+    assert!(on.body.contains("global-plugin") && !on.body.contains("private-plugin"));
+    sqlx::query!(
+        "INSERT INTO settings (namespace, value) VALUES ('claude-code-marketplace', $1)",
+        serde_json::json!({"auth_required": true})
+    )
+    .execute(live.pool())
+    .await
+    .unwrap();
+    let required = send(port, &raw("GET", "/public/skill_hub", None, "")).await;
+    assert_eq!(required.status, 200, "{}", required.body);
+    assert!(
+        !required.body.contains("global-plugin"),
+        "{}",
+        required.body
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn admin_routes_of_memories_skills_and_plugins_answer_the_platform_admin_only() {
+    let fx = Fixture::new("server_p9_resource_admin");
+    let server = fx.spawn("server_p9_resource_admin", &with_master_key(&fx), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let bearer = format!("Bearer {MASTER}");
+    let auth = [("Authorization", bearer.as_str())];
+    let json_auth = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/admin/v1/bootstrap",
+        &json_auth,
+        &serde_json::json!({"email": ADMIN_EMAIL, "password": "initial-admin-password"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let paths = [
+        "/admin/v1/memories",
+        "/admin/v1/skills",
+        "/admin/v1/claude-code-plugins",
+    ];
+    for path in paths {
+        let (status, body) = http(&server, "GET", path, &auth, "").await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed["items"], serde_json::json!([]), "{path}: {body}");
+        let (status, body) = http(&server, "GET", path, &[], "").await;
+        assert_eq!(status, 401, "{path}: {body}");
+    }
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/admin/v1/claude-code-plugins",
+        &json_auth,
+        &serde_json::json!({
+            "name": "fresh-plugin",
+            "manifest": {"source": {"source": "github", "repo": "o/r"}}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = http(&server, "GET", "/admin/v1/claude-code-plugins", &auth, "").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("fresh-plugin"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_key_in_the_marketplace_url_leaves_no_trace_in_the_request_log_the_logs_or_the_headers() {
+    let live = Live::open("server_p9_marketplace_key_trace", Setup::default()).await;
+    let key = live.key().to_owned();
+    let secret = key.rsplit('-').next().unwrap().to_owned();
+    assert!(secret.len() >= 32, "the test key has a 32 character secret");
+    let port = live.server().port();
+    let path = "/claude-code/marketplace.json";
+    let valid = send(port, &raw("GET", &format!("{path}?key={key}"), None, "")).await;
+    assert_eq!(valid.status, 200, "{}", valid.body);
+    let invalid_key = super::p3_wiring::test_key();
+    let invalid_secret = invalid_key.rsplit('-').next().unwrap().to_owned();
+    let invalid = send(
+        port,
+        &raw("GET", &format!("{path}?key={invalid_key}"), None, ""),
+    )
+    .await;
+    assert_eq!(invalid.status, 401, "{}", invalid.body);
+    for reply in [&valid, &invalid] {
+        let headers = format!("{:?}", reply.headers);
+        assert!(
+            !headers.contains(&secret) && !headers.contains(&invalid_secret),
+            "{headers}"
+        );
+        assert!(!reply.body.contains(&secret) && !reply.body.contains(&invalid_secret));
+    }
+    // the request log writes both calls; no stored column of any row holds a key secret
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let rows = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM request_logs WHERE route_family = 'other'"#
+        )
+        .fetch_one(live.pool())
+        .await
+        .unwrap();
+        if rows >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the request log never held the two calls"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for secret in [&secret, &invalid_secret] {
+        let hits = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM request_logs r WHERE row_to_json(r)::text LIKE '%' || $1 || '%'"#,
+            secret
+        )
+        .fetch_one(live.pool())
+        .await
+        .unwrap();
+        assert_eq!(hits, 0, "a request log row holds a key secret");
+        let bodies = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM request_log_bodies b WHERE row_to_json(b)::text LIKE '%' || $1 || '%'"#,
+            secret
+        )
+        .fetch_one(live.pool())
+        .await
+        .unwrap();
+        assert_eq!(bodies, 0);
+        // neither the logs nor the span fields of the process
+        assert!(!live.server().output_text().contains(secret.as_str()));
+    }
+}

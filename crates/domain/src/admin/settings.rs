@@ -452,3 +452,29 @@ impl WebsearchInterceptionSettings {
         }
     }
 }
+
+/// The `claude-code-marketplace` namespace (design §8.23.16): whether `marketplace.json` refuses an
+/// anonymous reader and a key sent in the query string. The platform row applies everywhere; an
+/// organization may switch it on for its own keys and never off when the platform has it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeCodeMarketplaceSettings {
+    pub auth_required: bool,
+}
+
+impl ClaudeCodeMarketplaceSettings {
+    /// The organization's value or the platform's: either one being on makes it required.
+    pub fn effective(
+        platform: ClaudeCodeMarketplaceSettings,
+        org: Option<ClaudeCodeMarketplaceSettings>,
+    ) -> ClaudeCodeMarketplaceSettings {
+        ClaudeCodeMarketplaceSettings {
+            auth_required: platform.auth_required || org.is_some_and(|org| org.auth_required),
+        }
+    }
+
+    /// Whether an override of `self` loosens the platform value `above`.
+    pub fn loosens(&self, above: &ClaudeCodeMarketplaceSettings) -> bool {
+        above.auth_required && !self.auth_required
+    }
+}

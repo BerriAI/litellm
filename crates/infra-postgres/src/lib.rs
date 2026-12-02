@@ -22,6 +22,7 @@ pub mod billing_ops;
 pub mod blobs;
 pub mod budgets;
 pub mod catalog;
+pub mod claude_code_plugins;
 pub mod credentials;
 pub mod durability;
 pub mod end_users;
