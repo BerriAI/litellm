@@ -3,7 +3,7 @@ import contextlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Final
+from typing import Final, Generic, TypeVar
 
 import httpx
 import pytest
@@ -613,6 +613,17 @@ async def test_a_refused_read_is_not_sent_again_without_a_different_credential(c
     assert len(provider.requests) == 1
 
 
+_Recorded = TypeVar("_Recorded")
+
+
+class _Recorder(Generic[_Recorded]):
+    def __init__(self) -> None:
+        self.seen: tuple[_Recorded, ...] = ()
+
+    def record(self, value: _Recorded) -> None:
+        self.seen = (*self.seen, value)
+
+
 async def _fresh_vertex_token(url: httpx.URL) -> Mapping[str, str]:
     return {"Authorization": "Bearer fresh-vertex-token"}
 
@@ -628,14 +639,16 @@ async def _failed_vertex_token_exchange(url: httpx.URL) -> Mapping[str, str]:
         (
             _fresh_vertex_token,
             Fetched(body={"id": "v1_abc", "status": "completed", "usage": {"total_input_tokens": 8}}),
-            ["Bearer expired-vertex-token", "Bearer fresh-vertex-token"],
+            ("Bearer expired-vertex-token", "Bearer fresh-vertex-token"),
         ),
-        (_failed_vertex_token_exchange, StopPolling(status_code=401), ["Bearer expired-vertex-token"]),
+        (_failed_vertex_token_exchange, StopPolling(status_code=401), ("Bearer expired-vertex-token",)),
     ],
     ids=["refreshed", "refresh_fails"],
 )
 async def test_a_vertex_interaction_read_whose_token_expired_asks_only_the_vertex_credential(
-    vertex_credential: Callable[[httpx.URL], Awaitable[Mapping[str, str]]], outcome: object, authorizations: list[str]
+    vertex_credential: Callable[[httpx.URL], Awaitable[Mapping[str, str]]],
+    outcome: object,
+    authorizations: tuple[str, ...],
 ):
     interaction_url: Final = httpx.URL(
         "https://aiplatform.googleapis.com/v1beta1/projects/proj-creator/locations/global/interactions/v1_abc"
@@ -643,15 +656,15 @@ async def test_a_vertex_interaction_read_whose_token_expired_asks_only_the_verte
     completed: Final = {"id": "v1_abc", "status": "completed", "usage": {"total_input_tokens": 8}}
     provider: Final = _Provider((httpx.Response(401), httpx.Response(200, json=completed)))
     client: Final = httpx.AsyncClient(transport=httpx.MockTransport(provider.handle))
-    vertex_asked_for: Final[list[httpx.URL]] = []
-    openai_asked_for: Final[list[str]] = []
+    vertex_asked_for: Final = _Recorder[httpx.URL]()
+    openai_asked_for: Final = _Recorder[str]()
 
     async def current_vertex_credential(url: httpx.URL) -> Mapping[str, str] | None:
-        vertex_asked_for.append(url)
+        vertex_asked_for.record(url)
         return await vertex_credential(url)
 
     async def current_openai_credential(api_base: str) -> Mapping[str, str] | None:
-        openai_asked_for.append(api_base)
+        openai_asked_for.record(api_base)
         return await _fresh_token(api_base)
 
     read: Final = await HttpxBackgroundResponseFetch(
@@ -666,9 +679,9 @@ async def test_a_vertex_interaction_read_whose_token_expired_asks_only_the_verte
     )
 
     assert read == outcome
-    assert vertex_asked_for == [interaction_url]
-    assert openai_asked_for == []
-    assert [request.headers["authorization"] for request in provider.requests] == authorizations
+    assert vertex_asked_for.seen == (interaction_url,)
+    assert openai_asked_for.seen == ()
+    assert tuple(request.headers["authorization"] for request in provider.requests) == authorizations
     assert all(request.headers["x-goog-user-project"] == "proj-creator" for request in provider.requests)
 
 
@@ -704,11 +717,11 @@ def _is_vertex_creator(creator: BackgroundResponseCreator) -> bool:
 
 def _vertex_tokens(
     tokens: Mapping[str, Mapping[str, str] | None | Exception],
-) -> tuple[Callable[[httpx.URL], object], list[str]]:
-    asked_for: Final[list[str]] = []
+) -> tuple[Callable[[httpx.URL], object], _Recorder[str]]:
+    asked_for: Final = _Recorder[str]()
 
     async def poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
-        asked_for.append(str(url))
+        asked_for.record(str(url))
         answer: Final = tokens[str(url)]
         if isinstance(answer, Exception):
             raise answer
@@ -762,7 +775,7 @@ async def test_a_vertex_sweep_resumes_each_lapsed_interaction_poll_with_its_coll
     resumed: Final = await _vertex_swept(provider, table, poll_headers, settled=settled)
 
     assert resumed == 2
-    assert sorted(asked_for) == sorted([global_job.upstream_url, regional_job.upstream_url])
+    assert sorted(asked_for.seen) == sorted([global_job.upstream_url, regional_job.upstream_url])
     assert _completed_reads(provider) == {
         f"{global_job.upstream_url}/{global_job.response_id}": "Bearer global-token",
         f"{regional_job.upstream_url}/{regional_job.response_id}": "Bearer regional-token",
@@ -796,7 +809,7 @@ async def test_only_the_collection_with_a_credential_is_resumed_and_the_others_s
     )
 
     assert resumed == 1
-    assert sorted(asked_for) == sorted(job.upstream_url for job in jobs)
+    assert sorted(asked_for.seen) == sorted(job.upstream_url for job in jobs)
     assert _completed_reads(provider) == {f"{jobs[-1].upstream_url}/{jobs[-1].response_id}": "Bearer token"}
     assert all(table.rows[job.response_id].poll_lease_expires_at is None for job in jobs[:-1])
 
@@ -831,7 +844,7 @@ async def test_a_vertex_sweep_with_nothing_to_resume_asks_for_no_credential_and_
     )
 
     assert resumed == 0
-    assert asked_for == []
+    assert asked_for.seen == ()
     assert provider.requests == []
     assert settled.bodies == []
     assert table.rows == {row.response_id: row}
@@ -840,10 +853,10 @@ async def test_a_vertex_sweep_with_nothing_to_resume_asks_for_no_credential_and_
 @pytest.mark.asyncio
 async def test_the_openai_sweep_leaves_vertex_interactions_to_the_vertex_sweep():
     provider: Final = _Provider((httpx.Response(200, json=COMPLETED),))
-    asked_for: Final[list[str]] = []
+    asked_for: Final = _Recorder[str]()
 
     async def openai_credential(api_base: str) -> Mapping[str, str]:
-        asked_for.append(api_base)
+        asked_for.record(api_base)
         return await _credential(api_base)
 
     resumed: Final = await _resume(
@@ -851,17 +864,17 @@ async def test_the_openai_sweep_leaves_vertex_interactions_to_the_vertex_sweep()
     )
 
     assert resumed == 0
-    assert asked_for == []
+    assert asked_for.seen == ()
     assert provider.requests == []
 
 
 @dataclass(frozen=True, slots=True)
 class _ListingFailsOnce(PrismaBackgroundResponseCreatorStore):
-    failed_listings: list[datetime] = field(default_factory=list)
+    failed_listings: _Recorder[datetime] = field(default_factory=_Recorder[datetime])
 
     async def unleased(self, created_after: datetime, now: datetime) -> Sequence[BackgroundResponseCreator]:
-        if not self.failed_listings:
-            self.failed_listings.append(now)
+        if not self.failed_listings.seen:
+            self.failed_listings.record(now)
             raise ConnectionResetError("server closed the connection unexpectedly")
         return await PrismaBackgroundResponseCreatorStore.unleased(self, created_after, now)
 
@@ -878,8 +891,8 @@ async def test_a_vertex_sweep_whose_store_fails_ends_quietly_and_the_next_sweep_
     failed_sweep: Final = await _vertex_swept(provider, table, poll_headers, creators=creators, settled=settled)
 
     assert failed_sweep == 0
-    assert creators.failed_listings == [RESUMED_AT]
-    assert asked_for == []
+    assert creators.failed_listings.seen == (RESUMED_AT,)
+    assert asked_for.seen == ()
     assert provider.requests == []
 
     next_sweep: Final = await _vertex_swept(provider, table, poll_headers, creators=creators, settled=settled)
@@ -892,16 +905,16 @@ async def test_a_vertex_sweep_whose_store_fails_ends_quietly_and_the_next_sweep_
 class _HeldCredentialLookups:
     def __init__(self, cohort: int) -> None:
         self.cohort: Final = cohort
-        self.started: Final[list[str]] = []
-        self.held: Final[list[str]] = []
+        self.started: Final = _Recorder[str]()
+        self.held: Final = _Recorder[str]()
         self.cohort_entered: Final = asyncio.Event()
         self.release: Final = asyncio.Event()
 
     async def __call__(self, url: httpx.URL) -> Mapping[str, str]:
-        self.started.append(str(url))
+        self.started.record(str(url))
         if not self.release.is_set():
-            self.held.append(str(url))
-            if len(self.held) == self.cohort:
+            self.held.record(str(url))
+            if len(self.held.seen) == self.cohort:
                 self.cohort_entered.set()
         await self.release.wait()
         return {"Authorization": f"Bearer token-for-{url.path}"}
@@ -926,8 +939,8 @@ async def test_a_vertex_sweep_looks_up_credentials_for_only_a_few_collections_at
         sweeping.cancel()
         await asyncio.gather(sweeping, return_exceptions=True)
 
-    assert sorted(lookups.held) == sorted(collections[:VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE])
-    assert sorted(lookups.started) == sorted(collections)
+    assert sorted(lookups.held.seen) == sorted(collections[:VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE])
+    assert sorted(lookups.started.seen) == sorted(collections)
     assert resumed == len(jobs)
 
 
@@ -942,7 +955,7 @@ async def test_a_vertex_sweep_stops_looking_up_credentials_once_its_free_poll_sl
     )
 
     assert resumed == 1
-    assert sorted(asked_for) == sorted(job.upstream_url for job in jobs[:VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE])
+    assert sorted(asked_for.seen) == sorted(job.upstream_url for job in jobs[:VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE])
     assert [str(read.url) for read in provider.requests] == [f"{jobs[0].upstream_url}/{jobs[0].response_id}"]
 
 
@@ -987,16 +1000,13 @@ async def test_a_vertex_sweep_takes_no_lease_when_its_poll_slot_fills_while_it_w
             poll_headers=held_credential,
         )
     )
-    occupying: Final[list["asyncio.Task[None] | None"]] = []
     try:
         await asyncio.wait_for(credential_requested.wait(), timeout=5)
-        occupying.append(
-            poller.start(
-                occupier,
-                BackgroundResponsePollRequest(url=httpx.URL(f"{RESPONSES_URL}/resp_occupier"), headers=()),
-                _Settled(),
-                _store(_CreatorTable(_row(occupier))),
-            )
+        occupying: Final = poller.start(
+            occupier,
+            BackgroundResponsePollRequest(url=httpx.URL(f"{RESPONSES_URL}/resp_occupier"), headers=()),
+            _Settled(),
+            _store(_CreatorTable(_row(occupier))),
         )
         await asyncio.wait_for(fetch.entered.wait(), timeout=5)
         credential_released.set()
@@ -1004,11 +1014,11 @@ async def test_a_vertex_sweep_takes_no_lease_when_its_poll_slot_fills_while_it_w
     finally:
         credential_released.set()
         fetch.release.set()
-        pending: Final = (sweeping, *(task for task in occupying if task is not None))
+        pending: Final = (sweeping, *poller.active.values())
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
 
-    assert occupying[0] is not None
+    assert occupying is not None
     assert started == ()
     assert table.rows[waiting.response_id].poll_lease_expires_at is None

@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -923,16 +924,16 @@ def _interaction(status: str, usage: Mapping[str, object] | None = None) -> dict
 
 class _SettlementTable:
     def __init__(self) -> None:
-        self.claimed: Final[set[str]] = set()
+        self.claimed: frozenset[str] = frozenset()
 
     async def create_many(self, data: Sequence[Mapping[str, str]], *, skip_duplicates: bool) -> int:
-        new_ids: Final = {row["response_id"] for row in data} - self.claimed
-        self.claimed.update(new_ids)
+        new_ids: Final = frozenset(row["response_id"] for row in data) - self.claimed
+        self.claimed = self.claimed | new_ids
         return len(new_ids)
 
     async def delete_many(self, *, where: Mapping[str, str]) -> int:
         released: Final = where["response_id"] in self.claimed
-        self.claimed.discard(where["response_id"])
+        self.claimed = self.claimed - {where["response_id"]}
         return int(released)
 
     def unblock(self) -> None:
@@ -943,11 +944,11 @@ class _ClaimsMeet(_SettlementTable):
     def __init__(self, parties: int) -> None:
         super().__init__()
         self.parties: Final = parties
-        self.attempts: Final[list[str]] = []
+        self.attempts: tuple[str, ...] = ()
         self.all_arrived: Final = asyncio.Event()
 
     async def create_many(self, data: Sequence[Mapping[str, str]], *, skip_duplicates: bool) -> int:
-        self.attempts.extend(row["response_id"] for row in data)
+        self.attempts = (*self.attempts, *(row["response_id"] for row in data))
         if len(self.attempts) >= self.parties:
             self.all_arrived.set()
         await self.all_arrived.wait()
@@ -981,11 +982,11 @@ class _FirstClaimHeld(_SettlementTable):
 class _FirstClaimUnrecorded(_SettlementTable):
     def __init__(self) -> None:
         super().__init__()
-        self.refused: Final[list[str]] = []
+        self.refused: tuple[str, ...] = ()
 
     async def create_many(self, data: Sequence[Mapping[str, str]], *, skip_duplicates: bool) -> int:
         if not self.refused:
-            self.refused.extend(row["response_id"] for row in data)
+            self.refused = tuple(row["response_id"] for row in data)
             raise ConnectionResetError("server closed the connection unexpectedly")
         return await super().create_many(data, skip_duplicates=skip_duplicates)
 
@@ -999,7 +1000,7 @@ class _CreatorRow:
 
 class _CreatorTable:
     def __init__(self, lookups_fail: bool = False) -> None:
-        self.rows: Final[dict[str, _CreatorRow]] = {}
+        self.rows: Mapping[str, _CreatorRow] = MappingProxyType({})
         self.lookups_fail: Final = lookups_fail
 
     async def create(self, *, data: Mapping[str, object]) -> _CreatorRow:
@@ -1009,7 +1010,7 @@ class _CreatorTable:
             upstream_url=str(data["upstream_url"]),
             create_context=json.loads(json.dumps(getattr(stored_context, "data", stored_context))),
         )
-        self.rows[row.response_id] = row
+        self.rows = MappingProxyType({**self.rows, row.response_id: row})
         return row
 
     async def find_unique(self, *, where: Mapping[str, str]) -> _CreatorRow | None:
@@ -1021,24 +1022,27 @@ class _CreatorTable:
         return int(str(where["response_id"]) in self.rows)
 
     async def delete_many(self, *, where: Mapping[str, object]) -> int:
-        return int(self.rows.pop(str(where["response_id"]), None) is not None)
+        response_id: Final = str(where["response_id"])
+        removed: Final = response_id in self.rows
+        self.rows = MappingProxyType({key: row for key, row in self.rows.items() if key != response_id})
+        return int(removed)
 
 
 class _ScriptedFetch:
     def __init__(self) -> None:
         self.outcomes: Final[asyncio.Queue[FetchOutcome]] = asyncio.Queue()
-        self.requests: Final[list[BackgroundResponsePollRequest]] = []
+        self.requests: tuple[BackgroundResponsePollRequest, ...] = ()
         self.entered: Final = asyncio.Event()
 
     async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
-        self.requests.append(request)
+        self.requests = (*self.requests, request)
         self.entered.set()
         return await self.outcomes.get()
 
 
 class _SpendRows:
     def __init__(self) -> None:
-        self.rows: Final[list[SpendLogsPayload]] = []
+        self.rows: tuple[SpendLogsPayload, ...] = ()
 
     async def __call__(
         self,
@@ -1061,13 +1065,14 @@ class _SpendRows:
             **kwargs,
         )
         await GLOBAL_LOGGING_WORKER.flush()
-        self.rows.append(
+        self.rows = (
+            *self.rows,
             get_logging_payload(
                 kwargs=logging_obj.model_call_details,
                 response_obj=standard_logging_response_object,
                 start_time=start_time,
                 end_time=end_time,
-            )
+            ),
         )
 
     def billed(self) -> tuple[SpendLogsPayload, ...]:
@@ -1268,7 +1273,7 @@ class TestVertexBackgroundInteractionCreatorBilling:
             await _bounded(claims.all_arrived.wait())
             await _bounded(asyncio.gather(*readers))
 
-        assert claims.attempts == [_INTERACTION_ID, _INTERACTION_ID]
+        assert claims.attempts == (_INTERACTION_ID, _INTERACTION_ID)
         _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
 
     @pytest.mark.asyncio
@@ -1328,7 +1333,7 @@ class TestVertexBackgroundInteractionCreatorBilling:
 
         await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
 
-        assert claims.refused == [_INTERACTION_ID]
+        assert claims.refused == (_INTERACTION_ID,)
         assert interactions.rows.billed() == ()
         assert set(interactions.creators.rows) == {_INTERACTION_ID}
 
@@ -1366,7 +1371,7 @@ class TestVertexBackgroundInteractionCreatorBilling:
             _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
             return
         assert interactions.rows.billed() == ()
-        assert interactions.settlements.claimed == set()
+        assert interactions.settlements.claimed == frozenset()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1392,7 +1397,7 @@ class TestVertexBackgroundInteractionCreatorBilling:
             _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
             return
         assert interactions.rows.billed() == ()
-        assert interactions.settlements.claimed == set()
+        assert interactions.settlements.claimed == frozenset()
         assert set(interactions.creators.rows) == {_INTERACTION_ID}
 
     @pytest.mark.asyncio
@@ -1431,7 +1436,7 @@ class TestVertexBackgroundInteractionCreatorBilling:
         (read_row,) = interactions.rows.logged_for(_READER_METADATA["user_api_key_team_id"])
         assert not read_row["spend"]
         assert len(interactions.rows.billed()) == (1 if create == "foreground" else 0)
-        assert interactions.settlements.claimed == set()
+        assert interactions.settlements.claimed == frozenset()
         assert set(interactions.creators.rows) == ({_INTERACTION_ID} if create == "background" else set())
 
     @pytest.mark.asyncio
@@ -1455,7 +1460,7 @@ class TestVertexBackgroundInteractionCreatorBilling:
             _assert_billed_once_to_the_creator(interactions, await _foreground_spend())
             assert [request.url for request in interactions.fetch.requests] == [httpx.URL(_INTERACTION_URL)]
             return
-        assert interactions.fetch.requests == []
+        assert interactions.fetch.requests == ()
         assert interactions.rows.billed() == ()
         assert set(interactions.creators.rows) == {_INTERACTION_ID}
 
@@ -1467,5 +1472,5 @@ class TestVertexBackgroundInteractionCreatorBilling:
         await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
 
         assert interactions.logging.background_response_poller.active == {}
-        assert interactions.fetch.requests == []
+        assert interactions.fetch.requests == ()
         assert interactions.rows.billed() == ()
