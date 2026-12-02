@@ -1,12 +1,15 @@
 import json
 import uuid
 from hashlib import sha256
+from itertools import chain
 from typing import Final
 
+import httpx
 import pytest
 from integration._support.client import Gateway, eventually
 from integration._support.database import read_rows
 from integration._support.wire import Reply, Request, wire_server
+from integration.compatibility._a2a_peers import legacy_send, peer, register, sse_frames
 from pydantic import BaseModel, JsonValue
 
 
@@ -127,7 +130,12 @@ def _assert_a2a_calls_are_billed(
         key: Final = scenario.key()
         digest: Final = sha256(key.encode()).hexdigest()
         message: Final = (
-            {"kind": "message", "role": "user", "messageId": marker + "-in", "parts": [{"kind": "text", "text": "ping"}]}
+            {
+                "kind": "message",
+                "role": "user",
+                "messageId": marker + "-in",
+                "parts": [{"kind": "text", "text": "ping"}],
+            }
             if version == "0.3"
             else {"role": "ROLE_USER", "messageId": marker + "-in", "parts": [{"text": "ping"}]}
         )
@@ -146,9 +154,7 @@ def _assert_a2a_calls_are_billed(
                 **({"a2a-version": version} if version == "1.0" else {}),
             }
             if "stream" not in method.lower():
-                sent = gateway.client.post(
-                    path.format(agent=agent, name=marker), headers=headers, json=payload
-                )
+                sent = gateway.client.post(path.format(agent=agent, name=marker), headers=headers, json=payload)
                 assert sent.status_code == 200, sent.text
                 result: Final = sent.json()["result"]
                 parts: Final = result["parts"] if version == "0.3" else result["message"]["parts"]
@@ -184,22 +190,22 @@ def _assert_a2a_calls_are_billed(
             lambda: read_rows(
                 "SELECT request_id, agent_id, spend, api_key, call_type, "
                 """to_char("startTime", 'YYYY-MM-DD') AS day FROM "LiteLLM_SpendLogs" """
-                "WHERE api_key=%s ORDER BY request_id",
+                "WHERE api_key=%s ORDER BY call_type",
                 (digest,),
             ),
             lambda rows: len(rows) == len(methods),
             seconds=30,
         )
-        assert [{name: value for name, value in row.items() if name != "day"} for row in logs] == [
+        assert [{name: value for name, value in row.items() if name not in {"day", "request_id"}} for row in logs] == [
             {
-                "request_id": f"{marker}-{method}",
                 "agent_id": agent,
                 "spend": cost,
                 "api_key": digest,
                 "call_type": _CALL_TYPES[method],
             }
-            for method in sorted(methods)
+            for method in sorted(methods, key=_CALL_TYPES.__getitem__)
         ], logs
+        assert len({row["request_id"] for row in logs}) == len(methods), logs
         total: Final = cost * len(methods)
         assert eventually(
             lambda: read_rows('SELECT spend FROM "LiteLLM_AgentsTable" WHERE agent_id=%s', (agent,)),
@@ -270,3 +276,59 @@ def test_a2a_send_bills_input_and_output_tokens_at_the_agent_per_token_prices(ga
 
 def test_a2a_stream_bills_input_and_output_tokens_at_the_agent_per_token_prices(gateway: Gateway) -> None:
     _assert_a2a_calls_are_billed(gateway, _PER_TOKEN, _PER_TOKEN_COST, (("message/stream", "/a2a/{agent}"),))
+
+
+def _reused_id_body(version: str, method: str, marker: str) -> dict[str, JsonValue]:
+    if version == "0.3":
+        return {**legacy_send(marker, method=method), "id": "1"}
+    message: Final[dict[str, JsonValue]] = {
+        "role": "ROLE_USER",
+        "messageId": marker + "-in",
+        "parts": [{"text": "ping"}],
+    }
+    return {"jsonrpc": "2.0", "id": "1", "method": method, "params": {"message": message}}
+
+
+def _jsonrpc_frames(response: httpx.Response) -> tuple[dict[str, JsonValue], ...]:
+    return (
+        sse_frames(response.text)
+        if response.headers["content-type"].startswith("text/event-stream")
+        else (response.json(),)
+    )
+
+
+@pytest.mark.parametrize(
+    ("version", "method"),
+    (("0.3", "message/send"), ("0.3", "message/stream"), ("1.0", "SendMessage"), ("1.0", "SendStreamingMessage")),
+)
+def test_a2a_calls_that_reuse_a_jsonrpc_id_each_get_their_own_spend_row(
+    gateway: Gateway, version: str, method: str
+) -> None:
+    with peer("a2areuse", "langgraph" if version == "0.3" else "v1") as agent, gateway.scenario() as scenario:
+        identity: Final = register(
+            gateway,
+            scenario.cleanups.callback,
+            agent.marker,
+            agent.url,
+            {"a2a_protocol_version": "0.3"} if version == "0.3" else None,
+        )
+        body: Final = _reused_id_body(version, method, agent.marker)
+        headers: Final = {"a2a-version": version} if version == "1.0" else {}
+        responses: Final = tuple(gateway.request("POST", f"/a2a/{identity}", body, headers=headers) for _ in range(2))
+        assert all(response.status_code == 200 for response in responses), responses
+        frames: Final = tuple(chain.from_iterable(map(_jsonrpc_frames, responses)))
+        assert frames and all(frame["id"] == "1" and "error" not in frame for frame in frames), frames
+
+        assert agent.wire is not None
+        posted: Final = tuple(item for item in agent.wire.drain() if item.method == "POST")
+        trace_ids: Final = {item.headers["x-litellm-trace-id"] for item in posted}
+        assert len(posted) == 2 and len(trace_ids) == 2 and "1" not in trace_ids, posted
+
+        rows: Final = eventually(
+            lambda: read_rows('SELECT request_id FROM "LiteLLM_SpendLogs" WHERE agent_id=%s', (identity,)),
+            lambda found: len(found) == 2,
+            seconds=30,
+            return_last_on_timeout=True,
+        )
+        call_ids: Final = {response.headers["x-litellm-call-id"] for response in responses}
+        assert {row["request_id"] for row in rows} == call_ids and len(call_ids) == 2, (rows, call_ids)
