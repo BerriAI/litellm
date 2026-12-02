@@ -10,7 +10,10 @@ from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
+from itertools import chain
 from typing import Final, Generic, ParamSpec, TypeVar
+
+from pydantic import TypeAdapter
 
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
 
@@ -55,13 +58,14 @@ def model_cost_version() -> ModelCostVersion:
     import litellm
 
     table: Final = litellm.model_cost
-    _apply_scheduled_pricing(table)
+    _apply_scheduled_pricing(table)  # pyright: ignore[reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
     return ModelCostVersion(table=id(table), size=len(table), writes=_WRITES.count)
 
 
 SCHEDULED_PRICING: Final = "scheduled_pricing"
 _SCHEDULE_CHECK_SECONDS: Final = 3600
 _NOT_A_PRICE: Final = frozenset({"effective_at", "source"})
+_SCHEDULE: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 
 
 class _ScheduleCheck:
@@ -71,7 +75,7 @@ class _ScheduleCheck:
 
     def __init__(self) -> None:
         self.checked: tuple[int, int, int, int] | None = None
-        self.listeners: list[weakref.WeakMethod[Callable[[], None]]] = []
+        self.listeners: tuple[weakref.WeakMethod[Callable[[], None]], ...] = ()
         self.lock: Final = threading.Lock()
 
 
@@ -81,7 +85,7 @@ _SCHEDULE_CHECK: Final = _ScheduleCheck()
 def when_scheduled_prices_move(drop_cached_prices: Callable[[], None]) -> None:
     """Calls the bound method ``drop_cached_prices`` each time a scheduled price moves, while its owner is alive."""
     with _SCHEDULE_CHECK.lock:
-        _SCHEDULE_CHECK.listeners.append(weakref.WeakMethod(drop_cached_prices))
+        _SCHEDULE_CHECK.listeners = (*_SCHEDULE_CHECK.listeners, weakref.WeakMethod(drop_cached_prices))
 
 
 def _effective_at(written: object) -> datetime | None:
@@ -94,29 +98,30 @@ def _effective_at(written: object) -> datetime | None:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
 
 
-def _apply_due_prices(row: dict[str, object], now: datetime) -> bool:
-    """Writes onto ``row`` the prices of every ``scheduled_pricing`` entry at or before ``now``, oldest first, and
-    says whether a price moved. A price ``register_model`` wrote stays unless it registered the schedule too."""
+def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object]:
+    """The prices of every ``scheduled_pricing`` entry at or before ``now`` that ``row`` does not carry yet, a later
+    entry over an earlier one. ``None`` removes the price. A price ``register_model`` wrote stays unless it
+    registered the schedule too."""
     schedule: Final = row.get(SCHEDULED_PRICING)
     if not isinstance(schedule, list):
-        return False
+        return {}
     registered: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset[str]()
     kept: Final = _NOT_A_PRICE if SCHEDULED_PRICING in registered else _NOT_A_PRICE | registered
-    dated: Final = tuple(
-        (moment, entry)
-        for entry in schedule  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
-        if isinstance(entry, Mapping) and (moment := _effective_at(entry.get("effective_at"))) is not None  # pyright: ignore[reportUnknownMemberType]  # a row is untyped JSON
+    entries: Final = _SCHEDULE.validate_python([entry for entry in schedule if isinstance(entry, Mapping)])  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
+    dated: Final = tuple((_effective_at(entry.get("effective_at")), entry) for entry in entries)
+    due: Final = sorted(
+        ((moment, entry) for moment, entry in dated if moment is not None and moment <= now),
+        key=lambda pair: pair[0],
     )
-    due: Final = sorted((pair for pair in dated if pair[0] <= now), key=lambda pair: pair[0])
-    prices: Final = {str(name): value for _, entry in due for name, value in entry.items() if name not in kept}  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType, reportUnknownArgumentType]  # a row is untyped JSON
-    moved: Final = {name: value for name, value in prices.items() if row.get(name) != value}
-    row.update({name: value for name, value in moved.items() if value is not None})
-    for name in (name for name, value in moved.items() if value is None):
-        del row[name]
-    return bool(moved)
+    prices: Final = dict(chain.from_iterable(entry.items() for _, entry in due))
+    return {name: value for name, value in prices.items() if name not in kept and _differs(row, name, value)}
 
 
-def _apply_scheduled_pricing(table: dict[str, object]) -> None:
+def _differs(row: Mapping[str, object], name: str, value: object) -> bool:
+    return name in row if value is None else row.get(name) != value
+
+
+def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
     """Once per UTC hour and per table write, moves every due ``scheduled_pricing`` price onto its row."""
     seconds: Final = time.time()
     hour: Final = int(seconds // _SCHEDULE_CHECK_SECONDS)
@@ -126,15 +131,23 @@ def _apply_scheduled_pricing(table: dict[str, object]) -> None:
         if _SCHEDULE_CHECK.checked == (hour, id(table), len(table), _WRITES.count):
             return
         now: Final = datetime.fromtimestamp(seconds, timezone.utc)
-        scheduled: Final = {
-            id(row): row for row in tuple(table.values()) if isinstance(row, dict) and SCHEDULED_PRICING in row
+        scheduled: Final = {  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
+            id(row): row  # pyright: ignore[reportUnknownArgumentType]  # a row is untyped JSON
+            for row in tuple(table.values())
+            if isinstance(row, dict) and SCHEDULED_PRICING in row
         }
-        moved: Final = [row for row in scheduled.values() if _apply_due_prices(row, now)]  # pyright: ignore[reportUnknownArgumentType]  # a row is untyped JSON
+        moved: Final = tuple((row, prices) for row in scheduled.values() if (prices := _due_prices(row, now)))  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # a row is untyped JSON
+        for row, prices in moved:  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
+            row.update({name: value for name, value in prices.items() if value is not None})  # pyright: ignore[reportUnknownMemberType]  # a row is untyped JSON
+            for name in (name for name, value in prices.items() if value is None):
+                del row[name]
         if moved:
             _WRITES.record()
         _SCHEDULE_CHECK.checked = (hour, id(table), len(table), _WRITES.count)
-        alive: Final = [(listener, drop) for listener in _SCHEDULE_CHECK.listeners if (drop := listener()) is not None]
-        _SCHEDULE_CHECK.listeners = [listener for listener, _ in alive]
+        alive: Final = tuple(
+            (listener, drop) for listener in _SCHEDULE_CHECK.listeners if (drop := listener()) is not None
+        )
+        _SCHEDULE_CHECK.listeners = tuple(listener for listener, _ in alive)
     if moved:
         for _, drop_cached_prices in alive:
             drop_cached_prices()
