@@ -675,7 +675,9 @@ pub(crate) async fn build(
     let model_hub_routes = litellm_api_http::model_hub::router(
         Arc::new(litellm_app::admin::model_hub::PublicModelHub::new(
             litellm_infra_postgres::admin_models::PgPublicModelGroups::new(parts.pools),
+            litellm_infra_postgres::admin_models::PgPublicAgents::new(parts.pools),
             PgSettingsRepo::new(parts.pools),
+            public_base_url(cfg)?,
         )),
         Arc::new(cfg.public_catalog.limiter()),
         edge.clone(),

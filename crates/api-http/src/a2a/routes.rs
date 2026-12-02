@@ -40,12 +40,8 @@ fn headers_of(parts: &http::request::Parts) -> Vec<(String, String)> {
 }
 
 fn gateway_url(base: &Url, agent: &str) -> Result<String, AppError> {
-    let mut url = base.clone();
-    url.path_segments_mut()
-        .map_err(|()| AppError::Internal("the public base url cannot hold a path"))?
-        .pop_if_empty()
-        .extend(["a2a", agent]);
-    Ok(url.to_string())
+    litellm_domain::platform::agent::card::gateway_agent_url(base, agent)
+        .ok_or(AppError::Internal("the public base url cannot hold a path"))
 }
 
 async fn authenticate<A, S>(

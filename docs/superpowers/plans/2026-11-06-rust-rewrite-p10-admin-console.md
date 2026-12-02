@@ -572,7 +572,7 @@
 
 **Interfaces:**
 - Consumes: 现有 `Tenancy::{grant, revoke_grant}`、`TenancyRepo::{load_grant, model_group_owner}`、P7 的 `access_groups` 与 `access_group_members`（成员列含 `model_group_id`）及 `grants` 的 MCP 资源端。
-- Produces: `Tenancy::{list_grants(filter: GrantFilter { grantee_org, grantee_team, grantee_project, resource_kind }, page), get_grant}`；访问组的模型组成员增删与列表（`access-groups` 资源的 `members`），成员校验：全局访问组只能含全局模型组，组织私有访问组可含本组织私有模型组与已授权给该组织的全局模型组；访问组预算经 `limit_policy` 写入（`budget-balances?resource_kind=access_group`）。
+- Produces: `Tenancy::{list_grants(filter: GrantFilter { grantee_org, grantee_team, grantee_project, resource_kind }, page), get_grant}`；访问组的模型组成员增删与列表（`access-groups` 资源的 `members`），成员校验：全局访问组只能含全局模型组，组织私有访问组可含本组织私有模型组与已授权给该组织的全局模型组；访问组预算只读（2026-12-02 裁定）：访问组不持有限额，没有写路由，只经 `budget-balances?resource_kind=access_group` 读各 scope 上的访问组余额；上文"经 limit_policy 写入"不再适用。
 
 - [ ] **Step 1: 写失败测试**：
   - `grants_admin::org_admin_grants_global_model_group_to_own_team_but_not_to_other_orgs`、`grants_admin::org_admin_cannot_grant_a_group_owned_by_another_org`。

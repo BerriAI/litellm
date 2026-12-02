@@ -411,6 +411,31 @@ async fn template_referrers_list_only_the_entities_of_the_callers_visible_scope(
         .await
         .unwrap();
     }
+    // No management route assigns a template, so the rows are set through the table: an end user
+    // of each organization (made over HTTP) refers to the template too.
+    let mut end_users = Vec::new();
+    for (org, external) in [(base.org, "cust-own"), (other, "cust-foreign")] {
+        let (status, made) = call(
+            &rig,
+            &root,
+            Method::POST,
+            "/admin/v1/end-users",
+            None,
+            json!({"org_id": org.to_string(), "external_id": external}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let id = made["id"].as_str().unwrap().to_owned();
+        sqlx::query!(
+            "UPDATE end_users SET limit_template_id = $1 WHERE id = $2",
+            litellm_infra_postgres::ids::to_uuid(template),
+            litellm_infra_postgres::ids::to_uuid(id.parse::<ulid::Ulid>().unwrap())
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+        end_users.push(id);
+    }
     let uri = format!("/admin/v1/limit-policy-templates/{global}/referrers");
     // The platform administrator sees both teams and nothing else.
     let (status, all) = get(&rig, &root, &uri).await;
@@ -421,14 +446,20 @@ async fn template_referrers_list_only_the_entities_of_the_callers_visible_scope(
     want.sort();
     assert_eq!(seen, want);
     assert!(referrer_ids(&all, "keys").is_empty());
-    assert!(referrer_ids(&all, "end_users").is_empty());
+    let mut eu = referrer_ids(&all, "end_users");
+    eu.sort();
+    let mut want_eu = end_users.clone();
+    want_eu.sort();
+    assert_eq!(eu, want_eu);
     assert_eq!(all["truncated"], false);
     // The organization administrator reads the same global template and sees only its own team:
     // the other organization's referrer is not listed.
     let (status, own) = get(&rig, &boss, &uri).await;
     assert_eq!(status, StatusCode::OK, "{own}");
     assert_eq!(referrer_ids(&own, "teams"), [base.team.to_string()]);
+    assert_eq!(referrer_ids(&own, "end_users"), [end_users[0].clone()]);
     assert!(!own.to_string().contains(&foreign.to_string()));
+    assert!(!own.to_string().contains(&end_users[1]));
     // A template that does not exist, and another organization's own template, look missing.
     let missing = ulid::Ulid::new();
     let (status, _) = get(

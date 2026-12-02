@@ -378,3 +378,18 @@ pub struct PublicModelGroup {
 pub trait PublicModelGroups: Send + Sync {
     fn list(&self) -> impl Future<Output = Result<Vec<PublicModelGroup>, ModelRepoError>> + Send;
 }
+
+/// A global agent an administrator marked public: its id, its stored card and the card's version.
+/// The backend address, credential, headers and price are not part of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicAgent {
+    pub id: litellm_domain::ids::AgentId,
+    pub card: serde_json::Value,
+    pub card_version: litellm_domain::platform::agent::record::CardVersion,
+}
+
+/// The public agent catalog's source: live, enabled, global (no owner organization) agents with
+/// the public flag that are not identity managed, ordered by name.
+pub trait PublicAgents: Send + Sync {
+    fn list(&self) -> impl Future<Output = Result<Vec<PublicAgent>, ModelRepoError>> + Send;
+}

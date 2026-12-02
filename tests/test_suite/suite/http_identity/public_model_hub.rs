@@ -9,7 +9,7 @@ use axum::Router;
 use http::{Method, StatusCode};
 use litellm_api_http::mcp::public::{IpLimiter, PublicRateLimit};
 use litellm_app::admin::model_hub::PublicModelHub;
-use litellm_infra_postgres::admin_models::PgPublicModelGroups;
+use litellm_infra_postgres::admin_models::{PgPublicAgents, PgPublicModelGroups};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::settings::PgSettingsRepo;
 use serde_json::{Value, json};
@@ -26,7 +26,9 @@ fn hub(rig: &AdminRig, requests: u32) -> Router {
     litellm_api_http::model_hub::router(
         Arc::new(PublicModelHub::new(
             PgPublicModelGroups::new(&rig.base.pools),
+            PgPublicAgents::new(&rig.base.pools),
             PgSettingsRepo::new(&rig.base.pools),
+            url::Url::parse("https://gateway.example.test/").unwrap(),
         )),
         Arc::new(IpLimiter::new(
             PublicRateLimit {
@@ -218,4 +220,272 @@ async fn catalog_limits_each_client_address_and_refuses_with_retry_after() {
     assert_eq!(other.status(), StatusCode::OK);
     let body: Value = body_json(other).await;
     assert!(body["items"].as_array().unwrap().is_empty());
+}
+
+async fn public_groups(rig: &AdminRig, groups: &[(&str, &[&str])]) {
+    for (name, providers) in groups {
+        let id = group(rig, name, None, true).await;
+        for provider in *providers {
+            deployment(rig, id, provider, "enabled").await;
+        }
+    }
+}
+
+fn names(body: &Value) -> Vec<&str> {
+    body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["model_group"].as_str().unwrap())
+        .collect()
+}
+
+async fn v1(app: &Router, uri: &str) -> (StatusCode, Value, Option<String>) {
+    let resp = Req::get(uri).send(app).await;
+    let status = resp.status();
+    let content_type = header(&resp, "content-type");
+    (status, body_json(resp).await, content_type)
+}
+
+#[tokio::test]
+async fn v1_list_pages_sorts_searches_and_filters_public_groups() {
+    let rig = AdminRig::new("public_hub_v1_list").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    // Off: a problem document, not a list.
+    let app = hub(&rig, 1000);
+    let (status, body, content_type) = v1(&app, "/public/v1/model_hub").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(content_type.as_deref(), Some("application/problem+json"));
+    assert_eq!(body["status"], 404);
+    set_catalog(&rig, &admin, true, None).await;
+    public_groups(
+        &rig,
+        &[
+            ("alpha", &["openai"]),
+            ("bravo", &["azure", "openai"]),
+            ("charlie", &["azure"]),
+        ],
+    )
+    .await;
+    // A private group never shows, whatever the query.
+    group(&rig, "alpha-private", None, false).await;
+    let (status, all, _) = v1(&app, "/public/v1/model_hub").await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(names(&all), ["alpha", "bravo", "charlie"]);
+    assert_eq!(
+        all["meta"],
+        json!({"page": 1, "page_size": 50, "has_more": false})
+    );
+    // Paging, with the cap on the size.
+    let (_, first, _) = v1(&app, "/public/v1/model_hub?page_size=2").await;
+    assert_eq!(names(&first), ["alpha", "bravo"]);
+    assert_eq!(first["meta"]["has_more"], true);
+    let (_, second, _) = v1(&app, "/public/v1/model_hub?page_size=2&page=2").await;
+    assert_eq!(names(&second), ["charlie"]);
+    assert_eq!(second["meta"]["has_more"], false);
+    let (_, capped, _) = v1(&app, "/public/v1/model_hub?page_size=1000").await;
+    assert_eq!(capped["meta"]["page_size"], 100);
+    // Sort, search, filters (bracket names arrive percent-encoded).
+    let (_, desc, _) = v1(&app, "/public/v1/model_hub?sort=-model_group").await;
+    assert_eq!(names(&desc), ["charlie", "bravo", "alpha"]);
+    let (_, found, _) = v1(&app, "/public/v1/model_hub?search=RAV").await;
+    assert_eq!(names(&found), ["bravo"]);
+    let (_, azure, _) = v1(&app, "/public/v1/model_hub?filter%5Bproviders%5D=azure").await;
+    assert_eq!(names(&azure), ["bravo", "charlie"]);
+    let (_, either, _) = v1(
+        &app,
+        "/public/v1/model_hub?filter%5Bproviders%5D%5Bin%5D=azure,openai&sort=-providers",
+    )
+    .await;
+    // Descending by the provider list: ["openai"] > ["azure", "openai"] > ["azure"].
+    assert_eq!(names(&either), ["alpha", "bravo", "charlie"]);
+}
+
+#[tokio::test]
+async fn v1_refuses_unknown_repeated_and_malformed_parameters_with_problem_documents() {
+    let rig = AdminRig::new("public_hub_v1_problems").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    set_catalog(&rig, &admin, true, None).await;
+    let app = hub(&rig, 1000);
+    for (uri, kind) in [
+        ("/public/v1/model_hub?color=red", "unknown-query-parameter"),
+        ("/public/v1/model_hub?page=0", "invalid-query-parameter"),
+        ("/public/v1/model_hub?page=two", "invalid-query-parameter"),
+        (
+            "/public/v1/model_hub?page_size=0",
+            "invalid-query-parameter",
+        ),
+        (
+            "/public/v1/model_hub?page=1&page=2",
+            "duplicate-query-parameter",
+        ),
+        ("/public/v1/model_hub?sort=price", "invalid-sort-field"),
+        (
+            "/public/v1/model_hub?sort=model_group,-model_group",
+            "duplicate-sort-field",
+        ),
+        (
+            "/public/v1/model_hub?filter%5Bproviders%5D=",
+            "invalid-query-parameter",
+        ),
+        (
+            "/public/v1/model_hub/providers?sort=model_group",
+            "unknown-query-parameter",
+        ),
+    ] {
+        let (status, body, content_type) = v1(&app, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(
+            content_type.as_deref(),
+            Some("application/problem+json"),
+            "{uri}"
+        );
+        assert_eq!(body["type"], format!("urn:litellm:error:{kind}"), "{uri}");
+    }
+    // The unknown-parameter problem names what the route accepts.
+    let (_, body, _) = v1(&app, "/public/v1/model_hub?color=red").await;
+    assert!(
+        body["allowed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "sort")
+    );
+    // A facet the catalog does not have looks like a missing route.
+    let (status, _, _) = v1(&app, "/public/v1/model_hub/modes").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn v1_provider_facet_lists_distinct_providers_of_public_groups_only() {
+    let rig = AdminRig::new("public_hub_v1_facet").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    set_catalog(&rig, &admin, true, None).await;
+    public_groups(
+        &rig,
+        &[("alpha", &["openai"]), ("bravo", &["azure", "openai"])],
+    )
+    .await;
+    let hidden = group(&rig, "hidden", None, false).await;
+    deployment(&rig, hidden, "secret-provider", "enabled").await;
+    let app = hub(&rig, 1000);
+    let (status, facet, _) = v1(&app, "/public/v1/model_hub/providers").await;
+    assert_eq!(status, StatusCode::OK, "{facet}");
+    assert_eq!(facet["data"], json!(["azure", "openai"]));
+    let (_, narrowed, _) = v1(
+        &app,
+        "/public/v1/model_hub/providers?search=alpha&page_size=1",
+    )
+    .await;
+    assert_eq!(narrowed["data"], json!(["openai"]));
+    assert_eq!(narrowed["meta"]["has_more"], false);
+    let (_, paged, _) = v1(&app, "/public/v1/model_hub/providers?page_size=1").await;
+    assert_eq!(paged["data"], json!(["azure"]));
+    assert_eq!(paged["meta"]["has_more"], true);
+    assert!(!facet.to_string().contains("secret-provider"));
+}
+
+async fn agent(
+    rig: &AdminRig,
+    name: &str,
+    owner: Option<Uuid>,
+    public: bool,
+    enabled: bool,
+    managed: bool,
+) -> Uuid {
+    let id = to_uuid(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url,
+                             enabled, visibility, public, identity_managed)
+         VALUES ($1, $2, $3, $4, '0.3', 'a2a', $5, $6, $7, $8, $9)",
+        id,
+        owner,
+        name,
+        json!({
+            "name": name, "description": "a public agent", "version": "1.0",
+            "url": BACKEND_URL, "skills": [],
+            "additionalInterfaces": [{"url": BACKEND_URL, "transport": "JSONRPC"}]
+        }),
+        BACKEND_URL,
+        enabled,
+        if public { "public" } else { "private" },
+        public,
+        managed
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    id
+}
+
+const BACKEND_URL: &str = "https://agent-backend.internal.example/rpc";
+
+#[tokio::test]
+async fn agent_hub_lists_only_enabled_global_public_agents_with_the_gateway_endpoint() {
+    let rig = AdminRig::new("public_hub_agents").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    let app = hub(&rig, 1000);
+    let (status, _, _) = v1(&app, "/public/agent_hub").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "off before the setting is written"
+    );
+    set_catalog(&rig, &admin, true, None).await;
+    let shown = agent(&rig, "shown-agent", None, true, true, false).await;
+    agent(&rig, "private-agent", None, false, true, false).await;
+    agent(&rig, "disabled-agent", None, true, false, false).await;
+    agent(&rig, "managed-agent", None, true, true, true).await;
+    let org = to_uuid(rig.base.org.ulid());
+    agent(&rig, "org-agent", Some(org), false, true, false).await;
+    let (status, body, _) = v1(&app, "/public/agent_hub").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["name"], "shown-agent");
+    // The card names the gateway, never the backend: the endpoint is rewritten and the
+    // additional interfaces are dropped, exactly as the agent's own card route serves it.
+    assert_eq!(
+        items[0]["url"],
+        format!(
+            "https://gateway.example.test/a2a/{}",
+            litellm_domain::ids::AgentId::new(litellm_infra_postgres::ids::from_uuid(shown))
+        )
+    );
+    let text = body.to_string();
+    assert!(!text.contains(BACKEND_URL), "{text}");
+    for name in [
+        "private-agent",
+        "disabled-agent",
+        "managed-agent",
+        "org-agent",
+    ] {
+        assert!(!text.contains(name), "{name} leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn v1_and_agent_routes_share_the_configured_address_limit() {
+    let rig = AdminRig::new("public_hub_v1_limit").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    set_catalog(&rig, &admin, true, None).await;
+    let app = hub(&rig, 3);
+    for uri in [
+        "/public/v1/model_hub",
+        "/public/v1/model_hub/providers",
+        "/public/agent_hub",
+    ] {
+        let (status, _, _) = v1(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+    }
+    for uri in ["/public/v1/model_hub", "/public/agent_hub"] {
+        let resp = Req::get(uri).send(&app).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+        assert!(header(&resp, "retry-after").is_some());
+    }
 }

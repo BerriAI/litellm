@@ -6,12 +6,16 @@ use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
-use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId, RouterProfileId};
+use litellm_domain::ids::{
+    AgentId, CredentialId, DeploymentId, ModelGroupId, OrgId, RouterProfileId,
+};
+use litellm_domain::platform::agent::record::CardVersion;
 use litellm_domain::router::fallback::FallbackPolicy;
 use litellm_domain::router::policy::RoutingPolicy;
 use litellm_ports::admin::{
     CredentialAdminRepo, CredentialBinding, CredentialMeta, DeploymentRef, GroupRecord, ListScope,
-    ModelAdminRepo, ModelRepoError, PublicGroupHealth, PublicModelGroup, PublicModelGroups,
+    ModelAdminRepo, ModelRepoError, PublicAgent, PublicAgents, PublicGroupHealth, PublicModelGroup,
+    PublicModelGroups,
 };
 use litellm_ports::config::{ConfigScope, DeploymentRow};
 use litellm_ports::tenancy::AuditEntry;
@@ -881,6 +885,44 @@ impl PublicModelGroups for PgPublicModelGroups {
                     name: row.name,
                     providers: row.providers,
                     health,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The public agent catalog through the admin pool.
+#[derive(Debug, Clone)]
+pub struct PgPublicAgents {
+    pool: PgPool,
+}
+
+impl PgPublicAgents {
+    pub fn new(pools: &PgPools) -> PgPublicAgents {
+        PgPublicAgents {
+            pool: pools.admin().clone(),
+        }
+    }
+}
+
+impl PublicAgents for PgPublicAgents {
+    async fn list(&self) -> Result<Vec<PublicAgent>, ModelRepoError> {
+        let rows = sqlx::query!(
+            "SELECT id, card, card_version FROM agents
+              WHERE owner_org IS NULL AND public AND enabled AND NOT identity_managed
+                AND deleted_at IS NULL
+              ORDER BY name, id"
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|row| {
+                let card_version = row.card_version.parse::<CardVersion>().map_err(db)?;
+                Ok(PublicAgent {
+                    id: AgentId::new(from_uuid(row.id)),
+                    card: row.card,
+                    card_version,
                 })
             })
             .collect()
