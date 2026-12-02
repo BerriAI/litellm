@@ -567,19 +567,17 @@ async def search_agents_catalog(
     ] = True,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
-) -> list[DiscoveredAgent]:
+) -> tuple[DiscoveredAgent, ...]:
     from litellm.proxy.proxy_server import prisma_client
 
     await check_feature_access_for_user(user_api_key_dict, "agents")
     if prisma_client is None:
-        return []
-    return list(
-        await AgentBudgetStore(prisma_client).search_agents(
-            search=search,
-            include_discovered=include_discovered,
-            limit=limit,
-            offset=offset,
-        )
+        return ()
+    return await AgentBudgetStore(prisma_client).search_agents(
+        search=search,
+        include_discovered=include_discovered,
+        limit=limit,
+        offset=offset,
     )
 
 
