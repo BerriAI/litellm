@@ -210,6 +210,18 @@ async fn public_catalog_limits_are_checked_offline() {
         ("public_catalog.rate_limit_window", "0s".into()),
         ("public_catalog.rate_limit_window", "500ms".into()),
         ("public_catalog.rate_limit_window", "soon".into()),
+        ("public_catalog.remote_timeout", "0s".into()),
+        ("public_catalog.remote_timeout", "61s".into()),
+        ("public_catalog.remote_max_bytes", 10.into()),
+        (
+            "public_catalog.blog_posts_url",
+            "http://docs.example.test/rss.xml".into(),
+        ),
+        ("public_catalog.autorouter_presets_url", "not a url".into()),
+        (
+            "public_catalog.blog_posts_url",
+            "https://user:pw@docs.example.test/rss.xml".into(),
+        ),
     ]
     .into_iter()
     .enumerate()

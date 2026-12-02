@@ -69,7 +69,7 @@ fn hub(rig: &AdminRig, requests: u32) -> Router {
     )
 }
 
-async fn set_catalog(rig: &AdminRig, admin: &Browser, on: bool, version: Option<u64>) {
+pub(super) async fn set_catalog(rig: &AdminRig, admin: &Browser, on: bool, version: Option<u64>) {
     let mut req = admin.write(Method::PUT, "/admin/v1/hub-settings");
     if let Some(version) = version {
         req = req.header("if-match", &format!("\"{version}\""));

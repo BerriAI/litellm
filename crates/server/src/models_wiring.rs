@@ -30,6 +30,7 @@ use litellm_ports::provider::ProviderRegistry;
 
 use crate::config::BootstrapConfig;
 use crate::identity_wiring::Identity;
+use crate::startup::{Exit, StartupError, fail};
 
 /// What the model routes are assembled from.
 pub(crate) struct ModelsParts<'a> {
@@ -43,7 +44,7 @@ pub(crate) struct ModelsParts<'a> {
     pub(crate) aliases: &'a AliasTable,
 }
 
-pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
+pub(crate) fn routes(parts: ModelsParts<'_>) -> Result<Router, StartupError> {
     let ModelsParts {
         cfg,
         identity,
@@ -63,6 +64,7 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
         Arc::clone(registry),
         aliases.providers(),
     ));
+    let public_directory = Arc::clone(&directory);
     let prices_snapshot = snapshot.clone();
     // The snapshot catalog already has the price overrides laid over it, an organization's own
     // over the catalog it prices its private deployments from.
@@ -116,18 +118,38 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Router {
         UlidGen,
         settings,
     ));
-    admin::models::router(auth.clone(), Arc::clone(&models), edge.clone())
-        .merge(admin::deployments::router(
-            auth.clone(),
-            models,
-            edge.clone(),
-        ))
-        .merge(admin::credentials::router(
-            auth.clone(),
-            credential_routes,
-            edge.clone(),
-        ))
-        .merge(admin::routing::router(auth, routing, edge))
+    let (blog, presets) = cfg.public_catalog.remote_documents(http).map_err(fail(
+        "public_catalog",
+        Exit::Config,
+        "public_catalog_invalid",
+    ))?;
+    let public_catalog = litellm_api_http::public_catalog::router(
+        Arc::new(litellm_app::admin::public_catalog::PublicCatalog::new(
+            PgSettingsRepo::new(pools),
+            Arc::clone(&public_directory) as Arc<dyn litellm_ports::admin::ProviderDirectory>,
+            litellm_infra_postgres::catalog::PgPublicCostMap::new(pools),
+            blog,
+            presets,
+            litellm_app::admin::public_catalog::BLOG_POSTS_TTL,
+        )),
+        identity.public_limiter(),
+        edge.clone(),
+    );
+    Ok(
+        admin::models::router(auth.clone(), Arc::clone(&models), edge.clone())
+            .merge(admin::deployments::router(
+                auth.clone(),
+                models,
+                edge.clone(),
+            ))
+            .merge(admin::credentials::router(
+                auth.clone(),
+                credential_routes,
+                edge.clone(),
+            ))
+            .merge(admin::routing::router(auth, routing, edge))
+            .merge(public_catalog),
+    )
 }
 
 /// The catalog entry of a model as the group listing shows it: text token rates and capabilities.

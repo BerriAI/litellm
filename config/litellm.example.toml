@@ -360,6 +360,17 @@ rate_limit_per_window = 60
 rate_limit_window = "60s"
 # How many addresses one limiter tracks; a new address is refused while the table is full.
 tracked_addresses = 10000
+# true serves the bundled blog posts and auto-router presets only and never fetches anything.
+offline = false
+# The docs RSS feed of /public/litellm_blog_posts, read at most once an hour; empty (or a feed that
+# fails) serves the bundled posts. https only, public addresses only.
+blog_posts_url = "https://docs.litellm.ai/blog/rss.xml"
+# The auto-router preset catalog of /public/autorouter_presets, fetched once per process; empty (or a
+# fetch that fails or is not a preset catalog) serves the bundled one.
+autorouter_presets_url = "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/proxy/public_endpoints/autorouter_presets.json"
+# The longest one remote fetch may take, and the largest answer accepted.
+remote_timeout = "5s"
+remote_max_bytes = 4194304
 
 [console]
 # false serves no console routes (/ui, /, /swagger, /redoc, /robots.txt); the management API stays.

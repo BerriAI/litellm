@@ -42,6 +42,7 @@ pub mod limits;
 pub mod lockout;
 pub mod me;
 pub mod model_hub;
+pub mod public_catalog;
 pub mod models;
 pub mod passthrough;
 pub mod plugins;
