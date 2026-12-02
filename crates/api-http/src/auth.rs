@@ -170,3 +170,48 @@ pub fn offered_subprotocols(headers: &HeaderMap) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+
+/// What a data-plane route group holds to authenticate an inference caller: the authenticator, the
+/// trusted proxies and the header names the request context reads.
+pub(crate) struct InferenceAuth<'a, A> {
+    pub(crate) auth: &'a A,
+    pub(crate) trusted_proxies: &'a crate::client_ip::TrustedProxies,
+    pub(crate) identity_header_names: &'a [String],
+    pub(crate) webhook_header_names: &'a [String],
+}
+
+impl<A: litellm_app::identity::api_auth::ApiAuthentication> InferenceAuth<'_, A> {
+    /// Authenticates the caller of `route` as an inference caller; a refusal is the OpenAI-shaped
+    /// response to return as it is.
+    pub(crate) async fn authenticate(
+        &self,
+        parts: &http::request::Parts,
+        route: &str,
+    ) -> Result<std::sync::Arc<litellm_app::auth::Principal>, Box<axum::response::Response>> {
+        use litellm_app::error::AppError;
+        let refused = |error: AppError| {
+            Box::new(crate::inference::fail(
+                &error,
+                crate::error::ErrorProtocol::OpenAi,
+            ))
+        };
+        let creds = credentials(&parts.headers).map_err(|error| refused(error.into()))?;
+        let peer = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|connected| connected.0)
+            .ok_or_else(|| refused(AppError::Internal("the peer address is not available")))?;
+        let ctx = crate::client_ip::request_context(
+            parts,
+            peer,
+            self.trusted_proxies,
+            route,
+            self.identity_header_names,
+            self.webhook_header_names,
+        );
+        self.auth
+            .authenticate_inference(creds.as_ref(), &ctx)
+            .await
+            .map_err(|error| refused(error.into()))
+    }
+}

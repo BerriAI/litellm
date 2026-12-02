@@ -2,17 +2,15 @@
 //! of one request's guardrail records. Any caller that holds a valid key may call them, as in the
 //! reference; they read no store, and the report is a pure function of the body.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::post;
 use http::request::Parts;
 use http::{HeaderValue, StatusCode, header};
-use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_domain::platform::compliance::{
     CheckResult, ComplianceInput, ComplianceReport, GuardrailRecord, Regulation,
@@ -20,10 +18,8 @@ use litellm_domain::platform::compliance::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::auth::credentials;
-use crate::client_ip::{TrustedProxies, request_context};
-use crate::error::ErrorProtocol;
-use crate::inference::fail;
+use crate::auth::InferenceAuth;
+use crate::client_ip::TrustedProxies;
 use crate::ops::json_response;
 
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -142,26 +138,15 @@ async fn authenticate<A: ApiAuthentication + 'static>(
     api: &ComplianceApi<A>,
     parts: &Parts,
 ) -> Result<(), Box<Response>> {
-    let refused = |error: AppError| Box::new(fail(&error, ErrorProtocol::OpenAi));
-    let creds = credentials(&parts.headers).map_err(|error| refused(error.into()))?;
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connected| connected.0)
-        .ok_or_else(|| refused(AppError::Internal("the peer address is not available")))?;
-    let ctx = request_context(
-        parts,
-        peer,
-        &api.trusted_proxies,
-        parts.uri.path(),
-        &api.identity_header_names,
-        &api.webhook_header_names,
-    );
-    api.auth
-        .authenticate_inference(creds.as_ref(), &ctx)
-        .await
-        .map(drop)
-        .map_err(|error| refused(error.into()))
+    InferenceAuth {
+        auth: &*api.auth,
+        trusted_proxies: &api.trusted_proxies,
+        identity_header_names: &api.identity_header_names,
+        webhook_header_names: &api.webhook_header_names,
+    }
+    .authenticate(parts, parts.uri.path())
+    .await
+    .map(drop)
 }
 
 async fn check<A: ApiAuthentication + 'static>(
