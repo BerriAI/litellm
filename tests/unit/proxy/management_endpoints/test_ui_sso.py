@@ -11401,6 +11401,37 @@ async def test_cli_login_on_a_password_login_proxy_completes_from_the_dashboard_
 
 
 @pytest.mark.asyncio
+async def test_cli_login_link_reopened_by_another_signed_in_account_waits_for_that_accounts_code_check():
+    from litellm.proxy.management_endpoints.ui_sso import _hash_cli_sso_secret, _set_cli_sso_flow, cli_poll_key
+
+    cli_cache: Final = DualCache()
+    _set_cli_sso_flow(
+        login_id=_CLI_LOGIN_ID,
+        cache=cli_cache,
+        flow={
+            "poll_secret_hash": _hash_cli_sso_secret("poll-secret"),
+            "user_code_hash": "user-code-hash",
+            "sso_complete": True,
+            "user_code_verified": True,
+            "browser_complete_token_hash": "first-browser-token-hash",
+            "session_data": {"user_id": "u-first", "user_role": "internal_user", "teams": [], "team_details": []},
+        },
+    )
+
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": _dashboard_session_cookie("u-second")},
+        session_key=UserAPIKeyAuth(user_id="u-second", expires="2099-01-01T00:00:00+00:00"),
+        users=UserTable(user_row("u-second", "second@example.com")),
+    )
+
+    assert response.status_code == 200
+    with patch("litellm.proxy.proxy_server.cli_sso_session_cache", cli_cache):
+        poll: Final = await cli_poll_key(key_id=_CLI_LOGIN_ID, team_id=None, x_litellm_cli_poll_secret="poll-secret")
+    assert poll == {"status": "pending"}
+
+
+@pytest.mark.asyncio
 async def test_cli_login_on_a_password_login_proxy_signs_a_user_with_no_role_in_as_a_viewer():
     """A password user created through the API can have no role in the DB, and the CLI token needs one,
     so the CLI login takes the viewer role SSO sign-in already assumes for such a user."""

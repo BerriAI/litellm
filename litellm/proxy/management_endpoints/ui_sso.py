@@ -2855,6 +2855,7 @@ def _store_cli_sso_session(
                 "attribution_metadata": attribution_metadata,
             },
             "sso_complete": True,
+            "user_code_verified": False,
             "browser_complete_token_hash": _hash_cli_sso_secret(browser_complete_token),
         },
     )
