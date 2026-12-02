@@ -39,7 +39,6 @@ pub struct CandidateFacts {
 pub struct SelectionInput {
     pub candidates: Vec<CandidateFacts>,
     pub continuity: Option<ContinuityDomain>,
-    pub request_tags: Vec<String>,
     pub region: Option<String>,
     pub estimated_tokens: u64,
     pub affinity_target: Option<DeploymentId>,
@@ -57,7 +56,6 @@ pub enum FilterReason {
     CoolingDown { retry_at_ms: u64 },
     CapacityExhausted,
     ProtocolUnreachable,
-    TagMismatch,
     RegionMismatch,
     ContextWindowExceeded,
     UsageExhausted,
@@ -227,13 +225,10 @@ fn capacity(c: &CandidateFacts) -> Result<(), FilterReason> {
     require(c.capacity_ok, FilterReason::CapacityExhausted)
 }
 
-/// Step ④: a tagged request needs a deployment carrying at least one of its tags.
+/// Step ④: the protocol, the region and the context window (tags are filtered before selection, by
+/// the router's tag routing).
 fn shape(input: &SelectionInput, c: &CandidateFacts) -> Result<(), FilterReason> {
     require(c.protocols_reachable, FilterReason::ProtocolUnreachable)?;
-    require(
-        input.request_tags.is_empty() || input.request_tags.iter().any(|t| c.tags.contains(t)),
-        FilterReason::TagMismatch,
-    )?;
     require(
         input.region.is_none() || input.region == c.region,
         FilterReason::RegionMismatch,

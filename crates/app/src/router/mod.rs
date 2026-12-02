@@ -372,7 +372,6 @@ impl Router {
         SelectionInput {
             candidates,
             continuity: attempt.continuity.clone(),
-            request_tags: ctx.req.tags.clone(),
             region: ctx.req.region.clone(),
             estimated_tokens: ctx.req.estimated_tokens,
             affinity_target: ctx.affinity_target,
