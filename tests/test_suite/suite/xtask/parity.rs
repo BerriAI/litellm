@@ -1203,6 +1203,145 @@ mod git_rules {
         assert!(is_ancestor(&dir, &first, &second).unwrap());
         assert!(!is_ancestor(&dir, &second, &first).unwrap());
     }
+
+    use ::xtask::parity::cli::{parse_args, run};
+    use ::xtask::parity::gate::{ParityRule, Report};
+    use ::xtask::parity::rows::{RowStatus, extract_all};
+
+    fn accepted_row_id() -> String {
+        extract_all(&super::design())
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.status.0 == RowStatus::Accepted)
+            .unwrap()
+            .id
+            .0
+    }
+
+    fn ledger_text(row: &str, tests: &str) -> String {
+        format!(
+            "[meta]\nbaseline = \"a713ed6bab\"\n[[evidence]]\nid = \"e1\"\nrows = [\"{row}\"]\ntests = [{tests}]\nkind = \"local\"\nfresh = \"hours72\"\n"
+        )
+    }
+
+    const LEDGER: &str = "docs/parity/ledger.toml";
+
+    /// A repository with the design, an approver and a ledger giving `row` two tests. Returns the
+    /// repository and the commit holding that ledger.
+    fn baseline_repo(name: &str, row: &str) -> (PathBuf, String) {
+        let dir = repo(name);
+        commit(&dir, "docs/design.md", &super::design(), "alice");
+        commit(&dir, "docs/parity/waivers.toml", "waiver = []\n", "alice");
+        commit(
+            &dir,
+            "docs/parity/approvers.toml",
+            "approvers = [\"lead\"]\n",
+            "alice",
+        );
+        let baseline = commit(
+            &dir,
+            LEDGER,
+            &ledger_text(row, "\"t::one\", \"t::two\""),
+            "alice",
+        );
+        (dir, baseline)
+    }
+
+    fn rc_report(dir: &Path, head: &str) -> PathBuf {
+        let path = dir.join("rc.json");
+        std::fs::write(
+            &path,
+            format!("{{\"source_tip\":\"x\",\"head_at_report\":\"{head}\"}}"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn parity(dir: &Path, flags: &[&str]) -> Result<Report, ::xtask::XtaskError> {
+        let mut all = vec![
+            "--design".to_owned(),
+            dir.join("docs/design.md").to_string_lossy().into_owned(),
+            "--ledger".to_owned(),
+            dir.join(LEDGER).to_string_lossy().into_owned(),
+        ];
+        all.extend(flags.iter().map(|s| (*s).to_owned()));
+        run(dir, &parse_args(&all)?, jiff::Timestamp::now())
+    }
+
+    fn ratchet_findings(report: &Report) -> usize {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule == ParityRule::R8Ratchet)
+            .count()
+    }
+
+    #[test]
+    fn cutover_has_no_against_argument_and_uses_the_rc_report_head() {
+        let row = accepted_row_id();
+        let (dir, rc_head) = baseline_repo("parity_cutover_rc_head", &row);
+        commit(&dir, LEDGER, &ledger_text(&row, "\"t::one\""), "alice");
+        let report = rc_report(&dir, &rc_head);
+        let flags = [
+            "--profile",
+            "cutover",
+            "--rc-report",
+            report.to_str().unwrap(),
+        ];
+        let shrunk = parity(&dir, &flags).unwrap();
+        assert_eq!(ratchet_findings(&shrunk), 1, "{:?}", shrunk.findings);
+        let mut with_against = flags.to_vec();
+        with_against.extend(["--against", "HEAD"]);
+        assert!(parity(&dir, &with_against).is_err());
+    }
+
+    #[test]
+    fn rc_report_head_that_is_not_an_ancestor_of_head_fails() {
+        let row = accepted_row_id();
+        let (dir, _) = baseline_repo("parity_rc_head_not_ancestor", &row);
+        let later = commit(&dir, "docs/notes.md", "later", "alice");
+        git(&dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        let report = rc_report(&dir, &later);
+        let err = parity(
+            &dir,
+            &[
+                "--profile",
+                "cutover",
+                "--rc-report",
+                report.to_str().unwrap(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not an ancestor"), "{err}");
+    }
+
+    #[test]
+    fn against_head_in_rc_is_a_noop_and_never_accepted_in_cutover() {
+        let row = accepted_row_id();
+        let (dir, rc_head) = baseline_repo("parity_against_head", &row);
+        commit(&dir, LEDGER, &ledger_text(&row, "\"t::one\""), "alice");
+        let noop = parity(&dir, &["--profile", "rc", "--against", "HEAD"]).unwrap();
+        assert_eq!(ratchet_findings(&noop), 0, "{:?}", noop.findings);
+        let real = parity(&dir, &["--profile", "rc", "--against", &rc_head]).unwrap();
+        assert_eq!(ratchet_findings(&real), 1, "{:?}", real.findings);
+        let report = rc_report(&dir, &rc_head);
+        assert!(
+            parity(
+                &dir,
+                &[
+                    "--profile",
+                    "cutover",
+                    "--rc-report",
+                    report.to_str().unwrap(),
+                    "--against",
+                    "HEAD"
+                ],
+            )
+            .is_err()
+        );
+    }
 }
 
 mod a3_a4_tables {
