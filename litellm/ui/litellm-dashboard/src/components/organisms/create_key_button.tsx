@@ -28,7 +28,7 @@ import { PaginatedSearchSelect } from "@/components/shared/PaginatedSearchSelect
 import { SearchSelect, type SearchSelectOption } from "@/components/shared/SearchSelect";
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
 import { ChevronDown, Info } from "lucide-react";
-import React, { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type Control, useWatch, type UseFormSetValue } from "react-hook-form";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { isProxyAdminRole, rolesWithWriteAccess } from "../../utils/roles";
@@ -141,14 +141,14 @@ const SECTION_CHEVRON_CLASS =
   "size-5 shrink-0 text-muted-foreground transition-transform group-data-[panel-open]/section:rotate-180";
 
 function FormGroup({ title, children }: { title: string; children: ReactNode }) {
-  const headingId = useId();
   return (
-    <div role="group" aria-labelledby={headingId} className="mt-4 rounded-lg border px-4 pb-4">
-      <h4 id={headingId} className="m-0 pt-3 text-base font-medium text-foreground">
-        {title}
-      </h4>
-      {children}
-    </div>
+    <Collapsible className="mt-4 mb-4 overflow-hidden rounded-lg border">
+      <CollapsibleTrigger className={SECTION_HEADER_CLASS}>
+        <b>{title}</b>
+        <ChevronDown className={SECTION_CHEVRON_CLASS} />
+      </CollapsibleTrigger>
+      <CollapsibleContent className="px-4 pb-3">{children}</CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -1141,25 +1141,6 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                             />
                           )}
                         </MountedFormField>
-                        <div className="mt-4">
-                          <MountedBudgetAlertEmailsEditor
-                            control={form.control}
-                            label={
-                              <span>
-                                {t("keyDetail.maxBudgetAlertEmails.budgetAlertThresholds")}{" "}
-                                <SimpleTooltip content={t("keyDetail.maxBudgetAlertEmails.budgetAlertThresholdsHint")}>
-                                  <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                                </SimpleTooltip>
-                              </span>
-                            }
-                            text={{
-                              thresholdPlaceholder: t("keyDetail.maxBudgetAlertEmails.thresholdPlaceholder"),
-                              recipientsPlaceholder: t("keyDetail.maxBudgetAlertEmails.recipientsPlaceholder"),
-                              removeThreshold: t("keyDetail.maxBudgetAlertEmails.removeThreshold"),
-                              addThreshold: t("keyDetail.maxBudgetAlertEmails.addThreshold"),
-                            }}
-                          />
-                        </div>
                         <MountedFormField
                           className="mt-4"
                           label={
@@ -1188,73 +1169,96 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                             />
                           )}
                         </MountedFormField>
-                        <Field className="mt-4">
-                          <FieldLabel>
-                            <span>
-                              {t("createKey.budgetWindows.label")}{" "}
-                              <SimpleTooltip content={t("createKey.budgetWindows.tooltip")}>
-                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                              </SimpleTooltip>
-                            </span>
-                          </FieldLabel>
-                          <BudgetWindowsEditor value={budgetLimits} onChange={setBudgetLimits} />
-                        </Field>
-                        <Field className="mt-4">
-                          <FieldLabel>
-                            <span>
-                              {t("createKey.perModelBudgets.label")}{" "}
-                              <SimpleTooltip content={t("createKey.perModelBudgets.tooltip")}>
-                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                              </SimpleTooltip>
-                            </span>
-                          </FieldLabel>
-                          <ModelMaxBudgetEditor
-                            value={modelMaxBudget}
-                            onChange={setModelMaxBudget}
-                            availableModels={modelsToPick}
-                            premiumUser={premiumUser === true}
-                          />
-                        </Field>
-                        <Field className="mt-4">
-                          <FieldLabel>
-                            <span>
-                              {t("createKey.budgetFallbacks.label")}{" "}
-                              <SimpleTooltip content={t("createKey.budgetFallbacks.tooltip")}>
-                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
-                              </SimpleTooltip>
-                            </span>
-                          </FieldLabel>
-                          <BudgetFallbacksEditor
-                            key={budgetFallbacksKey}
-                            value={budgetFallbacks}
-                            onChange={setBudgetFallbacks}
-                            availableModels={modelsToPick}
-                          />
-                        </Field>
-                        {keyOwner === "service_account" && isProxyAdminRole(userRole ?? "") && (
-                          <MountedFormField
-                            className="mt-4"
-                            label={
+                        <FormGroup title={t("createKey.sections.advancedBudget")}>
+                          <div className="mt-4">
+                            <MountedBudgetAlertEmailsEditor
+                              control={form.control}
+                              label={
+                                <span>
+                                  {t("keyDetail.maxBudgetAlertEmails.budgetAlertThresholds")}{" "}
+                                  <SimpleTooltip
+                                    content={t("keyDetail.maxBudgetAlertEmails.budgetAlertThresholdsHint")}
+                                  >
+                                    <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                                  </SimpleTooltip>
+                                </span>
+                              }
+                              text={{
+                                thresholdPlaceholder: t("keyDetail.maxBudgetAlertEmails.thresholdPlaceholder"),
+                                recipientsPlaceholder: t("keyDetail.maxBudgetAlertEmails.recipientsPlaceholder"),
+                                removeThreshold: t("keyDetail.maxBudgetAlertEmails.removeThreshold"),
+                                addThreshold: t("keyDetail.maxBudgetAlertEmails.addThreshold"),
+                              }}
+                            />
+                          </div>
+                          <Field className="mt-4">
+                            <FieldLabel>
                               <span>
-                                {t("createKey.defaultCustomerBudget.label")}{" "}
-                                <SimpleTooltip content={t(END_USER_BUDGET_HINT)}>
+                                {t("createKey.budgetWindows.label")}{" "}
+                                <SimpleTooltip content={t("createKey.budgetWindows.tooltip")}>
                                   <Info className="ml-1 inline size-3.5 align-text-bottom" />
                                 </SimpleTooltip>
                               </span>
-                            }
-                            name="end_user_budget_id"
-                          >
-                            {(control) => (
-                              <EndUserBudgetSelect
-                                id={control.id}
-                                accessToken={accessToken}
-                                value={typeof control.value === "string" ? control.value : null}
-                                onChange={control.onChange}
-                                canEdit
-                              />
-                            )}
-                          </MountedFormField>
-                        )}
+                            </FieldLabel>
+                            <BudgetWindowsEditor value={budgetLimits} onChange={setBudgetLimits} />
+                          </Field>
+                          <Field className="mt-4">
+                            <FieldLabel>
+                              <span>
+                                {t("createKey.perModelBudgets.label")}{" "}
+                                <SimpleTooltip content={t("createKey.perModelBudgets.tooltip")}>
+                                  <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                                </SimpleTooltip>
+                              </span>
+                            </FieldLabel>
+                            <ModelMaxBudgetEditor
+                              value={modelMaxBudget}
+                              onChange={setModelMaxBudget}
+                              availableModels={modelsToPick}
+                              premiumUser={premiumUser === true}
+                            />
+                          </Field>
+                          <Field className="mt-4">
+                            <FieldLabel>
+                              <span>
+                                {t("createKey.budgetFallbacks.label")}{" "}
+                                <SimpleTooltip content={t("createKey.budgetFallbacks.tooltip")}>
+                                  <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                                </SimpleTooltip>
+                              </span>
+                            </FieldLabel>
+                            <BudgetFallbacksEditor
+                              key={budgetFallbacksKey}
+                              value={budgetFallbacks}
+                              onChange={setBudgetFallbacks}
+                              availableModels={modelsToPick}
+                            />
+                          </Field>
+                          {keyOwner === "service_account" && isProxyAdminRole(userRole ?? "") && (
+                            <MountedFormField
+                              className="mt-4"
+                              label={
+                                <span>
+                                  {t("createKey.defaultCustomerBudget.label")}{" "}
+                                  <SimpleTooltip content={t(END_USER_BUDGET_HINT)}>
+                                    <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                                  </SimpleTooltip>
+                                </span>
+                              }
+                              name="end_user_budget_id"
+                            >
+                              {(control) => (
+                                <EndUserBudgetSelect
+                                  id={control.id}
+                                  accessToken={accessToken}
+                                  value={typeof control.value === "string" ? control.value : null}
+                                  onChange={control.onChange}
+                                  canEdit
+                                />
+                              )}
+                            </MountedFormField>
+                          )}
+                        </FormGroup>
                       </FormGroup>
                       <FormGroup title={t("createKey.sections.rateLimit")}>
                         <MountedFormField

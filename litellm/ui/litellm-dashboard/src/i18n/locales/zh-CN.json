@@ -3062,6 +3062,7 @@
       "optional": "可选设置",
       "budget": "预算设置",
       "rateLimit": "速率限制设置",
+      "advancedBudget": "高级预算设置",
       "mcp": "MCP 设置",
       "agent": "智能体设置",
       "skill": "技能设置",

@@ -1,14 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  act,
-  fireEvent,
-  renderWithProviders,
-  screen,
-  testQueryClient,
-  waitFor,
-  within,
-} from "../../../tests/test-utils";
+import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "../../../tests/test-utils";
 import type { Team } from "../key_team_helpers/key_list";
 import { keyCreateCall, keyCreateServiceAccountCall, modelAvailableCall, userFilterUICall } from "../networking";
 import { toast } from "@/lib/toast";
@@ -232,8 +224,16 @@ const openModal = async (props: Partial<React.ComponentProps<typeof CreateKey>> 
 const userSearchInput = (): Promise<HTMLElement> =>
   screen.findByPlaceholderText("Type email or user ID to search for users");
 
+const BUDGET_AND_RATE_LIMIT_SECTIONS = ["Budget Settings", "Advanced Budget Settings", "Rate Limit Settings"];
+
 const openSection = async (name: RegExp) => {
-  await userEvent.click(await screen.findByRole("button", { name }));
+  const trigger = await screen.findByRole("button", { name });
+  await userEvent.click(trigger);
+  if (!name.test("Optional Settings") || trigger.getAttribute("aria-expanded") !== "true") return;
+  for (const nested of BUDGET_AND_RATE_LIMIT_SECTIONS) {
+    const nestedTrigger = await screen.findByRole("button", { name: nested });
+    if (nestedTrigger.getAttribute("aria-expanded") !== "true") await userEvent.click(nestedTrigger);
+  }
 };
 
 const nameTheKey = async (alias = "contract-key") => {
@@ -387,21 +387,28 @@ describe("CreateKey", () => {
       expect(await createdPayload()).toStrictEqual(OPTIONAL_OPEN_PAYLOAD);
     });
 
-    it("groups the budget fields and the rate limit fields under their own headings", async () => {
+    it("keeps the budget, advanced budget and rate limit fields in their own sections, minimized by default", async () => {
       await openModal();
-      await openSection(/Optional Settings/i);
+      await userEvent.click(await screen.findByRole("button", { name: /Optional Settings/i }));
 
-      const budget = within(await screen.findByRole("group", { name: "Budget Settings" }));
-      const rateLimit = within(screen.getByRole("group", { name: "Rate Limit Settings" }));
+      const budgetTrigger = await screen.findByRole("button", { name: "Budget Settings" });
+      expect(screen.queryByLabelText(/Max Budget \(USD\)/)).not.toBeInTheDocument();
+      expect(screen.queryByLabelText(/Tokens per minute Limit/)).not.toBeInTheDocument();
 
-      expect(budget.getByLabelText(/Max Budget \(USD\)/)).toBeInTheDocument();
-      expect(budget.getByLabelText(/Reset Budget/)).toBeInTheDocument();
-      expect(budget.getByText("Budget Fallbacks")).toBeInTheDocument();
-      expect(budget.queryByLabelText(/Tokens per minute Limit/)).not.toBeInTheDocument();
+      await userEvent.click(budgetTrigger);
+      expect(await screen.findByLabelText(/Max Budget \(USD\)/)).toBeInTheDocument();
+      expect(screen.getByLabelText(/Reset Budget/)).toBeInTheDocument();
+      expect(screen.queryByText("Budget Fallbacks")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText(/Tokens per minute Limit/)).not.toBeInTheDocument();
 
-      expect(rateLimit.getByLabelText(/Tokens per minute Limit/)).toBeInTheDocument();
-      expect(rateLimit.getByLabelText(/Requests per minute Limit/)).toBeInTheDocument();
-      expect(rateLimit.queryByLabelText(/Max Budget \(USD\)/)).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Advanced Budget Settings" }));
+      expect(await screen.findByText("Budget Fallbacks")).toBeInTheDocument();
+
+      await userEvent.click(budgetTrigger);
+      await userEvent.click(screen.getByRole("button", { name: "Rate Limit Settings" }));
+      expect(await screen.findByLabelText(/Tokens per minute Limit/)).toBeInTheDocument();
+      expect(screen.getByLabelText(/Requests per minute Limit/)).toBeInTheDocument();
+      expect(screen.queryByLabelText(/Max Budget \(USD\)/)).not.toBeInTheDocument();
     });
 
     it("sends the full mounted field set when every section is open", async () => {

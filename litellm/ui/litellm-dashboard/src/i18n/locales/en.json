@@ -3062,6 +3062,7 @@
       "optional": "Optional Settings",
       "budget": "Budget Settings",
       "rateLimit": "Rate Limit Settings",
+      "advancedBudget": "Advanced Budget Settings",
       "mcp": "MCP Settings",
       "agent": "Agent Settings",
       "skill": "Skill Settings",
