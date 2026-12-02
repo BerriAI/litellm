@@ -9240,6 +9240,7 @@ class ProviderConfigManager:
             # Format: (factory_function, needs_model_parameter: bool)
             LlmProviders.OPENAI: (lambda: litellm.OpenAIGPTConfig(), False),
             LlmProviders.ANTHROPIC: (lambda: litellm.AnthropicConfig(), False),
+            LlmProviders.ANTHROPIC_GOOGLE_CLOUD: (lambda: litellm.AnthropicGoogleCloudConfig(), False),
             # AZURE is handled as a special case in get_provider_chat_config()
             # so that base_model can be threaded through for model-type detection.
             LlmProviders.AZURE_AI: (
@@ -9772,6 +9773,8 @@ class ProviderConfigManager:
         model_lower: Final = model.lower()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
+        if litellm.LlmProviders.ANTHROPIC_GOOGLE_CLOUD == provider:
+            return litellm.AnthropicGoogleCloudMessagesConfig()
         # The 'BEDROCK' provider corresponds to Amazon's implementation of Anthropic Claude v3.
         # This mapping ensures that the correct configuration is returned for BEDROCK.
         elif litellm.LlmProviders.BEDROCK == provider:

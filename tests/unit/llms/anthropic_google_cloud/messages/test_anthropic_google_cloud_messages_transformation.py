@@ -1,0 +1,68 @@
+from typing import Final
+
+import pytest
+
+import litellm
+from litellm.llms.anthropic_google_cloud.messages.transformation import AnthropicGoogleCloudMessagesConfig
+from tests.unit.llms.anthropic_google_cloud.gateway import (
+    INVOKE_BASE,
+    MESSAGES_URL,
+    PROJECT,
+    WORKSPACE,
+    AsyncOnlyGoogleTokens,
+    Gateway,
+)
+
+CLIENT_BETA: Final = "files-api-2025-04-14"
+
+
+@pytest.fixture(autouse=True)
+def first_party_key_in_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-must-never-be-sent")
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID", raising=False)
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+
+
+@pytest.mark.asyncio
+async def test_messages_go_to_the_workspace_with_the_google_token_and_the_client_beta() -> None:
+    gateway: Final = Gateway()
+
+    response: Final = await litellm.anthropic.messages.acreate(
+        model="anthropic_google_cloud/claude-opus-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        api_key="ya29.explicit",
+        vertex_project=PROJECT,
+        workspace_id=WORKSPACE,
+        extra_headers={"anthropic-beta": CLIENT_BETA},
+        client=gateway.async_client(),
+    )
+
+    (sent,) = gateway.sent
+    assert response["content"][0]["text"] == "ok"
+    assert sent.url == MESSAGES_URL
+    assert sent.headers["authorization"] == "Bearer ya29.explicit"
+    assert "x-api-key" not in sent.headers
+    assert "anthropic-workspace-id" not in sent.headers
+    assert CLIENT_BETA in sent.headers["anthropic-beta"].split(",")
+    assert "workspace_id" not in sent.body
+
+
+@pytest.mark.asyncio
+async def test_async_auth_mints_the_google_token_off_the_blocking_path() -> None:
+    config: Final = AnthropicGoogleCloudMessagesConfig(token_source=AsyncOnlyGoogleTokens(token="ya29.minted-async"))
+
+    headers, invoke_base = await config.avalidate_anthropic_messages_environment(
+        headers={"x-api-key": "sk-ant-from-the-client"},
+        model="claude-opus-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={"workspace_id": WORKSPACE},
+        api_key=None,
+    )
+
+    assert {name.lower(): value for name, value in headers.items() if name.lower() in ("authorization", "x-api-key")} == {
+        "authorization": "Bearer ya29.minted-async"
+    }
+    assert invoke_base == INVOKE_BASE.replace(PROJECT, "project-of-the-credentials")

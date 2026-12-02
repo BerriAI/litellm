@@ -196,8 +196,9 @@ jobs:
             dist: loadscope
 
           - shard: llms-anthropic
-            test-path: >-
+            test-path: |-
               tests/unit/llms/anthropic
+              tests/unit/llms/anthropic_google_cloud
             python-version: "3.12"
             workers: 4
             reruns: 0
