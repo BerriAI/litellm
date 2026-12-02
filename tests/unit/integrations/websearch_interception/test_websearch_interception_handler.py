@@ -5,10 +5,12 @@ Tests the WebSearchInterceptionLogger class and helper functions.
 """
 
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+import respx
 
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.websearch_interception.handler import (
@@ -25,7 +27,15 @@ from litellm.proxy._types import (
 )
 from litellm.router_api import RouterSettings
 from litellm.types.integrations.websearch_interception import WebSearchInterceptionConfig
-from litellm.types.utils import CallTypes, LlmProviders
+from litellm.types.utils import (
+    CallTypes,
+    ChatCompletionMessageToolCall,
+    Choices,
+    Function,
+    LlmProviders,
+    Message,
+    ModelResponse,
+)
 
 
 def test_initialize_from_proxy_config():
@@ -1328,24 +1338,124 @@ async def test_yaml_enabled_providers_wildcard_and_empty_default(
     assert await _deployment_hook_converts_web_search(logger, provider) is intercepted
 
 
-@pytest.mark.asyncio
-async def test_wildcard_runs_agentic_loop_for_a_provider_not_listed():
-    logger: Final = WebSearchInterceptionLogger(enabled_providers=["*"])
-    response: Final = {
-        "content": [
-            {"type": "tool_use", "id": "toolu_1", "name": LITELLM_WEB_SEARCH_TOOL_NAME, "input": {"query": "LiteLLM"}}
-        ]
-    }
+_WEB_SEARCH_QUESTION: Final = "What shipped in AI this week?"
 
-    should_run, tools_dict = await logger.async_should_run_agentic_loop(
-        response=response,
-        model="deepseek-chat",
+
+def _anthropic_web_search_tool() -> dict[str, str]:
+    return {"type": "web_search_20250305", "name": "web_search"}
+
+
+async def _runs_anthropic_messages_loop(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    should_run, _ = await logger.async_should_run_agentic_loop(
+        response={
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": LITELLM_WEB_SEARCH_TOOL_NAME,
+                    "input": {"query": "LiteLLM"},
+                }
+            ]
+        },
+        model="some-model",
         messages=[],
         tools=[{"name": "WebSearch"}],
         stream=False,
-        custom_llm_provider="deepseek",
+        custom_llm_provider=provider,
         kwargs={},
     )
+    return should_run
 
-    assert should_run is True
-    assert len(tools_dict["tool_calls"]) == 1
+
+async def _runs_chat_completion_loop(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    tool_call: Final = ChatCompletionMessageToolCall(
+        id="call_1",
+        type="function",
+        function=Function(name=LITELLM_WEB_SEARCH_TOOL_NAME, arguments='{"query": "LiteLLM"}'),
+    )
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="tool_calls",
+                index=0,
+                message=Message(role="assistant", content=None, tool_calls=[tool_call]),
+            )
+        ]
+    )
+    should_run, _ = await logger.async_should_run_chat_completion_agentic_loop(
+        response=response,
+        model="some-model",
+        messages=[],
+        tools=[{"type": "function", "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME}}],
+        stream=False,
+        custom_llm_provider=provider,
+        kwargs={},
+    )
+    return should_run
+
+
+async def _runs_responses_loop(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    function_call: Final = SimpleNamespace(
+        type="function_call",
+        name=LITELLM_WEB_SEARCH_TOOL_NAME,
+        call_id="fc_1",
+        arguments='{"query": "LiteLLM"}',
+    )
+    should_run, _ = await logger.async_should_run_responses_agentic_loop(
+        response=SimpleNamespace(output=[function_call]),
+        model="some-model",
+        messages=[],
+        tools=[{"type": "function", "name": LITELLM_WEB_SEARCH_TOOL_NAME}],
+        stream=False,
+        custom_llm_provider=provider,
+        kwargs={},
+    )
+    return should_run
+
+
+async def _pre_request_hook_converts_web_search(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    messages: Final = [{"role": "user", "content": _WEB_SEARCH_QUESTION}]
+    result: Final = await logger.async_pre_request_hook(
+        model="some-model",
+        messages=messages,
+        kwargs={
+            "model": "some-model",
+            "messages": messages,
+            "tools": [_anthropic_web_search_tool()],
+            "litellm_params": {"custom_llm_provider": provider},
+        },
+    )
+    return result is not None
+
+
+async def _short_circuits_web_search_only_request(logger: WebSearchInterceptionLogger, provider: str) -> bool:
+    result: Final = await logger.try_short_circuit_search(
+        model=f"{provider}/some-model",
+        messages=[{"role": "user", "content": _WEB_SEARCH_QUESTION}],
+        tools=[_anthropic_web_search_tool()],
+        custom_llm_provider=provider,
+    )
+    return result is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "intercepts",
+    [
+        _runs_anthropic_messages_loop,
+        _runs_chat_completion_loop,
+        _runs_responses_loop,
+        _pre_request_hook_converts_web_search,
+        _short_circuits_web_search_only_request,
+    ],
+)
+@pytest.mark.parametrize(("enabled_providers", "intercepted"), [(["*"], True), (["bedrock"], False)])
+async def test_wildcard_reaches_every_interception_point(
+    intercepts: Callable[[WebSearchInterceptionLogger, str], Awaitable[bool]],
+    enabled_providers: list[str],
+    intercepted: bool,
+    perplexity_search: respx.Route,
+):
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=enabled_providers)
+
+    assert await intercepts(logger, "hosted_vllm") is intercepted
