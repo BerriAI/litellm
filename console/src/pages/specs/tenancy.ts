@@ -1,5 +1,5 @@
 import type { PageSpec } from '../kit/types';
-import { body, form, id, json, list, names, num, remove, report, row, setting, text, unavailable } from './helpers';
+import { body, form, id, json, list, names, note, num, remove, report, row, setting, text, unavailable } from './helpers';
 import { DAYS, spend } from './usage';
 
 const KEYS = '/admin/v1/keys';
@@ -241,7 +241,7 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
     project_keys: list(`${KEYS}?project_id={project_id}`, {
       columns: ['id', 'name', 'state', 'project_id'],
     }),
-    model_quota: unavailable('/admin/v1/projects/{id}/model-quota'),
+    model_quota: note('projects.model_quota_note'),
   },
   'tag-management': {
     crud: [

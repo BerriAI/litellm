@@ -151,17 +151,28 @@ impl<S: Send + Sync + 'static> FromRequestParts<PublicState<S>> for Admitted {
         parts: &mut Parts,
         state: &PublicState<S>,
     ) -> Result<Admitted, Response> {
-        let ctx = public_context(parts, &state.edge, parts.uri.path()).map_err(|early| *early)?;
-        if state.limiter.admit(ctx.client_ip, Instant::now()) {
-            Ok(Admitted)
-        } else {
-            let mut reply = error_reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-            reply.headers_mut().insert(
-                http::header::RETRY_AFTER,
-                http::HeaderValue::from(state.limiter.limit.window.as_secs().max(1)),
-            );
-            Err(reply)
-        }
+        admit_public(parts, &state.edge, &state.limiter).map(|()| Admitted)
+    }
+}
+
+/// Counts the request against the limiter of its resolved client address: `Ok` while the address
+/// is inside its window, the `429` reply (with `Retry-After`) when it is not. Every unauthenticated
+/// catalog route takes its admission here.
+pub(crate) fn admit_public(
+    parts: &Parts,
+    edge: &PublicEdge,
+    limiter: &IpLimiter,
+) -> Result<(), Response> {
+    let ctx = public_context(parts, edge, parts.uri.path()).map_err(|early| *early)?;
+    if limiter.admit(ctx.client_ip, Instant::now()) {
+        Ok(())
+    } else {
+        let mut reply = error_reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+        reply.headers_mut().insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from(limiter.limit.window.as_secs().max(1)),
+        );
+        Err(reply)
     }
 }
 

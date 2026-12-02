@@ -355,3 +355,26 @@ impl<F: Fn(Option<OrgId>, &str, &str) -> Option<ModelInfo> + Send + Sync> ModelI
         self(owner, provider, model)
     }
 }
+
+/// The latest health probe of a public model group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicGroupHealth {
+    pub status: String,
+    pub checked_at: jiff::Timestamp,
+}
+
+/// A global model group an administrator marked public: its name, the providers of its enabled
+/// deployments and the latest probe result of any of them. Nothing of a deployment's endpoint,
+/// credential, price or limits is part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicModelGroup {
+    pub name: String,
+    pub providers: Vec<String>,
+    pub health: Option<PublicGroupHealth>,
+}
+
+/// The public catalog's source: only live, global (no owner organization) groups with the public
+/// flag, ordered by name.
+pub trait PublicModelGroups: Send + Sync {
+    fn list(&self) -> impl Future<Output = Result<Vec<PublicModelGroup>, ModelRepoError>> + Send;
+}

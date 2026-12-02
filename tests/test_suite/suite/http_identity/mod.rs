@@ -38,6 +38,7 @@ mod admin_throttle;
 mod auth_v1;
 mod extract;
 mod onboarding;
+mod public_model_hub;
 mod scim;
 
 use std::net::SocketAddr;

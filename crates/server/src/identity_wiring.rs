@@ -108,6 +108,15 @@ use crate::config::BootstrapConfig;
 use crate::p8_wiring::MailDelivery;
 use crate::startup::{Exit, LICENSE_EVALUATION, PgAuthenticator, StartupError, Tasks, fail};
 
+/// The public model catalog: requests per window and per address, and how many addresses are
+/// tracked.
+const PUBLIC_CATALOG_RATE: litellm_api_http::mcp::public::PublicRateLimit =
+    litellm_api_http::mcp::public::PublicRateLimit {
+        requests: 60,
+        window: std::time::Duration::from_secs(60),
+    };
+const PUBLIC_CATALOG_RATE_ADDRESSES: usize = 10_000;
+
 pub(crate) type PgGate = Gate<PgLicenseRepo, UlidGen>;
 type Secrets = ProviderSecrets<PgCredentialRepo, Arc<KeyRing>, Arc<Resolver>>;
 type Webhooks = HttpWebhookClient<Secrets>;
@@ -672,6 +681,17 @@ pub(crate) async fn build(
         Arc::new(AuditAdmin::new(PgAuditReadRepo::new(parts.pools))),
         edge.clone(),
     );
+    let model_hub_routes = litellm_api_http::model_hub::router(
+        Arc::new(litellm_app::admin::model_hub::PublicModelHub::new(
+            litellm_infra_postgres::admin_models::PgPublicModelGroups::new(parts.pools),
+            PgSettingsRepo::new(parts.pools),
+        )),
+        Arc::new(litellm_api_http::mcp::public::IpLimiter::new(
+            PUBLIC_CATALOG_RATE,
+            PUBLIC_CATALOG_RATE_ADDRESSES,
+        )),
+        edge.clone(),
+    );
     let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
         sso,
@@ -713,7 +733,8 @@ pub(crate) async fn build(
         &public_edge,
         &gate,
     ))
-    .merge(ui_config_routes);
+    .merge(ui_config_routes)
+    .merge(model_hub_routes);
     Ok(Identity {
         api,
         gate,
