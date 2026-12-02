@@ -196,8 +196,12 @@ class ZscalerAIGuard(CustomGuardrail):
             metadata_value: Final[object] = request_data.get("metadata", {})
             metadata: Final = as_str_mapping(metadata_value) or {}
 
-            user_api_key_metadata: Final = metadata.get("user_api_key_metadata", {}) or {}
-            team_metadata: Final = metadata.get("team_metadata", {}) or {}
+            user_api_key_metadata: Final = as_str_mapping(metadata.get("user_api_key_metadata")) or {}
+            team_metadata: Final = (
+                as_str_mapping(metadata.get("team_metadata"))
+                or as_str_mapping(metadata.get("user_api_key_team_metadata"))
+                or {}
+            )
 
             # Precedence for policy_id:
             # 1. metadata.zguard_policy_id # request level
