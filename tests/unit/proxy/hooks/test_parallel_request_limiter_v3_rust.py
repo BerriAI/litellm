@@ -7428,19 +7428,6 @@ async def test_model_rpm_limit_keyed_by_the_alias_name_still_limits_alias_reques
     await _rpm_request(handler, cache, auth, "target")
 
 
-async def _admitted_before_429(
-    handler: _PROXY_MaxParallelRequestsHandler, cache: DualCache, auth: UserAPIKeyAuth, model: str, attempts: int
-) -> int:
-    if attempts == 0:
-        return 0
-    try:
-        await _rpm_request(handler, cache, auth, model)
-    except HTTPException as exc:
-        assert exc.status_code == 429, exc.detail
-        return 0
-    return 1 + await _admitted_before_429(handler, cache, auth, model, attempts - 1)
-
-
 def _deployment_id_handler(cache: DualCache) -> _PROXY_MaxParallelRequestsHandler:
     router: Final = Router(
         model_list=[
@@ -7505,9 +7492,11 @@ async def test_deployment_id_requests_get_the_lower_of_the_id_and_model_group_rp
         api_key=hash_token("sk-deployment-id-lower"), metadata={"model_rpm_limit": model_rpm_limit}
     )
 
-    admitted: Final = await _admitted_before_429(handler, cache, auth, "deployment-id", attempts=allowed + 1)
+    await asyncio.gather(*(_rpm_request(handler, cache, auth, "deployment-id") for _ in range(allowed)))
+    with pytest.raises(HTTPException) as exc:
+        await _rpm_request(handler, cache, auth, "deployment-id")
 
-    assert admitted == allowed
+    assert exc.value.status_code == 429
 
 
 # --- a team's PTU share on a shared Azure provisioned deployment ---------------------------
