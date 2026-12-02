@@ -1302,7 +1302,9 @@ async def test_bedrock_converse_lets_modify_params_continue_an_empty_trailing_us
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
-    "content", ["", "   ", [{"type": "text", "text": ""}]], ids=["empty-string", "whitespace-string", "empty-text-block"]
+    "content",
+    ["", "   ", [{"type": "text", "text": ""}]],
+    ids=["empty-string", "whitespace-string", "empty-text-block"],
 )
 async def test_bedrock_converse_fills_a_blank_trailing_user_turn_under_a_guardrail(
     use_async: bool, content: object
@@ -2959,13 +2961,18 @@ def test_vertex_tool_result_video_settings_are_a_bad_request_since_vertex_ignore
 
 @pytest.mark.parametrize(
     "settings",
-    [pytest.param({"detail": "auto"}, id="detail-auto"), pytest.param({"video_metadata": {"label": "x"}}, id="no-op-metadata")],
+    [
+        pytest.param({"detail": "auto"}, id="detail-auto"),
+        pytest.param({"video_metadata": {"label": "x"}}, id="no-op-metadata"),
+    ],
 )
 def test_vertex_tool_result_video_settings_that_change_nothing_are_sent_without_error(
     settings: dict[str, object],
 ) -> None:
     delivered: Final = convert_to_gemini_tool_call_result(
-        _tool_result_with({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", **settings}}),
+        _tool_result_with(
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", **settings}}
+        ),
         None,
         custom_llm_provider="vertex_ai",
         model="gemini-3.8-flash",
@@ -3003,7 +3010,9 @@ def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(
         {
             "role": "tool",
             "name": "find_clip",
-            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}}],
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}}
+            ],
         },
         None,
         custom_llm_provider="gemini",
@@ -3559,7 +3568,10 @@ def test_bedrock_tools_pt_resolves_a_root_ref_for_claude_and_keeps_its_defs() ->
 def test_bedrock_tools_pt_follows_a_chain_of_root_refs_for_claude() -> None:
     defs: Final = {"Alias": {"$ref": "#/$defs/Address"}, "Address": _ADDRESS_SCHEMA}
     tools: Final = [
-        {"type": "function", "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias", "$defs": defs}}}
+        {
+            "type": "function",
+            "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias", "$defs": defs}},
+        }
     ]
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
@@ -3572,7 +3584,10 @@ def test_bedrock_tools_pt_keeps_the_arguments_of_a_root_ref_chain_past_the_hop_l
     aliases: Final = {f"Alias{i}": {"$ref": f"#/$defs/Alias{i + 1}"} for i in range(hops)}
     defs: Final = {**aliases, f"Alias{hops}": _ADDRESS_SCHEMA}
     tools: Final = [
-        {"type": "function", "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias0", "$defs": defs}}}
+        {
+            "type": "function",
+            "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias0", "$defs": defs}},
+        }
     ]
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
@@ -3916,7 +3931,11 @@ def test_bedrock_tools_pt_sends_no_defs_to_models_that_need_inlining() -> None:
 
 def test_bedrock_tools_pt_inlines_legacy_refs_under_a_root_defs_ref_for_claude() -> None:
     defs: Final = {
-        "Home": {"type": "object", "properties": {"address": {"$ref": "#/definitions/Address"}}, "required": ["address"]}
+        "Home": {
+            "type": "object",
+            "properties": {"address": {"$ref": "#/definitions/Address"}},
+            "required": ["address"],
+        }
     }
     parameters: Final = {"$ref": "#/$defs/Home", "$defs": defs, "definitions": {"Address": _ADDRESS_SCHEMA}}
     tools: Final = [{"type": "function", "function": {"name": "save_home", "parameters": parameters}}]
@@ -3949,11 +3968,19 @@ def test_bedrock_tools_pt_inlines_only_legacy_refs_for_claude() -> None:
 def test_bedrock_tools_pt_keeps_claude_defs_refs_beside_an_empty_definitions_block() -> None:
     depth: Final = 17
     branches: Final = {
-        f"L{i}": {"type": "object", "properties": {"left": {"$ref": f"#/$defs/L{i + 1}"}, "right": {"$ref": f"#/$defs/L{i + 1}"}}}
+        f"L{i}": {
+            "type": "object",
+            "properties": {"left": {"$ref": f"#/$defs/L{i + 1}"}, "right": {"$ref": f"#/$defs/L{i + 1}"}},
+        }
         for i in range(depth)
     }
     defs: Final = {**branches, f"L{depth}": {"type": "string"}}
-    parameters: Final = {"type": "object", "properties": {"root": {"$ref": "#/$defs/L0"}}, "$defs": defs, "definitions": {}}
+    parameters: Final = {
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/L0"}},
+        "$defs": defs,
+        "definitions": {},
+    }
     tools: Final = [{"type": "function", "function": {"name": "tree", "parameters": parameters}}]
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
@@ -11084,6 +11111,11 @@ _UNSIGNED_TOOL_HISTORY: Final = (
 )
 
 
+_ROUTED_TO_GEMINI_3_SUCCESSOR: Final = types.MappingProxyType(
+    {"deprecation_date": "2000-01-01", "successor_model": "gemini/gemini-3.8-flash", "routes_to_successor": True}
+)
+
+
 def _function_call_signatures(model: str, custom_llm_provider: str) -> list[object]:
     contents: Final = gemini_convert_messages_with_history(
         messages=cast(list[AllMessageValues], deepcopy(list(_UNSIGNED_TOOL_HISTORY))),
@@ -11099,11 +11131,7 @@ def test_ai_studio_sends_the_placeholder_signature_once_a_gemini_3_successor_ser
 ) -> None:
     """Google AI Studio serves a retired name with its successor_model from the deprecation_date, and Gemini 3
     rejects an unsigned function call with a 400"""
-    monkeypatch.setitem(
-        litellm.model_cost,
-        "gemini/gemini-2.5-zeta",
-        {"deprecation_date": "2000-01-01", "successor_model": "gemini/gemini-3.8-flash"},
-    )
+    monkeypatch.setitem(litellm.model_cost, "gemini/gemini-2.5-zeta", dict(_ROUTED_TO_GEMINI_3_SUCCESSOR))
 
     assert _function_call_signatures("gemini-2.5-zeta", "gemini") == [get_dummy_thought_signature()]
 
@@ -11111,16 +11139,32 @@ def test_ai_studio_sends_the_placeholder_signature_once_a_gemini_3_successor_ser
 @pytest.mark.parametrize(
     ("custom_llm_provider", "row_key", "row"),
     [
-        ("gemini", "gemini/gemini-2.5-zeta", {"deprecation_date": "2999-01-01", "successor_model": "gemini/gemini-3.8-flash"}),
-        ("gemini", "gemini/gemini-2.5-zeta", {"deprecation_date": "2000-01-01", "successor_model": "gemini/gemini-2.5-pro"}),
-        ("gemini", "gemini/gemini-2.5-zeta", {"deprecation_date": "2000-01-01"}),
-        ("vertex_ai", "gemini/gemini-2.5-zeta", {"deprecation_date": "2000-01-01", "successor_model": "gemini/gemini-3.8-flash"}),
-        ("vertex_ai", "gemini-2.5-zeta", {"deprecation_date": "2000-01-01", "successor_model": "gemini-3.8-flash"}),
+        ("gemini", "gemini/gemini-2.5-zeta", {**_ROUTED_TO_GEMINI_3_SUCCESSOR, "deprecation_date": "2999-01-01"}),
+        (
+            "gemini",
+            "gemini/gemini-2.5-zeta",
+            {**_ROUTED_TO_GEMINI_3_SUCCESSOR, "successor_model": "gemini/gemini-2.5-pro"},
+        ),
+        ("gemini", "gemini/gemini-2.5-zeta", {"deprecation_date": "2000-01-01", "routes_to_successor": True}),
+        (
+            "gemini",
+            "gemini/gemini-2.5-zeta",
+            {"deprecation_date": "2000-01-01", "successor_model": "gemini/gemini-3.8-flash"},
+        ),
+        ("vertex_ai", "gemini/gemini-2.5-zeta", dict(_ROUTED_TO_GEMINI_3_SUCCESSOR)),
+        ("vertex_ai", "gemini-2.5-zeta", {**_ROUTED_TO_GEMINI_3_SUCCESSOR, "successor_model": "gemini-3.8-flash"}),
     ],
-    ids=["before-deprecation", "pre-gemini-3-successor", "no-successor", "vertex-reads-no-ai-studio-row", "vertex-row"],
+    ids=[
+        "before-deprecation",
+        "pre-gemini-3-successor",
+        "no-successor",
+        "shut-down-not-routed",
+        "vertex-reads-no-ai-studio-row",
+        "vertex-row",
+    ],
 )
 def test_unsigned_function_call_stays_unsigned_until_ai_studio_serves_a_gemini_3_successor(
-    custom_llm_provider: str, row_key: str, row: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    custom_llm_provider: str, row_key: str, row: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, row_key, row)
 
