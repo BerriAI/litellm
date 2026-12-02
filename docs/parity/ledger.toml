@@ -1766,3 +1766,1690 @@ tests = [
 ]
 kind = "local"
 fresh = "hours72"
+
+[[evidence]]
+id = "a1-01"
+rows = [
+  "A1:a2a",
+]
+tests = [
+  "infra_providers::a2a::a2a_message_conversion_keeps_text_and_files_and_reports_loss",
+  "infra_providers::a2a::a_stream_cut_before_the_task_ends_fails_and_an_agent_error_ends_it",
+  "infra_providers::a2a::a_stream_uses_message_stream_and_ends_with_the_estimated_usage",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-02"
+rows = [
+  "A1:abliteration",
+  "A1:aiand",
+  "A1:aihubmix",
+  "A1:anyscale",
+  "A1:apertis",
+  "A1:apiserpent",
+  "A1:brave",
+  "A1:cerebras",
+  "A1:charity_engine",
+  "A1:chutes",
+  "A1:clf_ai_gateway",
+  "A1:cognition",
+  "A1:coralbricks",
+  "A1:cortecs",
+  "A1:crusoe",
+  "A1:darkbloom",
+  "A1:datarobot",
+  "A1:empiriolabs",
+  "A1:empower",
+  "A1:exa_ai",
+  "A1:fastcrw",
+  "A1:featherless_ai",
+  "A1:firecrawl",
+  "A1:galadriel",
+  "A1:gmi",
+  "A1:gradient_ai",
+  "A1:helicone",
+  "A1:inferenceapis",
+  "A1:kyma",
+  "A1:lambda_ai",
+  "A1:libertai",
+  "A1:linkup",
+  "A1:llamagate",
+  "A1:maritalk",
+  "A1:morph",
+  "A1:nano-gpt",
+  "A1:neosantara",
+  "A1:nimble",
+  "A1:openinfer",
+  "A1:parasail",
+  "A1:pinstripes",
+  "A1:poe",
+  "A1:prism",
+  "A1:qwen_ai_platform",
+  "A1:qwencloud",
+  "A1:refuseless",
+  "A1:reka",
+  "A1:scx-ai",
+  "A1:searchapi",
+  "A1:searxng",
+  "A1:serper",
+  "A1:streamlake",
+  "A1:synthetic",
+  "A1:tavily",
+  "A1:tensormesh",
+  "A1:text-completion-inception",
+  "A1:tinyfish",
+  "A1:venice",
+  "A1:xiaomi_mimo",
+  "A1:you_com",
+  "A1:zerogpu",
+]
+tests = [
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-03"
+rows = [
+  "A1:ai21",
+  "A1:ai21_chat",
+]
+tests = [
+  "infra_providers::p5_c1::ai21_chat_is_an_alias_not_a_second_spec",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-04"
+rows = [
+  "A1:aiml",
+  "A1:cometapi",
+  "A1:nvidia_nim",
+]
+tests = [
+  "infra_providers::p5_c1::aiml_cometapi_and_nvidia_nim_take_tools_and_refuse_a_field_outside_the_chat_set",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-05"
+rows = [
+  "A1:aiohttp_openai",
+  "A1:azure_text",
+  "A1:openai",
+  "A1:text-completion-openai",
+]
+tests = [
+  "app::bridge::recorded_b6_b10::b6_service_tier_reaches_the_responses_body_under_its_openai_name",
+  "infra_cloud_auth::p5_token_providers::openai_exchange_posts_the_token_exchange_grant_as_json_to_the_fixed_endpoint",
+  "infra_providers::azure_ai::a_chat_response_normalizes_the_openai_usage",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-06"
+rows = [
+  "A1:amazon_nova",
+]
+tests = [
+  "infra_providers::p5_c1::amazon_nova_answers_with_the_upstream_model_and_settles_from_the_token_counts",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-07"
+rows = [
+  "A1:anthropic",
+]
+tests = [
+  "infra_cloud_auth::p5_token_providers::anthropic_exchange_posts_the_jwt_bearer_grant_as_json_to_the_fixed_endpoint",
+  "infra_providers::anthropic::a_clients_betas_pass_only_when_the_deployment_forwards_the_header_and_the_policy_allows",
+  "infra_providers::anthropic::a_deployment_sends_its_own_anthropic_version",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-08"
+rows = [
+  "A1:azure",
+]
+tests = [
+  "infra_cloud_auth::azure::azure_client_secret_token_fetch",
+  "infra_cloud_auth::azure::client_secret_validates_its_inputs",
+  "infra_cloud_auth::azure::sdk_error_urls_are_redacted",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-09"
+rows = [
+  "A1:azure_ai",
+]
+tests = [
+  "infra_providers::azure_ai::a_chat_response_normalizes_the_openai_usage",
+  "infra_providers::azure_ai::a_messages_response_normalizes_the_anthropic_usage",
+  "infra_providers::azure_ai::a_messages_stream_ends_with_the_usage_of_its_events",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-10"
+rows = [
+  "A1:azure_speech",
+]
+tests = [
+  "infra_providers::p5_c1::azure_speech_fails_closed_on_an_empty_answer",
+  "infra_providers::p5_c1::azure_speech_posts_escaped_ssml_with_the_output_format_header",
+  "infra_providers::p5_c1::azure_speech_resolves_voice_format_and_rate",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-11"
+rows = [
+  "A1:baseten",
+  "A1:huggingface",
+]
+tests = [
+  "infra_providers::p5_c1::baseten_and_huggingface_default_to_their_shared_base_and_take_an_administrator_base",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-12"
+rows = [
+  "A1:bedrock",
+]
+tests = [
+  "infra_providers::bedrock::bearer_key_is_sent_unsigned",
+  "infra_providers::bedrock::capabilities_follow_the_model_family",
+  "infra_providers::bedrock::converse_claude_thinking_top_k_and_signature_round_trip",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-13"
+rows = [
+  "A1:bedrock_mantle",
+]
+tests = [
+  "infra_providers::p5_c1::bedrock_mantle_sends_a_bearer_key_only_and_an_unreadable_usage_settles_at_the_bound",
+  "infra_providers::p5_c1::bedrock_mantle_serves_chat_only_and_needs_the_deployment_to_name_its_region_host",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-14"
+rows = [
+  "A1:bespoke",
+  "A1:laya",
+]
+tests = [
+  "infra_providers::decisions_b::laya_bespoke_eu_jev_passthrough_and_adapter_share_one_credential_source",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-15"
+rows = [
+  "A1:bigmodel",
+]
+tests = [
+  "infra_providers::p5_c1::bigmodel_classifies_its_business_codes_and_zai_does_not",
+  "infra_providers::p5_c1::bigmodel_sends_thinking_as_the_client_wrote_it_whatever_the_catalog_says",
+  "infra_providers::p5_c1::zai_and_bigmodel_keep_cache_control_take_auto_only_and_forward_thinking",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-16"
+rows = [
+  "A1:black_forest_labs",
+]
+tests = [
+  "infra_providers::p5_c1::black_forest_labs_fails_closed_on_every_status_but_ready",
+  "infra_providers::p5_c1::black_forest_labs_more_images_than_asked_fail_closed",
+  "infra_providers::p5_c1::black_forest_labs_submits_below_the_model_and_polls_with_the_key_until_ready",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-17"
+rows = [
+  "A1:bytez",
+]
+tests = [
+  "infra_providers::p5_c1::bytez_settles_on_an_estimate_whatever_usage_the_reply_carries",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-18"
+rows = [
+  "A1:clarifai",
+  "A1:edenai",
+]
+tests = [
+  "infra_providers::p5_c1::clarifai_and_edenai_ask_for_streamed_usage_so_a_stream_settles_on_reported_tokens",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-19"
+rows = [
+  "A1:cloudflare",
+]
+tests = [
+  "infra_providers::decisions_b::cloudflare_extraction_builds_the_declared_request_and_maps_the_fields_by_kind",
+  "infra_providers::decisions_b::cloudflare_runs_the_model_below_the_account_and_unwraps_the_result_envelope",
+  "infra_providers::decisions_b::cloudflare_takes_up_to_four_images_and_nothing_else_of_the_media",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-20"
+rows = [
+  "A1:codestral",
+]
+tests = [
+  "infra_providers::p5_c1::codestral_sends_the_seed_under_the_name_the_mistral_family_reads",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-21"
+rows = [
+  "A1:cohere",
+  "A1:cohere_chat",
+]
+tests = [
+  "infra_providers::azure_ai::cohere_embed_deployments_take_the_documented_batch_and_other_models_none",
+  "infra_providers::cohere::a_chat_response_maps_text_citations_and_billed_units",
+  "infra_providers::cohere::a_chat_stream_maps_events_to_chunks_and_ends_with_billed_usage",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-22"
+rows = [
+  "A1:compactifai",
+]
+tests = [
+  "infra_providers::p5_c1::compactifai_sends_a_response_format_as_it_is_and_keeps_a_lone_tool_call_a_tool_call",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-23"
+rows = [
+  "A1:custom_openai",
+]
+tests = [
+  "infra_providers::p5_c1::openai_like_is_served_under_custom_openai_too_and_pins_no_base_url",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-24"
+rows = [
+  "A1:dashscope",
+]
+tests = [
+  "infra_providers::p5_c1::the_dashscope_brands_forward_typed_thinking_switches_and_keep_cache_control",
+  "infra_providers::p5_c1::the_dashscope_brands_share_one_chat_surface_and_differ_in_their_default_host",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-25"
+rows = [
+  "A1:databricks",
+]
+tests = [
+  "infra_cloud_auth::p5_token_providers::a_databricks_token_serves_only_the_workspace_it_is_minted_for",
+  "infra_cloud_auth::p5_token_providers::databricks_request_uses_the_workspace_host_with_basic_client_auth",
+  "infra_providers::p5_c1::databricks_settles_a_stream_whose_every_chunk_carries_usage_on_the_last_one",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-26"
+rows = [
+  "A1:dataforseo",
+]
+tests = [
+  "infra_providers::p5_s2c::dataforseo_fails_closed_on_every_body_status_but_the_success_code",
+  "infra_providers::p5_s2c::dataforseo_sends_one_task_with_defaults_and_keeps_the_organic_items_only",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-27"
+rows = [
+  "A1:deepgram",
+]
+tests = [
+  "infra_providers::p5_c1::deepgram_sends_the_audio_as_the_body_with_model_and_language_in_the_query",
+  "infra_providers::p5_c1::deepgram_takes_exactly_one_audio_file_named_file",
+  "infra_providers::p5_c1::deepgram_takes_the_detected_language_and_omits_the_language_query_when_none_is_asked",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-28"
+rows = [
+  "A1:deepinfra",
+]
+tests = [
+  "infra_providers::p5_c1::deepinfra_sends_a_zero_temperature_to_mistral_7b_v01_as_a_small_positive_one",
+  "infra_providers::p5_c1::deepinfra_sends_the_content_of_a_tool_message_as_a_string",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-29"
+rows = [
+  "A1:deepseek",
+]
+tests = [
+  "infra_providers::compat::deepseek_messages_cap_is_unboundable_while_chat_is_bounded",
+  "infra_providers::compat::deepseek_messages_use_anthropic_auth_and_untyped_custom_tools",
+  "infra_providers::compat::deepseek_quirk_drops_non_function_tools",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-30"
+rows = [
+  "A1:docker_model_runner",
+]
+tests = [
+  "infra_providers::p5_c1::docker_model_runner_sends_no_credential_flattens_text_and_keeps_an_image",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-31"
+rows = [
+  "A1:elevenlabs",
+]
+tests = [
+  "infra_providers::p5_c1::elevenlabs_speech_fails_closed_on_an_empty_answer",
+  "infra_providers::p5_c1::elevenlabs_speech_posts_the_text_below_the_voice_with_the_output_format",
+  "infra_providers::p5_c1::elevenlabs_speech_resolves_the_voice_and_the_output_format",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-32"
+rows = [
+  "A1:eu_jev",
+]
+tests = [
+  "infra_providers::decisions_b::eu_jev_and_nace_send_the_systemone_wire_with_a_bearer_credential",
+  "infra_providers::decisions_b::laya_bespoke_eu_jev_passthrough_and_adapter_share_one_credential_source",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-33"
+rows = [
+  "A1:fal_ai",
+]
+tests = [
+  "infra_providers::p5_c1::fal_ai_maps_the_size_per_model_family",
+  "infra_providers::p5_c1::fal_ai_more_images_than_asked_fail_closed",
+  "infra_providers::p5_c1::fal_ai_queues_the_job_polls_its_status_and_reads_the_result_with_the_key",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-34"
+rows = [
+  "A1:fireworks_ai",
+]
+tests = [
+  "infra_providers::p5_s1::fireworks_ai_rerank_reads_results_from_data_and_usage_from_prompt_tokens",
+  "infra_providers::p5_s1::fireworks_ai_responses_forces_store_false",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-35"
+rows = [
+  "A1:friendliai",
+]
+tests = [
+  "infra_providers::p5_c1::friendliai_removes_the_fields_a_returned_message_carries_and_keeps_the_rest",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-36"
+rows = [
+  "A1:gemini",
+]
+tests = [
+  "infra_providers::google::embeddings_bodies_for_gemini_and_vertex",
+  "infra_providers::google::gemini_chat_sends_the_api_key_header_to_the_models_path",
+  "infra_providers::google::the_gemini_bound_is_the_window_in_and_the_cap_times_n_out",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-37"
+rows = [
+  "A1:gigachat",
+]
+tests = [
+  "infra_cloud_auth::p5_token_providers::a_gigachat_identity_is_shared_per_endpoint_client_secret_scope_and_trust_roots",
+  "infra_cloud_auth::p5_token_providers::gigachat_request_uses_basic_client_auth_a_fresh_rquid_and_only_the_scope",
+  "infra_cloud_auth::p5_token_providers::gigachat_token_is_kept_until_the_millisecond_expiry_the_answer_names",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-38"
+rows = [
+  "A1:github",
+]
+tests = [
+  "infra_cloud_auth::p5_device_flow::copilot_rejects_a_dead_github_token_and_reports_other_failures",
+  "infra_cloud_auth::p5_device_flow::the_copilot_flow_exchanges_the_stored_github_token_and_never_rotates_it",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-39"
+rows = [
+  "A1:groq",
+]
+tests = [
+  "infra_providers::compat::groq_quirk_fake_stream",
+  "infra_providers::compat::groq_quirk_response_format_tool",
+  "infra_providers::compat_response::groq_fake_stream_restores_the_schema_answer_as_content",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-40"
+rows = [
+  "A1:heroku",
+  "A1:modelscope",
+]
+tests = [
+  "infra_providers::p5_c1::heroku_and_modelscope_flatten_a_list_of_text_parts_and_keep_a_list_with_an_image",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-41"
+rows = [
+  "A1:hosted_vllm",
+  "A1:vllm",
+]
+tests = [
+  "infra_providers::p5_c1::hosted_vllm_folds_an_assistant_content_list_and_drops_thinking_blocks",
+  "infra_providers::p5_c1::hosted_vllm_rerank_posts_the_query_and_documents_under_its_version_prefix",
+  "infra_providers::p5_c1::hosted_vllm_turns_a_custom_tool_into_a_function_tool_and_drops_strict",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-42"
+rows = [
+  "A1:hostinger_router",
+]
+tests = [
+  "infra_providers::p5_c1::hostinger_router_model_rules_select_the_endpoints_by_glob_and_the_last_match_wins",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-43"
+rows = [
+  "A1:hyperbolic",
+]
+tests = [
+  "infra_providers::p5_c1::hyperbolic_accepts_tool_choice_auto_only",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-44"
+rows = [
+  "A1:inception",
+]
+tests = [
+  "infra_providers::p5_c1::text_completion_inception_posts_to_the_fim_path_of_the_inception_spec",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-45"
+rows = [
+  "A1:infinity",
+]
+tests = [
+  "infra_providers::p5_c1::infinity_posts_embeddings_with_dimensions_renamed_and_the_modality_passed",
+  "infra_providers::p5_s1::infinity_rerank_sends_top_n_reads_the_string_documents_and_bills_the_total_tokens",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-46"
+rows = [
+  "A1:jina_ai",
+]
+tests = [
+  "infra_providers::p5_c1::jina_ai_posts_rerank_and_reads_its_results",
+  "infra_providers::p5_c1::jina_ai_serves_embeddings_and_rerank_only",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-47"
+rows = [
+  "A1:lemonade",
+]
+tests = [
+  "infra_providers::p5_c1::lemonade_forwards_its_own_parameters_and_sends_one_cap_name",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-48"
+rows = [
+  "A1:litellm_proxy",
+]
+tests = [
+  "infra_providers::p5_c1::litellm_proxy_posts_chat_and_completions_under_the_deployment_base",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-49"
+rows = [
+  "A1:llamafile",
+]
+tests = [
+  "infra_providers::p5_c1::only_the_builtin_llamafile_spec_may_reach_a_private_network",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-50"
+rows = [
+  "A1:lm_studio",
+]
+tests = [
+  "infra_providers::p5_c1::lm_studio_and_xinference_run_without_a_key_and_the_other_c6_specs_refuse_the_call",
+  "infra_providers::p5_c1::lm_studio_declares_chat_and_embeddings_and_no_decision_service",
+  "infra_providers::p5_c1::lm_studio_takes_a_json_schema_response_format_and_refuses_json_object",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-51"
+rows = [
+  "A1:meta",
+]
+tests = [
+  "infra_providers::p5_c1::meta_is_served_by_the_llama_api_spec_as_an_alias",
+  "infra_providers::p5_c1::meta_llama_accepts_a_response_format_of_type_json_schema_only",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-52"
+rows = [
+  "A1:meta_llama",
+]
+tests = [
+  "infra_providers::p5_c1::meta_llama_accepts_a_response_format_of_type_json_schema_only",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-53"
+rows = [
+  "A1:minimax",
+]
+tests = [
+  "infra_providers::p5_c1::minimax_takes_only_the_values_its_page_lists_and_strips_cache_control",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-54"
+rows = [
+  "A1:mistral",
+]
+tests = [
+  "infra_providers::compat::mistral_quirk_empty_content",
+  "infra_providers::compat::mistral_quirk_names",
+  "infra_providers::compat::mistral_quirk_reasoning_prompt",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-55"
+rows = [
+  "A1:moonshot",
+]
+tests = [
+  "infra_providers::p5_c1::moonshot_caps_the_temperature_at_one_and_raises_a_low_one_for_several_choices",
+  "infra_providers::p5_c1::moonshot_drops_temperature_and_fills_reasoning_content_for_a_reasoning_model_only",
+  "infra_providers::p5_c1::moonshot_sends_a_required_tool_choice_as_a_user_message_except_for_kimi_k3_1_pro",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-56"
+rows = [
+  "A1:nace",
+]
+tests = [
+  "infra_providers::decisions_b::eu_jev_and_nace_send_the_systemone_wire_with_a_bearer_credential",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-57"
+rows = [
+  "A1:nadir",
+]
+tests = [
+  "infra_providers::p5_c1::nadir_settles_from_the_token_counts_whatever_cost_its_metadata_quotes",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-58"
+rows = [
+  "A1:nanogpt",
+]
+tests = [
+  "infra_providers::p5_c1::nano_gpt_and_nanogpt_share_one_spec_with_an_alias",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-59"
+rows = [
+  "A1:nebius",
+]
+tests = [
+  "infra_providers::p5_c1::nebius_embeddings_have_their_own_path_and_forward_dimensions",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-60"
+rows = [
+  "A1:nlp_cloud",
+]
+tests = [
+  "infra_providers::p5_e1::nlp_cloud_posts_the_rendered_prompt_under_the_model_with_a_token_credential",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-61"
+rows = [
+  "A1:novita",
+]
+tests = [
+  "infra_providers::p5_c1::novita_sends_its_attribution_header_on_chat_and_embeddings_and_no_other_spec_does",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-62"
+rows = [
+  "A1:nscale",
+]
+tests = [
+  "infra_providers::p5_c1::nscale_image_generation_posts_to_its_path_and_bills_the_images_it_returns",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-63"
+rows = [
+  "A1:oci",
+]
+tests = [
+  "infra_cloud_auth::p5_oci::oci_signature_changes_when_any_signed_header_changes",
+  "infra_cloud_auth::p5_oci::oci_signature_headers_cover_the_documented_set_for_get_and_post",
+  "infra_cloud_auth::p5_oci::oci_signature_is_deterministic_for_a_fixed_date_and_key",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-64"
+rows = [
+  "A1:ollama",
+  "A1:ollama_chat",
+]
+tests = [
+  "infra_providers::ollama::a_call_that_sends_more_than_the_bound_covers_is_unboundable",
+  "infra_providers::ollama::a_connection_reset_mid_stream_is_a_connection_failure_after_the_send",
+  "infra_providers::ollama::a_decisions_bound_is_the_context_window_in_and_the_option_bound_out",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-65"
+rows = [
+  "A1:oobabooga",
+]
+tests = [
+  "infra_providers::p5_c1::oobabooga_pins_no_address_and_a_deployment_without_one_is_refused",
+  "infra_providers::p5_c1::oobabooga_sends_a_bearer_key_when_it_has_one_and_runs_without",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-66"
+rows = [
+  "A1:openai_like",
+]
+tests = [
+  "infra_providers::p5_c1::openai_like_sends_the_key_only_to_the_url_its_deployment_supplies",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-67"
+rows = [
+  "A1:openrouter",
+]
+tests = [
+  "infra_providers::p5_c1::openrouter_stream_usage_comes_from_a_final_chunk_that_still_has_a_choice",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-68"
+rows = [
+  "A1:ovhcloud",
+]
+tests = [
+  "infra_providers::p5_c1::ovhcloud_and_hosted_vllm_transcribe_at_their_declared_path_metered_in_seconds",
+  "infra_providers::p5_c1::ovhcloud_reads_a_streamed_reasoning_field_as_reasoning_content",
+  "infra_providers::p5_c1::ovhcloud_reads_the_reasoning_field_of_a_complete_response_too",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-69"
+rows = [
+  "A1:parallel_ai",
+]
+tests = [
+  "infra_providers::p5_s2c::parallel_ai_sends_one_query_as_a_list_of_one_and_pins_the_cheap_mode",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-70"
+rows = [
+  "A1:perplexity",
+]
+tests = [
+  "infra_providers::p5_c1::perplexity_serves_the_agent_api_only_and_fails_a_200_answer_whose_status_is_failed",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-71"
+rows = [
+  "A1:petals",
+]
+tests = [
+  "infra_providers::p5_e1::petals_classifies_an_http_error_status",
+  "infra_providers::p5_e1::petals_needs_an_output_cap_from_the_request_or_the_deployment",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-72"
+rows = [
+  "A1:predibase",
+]
+tests = [
+  "infra_providers::p5_e1::predibase_encodes_the_tenant_and_model_as_single_path_segments_and_reads_failures",
+  "infra_providers::p5_e1::predibase_posts_inputs_and_bounded_parameters_under_the_tenants_deployment",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-73"
+rows = [
+  "A1:publicai",
+]
+tests = [
+  "infra_providers::p5_c1::publicai_flattens_a_text_list_and_refuses_a_part_that_is_not_text",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-74"
+rows = [
+  "A1:ragflow",
+]
+tests = [
+  "infra_providers::p5_c1::ragflow_posts_under_the_chat_id_base_with_a_bearer_key_and_takes_only_stream",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-75"
+rows = [
+  "A1:recraft",
+]
+tests = [
+  "infra_providers::p5_s1::recraft_image_generation_posts_under_the_v1_route_and_counts_the_images",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-76"
+rows = [
+  "A1:replicate",
+]
+tests = [
+  "infra_providers::p5_e1::replicate_creates_a_prediction_with_the_prompt_and_reads_a_finished_answer",
+  "infra_providers::p5_e1::replicate_polls_an_unfinished_prediction_at_its_get_url_until_it_settles",
+  "infra_providers::p5_e1::replicate_prediction_poll_is_bounded_by_the_request_budget",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-77"
+rows = [
+  "A1:runwayml",
+]
+tests = [
+  "infra_providers::p5_c1::runwayml_defaults_the_ratio_and_takes_object_outputs",
+  "infra_providers::p5_c1::runwayml_fails_closed_on_every_task_answer_but_a_good_success",
+  "infra_providers::p5_c1::runwayml_more_images_than_asked_fail_closed",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-78"
+rows = [
+  "A1:sagemaker",
+]
+tests = [
+  "infra_providers::p5_e1::an_organizations_sagemaker_endpoint_must_be_an_official_runtime_host_in_its_region",
+  "infra_providers::p5_e1::sagemaker_only_sends_under_an_aws_identity_and_a_resolvable_region",
+  "infra_providers::p5_e1::sagemaker_signs_and_posts_the_rendered_prompt_to_the_endpoints_invocations",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-79"
+rows = [
+  "A1:sail",
+]
+tests = [
+  "infra_providers::p5_c1::sail_refuses_what_its_reference_says_it_rejects_and_the_service_tier_it_cannot_price",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-80"
+rows = [
+  "A1:sambanova",
+]
+tests = [
+  "infra_providers::p5_c1::sambanova_offers_tools_by_what_the_catalog_says_and_by_its_profile_for_an_unlisted_model",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-81"
+rows = [
+  "A1:sap",
+]
+tests = [
+  "infra_providers::p5_e1::sap_posts_the_messages_to_the_orchestration_deployment_and_settles_on_its_counts",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-82"
+rows = [
+  "A1:sarvam",
+]
+tests = [
+  "infra_providers::p5_c1::sarvam_takes_one_completion_and_authenticates_with_its_own_header",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-83"
+rows = [
+  "A1:scaleway",
+]
+tests = [
+  "infra_providers::p5_c1::scaleway_transcription_is_a_multipart_upload_metered_in_seconds",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-84"
+rows = [
+  "A1:snowflake",
+]
+tests = [
+  "infra_providers::p5_c1::snowflake_asks_for_streamed_usage_and_only_takes_the_response_format_its_page_shows",
+  "infra_providers::p5_c1::snowflake_serves_chat_only_and_needs_the_deployment_to_name_its_account",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-85"
+rows = [
+  "A1:stability",
+]
+tests = [
+  "infra_providers::p5_c1::stability_generate_accepts_a_webp_answer_at_the_size_limit",
+  "infra_providers::p5_c1::stability_generate_accepts_the_largest_seed_and_the_longest_negative_prompt",
+  "infra_providers::p5_c1::stability_generate_fails_closed_unless_the_answer_is_a_successful_bounded_image",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-86"
+rows = [
+  "A1:tencent",
+]
+tests = [
+  "infra_providers::p5_c1::tencent_keeps_an_integer_budget_and_drops_any_other_when_it_turns_enabled_into_adaptive",
+  "infra_providers::p5_c1::tencent_sends_adaptive_for_enabled_only_when_the_catalog_marks_the_model_adaptive",
+  "infra_providers::p5_c1::tencent_turns_reasoning_effort_into_the_thinking_switch_and_drops_the_level",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-87"
+rows = [
+  "A1:together_ai",
+]
+tests = [
+  "infra_providers::p5_s1::together_ai_rerank_bills_the_declared_unit",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-88"
+rows = [
+  "A1:topaz",
+]
+tests = [
+  "infra_providers::p5_c1::topaz_variation_accepts_the_largest_side_and_both_vendor_formats",
+  "infra_providers::p5_c1::topaz_variation_answers_exactly_the_size_limit",
+  "infra_providers::p5_c1::topaz_variation_posts_a_form_and_answers_the_image_as_b64_json",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-89"
+rows = [
+  "A1:triton",
+]
+tests = [
+  "infra_providers::p5_e1::triton_misconfigured_parameters_fail_as_a_server_error_before_anything_is_sent",
+  "infra_providers::p5_e1::triton_reads_an_error_in_a_200_body_and_an_http_error_as_failures",
+  "infra_providers::p5_e1::triton_sends_the_prompt_and_the_deployments_parameters_and_nothing_it_maps_itself",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-90"
+rows = [
+  "A1:typesafe",
+]
+tests = [
+  "infra_providers::decisions_b::typesafe_sends_png_and_jpeg_images_as_assets_named_in_the_state",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-91"
+rows = [
+  "A1:v0",
+]
+tests = [
+  "infra_providers::p5_c1::v0_accepts_no_output_cap_and_a_hard_budget_refuses_it",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-92"
+rows = [
+  "A1:veniceai",
+]
+tests = [
+  "infra_providers::p5_c1::veniceai_is_an_alias_not_a_second_spec",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-93"
+rows = [
+  "A1:vercel_ai_gateway",
+]
+tests = [
+  "infra_providers::p5_c1::vercel_ai_gateway_posts_embeddings_and_lists_models_under_its_base",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-94"
+rows = [
+  "A1:vertex_ai",
+]
+tests = [
+  "app::bridge::b7_b10::b8_google_search_needs_a_builtin_tool_target",
+  "infra_cloud_auth::gcp::credentials_file_token_uri_must_be_a_google_https_endpoint",
+  "infra_cloud_auth::gcp::token_uri_must_be_a_google_https_endpoint",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-95"
+rows = [
+  "A1:volcengine",
+]
+tests = [
+  "infra_providers::p5_c1::volcengine_forwards_the_thinking_object_and_one_output_cap_name",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-96"
+rows = [
+  "A1:voyage",
+]
+tests = [
+  "infra_providers::p5_s1::voyage_rerank_sends_top_n_as_top_k_and_bills_the_total_tokens",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-97"
+rows = [
+  "A1:wandb",
+]
+tests = [
+  "infra_providers::p5_c1::wandb_offers_reasoning_effort_to_a_reasoning_model_only",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-98"
+rows = [
+  "A1:watsonx",
+]
+tests = [
+  "infra_providers::p5_e1::watsonx_falls_back_to_the_space_and_honours_the_api_version",
+  "infra_providers::p5_e1::watsonx_posts_the_messages_under_the_project_and_settles_on_its_counts",
+  "infra_providers::p5_e1::watsonx_text_maps_stop_reasons_and_fails_closed_on_the_rest",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-99"
+rows = [
+  "A1:watsonx_text",
+]
+tests = [
+  "infra_providers::p5_e1::watsonx_text_maps_stop_reasons_and_fails_closed_on_the_rest",
+  "infra_providers::p5_e1::watsonx_text_posts_the_rendered_prompt_with_its_parameter_names",
+  "infra_providers::p5_e1::watsonx_text_serves_text_completion_and_a_deployment_model",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-100"
+rows = [
+  "A1:xai",
+]
+tests = [
+  "infra_providers::compat::xai_quirk_tools_and_names",
+  "infra_providers::compat_response::xai_chat_reasoning_tokens_are_folded_into_completion_tokens",
+  "infra_providers::compat_response::xai_empty_finish_reason_beside_tool_calls_becomes_tool_calls",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-101"
+rows = [
+  "A1:xinference",
+]
+tests = [
+  "infra_providers::p5_c1::lm_studio_and_xinference_run_without_a_key_and_the_other_c6_specs_refuse_the_call",
+  "infra_providers::p5_c1::xinference_forwards_what_its_pages_show_and_refuses_the_rest",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
+
+[[evidence]]
+id = "a1-102"
+rows = [
+  "A1:zai",
+]
+tests = [
+  "infra_providers::p5_c1::bigmodel_classifies_its_business_codes_and_zai_does_not",
+  "infra_providers::p5_c1::zai_and_bigmodel_keep_cache_control_take_auto_only_and_forward_thinking",
+  "infra_providers::p5_c1::zai_sends_a_json_schema_as_json_object_with_the_schema_in_a_closing_user_message",
+  "infra_providers::compat::spec_matrix_parameterized",
+  "infra_providers::compat::builtin_specs_validate",
+  "infra_providers::p5_c1::every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key",
+  "infra_providers::p5_assembly::the_family_crates_register_every_native_provider_and_every_compat_spec",
+]
+kind = "replay"
+fresh = "hours72"
+note = "BLOCKED-LIVE: provider credentials are not provided, see docs/superpowers/live-acceptance-register.md section 1 (G16, Ollama G15); replay evidence only"
