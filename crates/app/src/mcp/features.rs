@@ -2155,3 +2155,18 @@ where
         })
     }
 }
+
+impl SamplingChat for Arc<dyn SamplingChat> {
+    fn chat<'a>(
+        &'a self,
+        call: SamplingChatCall<'a>,
+    ) -> BoxFuture<'a, Result<Value, SamplingError>> {
+        (**self).chat(call)
+    }
+}
+
+impl std::fmt::Debug for PeerRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PeerRegistry(..)")
+    }
+}

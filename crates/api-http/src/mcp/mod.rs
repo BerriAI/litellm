@@ -9,6 +9,7 @@
 
 pub mod handler;
 pub mod legacy;
+pub mod peer;
 pub mod policy;
 pub mod public;
 pub mod rest;
@@ -71,6 +72,9 @@ pub struct McpHttpConfig {
     /// The cross-instance relay of legacy SSE; without one a message that lands on another
     /// instance is 404.
     pub relay: Option<Arc<dyn litellm_app::mcp::session::LegacyRelay>>,
+    /// The clients of the sessions with a call in flight, which the upstream servers of those
+    /// calls may ask for sampling, elicitation and roots; without one such requests find no client.
+    pub peers: Option<Arc<litellm_app::mcp::features::PeerRegistry>>,
 }
 
 fn service_config(config: &McpHttpConfig, legacy_session_mode: bool) -> StreamableHttpServerConfig {
@@ -115,7 +119,8 @@ where
     let handler = {
         let flows = flows.clone();
         let protocol = config.protocol.clone();
-        move || Ok(GatewayHandler::new(flows.clone(), protocol.clone()))
+        let peers = config.peers.clone();
+        move || Ok(GatewayHandler::new(flows.clone(), protocol.clone()).with_peers(peers.clone()))
     };
     let mut stateful_config = service_config(&config, true);
     stateful_config.session_store = config.session_store.clone();

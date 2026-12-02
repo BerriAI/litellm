@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use litellm_app::mcp::call::{CallSource, McpCallError, RequestMeta, ToolCallRequest, ToolResume};
 use litellm_app::mcp::catalog::CatalogError;
+use litellm_app::mcp::features::{PeerLease, PeerRegistry};
 use litellm_app::mcp::session::{McpFlowError, McpFlows, ToolReply};
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::authz::KeyScope;
@@ -22,19 +23,33 @@ use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Map, Value, json};
 
 use super::Authenticated;
+use super::peer::RmcpPeer;
 use super::policy::{Capability, ProtocolPolicy};
 
 /// The request header that asks for the redacted diagnostics of a tool call.
 const DEBUG_HEADER: &str = "x-litellm-mcp-debug";
+const SESSION_HEADER: &str = "mcp-session-id";
 
 pub struct GatewayHandler<F> {
     flows: Arc<F>,
     protocol: ProtocolPolicy,
+    peers: Option<Arc<PeerRegistry>>,
 }
 
 impl<F> GatewayHandler<F> {
     pub fn new(flows: Arc<F>, protocol: ProtocolPolicy) -> GatewayHandler<F> {
-        GatewayHandler { flows, protocol }
+        GatewayHandler {
+            flows,
+            protocol,
+            peers: None,
+        }
+    }
+
+    /// Lets the upstream servers of a call reach the client of its session (sampling, elicitation
+    /// and roots relay, log lines).
+    pub fn with_peers(mut self, peers: Option<Arc<PeerRegistry>>) -> GatewayHandler<F> {
+        self.peers = peers;
+        self
     }
 }
 
@@ -156,6 +171,24 @@ fn page_result(
 }
 
 impl<F: McpFlows> GatewayHandler<F> {
+    /// Registers the client of this request's session for as long as the call runs, so that a
+    /// server working for the call can reach it. Only the session the ownership layer admitted
+    /// for this caller is ever used: the id is read from the request that was authenticated.
+    fn lease_peer(
+        &self,
+        caller: &Authenticated,
+        context: &RequestContext<RoleServer>,
+    ) -> Option<PeerLease> {
+        let peers = self.peers.as_ref()?;
+        let session = caller
+            .principal
+            .headers
+            .get(SESSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())?;
+        Some(peers.register(session, Arc::new(RmcpPeer::new(context.peer.clone()))))
+    }
+
     fn require(&self, capability: Capability) -> Result<(), ErrorData> {
         if self.protocol.enabled(capability) {
             Ok(())
@@ -225,6 +258,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         let caller = caller(&context)?;
         let resume = resume_of(&request)?;
         let meta = call_meta(&request, &context, &caller);
+        let _lease = self.lease_peer(&caller, &context);
         let call = ToolCallRequest {
             name: request.name.into_owned(),
             arguments: request.arguments.unwrap_or_default(),

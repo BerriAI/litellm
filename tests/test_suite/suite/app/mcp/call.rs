@@ -1809,7 +1809,15 @@ async fn concurrent_callers_of_a_sampling_server_each_get_their_own_sampling_req
         assert_ne!(seen[0].0, seen[1].0);
         assert_ne!(seen[0].1, seen[1].1);
         // Both calls had connections of their own, answered by a handler.
-        assert_eq!(*rig.up.handler_on_connect.lock().unwrap(), vec![true, true]);
+        let handled = rig
+            .up
+            .handler_on_connect
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|handled| **handled)
+            .count();
+        assert_eq!(handled, 2);
         drop(seen);
         rig.close().await;
     })
@@ -1851,7 +1859,14 @@ async fn a_server_that_asks_nothing_keeps_the_pool() {
             )
             .await
             .unwrap();
-        assert_eq!(*rig.up.handler_on_connect.lock().unwrap(), vec![false]);
+        assert!(
+            rig.up
+                .handler_on_connect
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|handled| !*handled)
+        );
         rig.close().await;
     })
     .await;

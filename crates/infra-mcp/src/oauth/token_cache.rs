@@ -8,6 +8,7 @@ use litellm_ports::clock::Clock;
 use litellm_ports::mcp::{LockHolder, TokenLock};
 use litellm_ports::secrets::{OrgRowSealer, UserSealed};
 use litellm_ports::sessions::{FlowKind, FlowStore};
+use litellm_ports::telemetry::{McpMetrics, NoopMcpMetrics};
 use litellm_util::secret::SecretValue;
 use moka::Expiry;
 use moka::future::Cache;
@@ -144,6 +145,7 @@ pub(super) struct SharedTokens<F, S, L> {
     cfg: TokenConfig,
     wait: Duration,
     local: Cache<[u8; 32], Cached>,
+    metrics: Arc<dyn McpMetrics>,
 }
 
 impl<F: FlowStore, S: OrgRowSealer, L: TokenLock> SharedTokens<F, S, L> {
@@ -167,7 +169,13 @@ impl<F: FlowStore, S: OrgRowSealer, L: TokenLock> SharedTokens<F, S, L> {
             cfg,
             wait,
             local,
+            metrics: Arc::new(NoopMcpMetrics),
         }
+    }
+
+    pub(super) fn with_metrics(mut self, metrics: Arc<dyn McpMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     pub(super) fn config(&self) -> &TokenConfig {
@@ -255,7 +263,14 @@ impl<F: FlowStore, S: OrgRowSealer, L: TokenLock> SharedTokens<F, S, L> {
         if let Some(hit) = self.read_org(slot).await? {
             return Ok(hit);
         }
-        let cached = fetch().await?;
+        let cached = match fetch().await {
+            Ok(cached) => cached,
+            Err(error) => {
+                self.metrics.oauth_refresh("failed");
+                return Err(error);
+            }
+        };
+        self.metrics.oauth_refresh("ok");
         self.write_org(slot, &cached).await?;
         Ok(cached)
     }

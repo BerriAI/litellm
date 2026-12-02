@@ -901,6 +901,11 @@ async fn start(
                         snapshot.clone(),
                     ),
                     auth_headers: identity.auth_headers(),
+                    metrics: Arc::clone(&metrics) as Arc<dyn litellm_ports::telemetry::McpMetrics>,
+                    chat: Arc::new(litellm_app::subcall::SubCallRunner::new(Arc::clone(
+                        &inference.services,
+                    ))),
+                    models: Arc::clone(&inference.edge.models),
                 },
                 life.tasks(),
             )
