@@ -362,3 +362,26 @@ fn the_adapter_is_the_reducto_provider_and_serves_ocr_only() {
     assert!(ports.families.ocr.is_some());
     assert!(ports.chat.is_none() && ports.embeddings.is_none());
 }
+
+#[test]
+fn an_https_deployment_never_fetches_an_http_address_the_vendor_names() {
+    use litellm_infra_providers_native::rest::vendor_url_allowed;
+    let url = |text: &str| url::Url::parse(text).unwrap();
+    let https = url("https://api.reducto.example");
+    let http = url("http://127.0.0.1:8080");
+    for (address, base, allowed) in [
+        ("https://storage.example/put/1", &https, true),
+        ("http://storage.example/put/1", &https, false),
+        ("http://storage.example/put/1", &http, true),
+        ("https://storage.example/put/1", &http, true),
+        ("ftp://storage.example/put/1", &http, false),
+        ("https://user:pw@storage.example/put/1", &https, false),
+        ("https://user@storage.example/put/1", &https, false),
+    ] {
+        assert_eq!(
+            vendor_url_allowed(&url(address), base,),
+            allowed,
+            "{address} on {base}"
+        );
+    }
+}

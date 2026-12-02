@@ -181,8 +181,9 @@ use crate::ops_wiring::{self, OpsParts};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::p9_wiring;
-use crate::providers::{self, AppendedSpecs, NativeDeps, ProductionCredentials};
+use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
+use litellm_infra_providers_compat::appended::AppendedSpecs;
 
 const BOOTSTRAP_CONFIG: &str = "bootstrap_config";
 const SECRETS_KEK: &str = "secrets_kek";
@@ -1796,7 +1797,11 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
     let spec_set = SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS)
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?;
-    let appended = AppendedSpecs::load(&loaded.config.providers.spec_dirs, &spec_set);
+    let appended = AppendedSpecs::load(
+        &loaded.config.providers.spec_dirs,
+        &spec_set,
+        builtin_names(),
+    );
     let aliases = providers::alias_table(&spec_set, &appended).map_err(fail(
         BOOTSTRAP_CONFIG,
         Exit::Other,
@@ -2460,7 +2465,11 @@ fn spec_reload_loop(boot: &Bootstrap, attestations: PgSpecAttestationRepo, tasks
         return;
     }
     let Tasks { stop, set } = tasks;
-    set.spawn(Arc::clone(&boot.appended).reload_loop(attestations, stop.clone()));
+    set.spawn(providers::reload_appended_specs(
+        Arc::clone(&boot.appended),
+        attestations,
+        stop.clone(),
+    ));
 }
 
 /// The upstream model info refresh (a local loop of every instance that serves requests, D35).

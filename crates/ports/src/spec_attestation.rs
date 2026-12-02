@@ -128,3 +128,16 @@ pub trait AttestationStates: Send + Sync {
         Output = Result<std::collections::BTreeMap<(String, [u8; 32]), bool>, AttestationError>,
     > + Send;
 }
+
+/// A served spec that carries an attestation: its id and content hash.
+pub type AttestedSpec = (String, [u8; 32]);
+
+/// What the appended specs being served answer, read at each run of the spec review.
+pub trait ServedSpecs: Send + Sync {
+    /// The attested spec served under `name`, an id or an alias.
+    fn attested(&self, name: &str) -> Option<AttestedSpec>;
+
+    /// Whether `provider` still has its spec: false only for a name that an appended spec served
+    /// when the adapters were built and that no loaded spec carries now.
+    fn serves(&self, provider: &str) -> bool;
+}

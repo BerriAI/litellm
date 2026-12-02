@@ -13,25 +13,13 @@ use litellm_ports::billing::BillingRepo;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::spec_attestation::{AttestationError, SpecAttestationRepo, SpecDependents};
+pub use litellm_ports::spec_attestation::{AttestedSpec, ServedSpecs};
 
 use crate::config::SnapshotHandle;
 use crate::jobs::{Job, RunFailure, Schedule};
 
 const SPEC_REVIEW: JobName = JobName("provider_spec_review");
 const SPEC_REVIEW_PERIOD: Duration = Duration::from_secs(60);
-
-/// A served spec that carries an attestation: its id and content hash.
-pub type AttestedSpec = (String, [u8; 32]);
-
-/// What the appended specs being served answer, read at each run.
-pub trait ServedSpecs: Send + Sync {
-    /// The attested spec served under `name`, an id or an alias.
-    fn attested(&self, name: &str) -> Option<AttestedSpec>;
-
-    /// Whether `provider` still has its spec: false only for a name that an appended spec served
-    /// when the adapters were built and that no loaded spec carries now.
-    fn serves(&self, provider: &str) -> bool;
-}
 
 /// Flags the attestation of every attested spec that a paused deployment runs on; returns the
 /// spec ids newly flagged. `attested` resolves a deployment's provider name (an id or an alias)

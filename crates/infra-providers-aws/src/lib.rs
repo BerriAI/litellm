@@ -27,6 +27,7 @@ mod polly;
 mod rerank;
 mod responses;
 mod s3;
+mod sagemaker_chat;
 pub mod sigv4;
 mod textract;
 mod transport;
@@ -62,6 +63,10 @@ pub use crate::decider::{
 pub use crate::polly::{PROVIDER_ID as POLLY_ID, PollyAdapter};
 pub use crate::s3::PARAM_S3_BUCKET;
 pub use crate::s3::object_url as s3_object_url;
+pub use crate::sagemaker_chat::{
+    CHAT_ID as SAGEMAKER_CHAT_ID, NOVA_ID as SAGEMAKER_NOVA_ID, PARAM_HF_MODEL_NAME,
+    PARAM_INFERENCE_COMPONENT, SagemakerChatAdapter,
+};
 pub use crate::textract::{MODEL as TEXTRACT_MODEL, PROVIDER_ID as TEXTRACT_ID, TextractAdapter};
 pub use crate::transport::{MAX_RESPONSE_BYTES, PARAM_REGION, SERVICE, agent_runtime_url};
 
@@ -389,6 +394,8 @@ pub fn all(deps: BedrockDeps) -> Result<Vec<ProviderPorts>, BuildError> {
         BedrockAdapter::new(deps.clone())?.ports(),
         PollyAdapter::new(deps.clone())?.ports(),
         DeciderAdapter::new(deps.clone())?.ports(),
-        TextractAdapter::new(deps)?.ports(),
+        TextractAdapter::new(deps.clone())?.ports(),
+        SagemakerChatAdapter::chat(deps.clone())?.ports(),
+        SagemakerChatAdapter::nova(deps)?.ports(),
     ])
 }
