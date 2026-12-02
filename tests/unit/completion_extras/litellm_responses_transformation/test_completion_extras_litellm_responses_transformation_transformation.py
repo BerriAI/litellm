@@ -34,7 +34,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponsesAPIResponse
-from litellm.types.utils import ModelResponse, StandardLoggingPayload, TextCompletionResponse
+from litellm.types.utils import ModelResponse, ModelResponseStream, StandardLoggingPayload, TextCompletionResponse
 
 if TYPE_CHECKING:
     from openai.types.responses import ResponseOutputItem
@@ -3678,6 +3678,130 @@ def test_apply_patch_tool_call_converted_to_chat_completion_tool_call():
     assert args["type"] == "create_file"
     assert args["path"] == "hello.py"
     assert "print('hello world')" in args["diff"]
+
+
+_CREATE_FILE: Final = {"type": "create_file", "diff": "+hello world\n", "path": "hello.txt"}
+_DELETE_FILE: Final = {"type": "delete_file", "path": "obsolete.txt"}
+
+
+def _apply_patch_item(output_index: int, operation: dict[str, str]) -> dict[str, object]:
+    return {
+        "type": "apply_patch_call",
+        "id": f"apc_{output_index}",
+        "call_id": f"call_{output_index}",
+        "status": "completed",
+        "operation": operation,
+    }
+
+
+def _apply_patch_events(output_index: int, operation: dict[str, str]) -> list[dict[str, object]]:
+    item: Final = _apply_patch_item(output_index, operation)
+    diff: Final = operation.get("diff")
+    diff_events: Final[list[dict[str, object]]] = (
+        []
+        if diff is None
+        else [
+            {"type": "response.apply_patch_call_operation_diff.delta", "output_index": output_index, "delta": diff},
+            {"type": "response.apply_patch_call_operation_diff.done", "output_index": output_index, "diff": diff},
+        ]
+    )
+    pending_operation: Final = operation if diff is None else {**operation, "diff": ""}
+    return [
+        _item_event(
+            "response.output_item.added",
+            output_index,
+            {**item, "status": "in_progress", "operation": pending_operation},
+        ),
+        *diff_events,
+        _item_event("response.output_item.done", output_index, item),
+    ]
+
+
+def _streamed_chunks(
+    output_events: list[dict[str, object]], output: list[dict[str, object]]
+) -> list[ModelResponseStream]:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    completed: Final = {
+        "type": "response.completed",
+        "response": {
+            "id": "resp_apply_patch",
+            "status": "completed",
+            "output": output,
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    }
+    created: Final = {"type": "response.created", "response": {"id": "resp_apply_patch", "status": "in_progress"}}
+    return [iterator.chunk_parser(event) for event in [created, *output_events, completed]]
+
+
+def _tool_call_fields(response: ModelResponse) -> list[tuple[object, object, object]]:
+    return [
+        (call.id, call.function.name, call.function.arguments) for call in response.choices[0].message.tool_calls or []
+    ]
+
+
+@pytest.mark.parametrize("operation", [_CREATE_FILE, _DELETE_FILE], ids=["create_file_with_diff_events", "delete_file"])
+def test_streamed_apply_patch_call_matches_the_non_streamed_tool_call(operation: dict[str, str]) -> None:
+    output: Final = [_apply_patch_item(0, operation)]
+    non_streamed: Final = _call_transform_response(
+        LiteLLMResponsesTransformationHandler(),
+        _make_incomplete_responses_api_response(None, output, status="completed"),
+    )
+
+    chunks: Final = _streamed_chunks(_apply_patch_events(0, operation), output)
+
+    streamed_calls: Final = list(
+        itertools.chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in chunks)
+    )
+    assert [(call.id, call.function.name, call.function.arguments) for call in streamed_calls] == _tool_call_fields(
+        non_streamed
+    )
+    assert chunks[-1].choices[0].finish_reason == non_streamed.choices[0].finish_reason == "tool_calls"
+    built: Final = litellm.stream_chunk_builder(chunks, messages=[{"role": "user", "content": "edit the file"}])
+    assert isinstance(built, ModelResponse)
+    assert _tool_call_fields(built) == _tool_call_fields(non_streamed)
+    assert built.choices[0].finish_reason == "tool_calls"
+
+
+def test_streamed_function_call_and_apply_patch_call_keep_distinct_indexes() -> None:
+    output: Final = [_tool_item(0, _ADD_5_7), _apply_patch_item(1, _CREATE_FILE)]
+    non_streamed: Final = _call_transform_response(
+        LiteLLMResponsesTransformationHandler(),
+        _make_incomplete_responses_api_response(None, output, status="completed"),
+    )
+
+    chunks: Final = _streamed_chunks(
+        [
+            _tool_added(0),
+            _tool_arguments_delta(0, _ADD_5_7),
+            _tool_item_done(0, _ADD_5_7),
+            *_apply_patch_events(1, _CREATE_FILE),
+        ],
+        output,
+    )
+
+    streamed_calls: Final = list(
+        itertools.chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in chunks)
+    )
+    assert sorted({call.index for call in streamed_calls}) == [0, 1]
+    built: Final = litellm.stream_chunk_builder(chunks, messages=[{"role": "user", "content": "add and edit"}])
+    assert isinstance(built, ModelResponse)
+    assert _tool_call_fields(built) == _tool_call_fields(non_streamed)
+    assert built.choices[0].finish_reason == non_streamed.choices[0].finish_reason == "tool_calls"
+
+
+def test_streamed_apply_patch_call_that_fails_validation_is_not_reported_as_a_tool_call() -> None:
+    operation: Final = {"type": "create_file"}
+    output: Final = [_apply_patch_item(0, operation)]
+
+    chunks: Final = _streamed_chunks(_apply_patch_events(0, operation), output)
+
+    assert not any(chunk.choices[0].delta.tool_calls for chunk in chunks)
+    assert chunks[-1].choices[0].finish_reason == "stop"
 
 
 def test_multi_tool_call_stream_no_premature_finish():

@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypedDict, TypeVar, Union, cast
 
 from openai.types.responses.custom_tool_param import CustomToolParam
+from openai.types.responses.response_apply_patch_tool_call import ResponseApplyPatchToolCall
 from openai.types.responses.response_input_param import (
     FunctionCallOutput,
     ResponseCustomToolCallOutputParam,
@@ -706,6 +707,31 @@ def _tool_arguments_stream_chunk(arguments: str, tool_call_index: int) -> "Model
                 finish_reason=None,
             )
         ]
+    )
+
+
+def _apply_patch_call(raw_item: object) -> ResponseApplyPatchToolCall | None:
+    if _json_field(raw_item, "type") != "apply_patch_call":
+        return None
+    try:
+        return ResponseApplyPatchToolCall.model_validate(raw_item)
+    except ValidationError:
+        return None
+
+
+def _apply_patch_stream_chunk(
+    apply_patch_call: ResponseApplyPatchToolCall, tool_call_index: int
+) -> "ModelResponseStream":
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    tool_call: Final = LiteLLMCompletionResponsesConfig.convert_apply_patch_tool_call_to_chat_completion_tool_call(
+        tool_call_item=apply_patch_call, index=tool_call_index
+    )
+    return ModelResponseStream(
+        choices=[StreamingChoices(index=0, delta=Delta(tool_calls=[tool_call]), finish_reason=None)]
     )
 
 
@@ -2658,6 +2684,17 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                         )
                     ]
                 )
+            elif (
+                tool_call_index_map is not None
+                and (apply_patch_call := _apply_patch_call(_json_field(stream_event, "item"))) is not None
+            ):
+                return _apply_patch_stream_chunk(
+                    apply_patch_call,
+                    OpenAiResponsesToChatCompletionStreamIterator._sequential_tool_call_index(
+                        tool_call_index_map,
+                        _stream_output_index(require_attributes(stream_event, _StreamEvent, "get")) or 0,
+                    ),
+                )
             elif output_item.get("type") == "message":
                 # Message completion should NOT emit finish_reason
                 # This is the fix for issue #17246 - don't end stream prematurely
@@ -2722,6 +2759,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 item.get("type") in ("function_call", "custom_tool_call")
                 for item in output_items
                 if isinstance(item, dict)
+            ) or any(
+                _apply_patch_call(item) is not None
+                for item in _json_list(_json_field(_json_field(stream_event, "response"), "output")) or ()
             )
 
             finish_reason: Final = (
