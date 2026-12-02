@@ -1398,3 +1398,29 @@ async def test_model_added_alert_shows_served_prices_for_an_unpriced_bedrock_arn
     message: Final = slack_alerting.log_queue[0]["payload"]["text"]
     assert f"Base Model: `{profile}`" in message
     assert "input_cost_per_token: 0.03000000" in message
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_reports_failure_when_the_smtp_server_refuses(monkeypatch):
+    def refuse_connection(*args, **kwargs):
+        raise ConnectionRefusedError("smtp server is down")
+
+    monkeypatch.setenv("SMTP_HOST", "smtp.invalid")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "proxy@example.com")
+    monkeypatch.setattr("smtplib.SMTP", refuse_connection)
+    monkeypatch.setattr("smtplib.SMTP_SSL", refuse_connection)
+
+    delivered = await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        )
+    )
+
+    assert delivered is False
