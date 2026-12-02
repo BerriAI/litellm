@@ -35,6 +35,7 @@ pub mod spans;
 pub mod sql_checks;
 pub mod stubs;
 pub mod tenant;
+pub mod ui_plugin_fakes;
 pub mod webhook_peer;
 
 use std::path::{Component, Path, PathBuf};

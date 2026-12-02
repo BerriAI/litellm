@@ -520,9 +520,7 @@
         "/api/plugins",
         "/api/plugins/auth-token"
       ],
-      "depends": [
-        "P9"
-      ]
+      "depends": []
     },
     {
       "id": "models-and-endpoints",

@@ -17,8 +17,8 @@ use litellm_domain::authz::{Action, AdminResource, Role, Subject};
 use litellm_domain::credential::CredentialPayload;
 use litellm_domain::ids::{CredentialId, EventId, UiPluginId};
 use litellm_domain::platform::ui_plugin::{
-    CLAIM_TTL_SECONDS, IdentityClaim, MAX_PROXY_BODY_BYTES, check_plugin_url, proxy_target,
-    rewrite_response_headers, strip_request_headers, valid_name,
+    IdentityClaim, check_plugin_url, proxy_target, rewrite_response_headers, strip_request_headers,
+    valid_name,
 };
 use litellm_domain::secret_ref::SecretField;
 use litellm_ports::clock::{Clock, IdGen};
@@ -107,6 +107,10 @@ pub struct UiPluginSettings {
     pub console_origin: Option<Url>,
     pub target_check: TargetCheck,
     pub custom_key_headers: Vec<String>,
+    /// How long an identity claim is good, in seconds.
+    pub claim_lifetime_seconds: i64,
+    /// The most a proxied request or answer body may carry.
+    pub max_body_bytes: usize,
 }
 
 pub struct UiPlugins<R, K, U, S, C, G> {
@@ -382,7 +386,7 @@ where
     }
 
     /// The identity claim of the caller for one plugin: sealed under the plugin token subkey and
-    /// bound to the plugin's name, good for [`CLAIM_TTL_SECONDS`].
+    /// bound to the plugin's name, good for the configured claim lifetime.
     pub async fn auth_token(&self, actor: &Actor, plugin: &str) -> Result<String, PluginError> {
         let row = self.enabled(plugin).await?;
         let claim = IdentityClaim {
@@ -391,7 +395,7 @@ where
                 .map(|user| user.to_string())
                 .unwrap_or_default(),
             user_role: role_name(&actor.subject).to_owned(),
-            exp: self.clock.now().as_second() + CLAIM_TTL_SECONDS,
+            exp: self.clock.now().as_second() + self.settings.claim_lifetime_seconds,
         };
         let plain = serde_json::to_vec(&claim).map_err(|_| PluginError::Unavailable)?;
         let sealed = self
@@ -436,11 +440,61 @@ where
             .ok_or(PluginError::InvalidToken)?;
         let claim: IdentityClaim =
             serde_json::from_slice(&opened).map_err(|_| PluginError::InvalidToken)?;
-        if claim.holds_for(&row.draft.name, self.clock.now().as_second()) {
+        if claim.holds_for(
+            &row.draft.name,
+            self.clock.now().as_second(),
+            self.settings.claim_lifetime_seconds,
+        ) {
             Ok(claim)
         } else {
             Err(PluginError::InvalidToken)
         }
+    }
+
+    /// Whether a proxied write carries the caller's own identity claim for this plugin, still
+    /// good: the alternative to the CSRF header for a request the plugin's script sends with the
+    /// session cookie. The claim names the user, so another user's claim and a claim for another
+    /// plugin are both refused; the role check comes first, as in [`UiPlugins::proxy`].
+    pub async fn authorize_write(
+        &self,
+        actor: &Actor,
+        plugin: &str,
+        token: &str,
+    ) -> Result<(), PluginError> {
+        if !allowed(actor, Action::Write(AdminResource::UiPlugins), None) {
+            return Err(PluginError::Forbidden);
+        }
+        let user = acting_user(actor)
+            .ok_or(PluginError::Forbidden)?
+            .to_string();
+        if token.is_empty() || token.len() > MAX_TOKEN_CHARS {
+            return Err(PluginError::InvalidToken);
+        }
+        let sealed = URL_SAFE_NO_PAD
+            .decode(token)
+            .map_err(|_| PluginError::InvalidToken)?;
+        let opened = self
+            .sealer
+            .open(&claim_aad(plugin), &sealed)
+            .map_err(|_| PluginError::Unavailable)?
+            .ok_or(PluginError::InvalidToken)?;
+        let claim: IdentityClaim =
+            serde_json::from_slice(&opened).map_err(|_| PluginError::InvalidToken)?;
+        let good = claim.holds_for(
+            plugin,
+            self.clock.now().as_second(),
+            self.settings.claim_lifetime_seconds,
+        );
+        if good && claim.user_id == user {
+            Ok(())
+        } else {
+            Err(PluginError::InvalidToken)
+        }
+    }
+
+    /// The most a proxied request or answer body may carry.
+    pub fn max_body_bytes(&self) -> usize {
+        self.settings.max_body_bytes
     }
 
     /// One request carried to the plugin. The platform administrator check comes first, before the
@@ -454,7 +508,7 @@ where
         if !allowed(actor, Action::Write(AdminResource::UiPlugins), None) {
             return Err(PluginError::Forbidden);
         }
-        if request.body.len() > MAX_PROXY_BODY_BYTES {
+        if request.body.len() > self.settings.max_body_bytes {
             return Err(PluginError::BadRequest);
         }
         let row = self.enabled(&request.plugin).await?;
@@ -576,6 +630,15 @@ pub trait UiPluginFlows: Send + Sync + 'static {
         token: &str,
     ) -> impl std::future::Future<Output = Result<IdentityClaim, PluginError>> + Send;
 
+    fn authorize_write(
+        &self,
+        actor: &Actor,
+        plugin: &str,
+        token: &str,
+    ) -> impl std::future::Future<Output = Result<(), PluginError>> + Send;
+
+    fn max_body_bytes(&self) -> usize;
+
     fn proxy(
         &self,
         actor: &Actor,
@@ -647,6 +710,19 @@ where
         token: &str,
     ) -> Result<IdentityClaim, PluginError> {
         UiPlugins::verify_token(self, plugin, presented_key, token).await
+    }
+
+    async fn authorize_write(
+        &self,
+        actor: &Actor,
+        plugin: &str,
+        token: &str,
+    ) -> Result<(), PluginError> {
+        UiPlugins::authorize_write(self, actor, plugin, token).await
+    }
+
+    fn max_body_bytes(&self) -> usize {
+        UiPlugins::max_body_bytes(self)
     }
 
     async fn proxy(&self, actor: &Actor, request: ProxyRequest) -> Result<ProxyReply, PluginError> {

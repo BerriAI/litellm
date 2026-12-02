@@ -15,20 +15,19 @@ use litellm_app::platform::ui_plugins::{
 };
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{CredentialId, OrgId, UiPluginId, UserId};
-use litellm_domain::platform::ui_plugin::CLAIM_TTL_SECONDS;
 use litellm_ports::clock::Clock;
-use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use litellm_ports::ui_plugins::{
-    PluginKeyError, PluginKeys, PluginUpstream, UiPluginRepo, UiPluginRow, UiPluginStoreError,
-    UpstreamCall, UpstreamFault, UpstreamReply,
+    UiPluginRepo, UiPluginRow, UiPluginStoreError, UpstreamFault, UpstreamReply,
 };
+use litellm_test_suite::ui_plugin_fakes::{MemKeys, Ring, ScriptedUpstream};
 use litellm_util::secret::SecretValue;
 use ulid::Ulid;
 use url::Url;
-use zeroize::Zeroizing;
 
 const START: i64 = 1_800_000_000;
+const LIFETIME: i64 = 30;
+const BODY_CAP: usize = 1024;
 
 #[derive(Clone, Default)]
 struct MemRepo {
@@ -153,66 +152,6 @@ impl UiPluginRepo for MemRepo {
     }
 }
 
-#[derive(Clone, Default)]
-struct MemKeys(Arc<Mutex<HashMap<CredentialId, String>>>);
-
-impl PluginKeys for MemKeys {
-    async fn open(&self, credential: CredentialId) -> Result<SecretValue, PluginKeyError> {
-        self.0
-            .lock()
-            .unwrap()
-            .get(&credential)
-            .map(|key| SecretValue::new(key.clone()))
-            .ok_or(PluginKeyError::Unusable)
-    }
-}
-
-/// What the egress was asked to send, with the key shown only for the assertion.
-#[derive(Debug, Clone, PartialEq)]
-struct Sent {
-    method: String,
-    url: String,
-    headers: Vec<(String, String)>,
-    bearer: Option<String>,
-    body: Bytes,
-}
-
-#[derive(Clone, Default)]
-struct ScriptedUpstream {
-    next: Arc<Mutex<Option<Result<UpstreamReply, UpstreamFault>>>>,
-    sent: Arc<Mutex<Vec<Sent>>>,
-}
-
-impl PluginUpstream for ScriptedUpstream {
-    async fn call(&self, call: UpstreamCall) -> Result<UpstreamReply, UpstreamFault> {
-        self.sent.lock().unwrap().push(Sent {
-            method: call.method,
-            url: call.url.to_string(),
-            headers: call.headers,
-            bearer: call.bearer.map(|key| key.expose().to_owned()),
-            body: call.body,
-        });
-        self.next
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap_or(Ok(UpstreamReply {
-                status: 200,
-                headers: Vec::new(),
-                body: Bytes::new(),
-            }))
-    }
-}
-
-struct Ring;
-
-impl SubkeySource for Ring {
-    fn subkeys(&self, purpose: SubkeyPurpose) -> Result<Vec<Zeroizing<[u8; 32]>>, EnvelopeError> {
-        assert_eq!(purpose, SubkeyPurpose::UiPluginToken);
-        Ok(vec![Zeroizing::new([7_u8; 32])])
-    }
-}
-
 #[derive(Clone)]
 struct TickClock(Arc<AtomicI64>);
 
@@ -233,6 +172,10 @@ struct Env {
 }
 
 fn env() -> Env {
+    configured(LIFETIME, BODY_CAP, Vec::new())
+}
+
+fn configured(lifetime: i64, body_cap: usize, custom_key_headers: Vec<String>) -> Env {
     let repo = MemRepo::default();
     let keys = MemKeys::default();
     let upstream = ScriptedUpstream::default();
@@ -243,7 +186,9 @@ fn env() -> Env {
         UiPluginSettings {
             console_origin: Some(Url::parse("https://console.example.com").unwrap()),
             target_check: Arc::new(|url| url.host_str() != Some("internal.example.local")),
-            custom_key_headers: Vec::new(),
+            custom_key_headers,
+            claim_lifetime_seconds: lifetime,
+            max_body_bytes: body_cap,
         },
     );
     Env {
@@ -657,7 +602,7 @@ async fn a_claim_is_for_one_plugin_and_ends_after_its_lifetime() {
     assert_eq!(claim.plugin, "a");
     assert_eq!(claim.user_id, user(1).to_string());
     assert_eq!(claim.user_role, "platform_admin");
-    assert_eq!(claim.exp, START + CLAIM_TTL_SECONDS);
+    assert_eq!(claim.exp, START + LIFETIME);
 
     assert_eq!(
         env.service
@@ -666,15 +611,14 @@ async fn a_claim_is_for_one_plugin_and_ends_after_its_lifetime() {
         Err(PluginError::InvalidToken),
         "plugin A's token fails at plugin B"
     );
-    env.now
-        .store(START + CLAIM_TTL_SECONDS - 1, Ordering::SeqCst);
+    env.now.store(START + LIFETIME - 1, Ordering::SeqCst);
     assert!(
         env.service
             .verify_token("a", &secret("key-of-a"), &token)
             .await
             .is_ok()
     );
-    env.now.store(START + CLAIM_TTL_SECONDS, Ordering::SeqCst);
+    env.now.store(START + LIFETIME, Ordering::SeqCst);
     assert_eq!(
         env.service
             .verify_token("a", &secret("key-of-a"), &token)
@@ -763,4 +707,141 @@ async fn a_disabled_plugin_gets_no_claim_and_is_not_listed_and_the_list_shows_no
         "the name stands in for a missing display name"
     );
     assert!(!format!("{listed:?}").contains("key-of-a"));
+}
+
+fn write_request(plugin: &str) -> ProxyRequest {
+    ProxyRequest {
+        method: "POST".to_owned(),
+        ..request(plugin, "x")
+    }
+}
+
+#[tokio::test]
+async fn a_write_claim_is_the_callers_own_for_this_plugin_and_still_good() {
+    let env = env();
+    env.service
+        .create(&admin(), draft("a", None))
+        .await
+        .unwrap();
+    env.service
+        .create(&admin(), draft("b", None))
+        .await
+        .unwrap();
+    let token = env.service.auth_token(&admin(), "a").await.unwrap();
+    assert_eq!(
+        env.service.authorize_write(&admin(), "a", &token).await,
+        Ok(())
+    );
+
+    assert_eq!(
+        env.service.authorize_write(&admin(), "b", &token).await,
+        Err(PluginError::InvalidToken),
+        "a claim for another plugin is refused"
+    );
+    let other_user = Actor {
+        subject: Subject {
+            caller: Caller::Session { user: user(2) },
+            grants: vec![RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: "other".to_owned(),
+    };
+    assert_eq!(
+        env.service.authorize_write(&other_user, "a", &token).await,
+        Err(PluginError::InvalidToken),
+        "another user's claim is refused"
+    );
+    for bad in ["", "not-a-token", &token[..token.len() - 3]] {
+        assert_eq!(
+            env.service.authorize_write(&admin(), "a", bad).await,
+            Err(PluginError::InvalidToken),
+            "{bad:.12}"
+        );
+    }
+    env.now.store(START + LIFETIME, Ordering::SeqCst);
+    assert_eq!(
+        env.service.authorize_write(&admin(), "a", &token).await,
+        Err(PluginError::InvalidToken),
+        "an expired claim is refused"
+    );
+}
+
+#[tokio::test]
+async fn a_claim_never_authorizes_a_caller_who_may_not_proxy_or_has_no_user() {
+    let env = env();
+    env.service
+        .create(&admin(), draft("a", None))
+        .await
+        .unwrap();
+    let token = env.service.auth_token(&admin(), "a").await.unwrap();
+    let org = OrgId::new(Ulid::new());
+    for who in [
+        actor(Role::PlatformViewer, RoleScope::Platform),
+        actor(Role::OrgAdmin, RoleScope::Org(org)),
+    ] {
+        assert_eq!(
+            env.service.authorize_write(&who, "a", &token).await,
+            Err(PluginError::Forbidden)
+        );
+    }
+    let master = Actor {
+        subject: Subject {
+            caller: Caller::MasterKey,
+            grants: vec![RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: "master".to_owned(),
+    };
+    assert_eq!(
+        env.service.authorize_write(&master, "a", &token).await,
+        Err(PluginError::Forbidden),
+        "a claim names a user"
+    );
+}
+
+#[tokio::test]
+async fn the_configured_lifetime_body_cap_and_key_headers_are_honored() {
+    let env = configured(10, 8, vec!["x-deployment-key".to_owned()]);
+    let key = credential(&env, "key-of-a");
+    env.service
+        .create(&admin(), draft("a", Some(key)))
+        .await
+        .unwrap();
+
+    let token = env.service.auth_token(&admin(), "a").await.unwrap();
+    let claim = env
+        .service
+        .verify_token("a", &secret("key-of-a"), &token)
+        .await
+        .unwrap();
+    assert_eq!(claim.exp, START + 10, "the lifetime is the configured one");
+    env.now.store(START + 10, Ordering::SeqCst);
+    assert_eq!(
+        env.service
+            .verify_token("a", &secret("key-of-a"), &token)
+            .await,
+        Err(PluginError::InvalidToken)
+    );
+    env.now.store(START, Ordering::SeqCst);
+
+    assert_eq!(env.service.max_body_bytes(), 8);
+    let mut big = write_request("a");
+    big.body = Bytes::from_static(b"123456789");
+    assert_eq!(
+        env.service.proxy(&admin(), big).await,
+        Err(PluginError::BadRequest)
+    );
+    let mut fits = write_request("a");
+    fits.body = Bytes::from_static(b"12345678");
+    fits.headers.push((
+        "X-Deployment-Key".to_owned(),
+        "deployment-secret".to_owned(),
+    ));
+    env.service.proxy(&admin(), fits).await.unwrap();
+    let sent = env.upstream.sent.lock().unwrap().remove(0);
+    assert!(!format!("{sent:?}").contains("deployment-secret"));
 }
