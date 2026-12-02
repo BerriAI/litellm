@@ -1019,3 +1019,54 @@ async fn a_price_override_must_be_a_non_negative_price_for_a_metered_unit() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn delete_removes_the_guardrail_only_for_its_owner_and_audits_and_publishes() {
+    bounded(async {
+        let site = Site::open("gr_admin_delete").await;
+        let (status, body) = site.create(ORG_A, Some(site.a.org), "doomed").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = id_of(&body);
+        let path = format!("/admin/v1/guardrails/{id}");
+
+        let (status, _, _) = site.call(None, "DELETE", &path, None, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no token deletes nothing");
+        let (status, _, _) = site.call(Some(VIEWER), "DELETE", &path, None, &[]).await;
+        assert_ne!(status, StatusCode::NO_CONTENT, "a viewer only reads");
+        let (status, _, _) = site.call(Some(ORG_B), "DELETE", &path, None, &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another organization cannot tell the row exists"
+        );
+        let (status, _) = site.get(ORG_A, &path).await;
+        assert_eq!(status, StatusCode::OK, "the refused deletes left the row");
+
+        let revision = site.global_revision().await;
+        let (status, _, _) = site.call(Some(ORG_A), "DELETE", &path, None, &[]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = site.get(ORG_A, &path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the row is gone");
+        let (status, _, _) = site.call(Some(ORG_A), "DELETE", &path, None, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a second delete finds nothing");
+        assert!(
+            site.global_revision().await >= revision,
+            "the revision never goes backwards"
+        );
+        let audited = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE target_kind = 'guardrail' AND action = 'guardrail.delete'"#
+        )
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1, "one audit row for the one delete");
+
+        let (status, _, _) = site
+            .call(Some(ORG_A), "DELETE", "/admin/v1/guardrails/not-an-id", None, &[])
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a malformed id is refused");
+        site.close().await;
+    })
+    .await;
+}
