@@ -987,3 +987,35 @@ async fn management_authentication_takes_keys_and_sessions_with_the_csrf_rule() 
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_price_override_must_be_a_non_negative_price_for_a_metered_unit() {
+    bounded(async {
+        let site = Site::open("gr_admin_price_override").await;
+        for (params, code) in [
+            (
+                json!({ "price_override": { "units": -0.01 } }),
+                "price_override",
+            ),
+            (
+                json!({ "price_override": { "units": "free" } }),
+                "price_override",
+            ),
+            (json!({ "price_override": 1 }), "price_override"),
+            (
+                json!({ "price_override": { "units": 0.01 } }),
+                "price_override_unit",
+            ),
+        ] {
+            let (status, body) = site
+                .create_with(PLATFORM, None, "priced", PLAIN, params.clone())
+                .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{params} {body}");
+            assert_eq!(body["error"]["code"], code, "{params} {body}");
+            assert_eq!(body["error"]["field"], "params.price_override", "{params}");
+        }
+        site.close().await;
+    })
+    .await;
+}

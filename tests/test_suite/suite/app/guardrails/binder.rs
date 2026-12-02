@@ -617,6 +617,7 @@ impl GuardrailDriver for JudgeDriver {
             units: Vec::new(),
             in_spend: true,
             free_on_failure: false,
+            unit_prices: Default::default(),
         })
     }
 
@@ -1738,6 +1739,7 @@ impl GuardrailDriver for PaidProbe {
             units: Vec::new(),
             in_spend: false,
             free_on_failure: true,
+            unit_prices: Default::default(),
         })
     }
 

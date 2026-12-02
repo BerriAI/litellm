@@ -81,11 +81,24 @@ impl OwnedPricing {
         event_at: jiff::Timestamp,
         version: PriceVersion,
     ) -> OwnedPricing {
+        OwnedPricing::from_rates(
+            entry.map(|e| (e.lowered.prices.clone(), e.lowered.adjustments.clone())),
+            event_at,
+            version,
+        )
+    }
+
+    /// Pricing over the rates of `rates`, none settling with no rates (usage reported as
+    /// `price_missing`).
+    pub(crate) fn from_rates(
+        rates: Option<(Prices, Adjustments)>,
+        event_at: jiff::Timestamp,
+        version: PriceVersion,
+    ) -> OwnedPricing {
+        let (prices, adjustments) = rates.unwrap_or_default();
         OwnedPricing {
-            prices: entry.map(|e| e.lowered.prices.clone()).unwrap_or_default(),
-            adjustments: entry
-                .map(|e| e.lowered.adjustments.clone())
-                .unwrap_or_default(),
+            prices,
+            adjustments,
             ctx: PricingContext {
                 at: event_at,
                 explicit_cache: false,

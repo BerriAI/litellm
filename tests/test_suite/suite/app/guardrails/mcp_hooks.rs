@@ -122,6 +122,7 @@ impl GuardrailDriver for Handle {
             units: Vec::new(),
             in_spend: true,
             free_on_failure: false,
+            unit_prices: Default::default(),
         })
     }
 

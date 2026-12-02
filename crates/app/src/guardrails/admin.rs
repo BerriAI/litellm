@@ -25,16 +25,19 @@ use litellm_domain::guardrails::mounts::{
 };
 use litellm_domain::guardrails::stream::StreamPolicy;
 use litellm_domain::guardrails::verdict::{Detection, Verdict};
-use litellm_domain::guardrails::{Mode, retired_driver};
+use litellm_domain::guardrails::{Mode, driver_params, price_override, retired_driver};
 use litellm_domain::ids::{CredentialId, EventId, GuardrailId, IntegrationId, ModelGroupId, OrgId};
 use litellm_domain::integrations::binding::ENDPOINT_KEY;
 use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{IntegrationKind, IntegrationScope};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{GatedConfig, WriteClass};
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_ports::clock::IdGen;
 use litellm_ports::egress::GuardrailRegistry;
-use litellm_ports::guardrail::{GuardrailCreateOutcome, PiiVault, ResolvedGuardrail};
+use litellm_ports::guardrail::{
+    GuardrailCreateOutcome, GuardrailDriver, PiiVault, ResolvedGuardrail,
+};
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::integration::{IntegrationRecord, RepoError, Visibility};
 use serde_json::{Value, json};
@@ -467,6 +470,36 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
         })
     }
 
+    /// `price_override` is a non-negative price for units the driver meters, nothing for a driver
+    /// that costs nothing.
+    fn check_price_override(
+        &self,
+        driver: &dyn GuardrailDriver,
+        row: &GuardrailConfigRow,
+    ) -> Result<(), GuardrailAdminError> {
+        let prices = price_override(&row.params)
+            .map_err(|_| invalid("params.price_override", "price_override"))?;
+        if prices.is_empty() {
+            return Ok(());
+        }
+        let metering = driver.metering(&ResolvedGuardrail {
+            id: row.id,
+            driver: row.driver.clone(),
+            config: driver_params(&row.params),
+            secrets: Default::default(),
+        });
+        let metered = |unit: &GuardrailUnitName| {
+            metering
+                .as_ref()
+                .is_some_and(|m| m.units.iter().any(|rule| rule.unit == *unit))
+        };
+        if prices.keys().all(metered) {
+            Ok(())
+        } else {
+            Err(invalid("params.price_override", "price_override_unit"))
+        }
+    }
+
     /// Everything a stored instance must satisfy; the same check serves a trial run.
     async fn check(
         &self,
@@ -497,6 +530,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
         if !row.params.is_object() {
             return Err(invalid("params", "params"));
         }
+        self.check_price_override(driver.as_ref(), row)?;
         FailurePolicy::new(
             row.on_unreachable.unwrap_or(OnFail::Closed),
             row.on_error.unwrap_or(OnFail::Closed),
@@ -522,7 +556,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             .validate(&ResolvedGuardrail {
                 id: row.id,
                 driver: row.driver.clone(),
-                config: row.params.clone(),
+                config: driver_params(&row.params),
                 secrets: Default::default(),
             })
             .await
@@ -882,7 +916,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             cfg: ResolvedGuardrail {
                 id: row.id,
                 driver: row.driver.clone(),
-                config: row.params.clone(),
+                config: driver_params(&row.params),
                 secrets: Default::default(),
             },
             scope: row

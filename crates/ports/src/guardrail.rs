@@ -185,6 +185,10 @@ pub struct Metering {
     pub units: Vec<UnitRule>,
     pub in_spend: bool,
     pub free_on_failure: bool,
+    /// The instance's own price per unit, from its config `price_override` (design §8.20.5);
+    /// drivers leave it empty and the runner fills it. A unit named here is priced at this rate
+    /// instead of the catalog's, everywhere the check is priced.
+    pub unit_prices: BTreeMap<GuardrailUnitName, litellm_domain::money::UnitPrice>,
 }
 
 /// The units one check was billed, reported by the driver from the vendor's answer, and whether
