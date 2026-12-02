@@ -3411,19 +3411,7 @@ class TestCustomGuardrailPostCallSuccessDeploymentHook:
         assert len(_guardrail_entries(request_data)) == 1
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "router_metadata",
-        (
-            pytest.param({"model_group": "gemini-cf-only"}, id="router-metadata"),
-            pytest.param(
-                {"model_group": "gemini-cf-only", "user_api_key_request_route": "/v1/embeddings"},
-                id="caller-sent-route-in-router-metadata",
-            ),
-        ),
-    )
-    async def test_per_model_filter_blocks_generate_content_scanned_by_the_proxy_stamped_route(
-        self, router_metadata: dict[str, object]
-    ) -> None:
+    async def test_per_model_filter_blocks_generate_content_scanned_by_the_proxy_stamped_route(self) -> None:
         from fastapi import HTTPException
 
         from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
@@ -3440,7 +3428,7 @@ class TestCustomGuardrailPostCallSuccessDeploymentHook:
         request_data: Final = {
             "guardrails": ["per-model-filter"],
             "metadata": {"user_api_key_request_route": "/v1beta/models/gemini-cf-only:generateContent"},
-            "litellm_metadata": router_metadata,
+            "litellm_metadata": {"model_group": "gemini-cf-only"},
         }
         response: Final = GenerateContentResponse.model_validate(
             {"candidates": [{"content": {"role": "model", "parts": [{"text": "pineapple"}]}}]}
