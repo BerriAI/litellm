@@ -35,9 +35,13 @@ def _excluded_from_context(path: str) -> bool:
 
 @pytest.mark.parametrize(
     "path",
-    ["litellm/deploy/docker/build_admin_ui.sh", "litellm/deploy/docker/docker-entrypoint.sh"],
+    [
+        "litellm/deploy/docker/build_admin_ui.sh",
+        "litellm/deploy/docker/docker-entrypoint.sh",
+        "litellm/deploy/docker/liteadmin-overrides.txt",
+    ],
 )
-def test_default_build_context_keeps_the_scripts_the_image_runs(path: str):
+def test_default_build_context_keeps_the_files_the_image_build_reads(path: str):
     assert not _excluded_from_context(path)
 
 
