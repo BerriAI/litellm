@@ -534,8 +534,12 @@ def cache_form_as_served_body(request: Request, data: Mapping[str, object]) -> N
     request.scope[_FORM_SERVED_FROM_PARSED_BODY_SCOPE_KEY] = True  # rebind-ok: per-request flag auth's rewrites read
 
 
+def is_form_served_from_parsed_body(request: Request) -> bool:
+    return request.scope.get(_FORM_SERVED_FROM_PARSED_BODY_SCOPE_KEY) is True
+
+
 async def can_rewrite_request_model(request: Request | None) -> bool:
-    if request is not None and request.scope.get(_FORM_SERVED_FROM_PARSED_BODY_SCOPE_KEY) is True:
+    if request is not None and is_form_served_from_parsed_body(request):
         return True
     return await read_raw_json_body(request=request) is not None
 

@@ -173,6 +173,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     can_rewrite_request_model,
+    is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
     read_raw_json_body,
@@ -1142,8 +1143,9 @@ async def _try_team_member_model_budget_fallback(
     user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
 ) -> bool:
-    if request.headers.get("content-type", "").lower().startswith(
-        "multipart/form-data"
+    if (
+        request.headers.get("content-type", "").lower().startswith("multipart/form-data")
+        and not is_form_served_from_parsed_body(request)
     ) or references_provider_scoped_resource(request_data):
         return False
 
