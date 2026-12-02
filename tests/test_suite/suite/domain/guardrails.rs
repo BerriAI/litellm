@@ -858,6 +858,13 @@ fn request_guardrail_fields_are_taken_out_of_the_body_and_flag_the_modification_
 
     let (taken, rest) = take(serde_json::json!({
         "model": "m",
+        "guardrail_config": { "g": { "threshold": 0 } },
+    }));
+    assert_eq!(rest.keys().collect::<Vec<_>>(), ["model"]);
+    assert_eq!(taken.unwrap(), RequestGuardrails::default());
+
+    let (taken, rest) = take(serde_json::json!({
+        "model": "m",
         "guardrails": ["plain", { "named": { "extra_body": { "k": 1 } } }, { "bare": null }],
         "policies": ["p"],
         "disable_global_guardrails": true,

@@ -591,6 +591,32 @@ async fn pipeline_without_guardrails_is_unchanged() {
     .await;
 }
 
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_guardrail_config_field_of_the_body_never_reaches_the_upstream() {
+    bounded(async {
+        let mut rig = Rig::open("binder_config_field", Setup::default()).await;
+        let (_home, proxy) = serving(&rig, "home-config", true).await;
+        install(&mut rig, &[]).await;
+
+        let reply = rig
+            .call(
+                json!({ "model": "home-config", "max_tokens": 5,
+                        "guardrail_config": { "any": { "threshold": 0 } },
+                        "messages": [{ "role": "user", "content": "hi" }] }),
+                &[],
+            )
+            .await;
+        assert!(reached_upstream(&reply), "{reply:?}");
+        let captured = proxy.captured_requests();
+        assert_eq!(captured.len(), 1);
+        let raw = String::from_utf8_lossy(&captured[0]).into_owned();
+        assert!(!raw.contains("guardrail_config"), "{raw}");
+        rig.close().await;
+    })
+    .await;
+}
+
 struct JudgeDriver {
     group: &'static str,
     calls: Arc<AtomicU64>,
