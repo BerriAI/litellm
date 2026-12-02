@@ -23,6 +23,7 @@ from litellm.constants import (
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
+from litellm.proxy.auth.ai_tool_tag_resolver import without_ai_tool_tags
 from litellm.router_deprecated import renamed_router_param
 from litellm.types.router import BaggageMappedTagsStamp, ConsumedRequestTagsStamp, DeploymentTypedDict, RouterErrors
 
@@ -597,8 +598,8 @@ async def get_deployments_for_tag(
     verbose_logger.debug("request metadata: %s", request_kwargs.get(metadata_variable_name))
     if metadata_variable_name in request_kwargs:
         metadata: Final = request_kwargs[metadata_variable_name]
-        request_tags: Final = without_baggage_mapped_tags(
-            _request_tags_after_router_consumption(metadata, model), metadata
+        request_tags: Final = without_ai_tool_tags(
+            without_baggage_mapped_tags(_request_tags_after_router_consumption(metadata, model), metadata) or ()
         )
         match_any: Final = ctx.settings().tag_filtering_match_any
         routing_prefix: Final = ctx.settings().tag_routing_prefix or ""
@@ -815,7 +816,7 @@ def _request_metadata(request_kwargs: Mapping[str, object]) -> object:
 
 
 def get_routing_tags_from_request_kwargs(request_kwargs: Mapping[str, object]) -> Sequence[str]:
-    return (
+    return without_ai_tool_tags(
         without_baggage_mapped_tags(get_tags_from_request_kwargs(request_kwargs), _request_metadata(request_kwargs))
         or ()
     )

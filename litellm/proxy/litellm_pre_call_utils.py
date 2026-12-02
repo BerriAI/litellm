@@ -97,6 +97,7 @@ from litellm.proxy._types import (
     TeamCallbackMetadata,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.ai_tool_tag_resolver import AI_TOOL_TAG_PREFIX, without_ai_tool_tags
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
@@ -906,6 +907,10 @@ def _metadata_string_tags(metadata_objects: Iterable[Mapping[str, object]]) -> t
         _OBJECT_LIST_ADAPTER.validate_python(tag_list) for tag_list in tag_lists if isinstance(tag_list, list)
     )
     return tuple(tag for tag in tags if isinstance(tag, str))
+
+
+def _unreserved_tag_list(value: object) -> list[object] | None:  # mutable-ok: existing tag merges use lists
+    return list(without_ai_tool_tags(_OBJECT_LIST_ADAPTER.validate_python(value))) if isinstance(value, list) else None
 
 
 def _strip_untrusted_request_header_controls(
@@ -2441,7 +2446,7 @@ class LiteLLMProxyRequestSetup:
         key_tags: Final = (user_api_key_dict.metadata or MappingProxyType({})).get("tags") or ()  # pyright: ignore[reportUnknownMemberType]  # key metadata is an untyped dict
         team_tags: Final = (user_api_key_dict.team_metadata or {}).get("tags") or ()
         project_tags: Final = (user_api_key_dict.project_metadata or {}).get("tags") or ()
-        return tuple(dict.fromkeys((*key_tags, *team_tags, *project_tags)))
+        return without_ai_tool_tags(tuple(dict.fromkeys((*key_tags, *team_tags, *project_tags))))
 
     @staticmethod
     def caller_metadata(value: object) -> dict[str, object]:
@@ -2472,7 +2477,7 @@ class LiteLLMProxyRequestSetup:
                 (
                     *_metadata_string_tags(metadata_buckets),
                     *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict),
-                    *caller_tags,
+                    *without_ai_tool_tags(caller_tags),
                 )
             )
         )
@@ -2620,7 +2625,7 @@ class LiteLLMProxyRequestSetup:
         if "tags" in key_metadata and key_metadata["tags"] is not None:
             data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(
                 request_tags=data[_metadata_variable_name].get("tags"),
-                tags_to_add=key_metadata["tags"],
+                tags_to_add=_unreserved_tag_list(key_metadata["tags"]),
             )
         if "disable_global_guardrails" in key_metadata and isinstance(key_metadata["disable_global_guardrails"], bool):
             data[_metadata_variable_name]["disable_global_guardrails"] = key_metadata["disable_global_guardrails"]
@@ -2669,9 +2674,9 @@ class LiteLLMProxyRequestSetup:
         tags: Final = LiteLLMProxyRequestSetup.merge_tags(
             request_tags=LiteLLMProxyRequestSetup.merge_tags(
                 request_tags=request_tags if isinstance(request_tags, list) else None,
-                tags_to_add=team_tags if isinstance(team_tags, list) else None,
+                tags_to_add=_unreserved_tag_list(team_tags),
             ),
-            tags_to_add=project_tags if isinstance(project_tags, list) else None,
+            tags_to_add=_unreserved_tag_list(project_tags),
         )
         controls: Final = (
             ("tags", tags or None),
@@ -2760,21 +2765,26 @@ class LiteLLMProxyRequestSetup:
         llm_router: Router | None,
         headers: Mapping[str, str],
         data: dict[str, object],
-    ) -> list[str] | None:
-        tags = None
+    ) -> Sequence[object] | None:
+        root_tags: Final = _unreserved_tag_list(data.get("tags"))
+        if root_tags is not None:
+            return root_tags
+        header: Final[object] = headers.get("x-litellm-tags")
+        if isinstance(header, str):
+            return without_ai_tool_tags(tuple(tag.strip() for tag in header.split(",")))
+        return _unreserved_tag_list(header)
 
-        # Check request headers for tags
-        if "x-litellm-tags" in headers:
-            if isinstance(headers["x-litellm-tags"], str):
-                _tags: Final = headers["x-litellm-tags"].split(",")
-                tags = [tag.strip() for tag in _tags]
-            elif isinstance(headers["x-litellm-tags"], list):
-                tags = headers["x-litellm-tags"]
-        # Check request body for tags
-        if "tags" in data and isinstance(data["tags"], list):
-            tags = data["tags"]
-
-        return tags
+    @staticmethod
+    def merge_metadata_tags(
+        request_data: MutableMapping[str, object],  # mutable-ok: merge into shared admission metadata
+        tags: Sequence[object],
+    ) -> None:
+        metadata: Final = normalized_metadata_slot(request_data, get_metadata_variable_name_from_kwargs(request_data))
+        existing: Final = metadata.get("tags")
+        metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
+            request_tags=_OBJECT_LIST_ADAPTER.validate_python(existing) if isinstance(existing, list) else None,
+            tags_to_add=list(tags),
+        )
 
     @staticmethod
     def pre_seed_litellm_metadata_for_route(
@@ -2830,7 +2840,11 @@ class LiteLLMProxyRequestSetup:
         rules: Final = REQUEST_TAG_MAPPINGS_ADAPTER.validate_python(raw_rules)
         header: Final = ",".join(request.headers.getlist("baggage"))
         try:
-            mapped: Final = resolve_baggage_tag_mappings(header, rules)
+            mapped: Final = tuple(
+                (tag, requires_budget)
+                for tag, requires_budget in resolve_baggage_tag_mappings(header, rules)
+                if not tag.startswith(AI_TOOL_TAG_PREFIX)
+            )
         except ProxyException:
             _detach_auth_metadata_from_client_body(request, request_data)
             raise
@@ -2928,7 +2942,7 @@ class LiteLLMProxyRequestSetup:
         existing_tags: Final = metadata.get("tags")
         metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
             request_tags=existing_tags if isinstance(existing_tags, list) else None,
-            tags_to_add=key_tags,
+            tags_to_add=_unreserved_tag_list(key_tags),
         )
 
     @staticmethod
@@ -2968,20 +2982,14 @@ class LiteLLMProxyRequestSetup:
         else:
             return
 
-        if not header_tags:
+        filtered_tags: Final = without_ai_tool_tags(header_tags)
+        if not filtered_tags:
             return
 
         # Match the metadata key that get_tags_from_request_body will read
         # from (litellm_metadata vs metadata) so the merged tags are visible
         # to _tag_max_budget_check.
-        _metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_data)
-        metadata: Final = normalized_metadata_slot(request_data, _metadata_variable_name)
-
-        existing_tags: Final = metadata.get("tags")
-        metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=existing_tags if isinstance(existing_tags, list) else None,
-            tags_to_add=header_tags,
-        )
+        LiteLLMProxyRequestSetup.merge_metadata_tags(request_data, filtered_tags)
 
 
 def refresh_proxy_server_request_body_snapshot(
@@ -3529,7 +3537,7 @@ async def add_litellm_data_to_request(
     if tags is not None:
         data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(
             request_tags=data[_metadata_variable_name].get("tags"),
-            tags_to_add=tags,
+            tags_to_add=list(tags),
         )
 
     LiteLLMProxyRequestSetup.merge_caller_body_tags(request_data=data, metadata_variable_name=_metadata_variable_name)
@@ -3538,7 +3546,7 @@ async def add_litellm_data_to_request(
     # "metadata.tags" / "litellm_metadata.tags" read before the mapped tags are added below),
     # never derived from the shared "tags" list.
     data[_metadata_variable_name]["caller_tags"] = tuple(  # rebind-ok: matches file idiom
-        dict.fromkeys((*(tags or ()), *_client_sent_metadata_tags))
+        dict.fromkeys((*(tags or ()), *without_ai_tool_tags(_client_sent_metadata_tags)))
     )
     LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(
         request=request, request_data=data, metadata_key=_metadata_variable_name

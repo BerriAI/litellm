@@ -51,6 +51,7 @@ from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_from_he
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
+from litellm.proxy.auth.ai_tool_tag_resolver import strip_caller_body_tags
 from litellm.proxy.auth.app_auth import resolve_app_hierarchy
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     TeamNotFoundError,
@@ -3045,6 +3046,7 @@ async def run_centralized_common_checks(
     # without this pre-merge, header-supplied tags bypass tag-budget
     # enforcement.
     for tag_target in LiteLLMProxyRequestSetup.pre_auth_tag_merge_targets(request, request_data):
+        strip_caller_body_tags(tag_target)
         LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(request_data=tag_target, route=route)
         LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
             request=request,

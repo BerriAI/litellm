@@ -98,6 +98,7 @@ from litellm.proxy.agent_endpoints.auth.agent_caller import (
     load_agent_caller_user,
 )
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+from litellm.proxy.auth.ai_tool_tag_resolver import AIToolTagResolver
 from litellm.proxy.auth.budget_throttle import (
     budget_throttle_percentage,
     should_throttle_budget_exceeded,
@@ -1693,6 +1694,12 @@ async def common_checks(
 
     # Run before apply_key_tags_pre_auth injects key metadata.tags into request_body.
     _reject_clientside_metadata_tags_check(general_settings, request_body, route, request)
+
+    if valid_token is not None and RouteChecks.runs_inference_checks(route=route):
+        ai_tool_tags: Final = AIToolTagResolver.resolve(valid_token, request)
+        if ai_tool_tags:
+            for tag_target in LiteLLMProxyRequestSetup.pre_auth_tag_merge_targets(request, request_body):
+                LiteLLMProxyRequestSetup.merge_metadata_tags(tag_target, ai_tool_tags)
 
     # If this is a free model, skip all budget checks
     if not skip_all_budget_checks:

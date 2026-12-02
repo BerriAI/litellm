@@ -393,6 +393,32 @@ async def test_router_free_paid_tier_with_responses_api():
         assert response_extra_info["model_id"] == "very-expensive-model"
 
 
+@pytest.mark.asyncio
+async def test_ai_tool_budget_tags_do_not_select_a_deployment():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "gpt-4o", "tags": ["paid"]},
+                "model_info": {"id": "paid"},
+            },
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "gpt-4o-mini", "tags": ["ai-tool:codex:team:t"]},
+                "model_info": {"id": "reserved-tag"},
+            },
+        ],
+        enable_tag_filtering=True,
+    )
+    response = await router.acompletion(
+        model="gpt-4",
+        messages=[{"role": "user", "content": "hello"}],
+        metadata={"tags": ["ai-tool:codex:team:t", "paid"]},
+        mock_response="hello",
+    )
+    assert response._hidden_params["model_id"] == "paid"
+
+
 def test_get_tags_from_request_kwargs_none():
     from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs
 
