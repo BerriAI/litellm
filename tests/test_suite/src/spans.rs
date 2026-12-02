@@ -120,6 +120,17 @@ impl SpanCapture {
             .collect()
     }
 
+    /// Every field value (rendered as a string) of every closed span, for the assertion that a
+    /// secret value appears in none of them.
+    pub fn all_values(&self) -> Vec<String> {
+        self.closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flat_map(|(_, fields, _)| fields.values().cloned())
+            .collect()
+    }
+
     /// The name of the parent span of every closed span called `name` (`None` for a root), in
     /// closing order.
     pub fn parents_of(&self, name: &str) -> Vec<Option<String>> {

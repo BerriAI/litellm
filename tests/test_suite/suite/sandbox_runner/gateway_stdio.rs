@@ -29,7 +29,7 @@ use ulid::Ulid;
 
 use super::backends::client_for;
 
-struct Inputs {
+pub(crate) struct Inputs {
     server: McpServerId,
     spec: SpecRef,
     org: OrgId,
@@ -60,7 +60,7 @@ impl StdioInputs for Inputs {
     }
 }
 
-fn spec_with_token(isolation: Isolation) -> WireSpec {
+pub(crate) fn spec_with_token(isolation: Isolation) -> WireSpec {
     let mut spec = fixture_spec(isolation, &[], Vec::new());
     spec.env = vec![EnvItem::Variable {
         name: "TOKEN".to_owned(),
@@ -74,7 +74,7 @@ fn spec_with_token(isolation: Isolation) -> WireSpec {
     WireSpec::from_spec(&spec, &BTreeMap::from([("MY_TOKEN".to_owned(), scope)]))
 }
 
-fn server() -> McpServerDef {
+pub(crate) fn server() -> McpServerDef {
     McpServerDef {
         owner_org: None,
         name: "fixture".to_owned(),
@@ -94,7 +94,7 @@ fn server() -> McpServerDef {
     }
 }
 
-fn cred() -> ResolvedCredential {
+pub(crate) fn cred() -> ResolvedCredential {
     ResolvedCredential {
         headers: OutboundHeaders::default(),
         kind: CredentialSource::None,
@@ -102,7 +102,7 @@ fn cred() -> ResolvedCredential {
     }
 }
 
-fn ctx(principal: &str) -> CallContext {
+pub(crate) fn ctx(principal: &str) -> CallContext {
     CallContext {
         request_id: "r1".to_owned(),
         principal_ref: Some(principal.to_owned()),
@@ -121,7 +121,7 @@ fn config() -> StdioConnectorConfig {
     }
 }
 
-fn inputs(rig: &RunnerRig) -> Arc<Inputs> {
+pub(crate) fn inputs(rig: &RunnerRig) -> Arc<Inputs> {
     Arc::new(Inputs {
         server: McpServerId::new(Ulid::new()),
         spec: SpecRef {
@@ -133,7 +133,7 @@ fn inputs(rig: &RunnerRig) -> Arc<Inputs> {
     })
 }
 
-fn connector(
+pub(crate) fn connector(
     rig: &RunnerRig,
     base: &str,
     inputs: Arc<Inputs>,
@@ -142,7 +142,7 @@ fn connector(
     StdioUpstreamConnector::new(Arc::new(client_for(rig, base, spec)), inputs, config())
 }
 
-async fn env_of(client: &dyn UpstreamClient) -> Value {
+pub(crate) async fn env_of(client: &dyn UpstreamClient) -> Value {
     let reply = client
         .call_tool("dump_env", None, None, &CancellationToken::new())
         .await
@@ -151,7 +151,7 @@ async fn env_of(client: &dyn UpstreamClient) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
-async fn live_count(rig: &RunnerRig) -> usize {
+pub(crate) async fn live_count(rig: &RunnerRig) -> usize {
     rig.handle
         .as_ref()
         .unwrap()

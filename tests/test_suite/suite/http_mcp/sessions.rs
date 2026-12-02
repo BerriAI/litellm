@@ -20,7 +20,7 @@ use super::{Rig, config, initialize_body, open_session, request, rig_on, rpc_bod
 use crate::infra_redis::limiter::connect;
 use crate::infra_redis::mcp::{TAG_KEY, cfg};
 
-async fn redis_rig(case: &str, per_owner: u32) -> (Rig, TestRedis) {
+pub(crate) async fn redis_rig(case: &str, per_owner: u32) -> (Rig, TestRedis) {
     redis_rig_with(case, per_owner, None).await
 }
 
