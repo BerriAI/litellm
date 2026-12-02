@@ -21,6 +21,7 @@ from litellm.anthropic_beta_gated_fields import active_beta_values, log_beta_gat
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import (
     BEDROCK_MIN_THINKING_BUDGET_TOKENS,
+    DEFAULT_MAX_RECURSE_DEPTH,
     DROP_UNSUPPORTED_PARAMS_HINT,
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
@@ -136,6 +137,7 @@ from litellm.types.utils import (
     Usage,
 )
 from litellm.utils import (
+    EXTRA_BODY_ROUTING_KEYS,
     add_dummy_tool,
     any_assistant_message_has_thinking_blocks,
     has_tool_call_blocks,
@@ -193,6 +195,13 @@ _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _TOOLS_AS_RECEIVED: Final = TypeAdapter(list[object])
+_SCHEMA_PARAMS: Final = frozenset({"tools", "output_config"})
+_SCHEMA_LIST_KEYS: Final = frozenset({"enum", "examples"})
+_SCHEMA_VALUE_KEYS: Final = frozenset({"const", "default"})
+_SCHEMA_NAME_MAP_KEYS: Final = frozenset(
+    {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
+)
+_JSON_LIST: Final = TypeAdapter(list[object])
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -241,6 +250,124 @@ _DEEPSEEK_THINKING_REASON: Final = "DeepSeek on Bedrock reasons natively and tak
 BEDROCK_SERVICE_TIERS: Final = ("default", "flex", "priority", "reserved")
 _BEDROCK_SERVICE_TIER_ALIASES: Final = types.MappingProxyType({"standard": "default", "standard_only": "default"})
 _DEEPSEEK_R1_EFFORT_REASON: Final = "DeepSeek R1 on Bedrock always reasons and rejects reasoning_effort."
+_OUTPUT_CONFIG_NORMALIZED: Final = "_output_config_normalized"
+
+
+def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
+    extra_body: Final = params.get("extra_body")
+    without_extra_body: Final = {key: value for key, value in params.items() if key != "extra_body"}
+    if extra_body is None:
+        return without_extra_body
+    if isinstance(extra_body, Mapping):
+        sent_fields: Final = {
+            key: value
+            for key, value in _JSON_OBJECT.validate_python(extra_body).items()
+            if key not in EXTRA_BODY_ROUTING_KEYS
+        }
+        fields: Final = {
+            **sent_fields,
+            **_with_the_response_format_tool(without_extra_body, sent_fields),
+        }
+        if "output_config" not in fields:
+            return {**without_extra_body, **fields}
+        not_normalized: Final = {
+            key: value for key, value in without_extra_body.items() if key != _OUTPUT_CONFIG_NORMALIZED
+        }
+        return {**not_normalized, **fields}
+    if drop_params:
+        return without_extra_body
+    raise _bad_request(
+        f"extra_body must be a JSON object, got {type(extra_body).__name__}. Set drop_params=True to drop it."
+    )
+
+
+def _with_the_response_format_tool(
+    params: Mapping[str, object], extra_body_fields: Mapping[str, object]
+) -> Mapping[str, object]:
+    if params.get("json_mode") is not True or "tools" not in extra_body_fields:
+        return {}
+    extra_body_tools: Final = extra_body_fields["tools"]
+    try:
+        sent_tools: Final = _TOOLS_AS_SENT.validate_python(() if extra_body_tools is None else extra_body_tools)
+        current_tools: Final = _TOOLS_AS_SENT.validate_python(params.get("tools"))
+    except ValidationError:
+        return {}
+    response_format_tools: Final = tuple(
+        tool
+        for tool in current_tools
+        if _JSON_OBJECT.validate_python(tool.get("function", {})).get("name") == RESPONSE_FORMAT_TOOL_NAME
+    )
+    return {"tools": [*response_format_tools, *sent_tools]} if response_format_tools else {}
+
+
+def _bad_request(message: str) -> litellm.exceptions.BadRequestError:
+    return litellm.exceptions.BadRequestError(message=message, model="bedrock", llm_provider="bedrock")
+
+
+def _params_without_exceptions(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = _JSON_OBJECT.validate_python(
+        filter_exceptions_from_params({k: v for k, v in optional_params.items() if k not in _SCHEMA_PARAMS})
+    )
+    schema_params: Final = _JSON_OBJECT.validate_python(
+        _without_null_schema_keywords(
+            filter_exceptions_from_params(
+                {k: v for k, v in optional_params.items() if k in _SCHEMA_PARAMS}, keep_none=True
+            ),
+            DEFAULT_MAX_RECURSE_DEPTH,
+        )
+    )
+    return {**params, **schema_params}
+
+
+def _without_null_schema_keywords(value: object, depth: int) -> object:
+    if depth <= 0:
+        return value
+    if isinstance(value, Mapping):
+        return dict(_schema_entries(_JSON_OBJECT.validate_python(value), depth - 1))
+    if isinstance(value, list):
+        return [
+            _without_null_schema_keywords(item, depth - 1)
+            for item in _JSON_LIST.validate_python(value)
+            if item is not None
+        ]
+    return value
+
+
+def _schema_entries(schema: Mapping[str, object], depth: int) -> Iterator[tuple[str, object]]:
+    admits_null: Final = _admits_null(schema)
+    for key, value in schema.items():
+        if value is not None:
+            yield key, _schema_entry(key, value, admits_null, depth)
+        elif key in _SCHEMA_VALUE_KEYS and admits_null:
+            yield key, None
+
+
+def _schema_entry(key: str, value: object, admits_null: bool, depth: int) -> object:
+    if key in _SCHEMA_VALUE_KEYS:
+        return value
+    if key in _SCHEMA_LIST_KEYS and isinstance(value, list):
+        return [item for item in _JSON_LIST.validate_python(value) if item is not None or admits_null]
+    if key in _SCHEMA_NAME_MAP_KEYS and isinstance(value, Mapping):
+        return {
+            name: _without_null_schema_keywords(sub, depth)
+            for name, sub in _JSON_OBJECT.validate_python(value).items()
+            if sub is not None
+        }
+    return _without_null_schema_keywords(value, depth)
+
+
+def _admits_null(schema: Mapping[str, object]) -> bool:
+    declared: Final = schema.get("type")
+    return declared is None or declared == "null" or (isinstance(declared, list) and "null" in declared)
+
+
+def _tools_field(value: object) -> list[Mapping[str, object]]:
+    if value is None:
+        return []
+    try:
+        return list(_TOOLS_AS_SENT.validate_python(value))
+    except ValidationError:
+        raise _bad_request(f"tools must be a list of JSON objects, got {type(value).__name__}") from None
 
 
 def bedrock_service_tier_name(requested_tier: str) -> str:
@@ -651,7 +778,7 @@ class AmazonConverseConfig(BaseConfig):
                 messages, optional_params, guards_tool_results=guards_tool_results
             )
 
-        if "tools" in optional_params or not has_tool_call_blocks(messages):
+        if optional_params.get("tools") is not None or not has_tool_call_blocks(messages):
             return messages
 
         if litellm.modify_params:
@@ -889,7 +1016,7 @@ class AmazonConverseConfig(BaseConfig):
                     mapped_effort = existing_output_config["effort"]
                     self._validate_anthropic_adaptive_effort(model=model, effort=mapped_effort)
                     optional_params["output_config"] = existing_output_config
-                    optional_params["_output_config_normalized"] = True
+                    optional_params[_OUTPUT_CONFIG_NORMALIZED] = True
 
     @staticmethod
     def _validate_anthropic_adaptive_effort(model: str, effort: str) -> None:
@@ -2218,12 +2345,11 @@ class AmazonConverseConfig(BaseConfig):
     ) -> tuple[dict, dict, dict, OutputConfigBlock | None]:
         """Prepare and separate request parameters."""
         # Consume the internal ``_output_config_normalized`` marker set by
-        # ``_handle_reasoning_effort_parameter`` so it does not linger on the
-        # caller's ``optional_params`` after the transformation returns.
-        anthropic_output_config_already_normalized = bool(optional_params.pop("_output_config_normalized", False))
+        # ``_handle_reasoning_effort_parameter``.
+        anthropic_output_config_already_normalized = optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, False) is True
         # Filter out exception objects before deepcopy to prevent deepcopy failures
         # Exceptions should not be stored in optional_params (this is a defensive fix)
-        cleaned_params: Final = _JSON_VALUE.validate_python(filter_exceptions_from_params(optional_params))
+        cleaned_params: Final = _JSON_VALUE.validate_python(_params_without_exceptions(optional_params))
         inference_params = safe_deep_copy(cleaned_params)
         supported_converse_params: Final = list(AmazonConverseConfig.__annotations__.keys()) + ["top_k"]
         supported_tool_call_params: Final = ["tools", "tool_choice"]
@@ -2332,7 +2458,7 @@ class AmazonConverseConfig(BaseConfig):
 
     def _process_tools_and_beta(
         self,
-        original_tools: list[OpenAIChatCompletionToolParam],
+        original_tools: Sequence[Mapping[str, object]],
         model: str,
         headers: dict[str, object] | None,
         additional_request_params: dict[str, object],
@@ -2351,7 +2477,7 @@ class AmazonConverseConfig(BaseConfig):
             for tool in original_tools:
                 # Already-formatted Bedrock tools (e.g. systemTool for Nova grounding)
                 if "systemTool" in tool:
-                    pre_formatted_tools.append(tool)
+                    pre_formatted_tools.append(tool)  # pyright: ignore[reportArgumentType]  # already in Bedrock shape
                     continue
                 tool_type = tool.get("type", "")
                 if tool_type in (
@@ -2589,7 +2715,7 @@ class AmazonConverseConfig(BaseConfig):
             self._deployment_base_model(litellm_params or {}),
         )
 
-        original_tools: Final = inference_params.pop("tools", [])
+        original_tools: Final = _tools_field(inference_params.pop("tools", None))
 
         # Process tools and collect beta values
         bedrock_tools, anthropic_beta_list = self._process_tools_and_beta(
@@ -2640,7 +2766,7 @@ class AmazonConverseConfig(BaseConfig):
                 self._drop_tool_choice_type_conflicting_with_tool_config(additional_request_params)
 
         config_block_entries: Final = tuple(
-            (config_name, config_class, inference_params.pop(config_name, None))
+            (config_name, config_class, _JSON_VALUE.validate_python(inference_params.pop(config_name, None)))
             for config_name, config_class in self.get_config_blocks().items()
         )
 
@@ -2655,8 +2781,11 @@ class AmazonConverseConfig(BaseConfig):
             data["system"] = system_content_blocks
 
         for config_name, config_class, config_value in config_block_entries:
-            if config_value is not None:
-                data[config_name] = config_class(**config_value)
+            if config_value is None:
+                continue
+            if not isinstance(config_value, Mapping):
+                raise _bad_request(f"{config_name} must be a JSON object, got {type(config_value).__name__}")
+            data[config_name] = config_class(**config_value)
 
         # Tool Config
         if bedrock_tool_config is not None:
@@ -2707,7 +2836,8 @@ class AmazonConverseConfig(BaseConfig):
         base_model: Final = litellm_params.get("base_model")
         capability_model: Final = bedrock_capability_model(model, base_model)
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
-        json_optional_params: Final = _JSON_OBJECT.validate_python(optional_params)
+        request_params: Final = self._request_params(optional_params, litellm_params)
+        json_optional_params: Final = _JSON_OBJECT.validate_python(request_params)
         requested_messages: Final = (
             _without_numeric_thinking_blocks(messages)
             if drops_unsupported_params(litellm_params.get("drop_params"))
@@ -2740,14 +2870,14 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         guard_input: Final = self._handle_orphaned_tool_blocks(
-            messages, optional_params, guards_tool_results=guards_user_input
+            messages, request_params, guards_tool_results=guards_user_input
         )
         messages = (
             guard_input
             if not guards_user_input
             else self._convert_consecutive_user_messages_to_guarded_text(
                 guard_input,
-                optional_params,
+                request_params,
                 keeps_cache_marks=self._guarded_text_keeps_cache_marks(
                     guard_input,
                     system_content_blocks,
@@ -2766,7 +2896,7 @@ class AmazonConverseConfig(BaseConfig):
             deployment_model=model,
             model_info=model_info,
             system_content_blocks=system_content_blocks,
-            optional_params=optional_params,
+            optional_params=request_params,
             messages=messages,
             headers=headers,
             drop_params=litellm_params.get("drop_params") is True,
@@ -2811,6 +2941,29 @@ class AmazonConverseConfig(BaseConfig):
         return _request_with_guard_content_as_text(bedrock_messages, _data)
 
     @staticmethod
+    def _request_params(
+        optional_params: dict[str, object],  # mutable-ok: the internal marker is popped off the caller's params
+        litellm_params: Mapping[str, object],
+    ) -> dict[str, object]:  # mutable-ok: the tool block and thinking checks edit the params they are given
+        request_params: Final = dict(
+            _with_extra_body_fields(optional_params, drops_unsupported_params(litellm_params.get("drop_params")))
+        )
+        optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, None)
+        return request_params
+
+    @staticmethod
+    def without_extra_body_fields(
+        optional_params: Mapping[str, object], dropped_keys: frozenset[str]
+    ) -> dict[str, object]:  # mutable-ok: the Converse handler pops its own keys off the params it is given
+        extra_body: Final = optional_params.get("extra_body")
+        if not dropped_keys or not isinstance(extra_body, Mapping):
+            return dict(optional_params)
+        kept_fields: Final = {
+            key: value for key, value in _JSON_OBJECT.validate_python(extra_body).items() if key not in dropped_keys
+        }
+        return {**optional_params, "extra_body": kept_fields}
+
+    @staticmethod
     def _deployment_base_model(litellm_params: Mapping[str, object]) -> str | None:
         base_model: Final = litellm_params.get("base_model")
         return base_model if isinstance(base_model, str) else None
@@ -2847,7 +3000,8 @@ class AmazonConverseConfig(BaseConfig):
         base_model: Final = litellm_params.get("base_model")
         capability_model: Final = bedrock_capability_model(model, base_model)
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
-        json_optional_params: Final = _JSON_OBJECT.validate_python(optional_params)
+        request_params: Final = self._request_params(optional_params, litellm_params)
+        json_optional_params: Final = _JSON_OBJECT.validate_python(request_params)
         requested_messages: Final = (
             _without_numeric_thinking_blocks(messages)
             if drops_unsupported_params(litellm_params.get("drop_params"))
@@ -2880,14 +3034,14 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         guard_input: Final = self._handle_orphaned_tool_blocks(
-            messages, optional_params, guards_tool_results=guards_user_input
+            messages, request_params, guards_tool_results=guards_user_input
         )
         messages = (
             guard_input
             if not guards_user_input
             else self._convert_consecutive_user_messages_to_guarded_text(
                 guard_input,
-                optional_params,
+                request_params,
                 keeps_cache_marks=self._guarded_text_keeps_cache_marks(
                     guard_input,
                     system_content_blocks,
@@ -2905,7 +3059,7 @@ class AmazonConverseConfig(BaseConfig):
             deployment_model=model,
             model_info=model_info,
             system_content_blocks=system_content_blocks,
-            optional_params=optional_params,
+            optional_params=request_params,
             messages=messages,
             headers=headers,
             drop_params=litellm_params.get("drop_params") is True,
@@ -2968,7 +3122,7 @@ class AmazonConverseConfig(BaseConfig):
             model=model,
             response=raw_response,
             model_response=model_response,
-            stream=optional_params.get("stream", False),
+            stream=optional_params.get("stream") is True,
             logging_obj=logging_obj,
             optional_params=optional_params,
             api_key=api_key,
@@ -3140,7 +3294,7 @@ class AmazonConverseConfig(BaseConfig):
 
     def get_tool_call_names(
         self,
-        tools: list[ToolBlock] | list[OpenAIChatCompletionToolParam] | None = None,
+        tools: Sequence[Mapping[str, object]] | None = None,
     ) -> list[str]:
         if tools is None:
             return []
@@ -3161,7 +3315,7 @@ class AmazonConverseConfig(BaseConfig):
     def apply_tool_call_transformation_if_needed(
         self,
         message: Message,
-        tools: list[ToolBlock] | None = None,
+        tools: Sequence[Mapping[str, object]] | None = None,
         initial_finish_reason: str | None = None,
     ) -> tuple[Message, str | None]:
         """
@@ -3552,12 +3706,13 @@ class AmazonConverseConfig(BaseConfig):
             else mapped_finish_reason
         )
 
+        sent_tools: Final = _with_extra_body_fields(optional_params, True).get("tools")
         (
             returned_message,
             returned_finish_reason,
         ) = self.apply_tool_call_transformation_if_needed(
             message=_message,
-            tools=optional_params.get("tools"),
+            tools=None if sent_tools is None else _TOOLS_AS_SENT.validate_python(sent_tools),
             initial_finish_reason=initial_finish_reason,
         )
         model_response.choices = [

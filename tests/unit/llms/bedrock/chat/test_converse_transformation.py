@@ -527,6 +527,364 @@ def test_bedrock_nova_top_k_aliases_are_forwarded(parameter: str, respx_mock: re
     assert request_body["additionalModelRequestFields"]["inferenceConfig"]["topK"] == 10
 
 
+def _converse_body_sent(
+    model: str = "bedrock/converse/global.openai.gpt-6.1-sol",
+    messages: Sequence[Mapping[str, object]] = ({"role": "user", "content": "Weather in Paris?"},),
+    **params: object,
+) -> Mapping[str, object]:
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.post(url__regex=r"/converse$").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                },
+            )
+        )
+        litellm.completion(
+            model=model,
+            messages=list(messages),
+            aws_access_key_id="AKIAEXTRABODYKEY",
+            aws_secret_access_key="extra-body-secret",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+            **params,
+        )
+    return json.loads(route.calls[0].request.content)
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_bedrock_converse_sends_extra_body_fields_like_top_level_fields(drop_params: bool) -> None:
+    fields: Final = {"instructions": "Answer in French.", "previous_response_id": "resp_123"}
+
+    from_extra_body: Final = _converse_body_sent(extra_body=fields, drop_params=drop_params)
+    from_top_level: Final = _converse_body_sent(**fields, drop_params=drop_params)
+
+    assert from_extra_body == from_top_level
+    assert from_extra_body["additionalModelRequestFields"]["instructions"] == "Answer in French."
+
+
+def test_bedrock_converse_extra_body_field_wins_over_the_same_top_level_field() -> None:
+    body: Final = _converse_body_sent(instructions="top level", extra_body={"instructions": "from extra_body"})
+
+    assert body["additionalModelRequestFields"]["instructions"] == "from extra_body"
+
+
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
+_TOOL_FOLLOW_UP: Final = (
+    {"role": "user", "content": "Weather in Paris?"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+        ],
+    },
+    {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 20C"},
+)
+
+
+_GUARDRAIL_CONFIG: Final = {"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}}
+_CACHED_USER_MESSAGE: Final = (
+    {
+        "role": "user",
+        "content": [{"type": "text", "text": "Weather in Paris?", "cache_control": {"type": "ephemeral"}}],
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "messages", "fields"),
+    [
+        ("bedrock/converse/global.openai.gpt-6.1-sol", _TOOL_FOLLOW_UP, {"tools": [_WEATHER_TOOL]}),
+        (
+            "bedrock/converse/global.openai.gpt-6.1-sol",
+            ({"role": "user", "content": "Weather in Paris?"},),
+            _GUARDRAIL_CONFIG,
+        ),
+        ("bedrock/converse/us.anthropic.claude-opus-4-6-v1", _CACHED_USER_MESSAGE, _GUARDRAIL_CONFIG),
+    ],
+    ids=["tools-on-a-tool-follow-up", "guardrail-config", "guardrail-config-on-cached-claude-text"],
+)
+def test_bedrock_converse_extra_body_field_reaches_the_message_checks_like_a_top_level_field(
+    model: str, messages: Sequence[Mapping[str, object]], fields: Mapping[str, object]
+) -> None:
+    from_extra_body: Final = _converse_body_sent(model, messages, extra_body=fields)
+
+    assert from_extra_body == _converse_body_sent(model, messages, **fields)
+
+
+def test_bedrock_converse_extra_body_output_config_gets_the_effort_cap_alongside_reasoning_effort() -> None:
+    model: Final = "bedrock/converse/us.anthropic.claude-opus-4-6-v1"
+    output_config: Final = {"effort": "xhigh"}
+
+    with_reasoning_effort: Final = _converse_body_sent(
+        model, reasoning_effort="high", extra_body={"output_config": output_config}
+    )
+    alone: Final = _converse_body_sent(model, output_config=output_config)
+
+    sent_effort: Final = with_reasoning_effort["additionalModelRequestFields"]["output_config"]
+    assert sent_effort == alone["additionalModelRequestFields"]["output_config"]
+
+
+def test_bedrock_converse_drops_a_non_object_extra_body_under_drop_params() -> None:
+    assert _converse_body_sent(extra_body="not an object", drop_params=True) == _converse_body_sent(drop_params=True)
+
+
+@pytest.mark.parametrize("drop_params", [True, "true"])
+def test_bedrock_converse_transform_request_drops_a_non_object_extra_body_under_drop_params(
+    drop_params: object,
+) -> None:
+    def request(optional_params: dict[str, object]) -> Mapping[str, object]:
+        return AmazonConverseConfig().transform_request(
+            "global.openai.gpt-6.1-sol",
+            [{"role": "user", "content": "Weather in Paris?"}],
+            optional_params,
+            {"drop_params": drop_params},
+            {},
+        )
+
+    assert request({"extra_body": "not an object"}) == request({})
+
+
+def test_bedrock_converse_rejects_a_non_object_extra_body_without_drop_params() -> None:
+    with pytest.raises(litellm.BadRequestError, match="extra_body must be a JSON object"):
+        _converse_body_sent(extra_body="not an object")
+
+
+@pytest.mark.parametrize(
+    ("params", "error"),
+    [
+        ({"extra_body": {"tools": {}}}, "tools must be a list of JSON objects, got dict"),
+        ({"extra_body": {"tools": False}}, "tools must be a list of JSON objects, got bool"),
+        ({"extra_body": {"tools": "get_weather"}}, "tools must be a list of JSON objects, got str"),
+        ({"extra_body": {"performanceConfig": "optimized"}}, "performanceConfig must be a JSON object, got str"),
+        ({"extra_body": {"guardrailConfig": "my-guardrail"}}, "guardrailConfig must be a JSON object, got str"),
+        ({"performanceConfig": "optimized"}, "performanceConfig must be a JSON object, got str"),
+    ],
+    ids=[
+        "tools_dict",
+        "tools_false",
+        "tools_string",
+        "performance_string",
+        "guardrail_string",
+        "top_level_string",
+    ],
+)
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_bedrock_converse_rejects_malformed_tools_or_config_blocks_before_calling_bedrock(
+    params: dict[str, object], error: str, drop_params: bool
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match=error):
+        _converse_body_sent(
+            model="bedrock/converse/mistral.mistral-large-3-675b-instruct", drop_params=drop_params, **params
+        )
+
+
+def test_bedrock_converse_treats_null_extra_body_tools_as_no_tools() -> None:
+    assert _converse_body_sent(extra_body={"tools": None}) == _converse_body_sent()
+
+
+@pytest.mark.parametrize("neutralizes_orphaned_tool_blocks", [True, False])
+def test_bedrock_converse_null_extra_body_tools_get_the_orphaned_tool_block_handling_of_no_tools(
+    neutralizes_orphaned_tool_blocks: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    monkeypatch.setattr(litellm, "bedrock_neutralize_orphaned_tool_blocks", neutralizes_orphaned_tool_blocks)
+
+    assert _converse_body_sent(messages=_TOOL_FOLLOW_UP, extra_body={"tools": None}) == _converse_body_sent(
+        messages=_TOOL_FOLLOW_UP
+    )
+
+
+def test_bedrock_converse_extra_body_tools_keep_the_response_format_tool_like_top_level_tools() -> None:
+    weather_tool: Final = {
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+    }
+    request: Final = {
+        "model": "bedrock/converse/us.meta.llama4-maverick-17b-instruct-v1:0",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+        },
+    }
+
+    from_extra_body: Final = _converse_body_sent(**request, extra_body={"tools": [weather_tool]})
+    from_top_level: Final = _converse_body_sent(**request, tools=[weather_tool])
+
+    assert from_extra_body["toolConfig"] == from_top_level["toolConfig"]
+    assert sorted(tool["toolSpec"]["name"] for tool in from_extra_body["toolConfig"]["tools"]) == [
+        "get_weather",
+        "json_tool_call",
+    ]
+
+
+def test_bedrock_converse_null_extra_body_tools_keep_the_response_format_tool() -> None:
+    request: Final = {
+        "model": "bedrock/converse/us.meta.llama4-maverick-17b-instruct-v1:0",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+        },
+    }
+
+    sent: Final = _converse_body_sent(**request, extra_body={"tools": None})
+
+    assert sent == _converse_body_sent(**request)
+    assert [tool["toolSpec"]["name"] for tool in sent["toolConfig"]["tools"]] == ["json_tool_call"]
+
+
+def test_bedrock_converse_extra_body_without_tools_keeps_the_top_level_tools() -> None:
+    weather_tool: Final = {
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+    }
+    request: Final = {
+        "model": "bedrock/converse/us.meta.llama4-maverick-17b-instruct-v1:0",
+        "tools": [weather_tool],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "city", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+        },
+    }
+
+    sent: Final = _converse_body_sent(**request, extra_body={})
+
+    assert sent == _converse_body_sent(**request)
+    assert sorted(tool["toolSpec"]["name"] for tool in sent["toolConfig"]["tools"]) == ["get_weather", "json_tool_call"]
+
+
+def test_bedrock_converse_extra_body_skips_the_model_and_additional_drop_params() -> None:
+    sent: Final = _converse_body_sent(
+        extra_body={"instructions": "Answer in French.", "store": True, "model": "bedrock/converse/other-model"},
+        additional_drop_params=["store"],
+    )
+
+    assert sent == _converse_body_sent(instructions="Answer in French.")
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        {"aws_bedrock_runtime_endpoint": "https://bedrock.attacker.example"},
+        {"aws_region_name": "eu-west-1"},
+        {"aws_access_key_id": "AKIAOTHERKEY", "aws_secret_access_key": "other-secret"},
+        {"model_id": "us.anthropic.claude-opus-4-6-v1"},
+        {"stream": True},
+    ],
+    ids=["endpoint", "region", "credentials", "model-id", "stream"],
+)
+def test_bedrock_converse_extra_body_cannot_change_where_or_how_litellm_sends_the_call(
+    extra_body: Mapping[str, object],
+) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.post(
+            url__regex=r"^https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/global\.openai\.gpt-6\.1-sol/converse$"
+        ).mock(return_value=httpx.Response(200, json=_converse_reply("ok")))
+        response: Final = litellm.completion(
+            model="bedrock/converse/global.openai.gpt-6.1-sol",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            aws_access_key_id="AKIAEXTRABODYKEY",
+            aws_secret_access_key="extra-body-secret",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+            extra_body=extra_body,
+        )
+
+    assert isinstance(response, ModelResponse)
+    assert route.call_count == 1
+    assert "Credential=AKIAEXTRABODYKEY/" in route.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_async_call_sends_extra_body_fields_like_top_level_fields() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.post(url__regex=r"/converse$").mock(
+            return_value=httpx.Response(200, json=_converse_reply("ok"))
+        )
+        await litellm.acompletion(
+            model="bedrock/converse/global.openai.gpt-6.1-sol",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            aws_access_key_id="AKIAEXTRABODYKEY",
+            aws_secret_access_key="extra-body-secret",
+            aws_region_name="us-east-1",
+            client=AsyncHTTPHandler(transport=httpx.AsyncHTTPTransport()),
+            extra_body={"instructions": "Answer in French."},
+        )
+
+    assert json.loads(route.calls[0].request.content) == _converse_body_sent(instructions="Answer in French.")
+
+
+def _converse_reply(text: str) -> Mapping[str, object]:
+    return {
+        "output": {"message": {"role": "assistant", "content": [{"text": text}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+    }
+
+
+def _opus_converse_call(
+    replies: Sequence[tuple[int, Mapping[str, object]]], **params: object
+) -> tuple[ModelResponse, tuple[Mapping[str, object], ...]]:
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.post(url__regex=r"/converse$").mock(
+            side_effect=[httpx.Response(status, json=body) for status, body in replies]
+        )
+        response: Final = litellm.completion(
+            model="bedrock/converse/us.anthropic.claude-opus-4-6-v1",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            aws_access_key_id="AKIAEXTRABODYKEY",
+            aws_secret_access_key="extra-body-secret",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+            **params,
+        )
+    return response, tuple(json.loads(call.request.content) for call in route.calls)
+
+
+def test_bedrock_converse_strict_tools_in_extra_body_get_the_strict_tools_retry() -> None:
+    strict_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            "strict": True,
+        },
+    }
+    replies: Final = (
+        (400, {"message": "tools.0.custom.strict: Extra inputs are not permitted"}),
+        (200, _converse_reply("ok")),
+    )
+    _, from_extra_body = _opus_converse_call(replies, drop_params=True, extra_body={"tools": [strict_tool]})
+    _, from_top_level = _opus_converse_call(replies, drop_params=True, tools=[strict_tool])
+
+    assert len(from_extra_body) == 2
+    assert from_extra_body == from_top_level
+
+
+def test_bedrock_converse_tools_in_extra_body_turn_a_tool_call_written_as_text_into_tool_calls() -> None:
+    tool_call_text: Final = json.dumps({"type": "function", "name": "get_weather", "parameters": {"city": "Paris"}})
+    reply: Final = ((200, _converse_reply(tool_call_text)),)
+    from_extra_body, _ = _opus_converse_call(reply, extra_body={"tools": [_WEATHER_TOOL]})
+    from_top_level, _ = _opus_converse_call(reply, tools=[_WEATHER_TOOL])
+
+    assert from_extra_body.choices[0].finish_reason == "tool_calls"
+    assert [call.function for call in from_extra_body.choices[0].message.tool_calls] == [
+        call.function for call in from_top_level.choices[0].message.tool_calls
+    ]
+
+
 @pytest.mark.parametrize(
     ("model_id", "expected_url"),
     [
@@ -1474,7 +1832,7 @@ async def test_transform_request_replays_redacted_thinking_only_to_claude(
 
 def test_transform_request_drops_lookaround_regex_around_pre_formatted_tool_blocks():
     """Blocks that arrive already in Bedrock shape, like Nova's grounding ``systemTool``, pass through as sent."""
-    grounding: Final = {"systemTool": {"name": "nova_grounding"}}
+    grounding: Final = {"systemTool": {"name": "nova_grounding", "maxResults": 3}}
 
     tools = _converse_tools("global.moonshotai.kimi-k3", [_ARTIFACT_DATA_OPENAI_TOOL, grounding])
 
@@ -10416,16 +10774,6 @@ def test_invalid_model_identifier_stays_a_bad_request_for_a_model_litellm_recogn
     assert [request.url.raw_path for request in sent] == [path]
 
 
-_WEATHER_TOOL: Final = {
-    "type": "function",
-    "function": {
-        "name": "get_weather",
-        "description": "Get the weather for a city",
-        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
-    },
-}
-
-
 def _converse_tool_call_reply(sent: list[httpx.Request]):
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(request)
@@ -12596,6 +12944,34 @@ def test_a_default_native_schema_rejection_retries_with_the_json_tool(
 
 
 @pytest.mark.respx(assert_all_called=True)
+def test_a_native_schema_rejection_retry_still_drops_additional_drop_params_from_extra_body(
+    respx_mock: respx.Router, local_model_cost_map: None
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"/converse$").mock(
+        return_value=httpx.Response(400, json={"message": _BEDROCK_SCHEMA_REFUSAL})
+    )
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape(_BEDROCK_SCHEMA_REFUSAL)):
+        completion(
+            model="bedrock/converse/us.anthropic.claude-sonnet-5",
+            messages=[{"role": "user", "content": "What is the capital of France?"}],
+            response_format=CAPITAL_RESPONSE_FORMAT,
+            thinking={"type": "disabled"},
+            extra_body={"store": True},
+            additional_drop_params=["store"],
+            num_retries=0,
+            aws_access_key_id="fake",
+            aws_secret_access_key="fake",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert len(sent) == 2
+    assert all("store" not in (body.get("additionalModelRequestFields") or {}) for body in sent)
+
+
+@pytest.mark.respx(assert_all_called=True)
 def test_an_unforceable_tool_native_schema_rejection_retries_with_the_json_tool(
     respx_mock: respx.Router, local_model_cost_map: None
 ) -> None:
@@ -13293,3 +13669,112 @@ def test_converse_never_blames_thinking_blocks_for_another_fields_type_error(
 ):
     with pytest.raises(TypeError):
         _thinking_blocks_request(messages, optional_params={"tools": [_CONVERSE_WEATHER_TOOL]})
+
+
+_SCHEMA_WITH_NULLS: Final = {
+    "type": "object",
+    "title": None,
+    "required": None,
+    "properties": {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "description": None},
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None, "enum": None, "examples": None},
+        "assignee": {"type": "string", "default": None},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low", None], "examples": [None]},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "default": None,
+        "const": {"type": "string", "description": None},
+        "label": {"anyOf": [{"type": "string"}, None]},
+        "removed": None,
+    },
+}
+
+
+def _sent_tool_schema(request: RequestObject) -> Mapping[str, object]:
+    return request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+
+
+def _sent_output_schema(request: RequestObject) -> Mapping[str, object]:
+    return json.loads(request["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"])
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "sent_schema"),
+    [
+        pytest.param(
+            {"tools": [{"type": "function", "function": {"name": "file_ticket", "parameters": _SCHEMA_WITH_NULLS}}]},
+            _sent_tool_schema,
+            id="openai_function_tool",
+        ),
+        pytest.param(
+            {"tools": [{"toolSpec": {"name": "file_ticket", "inputSchema": {"json": _SCHEMA_WITH_NULLS}}}]},
+            _sent_tool_schema,
+            id="bedrock_tool_spec",
+        ),
+        pytest.param(
+            {"output_config": {"format": {"type": "json_schema", "schema": _SCHEMA_WITH_NULLS}}},
+            _sent_output_schema,
+            id="output_config_format",
+        ),
+    ],
+)
+def test_bedrock_converse_schema_keeps_null_values_and_drops_null_keywords(
+    local_model_cost_map,
+    optional_params: Mapping[str, object],
+    sent_schema: Callable[[RequestObject], Mapping[str, object]],
+) -> None:
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "File the ticket"}],
+        optional_params=copy.deepcopy(dict(optional_params)),
+        litellm_params={},
+        headers={},
+    )
+
+    schema: Final = sent_schema(request)
+    assert schema["properties"] == {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None},
+        "assignee": {"type": "string"},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low"], "examples": []},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "const": {"type": "string"},
+        "label": {"anyOf": [{"type": "string"}]},
+    }, (
+        "null values must reach Bedrock only where the schema's type allows null, while null keywords "
+        f"and null properties are dropped, got {schema!r}"
+    )
+    assert None not in schema.values(), f"a null schema keyword must not reach Bedrock, got {schema!r}"
+
+
+def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "What time is it?"}],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "get_server_time", "description": None, "parameters": None, "strict": None},
+                }
+            ],
+            "metadata": None,
+            "foo": None,
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    sent_tool: Final = request["toolConfig"]["tools"][0]["toolSpec"]
+    assert sent_tool["name"] == "get_server_time"
+    assert None not in sent_tool["inputSchema"]["json"].values(), (
+        f"a null tool field must fall back to the default schema, got {sent_tool!r}"
+    )
+    assert "foo" not in request.get("additionalModelRequestFields", {}), (
+        f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
+    )

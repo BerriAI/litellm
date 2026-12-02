@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use serde_with::serde_as;
 
-use litellm_python_compat::pydantic::LaxI64;
+use litellm_python_compat::pydantic::ValidatedI64;
 
 use crate::serde_compat::FiniteF64;
 
@@ -9,11 +9,11 @@ use crate::serde_compat::FiniteF64;
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct OcrPageDimensions {
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub dpi: Option<i64>,
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub height: Option<i64>,
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub width: Option<i64>,
 }
 
@@ -30,7 +30,7 @@ pub struct OcrPageImage {
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct OcrPage {
-    #[serde_as(deserialize_as = "LaxI64")]
+    #[serde_as(deserialize_as = "ValidatedI64")]
     pub index: i64,
     pub markdown: String,
     pub images: Option<Vec<OcrPageImage>>,
@@ -43,13 +43,13 @@ pub struct OcrPage {
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct OcrUsageInfo {
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub pages_processed: Option<i64>,
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub pages_processed_annotation: Option<i64>,
     #[serde_as(deserialize_as = "Option<FiniteF64>")]
     pub credits: Option<f64>,
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub doc_size_bytes: Option<i64>,
     #[serde(flatten)]
     pub extra_fields: Map<String, Value>,

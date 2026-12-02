@@ -543,6 +543,7 @@ class Cache:
                     "port": port,
                     "password": password,
                     "redis_flush_size": redis_flush_size,
+                    "namespace": namespace,
                     "startup_nodes": redis_startup_nodes,
                     **kwargs,
                 }
@@ -558,6 +559,7 @@ class Cache:
                     port=port,
                     password=password,
                     redis_flush_size=redis_flush_size,
+                    namespace=namespace,
                     **kwargs,
                 )
         elif type == LiteLLMCacheType.REDIS_SEMANTIC:
@@ -662,9 +664,6 @@ class Cache:
             or self.type == LiteLLMCacheType.VALKEY_SEMANTIC
         ) and default_in_redis_ttl is not None:
             self.ttl = default_in_redis_ttl
-
-        if self.namespace is not None and isinstance(self.cache, RedisCache):
-            self.cache.namespace = self.namespace
 
     # Params whose values carry prompt content. Excluded from semantic-cache
     # scope keys so differently worded prompts share a bucket and match via

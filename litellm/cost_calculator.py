@@ -81,7 +81,7 @@ from litellm.litellm_core_utils.redact_messages import should_redact_message_log
 from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils
-from litellm.rust_bridge._native import NativeReceipt, billable_service_tier
+from litellm.rust_bridge._rust import RustReceipt, billable_service_tier
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.decisions import (
     DecisionsResponse,
@@ -1420,6 +1420,10 @@ def _extract_service_tier(source: object) -> str | None:
     return None
 
 
+def _no_usage(_key: str, /) -> None:
+    return None
+
+
 def get_usage_object(
     completion_response: object,
 ) -> Usage | None:
@@ -1428,7 +1432,7 @@ def get_usage_object(
         (
             completion_response.get("usage")
             if isinstance(completion_response, dict)
-            else getattr(completion_response, "get", lambda x: None)("usage")
+            else getattr(completion_response, "get", _no_usage)("usage")
         ),
     )
 
@@ -1450,7 +1454,9 @@ def get_usage_object(
         and ResponseAPILoggingUtils.is_response_api_usage(usage_obj)
     ):
         return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
-    elif TranscriptionUsageObjectTransformation.is_transcription_usage_object(usage_obj):
+    elif isinstance(usage_obj, BaseModel) and TranscriptionUsageObjectTransformation.is_transcription_usage_object(
+        usage_obj
+    ):
         return TranscriptionUsageObjectTransformation.transform_transcription_usage_object(
             cast(
                 TranscriptionUsageDurationObject | TranscriptionUsageTokensObject,
@@ -1978,6 +1984,61 @@ def _image_response_cost(
 _NO_HIDDEN_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+class _DumpedChatMessage(TypedDict, total=False):
+    provider_specific_fields: ReadOnly[Mapping[str, object] | None]
+
+
+class _DumpedChatChoice(TypedDict, total=False):
+    message: ReadOnly[_DumpedChatMessage]
+
+
+_DUMPED_CHAT_CHOICES: Final[TypeAdapter[Sequence[_DumpedChatChoice]]] = TypeAdapter(Sequence[_DumpedChatChoice])
+
+
+_USAGE_ITERATIONS: Final[TypeAdapter[Sequence[object] | None]] = TypeAdapter(Sequence[object] | None)
+
+
+def _stop_fields_of(completion_response: object) -> Mapping[str, object]:
+    """The Anthropic ``stop_reason`` and ``stop_details`` of a response: a Messages body carries them itself, a chat
+    completion on its first choice's ``provider_specific_fields``."""
+    if isinstance(completion_response, ModelResponse):
+        message: Final = next((choice.message for choice in completion_response.choices), None)
+        return as_str_mapping(attribute_or_none(message, "provider_specific_fields")) or _NO_HIDDEN_PARAMS
+    body: Final = as_str_mapping(completion_response) or _NO_HIDDEN_PARAMS
+    if "choices" not in body:
+        return body
+    try:
+        choices: Final = _DUMPED_CHAT_CHOICES.validate_python(body["choices"])
+    except ValidationError:
+        return _NO_HIDDEN_PARAMS
+    return next((choice.get("message", {}).get("provider_specific_fields") for choice in choices), None) or (
+        _NO_HIDDEN_PARAMS
+    )
+
+
+def _is_unbilled_anthropic_refusal(
+    completion_response: object, model: str | None, custom_llm_provider: str | None, usage: Usage | None
+) -> bool:
+    if usage is None:
+        return False
+    hidden_provider: Final = _hidden_params_of(completion_response).get("custom_llm_provider")
+    provider: Final = _get_provider_for_cost_calc(
+        model=model,
+        custom_llm_provider=custom_llm_provider or (hidden_provider if isinstance(hidden_provider, str) else None),
+    )
+    if provider != "anthropic":
+        return False
+    from litellm.llms.anthropic.cost_calculation import is_unbilled_refusal as is_unbilled_anthropic_refusal
+
+    try:
+        attempts: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations"))
+    except ValidationError:
+        return False
+    if attempts is not None and len(attempts) > 1:
+        return False
+    return is_unbilled_anthropic_refusal(_stop_fields_of(completion_response), usage.completion_tokens or 0)
+
+
 def _hidden_params_of(completion_response: object) -> Mapping[str, object]:
     return as_str_mapping(attribute_or_none(completion_response, "_hidden_params")) or _NO_HIDDEN_PARAMS
 
@@ -2099,7 +2160,7 @@ def rust_priced_cost(
 
 def store_receipt_breakdown(
     litellm_logging_obj: LitellmLoggingObject | None,
-    receipt: NativeReceipt,
+    receipt: RustReceipt,
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
@@ -2180,6 +2241,7 @@ def completion_cost(
         call_type = infer_call_type(call_type, completion_response) or "completion"
         if isinstance(completion_response, DecisionsResponse) and completion_response.usage is None:
             raise ValueError("Cannot calculate Decisions cost: provider did not report usage")
+        routed_provider: Final = custom_llm_provider
         if pricing_provider is not None:
             custom_llm_provider = pricing_provider  # rebind-ok: model_info.pricing_provider overrides the routing provider for cost-map lookups
 
@@ -2233,6 +2295,8 @@ def completion_cost(
             _without_provider_stated_cost(provider_usage_object) if custom_pricing else provider_usage_object
         )
         rerank_billed_units: RerankBilledUnits | None = None
+        if _is_unbilled_anthropic_refusal(completion_response, model, routed_provider, provider_usage_object):
+            return 0.0
 
         explicit_tier: Final = _normalize_service_tier(service_tier)
         if explicit_tier is not None:
@@ -3430,7 +3494,12 @@ def rerank_cost(
         )
 
         try:
-            model_info: ModelInfo | None = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+            model_info: ModelInfo | None = ModelInfo(
+                **cached_get_model_info_helper(
+                    model=model, custom_llm_provider=custom_llm_provider, preserve_unset_costs=True
+                ),
+                supported_openai_params=None,
+            )
         except Exception:
             model_info = None
 
