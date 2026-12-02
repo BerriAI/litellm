@@ -176,6 +176,29 @@ def test_only_an_uncapped_proxy_admin_grants_or_clears_personal_scope(gateway: G
         assert gateway.request("GET", "/key/list", key=member_key).is_success
 
 
+def test_personal_scope_needs_an_owner_that_is_a_stored_user(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = scenario.user(user_role="internal_user")
+        missing: Final = f"{owner}-never-created"
+        absent_owner_key: Final = str(gateway.post("/key/generate", {"user_id": missing})["key"])
+        scenario.cleanups.callback(scenario.delete_key, absent_owner_key)
+        personal: Final = scenario.key(user_id=owner, allowed_scope="personal")
+
+        refusals: Final = {
+            "generate": gateway.request("POST", "/key/generate", {"user_id": missing, "allowed_scope": "personal"}),
+            "enable": gateway.request("POST", "/key/update", {"key": absent_owner_key, "allowed_scope": "personal"}),
+            "transfer": gateway.request("POST", "/key/update", {"key": personal, "user_id": missing}),
+        }
+        assert {path: response.status_code for path, response in refusals.items()} == {
+            "generate": 400,
+            "enable": 400,
+            "transfer": 400,
+        }, {path: response.text for path, response in refusals.items()}
+        info: Final = object_value(gateway.request("GET", "/key/info", key=personal).json()["info"])
+        assert (info["user_id"], info["allowed_scope"]) == (owner, "personal")
+        assert gateway.request("POST", "/key/update", {"key": personal, "models": []}).is_success
+
+
 def test_personal_key_cannot_impersonate(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         owner: Final = scenario.user(user_role="proxy_admin")

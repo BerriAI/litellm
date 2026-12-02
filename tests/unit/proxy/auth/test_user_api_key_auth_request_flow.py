@@ -12521,7 +12521,7 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
     )
     limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
     await limiter.async_pre_call_hook(
-        UserAPIKeyAuth(api_key=hash_token(api_key), team_rpm_limit=1000, **scopes),
+        UserAPIKeyAuth.model_validate({"api_key": hash_token(api_key), "team_rpm_limit": 1000, **scopes}),
         DualCache(),
         {"model": "gpt-5.6", "messages": []},
         "acompletion",
@@ -12529,7 +12529,9 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
     user_api_key_cache: Final = DualCache()
     await cache_key_object(
         hashed_token=hash_token(api_key),
-        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), team_rpm_limit=1, models=["gpt-5.6"], **scopes),
+        user_api_key_obj=UserAPIKeyAuth.model_validate(
+            {"token": hash_token(api_key), "team_rpm_limit": 1, "models": ["gpt-5.6"], **scopes}
+        ),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=None,
     )

@@ -144,7 +144,7 @@ def test_personal_key_without_an_owner_reads_no_daily_activity():
 async def test_model_call_is_served_from_the_cached_key_without_a_scope_read(cached_scope: str | None):
     stored = _StoredScope("personal")
     key = _key(allowed_scope=cached_scope)
-    assert await enforce_key_scope(key, "/v1/chat/completions", "POST", {}, False, stored) is key
+    assert await enforce_key_scope(key, "/v1/chat/completions", "POST", b"", False, stored) is key
     assert stored.reads == []
 
 
@@ -152,7 +152,7 @@ async def test_model_call_is_served_from_the_cached_key_without_a_scope_read(cac
 async def test_key_capped_after_it_was_cached_is_denied_management_routes():
     stored = _StoredScope("personal")
     with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(allowed_scope=None), "/user/list", "GET", {}, False, stored)
+        await enforce_key_scope(_key(allowed_scope=None), "/user/list", "GET", b"", False, stored)
     assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
     assert stored.reads == [OWN_TOKEN]
 
@@ -160,7 +160,7 @@ async def test_key_capped_after_it_was_cached_is_denied_management_routes():
 @pytest.mark.asyncio
 async def test_key_uncapped_after_it_was_cached_regains_management_routes():
     allowed = await enforce_key_scope(
-        _key(allowed_scope="personal"), "/user/list", "GET", {}, False, _StoredScope(None)
+        _key(allowed_scope="personal"), "/user/list", "GET", b"", False, _StoredScope(None)
     )
     assert allowed.allowed_scope is None
 
@@ -168,7 +168,7 @@ async def test_key_uncapped_after_it_was_cached_regains_management_routes():
 @pytest.mark.asyncio
 async def test_self_read_carries_the_stored_scope_to_the_handler():
     allowed = await enforce_key_scope(
-        _key(allowed_scope=None), "/user/daily/activity", "GET", {}, False, _StoredScope("personal")
+        _key(allowed_scope=None), "/user/daily/activity", "GET", b"", False, _StoredScope("personal")
     )
     assert allowed.allowed_scope == "personal"
 
@@ -177,20 +177,20 @@ async def test_self_read_carries_the_stored_scope_to_the_handler():
 @pytest.mark.parametrize("route", ["/key/info", "/v1/models"])
 async def test_personal_key_cannot_impersonate_even_on_routes_it_may_call(route: str):
     with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(), route, "GET", {}, True, _StoredScope("personal"))
+        await enforce_key_scope(_key(), route, "GET", b"", True, _StoredScope("personal"))
     assert denied.value.code == "403"
 
 
 @pytest.mark.asyncio
 async def test_uncapped_key_may_still_impersonate():
     key = _key()
-    assert await enforce_key_scope(key, "/key/info", "GET", {}, True, _StoredScope(None)) is key
+    assert await enforce_key_scope(key, "/key/info", "GET", b"", True, _StoredScope(None)) is key
 
 
 @pytest.mark.asyncio
 async def test_scope_this_proxy_does_not_know_is_denied_outside_model_routes():
     with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(), "/key/info", "GET", {}, False, _StoredScope("from-a-newer-version"))
+        await enforce_key_scope(_key(), "/key/info", "GET", b"", False, _StoredScope("from-a-newer-version"))
     assert denied.value.code == "403"
 
 
@@ -198,7 +198,7 @@ async def test_scope_this_proxy_does_not_know_is_denied_outside_model_routes():
 @pytest.mark.parametrize("cached_scope", [None, "personal"])
 async def test_key_whose_stored_row_is_gone_is_denied_rather_than_read_as_uncapped(cached_scope: str | None):
     with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(allowed_scope=cached_scope), "/user/list", "GET", {}, False, _no_row)
+        await enforce_key_scope(_key(allowed_scope=cached_scope), "/user/list", "GET", b"", False, _no_row)
     assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
 
 
@@ -209,7 +209,7 @@ async def test_scope_read_failure_is_a_refusal_the_db_unavailable_fallback_does_
     read: Callable[[str], Awaitable[StoredKeyScope | None]], cached_scope: str | None
 ):
     with pytest.raises(ProxyException) as refused:
-        await enforce_key_scope(_key(allowed_scope=cached_scope), "/user/list", "GET", {}, False, read)
+        await enforce_key_scope(_key(allowed_scope=cached_scope), "/user/list", "GET", b"", False, read)
     assert (refused.value.code, refused.value.param) == ("503", "allowed_scope")
     assert PrismaDBExceptionHandler.is_database_connection_error(refused.value) is False
     assert refused.value.__cause__ is None
@@ -219,21 +219,21 @@ async def test_scope_read_failure_is_a_refusal_the_db_unavailable_fallback_does_
 @pytest.mark.parametrize("route", ["/user/daily/activity", "/key/info"])
 async def test_personal_key_cached_under_a_previous_owner_reads_nothing_until_it_is_refreshed(route: str):
     with pytest.raises(ProxyException) as denied:
-        await enforce_key_scope(_key(), route, "GET", {}, False, _StoredScope("personal", user_id="new-owner"))
+        await enforce_key_scope(_key(), route, "GET", b"", False, _StoredScope("personal", user_id="new-owner"))
     assert denied.value.code == "403"
 
 
 @pytest.mark.asyncio
 async def test_uncapped_key_is_not_denied_for_an_owner_change():
     key = _key()
-    assert await enforce_key_scope(key, "/user/list", "GET", {}, False, _StoredScope(None, user_id="new-owner")) is key
+    assert await enforce_key_scope(key, "/user/list", "GET", b"", False, _StoredScope(None, user_id="new-owner")) is key
 
 
 @pytest.mark.asyncio
 async def test_session_token_is_not_a_stored_key_and_reads_no_scope():
     stored = _StoredScope("personal")
     session = _key(is_session_token=True)
-    assert await enforce_key_scope(session, "/user/list", "GET", {}, False, stored) is session
+    assert await enforce_key_scope(session, "/user/list", "GET", b"", False, stored) is session
     assert stored.reads == []
 
 

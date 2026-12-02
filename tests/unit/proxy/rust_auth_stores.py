@@ -850,7 +850,9 @@ class UncappedKeyScopeWriter:
 def key_scope_writer(monkeypatch: pytest.MonkeyPatch) -> UncappedKeyScopeWriter:
     writer: Final = UncappedKeyScopeWriter()
     answer: Final = rust_database.repository
-    monkeypatch.setattr(
-        rust_database, "repository", lambda kind: answer(kind) or (writer if kind is RustKeyRepository else None)
-    )
+
+    def repository(kind: type[object]) -> object:
+        return answer(kind) or (writer if kind is RustKeyRepository else None)
+
+    monkeypatch.setattr(rust_database, "repository", repository)
     return writer

@@ -23,7 +23,7 @@ from litellm.repositories.base_repository import (
     record_to_dict,
 )
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.rust_bridge._rust import RustKeyRepository
+from litellm.rust_bridge._rust import RustDatabaseFailure, RustKeyRepository
 
 if TYPE_CHECKING:
     from prisma.models import (
@@ -69,6 +69,8 @@ class StoredKeyScope:
     user_id: str | None
     allowed_scope: str | None
 
+
+STORED_KEY_SCOPE_READ_FAILURES: Final = (RustDatabaseFailure, rust_database.NoDatabaseConnected)
 
 _CACHED_KEY: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 

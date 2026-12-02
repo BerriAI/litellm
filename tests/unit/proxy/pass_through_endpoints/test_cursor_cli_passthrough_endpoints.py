@@ -399,10 +399,9 @@ def member_gateway(
     cache: Final = UserApiKeyCache()
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     key: Final = "sk-cursor-default-member"
-    cache.set_cache(
-        key=AuthObject.virtual_key(hash_token(key)),
-        value=UserAPIKeyAuth(token=hash_token(key), user_id="default-member", team_id="default-team"),
-    )
+    stored_key: Final = UserAPIKeyAuth(token=hash_token(key), user_id="default-member", team_id="default-team")
+    rust_auth_stores.key.rows[hash_token(key)] = stored_key.model_dump(include={"token", "user_id", "team_id"})
+    cache.set_cache(key=AuthObject.virtual_key(hash_token(key)), value=stored_key)
     cache.set_cache(
         key=AuthObject.user("default-member"),
         value=LiteLLM_UserTable(user_id="default-member", user_role=LitellmUserRoles.INTERNAL_USER),

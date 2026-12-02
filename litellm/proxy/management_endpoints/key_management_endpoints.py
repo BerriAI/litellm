@@ -1653,6 +1653,21 @@ async def _stored_user_role(prisma_client: PrismaClient | None, user_id: str | N
     return user_row.user_role if user_row is not None else None
 
 
+async def _check_personal_scope_owner_is_stored(prisma_client: PrismaClient | None, user_id: str | None) -> None:
+    owner: Final = (
+        None
+        if prisma_client is None or user_id is None
+        else await _prisma_table(UserRepository(prisma_client, use_writer=True)).find_unique(where={"user_id": user_id})
+    )
+    if owner is None:
+        raise ProxyException(
+            message="allowed_scope needs a key owned by an existing user.",
+            type=ProxyErrorTypes.bad_request_error,
+            param="allowed_scope",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+
+
 def validated_customer_key_metadata(
     metadata: object,
     existing_metadata: object,
@@ -1695,6 +1710,8 @@ async def _common_key_generation_helper(
         data.user_id,
         data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
     )
+    if data.allowed_scope is not None:
+        await _check_personal_scope_owner_is_stored(prisma_client, data.user_id)
 
     acting_as_team_admin: Final = _team_admin_requests_member_key(
         data=data,
@@ -3498,13 +3515,19 @@ async def prepare_key_update_data(
         await _check_key_semantic_cache_update(data, existing_key_row, user_api_key_dict, prisma_client)
         raise_on_logging_credential_change(data.metadata, existing_key_row, user_api_key_dict)
         await _check_customer_header_team_change(data, existing_key_row, user_api_key_dict, prisma_client)
+        scope: Final = (
+            data.allowed_scope if "allowed_scope" in data.model_fields_set else existing_key_row.allowed_scope
+        )
+        owner_id: Final = data.user_id if "user_id" in data.model_fields_set else existing_key_row.user_id
         check_allowed_scope_change(
             user_api_key_dict,
             "allowed_scope" in data.model_fields_set,
-            data.allowed_scope if "allowed_scope" in data.model_fields_set else existing_key_row.allowed_scope,
-            data.user_id if "user_id" in data.model_fields_set else existing_key_row.user_id,
+            scope,
+            owner_id,
             data.metadata if "metadata" in data.model_fields_set else existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request and row models declare `metadata` as bare dict
         )
+        if scope is not None and data.model_fields_set & {"allowed_scope", "user_id"}:
+            await _check_personal_scope_owner_is_stored(prisma_client, owner_id)
     if data.router_settings is not None or (
         "router_settings" not in data.model_fields_set
         and "team_id" in data.model_fields_set
@@ -6130,7 +6153,7 @@ async def generate_key_helper_fn(
     updated_by: str | None = None,
     allowed_routes: list | None = None,
     key_type: str | None = None,
-    allowed_scope: str | None = None,
+    allowed_scope: object = None,
     sso_user_id: str | None = None,
     object_permission_id: str | None = None,  # object_permission_id <-> LiteLLM_ObjectPermissionTable
     object_permission: LiteLLM_ObjectPermissionBase | None = None,

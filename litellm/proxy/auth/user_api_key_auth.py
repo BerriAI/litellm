@@ -21,7 +21,7 @@ import fastapi
 from fastapi import HTTPException, Request, WebSocket, status
 from fastapi.security.api_key import APIKeyHeader
 from pydantic import TypeAdapter, ValidationError
-from starlette.datastructures import Headers, QueryParams
+from starlette.datastructures import Headers
 from starlette.exceptions import WebSocketException
 from starlette.requests import ClientDisconnect
 
@@ -2168,11 +2168,17 @@ async def user_api_key_auth_builder(
             return authenticated
         if not actor_is_master_key:
             denied_key = authenticated  # rebind-ok: see above
+        impersonation: Final = read_impersonation_request(
+            Headers(scope=request.scope) if "headers" in request.scope else Headers()
+        )
         actor: Final = (
-            authenticated if actor_is_master_key else await _within_key_scope(authenticated, request, route, rust_host)
+            authenticated
+            if actor_is_master_key
+            else await _within_key_scope(authenticated, request, route, impersonation is not None)
         )
         return await _apply_impersonation_if_requested(
             actor=actor,
+            impersonation=impersonation,
             request=request,
             request_data=request_data,
             route=route,
@@ -2206,18 +2212,17 @@ async def _fetch_key_scope(hashed_token: str) -> StoredKeyScope | None:
 
 
 async def _within_key_scope(
-    key: UserAPIKeyAuth, request: Request, route: str, host: "PythonAuthHost"
+    key: UserAPIKeyAuth, request: Request, route: str, is_impersonating: bool
 ) -> UserAPIKeyAuth:
     async def stored_scope(hashed_token: str) -> StoredKeyScope | None:
         return await bounded_db_lookup(_fetch_key_scope(hashed_token), name="key_scope")
 
-    headers: Final = Headers(scope=request.scope) if "headers" in request.scope else Headers()
     return await enforce_key_scope(
         key,
         route,
         RouteChecks.get_request_method(request=request),
-        QueryParams(request.scope.get("query_string", b"")),
-        read_impersonation_request(headers) is not None,
+        request.scope.get("query_string", b""),
+        is_impersonating,
         stored_scope,
     )
 
@@ -2239,6 +2244,7 @@ def _impersonation_actor_is_master_key(outcome: "RustAuthOutcome", api_key: str,
 
 async def _apply_impersonation_if_requested(
     actor: UserAPIKeyAuth,
+    impersonation: ImpersonationRequest | None,
     request: Request,
     request_data: Mapping[str, object],
     route: str,
@@ -2250,9 +2256,6 @@ async def _apply_impersonation_if_requested(
     model_max_budget_limiter: _UserModelBudgetLimiter,
     actor_is_master_key: bool,
 ) -> UserAPIKeyAuth:
-    impersonation: Final = read_impersonation_request(
-        Headers(scope=request.scope) if "headers" in request.scope else Headers()
-    )
     if impersonation is None:
         return actor
 
