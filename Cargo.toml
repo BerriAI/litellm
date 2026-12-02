@@ -93,6 +93,11 @@ pdf-extract = "=0.12.1"
 minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "macros", "fuel", "serde", "unstable_machinery"] }
 toml = "0.8"
 toml_edit = "0.22"
+clap_complete = "=4.6.12"
+rustyline = "=19.0.0"
+keyring = "=4.2.0"
+typify = "=0.10.2"
+webbrowser = "=1.2.8"
 phf = { version = "0.13", features = ["macros"] }
 globset = "0.4"
 rstest = "0.26.1"

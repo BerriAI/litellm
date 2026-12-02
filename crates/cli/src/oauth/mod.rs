@@ -29,6 +29,9 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_CALLBACK_REQUESTS: usize = 8;
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
 const EXPIRY_SKEW_SECONDS: u64 = 30;
+/// What the CLI asks for: the management scopes only.
+const SCOPE: &str = "admin:read admin:write";
+const AGGREGATE_RESOURCE_PATH: &str = "/mcp";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -57,6 +60,8 @@ pub enum AuthError {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CliAuthDiscovery {
     pub contract_version: u32,
+    /// The public base URL of the gateway.
+    pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub device_authorization_endpoint: String,
@@ -93,6 +98,15 @@ pub fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// The aggregate resource `{public_base}/mcp` (RFC 8707). The management API admits a CLI token only
+/// when its audience is this resource, so both login flows ask for it.
+pub fn aggregate_resource(discovery: &CliAuthDiscovery) -> String {
+    format!(
+        "{}{AGGREGATE_RESOURCE_PATH}",
+        discovery.issuer.trim_end_matches('/')
+    )
 }
 
 /// Reads the login contract; it must offer `S256` and be a version this CLI knows.
@@ -284,6 +298,8 @@ pub async fn login_loopback(
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("code_challenge", &pkce::challenge_s256(&verifier))
         .append_pair("code_challenge_method", "S256")
+        .append_pair("scope", SCOPE)
+        .append_pair("resource", &aggregate_resource(discovery))
         .append_pair("state", state.expose());
     show(authorize.as_str());
     let code = tokio::time::timeout(LOGIN_TIMEOUT, await_callback(listener, &state))
@@ -299,6 +315,7 @@ pub async fn login_loopback(
                 ("redirect_uri", &redirect_uri),
                 ("client_id", &client_id),
                 ("code_verifier", verifier.as_str()),
+                ("resource", &aggregate_resource(discovery)),
             ],
         )
         .await?;
@@ -316,7 +333,14 @@ pub async fn login_device(
     let start_path = endpoint_path(base, &discovery.device_authorization_endpoint)?;
     let token_path = endpoint_path(base, &discovery.token_endpoint)?;
     let start: DeviceStart = client
-        .post_form(&start_path, &[("client_id", &client_id)])
+        .post_form(
+            &start_path,
+            &[
+                ("client_id", &client_id),
+                ("scope", SCOPE),
+                ("resource", &aggregate_resource(discovery)),
+            ],
+        )
         .await?;
     show(&start);
     let mut interval = Duration::from_secs(start.interval.unwrap_or(5));

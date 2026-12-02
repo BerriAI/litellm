@@ -4,7 +4,8 @@ use std::time::Duration;
 use litellm_cli::oauth::device::{PollStep, next_step};
 use litellm_cli::oauth::pkce::{Verifier, challenge_s256};
 use litellm_cli::oauth::{
-    AuthError, CliAuthDiscovery, check_discovery, login_loopback, parse_callback, refresh,
+    AuthError, CliAuthDiscovery, aggregate_resource, check_discovery, login_device, login_loopback,
+    parse_callback, refresh,
 };
 use litellm_cli::store::{CredentialStore, FileStore, StoredCredentials};
 use litellm_util::secret::SecretValue;
@@ -56,6 +57,7 @@ fn callback_accepts_the_code_only_with_the_right_state_and_path() {
 fn discovery(methods: &[&str], version: u32) -> CliAuthDiscovery {
     CliAuthDiscovery {
         contract_version: version,
+        issuer: "http://127.0.0.1".into(),
         authorization_endpoint: "http://127.0.0.1/authorize".into(),
         token_endpoint: "http://127.0.0.1/token".into(),
         device_authorization_endpoint: "http://127.0.0.1/oauth/device_authorization".into(),
@@ -98,6 +100,7 @@ fn endpoints_on_another_origin_are_refused() {
 
 fn gateway_discovery(origin: &str) -> CliAuthDiscovery {
     let mut found = discovery(&["S256"], 1);
+    found.issuer = origin.to_owned();
     found.authorization_endpoint = format!("{origin}/authorize");
     found.token_endpoint = format!("{origin}/token");
     found.device_authorization_endpoint = format!("{origin}/oauth/device_authorization");
@@ -109,7 +112,7 @@ fn gateway_discovery(origin: &str) -> CliAuthDiscovery {
 // played by an HTTP client that follows the redirect_uri of the authorization URL.
 async fn login_with_browser(
     state_override: Option<&str>,
-) -> (Result<StoredCredentials, AuthError>, Vec<String>) {
+) -> (Result<StoredCredentials, AuthError>, Vec<String>, Option<String>) {
     let script = Script::start(|seen| match seen.target.as_str() {
         "/register" => Reply::json(201, r#"{"client_id":"cid-1"}"#),
         "/token" => Reply::json(
@@ -141,17 +144,18 @@ async fn login_with_browser(
         });
     };
     let result = login_loopback(&client, &base, &gateway_discovery(&origin), &show).await;
+    let authorize_url = seen_url.lock().unwrap().clone();
     let bodies = script
         .seen()
         .iter()
         .map(|s| String::from_utf8_lossy(&s.body).into_owned())
         .collect();
-    (result, bodies)
+    (result, bodies, authorize_url)
 }
 
 #[tokio::test]
 async fn loopback_login_exchanges_the_code_with_the_verifier() {
-    let (result, bodies) = login_with_browser(None).await;
+    let (result, bodies, _) = login_with_browser(None).await;
     let creds = result.unwrap();
     assert_eq!(creds.access_token.expose(), "at-1");
     let token_request = bodies
@@ -163,7 +167,7 @@ async fn loopback_login_exchanges_the_code_with_the_verifier() {
 
 #[tokio::test]
 async fn loopback_callback_rejects_wrong_state_and_the_login_fails() {
-    let (result, bodies) = login_with_browser(Some("forged")).await;
+    let (result, bodies, _) = login_with_browser(Some("forged")).await;
     assert!(matches!(result, Err(AuthError::Callback(_))));
     assert!(
         !bodies
@@ -235,4 +239,62 @@ async fn refresh_reuse_error_clears_credentials_and_exits_3() {
     assert!(store.load("default").unwrap().is_none());
     let cli_error = litellm_cli::exit::CliError::from(error);
     assert_eq!(cli_error.exit as u8, 3);
+}
+
+fn form_value(body: &str, key: &str) -> Option<String> {
+    url::form_urlencoded::parse(body.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+// The management API admits a CLI token only for the aggregate resource `{public_base}/mcp`
+// (E-T1-6, server lane 8318a095b1), so the authorization code flow asks for it twice: in the
+// authorization request and in the code exchange.
+#[tokio::test]
+async fn authorization_code_login_requests_the_aggregate_resource_and_admin_scopes() {
+    let (result, bodies, authorize_url) = login_with_browser(None).await;
+    result.unwrap();
+    let authorize = Url::parse(&authorize_url.unwrap()).unwrap();
+    let pairs: std::collections::BTreeMap<_, _> = authorize.query_pairs().into_owned().collect();
+    let resource = pairs["resource"].clone();
+    assert!(resource.ends_with("/mcp") && !resource.contains("//mcp"), "{resource}");
+    assert_eq!(pairs["scope"], "admin:read admin:write");
+    let exchange = bodies
+        .iter()
+        .find(|b| b.contains("grant_type=authorization_code"))
+        .unwrap();
+    assert_eq!(form_value(exchange, "resource").unwrap(), resource);
+}
+
+#[tokio::test]
+async fn device_login_requests_the_aggregate_resource_and_admin_scopes() {
+    let script = Script::start(|seen| match seen.target.as_str() {
+        "/register" => Reply::json(201, r#"{"client_id":"cid-1"}"#),
+        "/oauth/device_authorization" => Reply::json(
+            200,
+            r#"{"device_code":"dc","user_code":"UC","verification_uri":"http://x/device","expires_in":600,"interval":0}"#,
+        ),
+        "/token" => Reply::json(200, r#"{"access_token":"at","expires_in":3600}"#),
+        _ => Reply::json(404, "{}"),
+    })
+    .await;
+    let base = script.url();
+    let origin = base.as_str().trim_end_matches('/').to_owned();
+    let found = gateway_discovery(&origin);
+    login_device(&script.client(), &base, &found, &|_| {}).await.unwrap();
+    let start = script
+        .seen()
+        .into_iter()
+        .find(|s| s.target == "/oauth/device_authorization")
+        .unwrap();
+    let body = String::from_utf8(start.body).unwrap();
+    assert_eq!(form_value(&body, "resource").unwrap(), aggregate_resource(&found));
+    assert_eq!(form_value(&body, "scope").unwrap(), "admin:read admin:write");
+}
+
+#[test]
+fn the_aggregate_resource_is_the_issuer_with_the_mcp_path() {
+    let mut found = discovery(&["S256"], 1);
+    found.issuer = "https://gw.example.test/".into();
+    assert_eq!(aggregate_resource(&found), "https://gw.example.test/mcp");
 }

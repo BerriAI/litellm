@@ -26,6 +26,9 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
+clap_complete.workspace = true
+rustyline.workspace = true
+webbrowser.workspace = true
 url.workspace = true
 jiff.workspace = true
 sha2.workspace = true
@@ -36,3 +39,8 @@ futures-util.workspace = true
 http.workspace = true
 ulid.workspace = true
 thiserror.workspace = true
+# The OS keyring is used only where its store is part of the platform (OD-5: no Linux Secret
+# Service, which would bring D-Bus into the static musl build, until it is shown to build).
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+keyring.workspace = true
+

@@ -5,6 +5,7 @@
 //! `LITELLM_API_KEY` variable is the way to authenticate.
 
 mod file;
+mod keyring;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub use file::{FileStore, check_private_mode, write_private};
+pub use keyring::{BackendError, KeyringStore, SecretBackend, open as open_store};
 
 pub const CONFIG_DIR_VAR: &str = "LITELLM_CONFIG_DIR";
 pub const API_KEY_VAR: &str = "LITELLM_API_KEY";
