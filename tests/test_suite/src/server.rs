@@ -114,7 +114,18 @@ impl ServerProcess {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Result<ServerProcess, SupportError> {
-        let binary = binary_path()?;
+        ServerProcess::spawn_binary(&binary_path()?, case, config_toml, args, env)
+    }
+
+    /// As [`ServerProcess::spawn`], with a given server binary (a previous release for rollback
+    /// drills; no freshness check is made).
+    pub fn spawn_binary(
+        binary: &Path,
+        case: &str,
+        config_toml: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<ServerProcess, SupportError> {
         let config_path = dist_dir(case)?.join(CONFIG_FILE);
         let port = free_port()?;
         let mut config: toml::Table = toml::from_str(config_toml)

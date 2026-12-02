@@ -4,6 +4,7 @@ mod coverage_gate;
 mod db;
 mod deps;
 mod deps_p3;
+mod drill;
 mod gates;
 mod gen_guardrails;
 mod gen_integrations;

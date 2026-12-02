@@ -8,6 +8,7 @@ pub mod billing;
 pub mod browser;
 pub mod catalog_fixture;
 pub mod console;
+pub mod drill_probe;
 pub mod env;
 pub mod fake_anthropic;
 pub mod fake_destination;

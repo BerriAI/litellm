@@ -7476,6 +7476,7 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 **回滚只在 Rust 系统内部进行**：
 - 版本回退：回退到上一个 Rust 版本。schema 变更遵循 §9 的 DDL 流程，并保证同一 schema 版本内的二进制可以互相回退；跨 schema 的回退需要按 §9 的"备份 → 重建 → 恢复"执行。
 - 功能开关：新上线的能力（新 provider 家族、新端点族、智能路由、guardrail 等）在引导配置中可单独关闭，故障时只关闭出问题的能力。
+  - **实现期回写（P12 drills，协调者裁定 2026-12-02）** **[设计方决定]**：设计未点名配置键与错误，裁定如下，默认全部开启、随下次启动生效（引导配置，不热加载）。端点族：`[endpoints] disabled`，封闭集合（chat、completions、messages、embeddings、responses、realtime、files、batches、fine_tuning、images、audio、videos、moderations、rerank、ocr、assistants、search、vector_stores、containers、evals、skills、gemini（`/v1beta` 路由）、a2a（agent card、消息路由、`/v1/agents`）、passthrough（登记端点与内置 provider 路由，路径是运营数据，故在 passthrough 层内拒绝）；覆盖由已服务路由表（`data_plane_document`）派生，路由不属任何族且不在显式豁免清单即测试失败），关闭的族在认证与准入之前返回 503 `capability_disabled`，不预留、不计费、不调上游。provider 家族：`[providers] disabled`（provider id 或别名，未知名称退出码 2），其 deployment 不进入配置快照，只由它们服务的 group 在调度前被拒绝，不计费。guardrail：`[guardrails] enabled = false`，实例与挂载不进入快照，调用不再做 guardrail 评估。智能路由：`[routing] smart_enabled = false`，router profile 不进入快照。策略所需的 guardrail 因 guardrail 开关关闭而不在快照中时，按 §8.23 fail_closed（503 `policy_unresolvable`），不静默跳过；pipeline 步骤引用的 guardrail 与 `add` 中的同样处理。
 - 配置回退：配置与路由策略的变更有审计记录与版本，可回退到上一个已知良好的版本。
 - 由于没有退路，切换后的第一个周期按值守模式运行：缩短告警阈值，并保持实现团队随时待命。
 
@@ -7498,6 +7499,8 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 PITR 前先停用所有数据面与旧恢复 worker 的写入及上游调用能力，确认旧 worker 已终止，保留原集群快照、完整可用 WAL、timeline history 与备份，不能在恢复新库后覆盖这些证据。PITR 只恢复指定时间点的数据库状态，不会撤销之后发生的上游费用。原时间线须在隔离环境恢复，经过损坏范围检查后提取恢复点到停写点的 operation、reservation、价格版本、租户归属、结算和幂等墓碑，不能仅按 provider 账单创建缺少本地归属的新记录。时间点与时间线语义参见 [PostgreSQL PITR 文档](https://www.postgresql.org/docs/15/continuous-archiving.html)，核对日期为 2026-10-31
 
 新库在核对完成前保持维护模式，禁止新计费调用与自动恢复重放。用原 operation/event id 幂等导入可信记录，在隔离状态重建并核对预算账户与 rollup，保留可能已发送调用的 uncertain 责任及预占。provider 账单仅作为用量证据，必须能关联到本地 operation，汇总金额不能替代租户归属。证据不足或原时间线无法恢复时保持阻断并升级人工处理，不能默认零费用、释放未知预占或承诺无损恢复。恢复门禁还要核对恢复点之后的 key 吊销、权限收窄与资源删除，避免旧权限或已删除正文复活。只有责任记录、预算、去重与授权状态均核对完成并留存审计，才允许解除维护模式
+
+**实现期回写（P12 drills，协调者裁定 2026-12-02）** **[设计方决定]**：设计没有点名机制，取最小实现。① 维护开关是引导配置，进入与解除只能在两次启动之间观察到：每个实例启动时在 `pg_advisory_xact_lock` 下比较开关与最近一条 `maintenance.entered` 或 `maintenance.lifted` 审计行，状态变化时写一行（`actor_kind = system`，`actor_id = instance:<id>`，`details` 含 `previous_state`、`state`，解除时另含 `restore_gate_verified`）；写不出来则启动失败（`maintenance_audit_failed`），同状态的其他实例不重复写。执行解除的人没有进入进程，其身份由部署系统的变更记录给出。② 恢复门禁是 `litellm-server restore-gate --file --actor`：只在 `billing.maintenance = true` 下运行，actor 须是活跃的 `platform_admin`（同 `billing-import`），输入是在隔离的原时间线上提取的恢复点之后事实（JSON 行：`key_revoked`、`response_deleted`，以及经各资源自己仓库删除或收窄的 `team_deleted`、`project_deleted`、`credential_deleted`、`mcp_server_deleted`、`prompt_deleted`、`grant_revoked`、`membership_removed`、`model_group_deleted`、`deployment_deleted`、`search_tool_deleted`、`agent_deleted`），逐条幂等地重新应用（key 经 `KeyRepo::revoke`，写 `key.revoke` 审计与配置 revision；响应软删除并写 `restore_gate.response_deleted`），全部成功后写 `restore_gate.verified`。解除维护时若该行晚于最近的 `maintenance.entered` 则 `restore_gate_verified = true`，否则只记 WARN `maintenance_lifted_without_restore_gate`，不阻止启动（维护模式也用于恢复之外的场合）。③ 上述记录类型各自走所属仓库的删除或撤回（含其级联、revision 与审计行），这些资源的仓库均有删除或收窄操作，没有 DESIGN-GAP；尚无记录类型的其他资源登记在 live 验收登记册。
 
 V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区域副本与只读的跨区域入口。
 

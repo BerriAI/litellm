@@ -516,3 +516,55 @@ async fn a_margin_that_starts_after_a_job_was_priced_does_not_price_its_settleme
     })
     .await;
 }
+
+/// A rolling release ends the instance that was polling a job (design 13, 8.18.6.3): its poll never
+/// returns, its claim lapses, another instance takes the job over, finishes it and settles it once,
+/// and nothing is left uncertain.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_job_whose_instance_ended_mid_poll_is_finished_by_another_instance() {
+    bounded(async {
+        let w = Arc::new(world("jobs_instance_ended").await);
+        let owner = w.owner().await;
+        let row = w.create(&owner).await.unwrap();
+        w.due(&row.job).await;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *locked(&w.stub.hold_poll) = Some(Arc::clone(&hold));
+        w.stub.script([Poll::Terminal(JobTerminal::Completed)]);
+        let ended = {
+            let w = Arc::clone(&w);
+            tokio::spawn(async move { w.pass().await })
+        };
+        loop {
+            if w.stub.seen_refs.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The instance goes away with its poll in flight: nothing it held is ever released.
+        ended.abort();
+        *locked(&w.stub.hold_poll) = None;
+        sqlx::query!(
+            "UPDATE async_jobs SET poll_lease_until = now() - interval '1 second' WHERE job_id = $1",
+            row.job.as_str()
+        )
+        .execute(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        w.due(&row.job).await;
+        w.pass().await;
+        let after = w.row(&row.job).await;
+        assert_eq!(after.state, AsyncJobState::Finished, "the other instance finished the job");
+        assert_eq!(after.poll_generation, 2);
+        assert_eq!(w.op_state(row.operation).await, "settled");
+        let uncertain = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = 'uncertain'"#
+        )
+        .fetch_one(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(uncertain, 0);
+        Arc::try_unwrap(w).ok().expect("the world is released").close().await;
+    })
+    .await;
+}

@@ -45,6 +45,11 @@ path = "bin/bench_sql_checks.rs"
 name = "billing_probe"
 path = "bin/billing_probe.rs"
 
+# The disaster-recovery drill probe (design 13.1: RTO timeline and ledger check).
+[[bin]]
+name = "drill_probe"
+path = "bin/drill_probe.rs"
+
 [[bin]]
 name = "stdio_mcp_fixture"
 path = "bin/stdio_mcp_fixture.rs"
@@ -74,6 +79,7 @@ litellm-infra-catalog.workspace = true
 litellm-ports.workspace = true
 litellm-app.workspace = true
 litellm-infra-http.workspace = true
+humantime.workspace = true
 litellm-infra-providers-core.workspace = true
 litellm-infra-providers-anthropic.workspace = true
 litellm-infra-providers-compat.workspace = true

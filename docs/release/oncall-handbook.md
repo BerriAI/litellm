@@ -116,7 +116,7 @@ Use this when one new capability (a provider family, an endpoint family, smart r
 
 1. Change the capability's switch in the bootstrap configuration and validate the file with `litellm-server check-config <file>`. Expected result is exit code 0.
 2. Roll the change out by restarting the instances one at a time, draining each first (see "Draining an instance"). The bootstrap configuration is read at start, in the `bootstrap_config` startup step.
-3. Verify. Requests for that capability are refused with the documented error and other capabilities are unaffected. The change appears in `audit_log`.
+3. Verify. Requests for that capability are refused with the documented error and other capabilities are unaffected. The change appears in `audit_log`. Switching guardrails off while a policy requires a guardrail refuses that policy's requests with 503 `policy_unresolvable`; detach the policy first if its traffic has to flow without the guardrail.
 
 ## Reverting a price catalog change
 
