@@ -9,6 +9,7 @@ pub mod alerting;
 pub mod apply_guardrail;
 pub mod auth;
 pub mod auth_v1;
+pub mod capability_switch;
 pub mod client_ip;
 pub mod console;
 pub mod content_filter;

@@ -373,17 +373,32 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// One chat call of `key` to the group `chat-main` of the local gateway on `port`: the status
 /// (`0` when the transport failed) and the `x-request-id` header and body.
 pub(super) async fn chat(port: u16, key: &str) -> (u16, Option<String>, String) {
+    call(
+        port,
+        key,
+        "/v1/chat/completions",
+        r#"{"model":"chat-main","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#,
+    )
+    .await
+}
+
+/// One POST of `body` to `path` of the local gateway on `port` with `key`: the status (`0` when the
+/// transport failed), the `x-request-id` header and the body.
+pub(super) async fn call(
+    port: u16,
+    key: &str,
+    path: &str,
+    body: &str,
+) -> (u16, Option<String>, String) {
     let client = reqwest::Client::builder()
         .timeout(CALL_TIMEOUT)
         .build()
         .unwrap();
     let sent = client
-        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .post(format!("http://127.0.0.1:{port}{path}"))
         .bearer_auth(key)
         .header("content-type", "application/json")
-        .body(
-            r#"{"model":"chat-main","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#,
-        )
+        .body(body.to_owned())
         .send()
         .await;
     let reply = match sent {

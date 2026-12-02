@@ -60,7 +60,7 @@ use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
-use litellm_app::providers::aliases::{AliasTable, AliasedSource};
+use litellm_app::providers::aliases::{AliasTable, AliasedSource, CapabilitySwitches};
 use litellm_app::resources::BindingSealer;
 use litellm_app::responses::ResponseStore;
 use litellm_app::responses::background::BackgroundRegistry;
@@ -75,7 +75,10 @@ use litellm_app::session_summary::SessionSummaries;
 use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
-use litellm_domain::ids::{ApiKeyId, EventId, InstanceId, OrgId};
+use litellm_domain::ids::{
+    ApiKeyId, CredentialId, EventId, GrantId, InstanceId, McpServerId, MembershipId, OrgId,
+    ProjectId, PromptId, TeamId,
+};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
@@ -99,23 +102,27 @@ use litellm_infra_postgres::error::PoolError;
 use litellm_infra_postgres::event_log::PgEventPayloads;
 use litellm_infra_postgres::health_checks::PgHealthChecks;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
+use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
+use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::{PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
+use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
-use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate};
+use litellm_infra_postgres::restore_gate::{Applied, PgRestoreGate, Resource, ResourceState};
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_providers_anthropic::SkillsDeps;
 use litellm_infra_providers_compat::adapter::CompatDeps;
 use litellm_infra_providers_compat::quirks::builtin_registry;
@@ -150,13 +157,16 @@ use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::health::HealthStore;
 use litellm_ports::idempotency::IdempotencyLedger;
 use litellm_ports::keys::{KeyRepo, KeyWrite};
+use litellm_ports::mcp::McpServerRepo;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
 use litellm_ports::passthrough::PassthroughCredentials;
-use litellm_ports::provider::{PriceLookup, ProviderRegistry};
+use litellm_ports::platform::PromptRepo;
+use litellm_ports::provider::{PriceLookup, ProviderId, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::session::SocketDialer;
 use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
+use litellm_ports::tenancy::{CascadeMode, TenancyRepo};
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -721,6 +731,7 @@ async fn start(
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
     let providers = provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
+    check_disabled_providers(cfg, &providers.registry, &boot.aliases)?;
     let search_providers = p9_wiring::search_providers(&providers.registry);
     model_info_loop(
         cfg,
@@ -2131,8 +2142,14 @@ async fn load_config(
             format!("litellm_listen_{}", instance_suffix(life.instance)),
         )
         .with_metrics(Arc::clone(&platform)),
-        aliases,
-    );
+        aliases.clone(),
+    )
+    .with_switches(CapabilitySwitches::new(
+        cfg.providers.disabled.iter().cloned(),
+        &aliases,
+        cfg.guardrails.enabled,
+        cfg.routing.smart_enabled,
+    ));
     let (reloader, snapshot) = Reloader::new(
         source,
         PgCatalogStore::new(pools, Arc::new(UlidGen)),
@@ -2649,6 +2666,14 @@ async fn http_listen(
                 Some(search) => search.merge(inference),
                 None => inference,
             }));
+            let routes = if cfg.endpoints.disabled.is_empty() {
+                routes
+            } else {
+                routes.layer(axum::middleware::from_fn_with_state(
+                    Arc::new(cfg.endpoints.disabled.clone()),
+                    litellm_api_http::capability_switch::gate,
+                ))
+            };
             (routes, Some(agents_admin))
         }
         None => (Router::new(), None),
@@ -3268,6 +3293,20 @@ enum GateRecord {
     KeyRevoked { key_id: ApiKeyId },
     /// A response the original timeline deleted (`responses.deleted_at`).
     ResponseDeleted { response_id: String },
+    /// A team the original timeline deleted (its keys are revoked, `CascadeMode::Revoke`).
+    TeamDeleted { team_id: TeamId },
+    /// A project the original timeline deleted.
+    ProjectDeleted { project_id: ProjectId },
+    /// A credential the original timeline deleted.
+    CredentialDeleted { credential_id: CredentialId },
+    /// An MCP server the original timeline deleted.
+    McpServerDeleted { server_id: McpServerId },
+    /// A prompt the original timeline deleted.
+    PromptDeleted { prompt_id: PromptId },
+    /// A grant the original timeline revoked (narrowing of access).
+    GrantRevoked { grant_id: GrantId },
+    /// A membership the original timeline removed (narrowing of a role).
+    MembershipRemoved { membership_id: MembershipId },
 }
 
 /// `restore-gate --file <jsonl> --actor <email>`: re-applies the revocations and deletions the
@@ -3379,6 +3418,15 @@ async fn apply_gate(
                     ),
                 )
             }
+            other => {
+                let (kind, id, applied) = remove_resource(&gate, pools, &actor_id, other)
+                    .await
+                    .map_err(gate_failed)?;
+                (
+                    applied,
+                    format!(r#"{{"kind":"{kind}","id":"{id}","status":"{applied:?}"}}"#),
+                )
+            }
         };
         match applied {
             Applied::Reapplied => reapplied += 1,
@@ -3467,4 +3515,129 @@ async fn record_maintenance_trail(
         }
     }
     Ok(())
+}
+
+/// Every provider named in `providers.disabled` must exist in this build (by id or alias), so a
+/// typo does not leave the provider on while the operator believes it is off.
+fn check_disabled_providers(
+    cfg: &BootstrapConfig,
+    registry: &ProviderRegistry,
+    aliases: &AliasTable,
+) -> Result<(), StartupError> {
+    for name in &cfg.providers.disabled {
+        let known =
+            aliases.target(name).is_some() || registry.get(&ProviderId(name.clone())).is_some();
+        if !known {
+            return Err(fail(
+                BOOTSTRAP_CONFIG,
+                Exit::Config,
+                "providers_disabled_unknown",
+            )(format!(
+                "providers.disabled names `{name}`, which is not a provider of this build"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The audit entry a repository takes the actor and event id from when it audits a gate removal.
+fn gate_audit(actor_id: &str) -> AuditEntry {
+    AuditEntry {
+        id: EventId::new(ulid::Ulid::new()),
+        actor_kind: AuditActorKind::User,
+        actor_id: actor_id.to_owned(),
+        action: "restore_gate.reapply",
+        target_kind: "restore_gate",
+        target_id: String::new(),
+        org: None,
+        details: serde_json::json!({ "source": "restore_gate" }),
+    }
+}
+
+/// Removes the resource a record names through the resource's own repository (its cascade, its
+/// revision bump and its audit row), unless the restored database no longer has it alive. A
+/// credential, grant or membership is deleted for good, so a missing row is `Absent`.
+async fn remove_resource(
+    gate: &PgRestoreGate,
+    pools: &PgPools,
+    actor_id: &str,
+    record: &GateRecord,
+) -> Result<(&'static str, String, Applied), String> {
+    let (kind, resource, id): (&'static str, Resource, ulid::Ulid) = match record {
+        GateRecord::TeamDeleted { team_id } => ("team_deleted", Resource::Team, team_id.ulid()),
+        GateRecord::ProjectDeleted { project_id } => {
+            ("project_deleted", Resource::Project, project_id.ulid())
+        }
+        GateRecord::CredentialDeleted { credential_id } => (
+            "credential_deleted",
+            Resource::Credential,
+            credential_id.ulid(),
+        ),
+        GateRecord::McpServerDeleted { server_id } => {
+            ("mcp_server_deleted", Resource::McpServer, server_id.ulid())
+        }
+        GateRecord::PromptDeleted { prompt_id } => {
+            ("prompt_deleted", Resource::Prompt, prompt_id.ulid())
+        }
+        GateRecord::GrantRevoked { grant_id } => {
+            ("grant_revoked", Resource::Grant, grant_id.ulid())
+        }
+        GateRecord::MembershipRemoved { membership_id } => (
+            "membership_removed",
+            Resource::Membership,
+            membership_id.ulid(),
+        ),
+        GateRecord::KeyRevoked { .. } | GateRecord::ResponseDeleted { .. } => {
+            return Err("not a resource record".to_owned());
+        }
+    };
+    let state = gate
+        .resource_state(resource, to_uuid(id))
+        .await
+        .map_err(|error| error.to_string())?;
+    match state {
+        ResourceState::Gone => return Ok((kind, id.to_string(), Applied::Absent)),
+        ResourceState::Deleted => return Ok((kind, id.to_string(), Applied::AlreadyApplied)),
+        ResourceState::Alive => {}
+    }
+    let audit = gate_audit(actor_id);
+    let tenancy = PgTenancyRepo::new(pools);
+    let removed = match record {
+        GateRecord::TeamDeleted { team_id } => tenancy
+            .delete_team(&audit, *team_id, CascadeMode::Revoke, None)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::ProjectDeleted { project_id } => tenancy
+            .delete_project(&audit, *project_id)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::CredentialDeleted { credential_id } => tenancy
+            .delete_credential(&audit, *credential_id)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::GrantRevoked { grant_id } => tenancy
+            .revoke_grant(&audit, *grant_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::MembershipRemoved { membership_id } => tenancy
+            .remove_member(&audit, *membership_id)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        GateRecord::McpServerDeleted { server_id } => PgMcpServerRepo::new(pools)
+            .delete(&audit, *server_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::PromptDeleted { prompt_id } => PgPromptRepo::new(pools)
+            .soft_delete(&audit, *prompt_id)
+            .await
+            .map_err(|error| error.to_string()),
+        GateRecord::KeyRevoked { .. } | GateRecord::ResponseDeleted { .. } => {
+            Err("not a resource record".to_owned())
+        }
+    };
+    removed.map(|()| (kind, id.to_string(), Applied::Reapplied))
 }
