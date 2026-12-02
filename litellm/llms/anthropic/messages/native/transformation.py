@@ -61,6 +61,7 @@ from ...common_utils import (
     strip_advisor_blocks_from_messages,
     strip_encrypted_reasoning_blocks_from_anthropic_messages,
     strip_unsignable_thinking_blocks_for_claude,
+    supports_per_turn_effort,
     tools_without_custom_field,
 )
 from .mid_conversation_system import (
@@ -279,7 +280,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     ) -> Sequence[Mapping[str, object]]:
         if not has_beta_headers_config(self._resolved_provider):
             return messages
-        gated: Final = strip_beta_gated_system_messages(messages, frozenset(), drop_params=drop_params)
+        gated: Final = strip_beta_gated_system_messages(
+            messages, frozenset(), drop_params=drop_params, supports_per_turn_effort=False
+        )
         log_beta_gated_strips(gated.stripped, model=model, provider=self._resolved_provider)
         return _MESSAGE_MAPPINGS.validate_python(gated.messages) if gated.stripped else messages
 
@@ -835,6 +838,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare dict
                 messages,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare list
                 drop_params=getattr(litellm_params, "drop_params", None),
+                supports_per_turn_effort=supports_per_turn_effort(model, self._resolved_provider, litellm_params),
             )
             if self.strips_beta_gated_fields_from_final_headers()
             else unstripped_native_request(anthropic_messages_optional_request_params, messages)  # pyright: ignore[reportUnknownArgumentType]  # the base signature types these as bare dicts

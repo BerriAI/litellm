@@ -1566,7 +1566,6 @@ from .exceptions import (
     ModelNotMappedError as ModelNotMappedError,
 )
 from .budget_manager import BudgetManager
-from .router import Router
 from .assistants.main import *
 from .batches.main import *
 from .images.main import *
@@ -1706,6 +1705,7 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 if TYPE_CHECKING:
     from . import fine_tuning as fine_tuning
+    from .router import Router as Router
     from . import anthropic_interface as anthropic
     from . import anthropic_interface as anthropic_interface
     from . import guardrails as guardrails
