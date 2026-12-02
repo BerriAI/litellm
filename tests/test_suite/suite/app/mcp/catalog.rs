@@ -1807,6 +1807,7 @@ async fn semantic_filter_tool_source_only_names_tools_the_caller_reaches() {
                 },
                 priced_at: Timestamp::UNIX_EPOCH,
                 max_output: 0,
+                carried: &[],
             };
             source
                 .candidates(&call, request_tools)

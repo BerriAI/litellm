@@ -82,7 +82,7 @@ use crate::resources::ResourceRefSet;
 
 pub use assistants_runs::{AssistantsRunCreate, DONE_FRAME, RunMeta, RunShown, RunStart};
 pub use attached::{
-    AttachedCall, AttachedDraft, AttachedError, AttachedFailure, AttachedItem, AttachedPlan,
+    AttachedCall, AttachedCarry, AttachedDraft, AttachedError, AttachedFailure, AttachedItem, AttachedPlan,
     AttachedReject, AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, RequestEdge, expand,
 };
 pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};

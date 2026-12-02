@@ -280,6 +280,35 @@ pub struct AttachedCall<'a> {
     pub priced_at: jiff::Timestamp,
     /// The output token cap the call is admitted with.
     pub max_output: u64,
+    /// What the earlier operations of this request carried for the later ones, oldest first.
+    pub carried: &'a [AttachedCarry],
+}
+
+/// A value one attached operation hands to a later one of the same request (see
+/// [`AttachedRun::carry`]). Read back by type.
+#[derive(Clone)]
+pub struct AttachedCarry(Arc<dyn std::any::Any + Send + Sync>);
+
+impl AttachedCarry {
+    pub fn new<T: std::any::Any + Send + Sync>(value: T) -> AttachedCarry {
+        AttachedCarry(Arc::new(value))
+    }
+
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+}
+
+impl std::fmt::Debug for AttachedCarry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachedCarry").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for AttachedCarry {
+    fn eq(&self, other: &AttachedCarry) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// The catalog entry an attached call is priced by.
@@ -340,6 +369,10 @@ pub struct AttachedRun {
     pub reject: Option<AttachedReject>,
     /// Gateway headers the operation adds to the response of the request.
     pub response_headers: Vec<(String, String)>,
+    /// State this operation hands to the later operations of the same request. It lives in the
+    /// pre-call phase of this request only: never in the body, so a client cannot set it and it
+    /// is never sent upstream or stored.
+    pub carry: Option<AttachedCarry>,
 }
 
 /// Why an attached operation stops the request.
@@ -406,6 +439,7 @@ impl AttachedRun {
             rewrite: None,
             reject: None,
             response_headers: Vec::new(),
+            carry: None,
         }
     }
 }
@@ -484,6 +518,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             price,
             priced_at,
             max_output,
+            carried: &[],
         };
         self.svc.attached.plan(&call).await
     }
@@ -587,6 +622,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             price: f.price,
             priced_at: f.frozen.priced_at,
             max_output: f.max_output,
+            carried: &[],
         };
         for item in f
             .attached
@@ -672,6 +708,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             return Err(error.into());
         }
         let mut body = f.body.clone();
+        let mut carried: Vec<AttachedCarry> = Vec::new();
         for item in &pre {
             let call = AttachedCall {
                 principal: &f.principal,
@@ -686,10 +723,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 price: f.price,
                 priced_at: f.frozen.priced_at,
                 max_output: f.max_output,
+                carried: &carried,
             };
             let mut run = svc.attached.run(&call, item).await;
             let rewrite = run.rewrite.take();
             let reject = run.reject.take();
+            carried.extend(run.carry.take());
             f.response_headers
                 .extend(std::mem::take(&mut run.response_headers));
             let key = key_of(f.request_id, 0, f.part(), item.slot);
