@@ -635,6 +635,21 @@ def test_perplexity_decider_latest_shares_current_version_metadata(local_model_c
     assert alias is version
 
 
+# Perplexity documents the shared tool interface for all Agent API models (2026-11-30).
+# https://docs.perplexity.ai/docs/cookbook/articles/multi-provider-orchestration/README
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_perplexity_agent_rows_advertise_web_search_and_function_calling(path: Path) -> None:
+    rows: Final = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    missing: Final = sorted(
+        key
+        for key, row in rows.items()
+        if isinstance(row, dict)
+        and (row.get("litellm_provider"), row.get("mode")) == ("perplexity", "responses")
+        and not (row.get("supports_web_search") is True and row.get("supports_function_calling") is True)
+    )
+    assert missing == []
+
+
 def _sampling_flags_across_provider_twins(prices: Mapping[str, Mapping[str, object]], key: str) -> frozenset[object]:
     bare: Final = key.split("/")[-1]
     twins: Final = tuple(twin for twin in (bare, f"vertex_ai/{bare}", f"gemini/{bare}") if twin in prices)
