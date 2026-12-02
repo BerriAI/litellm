@@ -97,6 +97,7 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import (
 from litellm.proxy.pass_through_endpoints.background_response_settlement import (
     PrismaBackgroundResponseSettlementStore,
 )
+from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
 from litellm.proxy.utils import ProxyLogging, hash_token
@@ -4555,8 +4556,6 @@ async def test_a_resumed_background_response_poll_has_no_headers_without_an_open
 
 @pytest.mark.asyncio
 async def test_a_vertex_interaction_poll_gets_no_token_when_the_proxy_holds_no_vertex_credential() -> None:
-    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
-
     minted_with: Final[list[object]] = []
 
     async def mint(
@@ -4577,9 +4576,7 @@ async def test_a_vertex_interaction_poll_gets_no_token_when_the_proxy_holds_no_v
     assert minted_with == []
 
 
-def _two_vertex_projects() -> "PassthroughEndpointRouter":
-    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
-
+def _two_vertex_projects() -> PassthroughEndpointRouter:
     router: Final = PassthroughEndpointRouter()
     router.add_vertex_credentials(project_id="proj-a", location="global", vertex_credentials='{"sa": "a"}')
     router.add_vertex_credentials(project_id="proj-b", location="us-central1", vertex_credentials='{"sa": "b"}')
