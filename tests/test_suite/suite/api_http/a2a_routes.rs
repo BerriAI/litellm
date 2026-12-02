@@ -46,6 +46,7 @@ enum Next {
 }
 
 struct Stub {
+    agent: litellm_domain::ids::AgentId,
     next: Mutex<Next>,
     cards: Mutex<Vec<(String, String)>>,
     calls: Mutex<Vec<(String, String, Vec<u8>)>>,
@@ -105,6 +106,7 @@ impl AgentCalls for Stub {
         {
             Next::NotFound => Err(AppError::NotFound),
             _ => Ok(AgentChatResponse {
+                agent: self.agent,
                 ratelimit: None,
                 body: AgentChatBody::Complete(json!({
                     "id": "chatcmpl-1",
@@ -140,6 +142,7 @@ impl AgentCalls for Stub {
             Next::Events { frames, stall } => AgentBody::Sse(stream_of(frames, stall)),
         };
         Ok(AgentResponse {
+            agent: self.agent,
             ratelimit: None,
             body,
         })
@@ -148,6 +151,7 @@ impl AgentCalls for Stub {
 
 fn stub(next: Next) -> Arc<Stub> {
     Arc::new(Stub {
+        agent: litellm_domain::ids::AgentId::new(ulid::Ulid::new()),
         next: Mutex::new(next),
         cards: Mutex::new(Vec::new()),
         calls: Mutex::new(Vec::new()),
@@ -582,6 +586,58 @@ async fn a_card_and_a_call_are_recorded_on_the_a2a_surface_with_their_principal(
                 .iter()
                 .all(|r| r.key_id.is_some() && r.org_id.is_some() && r.team_id.is_some())
         );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_agent_a_call_and_an_agent_chat_resolved_to_is_recorded() {
+    use super::request_log_mw::{Recorder, hook, records};
+    bounded(async {
+        let site = Site::open("http_a2a_log_agent", Setup::default(), 100).await;
+        let service = stub(Next::Json(
+            200,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ));
+        let sink = Arc::new(Recorder::default());
+        let app = app_logged(&site, &service, None, 1024, Some(hook(sink.clone(), 20)));
+        let (status, _, _) = send(
+            &app,
+            request("POST", "/a2a/planner", Some(site.key()), Body::from(RPC)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = records(&sink, 1).await;
+        assert_eq!(seen[0].agent_id, Some(service.agent));
+        // A call the agent was never found for names no agent.
+        *service.next.lock().unwrap() = Next::NotFound;
+        let (status, _, _) = send(
+            &app,
+            request("POST", "/a2a/ghost", Some(site.key()), Body::from(RPC)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "a JSON-RPC refusal travels as 200");
+        let seen = records(&sink, 2).await;
+        assert!(seen.iter().filter(|r| r.agent_id.is_none()).count() == 1);
+
+        // The same for a chat addressed to an agent by model name.
+        let sink = Arc::new(Recorder::default());
+        *service.next.lock().unwrap() = Next::Json(200, json!({}));
+        let chat_app = site.app_with_agents_logged(service.clone(), hook(sink.clone(), 20));
+        let (status, _, _) = send(
+            &chat_app,
+            post_json(
+                "/v1/chat/completions",
+                Some(site.key()),
+                &json!({"model": "a2a/planner", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = records(&sink, 1).await;
+        assert_eq!(seen[0].agent_id, Some(service.agent));
         site.close().await;
     })
     .await;

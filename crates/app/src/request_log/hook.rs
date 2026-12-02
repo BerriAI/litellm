@@ -334,6 +334,11 @@ impl RequestLogContext {
         });
     }
 
+    /// The agent an A2A call or an `a2a/<agent>` chat resolved to.
+    pub fn set_agent(&self, agent: AgentId) {
+        self.with(|f| f.agent = Some(agent));
+    }
+
     /// What admission attributed the call to: the end user the request resolved to and the
     /// effective tags (the checked ones, never the raw request values). Calls the gateway makes
     /// for the request (a judge, an embedding) are admitted under the same context, so what they
