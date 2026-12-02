@@ -13,7 +13,7 @@ use ipnet::IpNet;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::ids::{
-    ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+    AgentId, ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::KeyHash;
@@ -189,6 +189,7 @@ macro_rules! key_record {
         Ok(Some(PrincipalRecord {
             key: KeyRecord {
                 id: ApiKeyId::new(from_uuid(r.id)),
+                agent: r.agent_id.map(|a| AgentId::new(from_uuid(a))),
                 lineage_root: ApiKeyId::new(from_uuid(r.lineage_root_id)),
                 org: OrgId::new(from_uuid(r.org_id)),
                 team: TeamId::new(from_uuid(r.team_id)),
@@ -234,7 +235,7 @@ async fn lookup(
         r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
                   k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.allowed_search_tools, k.policies,
-                  k.name AS "key_name?", k.allowed_tags, k.default_tags,
+                  k.name AS "key_name?", k.agent_id, k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, COALESCE(r.limit_policy, rt.policy) AS limit_policy, r.limit_version,
                   r.logging_policy,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
@@ -270,7 +271,7 @@ async fn lookup_id(
         r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
                   k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.allowed_search_tools, k.policies,
-                  k.name AS "key_name?", k.allowed_tags, k.default_tags,
+                  k.name AS "key_name?", k.agent_id, k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, COALESCE(r.limit_policy, rt.policy) AS limit_policy, r.limit_version,
                   r.logging_policy,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,

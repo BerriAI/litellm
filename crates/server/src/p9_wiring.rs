@@ -7,14 +7,15 @@ use std::sync::Arc;
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
-    agents, mcp_settings, policies, prompts, router_profiles, sandbox, search_tools,
-    subscription_accounts,
+    agent_identity, agents, mcp_settings, policies, prompts, router_profiles, sandbox,
+    search_tools, subscription_accounts,
 };
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
 use litellm_api_http::inference::traces::{self, TracesApi};
 use litellm_api_http::search::{self, SearchApi};
+use litellm_app::agents::identity::AgentIdentityAdmin;
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
     SystemTeamSealer,
@@ -40,6 +41,7 @@ use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
+use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
@@ -360,6 +362,14 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         )),
         identity.edge(),
     );
+    let identity_routes = agent_identity::router(
+        identity.admin_auth(),
+        Arc::new(AgentIdentityAdmin::new(
+            identity.directory.clone(),
+            PgAgentIdentityRepo::new(pools),
+        )),
+        identity.edge(),
+    );
     search
         .merge(probe_routes)
         .merge(allowance_routes)
@@ -369,6 +379,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(mcp_settings_routes)
         .merge(subscription_routes)
         .merge(router_profile_routes)
+        .merge(identity_routes)
 }
 
 /// The harness session service over PostgreSQL, the sandbox runner and the sandbox billing.

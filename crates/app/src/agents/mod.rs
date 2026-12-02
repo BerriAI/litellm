@@ -2,6 +2,7 @@
 
 pub mod call;
 pub mod flows;
+pub mod identity;
 pub mod kill_switch;
 pub mod sealer;
 pub mod service;

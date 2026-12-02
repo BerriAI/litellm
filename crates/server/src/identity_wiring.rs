@@ -180,7 +180,7 @@ pub(crate) struct Identity {
     admin_auth: PgAdminAuth,
     sessions: Arc<PgSessions>,
     edge: PublicEdge,
-    directory: IdentityDirectory<PgIdentityRepo>,
+    pub(crate) directory: IdentityDirectory<PgIdentityRepo>,
     evaluator: Arc<LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>>,
     service: Arc<LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>>,
     license_repo: PgLicenseRepo,

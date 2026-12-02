@@ -3,6 +3,7 @@
 //! Trait contracts and shared wire types between the application layer and infrastructure.
 
 pub mod a2a;
+pub mod agent_identity;
 pub mod admin;
 pub mod alerting;
 pub mod async_jobs;

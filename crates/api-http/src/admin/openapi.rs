@@ -307,6 +307,8 @@ pub struct GrantBody {
         super::router_profiles::create,
         super::router_profiles::update,
         super::router_profiles::remove,
+        super::agent_identity::issuers,
+        super::agent_identity::status,
     ),
     components(schemas(
         ErrorEnvelope, ErrorBody, IssuedSecret, PlaygroundKeyReply, KeyView, KeyPage, VersionReply,

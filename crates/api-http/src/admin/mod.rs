@@ -9,6 +9,7 @@
 //! are paged by `?cursor=&limit=` (default 50, at most 200). Errors are
 //! `{"error": {"code", "message", "details"}}`.
 
+pub mod agent_identity;
 pub mod agents;
 pub mod analytics;
 pub mod audit;

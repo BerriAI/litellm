@@ -13,6 +13,7 @@ pub mod admin_pricing;
 pub mod admin_router_profiles;
 pub mod admin_tenancy;
 pub mod admin_users;
+pub mod agent_identities;
 pub mod agents;
 pub mod alerting;
 pub mod async_jobs;
