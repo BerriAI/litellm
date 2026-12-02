@@ -33,6 +33,11 @@ Every price in a row lowers to one `Price { meter, channel, when }` and its `Uni
   - `Decisions` (`_decisions`, OpenAI `/v1/decisions`) overrides single online fields, and a missing price is the full online rate
 - Off-peak and `Adjustments` are never prices
   - Off-peak swaps in other token rates while a UTC window is open
+- `Meter::charge` says what a price charges for, and a row declares a rate when a price it lists charges for the call itself (`Charge::Call`)
+  - Tokens, characters, seconds, images, pixels, video, queries, OCR pages, guardrail units and video clips charge for the call
+  - Cache rates (`Charge::Cache`) and tool fees such as web search or a code interpreter session (`Charge::Tool`) bill beside a call price, and off-peak prices only stand in for one, so none of them prices a call alone
+  - A price the catalog cannot read, or a key it does not know, charges for nothing
+  - Python reads rates by key spelling instead, on purpose for now. See [../cost/AGENTS.md](../cost/AGENTS.md#scope) for which calls this path prices and the plan to move Python onto it
   - `Adjustments` multiplies a priced call for region, residency, geo or `speed: fast`
 - `Billing` on `Prices` holds row attributes that change how its prices apply (text unit, band edge, cache-read fallback, wall clock, web search unit, tier scope)
   - `lower.rs` derives it from the row and its `litellm_provider`, so `litellm-cost` holds no provider list
@@ -91,7 +96,7 @@ Each line is main's behavior kept on purpose. Fixing one is a separate behavior 
 
 The price vocabulary lives in `litellm-cost`, and only this crate knows JSON key names
 
-A new `N`, image size or resolution in an existing key shape parses with no Rust change. A new unit, token kind, feature or tier needs a variant in `litellm-cost` plus its spelling in `wire/flat_key.rs` and `FLAT_KEY_PATTERN` in `schema.rs`
+A new `N`, image size or resolution in an existing key shape parses with no Rust change. A new unit, token kind, feature or tier needs a variant in `litellm-cost`, with the `Charge` its price makes, plus its spelling in `wire/flat_key.rs` and `FLAT_KEY_PATTERN` in `schema.rs`
 
 `Prices::try_from` is the strict lowering the catalog checks use. `billed_prices` lowers the same row for billing and never fails, because a deployment's `model_info` merged over a catalog row can hold what the checks reject. It reads the row the way Python's two pricing paths did
 
