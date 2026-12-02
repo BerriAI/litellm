@@ -874,7 +874,7 @@ async def test_jwt_user_model_budget_normalizes_claude_picker_hex_id(
         assert isinstance(outcome.denial, RustDenial.BudgetExceeded)
         assert (outcome.denial.entity_type, outcome.denial.entity_id) == ("user", "u1")
     else:
-        assert not outcome.denied
+        assert not outcome.is_denied
 
 
 @pytest.mark.asyncio
