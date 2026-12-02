@@ -9157,7 +9157,9 @@ def test_neutralize_orphaned_tool_blocks_rewrites_when_no_tools():
     (#24158, #27138)."""
     messages = _orphaned_tool_history_messages()
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     serialized = json.dumps(result)
     assert "tool_calls" not in serialized
@@ -9196,7 +9198,9 @@ def test_neutralize_orphaned_tool_blocks_rewrites_tool_result_only_history():
         {"role": "tool", "tool_call_id": "call_xyz", "content": "lookup result"},
     ]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     assert not any(m.get("role") in ("tool", "function") for m in result)
     serialized = json.dumps(result)
@@ -9233,7 +9237,9 @@ def test_neutralize_orphaned_tool_blocks_non_text_result_marked_not_empty():
         },
     ]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     rewritten = next(m for m in result if m.get("role") == "user" and m is not messages[0])
     text = rewritten["content"]
@@ -9259,7 +9265,9 @@ def test_neutralize_orphaned_tool_blocks_noop_when_no_tool_history():
     """Plain conversation with no tool blocks is returned unchanged."""
     messages = [{"role": "user", "content": "hi"}]
 
-    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(messages, optional_params={}, guards_tool_results=False)
+    result = AmazonConverseConfig._neutralize_orphaned_tool_blocks(
+        messages, optional_params={}, guards_tool_results=False
+    )
 
     assert result is messages
 
@@ -13415,10 +13423,7 @@ def _replayed_tool_history() -> list[AllMessageValues]:
                 for n, tool_call_id in enumerate(_REPLAYED_TOOL_CALL_IDS)
             ],
         },
-        *(
-            {"role": "tool", "tool_call_id": tool_call_id, "content": "ok"}
-            for tool_call_id in _REPLAYED_TOOL_CALL_IDS
-        ),
+        *({"role": "tool", "tool_call_id": tool_call_id, "content": "ok"} for tool_call_id in _REPLAYED_TOOL_CALL_IDS),
         {"role": "user", "content": "Sum it up."},
     ]
 
@@ -13630,9 +13635,7 @@ def test_converse_drops_thinking_when_a_dropped_number_leaves_a_tool_turn_withou
         pytest.param("abc", None, id="string"),
         pytest.param({"a": 1}, None, id="object"),
         pytest.param(["abc"], None, id="string_block"),
-        pytest.param(
-            [_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"
-        ),
+        pytest.param([_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"),
     ],
 )
 def test_converse_keeps_building_thinking_blocks_shapes_that_worked(
@@ -13778,3 +13781,91 @@ def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
     assert "foo" not in request.get("additionalModelRequestFields", {}), (
         f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
     )
+
+
+_GROUNDED_SEARCH_RATE: Final = 0.5
+_GROUNDED_TEST_MODEL: Final = "amazon.nova-grounding-cost-test-v1:0"
+
+
+def _nova_grounding_tool_use(tool_use_id: str) -> dict[str, object]:
+    return {"toolUse": {"toolUseId": tool_use_id, "name": "nova_grounding", "input": {"query": "python"}}}
+
+
+@pytest.mark.parametrize(
+    "content, expected_search_cost",
+    [
+        pytest.param([{"text": "Python 3.14."}], 0.0, id="no grounding"),
+        pytest.param([_nova_grounding_tool_use("a"), {"text": "Python 3.14."}], _GROUNDED_SEARCH_RATE, id="one search"),
+        pytest.param(
+            [_nova_grounding_tool_use("a"), _nova_grounding_tool_use("b"), {"text": "Python 3.14."}],
+            _GROUNDED_SEARCH_RATE,
+            id="two searches in one call",
+        ),
+        pytest.param(
+            [{"toolUse": {"toolUseId": "a", "name": "get_weather", "input": {}}}], 0.0, id="caller's own tool"
+        ),
+    ],
+)
+def test_nova_grounding_response_is_charged_once_per_converse_call(
+    monkeypatch: pytest.MonkeyPatch, content: list[dict[str, object]], expected_search_cost: float
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _GROUNDED_TEST_MODEL,
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "search_context_cost_per_query": {
+                "search_context_size_low": _GROUNDED_SEARCH_RATE,
+                "search_context_size_medium": _GROUNDED_SEARCH_RATE,
+                "search_context_size_high": _GROUNDED_SEARCH_RATE,
+            },
+        },
+    )
+    response_json: Final = {
+        "output": {"message": {"role": "assistant", "content": content}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+    }
+
+    result: Final = AmazonConverseConfig()._transform_response(
+        model=_GROUNDED_TEST_MODEL,
+        response=httpx.Response(200, json=response_json),
+        model_response=ModelResponse(),
+        stream=False,
+        logging_obj=None,
+        optional_params={},
+        api_key=None,
+        data=None,
+        messages=[],
+        encoding=None,
+    )
+
+    cost: Final = litellm.completion_cost(
+        completion_response=result, model=_GROUNDED_TEST_MODEL, custom_llm_provider="bedrock_converse"
+    )
+    assert cost == pytest.approx(10 * 0.001 + 5 * 0.002 + expected_search_cost)
+
+
+@pytest.mark.parametrize(
+    "tool_names, expected_web_search_requests",
+    [((), None), (("get_weather",), None), (("nova_grounding",), 1), (("nova_grounding", "nova_grounding"), 1)],
+)
+def test_streamed_nova_grounding_reports_one_web_search_request(
+    tool_names: tuple[str, ...], expected_web_search_requests: int | None
+) -> None:
+    from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
+
+    decoder: Final = AWSEventStreamDecoder(model="us.amazon.nova-2-lite-v1:0")
+    for index, name in enumerate(tool_names):
+        decoder.converse_chunk_parser(
+            {"start": {"toolUse": {"toolUseId": f"tool-{index}", "name": name}}, "contentBlockIndex": index}
+        )
+    usage: Final = decoder.converse_chunk_parser(
+        {"usage": {"inputTokens": 11, "outputTokens": 4, "totalTokens": 15}}
+    ).usage
+
+    server_tool_use: Final = getattr(usage, "server_tool_use", None)
+    assert (server_tool_use and server_tool_use.web_search_requests) == expected_web_search_requests
