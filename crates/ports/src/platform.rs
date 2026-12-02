@@ -1091,14 +1091,18 @@ pub enum WorkflowReach {
 }
 
 /// The runs a management caller may read, from its visible scope: every run, the runs of these
-/// organizations or teams, and the runs this owner (`user:<id>`) holds. A row is visible when any
-/// part covers it; a value with no part covers nothing.
+/// organizations or teams, the runs this owner (`user:<id>`) holds in these teams only (own-object
+/// access is limited to the teams whose grants allow it, like the request log), and the runs held
+/// by this principal text whatever the team (a key that reads no administrative scope sees what
+/// it started itself). A row is visible when any part covers it; a value with no part covers
+/// nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkflowVisible {
     pub platform: bool,
     pub orgs: Vec<OrgId>,
     pub teams: Vec<TeamId>,
-    pub owner: Option<String>,
+    pub own: Option<(String, Vec<TeamId>)>,
+    pub principal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

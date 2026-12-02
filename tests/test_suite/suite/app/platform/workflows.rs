@@ -1056,8 +1056,8 @@ async fn management_reads_cover_exactly_the_visible_scope_of_the_workflows_resou
         );
         assert_eq!(
             admin_visible(&env, &team_and_own).await,
-            Ok(BTreeSet::from([run_a1, run_a2, run_b])),
-            "a team administrator reads its team's runs and the runs it owns"
+            Ok(BTreeSet::from([run_b])),
+            "a team administrator reads its team's runs, not the runs it owns in another team"
         );
 
         let owner_member = session(
@@ -1158,8 +1158,8 @@ async fn management_reads_of_an_invisible_run_are_not_found_and_keys_need_the_re
         };
         assert_eq!(
             admin_visible(&env, &key(&[KeyScope::Inference, KeyScope::WorkflowsWrite])).await,
-            Err(WorkflowError::Forbidden),
-            "a key without admin:read reads nothing, whatever roles it carries"
+            Ok(BTreeSet::new()),
+            "a key without admin:read reads only the runs recorded under itself, whatever roles it carries"
         );
         assert_eq!(
             admin_visible(&env, &key(&[KeyScope::AdminRead])).await,
@@ -1245,6 +1245,118 @@ async fn management_reads_filter_by_type_and_status_and_bound_every_limit() {
                 .unwrap()
                 .len(),
             1
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+/// A run row written directly, so that a caller that cannot write through the service can own one.
+async fn raw_run(env: &Env, team: TeamId, owner: &str) -> WorkflowRunId {
+    let id = WorkflowRunId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO workflow_runs (id, org_id, team_id, owner_principal, session_id, workflow_type)
+         VALUES ($1, $2, $3, $4, $5, 'raw')",
+        to_uuid(id.ulid()),
+        to_uuid(env.owner.org.ulid()),
+        to_uuid(team.ulid()),
+        owner,
+        format!("wfs_{}", Ulid::new())
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn own_object_reads_are_limited_to_the_teams_whose_grants_allow_them() {
+    bounded(async {
+        let env = env("workflow_admin_own_teams").await;
+        let team_a = env.owner.team;
+        let team_b = add_team(&env, env.owner.org, "workflow-own-b").await;
+        let me = UserId::new(Ulid::new());
+        let mine = format!("user:{me}");
+        let own_a = raw_run(&env, team_a, &mine).await;
+        let own_b = raw_run(&env, team_b, &mine).await;
+        let other_a = raw_run(&env, team_a, "user:someone-else").await;
+        let other_b = raw_run(&env, team_b, "user:someone-else").await;
+
+        // A member of team A: its own run in team A, not its own run in team B, no one else's.
+        let member = session(me, vec![grant(Role::Member, RoleScope::Team(team_a))]);
+        assert_eq!(
+            admin_visible(&env, &member).await,
+            Ok(BTreeSet::from([own_a]))
+        );
+        for hidden in [own_b, other_a, other_b] {
+            assert_eq!(
+                env.svc.read_run(&member, hidden).await.map(|d| d.run.id),
+                Err(WorkflowError::NotFound)
+            );
+            assert_eq!(
+                env.svc
+                    .read_events(&member, hidden, 10)
+                    .await
+                    .map(|e| e.len()),
+                Err(WorkflowError::NotFound)
+            );
+        }
+        assert_eq!(
+            env.svc.read_run(&member, own_a).await.unwrap().run.id,
+            own_a
+        );
+
+        // A team admin of team B: all runs of team B, not its own run in team A.
+        let admin = session(me, vec![grant(Role::TeamAdmin, RoleScope::Team(team_b))]);
+        assert_eq!(
+            admin_visible(&env, &admin).await,
+            Ok(BTreeSet::from([own_b, other_b]))
+        );
+        assert_eq!(
+            env.svc.read_run(&admin, own_a).await.map(|d| d.run.id),
+            Err(WorkflowError::NotFound)
+        );
+
+        // Member of A and team admin of B together: A's own runs and all of B's.
+        let both = session(
+            me,
+            vec![
+                grant(Role::Member, RoleScope::Team(team_a)),
+                grant(Role::TeamAdmin, RoleScope::Team(team_b)),
+            ],
+        );
+        assert_eq!(
+            admin_visible(&env, &both).await,
+            Ok(BTreeSet::from([own_a, own_b, other_b]))
+        );
+
+        // A viewer holds no read of workflows: nothing, and not a derived own-object read.
+        let viewer = session(me, vec![grant(Role::Viewer, RoleScope::Team(team_a))]);
+        assert_eq!(
+            admin_visible(&env, &viewer).await,
+            Err(WorkflowError::Forbidden)
+        );
+        assert_eq!(
+            env.svc.read_run(&viewer, own_a).await.map(|d| d.run.id),
+            Err(WorkflowError::Forbidden)
+        );
+
+        // A key without admin:read sees only runs recorded under that key's own principal.
+        let key = ApiKeyId::new(Ulid::new());
+        let keyed = raw_run(&env, team_a, &format!("key:{key}")).await;
+        let key_actor = actor(
+            Caller::Key {
+                key,
+                scopes: BTreeSet::from([KeyScope::Inference]),
+                owner_user: Some(me),
+            },
+            vec![grant(Role::Member, RoleScope::Team(team_a))],
+        );
+        assert_eq!(
+            admin_visible(&env, &key_actor).await,
+            Ok(BTreeSet::from([keyed])),
+            "not the owner's own runs, only the key's"
         );
         env.rig.close().await;
     })

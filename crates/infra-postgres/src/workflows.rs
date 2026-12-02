@@ -145,20 +145,27 @@ struct Cover {
     platform: bool,
     orgs: Vec<Uuid>,
     teams: Vec<Uuid>,
-    owner: Option<String>,
+    own_owner: Option<String>,
+    own_teams: Vec<Uuid>,
+    principal: Option<String>,
 }
 
 impl Cover {
     fn of(visible: &WorkflowVisible) -> Cover {
+        let uuids = |teams: &[TeamId]| -> Vec<Uuid> {
+            teams.iter().map(|team| to_uuid(team.ulid())).collect()
+        };
         Cover {
             platform: visible.platform,
             orgs: visible.orgs.iter().map(|org| to_uuid(org.ulid())).collect(),
-            teams: visible
-                .teams
-                .iter()
-                .map(|team| to_uuid(team.ulid()))
-                .collect(),
-            owner: visible.owner.clone(),
+            teams: uuids(&visible.teams),
+            own_owner: visible.own.as_ref().map(|(owner, _)| owner.clone()),
+            own_teams: visible
+                .own
+                .as_ref()
+                .map(|(_, teams)| uuids(teams))
+                .unwrap_or_default(),
+            principal: visible.principal.clone(),
         }
     }
 }
@@ -323,12 +330,15 @@ impl WorkflowRepo for PgWorkflowRepo {
                  FROM workflow_runs
                 WHERE id = $1
                   AND ($2::bool OR org_id = ANY($3::uuid[]) OR team_id = ANY($4::uuid[])
-                       OR owner_principal = $5)"#,
+                       OR (owner_principal = $5 AND team_id = ANY($6::uuid[]))
+                       OR owner_principal = $7)"#,
             to_uuid(id.ulid()),
             cover.platform,
             &cover.orgs,
             &cover.teams,
-            cover.owner
+            cover.own_owner,
+            &cover.own_teams,
+            cover.principal
         )
         .fetch_optional(&self.pool)
         .await
@@ -353,15 +363,18 @@ impl WorkflowRepo for PgWorkflowRepo {
                       (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!"
                  FROM workflow_runs
                 WHERE ($1::bool OR org_id = ANY($2::uuid[]) OR team_id = ANY($3::uuid[])
-                       OR owner_principal = $4)
-                  AND ($5::text IS NULL OR workflow_type = $5)
-                  AND (cardinality($6::text[]) = 0 OR status = ANY($6::text[]))
+                       OR (owner_principal = $4 AND team_id = ANY($5::uuid[]))
+                       OR owner_principal = $6)
+                  AND ($7::text IS NULL OR workflow_type = $7)
+                  AND (cardinality($8::text[]) = 0 OR status = ANY($8::text[]))
                 ORDER BY created_at DESC, id DESC
-                LIMIT $7"#,
+                LIMIT $9"#,
             cover.platform,
             &cover.orgs,
             &cover.teams,
-            cover.owner,
+            cover.own_owner,
+            &cover.own_teams,
+            cover.principal,
             workflow_type,
             statuses,
             limit

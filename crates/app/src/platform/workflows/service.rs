@@ -7,7 +7,7 @@
 use std::future::Future;
 
 use litellm_domain::admin::{VisibleScope, visible_scope};
-use litellm_domain::authz::{AdminResource, KeyScope, Role, RoleScope};
+use litellm_domain::authz::{AdminResource, Caller, KeyScope, Role, RoleScope};
 use litellm_domain::ids::{EventId, TeamId, UserId, WorkflowRunId};
 use litellm_domain::platform::limits::{
     MAX_WORKFLOW_JSON_BYTES, MAX_WORKFLOW_MESSAGE_BYTES, MAX_WORKFLOW_NAME_CHARS,
@@ -24,7 +24,7 @@ use serde_json::Value;
 use super::{WorkflowEvent, WorkflowMessage, WorkflowRun};
 use crate::admin::tenancy::audit_entry;
 use crate::auth::Principal;
-use crate::platform::{acting_user, holds_role, principal_id};
+use crate::platform::{holds_role, principal_id};
 
 pub const WORKFLOW_RUNS_DEFAULT: u64 = 50;
 pub const WORKFLOW_RUNS_MAX: u64 = 250;
@@ -433,41 +433,48 @@ pub trait WorkflowAdminFlows: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<WorkflowMessage>, WorkflowError>> + Send;
 }
 
-/// The runs `actor` may read, from its visible scope. The owner part is the actor's own user: a
-/// team administrator reads its team's runs and its own, a member only its own. A scope that
-/// reaches no run (nothing, or only projects, which no role reads workflows through) is refused.
+/// The runs `actor` may read, from its visible scope and nothing else: the owner part exists only
+/// where `visible_scope` returned an own part, and is limited to the teams of that part. A key that
+/// reads no administrative scope sees the runs it recorded itself, and nothing of its owner's other
+/// keys. A scope that reaches no run (nothing for any other caller, or only projects, which no role
+/// reads workflows through) is refused.
 fn visible_to(actor: &Actor) -> Result<WorkflowVisible, WorkflowError> {
-    let own = |user: UserId| Some(format!("user:{user}"));
-    let acting = acting_user(actor).and_then(own);
+    let owner = |user: UserId| format!("user:{user}");
+    let none = WorkflowVisible::default;
     match visible_scope(&actor.subject, AdminResource::Workflows) {
-        VisibleScope::Nothing | VisibleScope::Projects(_) => Err(WorkflowError::Forbidden),
+        VisibleScope::Nothing => match actor.subject.caller {
+            Caller::Key { key, .. } => Ok(WorkflowVisible {
+                principal: Some(format!("key:{key}")),
+                ..none()
+            }),
+            Caller::Session { .. } | Caller::External { .. } | Caller::MasterKey => {
+                Err(WorkflowError::Forbidden)
+            }
+        },
+        VisibleScope::Projects(_) => Err(WorkflowError::Forbidden),
         VisibleScope::Platform => Ok(WorkflowVisible {
             platform: true,
-            ..WorkflowVisible::default()
+            ..none()
         }),
         VisibleScope::Orgs(orgs) => Ok(WorkflowVisible {
             orgs: orgs.into_iter().collect(),
-            ..WorkflowVisible::default()
+            ..none()
         }),
         VisibleScope::Teams(teams) => Ok(WorkflowVisible {
             teams: teams.into_iter().collect(),
-            owner: acting,
-            ..WorkflowVisible::default()
+            ..none()
         }),
-        VisibleScope::Own { user, .. } => Ok(WorkflowVisible {
-            owner: own(user),
-            ..WorkflowVisible::default()
+        VisibleScope::Own { user, teams } => Ok(WorkflowVisible {
+            own: Some((owner(user), teams.into_iter().collect())),
+            ..none()
         }),
         VisibleScope::Scoped {
-            orgs,
-            teams,
-            own: held,
-            ..
+            orgs, teams, own, ..
         } => Ok(WorkflowVisible {
             orgs: orgs.into_iter().collect(),
             teams: teams.into_iter().collect(),
-            owner: held.and_then(|(user, _)| own(user)).or(acting),
-            ..WorkflowVisible::default()
+            own: own.map(|(user, own_teams)| (owner(user), own_teams.into_iter().collect())),
+            ..none()
         }),
     }
 }
