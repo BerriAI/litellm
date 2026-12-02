@@ -517,3 +517,151 @@ mod cutover_state {
         assert!(markdown.contains("- cleanup_attested: FAILED"));
     }
 }
+
+mod handbook_names {
+    use std::collections::BTreeSet;
+
+    use litellm_test_suite::workspace_root;
+
+    const HANDBOOK: &str = "docs/release/oncall-handbook.md";
+    const BASELINE: &str = "docs/parity/alert_baseline.toml";
+    /// The one metric prefix the handbook names without a registered metric behind it.
+    const RESERVED_PREFIX: &str = "litellm_mcp_";
+
+    fn read(relative: &str) -> String {
+        std::fs::read_to_string(workspace_root().join(relative))
+            .unwrap_or_else(|err| panic!("{relative}: {err}"))
+    }
+
+    /// Every `.rs` file under `crates/` plus the schema, concatenated.
+    fn code() -> String {
+        let mut text = read("scripts/schema.sql");
+        let mut stack = vec![workspace_root().join("crates")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    text.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        text
+    }
+
+    fn words(text: &str, accept: impl Fn(char) -> bool) -> BTreeSet<String> {
+        text.split(|c: char| !accept(c))
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn metric_names(text: &str) -> BTreeSet<String> {
+        words(text, |c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+        })
+        .into_iter()
+        .filter(|word| word.starts_with("litellm_") && word.len() > "litellm_".len())
+        .collect()
+    }
+
+    fn routes(text: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for prefix in ["/health/", "/admin/v1/"] {
+            for (at, _) in text.match_indices(prefix) {
+                let route: String = text[at..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "/_{}-".contains(*c))
+                    .collect();
+                found.insert(route);
+            }
+        }
+        found
+    }
+
+    fn dotted_keys(text: &str) -> BTreeSet<String> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|token| {
+                token.contains('.')
+                    && !token.contains('/')
+                    && token
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == '_' || c == '.')
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn has_word(code: &str, word: &str) -> bool {
+        code.match_indices(word).any(|(at, _)| {
+            let before = code[..at].chars().next_back();
+            let after = code[at + word.len()..].chars().next();
+            let edge = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            edge(before) && edge(after)
+        })
+    }
+
+    #[test]
+    fn handbook_names_exist_in_the_code() {
+        let code = code();
+        let handbook = read(HANDBOOK);
+        let baseline = read(BASELINE);
+        let mut missing = Vec::new();
+        for name in metric_names(&handbook).union(&metric_names(&baseline)) {
+            let present = if name == RESERVED_PREFIX {
+                code.contains(&format!("\"{name}"))
+            } else {
+                code.contains(&format!("\"{name}\""))
+            };
+            if !present {
+                missing.push(format!("metric {name}"));
+            }
+        }
+        for route in routes(&handbook) {
+            if !code.contains(&format!("\"{route}")) {
+                missing.push(format!("route {route}"));
+            }
+        }
+        for key in dotted_keys(&handbook) {
+            if !key.split('.').all(|segment| has_word(&code, segment)) {
+                missing.push(format!("configuration key {key}"));
+            }
+        }
+        for name in [
+            "bootstrap_config",
+            "price_backfill",
+            "audit_log",
+            "billing_resolutions",
+        ] {
+            if !has_word(&code, name) {
+                missing.push(format!("name {name}"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "the handbook names things the code does not have: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn the_name_extractors_find_metrics_routes_and_keys() {
+        let sample = "see `litellm_a_b` and `GET /admin/v1/x/{id}/y?state=1`, `billing.lease_ttl`, /health/ready.";
+        assert_eq!(
+            metric_names(sample).into_iter().collect::<Vec<_>>(),
+            ["litellm_a_b"]
+        );
+        assert_eq!(
+            routes(sample).into_iter().collect::<Vec<_>>(),
+            ["/admin/v1/x/{id}/y", "/health/ready"]
+        );
+        assert_eq!(
+            dotted_keys(sample).into_iter().collect::<Vec<_>>(),
+            ["billing.lease_ttl"]
+        );
+        assert!(has_word("a lease_ttl b", "lease_ttl"));
+        assert!(!has_word("a my_lease_ttl_x b", "lease_ttl"));
+    }
+}
