@@ -401,3 +401,37 @@ async fn an_unbound_disabled_stale_or_global_identity_is_401() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_agent_keys_principal_carries_its_agent_and_an_ordinary_keys_does_not() {
+    bounded(async {
+        let rig = Rig::open("agent_key_principal", Setup::default()).await;
+        let agent = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url)
+             VALUES ($1, $2, 'keyed', '{}'::jsonb, '1.0', 'a2a', 'https://agent.example.test')",
+            litellm_infra_postgres::ids::to_uuid(agent),
+            litellm_infra_postgres::ids::to_uuid(rig.org().ulid()),
+        )
+        .execute(rig.pg())
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE api_keys SET agent_id = $2 WHERE id = $1",
+            litellm_infra_postgres::ids::to_uuid(rig.stack.fx.key),
+            litellm_infra_postgres::ids::to_uuid(agent),
+        )
+        .execute(rig.pg())
+        .await
+        .unwrap();
+        let keyed = crate::app::responses::principal(&rig, &rig.stack.key.secret).await;
+        assert_eq!(keyed.agent, Some(AgentId::new(agent)));
+        let member = crate::app::responses::member_key(&rig, "member@example.test").await;
+        let ordinary = crate::app::responses::principal(&rig, &member).await;
+        assert_eq!(ordinary.agent, None);
+        assert_ne!(ordinary.key, keyed.key);
+        rig.close().await;
+    })
+    .await;
+}
