@@ -8,7 +8,7 @@ go 1.25.8
 //   terraform-plugin-framework v1.19.0 (go 1.25.0, protocol 6 server `providerserver.NewProtocol6`)
 //   terraform-plugin-go        v0.31.0 (go 1.25.0, `tfprotov6` for the acceptance harness)
 //   terraform-plugin-testing   v1.16.0 (go 1.25.8, acceptance harness `resource.Test`)
-// `go mod tidy` adds the indirect requirements and go.sum at GO; no other direct module is used.
+// The indirect requirements and go.sum come from `go mod tidy`; no other direct module is used.
 require (
 	github.com/hashicorp/terraform-plugin-framework v1.19.0
 	github.com/hashicorp/terraform-plugin-go v0.31.0

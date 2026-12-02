@@ -53,6 +53,7 @@ func roundtrips() []roundtrip {
 		{spec: promptSpec, cfg: Values{"name": sv("greeting")}},
 		{spec: agentSpec, cfg: Values{"name": sv("helper"), "backend_kind": sv("a2a"), "card_json": jv(`{"name":"helper"}`)}, update: "backend_url", to: sv("https://agent.example.test")},
 		{spec: alertChannelSpec, cfg: Values{"kind": sv("slack")}, update: "active", to: bv(true)},
+		{spec: routerProfileSpec, cfg: Values{"name": sv("smart"), "kind": sv("semantic"), "config_json": jv(`{"routes":[]}`)}, update: "default_target", to: sv("gpt")},
 		{spec: alertRouteSpec, cfg: Values{"alert_type": sv("budget"), "channel_id": sv("c1"), "scope_json": jv(`{"type":"global"}`)}},
 	}
 }

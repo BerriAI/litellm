@@ -10,12 +10,14 @@ func Specs() []*Spec {
 		mcpServerSpec, searchToolSpec, sandboxProfileSpec, sandboxToolSpec, integrationSpec,
 		guardrailSpec, policySpec, policyAttachmentSpec, promptSpec, agentSpec,
 		alertChannelSpec, alertRouteSpec,
+		routerProfileSpec, modelGroupFallbacksSpec, modelGroupRoutingPolicySpec,
+		modelGroupCachePolicySpec, accessGroupMembersSpec,
 	}
 }
 
 // SpecByName finds a spec by its type name.
 func SpecByName(name string) (*Spec, bool) {
-	for _, s := range Specs() {
+	for _, s := range append(Specs(), DataOnlySpecs()...) {
 		if s.TypeName == name {
 			return s, true
 		}

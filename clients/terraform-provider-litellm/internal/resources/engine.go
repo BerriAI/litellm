@@ -501,6 +501,9 @@ func (r *generic) collection(v Values) (string, error) {
 
 func (r *generic) itemPath(v Values) (string, error) {
 	if r.spec.Singleton {
+		if r.spec.Collection != nil {
+			return r.spec.Collection(v)
+		}
 		return r.spec.Path, nil
 	}
 	coll, err := r.collection(v)
@@ -559,6 +562,9 @@ func (r *generic) fetch(ctx context.Context, v Values) (view map[string]any, ver
 		return nil, 0, false, false, nil
 	}
 	p, err := r.itemPath(v)
+	if r.spec.ReadPath != nil {
+		p, err = r.spec.ReadPath(v)
+	}
 	if err != nil {
 		return nil, 0, false, false, err
 	}
@@ -726,13 +732,21 @@ func (r *generic) toggle(ctx context.Context, vals Values, on bool) error {
 
 func (r *generic) createSingleton(ctx context.Context, plan Values) (Values, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	cur, err := r.c.Do(ctx, http.MethodGet, r.spec.Path, client.Opts{})
+	path, err := r.itemPath(plan)
+	if err != nil {
+		diags.AddError("Creating litellm_"+r.spec.TypeName+" failed", err.Error())
+		return nil, diags
+	}
+	cur, err := r.c.Do(ctx, http.MethodGet, path, client.Opts{})
 	if err != nil {
 		apiDiag(&diags, "Creating litellm_"+r.spec.TypeName+" failed", err)
 		return nil, diags
 	}
 	state := cloneVals(plan)
 	state["id"] = str(strings.TrimPrefix(r.spec.Path, "/"))
+	if r.spec.IDAttr != "" {
+		state["id"] = str(plan[r.spec.IDAttr].S)
+	}
 	if v, ok := cur.Version(); ok {
 		state["version"] = Val{I: v}
 	}
@@ -841,7 +855,7 @@ func (r *generic) Delete(ctx context.Context, req resource.DeleteRequest, resp *
 		return
 	}
 	if r.spec.Singleton {
-		resp.Diagnostics.AddWarning("Setting kept", "litellm_"+r.spec.TypeName+" is a gateway-wide setting that cannot be deleted; it is only removed from the state and keeps its last value.")
+		resp.Diagnostics.AddWarning("Setting kept", "litellm_"+r.spec.TypeName+" is a setting the gateway keeps for ever; destroying it only removes it from the state and leaves its last value.")
 		return
 	}
 	if err := r.remove(ctx, state); err != nil {

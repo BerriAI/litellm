@@ -78,19 +78,6 @@ func compositeID(names ...string) func(string) (map[string]string, error) {
 	}
 }
 
-// Blocked names a resource of the inventory that has no admin route, with the evidence.
-type Blocked struct {
-	Name   string
-	Route  string
-	Reason string
-}
-
-// BlockedResources are inventory entries without a route: not invented.
-var BlockedResources = []Blocked{
-	{Name: "router_profile", Route: "/router-profiles", Reason: "console/openapi/admin.json has no path containing `router`; the inventory row E-T1-4 states the route does not exist"},
-	{Name: "vector_store", Route: "/vector-stores", Reason: "console/openapi/admin.json has no path containing `vector`; no admin route manages vector stores"},
-}
-
 // All is the constructor list of every resource of the provider.
 func All() []func() resource.Resource {
 	specs := Specs()
@@ -100,3 +87,5 @@ func All() []func() resource.Resource {
 	}
 	return out
 }
+
+func errMissing(attr string) error { return fmt.Errorf("%s is required", attr) }

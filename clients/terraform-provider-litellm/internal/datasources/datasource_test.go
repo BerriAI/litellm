@@ -7,6 +7,7 @@ import (
 
 	"github.com/litellm/terraform-provider-litellm/internal/client"
 	"github.com/litellm/terraform-provider-litellm/internal/fakegateway"
+	"github.com/litellm/terraform-provider-litellm/internal/openapispec"
 	"github.com/litellm/terraform-provider-litellm/internal/resources"
 )
 
@@ -69,5 +70,25 @@ func TestDataSourceSchemaSelectsByIDOrNameAndHasNoSecretAttributes(t *testing.T)
 	}
 	if len(All()) != len(Names) {
 		t.Fatalf("%d data sources for %d names", len(All()), len(Names))
+	}
+}
+
+func TestVectorStoreDataSourceMapsToTheListAndReadRoutes(t *testing.T) {
+	// The routes come from feature/vector-prompts: this passes once that branch is merged and
+	// console/openapi/admin.json is regenerated.
+	doc, err := openapispec.LoadAdmin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/vector-stores", "/vector-stores/{id}"} {
+		if !doc.HasOperation("GET", p) {
+			t.Errorf("no GET %s in console/openapi/admin.json", p)
+		}
+	}
+	attrs := Schema(spec(t, "vector_store")).Attributes
+	for name, a := range attrs {
+		if a.IsRequired() || (a.IsOptional() && name != "id" && name != "name") {
+			t.Errorf("%s must be computed", name)
+		}
 	}
 }

@@ -110,6 +110,9 @@ type Spec struct {
 	NoIfMatch bool
 	// DeleteVia replaces the DELETE call by a POST of Path/{id}+DeleteVia (a key is revoked).
 	DeleteVia string
+	// ReadPath is the route a read uses when it differs from the write route (access group members
+	// are written at /members and read with the group).
+	ReadPath func(Values) (string, error)
 	// ListRead reads an item from the collection listing (routes without a GET by id).
 	ListRead bool
 	// QueryAttrs are attributes sent as query parameters on item and list calls.
@@ -195,4 +198,3 @@ func (v Val) equal(o Val) bool {
 	}
 	return true
 }
-
