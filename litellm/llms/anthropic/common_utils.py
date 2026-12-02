@@ -157,20 +157,28 @@ _CLAUDE_CODE_ENTRYPOINTS: Final = (
     "claude-coworker",
     "claude-coworker-terminal",
 )
+_CLAUDE_CODE_TURN_ORIGINS: Final = (
+    "human",
+    "sdk",
+    "scheduled",
+    "task_notification",
+    "auto_continuation",
+    "peer",
+    "host_synthetic",
+    "system",
+    "unknown",
+)
 _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
     {
         "cc_version": re.compile(r"\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?"),
         "cc_entrypoint": re.compile("|".join(map(re.escape, _CLAUDE_CODE_ENTRYPOINTS))),
         "cch": re.compile(r"[0-9a-f]{5}"),
         "cc_is_subagent": re.compile(r"true"),
-        "cc_prev_req": re.compile(r"req_[A-Za-z0-9_-]{1,36}"),
         "cc_prompt_id": re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
-        "cc_turn_origin": re.compile(r"[a-z][a-z_]{0,31}"),
+        "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
         "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
         "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
         "cc_gateway": re.compile(r"1|env"),
-        "cc_project": re.compile(r"claude_proj_(?:staging_|local_)?01[1-9A-HJ-NP-Za-km-z]{22}"),
-        "cc_project_src": re.compile(r"harness|user|project|local|flag|managed|admin_default"),
     }
 )
 OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
@@ -369,7 +377,8 @@ def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool
         return False
     keys: Final = frozenset(key for key, _ in fields)
     return _CLAUDE_CODE_BILLING_REQUIRED_KEYS <= keys and (
-        not only_claude_code_fields or all(_is_claude_code_billing_field(key, value) for key, value in fields)
+        not only_claude_code_fields
+        or (len(keys) == len(fields) and all(_is_claude_code_billing_field(key, value) for key, value in fields))
     )
 
 

@@ -36,11 +36,14 @@ CLAUDE_CODE_WORKLOAD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_w
 CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
     "cc_entrypoint=cli", f"cc_entrypoint={CALLER_WORD}"
 )
+CLAUDE_CODE_PREV_REQ_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_{CALLER_WORD};"
+CLAUDE_CODE_PROJECT_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_project=claude_proj_01SECRETTKN2345678abcdef; cc_project_src=user;"
+)
 HEADER_SHAPED_CLIENT_TEXT: Final = "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli; note=POISON;"
 CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
-    f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_011CVxYz9AbCdEfGhJkLmN; "
-    "cc_prompt_id=3f2b8c1e-9a4d-4e7f-b6c5-1d2e3f4a5b6c; cc_turn_origin=user_prompt; "
-    "cc_prompt_index=2; cc_turn_index=3; cc_project=claude_proj_01HXk9QmT4vR7wYbN2cPdEfG; cc_project_src=user;"
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prompt_id=3f2b8c1e-9a4d-4e7f-b6c5-1d2e3f4a5b6c; "
+    "cc_turn_origin=task_notification; cc_prompt_index=2; cc_turn_index=3;"
 )
 HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
 HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=POISON;"
@@ -2705,12 +2708,19 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("as_blocks", [True, False], ids=["blocks", "string"])
     @pytest.mark.parametrize(
-        "billing_header",
-        [CLAUDE_CODE_WORKLOAD_BILLING_HEADER, CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER],
-        ids=["workload", "custom-entrypoint"],
+        ("billing_header", "caller_word"),
+        [
+            (CLAUDE_CODE_WORKLOAD_BILLING_HEADER, CALLER_WORD),
+            (CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER, CALLER_WORD),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;", "falcon"),
+            (CLAUDE_CODE_PREV_REQ_BILLING_HEADER, CALLER_WORD),
+            (CLAUDE_CODE_PROJECT_BILLING_HEADER, "SECRETTKN"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;", "decaf"),
+        ],
+        ids=["workload", "custom-entrypoint", "unlisted-turn-origin", "prev-req", "project", "repeated-field"],
     )
     async def test_claude_code_billing_header_carrying_a_callers_word_is_scanned_in_place(
-        self, as_blocks: bool, billing_header: str
+        self, as_blocks: bool, billing_header: str, caller_word: str
     ):
         def system_with(first_line: str) -> str | list[dict[str, object]]:
             if not as_blocks:
@@ -2725,10 +2735,10 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         }
 
         await handler.process_input_messages(
-            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=CALLER_WORD, replacement="[BLOCKED]")
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=caller_word, replacement="[BLOCKED]")
         )
 
-        assert data["system"] == system_with(billing_header.replace(CALLER_WORD, "[BLOCKED]"))
+        assert data["system"] == system_with(billing_header.replace(caller_word, "[BLOCKED]"))
 
     @pytest.mark.asyncio
     async def test_guardrail_turning_a_header_shaped_block_into_the_billing_header_keeps_later_blocks_in_place(self):
