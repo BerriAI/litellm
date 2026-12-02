@@ -5510,6 +5510,23 @@ class _Driver:
             model if isinstance(model, str) else call.group,
         )
 
+    async def _routing_refusal(self, step: Mapping[str, object]) -> Exception | None:
+        # A search tool is no deployment: nothing to check; Python's `_arerank` and
+        # `amoderation` run no routing pre-call checks either.
+        if self._plan.kind in _NO_ROUTING_PRE_CALL_CHECKS:
+            return None
+        try:
+            await routing_pre_call_checks(
+                self._core._checks.routing_callbacks(),  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+                as_str_mapping(step.get("deployment")) or {},
+            )
+        except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
+            # Only `_acompletion` hands the check its logging object.
+            if self._plan.kind == "chat":
+                _log_refused_pick(self._request, refused)
+            return refused
+        return None
+
     async def _refused(
         self,
         step: Mapping[str, object],
@@ -5788,20 +5805,10 @@ class _Driver:
             # The deployment's max_parallel_requests slot; an open chat or speech stream takes it along.
             port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
             with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
-                # A search tool is no deployment: nothing to check; Python's `_arerank` and
-                # `amoderation` run no routing pre-call checks either.
-                if self._plan.kind not in _NO_ROUTING_PRE_CALL_CHECKS:
-                    try:
-                        await routing_pre_call_checks(
-                            self._core._checks.routing_callbacks(),  # pyright: ignore[reportPrivateUsage]  # see above
-                            as_str_mapping(step.get("deployment")) or {},
-                        )
-                    except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
-                        # Only `_acompletion` hands the check its logging object.
-                        if self._plan.kind == "chat":
-                            _log_refused_pick(self._request, refused)
-                        await self._give_turn_back(admission)
-                        return await self._refused(step, deployment, call, refused)
+                refused_pick: Final = await self._routing_refusal(step)
+                if refused_pick is not None:
+                    await self._give_turn_back(admission)
+                    return await self._refused(step, deployment, call, refused_pick)
                 first_to_log: Final = not failure_already_logged(call.kwargs, "async_failure")
                 logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
                 in_call = True  # rebind-ok: see above
