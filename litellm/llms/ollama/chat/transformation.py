@@ -54,8 +54,10 @@ _TOOL_CALL_ARGUMENTS: Final = TypeAdapter(dict[str, object])
 def _salvaged_tool_call_functions(
     name: str, raw_arguments: object, tool_id: str | None, split_ids: Mapping[str, tuple[str, ...]]
 ) -> tuple[OllamaToolCallFunction, ...]:
-    objects: Final = salvage_concatenated_tool_arguments(raw_arguments) if isinstance(raw_arguments, str) else ()
-    if tool_id and len(objects) > 1 + len(split_ids.get(tool_id, ())):
+    if not tool_id or not isinstance(raw_arguments, str):
+        return ()
+    objects: Final = salvage_concatenated_tool_arguments(raw_arguments)
+    if len(objects) > 1 + len(split_ids.get(tool_id, ())):
         return ()
     return tuple(OllamaToolCallFunction(name=name, arguments=call_arguments) for call_arguments in objects)
 

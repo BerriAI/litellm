@@ -1053,6 +1053,21 @@ class TestOllamaToolCallTransformation:
         assert exc_info.value.status_code == 400
         assert "call_abc123" in str(exc_info.value)
 
+    @pytest.mark.parametrize("role", ["assistant", "user"])
+    def test_replayed_glued_tool_call_without_an_id_answers_400(self, role: str):
+        glued_call: Final = {
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.rs"}{"path": "b.rs"}'},
+        }
+        messages: Final = cast(
+            list[AllMessageValues], [{"role": role, "content": "Read a.rs and b.rs", "tool_calls": [glued_call]}]
+        )
+
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            litellm.completion(model="ollama_chat/qwen3:8b", messages=messages, api_base="http://127.0.0.1:9")
+
+        assert exc_info.value.status_code == 400
+
     @pytest.mark.parametrize(
         "arguments",
         [
