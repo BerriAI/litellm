@@ -1083,18 +1083,6 @@ def test_metric_export_interval_honours_otel_metric_export_interval(monkeypatch)
     assert providers.resolve_metric_export_interval_millis() == 60000
 
 
-def test_build_metric_reader_exports_on_the_resolved_interval(monkeypatch):
-    """The reader itself must use the resolved period, not only the resolver."""
-    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "60000")
-    reader = providers.build_metric_reader(OpenTelemetryV2Config(exporter="otlp_http", endpoint="http://h:4318"))
-    try:
-        interval = reader._export_interval_millis  # noqa: SLF001  # reader exposes no public accessor
-    finally:
-        reader.shutdown()
-
-    assert interval == 60000
-
-
 @pytest.mark.parametrize("raw", ["", "abc", "0", "-5", "nan", "inf", "-inf"])
 def test_metric_export_interval_rejects_bad_values(monkeypatch, raw):
     """A bad value keeps the 5s default; ``inf`` in particular would start no export worker."""
@@ -1851,6 +1839,21 @@ def test_v2_otlp_http_metric_export_trusts_ssl_cert_file(monkeypatch: pytest.Mon
         provider.get_meter("v2-tls-test").create_counter("tls_export_test").add(1)
         assert provider.force_flush(), "metric flush failed"
         assert tls_sink.received.get(timeout=5) == "/v1/metrics"
+    finally:
+        provider.shutdown()
+
+
+def test_v2_metric_reader_exports_on_otel_metric_export_interval(
+    monkeypatch: pytest.MonkeyPatch, tls_sink: TlsSink
+) -> None:
+    _isolate_v2_otlp_tls_env(monkeypatch)
+    monkeypatch.setenv("SSL_CERT_FILE", tls_sink.certificate_path)
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "100")
+    reader: Final = providers.build_metric_reader(OpenTelemetryV2Config(exporter="otlp_http", endpoint=tls_sink.url))
+    provider: Final = MeterProvider(metric_readers=[reader])
+    try:
+        provider.get_meter("v2-interval-test").create_counter("interval_export_test").add(1)
+        assert tls_sink.received.get(timeout=3) == "/v1/metrics"
     finally:
         provider.shutdown()
 

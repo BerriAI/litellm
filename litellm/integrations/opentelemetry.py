@@ -3465,6 +3465,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             PeriodicExportingMetricReader,
         )
 
+        from litellm.integrations.otel.plumbing.providers import resolve_metric_export_interval_millis
+
         verbose_logger.debug(
             "OpenTelemetry Logger, initializing metric reader\nself.OTEL_EXPORTER: %s\nself.OTEL_ENDPOINT: %s\nself.OTEL_HEADERS: %s",
             self.OTEL_EXPORTER,
@@ -3474,10 +3476,11 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         _split_otel_headers: Final = OpenTelemetry._get_headers_dictionary(self.OTEL_HEADERS)
         normalized_endpoint: Final = self._normalize_otel_endpoint(self.OTEL_ENDPOINT, "metrics")
+        export_interval_millis: Final = resolve_metric_export_interval_millis()
 
         if self.OTEL_EXPORTER == "console":
             exporter = ConsoleMetricExporter()
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return PeriodicExportingMetricReader(exporter, export_interval_millis=export_interval_millis)
 
         elif (
             self.OTEL_EXPORTER == "otlp_http"
@@ -3495,7 +3498,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 certificate_file=tls.certificate_file,
                 session=tls.session,
             )
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return PeriodicExportingMetricReader(exporter, export_interval_millis=export_interval_millis)
 
         elif self.OTEL_EXPORTER == "otlp_grpc" or self.OTEL_EXPORTER == "grpc":
             try:
@@ -3512,7 +3515,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 endpoint=normalized_endpoint,
                 headers=_split_otel_headers,
             )
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return PeriodicExportingMetricReader(exporter, export_interval_millis=export_interval_millis)
 
         else:
             verbose_logger.warning(
@@ -3520,7 +3523,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self.OTEL_EXPORTER,
             )
             exporter = ConsoleMetricExporter()
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return PeriodicExportingMetricReader(exporter, export_interval_millis=export_interval_millis)
 
     def _normalize_otel_endpoint(self, endpoint: str | None, signal_type: str) -> str | None:
         """
