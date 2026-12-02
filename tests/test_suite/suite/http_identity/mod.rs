@@ -47,6 +47,7 @@ mod admin_spend_exports;
 mod admin_teams;
 mod admin_tenancy;
 mod admin_tenancy_objects;
+mod admin_system_dependencies;
 mod admin_throttle;
 mod admin_ui_plugins;
 mod admin_workflows_compliance;
