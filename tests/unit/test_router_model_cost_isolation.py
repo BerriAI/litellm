@@ -33,7 +33,6 @@ import time_machine
 
 import litellm
 from litellm import Router
-from litellm._internal_context import pinned_billing_time
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
@@ -930,7 +929,9 @@ async def test_a_team_openrouter_wildcard_listing_info_shows_each_concrete_model
 
     await _refresh_against(router, _openrouter_catalog_response)
 
-    listing_info: Final = router.registry().group("openrouter/vendor/capped", field="listing_info", team_id="team-1")
+    listing_info: Final = router.registry().group(
+        "openrouter/vendor/capped", field="listing_info", team_id="team-1"
+    )
     assert listing_info == DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=1024)
 
 
@@ -2612,12 +2613,7 @@ def test_bedrock_unpriced_profile_as_base_model_keeps_the_served_region_price(
         "model_cost",
         {
             **litellm.model_cost,
-            model: {
-                "litellm_provider": "bedrock",
-                "mode": "chat",
-                "input_cost_per_token": 0.01,
-                "output_cost_per_token": 0.02,
-            },
+            model: {"litellm_provider": "bedrock", "mode": "chat", "input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
             f"bedrock/us-gov-west-1/{model}": {
                 "litellm_provider": "bedrock",
                 "mode": "chat",
@@ -5935,9 +5931,9 @@ def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_bac
         return deployment["input_cost_per_token"], group.input_cost_per_token
 
     switch = datetime(2026, 12, 1, tzinfo=timezone.utc)
-    with pinned_billing_time(switch - timedelta(hours=1)):
+    with time_machine.travel(switch - timedelta(hours=1), tick=False):
         before = shown()
-    with pinned_billing_time(switch):
+    with time_machine.travel(switch, tick=False):
         litellm.get_model_info("lit-scheduled-backend")
         after = shown()
 

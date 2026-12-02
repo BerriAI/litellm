@@ -12,7 +12,6 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Final, Generic, ParamSpec, TypeVar
 
-from litellm._internal_context import current_billing_time
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
 
 P = ParamSpec("P")
@@ -119,17 +118,18 @@ def _apply_due_prices(row: dict[str, object], now: datetime) -> bool:
 
 def _apply_scheduled_pricing(table: dict[str, object]) -> None:
     """Once per UTC hour and per table write, moves every due ``scheduled_pricing`` price onto its row."""
-    now: Final = current_billing_time()
-    hour: Final = int(now.timestamp() // _SCHEDULE_CHECK_SECONDS)
+    seconds: Final = time.time()
+    hour: Final = int(seconds // _SCHEDULE_CHECK_SECONDS)
     if _SCHEDULE_CHECK.checked == (hour, id(table), len(table), _WRITES.count):
         return
     with _SCHEDULE_CHECK.lock:
         if _SCHEDULE_CHECK.checked == (hour, id(table), len(table), _WRITES.count):
             return
+        now: Final = datetime.fromtimestamp(seconds, timezone.utc)
         scheduled: Final = {
             id(row): row for row in tuple(table.values()) if isinstance(row, dict) and SCHEDULED_PRICING in row
         }
-        moved: Final = any([_apply_due_prices(row, now) for row in scheduled.values()])  # pyright: ignore[reportUnknownArgumentType]  # a row is untyped JSON
+        moved: Final = [row for row in scheduled.values() if _apply_due_prices(row, now)]  # pyright: ignore[reportUnknownArgumentType]  # a row is untyped JSON
         if moved:
             _WRITES.record()
         _SCHEDULE_CHECK.checked = (hour, id(table), len(table), _WRITES.count)
