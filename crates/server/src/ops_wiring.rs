@@ -82,6 +82,8 @@ pub(crate) struct OpsParts<'a> {
     pub(crate) metrics: Arc<dyn ServiceMetrics>,
     /// The cache layers behind Redis that a namespace flush must clear too.
     pub(crate) cache_layers: Vec<Arc<dyn litellm_ports::cache_admin::TeamFlush>>,
+    /// The configured L2, so that deleting one key reaches it as well as Redis.
+    pub(crate) cache_l2: Arc<dyn litellm_ports::cache_admin::KeyDelete>,
 }
 
 /// K8s pod discovery of the outbound clients, asked afresh.
@@ -250,6 +252,7 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
         team_sealer,
         metrics,
         cache_layers,
+        cache_l2,
     } = parts;
     let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).map_err(fail(
         OPS_ROUTES,
@@ -321,7 +324,8 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
     let cache_routes = cache::router(
         identity.admin_auth(),
         Arc::new(CacheAdminService::new(
-            LayeredCacheAdmin::new(RedisCacheAdmin::new(redis, keys), cache_layers),
+            LayeredCacheAdmin::new(RedisCacheAdmin::new(redis, keys), cache_layers)
+                .with_key_delete(cache_l2),
             PgIdempotencyRepo::new(pools),
             PgAuditSink::new(pools),
             UlidGen,

@@ -48,3 +48,10 @@ pub trait TeamFlush: Send + Sync {
     /// teams are untouched. A flush that could not finish is an error, so the caller can repeat it.
     fn flush_team<'a>(&'a self, team: TeamId) -> BoxFuture<'a, Result<u64, CacheError>>;
 }
+
+/// The L2 that holds exact entries outside Redis (an object store): removal of one entry by key,
+/// so that `delete_key` reaches the L2 the gateway is configured with and not only Redis.
+pub trait KeyDelete: Send + Sync {
+    /// Removes the entry at `k`; absent is not an error.
+    fn delete_key<'a>(&'a self, k: &'a CacheKey) -> BoxFuture<'a, Result<(), CacheError>>;
+}

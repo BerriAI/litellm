@@ -12,7 +12,7 @@ use litellm_domain::authz::{Action, AdminResource, Target};
 use litellm_domain::ids::{EventId, TeamId};
 use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::cache::{CacheError, CacheKey};
-use litellm_ports::cache_admin::{CacheAdmin, CacheInfo, CacheNamespace, TeamFlush};
+use litellm_ports::cache_admin::{CacheAdmin, CacheInfo, CacheNamespace, KeyDelete, TeamFlush};
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger, RequiredPolicy};
 use litellm_ports::semantic_cache::{SemanticError, SemanticStore};
@@ -277,11 +277,22 @@ where
 pub struct LayeredCacheAdmin<A> {
     base: A,
     layers: Vec<Arc<dyn TeamFlush>>,
+    l2: Option<Arc<dyn KeyDelete>>,
 }
 
 impl<A> LayeredCacheAdmin<A> {
     pub fn new(base: A, layers: Vec<Arc<dyn TeamFlush>>) -> LayeredCacheAdmin<A> {
-        LayeredCacheAdmin { base, layers }
+        LayeredCacheAdmin {
+            base,
+            layers,
+            l2: None,
+        }
+    }
+
+    /// Routes `delete_key` to the L2 the gateway is configured with as well as to the base.
+    pub fn with_key_delete(mut self, l2: Arc<dyn KeyDelete>) -> LayeredCacheAdmin<A> {
+        self.l2 = Some(l2);
+        self
     }
 }
 
@@ -295,7 +306,12 @@ impl<A: CacheAdmin> CacheAdmin for LayeredCacheAdmin<A> {
     }
 
     async fn delete_key(&self, k: &CacheKey) -> Result<(), CacheError> {
-        self.base.delete_key(k).await
+        let base = self.base.delete_key(k).await;
+        let l2 = match &self.l2 {
+            Some(l2) => l2.delete_key(k).await,
+            None => Ok(()),
+        };
+        base.and(l2)
     }
 
     async fn retire_namespace(&self, ns: &CacheNamespace) -> Result<u64, CacheError> {

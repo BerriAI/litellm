@@ -12,7 +12,7 @@ use http::{HeaderMap, HeaderName, Method, Request};
 use litellm_domain::ids::TeamId;
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_ports::cache::{CacheEntry, CacheError, CacheKey, CacheStore};
-use litellm_ports::cache_admin::TeamFlush;
+use litellm_ports::cache_admin::{KeyDelete, TeamFlush};
 use litellm_ports::clock::Clock;
 use litellm_ports::egress::{Egress, EgressError, EgressResponse};
 use litellm_util::secret::SecretValue;
@@ -132,6 +132,10 @@ impl<B: Backend> ObjectCache<B> {
             404 => Ok(()),
             _ => status_result(&answer),
         }
+    }
+
+    async fn delete_named_key(&self, k: &CacheKey) -> Result<(), CacheError> {
+        self.delete_named(&object_name(k)).await
     }
 
     async fn read(&self, k: &CacheKey) -> Result<Option<CacheEntry>, CacheError> {
@@ -294,6 +298,12 @@ impl<B: Backend> ObjectCache<B> {
         Err(CacheError::Backend(
             "the team flush stopped at its page bound, repeat it".to_owned(),
         ))
+    }
+}
+
+impl<B: Backend> KeyDelete for ObjectCache<B> {
+    fn delete_key<'a>(&'a self, k: &'a CacheKey) -> BoxFuture<'a, Result<(), CacheError>> {
+        Box::pin(self.delete_named_key(k))
     }
 }
 
