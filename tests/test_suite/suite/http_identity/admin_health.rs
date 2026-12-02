@@ -3,30 +3,12 @@
 //! §8.14.1) over the real authentication chain, PostgreSQL and Redis. The manual probe and the
 //! pod lookup are the vendor boundary and are never reached by these reads.
 
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
-
-use axum::Router;
-use futures_util::future::BoxFuture;
 use http::StatusCode;
 use jiff::{SignedDuration, Timestamp};
-use litellm_api_http::admin::extract::AdminAuthority;
-use litellm_api_http::session::PublicEdge;
-use litellm_app::UlidGen;
-use litellm_app::admin::health::{HealthAdmin, HealthParts, PodLookup};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
-use litellm_domain::router::policy::K8sEndpoint;
-use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::health_checks::PgHealthChecks;
-use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
-use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisManualCheckGate};
-use litellm_ports::health::HealthStore;
-use litellm_ports::health_log::{
-    CheckSource, DeploymentProbe, HealthCheckEntry, HealthCheckLog, ManualCheckError,
-};
-use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
+use litellm_ports::health_log::{CheckSource, HealthCheckEntry, HealthCheckLog};
 use serde_json::Value;
 use ulid::Ulid;
 
@@ -34,57 +16,6 @@ use super::admin_identity::AdminRig;
 use super::{Base, Req, body_json};
 
 const ENDPOINT: &str = r#"{"kind":"url","base_url":"https://api.example.test/v1"}"#;
-
-struct NoProbe;
-
-impl DeploymentProbe for NoProbe {
-    fn check(
-        &self,
-        _deployment: DeploymentId,
-        _requested_by: String,
-    ) -> BoxFuture<'_, Result<HealthCheckEntry, ManualCheckError>> {
-        Box::pin(async { Err(ManualCheckError::NotFound) })
-    }
-}
-
-struct NoPods;
-
-impl PodLookup for NoPods {
-    fn fresh_pods(
-        &self,
-        _deployment: DeploymentId,
-        _endpoint: &K8sEndpoint,
-    ) -> BoxFuture<'_, Result<Vec<IpAddr>, String>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-}
-
-/// The health routes over the services of `base`.
-pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge) -> Router {
-    let keys = || KeySpace::new(base.redis.prefix());
-    litellm_api_http::admin::health::router(
-        auth,
-        Arc::new(HealthAdmin::new(HealthParts {
-            reads: PgHealthChecks::new(&base.pools),
-            probe: NoProbe,
-            store: Arc::new(RedisHealthStore::new(base.client.clone(), keys()))
-                as Arc<dyn HealthStore>,
-            billing: PgBillingRepo::new(
-                &base.pools,
-                BillingConfig {
-                    lease_ttl: Duration::from_secs(600),
-                    accrual_lookback_days: 7,
-                },
-                Arc::new(UlidGen),
-            ),
-            idempotency: PgIdempotencyRepo::new(&base.pools),
-            pods: NoPods,
-            limiter: RedisManualCheckGate::new(base.client.clone(), keys()),
-            redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
-        })),
-        edge,
-    )
-}
 
 /// A deployment of `owner` (`None`: gateway-wide) with its model group.
 async fn deployment(base: &Base, owner: Option<OrgId>) -> DeploymentId {

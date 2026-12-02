@@ -1409,7 +1409,7 @@ Live debts: (1) `deployments:test-connection` (saved and draft) against a real u
 
 Debts: (1) Destinations without event-id deduplication can see a repeat of usage events that were delivered before the restore: the imported `usage` outbox row keeps the original `event_id` and its metadata carries `imported: true`, but deliveries of the original pre-restore events cannot be deduplicated by the gateway. (2) A past month with no `spend_events` partition is refused by design (`litellm_ensure_partitions` cannot create past months); a restore that needs one needs the partition the restored database already has. (3) The `shadow_eval_job` scope id format of an imported record is assumed to be the job ULID (no producer was found in the tree). (4) The `maintenance`, `billing.import` and `restore-gate` cases are written, none ran: `server::p10_maintenance::*`, `app::admission::e2e::maintenance_refuses_admission_and_still_settles_work_in_flight`; the SQL-text mutants were not run.
 
-## 26. Amazon Transcribe passthrough (DESIGN-GAP, 2026-12-02)
+## (number at merge) Amazon Transcribe passthrough (DESIGN-GAP, 2026-12-02)
 
 Item `A1:transcribe` (provider ledger row `transcribe`, `tests/test_suite/fixtures/provider_ledger.toml`, mode `deferred`, status `n/a`, `deferred_to = "P4"`). The ledger row stays unchanged: `deferred_rows_name_the_owning_phase` and the `note` pin in `suite/app/providers/p5_ledger.rs` forbid a note on any row but `assemblyai`.
 

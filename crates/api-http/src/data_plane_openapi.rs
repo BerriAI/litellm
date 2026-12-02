@@ -473,7 +473,6 @@ const FAMILIES: &[Family] = &[
         tag: "claude-code-gateway",
         prefixes: &[""],
         operations: &[
-            ("POST", "/v1/logs"),
             ("POST", "/claude_code_gateway/v1/traces"),
             ("POST", "/claude_code_gateway/v1/logs"),
             ("POST", "/claude_code_gateway/v1/metrics"),
@@ -509,9 +508,6 @@ const FAMILIES: &[Family] = &[
         operations: &[
             ("POST", "/v1/traces"),
             ("POST", "/v1/logs"),
-            ("POST", "/claude_code_gateway/v1/traces"),
-            ("POST", "/claude_code_gateway/v1/logs"),
-            ("POST", "/claude_code_gateway/v1/metrics"),
         ],
     },
     Family {

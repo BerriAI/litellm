@@ -117,6 +117,23 @@ fn render(response: PassthroughResponse, in_flight: crate::ops::InFlightGuard) -
     out
 }
 
+/// Whether the passthrough providers may serve the path: no router route matched it, or only the
+/// files alias did and its first segment names no provider of the registry. The alias answers for
+/// the providers the gateway has a files family for; a passthrough-only prefix belongs to the
+/// passthrough route, which authenticates first.
+fn owns_path<A: ApiAuthentication + 'static>(http: &Http<A>, req: &Request) -> bool {
+    let Some(matched) = req.extensions().get::<MatchedPath>() else {
+        return true;
+    };
+    crate::files::is_alias(matched.as_str())
+        && req
+            .uri()
+            .path()
+            .split('/')
+            .nth(1)
+            .is_some_and(|segment| http.svc.providers.resolve(segment).is_none())
+}
+
 pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
     State(http): State<Arc<Http<A>>>,
     req: Request,
@@ -135,10 +152,7 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
         Hit::Endpoint(target) => target.auth == Auth::None,
         Hit::Pass => false,
     };
-    let provider = req
-        .extensions()
-        .get::<MatchedPath>()
-        .is_none()
+    let provider = owns_path(&http, &req)
         .then(|| service.table().provider(method, req.uri().path()))
         .flatten();
     let may_need_caller = matches!(global, Hit::Endpoint(_))

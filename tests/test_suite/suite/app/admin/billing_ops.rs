@@ -458,10 +458,10 @@ async fn failed_audit_write_rolls_the_settlement_back() {
 /// A live heartbeat for `instance`, as a running gateway instance leaves.
 async fn beat(l: &Ledger, instance: InstanceId) {
     sqlx::query!(
-        "INSERT INTO instance_heartbeats
+        r#"INSERT INTO instance_heartbeats
            (instance_id, role, binary_version, schema_sha256, kek_ids, applied_revisions, ready,
             started_at, last_seen_at)
-         VALUES ($1, 'all', 'test', 'test', '{}', '{"global": 0, "orgs": {}}', true, now(), now())",
+         VALUES ($1, 'all', 'test', 'test', '{}', '{"global": 0, "orgs": {}}', true, now(), now())"#,
         to_uuid(instance.ulid())
     )
     .execute(&l.pool)
