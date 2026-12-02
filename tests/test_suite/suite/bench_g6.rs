@@ -3,8 +3,16 @@
 
 use std::time::Duration;
 
+use litellm_app::SystemClock;
+use litellm_infra_postgres::event_log::PgEventLog;
+use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_ports::integration::EventLogRepo;
+use litellm_test_suite::outbox_injector::{InjectedEvent, insert_batch};
 use litellm_test_suite::pg::TestDb;
+use litellm_test_suite::pg::test_pool_sizes;
 use litellm_test_suite::sequencer_bench::run;
+use litellm_test_suite::sequencer_bench::{elect, lags_from_log, watermark};
+use litellm_util::secret::SecretValue;
 use xtask::bench_outbox::{TargetPolicy, check_target};
 use xtask::bench_sequencer::{
     BatchSample, Injection, Lag, SequencerArgs, SequencerReport, lag_quantiles,
@@ -193,10 +201,7 @@ fn injection_flags_go_together_and_prefill_zero_needs_them() {
     .unwrap();
     assert_eq!(
         mixed.injection,
-        Some(Injection {
-            rate: 5000,
-            duration: Duration::from_secs(600)
-        })
+        Some(Injection::new(5000, Duration::from_secs(600)))
     );
     assert_eq!(mixed.prefill, 0);
     assert!(parse(&["--prefill", "5"]).unwrap().injection.is_none());
@@ -293,10 +298,7 @@ async fn mixed_mode_sequences_every_injected_event_and_reports_its_lag() {
         &SequencerArgs {
             db_url: url,
             prefill: 0,
-            injection: Some(Injection {
-                rate: 2000,
-                duration: Duration::from_secs(2),
-            }),
+            injection: Some(Injection::new(2000, Duration::from_secs(2))),
         },
         TargetPolicy::OwnedTestCase,
     )
@@ -330,10 +332,7 @@ async fn mixed_mode_with_a_prefill_measures_only_the_injected_events() {
         &SequencerArgs {
             db_url: url,
             prefill: 3000,
-            injection: Some(Injection {
-                rate: 1000,
-                duration: Duration::from_secs(1),
-            }),
+            injection: Some(Injection::new(1000, Duration::from_secs(1))),
         },
         TargetPolicy::OwnedTestCase,
     )
@@ -345,4 +344,153 @@ async fn mixed_mode_with_a_prefill_measures_only_the_injected_events() {
         "prefill and injected rows are all sequenced"
     );
     assert_eq!(report.lag.map(|lag| lag.events), Some(1000));
+}
+
+#[test]
+fn the_memory_ceiling_refuses_an_injection_that_would_not_fit() {
+    let mut window = Injection::new(5000, Duration::from_secs(600));
+    assert_eq!(window.events().unwrap(), 3_000_000);
+    window.check_memory().unwrap();
+    window.memory_ceiling_mib = 100;
+    let err = window.check_memory().unwrap_err().to_string();
+    assert!(
+        err.contains("3000000 events") && err.contains("100 MiB"),
+        "{err}"
+    );
+    let flags = args(&[
+        "--db-url",
+        "postgres://h/litellm_bench_x",
+        "--prefill",
+        "0",
+        "--inject-rate",
+        "5000",
+        "--inject-duration",
+        "600s",
+        "--memory-ceiling-mib",
+        "100",
+    ]);
+    assert!(
+        SequencerArgs::parse(&flags).is_err(),
+        "parse refuses it before anything runs"
+    );
+    let tuned = SequencerArgs::parse(&args(&[
+        "--db-url",
+        "postgres://h/litellm_bench_x",
+        "--prefill",
+        "0",
+        "--inject-rate",
+        "10",
+        "--inject-duration",
+        "10s",
+        "--readback-batch",
+        "7",
+        "--memory-ceiling-mib",
+        "1",
+    ]))
+    .unwrap();
+    let injection = tuned.injection.unwrap();
+    assert_eq!(
+        (injection.readback_batch, injection.memory_ceiling_mib),
+        (7, 1)
+    );
+    for bad in [
+        &["--readback-batch", "0"][..],
+        &["--readback-batch", "1000001"],
+        &["--memory-ceiling-mib", "0"],
+    ] {
+        let mut flags = args(&[
+            "--db-url",
+            "postgres://h/litellm_bench_x",
+            "--prefill",
+            "0",
+            "--inject-rate",
+            "10",
+            "--inject-duration",
+            "10s",
+        ]);
+        flags.extend(args(bad));
+        assert!(SequencerArgs::parse(&flags).is_err(), "{bad:?}");
+    }
+    let orphan = SequencerArgs::parse(&args(&[
+        "--db-url",
+        "postgres://h/litellm_bench_x",
+        "--prefill",
+        "5",
+        "--readback-batch",
+        "7",
+    ]));
+    assert!(
+        orphan.is_err(),
+        "read-back tuning without an injection is refused"
+    );
+}
+
+/// Injects `rows` events, sequences them all, and returns the events with the
+/// watermark from before.
+async fn injected_and_sequenced(pools: &PgPools, rows: u64) -> (i64, Vec<InjectedEvent>) {
+    let pool = pools.jobs();
+    let org = sqlx::types::Uuid::from(ulid::Ulid::new());
+    let team = sqlx::types::Uuid::from(ulid::Ulid::new());
+    let before = watermark(pool).await.unwrap();
+    let mut events = Vec::new();
+    let mut left = rows;
+    while left > 0 {
+        let size = left.min(300);
+        events.extend(insert_batch(pool, size, org, team).await.unwrap());
+        left -= size;
+    }
+    let lease = elect(pool).await.unwrap();
+    let log = PgEventLog::new(pools, std::sync::Arc::new(SystemClock));
+    while log.sequence_batch(&lease, 200).await.unwrap().moved > 0 {}
+    (before, events)
+}
+
+#[tokio::test]
+async fn a_tiny_readback_batch_gives_the_same_lags_as_one_unbatched_read() {
+    let db = TestDb::fresh("bench_g6_readback").unwrap();
+    let pools = PgPools::connect(&PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(10),
+        analytics_statement_timeout: Duration::from_secs(60),
+        admission_statement_timeout: Duration::from_secs(60),
+        application_name: "litellm-test-readback".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+    let (before, events) = injected_and_sequenced(&pools, 650).await;
+    let pool = pools.jobs();
+    let unbatched = lags_from_log(pool, before, events.clone(), 1_000_000)
+        .await
+        .unwrap();
+    assert_eq!(unbatched.len(), 650);
+    for batch in [1u32, 7, 649, 650] {
+        let batched = lags_from_log(pool, before, events.clone(), batch)
+            .await
+            .unwrap();
+        assert_eq!(batched, unbatched, "batch {batch}");
+    }
+    let (mut a, mut b) = (unbatched.clone(), unbatched);
+    b.reverse();
+    assert_eq!(
+        lag_quantiles(&mut a).unwrap(),
+        lag_quantiles(&mut b).unwrap()
+    );
+
+    let mut with_ghost = events;
+    with_ghost.push(InjectedEvent {
+        event_id: sqlx::types::Uuid::from(ulid::Ulid::new()),
+        inserted_us: 0,
+    });
+    let err = lags_from_log(pool, before, with_ghost, 7)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("1 of 651 injected events never reached event_log"),
+        "{err}"
+    );
+    pools.close().await.unwrap();
 }

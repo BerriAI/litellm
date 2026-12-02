@@ -9,13 +9,23 @@ use std::time::Duration;
 use url::Url;
 
 use crate::XtaskError;
-use crate::bench_outbox::validate_rate;
+use crate::bench_outbox::{due_after, tick_count, validate_rate};
 
 /// Usage line of `bench_sequencer`.
-pub const USAGE: &str = "usage: bench_sequencer --db-url URL --prefill N [--inject-rate N --inject-duration DUR] (database must be named litellm_bench_<suffix>; with injection N may be 0)";
+pub const USAGE: &str = "usage: bench_sequencer --db-url URL --prefill N [--inject-rate N --inject-duration DUR [--readback-batch N] [--memory-ceiling-mib N]] (database must be named litellm_bench_<suffix>; with injection N may be 0)";
 
 /// Highest accepted `--prefill` (rows).
 pub const MAX_PREFILL: u64 = 50_000_000;
+
+/// Rows of `event_log` read back per query in the mixed mode.
+pub const DEFAULT_READBACK_BATCH: u32 = 50_000;
+/// Largest `--readback-batch`.
+pub const MAX_READBACK_BATCH: u32 = 1_000_000;
+/// Memory the injector and the lag read-back may hold for the injected events, in MiB.
+pub const DEFAULT_MEMORY_CEILING_MIB: u64 = 1024;
+/// Upper estimate of the memory one injected event takes: its entry in the injector's list and
+/// in the read-back map, with hash table overhead.
+pub const INJECTED_EVENT_BYTES: u64 = 96;
 
 fn bench_error(message: impl std::fmt::Display) -> XtaskError {
     XtaskError::Bench(message.to_string())
@@ -27,6 +37,42 @@ fn bench_error(message: impl std::fmt::Display) -> XtaskError {
 pub struct Injection {
     pub rate: u32,
     pub duration: Duration,
+    /// Rows of `event_log` read per query when the lags are read back.
+    pub readback_batch: u32,
+    /// Memory ceiling for the injected events; a longer injection is refused.
+    pub memory_ceiling_mib: u64,
+}
+
+impl Injection {
+    /// A window at the default read-back batch and memory ceiling.
+    pub fn new(rate: u32, duration: Duration) -> Injection {
+        Injection {
+            rate,
+            duration,
+            readback_batch: DEFAULT_READBACK_BATCH,
+            memory_ceiling_mib: DEFAULT_MEMORY_CEILING_MIB,
+        }
+    }
+
+    /// Events the window injects.
+    pub fn events(&self) -> Result<u64, XtaskError> {
+        Ok(due_after(tick_count(self.duration)?, self.rate))
+    }
+
+    /// Refuses a window whose events would not fit the memory ceiling, before anything runs.
+    pub fn check_memory(&self) -> Result<(), XtaskError> {
+        let events = self.events()?;
+        let needed = events.saturating_mul(INJECTED_EVENT_BYTES);
+        let ceiling = self.memory_ceiling_mib.saturating_mul(1 << 20);
+        if needed > ceiling {
+            return Err(bench_error(format!(
+                "the injection of {events} events needs about {} MiB, over the ceiling of {} MiB (--memory-ceiling-mib); shorten the window or lower the rate",
+                needed.div_ceil(1 << 20),
+                self.memory_ceiling_mib
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Input of `bench_sequencer`. Holds a secret, so it has no `Debug`.
@@ -47,6 +93,8 @@ impl SequencerArgs {
         let mut prefill = None;
         let mut rate = None;
         let mut duration = None;
+        let mut batch = None;
+        let mut ceiling = None;
         let mut iter = flags.iter();
         while let Some(flag) = iter.next() {
             let value = iter
@@ -61,6 +109,8 @@ impl SequencerArgs {
                     .replace(validate_rate(parse_count(value, "an event rate")?)?)
                     .is_some(),
                 "--inject-duration" => duration.replace(parse_duration(value)?).is_some(),
+                "--readback-batch" => batch.replace(parse_readback_batch(value)?).is_some(),
+                "--memory-ceiling-mib" => ceiling.replace(parse_ceiling(value)?).is_some(),
                 other => return Err(bench_error(format!("unknown flag `{other}`"))),
             };
             if taken {
@@ -70,8 +120,18 @@ impl SequencerArgs {
         let missing = |name: &str| bench_error(format!("missing `{name}`"));
         let prefill = prefill.ok_or_else(|| missing("--prefill"))?;
         let injection = match (rate, duration) {
-            (Some(rate), Some(duration)) => Some(Injection { rate, duration }),
-            (None, None) => None,
+            (Some(rate), Some(duration)) => Some(Injection {
+                rate,
+                duration,
+                readback_batch: batch.unwrap_or(DEFAULT_READBACK_BATCH),
+                memory_ceiling_mib: ceiling.unwrap_or(DEFAULT_MEMORY_CEILING_MIB),
+            }),
+            (None, None) if batch.is_none() && ceiling.is_none() => None,
+            (None, None) => {
+                return Err(bench_error(
+                    "`--readback-batch` and `--memory-ceiling-mib` need an injection",
+                ));
+            }
             _ => {
                 return Err(bench_error(
                     "`--inject-rate` and `--inject-duration` go together",
@@ -80,6 +140,9 @@ impl SequencerArgs {
         };
         if prefill == 0 && injection.is_none() {
             return Err(bench_error("prefill 0 needs an injection"));
+        }
+        if let Some(injection) = &injection {
+            injection.check_memory()?;
         }
         Ok(Self {
             db_url: db_url.ok_or_else(|| missing("--db-url"))?,
@@ -100,6 +163,22 @@ fn parse_duration(value: &str) -> Result<Duration, XtaskError> {
         Ok(duration) if !duration.is_zero() => Ok(duration),
         Ok(_) => Err(bench_error("duration must be positive")),
         Err(err) => Err(bench_error(format!("invalid duration `{value}`: {err}"))),
+    }
+}
+
+fn parse_readback_batch(value: &str) -> Result<u32, XtaskError> {
+    match parse_count(value, "a row count")? {
+        rows @ 1..=MAX_READBACK_BATCH => Ok(rows),
+        rows => Err(bench_error(format!(
+            "read-back batch {rows} is outside 1..={MAX_READBACK_BATCH} rows"
+        ))),
+    }
+}
+
+fn parse_ceiling(value: &str) -> Result<u64, XtaskError> {
+    match value.parse::<u64>() {
+        Ok(mib) if mib >= 1 => Ok(mib),
+        _ => Err(bench_error(format!("`{value}` is not a ceiling in MiB"))),
     }
 }
 

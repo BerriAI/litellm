@@ -19,7 +19,8 @@ use sqlx::types::Uuid;
 use xtask::bench_outbox::tick_count;
 use xtask::bench_outbox::{TargetPolicy, check_target};
 use xtask::bench_sequencer::{
-    BatchSample, Injection, Lag, SequencerArgs, SequencerReport, lag_quantiles,
+    BatchSample, DEFAULT_READBACK_BATCH, Injection, Lag, SequencerArgs, SequencerReport,
+    lag_quantiles,
 };
 
 use crate::SupportError;
@@ -101,8 +102,14 @@ async fn prefill_and_drain(pools: &PgPools, args: &SequencerArgs) -> Result<Drai
     let lease = elect(pool).await?;
     let log = PgEventLog::new(pools, Arc::new(SystemClock));
     let before = watermark(pool).await?;
+    let readback_batch = args
+        .injection
+        .map_or(DEFAULT_READBACK_BATCH, |injection| injection.readback_batch);
     let injector = match args.injection {
-        Some(injection) => Some(start_injector(&args.db_url, injection).await?),
+        Some(injection) => {
+            injection.check_memory()?;
+            Some(start_injector(&args.db_url, injection).await?)
+        }
         None => None,
     };
     let started = Instant::now();
@@ -129,7 +136,8 @@ async fn prefill_and_drain(pools: &PgPools, args: &SequencerArgs) -> Result<Drai
             let injected = task.await;
             injector_pool.close().await;
             let events = injected.map_err(|err| fixture("the injector task failed", err))??;
-            Some(outbox_lag(pool, before, &events).await?)
+            let mut lags = lags_from_log(pool, before, events, readback_batch).await?;
+            Some(lag_quantiles(&mut lags)?)
         }
         None => None,
     };
@@ -168,7 +176,7 @@ async fn start_injector(
 }
 
 /// The sequencing watermark: every row sequenced later has a larger `seq`.
-async fn watermark(pool: &PgPool) -> Result<i64, SupportError> {
+pub async fn watermark(pool: &PgPool) -> Result<i64, SupportError> {
     Ok(
         sqlx::query_scalar!(r#"SELECT high AS "high!" FROM event_log_watermark WHERE singleton"#)
             .fetch_one(pool)
@@ -176,43 +184,52 @@ async fn watermark(pool: &PgPool) -> Result<i64, SupportError> {
     )
 }
 
-/// The lag of every injected event: its `event_log.sequenced_at` read back after the run, minus
-/// the insert time the injector kept. An event that never reached `event_log`, or one sequenced
-/// before it was inserted, fails the run instead of being left out.
-async fn outbox_lag(
+/// The lag of every injected event in microseconds, in `seq` order: its `event_log.sequenced_at`
+/// minus the insert time the injector kept. `event_log` is read back in keyset pages of `batch`
+/// rows after `after_seq`, so memory holds one page, the map of events not yet matched and the
+/// lags. Each match leaves the map; what is left at the end never reached `event_log`, and an
+/// event sequenced before its insert, both fail the run instead of being left out.
+pub async fn lags_from_log(
     pool: &PgPool,
     after_seq: i64,
-    events: &[InjectedEvent],
-) -> Result<Lag, SupportError> {
-    let inserted: std::collections::HashMap<Uuid, i64> = events
-        .iter()
+    events: Vec<InjectedEvent>,
+    batch: u32,
+) -> Result<Vec<u64>, SupportError> {
+    let total = events.len();
+    let mut pending: std::collections::HashMap<Uuid, i64> = events
+        .into_iter()
         .map(|event| (event.event_id, event.inserted_us))
         .collect();
-    let rows = sqlx::query!(
-        r#"SELECT event_id, (extract(epoch FROM sequenced_at) * 1000000)::bigint AS "sequenced_us!"
-             FROM event_log WHERE seq > $1"#,
-        after_seq
-    )
-    .fetch_all(pool)
-    .await?;
-    let mut micros = Vec::with_capacity(events.len());
-    for row in rows {
-        let Some(at) = inserted.get(&row.event_id) else {
-            continue;
-        };
-        let lag = u64::try_from(row.sequenced_us - at).map_err(|_| {
-            SupportError::Fixture("an event was sequenced before its insert".into())
-        })?;
-        micros.push(lag);
+    let mut lags = Vec::with_capacity(total);
+    let mut cursor = after_seq;
+    while !pending.is_empty() {
+        let rows = sqlx::query!(
+            r#"SELECT seq, event_id,
+                      (extract(epoch FROM sequenced_at) * 1000000)::bigint AS "sequenced_us!"
+                 FROM event_log WHERE seq > $1 ORDER BY seq LIMIT $2"#,
+            cursor,
+            i64::from(batch)
+        )
+        .fetch_all(pool)
+        .await?;
+        let Some(last) = rows.last() else { break };
+        cursor = last.seq;
+        for row in &rows {
+            if let Some(inserted) = pending.remove(&row.event_id) {
+                let lag = u64::try_from(row.sequenced_us - inserted).map_err(|_| {
+                    SupportError::Fixture("an event was sequenced before its insert".into())
+                })?;
+                lags.push(lag);
+            }
+        }
     }
-    if micros.len() != events.len() {
+    if !pending.is_empty() {
         return Err(SupportError::Fixture(format!(
-            "{} of {} injected events never reached event_log",
-            events.len() - micros.len(),
-            events.len()
+            "{} of {total} injected events never reached event_log",
+            pending.len()
         )));
     }
-    Ok(lag_quantiles(&mut micros)?)
+    Ok(lags)
 }
 
 async fn insert_rows(pool: &PgPool, rows: u64) -> Result<(), SupportError> {
@@ -228,7 +245,7 @@ async fn insert_rows(pool: &PgPool, rows: u64) -> Result<(), SupportError> {
 }
 
 /// Starts a new epoch of the sequencer job, as an election does.
-async fn elect(pool: &PgPool) -> Result<LeaderLease, SupportError> {
+pub async fn elect(pool: &PgPool) -> Result<LeaderLease, SupportError> {
     let epoch = sqlx::query_scalar!(
         r#"INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, 1)
            ON CONFLICT (job_name) DO UPDATE SET leader_epoch = job_runs.leader_epoch + 1
