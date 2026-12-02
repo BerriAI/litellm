@@ -108,6 +108,8 @@ class GenAIMapper:
         JsonRpc.SYSTEM: lambda d: RpcSystem.JSONRPC.value if d.server_address and d.server_port else None,
         MCP.METHOD_NAME: lambda d: d.method,
         MCP.SESSION_ID: lambda d: d.session_id,
+        GenAI.CONVERSATION_ID: lambda d: d.session_id,
+        "session.id": lambda d: d.session_id,
         GenAI.TOOL_NAME: lambda d: d.tool_name or None,
         GenAI.TOOL_CALL_ARGUMENTS: lambda d: d.arguments_json,
         GenAI.TOOL_CALL_RESULT: lambda d: d.result_json,
@@ -124,6 +126,7 @@ class GenAIMapper:
     _MCP_LIST_ATTRS: dict[str, Callable[[MCPListToolsSpanData], AttrValue | None]] = {
         MCP.METHOD_NAME: lambda d: d.method,
         MCP.SESSION_ID: lambda d: d.session_id,
+        "session.id": lambda d: d.session_id,
         LiteLLM.CALL_ID: lambda d: d.identity.call_id or None,
     }
 
