@@ -321,6 +321,31 @@ def test_thegrid_responses_stream_on_an_unpriced_deployment_does_not_report_a_ze
     assert completed.response.usage.cost is None
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_thegrid_model_missing_from_the_cost_map_still_sends_tools_and_reasoning_effort():
+    tool: Final = {
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+    }
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_CHAT_URL).respond(
+            200, json=_chat_body({"prompt_tokens": 13, "completion_tokens": 5, "total_tokens": 18})
+        )
+        litellm.completion(
+            model=f"thegrid/{_UNPRICED_MODEL_ID}",
+            messages=[{"role": "user", "content": "ping"}],
+            tools=[tool],
+            tool_choice="auto",
+            reasoning_effort="low",
+            api_key="grid-test-key",
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["tools"] == [tool]
+    assert body["tool_choice"] == "auto"
+    assert body["reasoning_effort"] == "low"
+
+
 def test_thegrid_wildcard_lists_every_catalog_model():
     assert _CATALOG_MODELS
     assert sorted(get_known_models_from_wildcard("thegrid/*")) == sorted(_CATALOG_MODELS)
