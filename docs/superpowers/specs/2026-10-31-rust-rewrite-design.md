@@ -5520,6 +5520,7 @@ pipeline 执行器：
   - 读：本人行，加上本人所属 team 的团队行；team_admin 可读本团队全部行；org_admin 可读本组织全部行。
   - 写：规则同旧 handler；PROXY_ADMIN 映射为 org_admin（本组织）和 platform_admin。
   - 创建时不能指定他人的 `user_id`，或自己不属于的 `team_id`（403）。
+  - **[用户裁定，管理视图的范围收窄]** 上面的 member、team_admin 读写规则只适用于数据面 `/v1/memory`（凭 virtual key，行的可见性由 key 的 org、team、user 决定）。管理 API 的 `/admin/v1/memories`（管理视图）不把这些规则带进来：它只由管理权限 `memories:read`/`memories:write` 与 `visible_scope` 决定，即平台管理员、组织管理员与平台只读角色；team_admin、project_admin、member、viewer 在管理视图一律拒绝（列表 403，单行 404，写 404）。理由：① 管理 API 的调用者是控制台会话，没有 key 的 team，§8.23.5 的"本人所属 team 行"在会话里没有唯一定义，另造一套会话作用域会形成并行的可见性规则（违反 `visible_scope` 唯一来源）；② 收窄是 fail closed，不会放宽任何访问，team_admin 与 member 仍可经数据面读写自己的行；③ 平台只读角色只读元数据，不解密 value。授权矩阵 `authz_matrix.toml` 的 Memories、Skills、ClaudeCodePlugins 行固定了这一结果。
 - 不参与推理请求，与旧系统一致。
 
 **实现回写（P9 Task 18，与代码一致）**

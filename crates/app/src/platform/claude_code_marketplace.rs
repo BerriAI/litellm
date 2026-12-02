@@ -8,13 +8,18 @@
 
 use std::future::Future;
 
+use litellm_domain::admin::settings::{ClaudeCodeMarketplaceSettings, HubSettings};
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::ids::{ClaudeCodePluginId, EventId, OrgId};
-use litellm_domain::platform::marketplace::{ManifestIssue, validate_manifest, validate_name};
+use litellm_domain::platform::marketplace::{
+    ManifestIssue, allowed_by_layers, validate_manifest, validate_name,
+};
 use litellm_ports::clock::IdGen;
 use litellm_ports::platform::{
     ClaudeCodePlugin, ClaudeCodePluginRepo, ClaudeCodePluginRepoError, ClaudeCodePluginSpec,
+    MarketplaceReader, MarketplaceRepo,
 };
+use litellm_ports::settings::SettingsRepo;
 use litellm_ports::tenancy::Actor;
 use serde_json::Value;
 
@@ -300,5 +305,161 @@ where
             tracing::error!(event = "skill_hub_read_failed", %error);
             SkillHubError::Unavailable
         })
+    }
+}
+
+/// How the reader sent its key: in a header, or in the `?key=` query of a URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    Header,
+    Query,
+}
+
+/// Why `marketplace.json` answers nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MarketplaceError {
+    /// The platform or the reader's organization requires a key in a header and the request has
+    /// none (anonymous, or the key came in the URL).
+    #[error("a key in a header is required")]
+    AuthRequired,
+    /// A setting or a list could not be read; no plugin is served.
+    #[error("the marketplace is unavailable")]
+    Unavailable,
+}
+
+pub trait MarketplaceFlows: Send + Sync + 'static {
+    /// The plugins an anonymous reader sees: the enabled global ones, unless the platform
+    /// requires a key.
+    fn anonymous(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ClaudeCodePlugin>, MarketplaceError>> + Send;
+
+    /// The plugins the authenticated reader sees: the candidates of its organization restricted by
+    /// the allowed lists of its key, project and team. A list that cannot be found means none.
+    fn keyed(
+        &self,
+        reader: MarketplaceReader,
+        source: KeySource,
+    ) -> impl Future<Output = Result<Vec<ClaudeCodePlugin>, MarketplaceError>> + Send;
+}
+
+pub struct Marketplace<R, S> {
+    repo: R,
+    settings: S,
+}
+
+impl<R, S> Marketplace<R, S> {
+    pub fn new(repo: R, settings: S) -> Marketplace<R, S> {
+        Marketplace { repo, settings }
+    }
+}
+
+impl<R, S> Marketplace<R, S>
+where
+    S: SettingsRepo,
+{
+    async fn auth_required(
+        &self,
+        org: Option<OrgId>,
+    ) -> Result<ClaudeCodeMarketplaceSettings, MarketplaceError> {
+        let row = self
+            .settings
+            .get("claude-code-marketplace", org, None)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "marketplace_setting_unreadable", ?error);
+                MarketplaceError::Unavailable
+            })?;
+        row.map_or(Ok(ClaudeCodeMarketplaceSettings::default()), |row| {
+            serde_json::from_value(row.value).map_err(|error| {
+                tracing::error!(event = "marketplace_setting_invalid", %error);
+                MarketplaceError::Unavailable
+            })
+        })
+    }
+}
+
+impl<R, S> MarketplaceFlows for Marketplace<R, S>
+where
+    R: ClaudeCodePluginRepo + MarketplaceRepo + 'static,
+    S: SettingsRepo + 'static,
+{
+    async fn anonymous(&self) -> Result<Vec<ClaudeCodePlugin>, MarketplaceError> {
+        if self.auth_required(None).await?.auth_required {
+            return Err(MarketplaceError::AuthRequired);
+        }
+        self.repo.enabled_global().await.map_err(|error| {
+            tracing::error!(event = "marketplace_read_failed", %error);
+            MarketplaceError::Unavailable
+        })
+    }
+
+    async fn keyed(
+        &self,
+        reader: MarketplaceReader,
+        source: KeySource,
+    ) -> Result<Vec<ClaudeCodePlugin>, MarketplaceError> {
+        let platform = self.auth_required(None).await?;
+        let org = self.auth_required(Some(reader.org)).await?;
+        let effective = ClaudeCodeMarketplaceSettings::effective(platform, Some(org));
+        if effective.auth_required && source == KeySource::Query {
+            return Err(MarketplaceError::AuthRequired);
+        }
+        let unavailable = |error: ClaudeCodePluginRepoError| {
+            tracing::error!(event = "marketplace_read_failed", %error);
+            MarketplaceError::Unavailable
+        };
+        let Some(lists) = self
+            .repo
+            .allowed_lists(&reader)
+            .await
+            .map_err(unavailable)?
+        else {
+            tracing::warn!(event = "marketplace_reader_unknown");
+            return Ok(Vec::new());
+        };
+        let candidates = self.repo.candidates(&reader).await.map_err(unavailable)?;
+        let layers = [
+            lists.key.as_slice(),
+            lists.project.as_slice(),
+            lists.team.as_slice(),
+        ];
+        Ok(candidates
+            .into_iter()
+            .filter(|plugin| allowed_by_layers(&plugin.name, &layers))
+            .collect())
+    }
+}
+
+/// The hub switch over the settings of the public model catalog: the same `hub` namespace and the
+/// same `public_catalog` flag, so one setting publishes both. A row that was never written, or
+/// one that says off, keeps the hub off; one that cannot be read is `Unavailable`.
+pub struct HubSettingsSwitch<S> {
+    settings: S,
+}
+
+impl<S> HubSettingsSwitch<S> {
+    pub fn new(settings: S) -> HubSettingsSwitch<S> {
+        HubSettingsSwitch { settings }
+    }
+}
+
+impl<S: SettingsRepo + 'static> SkillHubSwitch for HubSettingsSwitch<S> {
+    async fn enabled(&self) -> Result<bool, SkillHubError> {
+        let row = self
+            .settings
+            .get("hub", None, None)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "hub_setting_unreadable", ?error);
+                SkillHubError::Unavailable
+            })?;
+        let Some(row) = row else { return Ok(false) };
+        serde_json::from_value::<HubSettings>(row.value)
+            .map(|hub| hub.public_catalog)
+            .map_err(|error| {
+                tracing::error!(event = "hub_setting_invalid", %error);
+                SkillHubError::Unavailable
+            })
     }
 }

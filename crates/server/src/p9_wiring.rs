@@ -11,11 +11,16 @@ use litellm_api_http::admin::{
     agents, claude_code_plugins, mcp_settings, memories, policies, prompts, sandbox, search_tools,
     skills,
 };
+use litellm_api_http::claude_code::{self, MarketplaceApi};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
 use litellm_api_http::inference::traces::{self, TracesApi};
+use litellm_api_http::mcp::public::{IpLimiter, PublicRateLimit};
+use litellm_api_http::memory::{self as memory_api, MemoryApi};
 use litellm_api_http::search::{self, SearchApi};
+use litellm_api_http::skill_hub;
+use litellm_api_http::skills_local::{self, PublicSkillsApi};
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
     SystemTeamSealer,
@@ -29,8 +34,11 @@ use litellm_app::inference::search::{
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
 use litellm_app::platform::claude_code_marketplace::PluginAdmin;
+use litellm_app::platform::claude_code_marketplace::{HubSettingsSwitch, Marketplace, SkillHub};
 use litellm_app::platform::memory::MemoryAdmin;
+use litellm_app::platform::memory::MemoryService;
 use litellm_app::platform::skills::SkillAdmin;
+use litellm_app::platform::skills::{SkillDeps, SkillEdge, SkillService, SkillsThrottle};
 use litellm_app::platform::traces::TraceService;
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
@@ -40,6 +48,7 @@ use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent, SubCallRunne
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
+use litellm_infra_documents::ZipInspector;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::billing::PgBillingRepo;
@@ -48,8 +57,10 @@ use litellm_infra_postgres::claude_code_plugins::PgClaudeCodePluginRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::memories::PgMemoryRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
+use litellm_infra_postgres::settings::PgSettingsRepo;
 use litellm_infra_postgres::skills::PgSkillRepo;
 use litellm_infra_postgres::traces::PgTraceRepo;
+use litellm_infra_redis::RedisLimiter;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
 use litellm_ports::passthrough::PassthroughCredentials;
@@ -57,6 +68,7 @@ use litellm_ports::sandbox::{RunnerError, SpecRef};
 use litellm_ports::secrets::SecretResolver;
 use litellm_util::jws::SigningKey;
 use litellm_util::secret::SecretValue;
+use std::time::Duration;
 use url::Url;
 
 use futures_util::future::BoxFuture;
@@ -647,4 +659,111 @@ pub(crate) fn agents_admin_without_pipeline<S: ChunkSealer + 'static>(
     parts: AgentsAdminParts<'_, S>,
 ) -> Router {
     agents_admin_routes(parts, NoPipelineEmbedder)
+}
+
+/// How often one address may read the unauthenticated catalogs, and how many addresses are tracked.
+const CATALOG_RATE: PublicRateLimit = PublicRateLimit {
+    requests: 60,
+    window: Duration::from_secs(60),
+};
+const CATALOG_RATE_ADDRESSES: usize = 10_000;
+/// The longest the embedding of a skill or a skill query may take.
+const SKILL_EMBED_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the memory, skills and marketplace data planes are assembled from.
+pub(crate) struct PlatformPlaneParts<'a, A: ApiAuthentication> {
+    pub(crate) pools: &'a PgPools,
+    pub(crate) services: Arc<PipelineServices<A>>,
+    pub(crate) edge: &'a Edge,
+    pub(crate) identity: &'a Identity,
+    pub(crate) sealer: Arc<PgTeamSealer>,
+    pub(crate) limiter: Arc<RedisLimiter>,
+    /// Requests per minute and address of the unauthenticated skill index.
+    pub(crate) skills_per_minute: u64,
+}
+
+/// The data-plane routes of the platform resources and the edge the local `/v1/skills` routes are
+/// served through (the interception layer reads it from the request, so the caller attaches it to
+/// the whole data-plane router).
+pub(crate) struct PlatformPlane {
+    pub(crate) routes: Router,
+    pub(crate) skills: Arc<dyn SkillEdge>,
+}
+
+/// `/v1/memory*`, the public skill index (`/.well-known/skills`), `GET /claude-code/marketplace.json`
+/// and `GET /public/skill_hub`. Memory and skills authenticate with the inference key like every
+/// data-plane route; the memory values and the skill archives are sealed under team data keys, a
+/// skill query embeds through the inference pipeline, and the unauthenticated routes are limited
+/// per address.
+pub(crate) fn platform_plane<A>(parts: PlatformPlaneParts<'_, A>) -> PlatformPlane
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    let PlatformPlaneParts {
+        pools,
+        services,
+        edge,
+        identity,
+        sealer,
+        limiter,
+        skills_per_minute,
+    } = parts;
+    let auth = Arc::new(services.auth.clone());
+    let memory_routes = memory_api::router(MemoryApi {
+        auth: Arc::clone(&auth),
+        service: Arc::new(MemoryService::new(
+            PgMemoryRepo::new(pools),
+            SharedSealer(Arc::clone(&sealer)),
+            UlidGen,
+        )),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+    });
+    let skills = Arc::new(SkillService::new(
+        SkillDeps {
+            repo: PgSkillRepo::new(pools),
+            blobs: PgBlobStore::new(pools, SharedSealer(Arc::clone(&sealer))),
+            inspector: ZipInspector,
+            embedder: SubCallRunner::new(Arc::clone(&services)),
+            models: PgSearchModels::new(pools),
+            ids: UlidGen,
+        },
+        services.snapshot.clone(),
+        SKILL_EMBED_TIMEOUT,
+    ));
+    let skills_edge: Arc<dyn SkillEdge> = skills;
+    let public_skills = skills_local::public_router(PublicSkillsApi {
+        edge: Arc::clone(&skills_edge),
+        gate: Arc::new(SkillsThrottle::new(limiter, skills_per_minute)),
+        trusted_proxies: edge.trusted_proxies.clone(),
+    });
+    let catalog_limiter = Arc::new(IpLimiter::new(CATALOG_RATE, CATALOG_RATE_ADDRESSES));
+    let marketplace = claude_code::router(MarketplaceApi {
+        auth,
+        service: Arc::new(Marketplace::new(
+            PgClaudeCodePluginRepo::new(pools),
+            PgSettingsRepo::new(pools),
+        )),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+        limiter: Arc::clone(&catalog_limiter),
+        edge: identity.edge(),
+    });
+    let hub = skill_hub::router(
+        Arc::new(SkillHub::new(
+            PgClaudeCodePluginRepo::new(pools),
+            HubSettingsSwitch::new(PgSettingsRepo::new(pools)),
+        )),
+        catalog_limiter,
+        identity.edge(),
+    );
+    PlatformPlane {
+        routes: memory_routes
+            .merge(public_skills)
+            .merge(marketplace)
+            .merge(hub),
+        skills: skills_edge,
+    }
 }

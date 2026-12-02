@@ -23,6 +23,7 @@ use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::inference::{self as inference_http, AuthHeaderNames, Edge};
 use litellm_api_http::metrics as metrics_http;
 use litellm_api_http::ops::{self, DrainState};
+use litellm_api_http::skills_local;
 use litellm_app::admin::billing_import::{BillingImport, ImportItemStatus, ImportedOperation};
 use litellm_app::admin::exports::{SpendExportCleanup, SpendExportJob};
 use litellm_app::admission::backlog::BacklogGuard;
@@ -60,6 +61,7 @@ use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
+use litellm_app::platform::skills::SkillEdge;
 use litellm_app::providers::aliases::{AliasTable, AliasedSource};
 use litellm_app::resources::BindingSealer;
 use litellm_app::responses::ResponseStore;
@@ -843,6 +845,8 @@ async fn start(
     let ops_sealer = Arc::clone(&team_sealer);
     let model_registry = Arc::clone(&providers.registry);
     let agents_sealer = Arc::clone(&team_sealer);
+    let plane_sealer = Arc::clone(&team_sealer);
+    let plane_limiter = Arc::new(RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL));
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -991,12 +995,22 @@ async fn start(
         aliases: &boot.aliases,
     });
     let search_routes = serving.as_ref().map(|inference| {
-        p9_wiring::search_routes(
+        let plane = p9_wiring::platform_plane(p9_wiring::PlatformPlaneParts {
+            pools: &pools,
+            services: Arc::clone(&inference.services),
+            edge: &inference.edge,
+            identity: &identity,
+            sealer: plane_sealer,
+            limiter: plane_limiter,
+            skills_per_minute: cfg.passthrough.anonymous_per_minute(),
+        });
+        let routes = p9_wiring::search_routes(
             &pools,
             &inference.services,
             &inference.edge,
             search_providers,
         )
+        .merge(plane.routes)
         .merge(p9_wiring::trace_routes(
             &pools,
             &inference.services,
@@ -1006,7 +1020,8 @@ async fn start(
                 max_spans: cfg.request_log.trace_max_spans,
             },
             cfg.request_log.query_statement_timeout,
-        ))
+        ));
+        (routes, plane.skills)
     });
     let loops = Loops {
         heartbeat,
@@ -2618,7 +2633,7 @@ async fn http_listen(
     role: Role,
     readiness: ReadinessHandle,
     inference: Option<Inference>,
-    search: Option<Router>,
+    search: Option<(Router, Arc<dyn SkillEdge>)>,
     identity: Router,
 ) -> Result<(CancellationToken, JoinHandle<()>), StartupError> {
     let listener = TcpListener::bind(cfg.server.listen).await.map_err(fail(
@@ -2657,10 +2672,18 @@ async fn http_listen(
                 Some(mcp) => mcp.merge(inference),
                 None => inference,
             };
+            let (search, skills) = match search {
+                Some((search, skills)) => (Some(search), Some(skills)),
+                None => (None, None),
+            };
             let routes = apply.merge(surface.attach(match search {
                 Some(search) => search.merge(inference),
                 None => inference,
             }));
+            let routes = match skills {
+                Some(edge) => skills_local::attach(routes, edge),
+                None => routes,
+            };
             (routes, Some(agents_admin))
         }
         None => (Router::new(), None),
