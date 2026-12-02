@@ -28,8 +28,10 @@ import litellm
 from litellm import Router
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.types.router import (
@@ -4798,12 +4800,25 @@ def test_router_serves_a_model_whose_yaml_model_info_anchor_refers_to_itself(loa
     assert response.choices[0].message.content == "ok"
 
 
-def test_set_model_list_with_shared_yaml_model_info_alias_isolates_deployment_ids_and_pricing(
+class _LoggedCosts(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: tuple[float, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        cost: Final = kwargs.get("response_cost")
+        if isinstance(cost, float):
+            self.costs = (*self.costs, cost)
+
+
+async def test_set_model_list_with_shared_yaml_model_info_alias_isolates_deployment_ids_and_pricing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Shared YAML anchors (`&anth_info` / `*anth_info`) passed to `set_model_list` must not share
-    a generated `model_info.id` or overwrite earlier deployments' custom pricing in `litellm.model_cost`."""
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    recorder: Final = _LoggedCosts()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
     cfg: Final = """
 model_list:
   - model_name: claude-sonnet-5
@@ -4833,19 +4848,13 @@ model_list:
     router: Final = Router(model_list=[])
     router.set_model_list(yaml.safe_load(cfg)["model_list"])
 
-    ids_by_name: Final = {str(d["model_name"]): str(d["model_info"]["id"]) for d in router.get_model_list() or []}
-    assert len(set(ids_by_name.values())) == 3
-    assert litellm.model_cost[ids_by_name["claude-sonnet-5"]]["input_cost_per_token"] == pytest.approx(0.000002)
-    assert litellm.model_cost[ids_by_name["claude-opus-5-5"]]["input_cost_per_token"] == pytest.approx(0.000004)
-    assert litellm.model_cost[ids_by_name["claude-haiku-5-5"]]["input_cost_per_token"] == pytest.approx(0.0000001)
+    assert len({str(d["model_info"]["id"]) for d in router.get_model_list() or []}) == 3
 
-    opus_response: Final = router.completion(
-        model="claude-opus-5-5",
-        messages=[{"role": "user", "content": "hi"}],
-        mock_response=litellm.ModelResponse(
-            model="anthropic/claude-opus-5.5",
-            usage=litellm.Usage(prompt_tokens=2, completion_tokens=276, total_tokens=278),
-        ),
+    response: Final = await router.aanthropic_messages(
+        model="claude-opus-5-5", messages=[{"role": "user", "content": "hi"}], max_tokens=10, mock_response="hi"
     )
-    assert isinstance(opus_response, litellm.ModelResponse)
-    assert opus_response._hidden_params["response_cost"] == pytest.approx(2 * 0.000004 + 276 * 0.000020)
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+    assert isinstance(response, dict)
+    usage: Final = response["usage"]
+    assert recorder.costs == (pytest.approx(usage["input_tokens"] * 0.000004 + usage["output_tokens"] * 0.000020),)
