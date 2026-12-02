@@ -4,9 +4,9 @@ root=$(cd "$(dirname "$0")" && pwd)
 leg=$1
 case "$leg" in
   base-default) tree=base; port=14510 ;;
-  head-default) tree=head; port=14511 ;;
-  head-custom) tree=head; port=14512 ;;
-  head-blank) tree=head; port=14513 ;;
+  head-default) tree=${QA_HEAD_TREE:-head}; port=14511 ;;
+  head-custom) tree=${QA_HEAD_TREE:-head}; port=14512 ;;
+  head-blank) tree=${QA_HEAD_TREE:-head}; port=14513 ;;
   *) exit 2 ;;
 esac
 : "${LITELLM_LICENSE:?Load an enterprise QA license in the environment}"

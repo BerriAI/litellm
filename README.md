@@ -1,8 +1,8 @@
 # LiteLLM PR 55811 email QA
 
-These are sanitized screenshots and a captioned demo of the same three emails on [PR #55811](https://github.com/BerriAI/litellm/pull/55811). The base is `043fc9603023e6dd57b777f68fba8fed92322f09` and the head is `7db4f975b0b840820a12518be5f4b5ade9f12559`. A real local proxy with an enterprise test license sent mail to local Mailpit using fake example.com recipients. Disposable keys were torn down. Mailpit's local message IDs in the video are not invitation tokens.
+These are sanitized screenshots and a captioned demo of the same three emails on [PR #55811](https://github.com/BerriAI/litellm/pull/55811). The base is `043fc9603023e6dd57b777f68fba8fed92322f09` and the reviewed head is `9291d6b6b0328ac3f6a5e470caba6c8bb01fb155`. All four legs, including a fresh base run, passed on a real local proxy with an enterprise test license, two serving workers, and one Redis instance shared by both workers. The proxy sent mail to local Mailpit using fake example.com recipients. Disposable keys were torn down. Mailpit's local message IDs in the video are not invitation tokens.
 
-Base default rendered the built-in copy. Head default and head blank matched the base HTML after normalizing the recipient, port, invitation ID and whitespace. Head custom rendered the six overrides, preserving literal braces and line breaks, and displayed the example internal docs URL. Creation and rotation emails hid the raw keys and rotation kept the deactivation warning. The harness used the exact invitation href to open onboarding, claim the invitation, then verify it could not be reused. The example docs URL was checked as rendered text, not opened. No provider requests or external email deliveries were needed.
+Base default rendered the built-in copy. Head default and head blank matched the freshly rerun base HTML for all three emails after normalizing the recipient, port, invitation ID and whitespace. Head custom rendered the six overrides, preserving literal braces and line breaks, and displayed the example internal docs URL. In all four legs, creation and rotation emails hid the raw keys and rotation kept the deactivation warning. The harness opened the exact invitation link from each email, claimed the invitation with HTTP 200, and got HTTP 401 when it tried the link again to get an onboarding token. The tested behavior was unchanged from the earlier run at `7db4f975b0b840820a12518be5f4b5ade9f12559`. The example docs URL was checked as rendered text, not opened. No provider requests or external email deliveries were needed.
 
 ## Reproduce locally
 
@@ -15,23 +15,26 @@ qa_root="$PWD"
 git clone --bare https://github.com/BerriAI/litellm.git source.git
 git --git-dir=source.git fetch origin refs/pull/55811/head
 git --git-dir=source.git worktree add --detach "$qa_root/base" 043fc9603023e6dd57b777f68fba8fed92322f09
-git --git-dir=source.git worktree add --detach "$qa_root/head" 7db4f975b0b840820a12518be5f4b5ade9f12559
+git --git-dir=source.git worktree add --detach "$qa_root/head2" 9291d6b6b0328ac3f6a5e470caba6c8bb01fb155
+test "$(git -C base rev-parse HEAD)" = 043fc9603023e6dd57b777f68fba8fed92322f09
+test "$(git -C head2 rev-parse HEAD)" = 9291d6b6b0328ac3f6a5e470caba6c8bb01fb155
 
 (
-  cd head
+  cd head2
   uv sync --frozen --group proxy-dev --extra proxy
   uv run --no-sync prisma generate --schema litellm/proxy/schema.prisma
   cd litellm/ui/litellm-dashboard
   npm ci
   npm run build
 )
-export QA_VENV="$qa_root/head/.venv"
-for leg in base-default head-default head-custom head-blank; do
-  cp -a head/litellm/ui/litellm-dashboard/out "ui-$leg"
+export QA_VENV="$qa_root/head2/.venv"
+pg=postgresql://postgres:postgres@127.0.0.1:5432/postgres
+for leg in base-default head-default head-blank head-custom; do
+  cp -a head2/litellm/ui/litellm-dashboard/out "ui-$leg"
   db="qa55811_${leg/-/_}"
-  tree=head
+  tree=head2
   if [[ $leg == base-default ]]; then tree=base; fi
-  PGPASSWORD=postgres createdb -h 127.0.0.1 -p 5432 -U postgres "$db"
+  psql "$pg" -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db"
   DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/$db" \
     "$QA_VENV/bin/prisma" db push --schema "$tree/litellm/proxy/schema.prisma" --skip-generate
 done
@@ -39,11 +42,12 @@ done
 redis-server --bind 127.0.0.1 --port 16389 --save "" --appendonly no &
 redis_pid=$!
 mailpit --listen 127.0.0.1:18025 --smtp 127.0.0.1:11025 \
-  --smtp-allowed-recipients '^[^@]+@example\.com$' --disable-version-check &
+  --smtp-allowed-recipients '^(base-default|head-default|head-custom|head-blank)@example\.com$' --disable-version-check &
 mailpit_pid=$!
 read -rs -p 'Enterprise QA license: ' LITELLM_LICENSE; printf '\n'
 export LITELLM_LICENSE
-python3 -u qa.py base-default head-default head-custom head-blank
+: "${LITELLM_LICENSE:?Load an enterprise QA license}"
+QA_HEAD_TREE=head2 python3 -u qa.py base-default head-default head-blank head-custom
 python3 compare-defaults.py
 ```
 
