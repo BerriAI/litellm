@@ -491,10 +491,15 @@ mod seeder {
 mod seed_async_jobs {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
+    use litellm_app::jobs::async_jobs::job_aad;
+    use litellm_domain::managed::ManagedId;
+    use litellm_infra_secrets::KeyRing;
+    use litellm_ports::secrets::{Envelope, KekId};
     use litellm_test_suite::async_job_seed::{SeedJobsArgs, run_seed_jobs};
     use litellm_test_suite::dist_dir;
     use litellm_test_suite::pg::TestDb;
     use litellm_test_suite::tenant::{FixtureOrg, FixtureTeam, TenantFixture};
+    use litellm_util::secret::SecretValue;
     use rand::RngCore;
     use ulid::Ulid;
 
@@ -511,6 +516,13 @@ mod seed_async_jobs {
         )
         .unwrap();
         path
+    }
+
+    /// The key ring the seeder builds from the same configuration file.
+    fn key_ring(config: &std::path::Path) -> KeyRing {
+        let table: toml::Table = std::fs::read_to_string(config).unwrap().parse().unwrap();
+        let material = table["kek"]["material"].as_str().unwrap().to_owned();
+        KeyRing::from_material(KekId("bench-kek".to_owned()), SecretValue::new(material)).unwrap()
     }
 
     fn args(db: &TestDb, config: &std::path::Path, count: &str, policy: &str) -> SeedJobsArgs {
@@ -635,15 +647,50 @@ mod seed_async_jobs {
             [2, 2, 2],
             "the jobs are spread evenly over the organizations"
         );
-        let sealed =
-            sqlx::query_scalar!(r#"SELECT provider_job_ref AS "ref!" FROM async_jobs LIMIT 1"#)
-                .fetch_one(&pool)
+        let jobs = sqlx::query!(
+            r#"SELECT job_id AS "job_id!", team_id AS "team_id!", provider_job_ref AS "sealed!"
+                 FROM async_jobs"#
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 6);
+        let ring = key_ring(&cfg);
+        let kek = KekId("bench-kek".to_owned());
+        let dek_of = |team: uuid::Uuid| {
+            let (pool, ring, kek) = (&pool, &ring, &kek);
+            async move {
+                let stored = sqlx::query!(
+                    r#"SELECT wrapped_dek AS "wrapped!" FROM team_deks WHERE team_id = $1"#,
+                    team
+                )
+                .fetch_one(pool)
                 .await
                 .unwrap();
-        assert!(
-            !sealed.windows(11).any(|w| w == b"batch_bench"),
-            "the provider reference is stored sealed"
-        );
+                ring.unwrap_data_key(kek, &stored.wrapped).unwrap()
+            }
+        };
+        for job in &jobs {
+            let aad = job_aad(&ManagedId::parse(&job.job_id).unwrap());
+            assert!(
+                !job.sealed.windows(11).any(|w| w == b"batch_bench"),
+                "the provider reference is stored sealed"
+            );
+            let own = dek_of(job.team_id).await;
+            let opened = ring.open_with_data_key(&own, &aad, &job.sealed).unwrap();
+            assert_eq!(
+                opened.as_slice(),
+                b"batch_bench",
+                "opens with the owning team data key"
+            );
+            let other = jobs.iter().find(|j| j.team_id != job.team_id).unwrap();
+            let foreign = dek_of(other.team_id).await;
+            assert!(
+                ring.open_with_data_key(&foreign, &aad, &job.sealed)
+                    .is_err(),
+                "another team's data key must not open the reference"
+            );
+        }
         pool.close().await;
     }
 }
