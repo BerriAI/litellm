@@ -104,3 +104,8 @@ fn legacy_access_group_route_parity() {
 fn legacy_budget_tag_route_parity() {
     assert_parity("g34-budgets-tags.toml", 13);
 }
+
+#[test]
+fn legacy_search_tool_and_agent_route_parity() {
+    assert_parity("g07-g15-search-tools-agents.toml", 15);
+}
