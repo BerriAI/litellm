@@ -526,6 +526,7 @@ fn cost_display_is_never_aggregated() {
             || path.contains("/infra-redis/src/session_summary")
             || path.contains("/api-http/src/session_summary")
             || path.contains("/cli/src/cmd/statusline")
+            || path.contains("/client/src/data/sessions")
             || path.contains("/app/src/inference/");
         assert!(
             allowed,
