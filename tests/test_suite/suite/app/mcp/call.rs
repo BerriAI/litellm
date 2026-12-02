@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName, HeaderValue};
+use litellm_app::admission::AdmissionFailure;
 use litellm_app::admission::backlog::BacklogBlocked;
 use litellm_app::mcp::call::{
     CallSource, McpCallError, ToolCallOutcome, ToolCallPipeline, ToolCallRequest,
@@ -1868,6 +1869,159 @@ async fn a_server_that_asks_nothing_keeps_the_pool() {
         rig.close().await;
     })
     .await;
+}
+
+fn server_budget(server: McpServerId, hard: &str) -> litellm_domain::limits::LimitPolicy {
+    litellm_domain::limits::LimitPolicy {
+        resource_budgets: BTreeMap::from([(
+            litellm_domain::resource::ResourceRef::McpServer(server),
+            crate::infra_postgres::billing::monthly(hard),
+        )]),
+        ..litellm_domain::limits::LimitPolicy::default()
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn resource_budget_by_mcp_server() {
+    bounded(async {
+        let mut rig = Rig::open("mcp_call_server_budget", e2e::Setup::default(), priced()).await;
+        let server = rig.stack.server;
+        rig.stack
+            .set_team(&server_budget(server, "0.30"), None)
+            .await;
+        rig.stack.publish().await;
+        // The first call fits the server's hard budget, the second would pass it.
+        let first = rig.call(json!({"text": "a"})).await.unwrap();
+        assert!(!first.is_error);
+        let refused = rig.call(json!({"text": "b"})).await.unwrap_err();
+        let McpCallError::Admission(AdmissionFailure::BudgetExceeded { scope }) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(
+            scope.resource,
+            Some(litellm_domain::resource::ResourceRef::McpServer(server))
+        );
+        assert_eq!(refused.mapping().http_status, 402);
+        // The refused call never reached the upstream and left nothing reserved.
+        assert_eq!(rig.up.calls().len(), 1);
+        assert_eq!(rig.stack.in_state("reserved").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rollup_by_mcp_tool_matches_events_and_server_aggregate_sums_tools() {
+    bounded(async {
+        let mut rig = Rig::open("mcp_call_rollup", e2e::Setup::default(), priced()).await;
+        rig.catalog
+            .list_tools(&rig.principal, &RouteScope::Aggregate, None)
+            .await
+            .unwrap();
+        sqlx::query!(
+            "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price)
+             VALUES ($1, 'free', 0.10::numeric)",
+            to_uuid(rig.stack.server.ulid())
+        )
+        .execute(&rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        rig.stack.publish().await;
+        rig.call(json!({"text": "a"})).await.unwrap();
+        rig.call(json!({"text": "b"})).await.unwrap();
+        rig.call_tool("free", json!({"text": "c"})).await.unwrap();
+        let tool_of = |name: &'static str| {
+            let pool = rig.stack.fx.h.pool.clone();
+            let server = to_uuid(rig.stack.server.ulid());
+            async move {
+                sqlx::query_scalar!(
+                    "SELECT id FROM mcp_tools WHERE server_id = $1 AND tool_name = $2",
+                    server,
+                    name
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let pool = &rig.stack.fx.h.pool;
+        for (name, expected) in [("echo", "0.50"), ("free", "0.10")] {
+            let tool = tool_of(name).await;
+            let events = sqlx::query_scalar!(
+                r#"SELECT coalesce(sum(cost), 0) AS "cost!" FROM spend_events
+                    WHERE resource_kind = 'mcp_tool' AND resource_id = $1"#,
+                tool
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            let rollup = sqlx::query_scalar!(
+                r#"SELECT coalesce(sum(cost), 0) AS "cost!" FROM spend_rollups
+                    WHERE scope_type = 'team' AND period_type = 'month'
+                      AND resource_kind = 'mcp_tool' AND resource_id = $1"#,
+                tool
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(events, money(expected).amount(), "events of {name}");
+            assert_eq!(rollup, events, "the rollup of {name} matches its events");
+        }
+        // A server's spend is the sum of its tools, by the tool's server.
+        let by_server = sqlx::query_scalar!(
+            r#"SELECT coalesce(sum(r.cost), 0) AS "cost!" FROM spend_rollups r
+                 JOIN mcp_tools t ON t.id = r.resource_id
+                WHERE r.scope_type = 'team' AND r.period_type = 'month'
+                  AND r.resource_kind = 'mcp_tool' AND t.server_id = $1"#,
+            to_uuid(rig.stack.server.ulid())
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(by_server, money("0.60").amount());
+        rig.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn metrics_are_bounded_by_configured_server_count() {
+    use litellm_domain::ids::OrgId;
+    use litellm_domain::mcp::auth::UpstreamAuth;
+    use litellm_domain::mcp::server::{
+        ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, UpstreamTransport, Visibility,
+    };
+    let def = |owner_org, name: String| McpServerDef {
+        owner_org,
+        name,
+        alias: None,
+        short_prefix: None,
+        transport: UpstreamTransport::Http,
+        url: Some(url::Url::parse("https://mcp.example.test/mcp").unwrap()),
+        protocol: ProtocolPin::Auto,
+        stdio_spec: None,
+        openapi_spec: None,
+        auth: UpstreamAuth::None,
+        static_headers: BTreeMap::new(),
+        forward_headers: Vec::new(),
+        visibility: Visibility::Granted,
+        network_exposure: NetworkExposure::Public,
+        approval_status: ApprovalStatus::Active,
+    };
+    let global = ["files", "search", "mail"].map(|name| def(None, name.to_owned()));
+    let private = (0..200).map(|n| def(Some(OrgId::new(ulid::Ulid::new())), format!("tenant_{n}")));
+    let labels: std::collections::BTreeSet<String> = global
+        .iter()
+        .cloned()
+        .chain(private)
+        .map(|server| litellm_app::mcp::call::metric_server_label(&server).to_owned())
+        .collect();
+    // The series count is the configured global servers plus one, however many tenants there are.
+    assert_eq!(labels.len(), global.len() + 1);
+    assert!(labels.contains("org_private"));
+    assert!(labels.iter().all(|label| !label.starts_with("tenant_")));
 }
 
 mod tool_policy {
