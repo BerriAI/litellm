@@ -120,7 +120,7 @@ pub(crate) async fn inject_timed(
 }
 
 /// Inserts `size` rows and returns each row's event id and insert time.
-pub(crate) async fn insert_batch(
+pub async fn insert_batch(
     pool: &PgPool,
     size: u64,
     org_id: Uuid,
