@@ -14,7 +14,7 @@ use litellm_domain::guardrails::mounts::{
     MountSource, RequestGuardrailFields, RequestedGuardrail, ResolveOptions, TeamGuardrailFlags,
     may_modify, resolve,
 };
-use litellm_domain::ids::{DeploymentId, GuardrailId, OrgId};
+use litellm_domain::ids::{DeploymentId, GuardrailId, OrgId, TeamId};
 use litellm_domain::integrations::consent::{DataCategory, declared_categories};
 use litellm_domain::license::feature::FeatureId;
 use litellm_ports::clock::RandomDraw;
@@ -479,6 +479,39 @@ impl GuardrailResolver {
             policies,
             drivers,
             draw,
+        }
+    }
+
+    /// The management-plane controls of a caller: the team's modification flag and the opt-outs of
+    /// its team and key, read from the snapshot taken now. A team the snapshot does not hold
+    /// yields the closed values (no modification, no opt-out).
+    pub fn controls(
+        &self,
+        org: OrgId,
+        team: TeamId,
+        key_disable_global: bool,
+    ) -> (TeamGuardrailFlags, ResolveOptions) {
+        let snapshot = self.snapshot.load();
+        let row = snapshot
+            .orgs
+            .get(&org)
+            .and_then(|config| config.teams.iter().find(|row| row.id == team));
+        match row {
+            Some(row) => (
+                TeamGuardrailFlags {
+                    allow_request_modification: row.allow_request_modification,
+                },
+                ResolveOptions {
+                    disable_global: row.disable_global_guardrails || key_disable_global,
+                    opted_out: row.opted_out_global_guardrails.clone(),
+                },
+            ),
+            None => (
+                TeamGuardrailFlags {
+                    allow_request_modification: false,
+                },
+                ResolveOptions::default(),
+            ),
         }
     }
 

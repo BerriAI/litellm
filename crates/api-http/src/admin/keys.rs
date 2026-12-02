@@ -297,6 +297,7 @@ fn key_json(key: &KeyRow) -> Value {
         "default_tags": key.default_tags,
         "expires_at": key.expires_at.map(|at| at.to_string()),
         "origin": key.origin,
+        "disable_global_guardrails": key.disable_global_guardrails,
         "version": key.version,
         "deleted": key.deleted,
     })
@@ -376,6 +377,7 @@ struct PatchBody {
     #[serde(default, deserialize_with = "nullable_list")]
     #[schema(value_type = Option<Vec<String>>)]
     denied_passthrough_routes: Option<Option<Vec<String>>>,
+    disable_global_guardrails: Option<bool>,
 }
 
 fn nullable_list<'de, D: serde::Deserializer<'de>>(
@@ -396,6 +398,7 @@ impl From<PatchBody> for KeyPatch {
             allowed_search_tools: body.allowed_search_tools,
             allowed_passthrough_routes: body.allowed_passthrough_routes,
             denied_passthrough_routes: body.denied_passthrough_routes,
+            disable_global_guardrails: body.disable_global_guardrails,
         }
     }
 }
