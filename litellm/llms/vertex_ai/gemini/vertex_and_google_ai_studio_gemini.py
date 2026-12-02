@@ -1572,6 +1572,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     ) -> bool | UnsupportedParamsError:
         return self._supports_penalty_parameters(model)
 
+    def _forwards_candidate_count(
+        self, n: object, *, model: str, drop_params: bool, allowed_openai_params: Sequence[str]
+    ) -> bool | UnsupportedParamsError:
+        return True
+
     def _served_thinking_config(
         self,
         thinking_config: GeminiThinkingConfig,
@@ -1688,7 +1693,18 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     model,
                 )
             elif param == "n":
-                optional_params["candidate_count"] = value
+                match self._forwards_candidate_count(
+                    candidate_params.get("n"),
+                    model=model,
+                    drop_params=drop_params,
+                    allowed_openai_params=allowed_openai_params,
+                ):
+                    case UnsupportedParamsError() as unsupported:
+                        raise unsupported
+                    case True:
+                        optional_params["candidate_count"] = value
+                    case False:
+                        pass
             elif param == "audio" and isinstance(value, dict):
                 optional_params["speechConfig"] = self._map_audio_params(value)
             elif param == "stop":
