@@ -1666,6 +1666,8 @@ class AmazonConverseConfig(BaseConfig):
                 ):
                     case str(tier):
                         optional_params["serviceTier"] = {"type": tier}  # rebind-ok: out-param store like siblings
+                    case None:
+                        pass
 
             if param == "web_search_options" and isinstance(value, dict):
                 # Note: we use `isinstance(value, dict)` instead of `value and isinstance(value, dict)`
