@@ -112,7 +112,11 @@ async fn catalog_is_off_until_the_hub_settings_switch_it_on() {
     for uri in ["/public/model_hub", "/public/model_hub/info"] {
         // The hub settings were never written: the route answers like one that does not exist.
         let resp = Req::get(uri).send(&app).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri} before any write");
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{uri} before any write"
+        );
     }
     set_catalog(&rig, &admin, false, None).await;
     for uri in ["/public/model_hub", "/public/model_hub/info"] {
@@ -124,7 +128,10 @@ async fn catalog_is_off_until_the_hub_settings_switch_it_on() {
     assert_eq!(resp.status(), StatusCode::OK);
     let info = body_json(resp).await;
     assert_eq!(info["introduction"], "welcome to the catalog");
-    assert_eq!(info["useful_links"], json!(["https://docs.example.test/start"]));
+    assert_eq!(
+        info["useful_links"],
+        json!(["https://docs.example.test/start"])
+    );
 }
 
 #[tokio::test]
@@ -159,13 +166,30 @@ async fn catalog_lists_only_global_public_groups_with_provider_and_status() {
     assert_eq!(items[0]["model_group"], "gpt-shown");
     assert_eq!(items[0]["providers"], json!(["azure", "openai"]));
     assert_eq!(items[0]["health"]["status"], "healthy");
-    assert!(items[0]["health"]["checked_at"].as_str().unwrap().contains('T'));
+    assert!(
+        items[0]["health"]["checked_at"]
+            .as_str()
+            .unwrap()
+            .contains('T')
+    );
     // Nothing of an endpoint, a probe's error text or an owner leaks, and no price or id appears.
     let body = text.to_string();
-    for secret in [ENDPOINT_SECRET, PROBE_DETAIL, "org-private", "gpt-hidden", "disabled-provider", "upstream-model"] {
+    for secret in [
+        ENDPOINT_SECRET,
+        PROBE_DETAIL,
+        "org-private",
+        "gpt-hidden",
+        "disabled-provider",
+        "upstream-model",
+    ] {
         assert!(!body.contains(secret), "{secret} leaked: {body}");
     }
-    let mut keys: Vec<&str> = items[0].as_object().unwrap().keys().map(String::as_str).collect();
+    let mut keys: Vec<&str> = items[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     keys.sort_unstable();
     assert_eq!(keys, ["health", "model_group", "providers"]);
 }
@@ -187,7 +211,10 @@ async fn catalog_limits_each_client_address_and_refuses_with_retry_after() {
     // The info route shares the address's window; another address has its own.
     let info = Req::get("/public/model_hub/info").send(&app).await;
     assert_eq!(info.status(), StatusCode::TOO_MANY_REQUESTS);
-    let other = Req::get("/public/model_hub").from([198, 51, 100, 7]).send(&app).await;
+    let other = Req::get("/public/model_hub")
+        .from([198, 51, 100, 7])
+        .send(&app)
+        .await;
     assert_eq!(other.status(), StatusCode::OK);
     let body: Value = body_json(other).await;
     assert!(body["items"].as_array().unwrap().is_empty());
