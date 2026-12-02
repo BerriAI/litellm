@@ -508,7 +508,6 @@ _ANTHROPIC_THINKING_PROVIDERS: Final = frozenset(
         "bedrock_converse",
         "bedrock_mantle",
         "databricks",
-        "github_copilot",
         "vertex_ai-anthropic_models",
     )
 )
