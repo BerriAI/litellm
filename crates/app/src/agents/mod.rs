@@ -4,6 +4,7 @@ pub mod call;
 pub mod flows;
 pub mod kill_switch;
 pub mod sealer;
+pub mod search_tool;
 pub mod service;
 pub mod session;
 
