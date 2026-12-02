@@ -491,6 +491,8 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [ ] **Step 3: 运行确认失败，实现，运行确认通过**（需 `cargo build -p litellm-test-suite --bins` 一次）。
 - [ ] **Step 4: 提交** `feat(test-suite): add the g5 and g9 sql check driver`。
 
+**执行期裁定（2026-12-02，控制方采纳推荐项）**：（1）`outbox-lag` 不是 `bench_sql_checks` 的子命令。`event_outbox` 行在排序后被删除，`event_log` 只有 `sequenced_at`，两表之间没有可读的入口时间，故按 adr_042 的决定在注入侧采集：注入器记录每批的入口时间，结束后按 `event_id` 读取 `event_log.sequenced_at` 计算 nearest-rank 分位数。该采集由 adr_042 登记的欠账承担（`bench_sequencer` 的并发注入参数，复用 `bench_outbox` 的批次计划与 `insert_batch`），不属于本任务，Task 21 的 G6c 输入取自它的输出。（2）`async-minute-buckets` 是设计缺口：adr_007 G5 要求"被领取且推进事务已提交"的每分钟作业数，而 `scripts/schema.sql` 的 `async_jobs`（第 1358 至 1375 行）没有逐次推进的时间列（`poll_generation` 只计数，`next_poll_at` 被覆盖），设计 §8.18.6 也没有定义这样的列。不加列，记为设计缺口，待设计方裁定（在 `async_jobs` 记录推进时间，或由 G5 驱动在应用侧计数）后再实现。（3）`seed-async-jobs` 经 `PgBillingRepo::accept_async` 逐个作业落库：KEK 来自 `--bench-config`，团队 DEK 经 `PgTeamDekRepo` 与 `KeyRing`，提供者引用用 `job_aad` 封存，没有原始 SQL 捷径。
+
 ### Task 20: G7 内存采样与 G8 启动探针
 
 **Files:**
