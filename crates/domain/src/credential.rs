@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, str::FromStr};
 
+use litellm_util::jws::MIN_RSA_BITS;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
@@ -565,7 +566,6 @@ const OID_RSA: &str = "1.2.840.113549.1.1.1";
 const OID_EC: &str = "1.2.840.10045.2.1";
 const OID_P256: &str = "1.2.840.10045.3.1.7";
 const OID_P384: &str = "1.3.132.0.34";
-const MIN_RSA_BITS: usize = 2048;
 
 fn bad_keypair(reason: &'static str) -> CredentialError {
     CredentialError::InvalidKeypair { reason }
