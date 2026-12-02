@@ -5902,25 +5902,51 @@ def test_pricing_provider_fills_unset_rates_from_that_providers_catalog_row() ->
         litellm.get_model_info.cache_clear()
 
 
-def test_detached_splits_dag_aliases_without_recursing_on_cycles() -> None:
-    from litellm.router_config import detached
+class _SimpleOnceClassifier:
+    def __init__(self) -> None:
+        self.calls = 0
 
-    shared: Final[dict[str, object]] = {"mode": "chat", "tags": ["a"]}
-    split_tuple: Final = detached((shared, shared))
-    assert isinstance(split_tuple, tuple)
-    first, second = split_tuple
-    assert isinstance(first, dict) and isinstance(second, dict)
-    assert first is not second
-    assert first["tags"] is not second["tags"]
+    async def classify(self, context: object) -> str:
+        self.calls += 1
+        return "SIMPLE" if self.calls == 1 else "COMPLEX"
 
-    shared_set: Final[set[str]] = {"a"}
-    copied_set: Final = detached(shared_set)
-    assert isinstance(copied_set, set) and copied_set == {"a"} and copied_set is not shared_set
 
-    cyclic: Final[dict[str, object]] = {}
-    cyclic["self"] = cyclic  # mutable-ok: constructs a self-referential test input
-    cyclic_result: Final = detached(cyclic)
-    assert isinstance(cyclic_result, dict)
+def _complexity_router_entry(name: str, classifier: _SimpleOnceClassifier) -> dict[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {
+            "model": "auto_router/complexity_router",
+            "complexity_router_config": {
+                "classifier_type": "custom",
+                "classifier_plugin": classifier,
+                "tiers": {
+                    "SIMPLE": "small-model",
+                    "MEDIUM": "small-model",
+                    "COMPLEX": "large-model",
+                    "REASONING": "large-model",
+                },
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize("load", ("constructor", "set_model_list"))
+async def test_complexity_routers_sharing_one_classifier_plugin_keep_sharing_its_state(load: str) -> None:
+    classifier: Final = _SimpleOnceClassifier()
+    model_list: Final = [
+        {"model_name": "small-model", "litellm_params": {"model": "openai/small-model", "api_key": "sk-fake"}},
+        {"model_name": "large-model", "litellm_params": {"model": "openai/large-model", "api_key": "sk-fake"}},
+        _complexity_router_entry("router-a", classifier),
+        _complexity_router_entry("router-b", classifier),
+    ]
+    router: Final = Router(model_list=model_list if load == "constructor" else [])
+    if load == "set_model_list":
+        router.set_model_list(model_list)
+    served: Final = [
+        (await router.acompletion(model=name, messages=[{"role": "user", "content": "hi"}], mock_response="ok")).model
+        for name in ("router-a", "router-b")
+    ]
+    assert served == ["small-model", "large-model"]
 
 
 def test_set_model_list_with_shared_yaml_model_info_alias_isolates_deployment_ids_and_pricing(
