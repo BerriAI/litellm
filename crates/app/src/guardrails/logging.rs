@@ -25,6 +25,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::billing::{
     AttachedRole, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
 };
@@ -623,10 +624,17 @@ fn billed_size(
     (chars.saturating_add(unit.saturating_mul(sides)), images)
 }
 
-/// Who a logged call is billed to: a principal for the billing scope of the request. `None` when
-/// there is none.
+/// Who a logged call is billed to: the principal of the request's billing scope and the end user
+/// it was attributed to, if any.
+pub struct Billee {
+    pub principal: Arc<Principal>,
+    /// The external id of the end user, which the admission resolves the end user's limits by.
+    pub end_user: Option<String>,
+}
+
+/// The billee of a logged call. `None` when there is none.
 pub trait LoggedPrincipals: Send + Sync {
-    fn principal<'a>(&'a self, usage: &'a UsageEvent) -> BoxFuture<'a, Option<Arc<Principal>>>;
+    fn principal<'a>(&'a self, usage: &'a UsageEvent) -> BoxFuture<'a, Option<Billee>>;
 }
 
 /// [`LoggedPrincipals`] from the ledger: the billing scope the request's main operation recorded
@@ -646,7 +654,7 @@ impl LedgerPrincipals {
 }
 
 impl LoggedPrincipals for LedgerPrincipals {
-    fn principal<'a>(&'a self, usage: &'a UsageEvent) -> BoxFuture<'a, Option<Arc<Principal>>> {
+    fn principal<'a>(&'a self, usage: &'a UsageEvent) -> BoxFuture<'a, Option<Billee>> {
         Box::pin(async move {
             let scope = match self.scopes.scope_of(usage.request_id).await {
                 Ok(Some(scope)) => scope,
@@ -671,7 +679,10 @@ impl LoggedPrincipals for LedgerPrincipals {
                 return None;
             }
             billed_principal(&self.snapshot.load(), &scope)
-                .map(Arc::new)
+                .map(|principal| Billee {
+                    principal: Arc::new(principal),
+                    end_user: scope.end_user_external.clone(),
+                })
                 .map_err(|error| {
                     tracing::warn!(event = "logging_only_scope_not_servable", %error);
                 })
@@ -732,6 +743,16 @@ struct Reservation {
     id: GuardrailId,
 }
 
+/// The identities of a request made by the end user `external`, in every place a source can read.
+fn identities_of(external: Option<String>) -> RequestIdentities {
+    RequestIdentities {
+        header: external.clone(),
+        body_user: external.clone(),
+        anthropic_user_id: external.clone(),
+        safety_identifier: external,
+    }
+}
+
 /// The slot of the `index`th check of a request. The operations of the request itself are
 /// numbered up from 1 when it is admitted, so the checks count down from the highest slot and
 /// never meet them.
@@ -744,7 +765,10 @@ impl LoggingBilling {
     /// can cost.
     async fn reserve(&self, bill: &Bill<'_>, size: (u64, u64)) -> Result<Reservation, Declined> {
         let usage = bill.usage;
-        let principal = self
+        let Billee {
+            principal,
+            end_user,
+        } = self
             .principals
             .principal(usage)
             .await
@@ -778,13 +802,13 @@ impl LoggingBilling {
             priced_at,
         };
         let group = requested_group(usage).unwrap_or_else(|| ModelGroupId::new(bill.id.ulid()));
+        let mut plan = plan_of(group, vec![op], None);
+        // The end user is resolved by the admission as for any call, so its limits apply; every
+        // identity names the same end user, whichever source the organization picks.
+        plan.end_user = identities_of(end_user);
         let mut ticket = match self
             .admission
-            .admit(
-                &principal,
-                AdmissionShape::LOGGING_CHECK,
-                plan_of(group, vec![op], None),
-            )
+            .admit(&principal, AdmissionShape::LOGGING_CHECK, plan)
             .await
         {
             Ok(ticket) => ticket,

@@ -1187,7 +1187,7 @@ impl litellm_ports::billing::BillingScopes for PgBillingRepo {
             let row = sqlx::query!(
                 r#"SELECT o.org_id, o.team_id, o.project_id, o.key_id, o.user_id, o.end_user_id,
                           r.id AS "root_id?", COALESCE(r.limit_policy, rt.policy) AS "limit_policy?",
-                          r.limit_version AS "limit_version?"
+                          r.limit_version AS "limit_version?", e.external_id AS "end_user_external?"
                      FROM (SELECT org_id, team_id, project_id, key_id, user_id, end_user_id
                              FROM billing_operations
                             WHERE request_id = $1 AND role = 'primary'
@@ -1195,7 +1195,8 @@ impl litellm_ports::billing::BillingScopes for PgBillingRepo {
                      LEFT JOIN api_keys k ON k.id = o.key_id
                      LEFT JOIN api_keys r ON r.id = k.lineage_root_id
                      LEFT JOIN limit_policy_templates rt
-                            ON rt.id = r.limit_template_id AND rt.deleted_at IS NULL"#,
+                            ON rt.id = r.limit_template_id AND rt.deleted_at IS NULL
+                     LEFT JOIN end_users e ON e.id = o.end_user_id"#,
                 crate::ids::to_uuid(request.ulid())
             )
             .fetch_optional(&self.pool)
@@ -1206,6 +1207,9 @@ impl litellm_ports::billing::BillingScopes for PgBillingRepo {
             };
             // A request attributed to a key whose limits cannot be read has no scope: its
             // budget could not be applied, so nothing is billed to it.
+            if r.end_user_id.is_some() && r.end_user_external.is_none() {
+                return Ok(None);
+            }
             let key_limits = match (r.key_id, r.root_id, r.limit_version) {
                 (None, _, _) => None,
                 (Some(_), Some(root), Some(version)) => Some(litellm_ports::billing::KeyLimits {
@@ -1221,6 +1225,7 @@ impl litellm_ports::billing::BillingScopes for PgBillingRepo {
             };
             Ok(Some(litellm_ports::billing::BillingScope {
                 key_limits,
+                end_user_external: r.end_user_external,
                 org: litellm_domain::ids::OrgId::new(crate::ids::from_uuid(r.org_id)),
                 team: litellm_domain::ids::TeamId::new(crate::ids::from_uuid(r.team_id)),
                 project: r

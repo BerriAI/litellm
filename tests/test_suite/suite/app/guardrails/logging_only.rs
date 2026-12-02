@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
 use litellm_app::guardrails::logging::{
-    LOGGING_ONLY_CONSUMER, LoggedBody, LoggedContent, LoggedPrincipals, LoggingBilling,
+    Billee, LOGGING_ONLY_CONSUMER, LoggedBody, LoggedContent, LoggedPrincipals, LoggingBilling,
     LoggingOnlyChecks, LoggingOnlyServices, protocol_of,
 };
 use litellm_app::guardrails::resolver::{DriverFacts, DriverRule, NoPolicySource};
@@ -723,11 +723,13 @@ impl OpsAlertWriter for Alerts {
 struct Principals(Option<Arc<litellm_app::auth::Principal>>);
 
 impl LoggedPrincipals for Principals {
-    fn principal<'a>(
-        &'a self,
-        _usage: &'a UsageEvent,
-    ) -> BoxFuture<'a, Option<Arc<litellm_app::auth::Principal>>> {
-        Box::pin(async move { self.0.clone() })
+    fn principal<'a>(&'a self, _usage: &'a UsageEvent) -> BoxFuture<'a, Option<Billee>> {
+        Box::pin(async move {
+            self.0.clone().map(|principal| Billee {
+                principal,
+                end_user: None,
+            })
+        })
     }
 }
 
@@ -1017,7 +1019,7 @@ async fn a_check_with_no_principal_to_bill_is_not_run() {
 
 /// Writes the main operation of a request into the ledger as admission does (and cancels it, which
 /// keeps its row): the request a check is then billed to.
-async fn main_operation(b: &Billed) -> RequestId {
+async fn main_operation(b: &Billed, end_user: Option<&str>) -> RequestId {
     use litellm_app::admission::{AdmissionShape, CallPlan, PlannedOp};
     use litellm_domain::admission::end_user::RequestIdentities;
     use litellm_domain::billing::{ChargePolicy, SettlementContract};
@@ -1056,7 +1058,7 @@ async fn main_operation(b: &Billed) -> RequestId {
         tags: Vec::new(),
         requested_class: None,
         end_user: RequestIdentities {
-            header: None,
+            header: end_user.map(str::to_owned),
             body_user: None,
             anthropic_user_id: None,
             safety_identifier: None,
@@ -1097,7 +1099,7 @@ async fn a_priced_check_settles_on_the_scope_read_from_the_main_operation() {
             ledger(rig)
         })
         .await;
-        let request = main_operation(&b).await;
+        let request = main_operation(&b, None).await;
         let mut usage = b.usage(41);
         usage.request_id = request;
         b.handle(41, usage).await;
@@ -1187,6 +1189,7 @@ async fn the_scope_read_never_consults_credentials() {
                     }),
                     user: None,
                     end_user: None,
+                    end_user_external: None,
                 };
                 Arc::new(LedgerPrincipals::new(
                     Arc::new(StoredScope(scope)),
@@ -1227,10 +1230,61 @@ async fn a_key_over_its_hard_budget_gets_no_check_while_its_org_and_team_are_und
             |rig, _| ledger(rig),
         )
         .await;
-        let request = main_operation(&b).await;
+        let request = main_operation(&b, None).await;
         let mut usage = b.usage(44);
         usage.request_id = request;
         b.handle(44, usage).await;
+        let written = b.writer.written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].status, GuardrailStatus::NotRun);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 0, "the check did not run");
+        assert_eq!(
+            b.operations().await,
+            1,
+            "only the main operation is in the ledger"
+        );
+        let alerts = b.alerts.taken();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].alert_type,
+            litellm_domain::alerting::AlertType::BudgetAlerts
+        );
+        b.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_end_user_over_its_hard_budget_gets_no_check_while_key_team_and_org_are_under_budget() {
+    bounded(async {
+        use crate::app::admission::e2e::policy;
+        use crate::infra_postgres::billing::monthly;
+        // The key's budget is ample, the organization and the team have none; the end user's is
+        // below the cost of any check.
+        let b = billed_with(
+            "gr_logging_only_end_user",
+            "100.00",
+            PRICED_ROW,
+            |rig, _| ledger(rig),
+        )
+        .await;
+        let external = "end-user-over-budget";
+        sqlx::query!(
+            "INSERT INTO end_users (id, org_id, external_id, limit_policy)
+             VALUES ($1, $2, $3, $4)",
+            litellm_infra_postgres::ids::to_uuid(ulid::Ulid::new()),
+            litellm_infra_postgres::ids::to_uuid(b.principal.org.ulid()),
+            external,
+            serde_json::to_value(policy(Some(monthly("0.0000000001")), None)).unwrap()
+        )
+        .execute(b.rig.pg())
+        .await
+        .unwrap();
+        let request = main_operation(&b, Some(external)).await;
+        let mut usage = b.usage(45);
+        usage.request_id = request;
+        b.handle(45, usage).await;
         let written = b.writer.written();
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].status, GuardrailStatus::NotRun);
