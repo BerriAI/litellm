@@ -1,5 +1,5 @@
 import ssl
-from collections.abc import AsyncIterable, Callable, Iterable
+from collections.abc import AsyncIterable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import aiohttp
@@ -10,6 +10,7 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
+from litellm.litellm_core_utils.core_helpers import attribute_or_none, dict_from_pairs
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.base_llm.image_variations.transformation import (
     BaseImageVariationConfig,
@@ -163,8 +164,8 @@ class BaseLLMAIOHTTPHandler:
         async_client_session: ClientSession | None,
         provider_config: BaseConfig,
         api_base: str,
-        headers: dict,
-        data: dict | None,
+        headers: Mapping[str, str],
+        data: dict[str, object] | None,
         timeout: float | httpx.Timeout,
         litellm_params: dict,
         form_data: FormData | None = None,
@@ -207,14 +208,14 @@ class BaseLLMAIOHTTPHandler:
         sync_httpx_client: HTTPHandler,
         provider_config: BaseConfig,
         api_base: str,
-        headers: dict,
-        data: dict,
+        headers: dict[str, object],  # mutable-ok: dict-typed callees take it
+        data: dict[str, object],
         timeout: float | httpx.Timeout | None,
         litellm_params: dict,
         stream: bool = False,
         files: dict | None = None,
         content: str | bytes | Iterable[bytes] | AsyncIterable[bytes] | None = None,
-        params: dict | None = None,
+        params: dict[str, object] | None = None,  # mutable-ok: dict-typed callees take it
     ) -> httpx.Response:
         max_retry_on_unprocessable_entity_error: Final = provider_config.max_retry_on_unprocessable_entity_error
 
@@ -260,7 +261,7 @@ class BaseLLMAIOHTTPHandler:
         custom_llm_provider: str,
         provider_config: BaseConfig,
         api_base: str,
-        headers: dict,
+        headers: Mapping[str, str],
         data: dict,
         timeout: float | httpx.Timeout,
         model: str,
@@ -341,7 +342,7 @@ class BaseLLMAIOHTTPHandler:
             stream=stream,
         )
 
-        data: Final = provider_config.transform_request(
+        data: Final[dict[str, object]] = provider_config.transform_request(  # mutable-ok: the callee's own dict
             model=model,
             messages=messages,
             optional_params=optional_params,
@@ -433,8 +434,8 @@ class BaseLLMAIOHTTPHandler:
         self,
         provider_config: BaseConfig,
         api_base: str,
-        headers: dict,
-        data: dict,
+        headers: dict[str, object],
+        data: dict[str, object],
         model: str,
         messages: list,
         logging_obj: LiteLLMLoggingObj,
@@ -442,7 +443,7 @@ class BaseLLMAIOHTTPHandler:
         timeout: float | httpx.Timeout,
         fake_stream: bool = False,
         client: HTTPHandler | None = None,
-    ) -> tuple[object, dict]:
+    ) -> tuple[object, dict[str, object]]:
         if client is None or not isinstance(client, HTTPHandler):
             sync_httpx_client = get_httpx_client()
         else:
@@ -486,7 +487,7 @@ class BaseLLMAIOHTTPHandler:
         client: ClientSession | None,
         provider_config: BaseImageVariationConfig,
         api_base: str,
-        headers: dict,
+        headers: Mapping[str, str],
         data: HttpHandlerRequestFields,
         timeout: float,
         litellm_params: dict,
@@ -560,7 +561,7 @@ class BaseLLMAIOHTTPHandler:
         logger_fn: object = None,
         client=None,
         organization: str | None = None,
-        headers: dict | None = None,
+        headers: dict[str, object] | None = None,
     ) -> ImageResponse:
         provider_config: Final = ProviderConfigManager.get_provider_image_variation_config(
             model=model or "",
@@ -668,15 +669,15 @@ class BaseLLMAIOHTTPHandler:
 
     def _handle_error(self, e: Exception, provider_config: BaseConfig):
         status_code: Final = getattr(e, "status_code", 500)
-        error_headers = getattr(e, "headers", None)
+        error_headers = attribute_or_none(e, "headers")
         error_text = getattr(e, "text", str(e))
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
-            error_headers = getattr(error_response, "headers", None)
+            error_headers = attribute_or_none(error_response, "headers")
         if error_response and hasattr(error_response, "text"):
             error_text = getattr(error_response, "text", error_text)
         if error_headers:
-            error_headers = dict(error_headers)
+            error_headers = dict(dict_from_pairs(error_headers))
         else:
             error_headers = {}
         raise provider_config.get_error_class(
