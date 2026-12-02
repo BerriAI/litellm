@@ -89,8 +89,30 @@ describe("Budget Panel", () => {
     const { container } = renderPanel();
 
     expect(await screen.findByRole("heading", { level: 1, name: "Budgets" })).toBeInTheDocument();
-    expect(screen.getByText("Spend, TPM and RPM limits you can assign to keys, customers, organizations, projects and tags.")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Spend, TPM and RPM limits you can assign to keys, customers, organizations, projects and tags.",
+      ),
+    ).toBeInTheDocument();
     expect(container.querySelector(".lucide-wallet")).not.toBeNull();
+  });
+
+  it.each([
+    ["Keys", "/key/generate"],
+    ["Customers", "/customer/new"],
+    ["Organizations", "/organization/new"],
+    ["Projects", "/project/new"],
+    ["Tags", "/tag/new"],
+  ])("shows on the %s example tab the call that attaches a budget id", async (tab, route) => {
+    const user = userEvent.setup();
+    renderPanel();
+
+    await user.click(await screen.findByRole("tab", { name: "Examples" }));
+    await user.click(screen.getByRole("tab", { name: tab }));
+
+    const example = screen.getByRole("tabpanel", { name: tab });
+    expect(example).toHaveTextContent(`<your_proxy_base_url>${route}'`);
+    expect(example).toHaveTextContent('"budget_id": "<BUDGET_ID>"');
   });
 
   it("loads the first page of budgets, newest first", async () => {

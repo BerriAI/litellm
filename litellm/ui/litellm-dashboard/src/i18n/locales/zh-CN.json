@@ -3828,10 +3828,27 @@
       "examples": {
         "intro": "如何使用预算 ID",
         "tabs": {
-          "assignBudget": "为客户分配预算",
-          "curl": "测试（Curl）",
-          "openaiSdk": "测试（OpenAI SDK）"
-        }
+          "key": "密钥",
+          "customer": "客户",
+          "organization": "组织",
+          "project": "项目",
+          "tag": "标签"
+        },
+        "assign": {
+          "key": "创建使用该预算的密钥",
+          "customer": "创建使用该预算的客户",
+          "organization": "创建使用该预算的组织",
+          "project": "创建使用该预算的项目",
+          "tag": "创建使用该预算的标签"
+        },
+        "request": {
+          "key": "使用该密钥发送请求",
+          "customer": "为该客户发送请求",
+          "organization": "在该组织中创建密钥并用它发送请求",
+          "project": "在该项目中创建密钥并用它发送请求",
+          "tag": "使用该标签发送请求"
+        },
+        "openaiSdk": "使用 OpenAI SDK 为该客户发送请求"
       }
     },
     "table": {

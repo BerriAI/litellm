@@ -20,7 +20,7 @@ import { useBudgetList, useDeleteBudget, budgetItem } from "@/app/(dashboard)/ho
 import BudgetModal from "./BudgetModal";
 import BudgetTable from "./BudgetTable";
 import EditBudgetModal from "./EditBudgetModal";
-import { CREATE_END_USER_CURL_COMMAND, CHAT_COMPLETIONS_CURL_COMMAND, OPENAI_SDK_PYTHON_CODE } from "./constants";
+import { BUDGET_EXAMPLES, BUDGET_EXAMPLE_TARGETS, OPENAI_SDK_PYTHON_CODE } from "./constants";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { isProxyAdminRole } from "@/utils/roles";
 
@@ -141,33 +141,34 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
       <TabsContent value="examples" className="min-h-0 flex-1 overflow-y-auto" keepMounted>
         <div className="pt-6">
           <p className="text-base text-muted-foreground">{t("budgets.panel.examples.intro")}</p>
-          <Tabs defaultValue="assign-budget">
+          <Tabs defaultValue="key">
             <TabsList variant="line" className="h-auto w-full justify-start rounded-none border-b p-0">
-              <TabsTrigger value="assign-budget" className="flex-none rounded-none px-4 py-2">
-                {t("budgets.panel.examples.tabs.assignBudget")}
-              </TabsTrigger>
-              <TabsTrigger value="curl" className="flex-none rounded-none px-4 py-2">
-                {t("budgets.panel.examples.tabs.curl")}
-              </TabsTrigger>
-              <TabsTrigger value="openai-sdk" className="flex-none rounded-none px-4 py-2">
-                {t("budgets.panel.examples.tabs.openaiSdk")}
-              </TabsTrigger>
+              {BUDGET_EXAMPLE_TARGETS.map((target) => (
+                <TabsTrigger key={target} value={target} className="flex-none rounded-none px-4 py-2">
+                  {t(`budgets.panel.examples.tabs.${target}`)}
+                </TabsTrigger>
+              ))}
             </TabsList>
-            <TabsContent value="assign-budget" keepMounted>
-              <SyntaxHighlighter language="bash" style={syntaxTheme}>
-                {CREATE_END_USER_CURL_COMMAND}
-              </SyntaxHighlighter>
-            </TabsContent>
-            <TabsContent value="curl" keepMounted>
-              <SyntaxHighlighter language="bash" style={syntaxTheme}>
-                {CHAT_COMPLETIONS_CURL_COMMAND}
-              </SyntaxHighlighter>
-            </TabsContent>
-            <TabsContent value="openai-sdk" keepMounted>
-              <SyntaxHighlighter language="python" style={syntaxTheme}>
-                {OPENAI_SDK_PYTHON_CODE}
-              </SyntaxHighlighter>
-            </TabsContent>
+            {BUDGET_EXAMPLE_TARGETS.map((target) => (
+              <TabsContent key={target} value={target} keepMounted>
+                <h3 className="pt-4 text-sm font-medium">{t(`budgets.panel.examples.assign.${target}`)}</h3>
+                <SyntaxHighlighter language="bash" style={syntaxTheme}>
+                  {BUDGET_EXAMPLES[target].assign}
+                </SyntaxHighlighter>
+                <h3 className="pt-2 text-sm font-medium">{t(`budgets.panel.examples.request.${target}`)}</h3>
+                <SyntaxHighlighter language="bash" style={syntaxTheme}>
+                  {BUDGET_EXAMPLES[target].request}
+                </SyntaxHighlighter>
+                {target === "customer" && (
+                  <>
+                    <h3 className="pt-2 text-sm font-medium">{t("budgets.panel.examples.openaiSdk")}</h3>
+                    <SyntaxHighlighter language="python" style={syntaxTheme}>
+                      {OPENAI_SDK_PYTHON_CODE}
+                    </SyntaxHighlighter>
+                  </>
+                )}
+              </TabsContent>
+            ))}
           </Tabs>
         </div>
       </TabsContent>
