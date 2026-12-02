@@ -6240,7 +6240,7 @@ async def generate_key_helper_fn(
     try:
         # Create a new verification token (you may want to enhance this logic based on your needs)
 
-        user_data: Final = {
+        user_data: Final[dict[str, object]] = {
             "max_budget": max_budget,
             "user_email": user_email,
             "user_id": user_id,
@@ -6270,7 +6270,7 @@ async def generate_key_helper_fn(
             # Only when supplied: the SSO and default-key callers reach this with the
             # empty default, and writing that would clear an existing user's budgets.
             user_data["model_max_budget"] = model_max_budget_json
-        key_data: Final = {
+        key_data: Final[dict[str, object]] = {
             "token": token,
             "key_alias": key_alias,
             "expires": expires,
