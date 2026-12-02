@@ -1256,9 +1256,10 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
 
 /// The principal of a request that has already run, built from the billing scope its main
 /// operation recorded (§8.20.5): the organization, team and project limits come from `snap`, and
-/// the operation is attributed to the recorded key lineage root and user. Nothing is looked up or
-/// authenticated, so the limits of the key itself are not applied (they are the key's own row,
-/// which is not read). It holds the `inference` scope only, no roles. Only gateway code builds
+/// the operation is attributed to the recorded key and user, with the limits of the key's lineage
+/// root the ledger scope carries (assembled by the same `entity` and `principal_facts` as
+/// `assemble`, so the key's budgets and rate limits apply). Nothing is authenticated and no secret
+/// is involved. It holds the `inference` scope only, no roles. Only gateway code builds
 /// it, like [`system_principal`], and it is refused wherever a method is chosen from outside.
 pub fn billed_principal(
     snap: &Snapshot,
@@ -1276,8 +1277,21 @@ pub fn billed_principal(
         .map(|found| found.ok_or(AuthError::NotReady))
         .transpose()?;
     let models = ModelNames::new(snap, org, scope.team, scope.project);
+    // The key-level accounts and counters belong to the key's lineage, as in `assemble`.
+    let key_facts = match (&scope.key, &scope.key_limits) {
+        (None, None) => None,
+        (Some(_), Some(limits)) => Some(entity(
+            ScopeKind::Key,
+            limits.lineage_root.to_string(),
+            &limits.policy,
+            limits.version,
+            false,
+            AllowedModels::Inherit,
+        )),
+        (Some(_), None) | (None, Some(_)) => return Err(AuthError::NotReady),
+    };
     let facts = principal_facts(
-        None,
+        key_facts,
         &PrincipalScope {
             org,
             team,

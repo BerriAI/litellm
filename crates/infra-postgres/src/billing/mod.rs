@@ -1185,16 +1185,42 @@ impl litellm_ports::billing::BillingScopes for PgBillingRepo {
     > {
         Box::pin(async move {
             let row = sqlx::query!(
-                "SELECT org_id, team_id, project_id, key_id, user_id, end_user_id
-                   FROM billing_operations
-                  WHERE request_id = $1 AND role = 'primary'
-                  ORDER BY attempt_index, part_index, slot LIMIT 1",
+                r#"SELECT o.org_id, o.team_id, o.project_id, o.key_id, o.user_id, o.end_user_id,
+                          r.id AS "root_id?", COALESCE(r.limit_policy, rt.policy) AS "limit_policy?",
+                          r.limit_version AS "limit_version?"
+                     FROM (SELECT org_id, team_id, project_id, key_id, user_id, end_user_id
+                             FROM billing_operations
+                            WHERE request_id = $1 AND role = 'primary'
+                            ORDER BY attempt_index, part_index, slot LIMIT 1) o
+                     LEFT JOIN api_keys k ON k.id = o.key_id
+                     LEFT JOIN api_keys r ON r.id = k.lineage_root_id
+                     LEFT JOIN limit_policy_templates rt
+                            ON rt.id = r.limit_template_id AND rt.deleted_at IS NULL"#,
                 crate::ids::to_uuid(request.ulid())
             )
             .fetch_optional(&self.pool)
             .await
             .map_err(persistence)?;
-            Ok(row.map(|r| litellm_ports::billing::BillingScope {
+            let Some(r) = row else {
+                return Ok(None);
+            };
+            // A request attributed to a key whose limits cannot be read has no scope: its
+            // budget could not be applied, so nothing is billed to it.
+            let key_limits = match (r.key_id, r.root_id, r.limit_version) {
+                (None, _, _) => None,
+                (Some(_), Some(root), Some(version)) => Some(litellm_ports::billing::KeyLimits {
+                    lineage_root: litellm_domain::ids::ApiKeyId::new(crate::ids::from_uuid(root)),
+                    policy: r
+                        .limit_policy
+                        .map(serde_json::from_value::<litellm_domain::limits::LimitPolicy>)
+                        .transpose()
+                        .map_err(persistence)?,
+                    version: u64::try_from(version).map_err(persistence)?,
+                }),
+                (Some(_), _, _) => return Ok(None),
+            };
+            Ok(Some(litellm_ports::billing::BillingScope {
+                key_limits,
                 org: litellm_domain::ids::OrgId::new(crate::ids::from_uuid(r.org_id)),
                 team: litellm_domain::ids::TeamId::new(crate::ids::from_uuid(r.team_id)),
                 project: r
