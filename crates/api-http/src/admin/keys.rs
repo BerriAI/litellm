@@ -87,7 +87,7 @@ struct CreateBody {
     #[serde(default)]
     allowed_routes: Option<Vec<String>>,
     /// The cache controls a request through the key may set: `no-cache`, `no-store`, `ttl`,
-    /// `s-maxage`. Absent or empty: every cache control.
+    /// `s-maxage`. Absent: every cache control; an empty list: none.
     #[serde(default)]
     allowed_cache_controls: Option<Vec<String>>,
 }

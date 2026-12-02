@@ -14,7 +14,9 @@ use litellm_domain::admission::models::{
 };
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
 use litellm_domain::controls::rules::{ControlField, ControlRule};
-use litellm_domain::controls::{ControlError, RequestControls, check_controls, parse_controls};
+use litellm_domain::controls::{
+    ControlError, RequestControls, apply_caching_flag, check_controls, parse_controls,
+};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::guardrails::mounts::RequestGuardrails;
@@ -493,9 +495,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .as_object_mut()
             .ok_or_else(|| invalid("the request body must be a JSON object"))?;
         let litellm = object.remove("litellm");
+        let caching = object.remove("caching");
         let guardrails = RequestGuardrails::take_from(object)
             .map_err(|_| invalid("the guardrails or policies field of the request is malformed"))?;
         let mut controls = parse_controls(&inbound.headers, litellm.as_ref())
+            .map_err(|error| self.control_refused(error))?;
+        apply_caching_flag(&mut controls, caching.as_ref())
             .map_err(|error| self.control_refused(error))?;
         controls.guardrails = guardrails;
         Ok((body, controls))

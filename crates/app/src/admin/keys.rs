@@ -96,8 +96,8 @@ pub struct KeyRequest {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
-    /// The cache controls the key may set on a request (`cache_control_check`); `None` or empty
-    /// allows every cache control.
+    /// The cache controls the key may set on a request (`cache_control_check`); `None` allows
+    /// every cache control, an empty list none.
     pub allowed_cache_controls: Option<Vec<String>>,
 }
 

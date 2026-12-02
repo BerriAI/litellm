@@ -382,6 +382,38 @@ pub fn check_controls(
         .collect()
 }
 
+/// The legacy top-level `caching` body field (A.3.13.2): `false` stands for `cache.no_cache` plus
+/// `cache.no_store`; `true` is refused, because whether a group caches is the administrator's
+/// decision (§8.5). `controls` is the result of [`parse_controls`], so the two controls it stands
+/// for are judged like any other, including by a key's `allowed_cache_controls`.
+pub fn apply_caching_flag(
+    controls: &mut RequestControls,
+    caching: Option<&Value>,
+) -> Result<(), ControlError> {
+    let name = "caching";
+    match caching {
+        None => Ok(()),
+        Some(Value::Bool(false)) => {
+            for (field, current) in [
+                (ControlField::CacheNoCache, &mut controls.cache.no_cache),
+                (ControlField::CacheNoStore, &mut controls.cache.no_store),
+            ] {
+                if *current == Some(false) {
+                    return Err(ControlError::Conflict {
+                        name: field.path().to_owned(),
+                    });
+                }
+                *current = Some(true);
+            }
+            Ok(())
+        }
+        Some(Value::Bool(true)) => Err(ControlError::Rejected {
+            name: name.to_owned(),
+        }),
+        Some(_) => Err(invalid(name)),
+    }
+}
+
 /// A cache control the key's `allowed_cache_controls` does not list is refused (A.3.3
 /// `cache_control_check`); a key with no list allows every cache control.
 fn key_allows(field: ControlField, ctx: &ControlContext) -> Result<(), ControlError> {
