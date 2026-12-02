@@ -9867,9 +9867,9 @@ Rust 归属 `app::identity`（§8.21、§8.10.12）。
 
 #### A.3.11 管理 UI
 
-共 87 项（页面 55 项，UI 能力 32 项）。
+共 86 项（页面 54 项，UI 能力 32 项）。
 
-页面清单（9 个顶层页、7 个顶层子页、39 个控制台页，共 55 项）以 `legacyPageRoutes.ts` 与 `ui/litellm-dashboard/src/app/(dashboard)/` 目录（41 个子目录去掉 `components/`、`hooks/`）为准，下表逐页一行；Rust 系统的 `console/` 需覆盖全部页面的能力，页面到新 API 的映射与验收见 §8.25.2、§8.25.3。
+页面清单（9 个顶层页、6 个顶层子页、39 个控制台页，共 54 项；`/mcp/oauth/callback` 页面已取消，见 §8.25.2 的页面取消说明）以 `legacyPageRoutes.ts` 与 `ui/litellm-dashboard/src/app/(dashboard)/` 目录（41 个子目录去掉 `components/`、`hooks/`）为准，下表逐页一行；Rust 系统的 `console/` 需覆盖全部页面的能力，页面到新 API 的映射与验收见 §8.25.2、§8.25.3。
 
 | 页面 | 类别 | 状态 |
 |---|---|---|
