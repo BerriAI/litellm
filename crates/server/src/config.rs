@@ -293,6 +293,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) mcp: McpSection,
     #[serde(default)]
+    pub(crate) public_catalog: PublicCatalogSection,
+    #[serde(default)]
     pub(crate) tokenizers: TokenizersSection,
     #[serde(default)]
     pub(crate) console: ConsoleSection,
@@ -393,6 +395,7 @@ impl BootstrapConfig {
         self.harness.check(self.server.public_base_url())?;
         self.sandbox_client.check()?;
         self.mcp.check()?;
+        self.public_catalog.check()?;
         self.oauth.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
@@ -1857,6 +1860,63 @@ fn de_cookie_domain<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
         return Err(de::Error::custom("must be a host name or empty"));
     }
     Ok(Some(domain))
+}
+
+/// `[public_catalog]` (design §8.23.17): the per client address limit of the unauthenticated catalog
+/// routes (the model and agent hubs and the MCP registry). Each route group counts its own window.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct PublicCatalogSection {
+    /// Requests one address may make per window.
+    pub(crate) rate_limit_per_window: u32,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) rate_limit_window: Duration,
+    /// How many addresses one limiter tracks; a new address is refused while the table is full.
+    pub(crate) tracked_addresses: usize,
+}
+
+impl Default for PublicCatalogSection {
+    fn default() -> Self {
+        PublicCatalogSection {
+            rate_limit_per_window: 60,
+            rate_limit_window: Duration::from_secs(60),
+            tracked_addresses: 10_000,
+        }
+    }
+}
+
+impl PublicCatalogSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "public_catalog.rate_limit_per_window",
+            self.rate_limit_per_window,
+            1,
+            1_000_000,
+        )?;
+        within(
+            "public_catalog.tracked_addresses",
+            self.tracked_addresses,
+            1,
+            10_000_000,
+        )?;
+        within(
+            "public_catalog.rate_limit_window",
+            self.rate_limit_window.as_secs(),
+            1,
+            86_400,
+        )
+    }
+
+    /// A fresh limiter with the configured window; every route group takes its own.
+    pub(crate) fn limiter(&self) -> litellm_api_http::mcp::public::IpLimiter {
+        litellm_api_http::mcp::public::IpLimiter::new(
+            litellm_api_http::mcp::public::PublicRateLimit {
+                requests: self.rate_limit_per_window,
+                window: self.rate_limit_window,
+            },
+            self.tracked_addresses,
+        )
+    }
 }
 
 /// `[console]` (plan P10 Task 35, D1, D12, D12b): where the built console is served from and how

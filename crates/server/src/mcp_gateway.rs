@@ -898,12 +898,6 @@ const IMPORT_MAX: usize = 100;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The largest OpenAPI document a specification download accepts.
 const OPENAPI_MAX_BYTES: u64 = 8 << 20;
-/// The public registry: requests per window and per address, and how many addresses are tracked.
-const PUBLIC_RATE: PublicRateLimit = PublicRateLimit {
-    requests: 60,
-    window: Duration::from_secs(60),
-};
-const PUBLIC_RATE_ADDRESSES: usize = 10_000;
 
 pub(crate) struct AdminParts<'a> {
     pub(crate) cfg: &'a BootstrapConfig,
@@ -1073,7 +1067,7 @@ fn public_registry(
     );
     Ok(mcp_public::router(
         Arc::new(service),
-        Arc::new(IpLimiter::new(PUBLIC_RATE, PUBLIC_RATE_ADDRESSES)),
+        Arc::new(cfg.public_catalog.limiter()),
         edge,
     ))
 }
