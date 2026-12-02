@@ -7902,6 +7902,18 @@ def test_nova_caches_marked_system_and_messages_but_never_tools(model):
     [
         pytest.param("xx.amazon.nova-9-test-v1:0", None, [("toolSpec",)], id="nova-missing-from-the-cost-map"),
         pytest.param(
+            "nova/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc",
+            None,
+            [("toolSpec",)],
+            id="custom-nova-route",
+        ),
+        pytest.param(
+            "nova-2/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc",
+            None,
+            [("toolSpec",)],
+            id="custom-nova-2-route",
+        ),
+        pytest.param(
             "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
             {"supports_bedrock_tool_cache_point": False},
             [("toolSpec",)],
@@ -13487,10 +13499,7 @@ def _replayed_tool_history() -> list[AllMessageValues]:
                 for n, tool_call_id in enumerate(_REPLAYED_TOOL_CALL_IDS)
             ],
         },
-        *(
-            {"role": "tool", "tool_call_id": tool_call_id, "content": "ok"}
-            for tool_call_id in _REPLAYED_TOOL_CALL_IDS
-        ),
+        *({"role": "tool", "tool_call_id": tool_call_id, "content": "ok"} for tool_call_id in _REPLAYED_TOOL_CALL_IDS),
         {"role": "user", "content": "Sum it up."},
     ]
 
@@ -13702,9 +13711,7 @@ def test_converse_drops_thinking_when_a_dropped_number_leaves_a_tool_turn_withou
         pytest.param("abc", None, id="string"),
         pytest.param({"a": 1}, None, id="object"),
         pytest.param(["abc"], None, id="string_block"),
-        pytest.param(
-            [_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"
-        ),
+        pytest.param([_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"),
     ],
 )
 def test_converse_keeps_building_thinking_blocks_shapes_that_worked(

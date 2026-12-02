@@ -1776,6 +1776,10 @@ def _is_nova(model: str) -> bool:
     return get_bedrock_base_model(model).startswith("amazon.nova")
 
 
+def _names_nova(model: str) -> bool:
+    return _is_nova(model) or "amazon.nova" in model.lower()
+
+
 _TOOL_CACHE_POINT_FLAG: Final = "supports_bedrock_tool_cache_point"
 
 
@@ -1792,9 +1796,7 @@ def bedrock_model_accepts_tool_cache_points(
         (flag is True for flag in chain.from_iterable(map(_tool_cache_point_flags, candidates, repeat(model_info)))),
         None,
     )
-    tools_cacheable: Final = (
-        declared if declared is not None else not any("amazon.nova" in candidate.lower() for candidate in candidates)
-    )
+    tools_cacheable: Final = declared if declared is not None else not any(map(_names_nova, candidates))
     return tools_cacheable and bedrock_model_accepts_cache_points(model, deployment_model, model_info)
 
 
