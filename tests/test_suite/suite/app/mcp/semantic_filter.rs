@@ -6,25 +6,26 @@
 //! imitate no provider; they serve only to check this repository's ranking, billing, fallback and
 //! permission arithmetic. The request runs through the real pipeline, admission and ledger.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
 use litellm_app::admission::AdmissionFailure;
-use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::inference::{AttachedCall, NoAttached, PricedAs};
+use litellm_app::mcp::catalog::CatalogTool;
 use litellm_app::mcp::semantic_filter::{
-    EmbedFailure, Embedded, FilterAlerts, FilterSettings, McpToolSource, SemanticFilterAttached,
-    ToolCandidate, ToolEmbedder, last_user_query,
+    EmbedFailure, Embedded, FilterAlerts, FilterLimits, FilterSettings, McpToolSource,
+    SemanticFilterAttached, ToolCandidate, ToolEmbedder, classify, filter_headers, last_user_query,
 };
 use litellm_app::mcp::settings::SettingsError;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::controls::rules::Capability;
-use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::ids::{DeploymentId, McpServerId, ModelGroupId, OrgId};
 use litellm_domain::mcp::semantic::{SemanticFilterSettings, cosine};
 use litellm_ports::mcp::{EmbeddingIndex, EmbeddingIndexError};
 use serde_json::{Value, json};
+use ulid::Ulid;
 
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::{call, ops};
@@ -33,6 +34,10 @@ use crate::support::bounded;
 
 const EMBED_MODEL: &str = "text-embedding-3-small";
 const UNPRICED_MODEL: &str = "embedding-model-without-a-price";
+const LIMITS: FilterLimits = FilterLimits {
+    fetch_limit: 100,
+    tools_header_max: 150,
+};
 
 struct FixedSettings(SemanticFilterSettings);
 
@@ -48,7 +53,7 @@ struct PrefixedTools;
 impl McpToolSource for PrefixedTools {
     fn candidates<'a>(
         &'a self,
-        _: &'a Principal,
+        _: &'a AttachedCall<'a>,
         tools: &'a [Value],
     ) -> BoxFuture<'a, Vec<ToolCandidate>> {
         let found = tools
@@ -238,7 +243,7 @@ async fn mount(
             Arc::clone(&alerts) as Arc<dyn FilterAlerts>,
         ),
         SharedIndex(Arc::clone(&index)),
-        100,
+        LIMITS,
     )));
     Mounted {
         rig,
@@ -312,7 +317,18 @@ async fn semantic_filter_keeps_top_k_above_threshold_and_only_over_min_tools() {
     bounded(async {
         let m = mount("sf_top_k", settings(true), EMBED_MODEL, false).await;
         let (_, outcome) = call(&m.rig, request(five_mcp_tools(), "weather today")).await;
-        outcome.unwrap();
+        let response = outcome.unwrap();
+        assert_eq!(
+            response.headers.extra,
+            vec![
+                ("x-litellm-semantic-filter".to_owned(), "5->2".to_owned()),
+                (
+                    "x-litellm-semantic-filter-tools".to_owned(),
+                    "mcp_weather_a,mcp_weather_b".to_owned()
+                ),
+            ],
+            "the response says how many MCP tools were kept and which"
+        );
         assert_eq!(
             sent_tool_names(&m.rig),
             vec!["native_clock", "mcp_weather_a", "mcp_weather_b"],
@@ -545,4 +561,75 @@ async fn semantic_filter_index_keys_are_scoped_to_the_organization_and_embedding
         m.rig.close().await;
     })
     .await;
+}
+
+fn candidate(index: usize, name: &str) -> ToolCandidate {
+    ToolCandidate {
+        index,
+        name: name.to_owned(),
+        description: String::new(),
+    }
+}
+
+#[test]
+fn filter_headers_cut_the_tool_list_at_a_name_boundary() {
+    let tools = [
+        candidate(1, "alpha"),
+        candidate(2, "beta"),
+        candidate(3, "gamma"),
+    ];
+    let kept = BTreeSet::from([1, 2, 3]);
+    let tools_header = |max| {
+        filter_headers(&tools, &kept, max)
+            .into_iter()
+            .find(|(name, _)| name == "x-litellm-semantic-filter-tools")
+            .map(|(_, value)| value)
+    };
+    assert_eq!(tools_header(150).as_deref(), Some("alpha,beta,gamma"));
+    assert_eq!(tools_header(10).as_deref(), Some("alpha,beta"));
+    assert_eq!(tools_header(9).as_deref(), Some("alpha"));
+    assert_eq!(
+        tools_header(4),
+        None,
+        "a first name that does not fit leaves the header out"
+    );
+    assert_eq!(
+        filter_headers(&tools, &BTreeSet::from([2]), 150)[0],
+        ("x-litellm-semantic-filter".to_owned(), "3->1".to_owned())
+    );
+}
+
+fn visible(name: &str, description: &str) -> CatalogTool {
+    CatalogTool {
+        server: McpServerId::new(Ulid::new()),
+        name: name.to_owned(),
+        description: Some(description.to_owned()),
+        input_schema: json!({ "type": "object" }),
+    }
+}
+
+#[test]
+fn catalog_classification_only_names_tools_the_caller_sees() {
+    let tools = vec![
+        function("hub-search", "client copy"),
+        function("hub-unseen", "not in the catalog of this caller"),
+        function("native_clock", "a client function"),
+        json!({ "type": "mcp", "server_url": "litellm_proxy" }),
+        function("dup_tool", "x"),
+    ];
+    let catalog = vec![
+        visible("hub-search", "search the hub"),
+        visible("dup.tool", "first"),
+        visible("dup_tool", "second"),
+    ];
+    let found = classify(&tools, catalog);
+    assert_eq!(
+        found,
+        vec![ToolCandidate {
+            index: 0,
+            name: "hub-search".to_owned(),
+            description: "search the hub".to_owned(),
+        }],
+        "the description is the catalog's, an unseen name, a client function, an mcp entry and an ambiguous name are left alone"
+    );
 }

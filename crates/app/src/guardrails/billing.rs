@@ -226,6 +226,7 @@ pub(super) fn settled(
         }),
         rewrite: None,
         reject: None,
+        response_headers: Vec::new(),
     }
 }
 

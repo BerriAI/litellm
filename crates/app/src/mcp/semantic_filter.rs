@@ -13,7 +13,7 @@
 //! here only because step 1 admitted it under the `semantic_filter_opt_out` capability.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures_util::future::BoxFuture;
 use litellm_domain::admission::models::Resolution;
@@ -22,23 +22,32 @@ use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
 use litellm_domain::mcp::semantic::SemanticFilterSettings;
+use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_ports::mcp::EmbeddingIndex;
+use litellm_ports::mcp::{EmbeddingIndex, McpPermissionRepo};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::McpPrincipal;
+use super::authz::{McpAuthorizer, McpRequest};
+use super::bridge::function_name_of;
+use super::catalog::CatalogTool;
+use super::features::ToolCatalog;
 use super::settings::{SettingsError, SettingsService};
 use crate::admission::AdmissionFailure;
-use crate::auth::{Principal, resolve_requested_model};
+use crate::auth::resolve_requested_model;
 use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
     AttachedCall, AttachedDraft, AttachedItem, AttachedPlan, AttachedRun, AttachedRuntime, Phase,
-    PricedAs,
+    PipelineServices, PricedAs,
 };
 use crate::plugins::SettlementLog;
 use crate::router::group_deployments;
+use crate::subcall::{SubCallError, SubCallRunner, UnbookedEmbed};
 use litellm_ports::clock::IdGen;
 use litellm_ports::mcp::McpSettingsRepo;
 
@@ -76,11 +85,12 @@ impl ToolCandidate {
     }
 }
 
-/// Which entries of a request's `tools` are MCP tools the principal can see.
+/// Which entries of a request's `tools` are MCP tools the caller can see. A tool the caller may not
+/// see is never a candidate.
 pub trait McpToolSource: Send + Sync {
     fn candidates<'a>(
         &'a self,
-        principal: &'a Principal,
+        call: &'a AttachedCall<'a>,
         tools: &'a [Value],
     ) -> BoxFuture<'a, Vec<ToolCandidate>>;
 }
@@ -157,7 +167,17 @@ pub struct SemanticFilterAttached<I> {
     embedder: Arc<dyn ToolEmbedder>,
     alerts: Arc<dyn FilterAlerts>,
     index: I,
-    fetch_limit: usize,
+    limits: FilterLimits,
+}
+
+/// The bounds the filter works within.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterLimits {
+    /// How many vectors of one scope a query reads back from the index.
+    pub fetch_limit: usize,
+    /// The longest `x-litellm-semantic-filter-tools` value; a tool name that does not fit whole
+    /// is left out.
+    pub tools_header_max: usize,
 }
 
 /// What the filter spent: the calls it made and the deployment that served the first.
@@ -185,7 +205,6 @@ enum Decision {
 }
 
 impl<I: EmbeddingIndex> SemanticFilterAttached<I> {
-    /// `fetch_limit` is how many vectors of one scope a query reads back from the index.
     pub fn new(
         parts: (
             Arc<dyn AttachedRuntime>,
@@ -195,7 +214,7 @@ impl<I: EmbeddingIndex> SemanticFilterAttached<I> {
             Arc<dyn FilterAlerts>,
         ),
         index: I,
-        fetch_limit: usize,
+        limits: FilterLimits,
     ) -> SemanticFilterAttached<I> {
         let (inner, settings, tools, embedder, alerts) = parts;
         SemanticFilterAttached {
@@ -205,7 +224,7 @@ impl<I: EmbeddingIndex> SemanticFilterAttached<I> {
             embedder,
             alerts,
             index,
-            fetch_limit,
+            limits,
         }
     }
 
@@ -246,7 +265,7 @@ impl<I: EmbeddingIndex> SemanticFilterAttached<I> {
             return None;
         };
         let tools = call.request.get("tools")?.as_array()?;
-        let candidates = self.tools.candidates(call.principal, tools).await;
+        let candidates = self.tools.candidates(call, tools).await;
         let over = usize::try_from(settings.min_tools).unwrap_or(usize::MAX);
         if candidates.len() <= over {
             return None;
@@ -292,7 +311,7 @@ impl<I: EmbeddingIndex> SemanticFilterAttached<I> {
         };
         let indexed = self
             .index
-            .top_k(query_vector, self.fetch_limit, &scope)
+            .top_k(query_vector, self.limits.fetch_limit, &scope)
             .await
             .map_err(|error| {
                 tracing::warn!(event = "mcp_semantic_filter_index_failed", %error);
@@ -339,11 +358,16 @@ impl<I: EmbeddingIndex> SemanticFilterAttached<I> {
         if matches!(decision, Err(EmbedFailure::ContextOverflow)) {
             self.alerts.context_overflow(call.principal.org, group);
         }
-        let rewrite = match &decision {
-            Ok(Decision::Keep(kept)) => narrowed(call.request, &candidates, kept),
-            Ok(Decision::Unfiltered) | Err(_) => None,
+        let (rewrite, headers) = match &decision {
+            Ok(Decision::Keep(kept)) => (
+                narrowed(call.request, &candidates, kept),
+                filter_headers(&candidates, kept, self.limits.tools_header_max),
+            ),
+            Ok(Decision::Unfiltered) | Err(_) => (None, Vec::new()),
         };
-        run_of(item.resource, group, spent, decision.err(), rewrite)
+        let mut run = run_of(item.resource, group, spent, decision.err(), rewrite);
+        run.response_headers = headers;
+        run
     }
 }
 
@@ -385,6 +409,7 @@ fn run_of(
         priced_as: Some(priced_as),
         rewrite,
         reject: None,
+        response_headers: Vec::new(),
     }
 }
 
@@ -563,4 +588,249 @@ fn text_of(content: &Value) -> Option<String> {
         _ => return None,
     };
     (!text.trim().is_empty()).then_some(text)
+}
+
+/// The response headers of a request the filter narrowed (design appendix A.3.3, hook table row `mcp_semantic_filter`):
+/// `x-litellm-semantic-filter` carries `<MCP tools before>-><MCP tools kept>` and
+/// `x-litellm-semantic-filter-tools` the kept names, cut at a name boundary to `max_len`.
+pub fn filter_headers(
+    candidates: &[ToolCandidate],
+    kept: &BTreeSet<usize>,
+    max_len: usize,
+) -> Vec<(String, String)> {
+    let names: Vec<&str> = candidates
+        .iter()
+        .filter(|tool| kept.contains(&tool.index))
+        .map(|tool| tool.name.as_str())
+        .collect();
+    let mut headers = vec![(
+        "x-litellm-semantic-filter".to_owned(),
+        format!("{}->{}", candidates.len(), names.len()),
+    )];
+    let mut csv = String::new();
+    for name in names {
+        let extra = if csv.is_empty() { 0 } else { 1 };
+        if csv.len() + extra + name.len() > max_len {
+            break;
+        }
+        if extra == 1 {
+            csv.push(',');
+        }
+        csv.push_str(name);
+    }
+    if !csv.is_empty() {
+        headers.push(("x-litellm-semantic-filter-tools".to_owned(), csv));
+    }
+    headers
+}
+
+/// A collaborator that does not exist yet when the filter is built and is set once it does (the
+/// services the filter embeds through are built after the filter that sits inside them). Until it
+/// is set the filter finds no MCP tools and embeds nothing, so it does not run.
+pub struct Late<T: ?Sized>(OnceLock<Arc<T>>);
+
+impl<T: ?Sized> Default for Late<T> {
+    fn default() -> Late<T> {
+        Late(OnceLock::new())
+    }
+}
+
+impl<T: ?Sized> Late<T> {
+    pub fn set(&self, value: Arc<T>) {
+        if self.0.set(value).is_err() {
+            tracing::error!(event = "mcp_semantic_filter_late_set_twice");
+        }
+    }
+}
+
+impl McpToolSource for Late<dyn McpToolSource> {
+    fn candidates<'a>(
+        &'a self,
+        call: &'a AttachedCall<'a>,
+        tools: &'a [Value],
+    ) -> BoxFuture<'a, Vec<ToolCandidate>> {
+        match self.0.get() {
+            Some(source) => source.candidates(call, tools),
+            None => Box::pin(std::future::ready(Vec::new())),
+        }
+    }
+}
+
+impl ToolEmbedder for Late<dyn ToolEmbedder> {
+    fn embed<'a>(
+        &'a self,
+        call: &'a AttachedCall<'a>,
+        group: ModelGroupId,
+        texts: Vec<String>,
+    ) -> BoxFuture<'a, Result<Embedded, EmbedFailure>> {
+        match self.0.get() {
+            Some(embedder) => embedder.embed(call, group, texts),
+            None => Box::pin(std::future::ready(Err(EmbedFailure::Unavailable))),
+        }
+    }
+}
+
+/// The tool embedder over the provider adapters of the pipeline: it runs the embedding call and
+/// books nothing ([`SubCallRunner::embed_unbooked`]), because the attached operation of the
+/// request was admitted with it and settles it.
+pub struct UnbookedEmbedder<A: ApiAuthentication + 'static> {
+    runner: SubCallRunner<A>,
+}
+
+impl<A: ApiAuthentication + 'static> UnbookedEmbedder<A> {
+    pub fn new(services: Arc<PipelineServices<A>>) -> UnbookedEmbedder<A> {
+        UnbookedEmbedder {
+            runner: SubCallRunner::new(services),
+        }
+    }
+}
+
+impl<A: ApiAuthentication + 'static> ToolEmbedder for UnbookedEmbedder<A> {
+    fn embed<'a>(
+        &'a self,
+        call: &'a AttachedCall<'a>,
+        group: ModelGroupId,
+        texts: Vec<String>,
+    ) -> BoxFuture<'a, Result<Embedded, EmbedFailure>> {
+        Box::pin(async move {
+            let embedded = self
+                .runner
+                .embed_unbooked(UnbookedEmbed {
+                    principal: call.principal,
+                    group,
+                    texts,
+                    deadline: call.deadline,
+                    cancel: call.cancel.clone(),
+                })
+                .await
+                .map_err(failure_of)?;
+            Ok(Embedded {
+                vectors: embedded.reply.vectors,
+                tokens: embedded.reply.tokens_in,
+                deployment: embedded.deployment,
+                priced_as: PricedAs {
+                    provider: embedded.provider,
+                    model: embedded.model,
+                },
+            })
+        })
+    }
+}
+
+fn failure_of(error: SubCallError) -> EmbedFailure {
+    match error {
+        SubCallError::Upstream(upstream) if upstream.class == UpstreamErrorClass::ContextWindow => {
+            EmbedFailure::ContextOverflow
+        }
+        other => {
+            tracing::warn!(event = "mcp_semantic_filter_embedding_failed", error = %other);
+            EmbedFailure::Unavailable
+        }
+    }
+}
+
+/// The MCP tools of a request as the caller sees them: the function tools whose name is the
+/// function name of a tool of the gateway catalog that the caller's access reaches. Access is the
+/// caller's own, computed as the tool bridge computes it for a loop (`McpAuthorizer::effective`
+/// over the whole gateway), so a tool the caller may not see is never a candidate and a tool of
+/// the caller's own that merely shares a name with someone else's is left alone. A name two
+/// visible tools map to is ambiguous and is not a candidate either: the filter never decides on
+/// a guess.
+pub struct CatalogToolSource<C, R> {
+    catalog: Arc<C>,
+    authorizer: Arc<McpAuthorizer<R>>,
+}
+
+impl<C, R> CatalogToolSource<C, R> {
+    pub fn new(catalog: Arc<C>, authorizer: Arc<McpAuthorizer<R>>) -> CatalogToolSource<C, R> {
+        CatalogToolSource {
+            catalog,
+            authorizer,
+        }
+    }
+}
+
+/// The request headers as the MCP side reads them; one that is not a valid header is left out.
+fn header_map(headers: &[(String, String)]) -> http::HeaderMap {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((
+                http::HeaderName::from_bytes(name.as_bytes()).ok()?,
+                http::HeaderValue::from_str(value).ok()?,
+            ))
+        })
+        .collect()
+}
+
+impl<C, R> McpToolSource for CatalogToolSource<C, R>
+where
+    C: ToolCatalog + 'static,
+    R: McpPermissionRepo + Send + Sync + 'static,
+{
+    fn candidates<'a>(
+        &'a self,
+        call: &'a AttachedCall<'a>,
+        tools: &'a [Value],
+    ) -> BoxFuture<'a, Vec<ToolCandidate>> {
+        Box::pin(async move {
+            let Some(edge) = call.edge else {
+                return Vec::new();
+            };
+            let headers = header_map(&edge.headers);
+            let scope = RouteScope::Aggregate;
+            let request = McpRequest {
+                ctx: &edge.ctx,
+                scope: &scope,
+                headers: &headers,
+                agent: None,
+                end_user: None,
+                jwt_client_id: None,
+            };
+            let Ok(access) = self.authorizer.effective(call.principal, &request).await else {
+                return Vec::new();
+            };
+            let principal = McpPrincipal {
+                principal: Arc::new(call.principal.clone()),
+                access,
+                upstream_credential: None,
+                consumed: Default::default(),
+                headers,
+            };
+            let visible = match self.catalog.all_tools(&principal, &scope).await {
+                Ok(visible) => visible,
+                Err(error) => {
+                    tracing::warn!(event = "mcp_semantic_filter_catalog_unavailable", %error);
+                    return Vec::new();
+                }
+            };
+            classify(tools, visible)
+        })
+    }
+}
+
+/// The entries of `tools` that are function tools named as a tool of `visible`, with the
+/// description of that tool. A name two visible tools map to is ambiguous and matches none.
+pub fn classify(tools: &[Value], visible: Vec<CatalogTool>) -> Vec<ToolCandidate> {
+    let mut by_function: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for tool in visible {
+        let description = tool.description.unwrap_or_default();
+        by_function
+            .entry(function_name_of(&tool.name))
+            .and_modify(|seen| *seen = None)
+            .or_insert(Some(description));
+    }
+    tools
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tool)| {
+            let name = tool.pointer("/function/name")?.as_str()?;
+            let description = by_function.get(name)?.clone()?;
+            Some(ToolCandidate {
+                index,
+                name: name.to_owned(),
+                description,
+            })
+        })
+        .collect()
 }

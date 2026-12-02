@@ -1248,3 +1248,7 @@ The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` a
 ## (number at merge) Semantic tool filter (2026-12-02, not compiled)
 
 The filter is covered only against a scripted embedding model, an in-memory index and a scripted tool source; the Redis index has its own test. Not run: a real embedding model group (context-overflow wording of each provider, which error maps to `EmbedFailure::ContextOverflow`), the Redis index under a real tool catalog, and the production tool source and embedder, which do not exist yet (see the P7 ledger).
+
+## (number at merge) Semantic tool filter production path (2026-12-02, not compiled)
+
+`SubCallRunner::embed_unbooked` and the `CatalogToolSource` classification run only against fakes: not run against a real embedding adapter (which upstream error class an over-long embedding input maps to, usage reporting of each adapter) nor against the real catalog and authorizer with a caller whose access differs from the platform's. The response headers `x-litellm-semantic-filter(-tools)` are covered by the typed pipeline only, not through a real proxy in front.
