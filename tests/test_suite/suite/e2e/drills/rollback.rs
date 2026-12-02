@@ -21,7 +21,9 @@ use litellm_test_suite::pg::test_pool_sizes;
 use litellm_test_suite::server::ServerProcess;
 use litellm_test_suite::server::run;
 use litellm_test_suite::sql_checks::backlog;
-use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec, ModelFixture};
+use litellm_test_suite::tenant::{
+    AttachmentSpec, GuardrailFixture, InstanceSpec, ModelFixture, PolicyFixture, PolicySpec,
+};
 use serial_test::serial;
 use ulid::Ulid;
 
@@ -494,6 +496,77 @@ async fn guardrails_switched_off_let_a_request_through_that_the_guardrail_blocks
         upstream.calls(),
         1,
         "the request did not reach the upstream"
+    );
+}
+
+/// Design 8.23 and 13 through the real server: an org policy attached to every request requires a
+/// guardrail. With the guardrail capability on, the request is served with the guardrail mounted;
+/// with `[guardrails] enabled = false` the snapshot has no guardrail, so the policy cannot be
+/// resolved and the request is refused 503 `policy_unresolvable` before the upstream is called.
+/// The switch never turns a required guardrail into unguarded traffic.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn guardrails_switched_off_refuse_a_request_under_a_policy_that_requires_one() {
+    let upstream = Upstream::start(Duration::ZERO).await;
+    let mut gateway = Gateway::open_configured(
+        "e2e_drills_policy_switch",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    let key = gateway.key().to_owned();
+    let org = OrgId::new(gateway.ids().org);
+    GuardrailFixture::instance(
+        gateway.pool(),
+        &InstanceSpec::new("required", "prompt_injection_heuristic", Some(org)),
+    )
+    .await
+    .unwrap();
+    PolicyFixture::policy(
+        gateway.pool(),
+        &PolicySpec::production("needs-required", Some(org), &["required"]),
+    )
+    .await
+    .unwrap();
+    PolicyFixture::attach(
+        gateway.pool(),
+        &AttachmentSpec::new("needs-required", Some(org)),
+    )
+    .await
+    .unwrap();
+
+    gateway.restart("e2e_drills_policy_switch_on", |_| {}).await;
+    let (status, _, body) = chat(gateway.port(), &key).await;
+    assert_eq!(status, 200, "the policy's guardrail is mounted: {body}");
+    assert_eq!(upstream.calls(), 1);
+
+    gateway
+        .restart("e2e_drills_policy_switch_off", guardrails_off)
+        .await;
+    let totals = ledger_totals(gateway.pool()).await;
+    let (status, _, body) = chat(gateway.port(), &key).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("policy_unresolvable"), "{body}");
+    assert_eq!(
+        upstream.calls(),
+        1,
+        "a refused request reached the upstream"
+    );
+    let after = ledger_totals(gateway.pool()).await;
+    assert_eq!(
+        after.spend_events, totals.spend_events,
+        "a refused request was billed"
+    );
+    assert!(
+        gateway
+            .server()
+            .output_text()
+            .lines()
+            .any(|line| line.contains("policy_unresolvable") && line.contains("needs-required")),
+        "{}",
+        gateway.server().output_text()
     );
 }
 
