@@ -1843,7 +1843,7 @@ class _TeamRows:
         return [_Row(**row) for row in self.rows.values() if row["organization_id"] == where["organization_id"]]
 
     async def find_unique(self, where: Mapping[str, str]) -> _Row | None:
-        row = self.rows.get(where["team_id"])
+        row: Final = self.rows.get(where["team_id"])
         return None if row is None else _Row(**row)
 
     async def update(self, where: Mapping[str, str], data: Mapping[str, str]) -> _Row:
@@ -1874,7 +1874,7 @@ class _TeamMembershipRows:
         self.rows: set[tuple[str, str]] = set(rows)
 
     async def delete_many(self, where: Mapping[str, str]) -> int:
-        doomed = {(where["team_id"], where["user_id"])} & self.rows
+        doomed: Final = {(where["team_id"], where["user_id"])} & self.rows
         self.rows -= doomed
         return len(doomed)
 
@@ -1884,7 +1884,7 @@ class _KeyRows:
         self.rows: dict[str, LiteLLM_VerificationToken] = {key.token: key for key in rows}
 
     def _matching(self, where: Mapping[str, object]) -> list["LiteLLM_VerificationToken"]:
-        user_filter = cast(Mapping[str, Sequence[str]], where["user_id"])
+        user_filter: Final = cast(Mapping[str, Sequence[str]], where["user_id"])
         return [
             key for key in self.rows.values() if key.user_id in user_filter["in"] and key.team_id == where["team_id"]
         ]
@@ -1893,7 +1893,7 @@ class _KeyRows:
         return self._matching(where)
 
     async def delete_many(self, where: Mapping[str, object]) -> int:
-        doomed = self._matching(where)
+        doomed: Final = self._matching(where)
         for key in doomed:
             del self.rows[key.token]
         return len(doomed)
@@ -1913,7 +1913,10 @@ class _OrgMembershipRows:
         self.rows: set[tuple[str, str]] = set(rows)
 
     async def delete(self, where: Mapping[str, Mapping[str, str]]) -> _Row:
-        member = (where["user_id_organization_id"]["user_id"], where["user_id_organization_id"]["organization_id"])
+        member: Final = (
+            where["user_id_organization_id"]["user_id"],
+            where["user_id_organization_id"]["organization_id"],
+        )
         self.rows.remove(member)
         return _Row(user_id=member[0], organization_id=member[1])
 
@@ -1932,9 +1935,9 @@ class _OrgMemberDeleteTx:
         if sql == TEAM_ADVISORY_LOCK_SQL:
             return []
         if team_id in self._locked_rosters:
-            roster = self._locked_rosters[team_id]
+            roster: Final = self._locked_rosters[team_id]
             return [] if roster is None else [{"members_with_roles": roster}]
-        team = self._db.litellm_teamtable.rows.get(team_id)
+        team: Final = self._db.litellm_teamtable.rows.get(team_id)
         return [] if team is None else [{"members_with_roles": team["members_with_roles"]}]
 
 
