@@ -1174,3 +1174,42 @@ fn parse_state(state: &str) -> Result<BillingOpState, DbError> {
 fn persistence(e: impl std::fmt::Display) -> BillingError {
     BillingError::Persistence(e.to_string())
 }
+
+impl litellm_ports::billing::BillingScopes for PgBillingRepo {
+    fn scope_of<'a>(
+        &'a self,
+        request: litellm_domain::ids::RequestId,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<litellm_ports::billing::BillingScope>, BillingError>,
+    > {
+        Box::pin(async move {
+            let row = sqlx::query!(
+                "SELECT org_id, team_id, project_id, key_id, user_id, end_user_id
+                   FROM billing_operations
+                  WHERE request_id = $1 AND role = 'primary'
+                  ORDER BY attempt_index, part_index, slot LIMIT 1",
+                crate::ids::to_uuid(request.ulid())
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(persistence)?;
+            Ok(row.map(|r| litellm_ports::billing::BillingScope {
+                org: litellm_domain::ids::OrgId::new(crate::ids::from_uuid(r.org_id)),
+                team: litellm_domain::ids::TeamId::new(crate::ids::from_uuid(r.team_id)),
+                project: r
+                    .project_id
+                    .map(|id| litellm_domain::ids::ProjectId::new(crate::ids::from_uuid(id))),
+                key: r
+                    .key_id
+                    .map(|id| litellm_domain::ids::ApiKeyId::new(crate::ids::from_uuid(id))),
+                user: r
+                    .user_id
+                    .map(|id| litellm_domain::ids::UserId::new(crate::ids::from_uuid(id))),
+                end_user: r
+                    .end_user_id
+                    .map(|id| litellm_domain::ids::EndUserId::new(crate::ids::from_uuid(id))),
+            }))
+        })
+    }
+}

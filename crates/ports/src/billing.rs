@@ -1016,3 +1016,26 @@ pub trait PricingRepo: Send + Sync {
         revision: u64,
     ) -> impl Future<Output = Result<(), PricingError>> + Send;
 }
+
+/// Who a request was billed to, as its main operation recorded it in the ledger. `key` is the
+/// key lineage root the operation was attributed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BillingScope {
+    pub org: OrgId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    pub key: Option<ApiKeyId>,
+    pub user: Option<UserId>,
+    pub end_user: Option<EndUserId>,
+}
+
+/// Reads the billing scope of a request from its main operation. This reads stored billing facts
+/// only: it never looks a key up or authenticates anything.
+pub trait BillingScopes: Send + Sync {
+    /// `None` when the request has no main operation in the ledger (it was archived, or never
+    /// admitted).
+    fn scope_of<'a>(
+        &'a self,
+        request: RequestId,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<BillingScope>, BillingError>>;
+}

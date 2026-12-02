@@ -1525,6 +1525,13 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     ));
     let mcp_admission = Arc::new(admission);
     let admission: Arc<dyn litellm_app::inference::CallAdmission> = mcp_admission.clone();
+    p8.bill_logging_checks(
+        Arc::clone(&admission),
+        Arc::new(billing.clone()),
+        cfg.inference
+            .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION)
+            .settle_retries,
+    );
     let jobs = Arc::new(litellm_app::jobs::async_jobs::AsyncJobService::new(
         litellm_app::jobs::async_jobs::JobServices {
             repo: Arc::new(litellm_infra_postgres::async_jobs::PgAsyncJobRepo::new(
