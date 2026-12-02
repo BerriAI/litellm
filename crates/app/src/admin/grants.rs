@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
-use litellm_domain::ids::{AccessGroupId, GrantId, McpServerId, ModelGroupId, OrgId};
+use litellm_domain::ids::{
+    AccessGroupId, ClaudeCodePluginId, GrantId, McpServerId, ModelGroupId, OrgId,
+};
 use litellm_ports::clock::IdGen;
 use litellm_ports::tenancy::{
     AccessGroupMember, AccessGroupRow, Actor, GrantAdminRepo, GrantFilter, GrantRow, LimitTarget,
@@ -229,7 +231,8 @@ where
     /// A global group holds global model groups only; an organization's holds its own private
     /// ones and the global ones granted to the organization. A global group holds global MCP
     /// servers only; an organization's holds global ones and its own. A server must be live and
-    /// approved.
+    /// approved. Plugins follow the same
+    /// rule as MCP servers.
     pub async fn set_members(
         &self,
         actor: &Actor,
@@ -241,6 +244,7 @@ where
         let MemberSet {
             model_groups,
             mcp_servers,
+            claude_code_plugins,
         } = members;
         let model_groups = match model_groups {
             Some(list) => Some(self.checked_model_groups(&group, list).await?),
@@ -248,6 +252,10 @@ where
         };
         let mcp_servers = match mcp_servers {
             Some(list) => Some(self.checked_mcp_servers(&group, list).await?),
+            None => None,
+        };
+        let claude_code_plugins = match claude_code_plugins {
+            Some(list) => Some(self.checked_claude_code_plugins(&group, list).await?),
             None => None,
         };
         self.admin
@@ -258,6 +266,7 @@ where
                 &MemberSet {
                     model_groups,
                     mcp_servers,
+                    claude_code_plugins,
                 },
             )
             .await
@@ -331,6 +340,32 @@ where
             ));
         }
         Ok(servers)
+    }
+
+    /// A global group holds global plugins only; an organization's holds global plugins and its
+    /// own. A plugin must be live.
+    async fn checked_claude_code_plugins(
+        &self,
+        group: &AccessGroupRow,
+        plugins: Vec<ClaudeCodePluginId>,
+    ) -> Result<Vec<ClaudeCodePluginId>, TenancyError> {
+        let plugins: Vec<ClaudeCodePluginId> = plugins
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let owners = self.admin.claude_code_plugin_owners(&plugins).await?;
+        let reachable = |plugin: &ClaudeCodePluginId| {
+            owners.iter().any(|(found, owner)| {
+                found == plugin && (owner.is_none() || *owner == group.owner_org)
+            })
+        };
+        if !plugins.iter().all(reachable) {
+            return Err(TenancyError::Validation(
+                "a plugin is not one this access group may hold".to_owned(),
+            ));
+        }
+        Ok(plugins)
     }
 }
 

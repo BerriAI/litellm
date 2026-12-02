@@ -1524,9 +1524,10 @@ CREATE INDEX oauth_grants_key ON oauth_grants (api_key_id) WHERE api_key_id IS N
 CREATE TABLE access_group_members (
   id uuid PRIMARY KEY, access_group_id uuid NOT NULL REFERENCES access_groups (id) ON DELETE CASCADE,
   model_group_id uuid REFERENCES model_groups (id), mcp_server_id uuid REFERENCES mcp_servers (id), agent_id uuid REFERENCES agents (id),
+  claude_code_plugin_id uuid REFERENCES claude_code_plugins (id),   -- P9（§8.23.16）：访问组可以包含 Claude Code 插件
   created_at timestamptz NOT NULL DEFAULT now(),
-  CHECK (num_nonnulls(model_group_id, mcp_server_id, agent_id) = 1),
-  UNIQUE NULLS NOT DISTINCT (access_group_id, model_group_id, mcp_server_id, agent_id)
+  CHECK (num_nonnulls(model_group_id, mcp_server_id, agent_id, claude_code_plugin_id) = 1),
+  UNIQUE NULLS NOT DISTINCT (access_group_id, model_group_id, mcp_server_id, agent_id, claude_code_plugin_id)
 );
 CREATE TABLE tools (
   id uuid PRIMARY KEY, name text NOT NULL, kind text NOT NULL CHECK (kind IN ('mcp','function')),

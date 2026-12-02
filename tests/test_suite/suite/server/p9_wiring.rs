@@ -1098,7 +1098,11 @@ async fn the_skill_hub_is_off_until_the_hub_settings_publish_it_and_lists_global
     .unwrap();
     let required = send(port, &raw("GET", "/public/skill_hub", None, "")).await;
     assert_eq!(required.status, 200, "{}", required.body);
-    assert!(!required.body.contains("global-plugin"), "{}", required.body);
+    assert!(
+        !required.body.contains("global-plugin"),
+        "{}",
+        required.body
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1152,4 +1156,71 @@ async fn admin_routes_of_memories_skills_and_plugins_answer_the_platform_admin_o
     let (status, body) = http(&server, "GET", "/admin/v1/claude-code-plugins", &auth, "").await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("fresh-plugin"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_key_in_the_marketplace_url_leaves_no_trace_in_the_request_log_the_logs_or_the_headers() {
+    let live = Live::open("server_p9_marketplace_key_trace", Setup::default()).await;
+    let key = live.key().to_owned();
+    let secret = key.rsplit('-').next().unwrap().to_owned();
+    assert!(secret.len() >= 32, "the test key has a 32 character secret");
+    let port = live.server().port();
+    let path = "/claude-code/marketplace.json";
+    let valid = send(port, &raw("GET", &format!("{path}?key={key}"), None, "")).await;
+    assert_eq!(valid.status, 200, "{}", valid.body);
+    let invalid_key = super::p3_wiring::test_key();
+    let invalid_secret = invalid_key.rsplit('-').next().unwrap().to_owned();
+    let invalid = send(
+        port,
+        &raw("GET", &format!("{path}?key={invalid_key}"), None, ""),
+    )
+    .await;
+    assert_eq!(invalid.status, 401, "{}", invalid.body);
+    for reply in [&valid, &invalid] {
+        let headers = format!("{:?}", reply.headers);
+        assert!(
+            !headers.contains(&secret) && !headers.contains(&invalid_secret),
+            "{headers}"
+        );
+        assert!(!reply.body.contains(&secret) && !reply.body.contains(&invalid_secret));
+    }
+    // the request log writes both calls; no stored column of any row holds a key secret
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let rows = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM request_logs WHERE route_family = 'other'"#
+        )
+        .fetch_one(live.pool())
+        .await
+        .unwrap();
+        if rows >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the request log never held the two calls"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for secret in [&secret, &invalid_secret] {
+        let hits = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM request_logs r WHERE row_to_json(r)::text LIKE '%' || $1 || '%'"#,
+            secret
+        )
+        .fetch_one(live.pool())
+        .await
+        .unwrap();
+        assert_eq!(hits, 0, "a request log row holds a key secret");
+        let bodies = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM request_log_bodies b WHERE row_to_json(b)::text LIKE '%' || $1 || '%'"#,
+            secret
+        )
+        .fetch_one(live.pool())
+        .await
+        .unwrap();
+        assert_eq!(bodies, 0);
+        // neither the logs nor the span fields of the process
+        assert!(!live.server().output_text().contains(secret.as_str()));
+    }
 }

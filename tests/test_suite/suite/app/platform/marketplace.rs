@@ -404,3 +404,73 @@ async fn the_skill_hub_is_off_until_the_hub_settings_publish_the_catalog() {
     })
     .await;
 }
+
+impl Env {
+    /// An access group owned by `owner` (global when `None`) that holds `plugin`, granted to the
+    /// organization `grantee`.
+    async fn group_grant(
+        &self,
+        owner: Option<Ulid>,
+        plugin: &ClaudeCodePlugin,
+        grantee: &FixtureIds,
+    ) {
+        let group = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO access_groups (id, owner_org, name) VALUES ($1, $2, $3)",
+            to_uuid(group),
+            owner.map(to_uuid),
+            format!("group-{group}")
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO access_group_members (id, access_group_id, claude_code_plugin_id)
+             VALUES ($1, $2, $3)",
+            to_uuid(Ulid::new()),
+            to_uuid(group),
+            to_uuid(plugin.id.ulid())
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, access_group_id, org_id, created_by_user_id)
+             VALUES ($1, $2, $3, $4)",
+            to_uuid(Ulid::new()),
+            to_uuid(group),
+            to_uuid(grantee.org),
+            to_uuid(grantee.user)
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_disabled_plugin_in_a_granted_access_group_is_visible_and_another_organizations_group_is_not()
+ {
+    bounded(async {
+        let env = env("marketplace_group_grants").await;
+        let off = env.plugin(None, "global-off", false).await;
+        let catalog = env.catalog();
+        let seen = |ids: &FixtureIds| catalog.keyed(env.reader(ids), KeySource::Header);
+        assert!(seen(&env.mine).await.unwrap().is_empty());
+        // a global group granted to my organization shows the plugin to me and not to them
+        env.group_grant(None, &off, &env.mine).await;
+        assert_eq!(names(seen(&env.mine).await.unwrap()), vec!["global-off"]);
+        assert!(seen(&env.theirs).await.unwrap().is_empty());
+        // a group owned by the other organization never reaches me, even when it names me
+        let env_two = env.theirs.org;
+        let second_off = env.plugin(None, "second-off", false).await;
+        env.group_grant(Some(env_two), &second_off, &env.mine).await;
+        assert_eq!(names(seen(&env.mine).await.unwrap()), vec!["global-off"]);
+        env.group_grant(Some(env_two), &second_off, &env.theirs)
+            .await;
+        assert_eq!(names(seen(&env.theirs).await.unwrap()), vec!["second-off"]);
+        env.close().await;
+    })
+    .await;
+}
