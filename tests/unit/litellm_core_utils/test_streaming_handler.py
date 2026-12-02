@@ -2007,8 +2007,8 @@ async def test_in_body_error_frame_keeps_its_param_and_text_code_in_the_client_e
 
 _NON_NUMERIC_CODES: Final = pytest.mark.parametrize(
     "code_fields",
-    [{"code": "backend_code"}, {"code": None}, {}],
-    ids=["text_code", "null_code", "no_code"],
+    [{"code": "backend_code"}, {"code": None}, {}, {"code": "4" * 5000}],
+    ids=["text_code", "null_code", "no_code", "oversized_digit_code"],
 )
 
 
