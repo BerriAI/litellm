@@ -7,7 +7,13 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from itertools import chain, dropwhile, takewhile
-from typing import TYPE_CHECKING, Final, Literal, Optional
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    Optional,
+    cast,  # noqa: TID251  # UserAPIKeyAuth.metadata is declared as an unparameterized dict
+)
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter
@@ -34,6 +40,7 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.guardrails import LitellmParams
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.types.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuardConfigModel
 
 DEFAULT_GUARDRAIL_TIMEOUT: Final = 5.0
@@ -166,6 +173,21 @@ class ZscalerAIGuard(CustomGuardrail):
 
         return None
 
+    async def apply_mcp_result_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: guardrails record their scan in the request data
+        user_api_key_dict: Optional["UserAPIKeyAuth"],
+        logging_obj: Optional["LiteLLMLoggingObj"] = None,
+    ) -> GenericGuardrailAPIInputs:
+        return await self.apply_guardrail(
+            inputs=inputs,
+            request_data=request_data,
+            input_type="response",
+            logging_obj=logging_obj,
+            policy_auth=user_api_key_dict,
+        )
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -173,6 +195,8 @@ class ZscalerAIGuard(CustomGuardrail):
         request_data: dict,
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
+        *,
+        policy_auth: Optional["UserAPIKeyAuth"] = None,
     ) -> "GenericGuardrailAPIInputs":
         """
         Apply Zscaler AI Guard guardrail to batch of texts.
@@ -182,6 +206,7 @@ class ZscalerAIGuard(CustomGuardrail):
             request_data: Request data dictionary containing metadata
             input_type: Whether this is a "request" or "response"
             logging_obj: Optional logging object
+            policy_auth: Authenticated key and team context for MCP results
 
         Returns:
             GenericGuardrailAPIInputs - texts unchanged if passed, images unchanged
@@ -202,22 +227,31 @@ class ZscalerAIGuard(CustomGuardrail):
                 or as_str_mapping(metadata.get("user_api_key_team_metadata"))
                 or {}
             )
+            auth_key_metadata: Final = (
+                cast(Mapping[object, object], policy_auth.metadata)  # cast-ok: auth metadata is an untyped dict
+                if policy_auth is not None
+                else None
+            )
+            auth_team_metadata: Final[object] = policy_auth.team_metadata if policy_auth is not None else None
 
             # Precedence for policy_id:
             # 1. metadata.zguard_policy_id # request level
             # 2. user_api_key_metadata.zguard_policy_id # Key level
             # 3. team_metadata.zguard_policy_id # Team level
             # 4. self.policy_id (from environment) # Global
-            policy_id: Final = (
-                metadata.get("zguard_policy_id")
-                if "zguard_policy_id" in metadata
-                else (
-                    user_api_key_metadata.get("zguard_policy_id")
-                    if "zguard_policy_id" in user_api_key_metadata
-                    else (
-                        team_metadata.get("zguard_policy_id") if "zguard_policy_id" in team_metadata else self.policy_id
+            policy_id: Final = next(
+                (
+                    source["zguard_policy_id"]
+                    for source in (
+                        metadata,
+                        as_str_mapping(auth_key_metadata),
+                        user_api_key_metadata,
+                        as_str_mapping(auth_team_metadata),
+                        team_metadata,
                     )
-                )
+                    if source is not None and "zguard_policy_id" in source
+                ),
+                self.policy_id,
             )
             verbose_proxy_logger.info("policy_id applied: %s", policy_id)
 

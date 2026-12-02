@@ -22,11 +22,16 @@ import respx
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi import HTTPException
+from mcp.types import CallToolResult, TextContent
 
 import litellm
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuard
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.proxy.mcp_server.guardrail_translation.handler import MCPGuardrailTranslationHandler
+from litellm.proxy.utils import ProxyLogging
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -488,6 +493,38 @@ async def test_policy_id_from_mcp_team_metadata(respx_mock: respx.MockRouter, ht
     await MCPGuardrailTranslationHandler().process_input_messages(data, guardrail)
 
     assert json.loads(endpoint.calls.last.request.content)["policyId"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("request_policy", "key_policy", "expected"), [(None, None, 3), (None, 2, 2), (4, 2, 4)])
+async def test_post_mcp_policy_precedence(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    request_policy: int | None,
+    key_policy: int | None,
+    expected: int,
+) -> None:
+    url: Final = "https://zscaler.example/v1/detection/execute-policy"
+    endpoint: Final = respx_mock.post(url).respond(json={"statusCode": 200, "action": "ALLOW"})
+    guardrail: Final = ZscalerAIGuard(
+        api_key="test_key", api_base=url, policy_id=1, event_hook=GuardrailEventHooks.post_mcp_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    auth: Final = UserAPIKeyAuth(
+        metadata={"zguard_policy_id": key_policy} if key_policy is not None else {},
+        team_metadata={"zguard_policy_id": 3},
+    )
+    metadata: Final = {"zguard_policy_id": request_policy} if request_policy is not None else {}
+    result: Final = CallToolResult(content=[TextContent(type="text", text="result")])
+
+    await ProxyLogging(UserApiKeyCache()).post_mcp_call_hook(result, {"metadata": metadata}, auth)
+
+    assert json.loads(endpoint.calls.last.request.content) == {
+        "direction": "OUT",
+        "content": "result",
+        "policyId": expected,
+    }
 
 
 @pytest.mark.asyncio

@@ -161,7 +161,7 @@ def test_zscaler_blocks_tool_descriptions_during_tools_list(rig: Rig) -> None:
     assert len(multiply) == 1 and BLOCKED_DESCRIPTION in multiply[0]["content"], multiply
 
 
-@pytest.mark.parametrize("mode", ("pre_mcp_call", "during_mcp_call"))
+@pytest.mark.parametrize("mode", MODES)
 def test_zscaler_uses_team_policy_for_mcp_call(rig: Rig, mode: str) -> None:
     team: Final = rig.scenario.team(
         metadata={"zguard_policy_id": TEAM_POLICY_ID},
@@ -181,6 +181,11 @@ def test_zscaler_uses_team_policy_for_mcp_call(rig: Rig, mode: str) -> None:
     calls: Final = [
         payload
         for payload in recorded
-        if json.loads(payload["content"].splitlines()[0])["arguments"] == {"a": 20, "b": 22}
+        if (
+            payload["direction"] == "OUT" and "42" in payload["content"].split()
+            if mode == "post_mcp_call"
+            else payload["direction"] == "IN"
+            and json.loads(payload["content"].splitlines()[0])["arguments"] == {"a": 20, "b": 22}
+        )
     ]
     assert len(calls) == 1 and calls[0]["policyId"] == TEAM_POLICY_ID, recorded
