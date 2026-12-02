@@ -50,8 +50,8 @@ pub(crate) enum Command {
         #[arg(long)]
         ready: bool,
     },
-    /// Calls `/health/drain` of the instance at `server.listen` with the token of the
-    /// `LITELLM_DRAIN_TOKEN` environment variable (a pre-stop hook). Reads only the `[server]`
+    /// Calls `/health/drain` of the instance at `server.listen` with `server.drain_token` of
+    /// `--config` (inline or `secret://env/<VAR>`; a pre-stop hook). Reads only the `[server]`
     /// table of `--config`.
     Drain,
     /// Re-applies the key revocations and response deletions the original timeline recorded after
