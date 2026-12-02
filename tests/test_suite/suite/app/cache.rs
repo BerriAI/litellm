@@ -320,6 +320,8 @@ fn miss(decision: &CacheDecision) -> Option<MissReason> {
     }
 }
 
+mod semantic;
+
 #[test]
 fn key_ignores_stream_options_and_litellm() {
     let team = TeamId::new(Ulid::new());
