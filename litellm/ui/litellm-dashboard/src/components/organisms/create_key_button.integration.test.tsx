@@ -387,28 +387,27 @@ describe("CreateKey", () => {
       expect(await createdPayload()).toStrictEqual(OPTIONAL_OPEN_PAYLOAD);
     });
 
-    it("keeps the budget, advanced budget and rate limit fields in their own sections, minimized by default", async () => {
+    it("opens the budget and rate limit sections by default, keeps advanced budget minimized, and minimizes each on its own", async () => {
       await openModal();
       await userEvent.click(await screen.findByRole("button", { name: /Optional Settings/i }));
 
       const budgetTrigger = await screen.findByRole("button", { name: "Budget Settings" });
-      expect(screen.getByLabelText(/Max Budget \(USD\)/)).not.toBeVisible();
-      expect(screen.getByLabelText(/Tokens per minute Limit/)).not.toBeVisible();
-
-      await userEvent.click(budgetTrigger);
       expect(screen.getByLabelText(/Max Budget \(USD\)/)).toBeVisible();
       expect(screen.getByLabelText(/Reset Budget/)).toBeVisible();
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).toBeVisible();
+      expect(screen.getByLabelText(/Requests per minute Limit/)).toBeVisible();
       expect(screen.getByText("Budget Fallbacks")).not.toBeVisible();
-      expect(screen.getByLabelText(/Tokens per minute Limit/)).not.toBeVisible();
 
       await userEvent.click(screen.getByRole("button", { name: "Advanced Budget Settings" }));
       expect(screen.getByText("Budget Fallbacks")).toBeVisible();
 
       await userEvent.click(budgetTrigger);
-      await userEvent.click(screen.getByRole("button", { name: "Rate Limit Settings" }));
-      expect(screen.getByLabelText(/Tokens per minute Limit/)).toBeVisible();
-      expect(screen.getByLabelText(/Requests per minute Limit/)).toBeVisible();
       expect(screen.getByLabelText(/Max Budget \(USD\)/)).not.toBeVisible();
+      expect(screen.getByText("Budget Fallbacks")).not.toBeVisible();
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).toBeVisible();
+
+      await userEvent.click(screen.getByRole("button", { name: "Rate Limit Settings" }));
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).not.toBeVisible();
     });
 
     it("still sends a budget and a rate limit typed into sections the user minimized again", async () => {

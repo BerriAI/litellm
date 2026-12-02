@@ -143,13 +143,15 @@ const SECTION_CHEVRON_CLASS =
 function FormGroup({
   title,
   revealSignal,
+  defaultOpen = false,
   children,
 }: {
   title: string;
   revealSignal: number | false;
+  defaultOpen?: boolean;
   children: ReactNode;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [seenSignal, setSeenSignal] = useState(revealSignal);
   if (revealSignal !== seenSignal) {
     setSeenSignal(revealSignal);
@@ -1136,7 +1138,11 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                       </CollapsibleTrigger>
                     </h3>
                     <CollapsibleContent className="px-4 pb-3">
-                      <FormGroup title={t("createKey.sections.budget")} revealSignal={revealSignalFor(BUDGET_FIELDS)}>
+                      <FormGroup
+                        title={t("createKey.sections.budget")}
+                        revealSignal={revealSignalFor(BUDGET_FIELDS)}
+                        defaultOpen
+                      >
                         <MountedFormField
                           className="mt-4"
                           label={
@@ -1290,6 +1296,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                       <FormGroup
                         title={t("createKey.sections.rateLimit")}
                         revealSignal={revealSignalFor(RATE_LIMIT_FIELDS)}
+                        defaultOpen
                       >
                         <MountedFormField
                           className="mt-4"
