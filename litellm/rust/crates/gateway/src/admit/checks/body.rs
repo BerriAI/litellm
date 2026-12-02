@@ -10,8 +10,8 @@ use super::{Admit, Reason, Refused};
 const REQUIRED: [&str; 2] = ["model", "messages"];
 const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
 
-/// A key the Messages request type does not name is sent on to the provider by the native route,
-/// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The native route reads
+/// A key the Messages request type does not name is sent on to the provider by the Rust route,
+/// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The Rust route reads
 /// the request's messages settings (`drop_params`, `additional_drop_params`) as the proxy does.
 /// The rest are Messages params the proxy acts on before the provider sees them.
 pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option<Reason> {

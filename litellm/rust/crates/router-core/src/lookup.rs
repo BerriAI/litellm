@@ -218,7 +218,7 @@ impl<'a> Lookup<'a> {
                 Err(raw) => return vec![raw],
             }
         }
-        if let Some(held) = self.host.named(model_name) {
+        if let Some(held) = self.host.name_entry(model_name) {
             return match self.positions(held) {
                 Ok(positions) => rows(positions),
                 Err(raw) => vec![raw],
@@ -286,7 +286,7 @@ impl<'a> Lookup<'a> {
                 && !(exclude_team_models && view.info.get("team_id").is_some_and(truthy))
         };
         if let Some(name) = model_name {
-            let Some(held) = self.host.named(name) else {
+            let Some(held) = self.host.name_entry(name) else {
                 return Ok(Vec::new());
             };
             return Ok(self
@@ -574,7 +574,11 @@ impl<'a> Lookup<'a> {
         team_id: Option<&str>,
     ) -> Result<Option<usize>, Row> {
         // `.get(name) or ()`: nothing held, or a falsy value, reads no position.
-        let Some(held) = self.host.named(model_group).filter(|held| truthy(held)) else {
+        let Some(held) = self
+            .host
+            .name_entry(model_group)
+            .filter(|held| truthy(held))
+        else {
             return Ok(None);
         };
         let Value::Array(items) = held else {

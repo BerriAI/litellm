@@ -25,7 +25,7 @@ use crate::{
 const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
-/// The `general_settings` keys the config types do not name that the native app honors.
+/// The `general_settings` keys the config types do not name that the Rust app honors.
 /// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
 const HONORED_GENERAL_SETTINGS: [&str; 3] = [
     "supported_db_objects",
@@ -60,7 +60,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         }
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
-    unhonored(&admit.config, &admit.environment)
+    unhonored_settings(&admit.config, &admit.environment)
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()
@@ -68,7 +68,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
 }
 
 /// Each kind of stored object the database holds that the proxy loads beside the stored config and
-/// the native app does not read, unless `general_settings.supported_db_objects` leaves it out.
+/// the Rust app does not read, unless `general_settings.supported_db_objects` leaves it out.
 fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
     let supported = SupportedDbObjects::of(&admit.config.general_settings);
     let held = match admit.stored {
@@ -91,7 +91,7 @@ fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
 
 /// A callback that reads `HostFact::McpHeaderNames` while a stored MCP server forwards a caller's
 /// header upstream, or may in a database the gateway cannot read. Python drops such a header from
-/// the headers the callback logs and the native app does not know to, unless
+/// the headers the callback logs and the Rust app does not know to, unless
 /// `general_settings.supported_db_objects` leaves the stored servers out.
 fn forwarded_mcp_headers(admit: &Admit) -> Option<Box<str>> {
     (registration::reads(&admit.config, HostFact::McpHeaderNames)
@@ -110,11 +110,11 @@ pub(super) fn messages_only(config: &Config) -> Option<Box<str>> {
         [],
         on: [use_chat_completions_url_for_anthropic_messages]
     )
-    .map(|key| spelled(config, key))
+    .map(|key| to_origin_name(config, key))
     .next()
 }
 
-fn unhonored<'a>(
+fn unhonored_settings<'a>(
     config: &'a Config,
     environment: &Environment,
 ) -> impl Iterator<Item = Box<str>> + 'a {
@@ -123,7 +123,7 @@ fn unhonored<'a>(
         .chain(general(config))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
-        .chain(registration::unserved(config))
+        .chain(registration::unserved_callbacks(config))
         .chain(s3_log::python_hosted(config, environment))
         .chain(sections(config))
 }
@@ -139,7 +139,7 @@ fn unread(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
 
 /// The key as the variable that set it, when the environment did, so the reason names what to
 /// change.
-fn spelled(config: &Config, key: Box<str>) -> Box<str> {
+fn to_origin_name(config: &Config, key: Box<str>) -> Box<str> {
     config.origins.variable(&key).map_or(key, Box::from)
 }
 
@@ -159,6 +159,7 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         litellm_rate_limit_window_size: _,
         max_base64_length_for_logging: _,
         litellm_tpm_token_reservation_enabled: _,
+        store_prompts_in_spend_logs,
         proxy_batch_write_at: _,
         spend_log_queue_max_bytes: _,
         spend_log_write_batch_max_bytes: _,
@@ -213,12 +214,13 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
             default_max_retries,
             default_allowed_fails,
             default_cooldown_time_seconds,
-        ]
+        ],
+        on: [store_prompts_in_spend_logs]
     )
     .map(|field| field.to_uppercase().into())
 }
 
-/// Python fetches the cost map at import from `LITELLM_MODEL_COST_MAP_URL`, as the native app
+/// Python fetches the cost map at import from `LITELLM_MODEL_COST_MAP_URL`, as the Rust app
 /// does at boot, and reads `litellm_settings.model_cost_map_url` from config.yaml only on a reload.
 fn set_by_its_variable(config: &Config) -> bool {
     config
@@ -229,11 +231,11 @@ fn set_by_its_variable(config: &Config) -> bool {
 
 /// The database settings are read as the proxy reads them, and what the proxy holds in its
 /// database beyond keys is not checked here. `store_model_in_db` and `supported_db_objects` are
-/// honored, since boot layers the stored config in, and [`settings`] checks what it could not
+/// honored, since boot layers the stored config in, and [`find_settings`] checks what it could not
 /// load. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
-/// `middleware::request_allowlist`, and `head::forwarded_for` names the address the native app
+/// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
 /// cannot resolve as Python does.
 fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
@@ -315,7 +317,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             max_response_size_mb,
             proxy_batch_write_at,
             disable_error_logs,
-            store_prompts_in_spend_logs,
             maximum_spend_logs_retention_period,
             maximum_spend_logs_retention_interval,
             plugins,
@@ -339,18 +340,25 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             cancel_on_disconnect,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
-        ]
+        ],
+        by: [store_prompts_in_spend_logs => stores_prompts]
     )
     .chain(other(
         "general_settings.",
         additional_fields.keys(),
         &HONORED_GENERAL_SETTINGS,
     ))
-    .map(|key| spelled(config, key))
+    .map(|key| to_origin_name(config, key))
+}
+
+/// Python stores prompts only for a `general_settings` value of `True` or `"true"` in any case, which
+/// the lax flag reads as on too. Any other value leaves it to `STORE_PROMPTS_IN_SPEND_LOGS`.
+fn stores_prompts(value: &Option<Option<bool>>) -> bool {
+    *value == Some(Some(true))
 }
 
 /// The settings router-core never reads. It reads every other one as Python's router does, and
-/// `model` names the ones it serves through a host step the native host does not answer, for the
+/// `model` names the ones it serves through a host step the Rust host does not answer, for the
 /// groups a request reaches.
 /// `optional_pre_call_checks` is honored when it names only the checks it runs itself.
 fn router(settings: &RouterSettings) -> impl Iterator<Item = Box<str>> + '_ {
@@ -402,9 +410,9 @@ fn router(settings: &RouterSettings) -> impl Iterator<Item = Box<str>> + '_ {
     .chain(other("router_settings.", additional_fields.keys(), &[]))
 }
 
-/// A `request_timeout` the native call reads otherwise than Python. Python fails every call on
-/// text `float()` refuses and keeps zero as a timeout, where the native call keeps neither. And
-/// the native router takes `router_settings.request_timeout` as a timeout of its own, where the
+/// A `request_timeout` the Rust call reads otherwise than Python. Python fails every call on
+/// text `float()` refuses and keeps zero as a timeout, where the Rust call keeps neither. And
+/// the Rust router takes `router_settings.request_timeout` as a timeout of its own, where the
 /// Python router derives that value from this setting instead.
 fn unkept(config: &Config) -> bool {
     config.litellm_settings.request_timeout.is_some()
@@ -413,7 +421,7 @@ fn unkept(config: &Config) -> bool {
 }
 
 /// A per-model limit that borrows a model's idle capacity, which the dynamic rate limiter holds
-/// tokens for before the call. The native app serves no caller that holds one.
+/// tokens for before the call. The Rust app serves no caller that holds one.
 fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
     settings.as_ref().is_some_and(|settings| {
         !settings
@@ -429,7 +437,7 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
-/// unless [`s3_log::python_hosted`] names them. The others the native app does not read only shape
+/// unless [`s3_log::python_hosted`] names them. The others the Rust app does not read only shape
 /// another route or the UI.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
@@ -452,6 +460,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
+        return_response_headers: _,
         blog_posts_url: _,
         autorouter_presets_url: _,
         priority_reservation: _,
@@ -491,7 +500,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         additional_fields.keys(),
         &[s3_log::PARAMS],
     ))
-    .map(|key| spelled(config, key))
+    .map(|key| to_origin_name(config, key))
 }
 
 fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
@@ -556,7 +565,7 @@ mod tests {
     use crate::McpServers;
 
     fn found(config: &Config) -> Vec<String> {
-        unhonored(config, &Environment::default())
+        unhonored_settings(config, &Environment::default())
             .map(String::from)
             .collect()
     }
@@ -568,12 +577,12 @@ mod tests {
     #[rstest]
     #[case::s3_v2_beside_a_forwarding_server(
         "litellm_settings:\n  callbacks: [s3_v2]\n",
-        McpServers::found(true),
+        McpServers::with_forwards_headers(true),
         Some("LiteLLM_MCPServerTable.extra_headers")
     )]
     #[case::s3_v2_beside_servers_forwarding_nothing(
         "litellm_settings:\n  callbacks: [s3_v2]\n",
-        McpServers::found(false),
+        McpServers::with_forwards_headers(false),
         None
     )]
     #[case::s3_v2_over_a_database_the_gateway_cannot_read(
@@ -586,10 +595,10 @@ mod tests {
         McpServers::default(),
         None
     )]
-    #[case::no_s3_v2("model_list: []\n", McpServers::found(true), None)]
+    #[case::no_s3_v2("model_list: []\n", McpServers::with_forwards_headers(true), None)]
     #[case::stored_servers_left_out(
         "litellm_settings:\n  callbacks: [s3_v2]\ngeneral_settings:\n  supported_db_objects: [models]\n",
-        McpServers::found(true),
+        McpServers::with_forwards_headers(true),
         None
     )]
     fn a_stored_mcp_server_forwarding_headers_sends_s3_v2_to_python(
@@ -633,12 +642,12 @@ mod tests {
         "general_settings:\n  disable_error_logs: \"invalid\"\n",
         "general_settings.disable_error_logs"
     )]
-    #[case::store_prompts_in_spend_logs_is_null(
-        "general_settings:\n  store_prompts_in_spend_logs: null\n",
+    #[case::store_prompts_in_spend_logs_is_true_text(
+        "general_settings:\n  store_prompts_in_spend_logs: \"TRUE\"\n",
         "general_settings.store_prompts_in_spend_logs"
     )]
-    #[case::store_prompts_in_spend_logs_is_true_text(
-        "general_settings:\n  store_prompts_in_spend_logs: \"true\"\n",
+    #[case::store_prompts_in_spend_logs_is_one(
+        "general_settings:\n  store_prompts_in_spend_logs: 1\n",
         "general_settings.store_prompts_in_spend_logs"
     )]
     #[case::use_redis_transaction_buffer_is_false(
@@ -738,7 +747,7 @@ mod tests {
         "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  request_timeout: 10\n",
         "litellm_settings.request_timeout"
     )]
-    fn a_setting_the_native_app_does_not_honor_is_named(#[case] yaml: &str, #[case] setting: &str) {
+    fn a_setting_the_rust_app_does_not_honor_is_named(#[case] yaml: &str, #[case] setting: &str) {
         assert_eq!(written(yaml), [setting]);
     }
 
@@ -757,6 +766,12 @@ mod tests {
     #[case::a_request_timeout_beside_the_routers_timeout(
         "litellm_settings:\n  request_timeout: 30\nrouter_settings:\n  timeout: 10\n"
     )]
+    #[case::response_headers_on("litellm_settings:\n  return_response_headers: true\n")]
+    #[case::response_headers_off("litellm_settings:\n  return_response_headers: false\n")]
+    #[case::response_headers_on_as_text("litellm_settings:\n  return_response_headers: \"True\"\n")]
+    #[case::response_headers_off_as_text(
+        "litellm_settings:\n  return_response_headers: \"false\"\n"
+    )]
     #[case::s3_v2_alone("litellm_settings:\n  callbacks: [s3_v2]\n")]
     #[case::s3_v2_beside_the_dynamic_rate_limiter(
         "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3, s3_v2]\n"
@@ -764,7 +779,7 @@ mod tests {
     #[case::s3_v2_with_the_params_its_sink_reads(
         "litellm_settings:\n  callbacks: [s3_v2]\n  s3_callback_params:\n    s3_bucket_name: logs\n    s3_region_name: us-east-1\n    s3_path: team\n    s3_use_key_prefix: true\n    s3_log_prompts_only: true\n    s3_partition_granularity: hour\n"
     )]
-    fn a_messages_setting_the_native_call_reads_as_python_does_is_not_named(#[case] yaml: &str) {
+    fn a_messages_setting_the_rust_call_reads_as_python_does_is_not_named(#[case] yaml: &str) {
         assert_eq!(written(yaml), Vec::<String>::new());
     }
 
@@ -778,6 +793,42 @@ mod tests {
                 messages_only(&Config::from_yaml(yaml).unwrap())
             ),
             (vec![], None)
+        );
+    }
+
+    #[rstest]
+    #[case::false_("false")]
+    #[case::false_text("\"false\"")]
+    #[case::zero("0")]
+    #[case::null("null")]
+    #[case::a_word_that_is_no_flag("\"maybe\"")]
+    fn prompts_kept_out_of_spend_logs_are_honored(#[case] value: &str) {
+        assert_eq!(
+            written(&format!(
+                "general_settings:\n  store_prompts_in_spend_logs: {value}\n"
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[rstest]
+    #[case::on("true", vec!["STORE_PROMPTS_IN_SPEND_LOGS"])]
+    #[case::on_as_any_case(" True ", vec!["STORE_PROMPTS_IN_SPEND_LOGS"])]
+    #[case::off("false", vec![])]
+    fn the_prompt_storage_variable_is_named_when_on(
+        #[case] value: &'static str,
+        #[case] named: Vec<&str>,
+    ) {
+        let lookup =
+            move |name: &str| (name == "STORE_PROMPTS_IN_SPEND_LOGS").then(|| value.to_owned());
+        let config =
+            Config::from_yaml("general_settings:\n  store_prompts_in_spend_logs: false\n").unwrap();
+
+        assert_eq!(
+            unhonored_settings(&config, &Environment::read(&lookup).unwrap())
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            named
         );
     }
 
@@ -825,7 +876,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_setting_the_native_app_honors_is_honored_when_the_environment_set_it() {
+    fn a_setting_the_rust_app_honors_is_honored_when_the_environment_set_it() {
         assert_eq!(
             found(&set_by("LITELLM_DROP_PARAMS", "true")),
             Vec::<String>::new()
@@ -837,7 +888,7 @@ mod tests {
     #[case::a_request_timeout("REQUEST_TIMEOUT", "30", None)]
     #[case::a_request_timeout_float_refuses("REQUEST_TIMEOUT", "soon", None)]
     #[case::no_request_timeout_at_all("REQUEST_TIMEOUT", "0", Some("REQUEST_TIMEOUT"))]
-    fn a_messages_setting_its_variable_set_is_named_by_it_only_where_the_native_call_differs(
+    fn a_messages_setting_its_variable_set_is_named_by_it_only_where_the_rust_call_differs(
         #[case] variable: &'static str,
         #[case] value: &'static str,
         #[case] named: Option<&str>,
@@ -886,7 +937,7 @@ mod tests {
         };
 
         assert_eq!(
-            unhonored(&Config::from_yaml(yaml).unwrap(), &environment)
+            unhonored_settings(&Config::from_yaml(yaml).unwrap(), &environment)
                 .map(String::from)
                 .collect::<Vec<_>>(),
             named

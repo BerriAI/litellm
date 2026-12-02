@@ -1030,7 +1030,7 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][2]["output"] == {"result": "sunny"}
 
     @pytest.mark.asyncio
-    async def test_tool_result_without_call_id_is_left_out_like_its_structured_row(self) -> None:
+    async def test_tool_result_without_call_id_is_scanned_and_masked_like_its_structured_row(self) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
         call_item, output_type = _TOOL_TURNS[0]
         orphan: Final = {"type": output_type, "output": "SECRET orphan"}
@@ -1046,9 +1046,9 @@ class TestToolResultItemsReachTextsGuardrails:
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
 
-        assert guardrail.seen_texts == [["Weather?", "SECRET forecast"]]
-        assert "SECRET orphan" not in guardrail.seen_message_contents[0]
-        assert result["input"][2] == orphan
+        assert guardrail.seen_texts == [["Weather?", "SECRET orphan", "SECRET forecast"]]
+        assert "SECRET orphan" in guardrail.seen_message_contents[0]
+        assert result["input"][2]["output"] == "SECRET orphan [GUARDRAILED]"
         assert result["input"][3]["output"] == "SECRET forecast [GUARDRAILED]"
 
     @pytest.mark.asyncio

@@ -26,7 +26,7 @@ fn hash_token(token: &str) -> String {
 
 const KEY: &str = "sk-limited";
 /// What the database holds for [`KEY`]: a plain row with these limits, and whether it sets the
-/// soft budget cooldown the native app does not serve a key for.
+/// soft budget cooldown the Rust app does not serve a key for.
 struct Holding {
     limits: KeyLimits,
     cooling: bool,
@@ -108,7 +108,7 @@ async fn configured(limits: KeyLimits, general_settings: &str) -> Served {
 }
 
 fn charged_to(limiter: &KeyLimiter, descriptor: &str, value: &str) -> Option<f64> {
-    limiter.counted("tokens", descriptor, value)
+    limiter.local_counter_value("tokens", descriptor, value)
 }
 
 async fn json_body(response: Response) -> Value {
@@ -135,7 +135,7 @@ fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 
 /// A request that goes to Python over its key is counted there, so it must count nothing here.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_key_the_native_app_does_not_serve_counts_nothing_against_its_limits() {
+async fn a_key_the_rust_app_does_not_serve_counts_nothing_against_its_limits() {
     let holding = Holding {
         limits: KeyLimits {
             rpm: Some(1),

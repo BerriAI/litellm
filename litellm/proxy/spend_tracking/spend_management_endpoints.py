@@ -52,6 +52,7 @@ from litellm.proxy.auth.authorization_dependencies import (
     LogTeamLookupDependency,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.client_disconnect import stops_when_client_disconnects
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, drop_committed_spend
@@ -63,6 +64,9 @@ from litellm.proxy.spend_tracking.session_page import (
     read_session_page,
 )
 from litellm.proxy.spend_tracking.spend_capture_rate import (
+    AzureBillingScope,
+    BedrockBillingScope,
+    GcpBillingScope,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     capture_rate_report,
@@ -85,7 +89,11 @@ from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import OrganizationMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
-from litellm.types.proxy.spend_capture_rate import CaptureRateReport, SpendCaptureProvider
+from litellm.types.proxy.spend_capture_rate import (
+    CaptureRateReport,
+    SpendCaptureProvider,
+    SpendCaptureRateCheckSettings,
+)
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1292,17 +1300,28 @@ async def get_spend_capture_rate(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     provider: Annotated[
         SpendCaptureProvider,
-        fastapi.Query(description="Provider whose bill to compare against; needs OPENAI_ADMIN_KEY set on the proxy"),
+        fastapi.Query(
+            description=(
+                "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads "
+                "AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the "
+                "proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google "
+                "credentials, all three scoped by general_settings.spend_capture_rate_check"
+            )
+        ),
     ] = "openai",
     threshold: Annotated[
         float, fastapi.Query(gt=0, le=1, description="Ratio under which the report flags below_threshold")
     ] = 0.9,
+    upper_threshold: Annotated[
+        float, fastapi.Query(gt=1, description="Ratio over which the report flags above_threshold")
+    ] = 1.1,
     project_ids: Annotated[
         list[str] | None,
         fastapi.Query(
             description=(
-                "Scope the OpenAI bill to these project ids; omit to compare against the whole organization. Captured "
-                "spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to"
+                "Scope the OpenAI bill to these project ids; omit to use spend_capture_rate_check.openai_project_ids, "
+                "or the whole organization when that is unset. Captured spend is never scoped, so pass every project "
+                "LiteLLM's OpenAI keys belong to"
             )
         ),
     ] = None,
@@ -1311,7 +1330,7 @@ async def get_spend_capture_rate(
     Compare the spend LiteLLM captured for a provider against that provider's own bill, per UTC day.
 
     Admin only. Reads the provider's billing API with the billing credential set on the proxy
-    (OpenAI: `OPENAI_ADMIN_KEY`) and sums `LiteLLM_DailyUserSpend` for the same days.
+    (OpenAI: `OPENAI_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
 
     Example:
     ```
@@ -1319,7 +1338,7 @@ async def get_spend_capture_rate(
       "http://localhost:4000/spend/capture_rate?provider=openai&start_date=2026-09-17&end_date=2026-09-23"
     ```
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import general_settings_view, prisma_client
 
     if not is_admin_view_safe(user_api_key_dict):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only proxy admins can read the capture rate")
@@ -1334,13 +1353,27 @@ async def get_spend_capture_rate(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Date range too large; maximum is {SPEND_CAPTURE_RATE_MAX_RANGE_DAYS} days",
         )
+    configured: Final = SpendCaptureRateCheckSettings.model_validate(
+        general_settings_view().get("spend_capture_rate_check") or {}
+    )
     result: Final = await capture_rate_report(
         prisma_client,
         provider=provider,
         start_date=start_date,
         end_date=end_date,
         threshold=threshold,
-        openai_project_ids=tuple(project_ids or ()),
+        upper_threshold=upper_threshold,
+        openai_project_ids=tuple(project_ids) if project_ids else configured.openai_project_ids,
+        bedrock_scope=BedrockBillingScope(
+            configured.bedrock_cost_explorer_services, configured.bedrock_linked_account_ids
+        ),
+        azure_scope=AzureBillingScope(configured.azure_cost_management_scopes, configured.azure_cost_service_names),
+        gcp_scope=GcpBillingScope(
+            configured.gcp_billing_export_table,
+            configured.gcp_billing_service_names,
+            configured.gcp_billing_project_ids,
+        ),
+        use_stored_bill=True,
     )
     match result:
         case ProviderBillingCredentialMissing(env_var=env_var):
@@ -2537,6 +2570,7 @@ def _build_spend_log_search_condition(
         200: {"model": list[LiteLLM_SpendLogs]},
     },
 )
+@stops_when_client_disconnects
 async def ui_view_spend_logs(
     request: Request,
     log_team_lookup: LogTeamLookupDependency,

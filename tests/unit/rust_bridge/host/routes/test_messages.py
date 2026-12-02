@@ -44,8 +44,8 @@ from litellm.llms.custom_httpx.http_handler import (
     exclude_rsa_key_exchange_and_chacha20,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
 )
-from litellm.rust_bridge import _native
-from litellm.rust_bridge._native import StsFailure
+from litellm.rust_bridge import _rust
+from litellm.rust_bridge._rust import StsFailure
 from litellm.rust_bridge.host import callbacks_legacy_python
 from litellm.rust_bridge.host.routes import messages as messages_host
 from litellm.rust_bridge.host.routes.messages import response
@@ -527,7 +527,7 @@ def test_body_params_keep_a_call_param_and_an_unknown_key_out_of_the_body() -> N
 
 
 def test_the_rust_route_reads_the_params_the_python_handler_keeps() -> None:
-    assert frozenset(_native.messages_optional_params()) == anthropic_messages_optional_param_keys()
+    assert frozenset(_rust.messages_optional_params()) == anthropic_messages_optional_param_keys()
 
 
 def _marked(phase: str | None = None, *args: object) -> ValueError:
@@ -2845,9 +2845,11 @@ def _tls_endpoint(certificate: tuple[str, str]) -> int:
     return _serve(handle)
 
 
-def _closed_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        return _port(listener)
+@contextlib.contextmanager
+def _refusing_port() -> Iterator[int]:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", 0))
+        yield _port(holder)
 
 
 def _port(listener: socket.socket) -> int:
@@ -2879,9 +2881,8 @@ def _azure_identity_reason(monkeypatch: pytest.MonkeyPatch, environment: Mapping
 
 
 def test_an_unreachable_proxy_is_worded_as_requests_words_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    port: Final = _closed_port()
-
-    reason: Final = _azure_identity_reason(monkeypatch, {"HTTPS_PROXY": f"http://127.0.0.1:{port}"})
+    with _refusing_port() as port:
+        reason: Final = _azure_identity_reason(monkeypatch, {"HTTPS_PROXY": f"http://127.0.0.1:{port}"})
 
     assert reason == messages_host.requests_proxy_unreachable("127.0.0.1", port, errno.ECONNREFUSED)
 

@@ -5759,6 +5759,12 @@
           "label": "Enable Chat page (page will refresh)",
           "description": "If enabled, shows the Chat page in the UI sidebar, letting users chat with an LLM and connect their own MCP server credentials via OAuth."
         },
+        "enableMoyai": {
+          "ariaLabel": "Enable Moyai",
+          "label": "[BETA] Enable Moyai",
+          "description": "Enables the Moyai page and its connection link in Admin Settings.",
+          "managedByConfig": "Managed by general_settings.enable_moyai_ui in the config file. Change it there."
+        },
         "disableAgents": {
           "label": "Disable agents for internal users"
         },
@@ -5783,6 +5789,7 @@
       "moyai": {
         "connectedTo": "Connected to {{url}}",
         "notConnected": "Not connected",
+        "disabled": "Disabled",
         "disconnect": "Disconnect",
         "connectLink": "Connect from the Moyai page"
       }
@@ -12017,12 +12024,19 @@
       "characters": "Characters: <length/>",
       "metadataLabel": "Metadata (optional)",
       "metadataTooltip": "JSON object forwarded to the guardrail as request_data['metadata']. Custom guardrails can read per-request configuration from it.",
+      "imageLabel": "Image (optional)",
+      "imageTooltip": "One PNG or JPEG image, up to {{maxMb}} MB. A guardrail that cannot scan images answers with an error.",
+      "attachImage": "Attach image",
+      "removeImage": "Remove image",
       "errors": {
         "metadataNotObject": "Metadata must be a JSON object",
-        "invalidJson": "Invalid JSON"
+        "invalidJson": "Invalid JSON",
+        "imageUnsupportedType": "Image must be a PNG or JPEG",
+        "imageTooLarge": "Image must be {{maxMb}} MB or smaller",
+        "imageUnreadable": "Could not read the image"
       },
       "toast": {
-        "emptyText": "Please enter text to test",
+        "emptyText": "Please enter text or attach an image to test",
         "metadataError": "Metadata: {{error}}",
         "copied": "Input copied to clipboard",
         "copyFailed": "Failed to copy input"
@@ -12063,6 +12077,7 @@
       "outputLabel": "Output Text",
       "charactersLabel": "Characters:",
       "errorTitle": "<name/> - Error",
+      "passedWithoutText": "Passed. The guardrail returned no text.",
       "toast": {
         "copied": "Result copied to clipboard",
         "copyFailed": "Failed to copy result"
@@ -15860,7 +15875,8 @@
         "userActivity": "User Activity",
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
-        "errors": "Errors"
+        "errors": "Errors",
+        "providerCostReconciliation": "Provider Cost Reconciliation (Beta)"
       },
       "promptCaching": {
         "lowBadge": "{{count}} low",
@@ -15985,6 +16001,10 @@
       "view": "View user record"
     },
     "clientPanel": {
+      "allAITools": "All AI tools",
+      "toolMemberFilter": "Showing {{tool}} usage for {{member}} in {{team}}",
+      "toolTeamFilter": "Showing {{tool}} usage in {{team}}",
+      "clearFilters": "Clear filters",
       "tokenBreakdown": {
         "unavailable": "Unavailable",
         "cacheReads": "Cache reads",
@@ -16185,6 +16205,8 @@
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
         "opencode": "Open-source terminal coding agent",
+        "antigravity": "Google's agentic development platform",
+        "geminiCli": "Google's terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
         "hermes": "Open-source agent",
@@ -16889,6 +16911,63 @@
       "loadingHint": "Fetching your data"
     }
   },
+  "spendCaptureRate": {
+    "filters": {
+      "end": "Last UTC day",
+      "start": "First UTC day",
+      "threshold": "Alert under (ratio)",
+      "upper": "Alert over (ratio)",
+      "window": "Range",
+      "customWindow": "Custom",
+      "lastDays_one": "Last {{count}} day",
+      "lastDays_other": "Last {{count}} days",
+      "settle": "Settle days"
+    },
+    "page": {
+      "adminOnly": "Provider cost reconciliation is available to proxy admins only",
+      "description": "Every provider's bill against what LiteLLM tracked, by UTC day",
+      "invalidFilters": "Pick a start day on or before the end day, a lower bound between 0 and 1, and an upper bound above 1",
+      "loading": "Reading the provider bills...",
+      "pendingNote_one": "Provider bills take about {{count}} day to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
+      "pendingNote_other": "Provider bills take about {{count}} days to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
+      "pendingTitle_one": "{{first}} is not included yet.",
+      "pendingTitle_other": "{{first}} to {{last}} are not included yet."
+    },
+    "status": {
+      "above": "Over bill",
+      "below": "Under bill",
+      "healthy": "Within range",
+      "noBill": "Nothing billed"
+    },
+    "summary": {
+      "billed": "Billed",
+      "captureRate": "Capture rate",
+      "captured": "LiteLLM tracked",
+      "difference": "Difference",
+      "gapOver": "LiteLLM tracked more than was billed",
+      "gapUnder": "Billed more than LiteLLM tracked",
+      "gapNone": "Billed matches LiteLLM tracked",
+      "notConnected": "not connected",
+      "through": "Through {{day}}"
+    },
+    "chart": {
+      "title": "Billed vs LiteLLM tracked",
+      "description": "Bars: what LiteLLM tracked per day, by provider. Line: what was billed. Below: the difference. Faded days are not final",
+      "billed": "Billed",
+      "tracked": "LiteLLM tracked · {{provider}}",
+      "differenceNote": "Above zero: the provider billed more than LiteLLM tracked. Below zero: LiteLLM tracked more",
+      "difference": "Billed minus LiteLLM tracked"
+    },
+    "table": {
+      "title": "By provider",
+      "description": "Provider totals cover finalized days only, like the cards above. Expand a provider to see it per day",
+      "provider": "Provider",
+      "status": "Status",
+      "notFinal": "not final",
+      "pending": "pending",
+      "toggleDays": "Show daily rows for {{provider}}"
+    }
+  },
   "telemetry": {
     "destinationText": {
       "every": "every {{seconds}} s",
@@ -17524,6 +17603,68 @@
         "description": "Narrow down keys for {{team}}",
         "userIdPlaceholder": "Filter by user ID…",
         "keyIdPlaceholder": "Enter Key ID…"
+      },
+      "bulkActions": {
+        "limit": "Select at most {{limit}} keys at a time.",
+        "noResult": "The server returned no result for this key.",
+        "menu": {
+          "budget": "Set budget",
+          "rateLimits": "Set rate limits",
+          "expiry": "Change expiry",
+          "block": "Block",
+          "unblock": "Unblock",
+          "delete": "Delete"
+        },
+        "titles": {
+          "budget_one": "Set budget on {{count}} key",
+          "budget_other": "Set budget on {{count}} keys",
+          "rateLimits_one": "Set rate limits on {{count}} key",
+          "rateLimits_other": "Set rate limits on {{count}} keys",
+          "expiry_one": "Change expiry on {{count}} key",
+          "expiry_other": "Change expiry on {{count}} keys",
+          "block_one": "Block {{count}} key",
+          "block_other": "Block {{count}} keys",
+          "unblock_one": "Unblock {{count}} key",
+          "unblock_other": "Unblock {{count}} keys",
+          "delete_one": "Delete {{count}} key",
+          "delete_other": "Delete {{count}} keys"
+        },
+        "descriptions": {
+          "budget": "Each key gets this budget as its own limit. Existing spend and reset periods stay unchanged.",
+          "rateLimits": "Each key gets these limits. A limit left empty stays unchanged.",
+          "expiry": "Each key expires this long from now, replacing its current expiry.",
+          "block": "Blocked keys stop authenticating requests until they are unblocked.",
+          "unblock": "Unblocked keys can authenticate requests again."
+        },
+        "fields": {
+          "budget": "Budget per key (USD)",
+          "tpm": "Tokens per minute (TPM)",
+          "rpm": "Requests per minute (RPM)",
+          "rateLimitsHint": "Fill in one or both limits.",
+          "duration": "Expires in",
+          "durationHint": "A number and a unit, for example 14d, 12h or 2w."
+        },
+        "invalid": {
+          "budget": "Enter a finite amount of 0 or more.",
+          "rateLimits": "Enter whole numbers of 0 or more.",
+          "expiry": "Enter a duration such as 30s, 15m, 12h, 14d, 2w or 1mo."
+        },
+        "partialFailure_one": "{{count}} key could not be changed. Review the reason below and try again.",
+        "partialFailure_other": "{{count}} keys could not be changed. Review the reasons below and try again.",
+        "success": {
+          "budget_one": "Budget set on {{count}} key",
+          "budget_other": "Budget set on {{count}} keys",
+          "rateLimits_one": "Rate limits set on {{count}} key",
+          "rateLimits_other": "Rate limits set on {{count}} keys",
+          "expiry_one": "Expiry changed on {{count}} key",
+          "expiry_other": "Expiry changed on {{count}} keys",
+          "block_one": "{{count}} key blocked",
+          "block_other": "{{count}} keys blocked",
+          "unblock_one": "{{count}} key unblocked",
+          "unblock_other": "{{count}} keys unblocked",
+          "delete_one": "{{count}} key deleted",
+          "delete_other": "{{count}} keys deleted"
+        }
       }
     },
     "adminSettingsForm": {
@@ -17597,6 +17738,48 @@
         "allowAccess": "Allow Access"
       },
       "empty": "No permissions available"
+    },
+    "aiToolBudgets": {
+      "title": "Per AI tool limits",
+      "column": "AI tools",
+      "viewDetails": "View AI tool spend and limits",
+      "setLimits": "Set limits",
+      "addLimit": "Add limit",
+      "emptyDescription": "Limit spend per AI tool, like {{tool1}}, {{tool2}} or {{tool3}}.",
+      "description": "Set a spend limit and optional reset period for each tool.",
+      "teamDescription": "Set shared tool limits and default limits for team members.",
+      "resetPeriod": "Reset period",
+      "lifetime": "Never",
+      "period1d": "Daily",
+      "period7d": "Weekly",
+      "period30d": "Monthly",
+      "resetsAt": "Resets {{date}}",
+      "teamDefault": "Team default",
+      "override": "Member override",
+      "memberDefaultLimit": "Default per member (USD)",
+      "memberDefaultSummary": "{{limit}} default per member",
+      "balance": "{{spend}} of {{limit}}",
+      "withoutLimit": "{{spend}} spent · No limit",
+      "atLimit": "At limit",
+      "nearLimit": "Near limit",
+      "limit": "Limit (USD)",
+      "limitFor": "{{tool}} limit (USD)",
+      "unlimited": "No limit",
+      "set": "Set limit",
+      "setFor": "Set {{tool}} limit",
+      "edit": "Edit limit",
+      "editFor": "Edit {{tool}} limit",
+      "cancel": "Cancel",
+      "save": "Save",
+      "saveFor": "Save {{tool}} limit",
+      "saved": "AI tool budget saved",
+      "saveError": "Could not save the AI tool budget. Please try again.",
+      "moreTools": "Tools with no spend or limit",
+      "allToolsUsage": "View usage for all AI tools",
+      "viewUsage": "View usage",
+      "clientUsage": "View usage for {{tool}}",
+      "loadError": "Could not load AI tool budgets.",
+      "loading": "Loading AI tool budgets…"
     },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",
@@ -17700,6 +17883,69 @@
         "title": "Model Scope",
         "tooltip": "Models you can access within this team.",
         "allTeamModels": "All Team Models"
+      }
+    },
+    "bulkGenerateKeys": {
+      "open": "Create keys for members",
+      "title": "Create a key for every member",
+      "description": "Each member of this team who has no active key in it gets one key of their own. Members who already have a key are skipped, so this is safe to run again.",
+      "cancel": "Cancel",
+      "create": "Create keys",
+      "creating": "Creating keys...",
+      "fields": {
+        "alias": {
+          "label": "Key alias pattern",
+          "description": "Optional. {user_id} is replaced with each member's user ID, and {team_id} with this team's ID.",
+          "needsUserId": "The pattern must contain {user_id} so every key gets a different alias"
+        },
+        "duration": {
+          "label": "Expires after",
+          "description": "Optional, for example 30d or 12h. Leave empty to use the proxy's default expiry, or no expiry if none is set."
+        },
+        "maxBudget": {
+          "label": "Max budget (USD)",
+          "invalid": "Enter a number of 0 or more"
+        },
+        "tpmLimit": {
+          "label": "TPM limit"
+        },
+        "rpmLimit": {
+          "label": "RPM limit"
+        },
+        "wholeNumber": "Enter a whole number of 0 or more",
+        "sendEmail": {
+          "label": "Email each member their key",
+          "noEmailTitle_one": "{{count}} member has no email address on this team",
+          "noEmailTitle_other": "{{count}} members have no email address on this team",
+          "noEmailDescription": "A key created for them here cannot be emailed. Cancel and add their email on the Internal Users page first, or continue and give them the key yourself."
+        }
+      },
+      "results": {
+        "summary": "{{created}} created, {{skipped}} skipped because they already have a key, {{failed}} failed",
+        "saveNow": {
+          "title": "Save these keys now",
+          "description": "This is the only time the keys are shown. Download them or copy each one before you close this window."
+        },
+        "columns": {
+          "member": "Member",
+          "key": "Key",
+          "email": "Email"
+        },
+        "emailStatus": {
+          "sent": "Sent",
+          "notSent": "Not sent",
+          "notRequested": "Not requested"
+        },
+        "copyKey": "Copy key for {{member}}",
+        "keyCopied": "Key copied to clipboard",
+        "notEmailedTitle_one": "{{count}} key was not emailed",
+        "notEmailedTitle_other": "{{count}} keys were not emailed",
+        "notEmailedDescription": "Give these members their key yourself. The reason is shown next to each key.",
+        "failedTitle": "No key was created for these members",
+        "remaining_one": "{{count}} more member still has no key. Run this again to create it.",
+        "remaining_other": "{{count}} more members still have no key. Run this again to create them.",
+        "downloadCsv": "Download CSV",
+        "done": "Done"
       }
     },
     "resetMemberBudgets": {

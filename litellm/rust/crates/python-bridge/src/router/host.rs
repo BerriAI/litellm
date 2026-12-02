@@ -634,28 +634,28 @@ async fn cache_step(call: CacheCall) -> CacheOutcome {
     outcome
 }
 
-async fn stored(call: CacheCall) -> Result<(), litellm_cache::Error> {
+async fn store_in_cache(call: CacheCall) -> Result<(), litellm_cache::Error> {
     let CacheOutcome::Stored = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(())
 }
 
-async fn counted(call: CacheCall) -> Result<f64, litellm_cache::Error> {
+async fn increment_in_cache(call: CacheCall) -> Result<f64, litellm_cache::Error> {
     let CacheOutcome::Number(next) = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(next)
 }
 
-async fn value(call: CacheCall) -> Result<Option<Value>, litellm_cache::Error> {
+async fn read_value(call: CacheCall) -> Result<Option<Value>, litellm_cache::Error> {
     let CacheOutcome::Value(value) = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(value)
 }
 
-async fn values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cache::Error> {
+async fn read_values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cache::Error> {
     let CacheOutcome::Values(values) = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
@@ -663,11 +663,11 @@ async fn values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cache::Er
 }
 
 impl RouterCache for PythonRouterCache {
-    async fn cooldowns(
+    async fn get_cooldowns(
         &self,
         ids: &[String],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
-        let stored = values(CacheCall::Cooldowns { ids: ids.to_vec() }).await?;
+        let stored = read_values(CacheCall::Cooldowns { ids: ids.to_vec() }).await?;
         // A cooldown that does not read as one is no cooldown.
         Ok(stored
             .into_iter()
@@ -681,7 +681,7 @@ impl RouterCache for PythonRouterCache {
         cooldown: &CooldownValue,
         ttl: Duration,
     ) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::PutCooldown {
+        store_in_cache(CacheCall::PutCooldown {
             id: id.to_owned(),
             cooldown: cooldown.clone(),
             ttl: ttl.as_secs_f64(),
@@ -695,7 +695,7 @@ impl RouterCache for PythonRouterCache {
         suffix: Option<&str>,
         ttl: Duration,
     ) -> Result<f64, litellm_cache::Error> {
-        counted(CacheCall::IncrementAllowedFails {
+        increment_in_cache(CacheCall::IncrementAllowedFails {
             id: id.to_owned(),
             suffix: suffix.map(str::to_owned),
             ttl: ttl.as_secs_f64(),
@@ -709,7 +709,7 @@ impl RouterCache for PythonRouterCache {
         tokens: f64,
         requests: f64,
     ) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::AddUsage {
+        store_in_cache(CacheCall::AddUsage {
             window: window.clone(),
             tokens,
             requests,
@@ -718,14 +718,14 @@ impl RouterCache for PythonRouterCache {
     }
 
     async fn add_request(&self, window: &UsageWindow) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::AddRequest {
+        store_in_cache(CacheCall::AddRequest {
             window: window.clone(),
         })
         .await
     }
 
-    async fn usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
-        let read = values(CacheCall::Usage {
+    async fn get_usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
+        let read = read_values(CacheCall::Usage {
             window: window.clone(),
         })
         .await?;
@@ -737,14 +737,14 @@ impl RouterCache for PythonRouterCache {
     }
 
     async fn health_states(&self) -> Result<HashMap<String, HealthState>, litellm_cache::Error> {
-        let states = value(CacheCall::HealthStates).await?;
+        let states = read_value(CacheCall::HealthStates).await?;
         Ok(states
             .and_then(|states| serde_json::from_value(states).ok())
             .unwrap_or_default())
     }
 
-    async fn outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
-        let read = values(CacheCall::Outcomes { id: id.to_owned() }).await?;
+    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+        let read = read_values(CacheCall::Outcomes { id: id.to_owned() }).await?;
         let count = |index: usize| {
             read.get(index)
                 .cloned()
@@ -759,11 +759,11 @@ impl RouterCache for PythonRouterCache {
     }
 
     async fn count_success(&self, id: &str) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::CountSuccess { id: id.to_owned() }).await
+        store_in_cache(CacheCall::CountSuccess { id: id.to_owned() }).await
     }
 
     async fn count_failure(&self, id: &str) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::CountFailure { id: id.to_owned() }).await
+        store_in_cache(CacheCall::CountFailure { id: id.to_owned() }).await
     }
 
     /// Python's `ModelRateLimitingCheck` counts the model rate limits on this host.
@@ -964,7 +964,7 @@ impl RouterHost for PythonRouterHost {
         Ok(routed)
     }
 
-    async fn routing_plugin_models(
+    async fn run_routing_plugins(
         &self,
         ctx: &RoutingContext<'_>,
         run: bool,
@@ -985,7 +985,10 @@ impl RouterHost for PythonRouterHost {
         Ok(models)
     }
 
-    async fn provider_request(&self, ctx: &RoutingContext<'_>) -> Result<Option<String>, Error> {
+    async fn infer_provider_request(
+        &self,
+        ctx: &RoutingContext<'_>,
+    ) -> Result<Option<String>, Error> {
         let (scope, group) = ctx.scope.wire();
         let call = HostCall::Select {
             stage: Stage::ProviderRequest,
@@ -1002,7 +1005,7 @@ impl RouterHost for PythonRouterHost {
         Ok(models.into_iter().flatten().next())
     }
 
-    async fn pre_call_facts(
+    async fn find_pre_call_facts(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: &[Arc<Deployment>],
@@ -1023,7 +1026,7 @@ impl RouterHost for PythonRouterHost {
         Ok(facts)
     }
 
-    async fn callback_filters(
+    async fn filter_deployments_by_callbacks(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
@@ -1129,7 +1132,7 @@ impl RouterHost for PythonRouterHost {
 }
 
 impl RegistryHost for PythonRouterHost {
-    async fn secrets(&self, index: usize, refs: &[SecretRef]) -> Result<Vec<Value>, Error> {
+    async fn resolve_secrets(&self, index: usize, refs: &[SecretRef]) -> Result<Vec<Value>, Error> {
         let HostCallResponse::Secrets(values) = call_host(HostCall::Secrets {
             index,
             refs: refs.to_vec(),
@@ -1150,7 +1153,7 @@ impl RegistryHost for PythonRouterHost {
         Ok(built)
     }
 
-    async fn provider(&self, build: &DeploymentBuildCall<'_>) -> Result<Provided, Error> {
+    async fn resolve_provider(&self, build: &DeploymentBuildCall<'_>) -> Result<Provided, Error> {
         let HostCallResponse::Provided(provided) =
             call_host(build_host_call(StepKind::Provider, build, None)).await
         else {
@@ -1159,7 +1162,7 @@ impl RegistryHost for PythonRouterHost {
         Ok(provided)
     }
 
-    async fn added(
+    async fn add_deployment(
         &self,
         build: &DeploymentBuildCall<'_>,
         provider: Option<&str>,
@@ -1172,7 +1175,7 @@ impl RegistryHost for PythonRouterHost {
         Ok(built)
     }
 
-    async fn model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
+    async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
         let lookup = serde_json::to_value(lookup).unwrap_or(Value::Null);
         let HostCallResponse::ModelInfo(response) = call_host(HostCall::ModelInfo { lookup }).await
         else {
@@ -1341,7 +1344,7 @@ mod tests {
                 Ok::<_, litellm_cache::Error>(match cache_call {
                     CacheCall::Cooldowns { ids } => CacheOutcome::Values(
                         cache
-                            .cooldowns(ids)
+                            .get_cooldowns(ids)
                             .await?
                             .iter()
                             .map(|cooldown| cooldown.as_ref().map(|cooldown| json!(cooldown)))
@@ -1369,7 +1372,7 @@ mod tests {
                         CacheOutcome::Stored
                     }
                     CacheCall::Usage { window } => {
-                        let counts = cache.usage(window).await?;
+                        let counts = cache.get_usage(window).await?;
                         CacheOutcome::Values(
                             [counts.tokens, counts.requests]
                                 .map(|count| count.map(Value::from))
@@ -1378,7 +1381,7 @@ mod tests {
                     }
                     CacheCall::HealthStates => CacheOutcome::Value(None),
                     CacheCall::Outcomes { id } => {
-                        let outcomes = cache.outcomes(id).await?;
+                        let outcomes = cache.get_outcomes(id).await?;
                         CacheOutcome::Values(
                             [outcomes.successes, outcomes.fails]
                                 .map(|count| Some(Value::from(count)))

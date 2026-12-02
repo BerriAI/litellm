@@ -152,7 +152,7 @@ from litellm.litellm_core_utils.tool_fields import (
     tools_without_hosted_mcp,
 )
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
-from litellm.rust_bridge._native import NativeModelCostMap, NativeRegistered
+from litellm.rust_bridge._rust import ModelCostMap, RustRegistered
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
 
@@ -3295,9 +3295,9 @@ def _select_tokenizer_helper(model: str) -> SelectTokenizerResponse:
         if result is not None and not isinstance(result, _HuggingFaceTokenizerLoadFailure):
             return result
     except Exception as e:
-        from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted, ProcessReservedForForking
+        from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted, ProcessReservedForForking
 
-        if isinstance(e, (ForkedAfterNativeRuntimeStarted, ProcessReservedForForking)):
+        if isinstance(e, (ForkedAfterRustRuntimeStarted, ProcessReservedForForking)):
             raise
         _warn_huggingface_tokenizer_fallback(model, str(e))
 
@@ -3524,9 +3524,9 @@ def _load_huggingface_tokenizer_remembering_outcome(
     try:
         tokenizer: Final = _load_huggingface_tokenizer(kind)
     except Exception as error:
-        from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted, ProcessReservedForForking
+        from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted, ProcessReservedForForking
 
-        if isinstance(error, (ForkedAfterNativeRuntimeStarted, ProcessReservedForForking)):
+        if isinstance(error, (ForkedAfterRustRuntimeStarted, ProcessReservedForForking)):
             raise
         outcome: Final = remember_failure(key, str(error))
         if isinstance(outcome, _HuggingFaceTokenizerLoadFailure):
@@ -4699,15 +4699,15 @@ def _register_on_current_map(
     for _ in range(_REGISTRATION_ATTEMPTS - 1):
         live = litellm.model_cost
         written = model_cost_inputs.register(live, entries, persist, custom_llm_provider)
-        if isinstance(written, NativeRegistered) and litellm.model_cost is live:
+        if isinstance(written, RustRegistered) and litellm.model_cost is live:
             return written.unmatched
     last: Final = model_cost_inputs.register(None, entries, persist, custom_llm_provider)
-    return last.unmatched if isinstance(last, NativeRegistered) else {}
+    return last.unmatched if isinstance(last, RustRegistered) else {}
 
 
 @dataclass(frozen=True, slots=True)
 class _RegisteredCatalog(Mapping[str, Mapping[str, object]]):
-    inputs: NativeModelCostMap
+    inputs: ModelCostMap
 
     def __getitem__(self, key: str) -> Mapping[str, object]:
         row: Final = self.inputs.registered_row(key)
@@ -4826,7 +4826,7 @@ def reapply_runtime_model_cost_registrations() -> None:
     for extra_replay in _LiveDeploymentReplay.extra:
         extra_replay()
     reapplied: Final = model_cost_inputs.reapply(litellm.model_cost)
-    if isinstance(reapplied, NativeRegistered):
+    if isinstance(reapplied, RustRegistered):
         _warn_unpriced_cache(reapplied.unmatched, None)
 
 
@@ -12320,6 +12320,21 @@ class ProviderConfigManager:
         return None
 
     @staticmethod
+    def _get_vertex_ai_text_to_speech_config(model: str) -> BaseTextToSpeechConfig | None:
+        if "gemini" in model:
+            # Gemini TTS uses the speech_to_completion bridge, and Google Cloud TTS param
+            # mapping would drop response_format before the bridge sees it (LIT-6501)
+            return None
+        from litellm.llms.vertex_ai.text_to_speech.transformation import (
+            VertexAILyriaTextToSpeechConfig,
+            VertexAITextToSpeechConfig,
+        )
+
+        if VertexAILyriaTextToSpeechConfig.is_lyria_model(model):
+            return VertexAILyriaTextToSpeechConfig()
+        return VertexAITextToSpeechConfig()
+
+    @staticmethod
     def get_provider_text_to_speech_config(
         model: str,
         provider: LlmProviders,
@@ -12346,6 +12361,10 @@ class ProviderConfigManager:
             )
 
             return ElevenLabsTextToSpeechConfig()
+        elif litellm.LlmProviders.GNANI == provider:
+            from litellm.llms.gnani.text_to_speech.transformation import GnaniTextToSpeechConfig
+
+            return GnaniTextToSpeechConfig()
         elif litellm.LlmProviders.GRADIUM == provider:
             from litellm.llms.gradium.text_to_speech.transformation import (
                 GradiumTextToSpeechConfig,
@@ -12359,18 +12378,7 @@ class ProviderConfigManager:
 
             return RunwayMLTextToSpeechConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
-            if "gemini" in model:
-                # Gemini TTS uses the speech_to_completion bridge, and Google Cloud TTS param
-                # mapping would drop response_format before the bridge sees it (LIT-6501)
-                return None
-            from litellm.llms.vertex_ai.text_to_speech.transformation import (
-                VertexAILyriaTextToSpeechConfig,
-                VertexAITextToSpeechConfig,
-            )
-
-            if VertexAILyriaTextToSpeechConfig.is_lyria_model(model):
-                return VertexAILyriaTextToSpeechConfig()
-            return VertexAITextToSpeechConfig()
+            return ProviderConfigManager._get_vertex_ai_text_to_speech_config(model)
         elif litellm.LlmProviders.MINIMAX == provider:
             from litellm.llms.minimax.text_to_speech.transformation import (
                 MinimaxTextToSpeechConfig,

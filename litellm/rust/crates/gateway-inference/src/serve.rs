@@ -18,10 +18,10 @@ use litellm_router_core::{Op, parse_model_name};
 use serde_json::{Map, Value};
 
 use crate::{
-    Ended, Error, Gateway, RequestId,
+    CallType, Ended, Error, Gateway, RequestId,
     error::ErrorFormat,
     headers::Routing,
-    hooks::{self, CallType, HeldStream, ServedBy},
+    hooks::{self, HeldStream, ServedBy},
     model_restamp::ReportedModel,
     record::{self, CallFailure, ErrorResponse},
     request,
@@ -85,8 +85,8 @@ pub(crate) trait Endpoint: RouteAttempt {
     }
 
     /// Whether a call of this route with `body` runs under a deployment's stream timeout.
-    fn streamed(body: &Map<String, Value>) -> bool {
-        routing::streamed(body)
+    fn is_streaming(body: &Map<String, Value>) -> bool {
+        routing::is_stream_requested(body)
     }
 
     /// The process `request_timeout` a call of this route to deployment `deployment_id` reads
@@ -115,7 +115,7 @@ where
     let (gateway, identity) = (&*call.gateway, &call.identity);
     let serve = |hooks: Arc<H::Hooks>, body: Map<String, Value>| async move {
         let model = request::model(&body)?.to_owned();
-        let streamed = E::streamed(&body);
+        let streamed = E::is_streaming(&body);
         record::write(|entries| entries.stream_timeout = streamed);
         let _charged_if_dropped = ChargedIfDropped::<H, E> {
             gateway,
@@ -125,7 +125,7 @@ where
         };
         let endpoint = build(body)?;
         let routed = routing::call(gateway, identity, E::OP, E::PATH, &model, &endpoint).await?;
-        let routing = Routing::served(&routed);
+        let routing = Routing::from_routed(&routed);
         let reported = ReportedModel::of(&model, &routed);
         let (mut output, recorded) = routed.output.response;
         let deployment = routing::served_deployment(
@@ -138,9 +138,9 @@ where
             deployment: recorded.deployment.clone(),
             model_group: routed.model_group,
         };
-        let stream = E::held(&mut output).is_some();
+        let stream = E::stream_chunks(&mut output).is_some();
         record::write(|entries| {
-            entries.routed(routing, Some(deployment), recorded);
+            entries.record_routing(routing, Some(deployment), recorded);
             if stream {
                 entries.stream_response = true;
             }
@@ -158,7 +158,7 @@ where
             .get(USER_AGENT)
             .map(|agent| decode_latin1(agent.as_bytes()));
     });
-    let raised = |ended: &mut Ended| raised::<H, E>(gateway, ended);
+    let raised = |ended: &mut Ended| record_call_failure::<H, E>(gateway, ended);
     hooks::around(gateway, identity, body, serve, raised)
         .await
         .unwrap_or_else(|ended| ended.response(E::ERRORS, call.request_id.as_deref()))
@@ -166,12 +166,15 @@ where
 
 /// How the call of route `E` that `ended` failed, as the exception Python raises for it. How it
 /// is responded to goes into the call's record here, since only the response reads that.
-fn raised<H: Host, E: Endpoint>(gateway: &Gateway<H>, ended: &mut Ended) -> CallFailure {
+fn record_call_failure<H: Host, E: Endpoint>(
+    gateway: &Gateway<H>,
+    ended: &mut Ended,
+) -> CallFailure {
     let routing = ended.routing.take();
     let raised_on = ended.raised_on.as_deref();
     let error = error_response::<H, E>(gateway, raised_on, &ended.error);
     let provider = failed_provider(gateway, raised_on);
-    let failure = CallFailure::raised(&ended.error, provider.as_deref(), error.timeout);
+    let failure = CallFailure::from_error(&ended.error, provider.as_deref(), error.timeout);
     record::write(|entries| entries.respond_with_error(routing, error));
     failure
 }
@@ -250,7 +253,7 @@ fn failed_provider<H: Host>(gateway: &Gateway<H>, raised_on: Option<&str>) -> Op
     let cost_map = gateway.cost_map();
     let is_provider = |name: &str| {
         name.parse::<LlmProviders>().is_ok()
-            || cost_map.catalog().served().any(|(_, fields)| {
+            || cost_map.catalog().served_entries().any(|(_, fields)| {
                 fields.get("litellm_provider").and_then(Value::as_str) == Some(name)
             })
     };

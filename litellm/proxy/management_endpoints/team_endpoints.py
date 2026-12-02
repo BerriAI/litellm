@@ -246,6 +246,7 @@ from litellm.proxy.management_helpers.utils import (
     budget_windows_json,
     management_endpoint_wrapper,
 )
+from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudget, AIToolBudgetDuration, AIToolBudgetStore
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.spend_tracking.spend_log_api_key_scope import spend_log_api_keys_for_teams
 from litellm.proxy.utils import (
@@ -4655,6 +4656,93 @@ def _validate_team_member_reset_spend_value(
         )
 
     return reset_to_float
+
+
+class AIToolBudgetUpdate(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    tool_id: str
+    max_budget: float | None = Field(ge=0, allow_inf_nan=False)
+    default_member_max_budget: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    budget_duration: AIToolBudgetDuration | None = None
+
+
+async def _ai_tool_budget_store(team_id: str, user_id: str | None, auth: UserAPIKeyAuth) -> AIToolBudgetStore:
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    team: Final = await get_team_object(
+        team_id=team_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        check_db_only=True,
+    )
+    if not await get_team_access().allows(auth, team, TEAM_OR_ORG_ADMIN):
+        team_access_denied()
+    if user_id is not None and (
+        await _team_membership_db(prisma_client).find_unique(
+            where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
+        )
+        is None
+    ):
+        raise HTTPException(status_code=404, detail="User is not a member of this team.")
+    return AIToolBudgetStore(prisma_client)
+
+
+async def _set_ai_tool_budget(
+    store: AIToolBudgetStore, team_id: str, user_id: str | None, data: AIToolBudgetUpdate
+) -> tuple[AIToolBudget, ...]:
+    try:
+        await store.set_limit(
+            team_id,
+            user_id,
+            data.tool_id,
+            data.max_budget,
+            data.default_member_max_budget,
+            "default_member_max_budget" in data.model_fields_set,
+            data.budget_duration,
+            "budget_duration" in data.model_fields_set,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return await store.list(team_id, user_id)
+
+
+@router.get("/team/{team_id}/ai_tool_budgets", tags=["team management"])
+async def list_team_ai_tool_budgets(
+    team_id: str, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AIToolBudget, ...]:
+    """List a team's shared AI tool limits and tracked spend."""
+    store: Final = await _ai_tool_budget_store(team_id, None, auth)
+    return await store.list(team_id, None)
+
+
+@router.put("/team/{team_id}/ai_tool_budgets", tags=["team management"])
+async def update_team_ai_tool_budget(
+    team_id: str, data: AIToolBudgetUpdate, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AIToolBudget, ...]:
+    """Set a team's shared limit for one AI tool, or remove it with null."""
+    store: Final = await _ai_tool_budget_store(team_id, None, auth)
+    return await _set_ai_tool_budget(store, team_id, None, data)
+
+
+@router.get("/team/{team_id}/member/{user_id}/ai_tool_budgets", tags=["team management"])
+async def list_team_member_ai_tool_budgets(
+    team_id: str, user_id: str, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AIToolBudget, ...]:
+    """List a team member's AI tool limits and tracked spend."""
+    store: Final = await _ai_tool_budget_store(team_id, user_id, auth)
+    return await store.list(team_id, user_id)
+
+
+@router.put("/team/{team_id}/member/{user_id}/ai_tool_budgets", tags=["team management"])
+async def update_team_member_ai_tool_budget(
+    team_id: str, user_id: str, data: AIToolBudgetUpdate, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AIToolBudget, ...]:
+    """Set a member's limit for one AI tool, or remove that limit with null."""
+    store: Final = await _ai_tool_budget_store(team_id, user_id, auth)
+    return await _set_ai_tool_budget(store, team_id, user_id, data)
 
 
 @router.post(

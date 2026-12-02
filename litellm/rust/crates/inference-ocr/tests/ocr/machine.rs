@@ -11,7 +11,7 @@ use litellm_host::{
     machine::{HostFailure, Machine, MachineStep},
     protocol::{HostRequest, InterceptRequest},
 };
-use litellm_host_native::services::HostCallHandler;
+use litellm_host_rust::services::HostCallHandler;
 use litellm_inference_ocr::{
     route::{OcrCall, OcrMachine, OcrOp},
     types::OcrDocumentInput,

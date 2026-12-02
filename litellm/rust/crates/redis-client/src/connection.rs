@@ -316,7 +316,7 @@ impl SentinelConnection {
         Ok(Self(Arc::new(state)))
     }
 
-    fn cached(&self) -> Option<(u64, MultiplexedConnection)> {
+    fn current_connection(&self) -> Option<(u64, MultiplexedConnection)> {
         self.0
             .current
             .lock()
@@ -324,12 +324,12 @@ impl SentinelConnection {
             .clone()
     }
 
-    async fn connection(&self) -> RedisResult<(u64, MultiplexedConnection)> {
-        if let Some(current) = self.cached() {
+    async fn get_connection(&self) -> RedisResult<(u64, MultiplexedConnection)> {
+        if let Some(current) = self.current_connection() {
             return Ok(current);
         }
         let _discovering = self.0.discovery.lock().await;
-        if let Some(current) = self.cached() {
+        if let Some(current) = self.current_connection() {
             return Ok(current);
         }
         let connection = self
@@ -347,7 +347,7 @@ impl SentinelConnection {
         Ok((generation, connection))
     }
 
-    pub(crate) async fn master(&self) -> RedisResult<redis::Client> {
+    pub(crate) async fn discover_master(&self) -> RedisResult<redis::Client> {
         self.discover().await
     }
 
@@ -363,7 +363,7 @@ impl SentinelConnection {
     /// per discovery since a provider's credentials change after `new`.
     async fn query_sentinels(&self) -> RedisResult<redis::Client> {
         let data_auth =
-            config::authenticated(RedisConnectionInfo::default(), &self.0.credentials).await?;
+            config::with_credentials(RedisConnectionInfo::default(), &self.0.credentials).await?;
         self.0.sentinel_client(&data_auth)?.async_get_client().await
     }
 
@@ -491,7 +491,7 @@ fn replied_read_only(values: &[Value]) -> bool {
 impl ConnectionLike for SentinelConnection {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
         Box::pin(async move {
-            let (generation, mut connection) = self.connection().await?;
+            let (generation, mut connection) = self.get_connection().await?;
             let reply = connection.req_packed_command(cmd).await;
             let rediscover = match &reply {
                 Ok(value) => replied_read_only(std::slice::from_ref(value)),
@@ -511,7 +511,7 @@ impl ConnectionLike for SentinelConnection {
         count: usize,
     ) -> RedisFuture<'a, Vec<Value>> {
         Box::pin(async move {
-            let (generation, mut connection) = self.connection().await?;
+            let (generation, mut connection) = self.get_connection().await?;
             let replies = connection
                 .req_packed_commands(pipeline, offset, count)
                 .await;
@@ -562,7 +562,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let (old_generation, _) = client.connection().await.unwrap();
+        let (old_generation, _) = client.get_connection().await.unwrap();
         let original: i64 = redis::cmd("CLIENT")
             .arg("ID")
             .query_async(&mut client)

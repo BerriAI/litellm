@@ -139,7 +139,7 @@ async fn the_tokens_a_call_used_are_added_to_its_groups_saturation() {
 
     call(&app, "sk-prod", "claude").await;
 
-    let tokens = || limiter.counted("tokens", "model_saturation_check", "claude");
+    let tokens = || limiter.local_counter_value("tokens", "model_saturation_check", "claude");
     for _ in 0..200 {
         if tokens() == Some(27.0) {
             break;
@@ -149,7 +149,7 @@ async fn the_tokens_a_call_used_are_added_to_its_groups_saturation() {
     assert_eq!(
         (
             tokens(),
-            limiter.counted("requests", "model_saturation_check", "claude")
+            limiter.local_counter_value("requests", "model_saturation_check", "claude")
         ),
         (Some(27.0), Some(1.0))
     );
@@ -165,7 +165,7 @@ async fn a_model_group_that_sets_no_limit_is_answered_uncounted() {
         (
             response.status(),
             response.headers()["x-litellm-priority"].to_str().unwrap(),
-            limiter.counted("requests", "model_saturation_check", "gpt")
+            limiter.local_counter_value("requests", "model_saturation_check", "gpt")
         ),
         (StatusCode::OK, "prod", None)
     );
@@ -182,7 +182,7 @@ async fn a_caller_over_its_own_limit_is_refused_before_its_model_group_counts_th
     assert_eq!(
         (
             seen,
-            limiter.counted("requests", "model_saturation_check", "claude")
+            limiter.local_counter_value("requests", "model_saturation_check", "claude")
         ),
         (
             vec![StatusCode::OK, StatusCode::TOO_MANY_REQUESTS],

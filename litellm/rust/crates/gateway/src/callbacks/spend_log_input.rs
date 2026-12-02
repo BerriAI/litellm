@@ -24,11 +24,12 @@ const CACHE_OFF: &str = "Cache OFF";
 /// The fields it leaves out are read at their defaults, each held by what the gateway serves:
 /// - `settings`: `Settings::default()`. Every key behind it (`disable_spend_logs`,
 ///   `disable_spend_updates`, `disable_error_logs`, `disable_responses_id_security`,
-///   `store_prompts_in_spend_logs`, `turn_off_message_logging`, the row's redaction and length
-///   settings, a proxy `max_budget`, `apply_search_free_tier`, `spend_logs_metadata_fields`) is
-///   not honored by the Rust gateway, and `admit/checks/config.rs` sends any config that sets one
-///   to Python. So no prompt is stored, the row is written, and nothing is charged to a proxy
-///   budget. `BACKGROUND_INTERACTION_COST_POLLING_ENABLED` is a variable `Environment` does not
+///   `turn_off_message_logging`, the row's redaction and length settings, a proxy `max_budget`,
+///   `apply_search_free_tier`, `spend_logs_metadata_fields`) is not honored by the Rust gateway,
+///   and `admit/checks/config.rs` sends any config that sets one to Python. The exception is
+///   `store_prompts_in_spend_logs`, which admit lets through unless it or the
+///   `STORE_PROMPTS_IN_SPEND_LOGS` variable turns prompt storage on, since its default is off. So
+///   no prompt is stored, the row is written, and nothing is charged to a proxy budget. `BACKGROUND_INTERACTION_COST_POLLING_ENABLED` is a variable `Environment` does not
 ///   read, so admit cannot see it, but it only reaches background Responses jobs, which this
 ///   route never serves.
 /// - `end_user_max_budget` and `window_resets`: none. `host/auth` and `admit` send to Python any
@@ -232,7 +233,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             litellm_call_id: served.call_id,
         },
         kwargs: Kwargs {
-            model: deployment.served().model,
+            model: deployment.served_model().model,
             custom_llm_provider: served.provider,
             litellm_call_id: served.call_id,
             litellm_trace_id: served.trace_id,

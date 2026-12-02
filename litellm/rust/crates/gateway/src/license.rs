@@ -27,7 +27,7 @@ pub(crate) async fn build_license(
 /// `LITELLM_LICENSE` is read through `resources.environment`, where the config's `environment_variables`
 /// replaces the process environment's.
 async fn verify(verifier: &Verifier, config: &Config, resources: &Resources) -> Entitlements {
-    entitlements(
+    verify_entitlements(
         verifier,
         resources.environment.get(LICENSE).as_deref(),
         config
@@ -47,20 +47,20 @@ async fn verify(verifier: &Verifier, config: &Config, resources: &Resources) -> 
 
 /// `general_settings.litellm_license` wins unless only the environment's license is enterprise, as in
 /// `proxy_server.py::_use_config_license`
-async fn entitlements(
+async fn verify_entitlements(
     verifier: &Verifier,
     env_license: Option<&str>,
     config_license: Option<&str>,
     client: impl Fn() -> Result<Client, litellm_http::Error>,
 ) -> Entitlements {
     let from_env = match env_license {
-        Some(license) => verifier.entitlements(license, &client).await,
+        Some(license) => verifier.verify(license, &client).await,
         None => Entitlements::Community,
     };
     let Some(config_license) = config_license else {
         return from_env;
     };
-    let from_config = verifier.entitlements(config_license, &client).await;
+    let from_config = verifier.verify(config_license, &client).await;
     if from_env.is_enterprise() && !from_config.is_enterprise() {
         from_env
     } else {
@@ -122,7 +122,7 @@ mod tests {
         let server = license_server().await;
         let verifier = Verifier::new(PublicKey::litellm(), server.uri(), Duration::from_secs(5));
 
-        let entitlements = entitlements(&verifier, env_license, config_license, || {
+        let entitlements = verify_entitlements(&verifier, env_license, config_license, || {
             Ok(Client::for_test())
         })
         .await;

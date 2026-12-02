@@ -1,7 +1,7 @@
 //! The model a request names: its group, every group that group can fall back to, and each of
 //! their deployments. The router says which groups those are and which host steps a call served by
 //! each one makes (`Router::reach`), so nothing here reads a fallback list or an alias. The router
-//! picks the deployment after the request is admitted, so one deployment the native app does not
+//! picks the deployment after the request is admitted, so one deployment the Rust app does not
 //! serve as Python does sends its whole group to Python, and so does a fallback to such a group.
 
 use axum::http::Uri;
@@ -72,17 +72,17 @@ pub(in crate::admit) fn model(
             let group = &reached.group;
             match (reached.served, hop) {
                 (false, _) => Some(format!("router_settings fallback to {group}").into()),
-                (true, 0) => unserved(admit, reached),
-                (true, _) => unserved(admit, reached)
+                (true, 0) => unserved_in_group(admit, reached),
+                (true, _) => unserved_in_group(admit, reached)
                     .map(|over| format!("router_settings fallback to {group}: {over}").into()),
             }
         })
         .map(|over| Reason::new(Refused::Model, over))
 }
 
-/// What a router setting the native host does not serve for the group `reached`, or the first of
-/// its deployments the native app does not serve as Python does, is over.
-fn unserved(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
+/// What a router setting the Rust host does not serve for the group `reached`, or the first of
+/// its deployments the Rust app does not serve as Python does, is over.
+fn unserved_in_group(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
     let group = reached.group.as_str();
     super::router::group(&admit.config.router_settings, group)
         .or_else(|| admit.host.unhandled_step(reached))
@@ -151,7 +151,7 @@ fn unserved(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
 
 /// The name `catalog` holds `model` of `provider` under as another model's alias, as it holds
 /// `claude-haiku-latest`. Python sends the model the alias stands for
-/// (`resolve_model_latest_alias`), and the native app sends the name as written.
+/// (`resolve_model_latest_alias`), and the Rust app sends the name as written.
 fn alias(catalog: &Catalog, provider: &str, model: &str) -> Option<Box<str>> {
     let name = model
         .strip_prefix(provider)
@@ -167,7 +167,7 @@ fn of_provider(provider: &str) -> Box<str> {
     format!("model_list.litellm_params.model of provider {provider}").into()
 }
 
-/// An `api_base` the native client and the proxy's both send to as written. The proxy sends any
+/// An `api_base` the Rust client and the proxy's both send to as written. The proxy sends any
 /// other one through its own client.
 fn is_sendable(api_base: &str) -> bool {
     api_base.parse::<Uri>().is_ok_and(|uri| {
@@ -186,14 +186,14 @@ fn is_not_positive(timeout: &Option<Spelled<f64>>) -> bool {
 }
 
 /// A `request_timeout` other than a number of seconds above zero, which Python reads with
-/// `TypeAdapter(float)` and the native call does not read.
+/// `TypeAdapter(float)` and the Rust call does not read.
 fn is_no_seconds(request_timeout: Option<&Value>) -> bool {
     request_timeout.is_some_and(|written| {
         !written.is_null() && !written.as_f64().is_some_and(|seconds| seconds > 0.0)
     })
 }
 
-/// The providers whose native route signs or logs in from the deployment's own `aws_*` or
+/// The providers whose Rust route signs or logs in from the deployment's own `aws_*` or
 /// `vertex_*` params and the environment, with no host, so they need no `api_key`.
 const CLOUD_CREDENTIAL_PROVIDERS: [LlmProviders; 3] = [
     LlmProviders::Bedrock,
@@ -351,7 +351,7 @@ mod tests {
             .collect()
     }
 
-    /// Four groups of one deployment each, where only `backup` sets something the native app
+    /// Four groups of one deployment each, where only `backup` sets something the Rust app
     /// does not honor.
     fn backup_tagged(router_settings: &str) -> Admit {
         let models: String = GROUPS
@@ -457,7 +457,7 @@ mod tests {
         "other",
         "router_settings fallback to last: router_settings.routing_groups"
     )]
-    fn a_host_step_the_native_host_does_not_answer_names_each_group_that_reaches_it(
+    fn a_host_step_the_rust_host_does_not_answer_names_each_group_that_reaches_it(
         #[case] router_settings: &str,
         #[case] model_name: &str,
         #[case] over: &str,
@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_fallback_written_as_a_dict_leaves_every_other_group_native() {
+    fn a_fallback_written_as_a_dict_leaves_every_other_group_rust() {
         let admit = backup_tagged("  fallbacks:\n    - claude: [{model: other, temperature: 0}]\n");
 
         assert_eq!(
@@ -545,7 +545,7 @@ mod tests {
         "model_list.model_info.base_model"
     )]
     #[case::an_unknown_model_key("    guardrails: [pii]\n", "model_list.guardrails")]
-    fn a_deployment_the_native_app_does_not_honor_names_its_group(
+    fn a_deployment_the_rust_app_does_not_honor_names_its_group(
         #[case] written: &str,
         #[case] over: &str,
     ) {
@@ -602,7 +602,7 @@ mod tests {
         Some("model_list.litellm_params.model of provider sagemaker")
     )]
     #[case::on_the_list(Ok(LlmProviders::AzureAi), None)]
-    fn a_provider_the_native_route_was_not_compared_on_names_its_group(
+    fn a_provider_the_rust_route_was_not_compared_on_names_its_group(
         #[case] provider: Result<LlmProviders, String>,
         #[case] over: Option<&str>,
     ) {

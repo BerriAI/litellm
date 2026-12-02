@@ -103,7 +103,7 @@ pub(crate) fn rate_limited(
 
 /// The proxy's allowlists, as a route layer the caller's authentication sits inside, so they run
 /// only on the routes Python authenticates and before the credential is read.
-pub(crate) fn allowlisted(router: Router, settings: request_allowlist::Settings) -> Router {
+pub(crate) fn add_allowlist_layer(router: Router, settings: request_allowlist::Settings) -> Router {
     router.route_layer(from_fn_with_state(
         Arc::new(settings.allowlists),
         request_allowlist::refuse_unlisted,

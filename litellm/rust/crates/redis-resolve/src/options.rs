@@ -77,18 +77,18 @@ pub(super) struct TlsInput {
 }
 
 /// The settings the kwargs set that the Rust client drops, once none of them asks for a check it cannot perform.
-fn ignored(kwargs: &Kwargs) -> Result<Vec<Ignored>, Error> {
+fn ignored_settings(kwargs: &Kwargs) -> Result<Vec<Ignored>, Error> {
     refuse_unenforceable(kwargs.iter())?;
     Ok(kwargs
         .iter()
-        .filter_map(|(key, entry)| keys::ignored(&entry.source, key, &entry.value))
+        .filter_map(|(key, entry)| keys::ignored_kwarg(&entry.source, key, &entry.value))
         .collect())
 }
 
 impl Options {
     /// The typed settings and the ones the Rust client drops.
     pub(super) fn read(kwargs: &Kwargs) -> Result<(Self, Vec<Ignored>), Error> {
-        let ignored = ignored(kwargs)?;
+        let ignored = ignored_settings(kwargs)?;
         let options = Self::from_lookup(|kwarg| kwargs.get(kwarg.name()).cloned());
         Ok((options, ignored))
     }
@@ -227,18 +227,18 @@ pub(super) fn flag(entry: Option<&Entry>) -> Result<bool, Error> {
 }
 
 pub(super) fn integer<T: TryFrom<BigInt>>(entry: Option<&Entry>) -> Result<Option<T>, Error> {
-    coerced(entry, Expected::Integer, number::int, |number| {
+    coerce_number(entry, Expected::Integer, number::int, |number| {
         T::try_from(number).ok()
     })
 }
 
 pub(super) fn seconds(entry: Option<&Entry>) -> Result<Option<Duration>, Error> {
-    coerced(entry, Expected::Seconds, number::float, |seconds| {
+    coerce_number(entry, Expected::Seconds, number::float, |seconds| {
         Duration::try_from_secs_f64(seconds).ok()
     })
 }
 
-fn coerced<N, T>(
+fn coerce_number<N, T>(
     entry: Option<&Entry>,
     expected: Expected,
     parse: impl Fn(&str) -> Option<N>,
