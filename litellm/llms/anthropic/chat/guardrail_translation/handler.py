@@ -37,7 +37,6 @@ from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH, 
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
     claude_code_billing_header_text,
-    system_without_claude_code_billing_header,
 )
 from litellm.llms.anthropic.pass_through.adapters.transformation import (
     LiteLLMAnthropicMessagesAdapter,
@@ -448,15 +447,25 @@ def _tools_after_guardrail(
     ]
 
 
-def _write_back_system_block(system: object, block_idx: int, response: str) -> None:
-    scanned_blocks: Final = system_without_claude_code_billing_header(system, only_claude_code_fields=True)
-    if not isinstance(scanned_blocks, list):
-        return
-    text_blocks: Final = tuple(
-        block for block in scanned_blocks if isinstance(block, dict) and block.get("type") == "text"
+def _scanned_system_text_block_indexes(system: object) -> tuple[int, ...]:
+    blocks: Final = as_object_list(system)
+    if blocks is None:
+        return ()
+    first_scanned: Final = 0 if claude_code_billing_header_text(system, only_claude_code_fields=True) is None else 1
+    return tuple(
+        idx
+        for idx, block in enumerate(blocks)
+        if idx >= first_scanned and (mapping := as_str_mapping(block)) is not None and mapping.get("type") == "text"
     )
-    if block_idx < len(text_blocks):
-        text_blocks[block_idx]["text"] = response
+
+
+def _write_back_system_block(system: object, scanned_indexes: tuple[int, ...], block_idx: int, response: str) -> None:
+    blocks: Final = as_object_list(system)
+    if blocks is None or block_idx >= len(scanned_indexes):
+        return
+    block: Final = blocks[scanned_indexes[block_idx]]
+    if isinstance(block, dict):
+        block["text"] = response
 
 
 def _claude_code_billing_header_only(system: object) -> str | Sequence[object] | None:
@@ -1461,13 +1470,14 @@ class AnthropicMessagesHandler(BaseTranslation):
         """
         raw_messages: Final = data.get("messages")
         messages: Final[Sequence[_WritableMessage]] = raw_messages if isinstance(raw_messages, list) else ()
+        system_block_indexes: Final = _scanned_system_text_block_indexes(data.get("system"))
         for item, guardrail_response in zip(scanned, responses):
             match item.target:
                 case SystemStringTarget():
                     if isinstance(system := data.get("system"), str):
                         data["system"] = _system_string_after_guardrail(system, guardrail_response)
                 case SystemBlockTextTarget(block_idx=block_idx):
-                    _write_back_system_block(data.get("system"), block_idx, guardrail_response)
+                    _write_back_system_block(data.get("system"), system_block_indexes, block_idx, guardrail_response)
                 case (
                     MessageContentTarget()
                     | ContentBlockTextTarget()

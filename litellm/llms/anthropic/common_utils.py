@@ -125,7 +125,8 @@ _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
-_CLAUDE_CODE_BILLING_KEYS: Final = _CLAUDE_CODE_BILLING_REQUIRED_KEYS | {"cch", "cc_is_subagent"}
+_CLAUDE_CODE_BILLING_KEY_RE: Final = re.compile(r"cch|cc_[a-z_]+")
+_CLAUDE_CODE_BILLING_VALUE_RE: Final = re.compile(r"[A-Za-z0-9._-]+")
 OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
 OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -309,6 +310,13 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
     return parsed_fields
 
 
+def _is_claude_code_billing_field(key: str, value: str) -> bool:
+    return (
+        _CLAUDE_CODE_BILLING_KEY_RE.fullmatch(key) is not None
+        and _CLAUDE_CODE_BILLING_VALUE_RE.fullmatch(value) is not None
+    )
+
+
 def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool = False) -> bool:
     if not isinstance(text, str):
         return False
@@ -317,7 +325,7 @@ def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool
         return False
     keys: Final = frozenset(key for key, _ in fields)
     return _CLAUDE_CODE_BILLING_REQUIRED_KEYS <= keys and (
-        not only_claude_code_fields or keys <= _CLAUDE_CODE_BILLING_KEYS
+        not only_claude_code_fields or all(_is_claude_code_billing_field(key, value) for key, value in fields)
     )
 
 
