@@ -178,3 +178,18 @@ fn legacy_search_tool_and_agent_route_parity() {
 fn legacy_agent_identity_route_parity() {
     assert_parity("g15-agent-identity.toml", 3);
 }
+
+#[test]
+fn legacy_callback_route_parity() {
+    assert_parity("g39-callbacks.toml", 10);
+}
+
+#[test]
+fn legacy_external_connector_route_parity() {
+    assert_parity("g40-connectors.toml", 2);
+}
+
+#[test]
+fn legacy_alerting_and_email_route_parity() {
+    assert_parity("g41-alerting.toml", 4);
+}

@@ -9,6 +9,7 @@ mod mcp_wiring;
 mod metrics_port;
 mod p10_maintenance;
 mod p10_wiring;
+mod probe_and_unserved_routes;
 mod p2_wiring;
 pub(crate) mod p3_wiring;
 mod p4_wiring;
