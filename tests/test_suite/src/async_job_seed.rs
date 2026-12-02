@@ -198,17 +198,24 @@ async fn tenants(
     Ok(out)
 }
 
-fn admission(tenant: &Tenant, group: ModelGroupId, price: PriceVersion) -> AdmissionBatch {
+/// A one-operation batch of a new request, reserving one cent with no budget scope.
+pub fn admission_batch(
+    org: Ulid,
+    team: Ulid,
+    key: Ulid,
+    group: ModelGroupId,
+    price: PriceVersion,
+) -> AdmissionBatch {
     let request = RequestId::from_ulid(Ulid::new());
     AdmissionBatch {
         effects: Vec::new(),
         request_id: request,
         anchor: PeriodAnchor::Transaction,
         attribution: Attribution {
-            org: OrgId::new(tenant.org),
-            team: TeamId::new(tenant.team),
+            org: OrgId::new(org),
+            team: TeamId::new(team),
             project: None,
-            key: Some(ApiKeyId::new(tenant.key)),
+            key: Some(ApiKeyId::new(key)),
             user: None,
             membership: None,
             end_user: None,
@@ -261,7 +268,13 @@ async fn seed_one(
         .ok_or_else(|| SupportError::Fixture("no tenant to seed a job for".to_owned()))?;
     let admitted = shared
         .repo
-        .admit(admission(tenant, shared.group, shared.price))
+        .admit(admission_batch(
+            tenant.org,
+            tenant.team,
+            tenant.key,
+            shared.group,
+            shared.price,
+        ))
         .await
         .map_err(|error| fixture("admission", error))?;
     let op = admitted

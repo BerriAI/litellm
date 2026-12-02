@@ -1,12 +1,32 @@
 //! The privileged step sequence of the cutover runbook, run against a real `litellm-server`
 //! process: every step that changes the system as an administrator leaves an `audit_log` row.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use litellm_app::UlidGen;
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{CatalogVersionId, InstanceId, ModelGroupId};
+use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
+use litellm_infra_postgres::ids::{from_uuid, to_uuid};
+use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_ports::billing::BillingRepo;
+use litellm_test_suite::async_job_seed::admission_batch;
+use litellm_test_suite::pg::test_pool_sizes;
+use litellm_test_suite::tenant::TenantFixture;
+use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use serial_test::serial;
 use sqlx::PgPool;
 
+use ulid::Ulid;
+
+use crate::infra_postgres::billing::activate_embedded_catalog;
 use crate::server::p6_wiring::{ADMIN_EMAIL, MASTER, http, with_master_key};
 use crate::server::{Fixture, STARTUP};
+
+/// Lease of the operation that is made uncertain; the test waits twice this long before `expire`.
+const LEASE: Duration = Duration::from_millis(300);
 
 async fn audit_rows(pool: &PgPool, action: &str) -> i64 {
     sqlx::query_scalar!(
@@ -39,11 +59,12 @@ async fn master_call(
 async fn audited(
     pool: &PgPool,
     action: &str,
+    expected_status: u16,
     call: impl std::future::Future<Output = (u16, Value)>,
 ) -> Value {
     let before = audit_rows(pool, action).await;
     let (status, body) = call.await;
-    assert_eq!(status, 201, "{action}: {body}");
+    assert_eq!(status, expected_status, "{action}: {body}");
     assert_eq!(
         audit_rows(pool, action).await,
         before + 1,
@@ -52,9 +73,10 @@ async fn audited(
     body
 }
 
-/// Organization, team and key creation of the runbook, each through the master key a
-/// break-glass operator holds. The `resolve` step of the runbook needs an uncertain operation and
-/// is not part of this test: no helper creates one in a database a running server owns.
+/// Organization, team and key creation and the `resolve` of an uncertain operation, the
+/// privileged steps of the runbook, each through the master key a break-glass operator holds.
+/// The uncertain operation is made through the billing repository before the server starts: a
+/// dispatched operation whose lease runs out is taken over by `expire`, the recovery path.
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn rehearsal_privileged_steps_leave_audit_rows() {
@@ -80,6 +102,7 @@ async fn rehearsal_privileged_steps_leave_audit_rows() {
     let org = audited(
         &pool,
         "organization.create",
+        201,
         master_call(
             &server,
             "POST",
@@ -92,6 +115,7 @@ async fn rehearsal_privileged_steps_leave_audit_rows() {
     let team = audited(
         &pool,
         "team.create",
+        201,
         master_call(
             &server,
             "POST",
@@ -104,6 +128,7 @@ async fn rehearsal_privileged_steps_leave_audit_rows() {
     let key = audited(
         &pool,
         "key.create",
+        201,
         master_call(
             &server,
             "POST",
@@ -119,5 +144,98 @@ async fn rehearsal_privileged_steps_leave_audit_rows() {
     )
     .await;
     assert!(key["secret"].as_str().is_some_and(|s| s.starts_with("sk-")));
+
+    let listed = master_call(
+        &server,
+        "GET",
+        "/admin/v1/billing-operations?state=uncertain",
+        &[],
+        &json!({}),
+    )
+    .await;
+    assert_eq!(listed.0, 200, "{}", listed.1);
+    assert!(
+        listed.1.to_string().contains(&uncertain),
+        "the uncertain operation is listed: {}",
+        listed.1
+    );
+    let resolved = audited(
+        &pool,
+        "billing.resolve",
+        200,
+        master_call(
+            &server,
+            "POST",
+            &format!("/admin/v1/billing-operations/{uncertain}/resolve"),
+            &[("Idempotency-Key", "rehearsal-resolve-1")],
+            &json!({"not_executed": true, "evidence": {"ticket": "RUNBOOK-REHEARSAL"}}),
+        ),
+    )
+    .await;
+    assert!(
+        matches!(resolved["state"].as_str(), Some("settled" | "cancelled")),
+        "the resolution ends the operation: {resolved}"
+    );
     pool.close().await;
+}
+
+/// A dispatched operation of a new request whose lease ran out, taken over by recovery's own
+/// `expire`, so that it is `uncertain` in the server's database before the server starts.
+async fn uncertain_operation(fx: &Fixture) -> String {
+    let catalog = activate_embedded_catalog(&fx.db).await;
+    let price = PriceVersion {
+        catalog: CatalogVersionId::new(from_uuid(catalog)),
+        overrides: OverridesRevision(0),
+    };
+    let pool = fx.db.pool().await.unwrap();
+    let tenant = TenantFixture::insert_org_team_key(&pool).await.unwrap();
+    let pools = PgPools::connect(&PoolsConfig {
+        url: SecretValue::new(fx.db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(30),
+        analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-drill-uncertain".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+    let repo = PgBillingRepo::new(
+        &pools,
+        BillingConfig {
+            lease_ttl: LEASE,
+            accrual_lookback_days: 7,
+        },
+        Arc::new(UlidGen),
+    );
+    let batch = admission_batch(
+        tenant.org,
+        tenant.team,
+        tenant.key,
+        ModelGroupId::new(Ulid::new()),
+        price,
+    );
+    let op = repo.admit(batch).await.unwrap().ops[0].id;
+    repo.dispatch(&[op], InstanceId::new(Ulid::new()))
+        .await
+        .unwrap();
+    tokio::time::sleep(LEASE * 2).await;
+    repo.expire(op, 1, InstanceId::new(Ulid::new()))
+        .await
+        .unwrap();
+    let state = sqlx::query_scalar!(
+        "SELECT state FROM billing_operations WHERE id = $1",
+        to_uuid(op.ulid())
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state, "uncertain",
+        "the lease expiry makes the operation uncertain"
+    );
+    pools.close().await.unwrap();
+    pool.close().await;
+    op.to_string()
 }
