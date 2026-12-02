@@ -42,6 +42,7 @@ use super::bounded;
 
 mod admit;
 mod async_jobs;
+mod backlog_check;
 mod concurrency;
 mod effects;
 mod metrics;

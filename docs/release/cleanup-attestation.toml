@@ -1,1 +1,15 @@
-environment = []
+# The post-cutover cleanup attestation (design section 13, "cleanup"). It is filled in after the
+# cutover. `release-gate --profile cutover` fails while it has no entry, while an environment
+# named in `expected` has no entry, and while any entry reports Python LiteLLM left over.
+#
+# expected = ["staging", "production"]
+#
+# [[environment]]
+# name = "production"
+# checked_by = "<person>"
+# checked_at = "<YYYY-MM-DD>"
+# python_instances = 0
+# python_images = 0
+# python_deploy_configs = 0
+# python_ops_scripts = 0
+expected = []

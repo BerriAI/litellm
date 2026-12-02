@@ -9,9 +9,9 @@ use ::xtask::parity::results::{Run, SkipRow, TestOutcome};
 use ::xtask::parity::rows::{Row, RowId, RowStatus};
 use ::xtask::release::{
     CARGO_STATIC, Context, OPPORTUNISTIC_REASON, Report, SKIPPED_FILE, Stage, StageResult,
-    TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_skipped, check_test_args, child_command,
-    interpreter_violation, path_has_python, plan, preconditions, remove_stale_skipped,
-    sdk_lock_versions, write_report,
+    TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_cleanup_attestation, check_skipped,
+    check_test_args, child_command, cutover, interpreter_violation, path_has_python, plan,
+    preconditions, remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -299,6 +299,7 @@ fn sample_report() -> Report {
         n_min: Some(10),
         replay_samples: Some(20),
         open_rows: vec!["A1:y".to_owned()],
+        cutover: None,
     }
 }
 
@@ -328,6 +329,7 @@ fn report_carries_every_field_the_design_names() {
         "n_min",
         "replay_samples",
         "open_rows",
+        "cutover",
     ] {
         assert!(json.get(key).is_some(), "{key}");
     }
@@ -368,4 +370,298 @@ fn rc_report_round_trips_into_the_ratchet_rc_report() {
     let loaded = load_rc_report(&dir.join("report.json")).unwrap();
     assert_eq!(loaded.source_tip, "aaaa");
     assert_eq!(loaded.head_at_report, "bbbb");
+}
+
+mod cutover_state {
+    use super::*;
+
+    fn stage(stage: Stage, ok: bool) -> StageResult {
+        StageResult {
+            stage,
+            ok,
+            detail: String::new(),
+        }
+    }
+
+    fn all_stages_ok() -> Vec<StageResult> {
+        plan(Profile::Cutover)
+            .into_iter()
+            .map(|s| stage(s, true))
+            .collect()
+    }
+
+    const ATTESTED: &str = "expected = [\"production\"]\n\n[[environment]]\nname = \"production\"\nchecked_by = \"lead\"\nchecked_at = \"2026-12-20\"\npython_instances = 0\npython_images = 0\npython_deploy_configs = 0\npython_ops_scripts = 0\n";
+
+    #[test]
+    fn cutover_profile_fails_while_any_row_is_open() {
+        let green = cutover(&all_stages_ok(), &[], true, true);
+        assert!(green.all_green(), "{:?}", green.failing());
+        let open = cutover(&all_stages_ok(), &["A1:x".to_owned()], true, true);
+        assert!(!open.no_open_rows);
+        assert_eq!(open.failing(), ["no_open_rows"]);
+        let mut stages = all_stages_ok();
+        for s in &mut stages {
+            if s.stage == Stage::Parity {
+                s.ok = false;
+            }
+        }
+        let parity_failed = cutover(&stages, &[], true, true);
+        assert!(!parity_failed.no_open_rows && !parity_failed.artifacts_valid);
+    }
+
+    #[test]
+    fn every_condition_is_read_from_its_own_stage_and_a_missing_stage_is_not_ok() {
+        for (failing_stage, condition) in [
+            (Stage::StrictRun, "gates_green"),
+            (Stage::Coverage, "gates_green"),
+            (Stage::ReplayGate, "replay_fresh"),
+            (Stage::BenchVerdicts, "bench_conforming"),
+            (Stage::DrillRecords, "drills_recorded"),
+            (Stage::LiveDebts, "live_debts_cleared"),
+            (Stage::ImageScan, "python_free_path"),
+            (Stage::Preconditions, "python_free_path"),
+        ] {
+            let mut stages = all_stages_ok();
+            stages.retain(|s| s.stage != failing_stage);
+            let state = cutover(&stages, &[], true, true);
+            assert_eq!(state.failing(), [condition], "{failing_stage:?}");
+        }
+        assert_eq!(cutover(&[], &[], true, true).failing().len(), 8);
+        assert_eq!(
+            cutover(&all_stages_ok(), &[], false, true).failing(),
+            ["version_ga"]
+        );
+        assert_eq!(
+            cutover(&all_stages_ok(), &[], true, false).failing(),
+            ["cleanup_attested"]
+        );
+    }
+
+    #[test]
+    fn cutover_profile_fails_without_a_cleanup_attestation() {
+        assert!(check_cleanup_attestation(ATTESTED).is_ok());
+        assert!(check_cleanup_attestation("").is_err());
+        assert!(check_cleanup_attestation("expected = []\n").is_err());
+        let shipped =
+            std::fs::read_to_string(workspace_root().join("docs/release/cleanup-attestation.toml"))
+                .unwrap();
+        let err = check_cleanup_attestation(&shipped).unwrap_err().to_string();
+        assert!(err.contains("no environment has been attested"), "{err}");
+    }
+
+    #[test]
+    fn a_cleanup_attestation_with_a_gap_a_leftover_or_a_blank_field_is_refused() {
+        for (needle, replacement, expected) in [
+            (
+                "expected = [\"production\"]",
+                "expected = [\"production\", \"staging\"]",
+                "staging",
+            ),
+            ("python_images = 0", "python_images = 1", "still has Python"),
+            ("checked_by = \"lead\"", "checked_by = \" \"", "blank"),
+            (
+                "checked_at = \"2026-12-20\"",
+                "checked_at = \"soon\"",
+                "unreadable date",
+            ),
+            (
+                "python_ops_scripts = 0",
+                "python_ops_scripts = 0\nextra = 1",
+                "extra",
+            ),
+        ] {
+            let text = ATTESTED.replace(needle, replacement);
+            assert_ne!(text, ATTESTED, "{needle}");
+            let err = check_cleanup_attestation(&text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{needle}: {err}");
+        }
+        let twice = format!(
+            "{ATTESTED}\n{}",
+            &ATTESTED[ATTESTED.find("[[environment]]").unwrap()..]
+        );
+        assert!(
+            check_cleanup_attestation(&twice)
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
+    }
+
+    #[test]
+    fn the_workspace_version_decides_ga_by_its_major() {
+        let manifest = |version: &str| format!("[workspace.package]\nversion = \"{version}\"\n");
+        assert!(workspace_version_is_ga(&manifest("1.0.0")).unwrap());
+        assert!(workspace_version_is_ga(&manifest("2.3.1")).unwrap());
+        assert!(!workspace_version_is_ga(&manifest("0.9.4")).unwrap());
+        assert!(workspace_version_is_ga("[workspace]\n").is_err());
+        assert!(workspace_version_is_ga(&manifest("x.y")).is_err());
+    }
+
+    #[test]
+    fn the_report_lists_every_cutover_condition_only_for_the_cutover_profile() {
+        let dir = dist_dir("release_report_cutover").unwrap();
+        let mut report = sample_report();
+        write_report(&report, &dir).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert!(json["cutover"].is_null());
+        report.cutover = Some(cutover(&all_stages_ok(), &["A1:y".to_owned()], true, false));
+        write_report(&report, &dir).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(json["cutover"].as_object().unwrap().len(), 10);
+        assert_eq!(json["cutover"]["no_open_rows"], false);
+        assert_eq!(json["cutover"]["cleanup_attested"], false);
+        assert_eq!(json["cutover"]["gates_green"], true);
+        let markdown = std::fs::read_to_string(dir.join("report.md")).unwrap();
+        assert!(markdown.contains("- cleanup_attested: FAILED"));
+    }
+}
+
+mod handbook_names {
+    use std::collections::BTreeSet;
+
+    use litellm_test_suite::workspace_root;
+
+    const HANDBOOK: &str = "docs/release/oncall-handbook.md";
+    const BASELINE: &str = "docs/parity/alert_baseline.toml";
+    /// The one metric prefix the handbook names without a registered metric behind it.
+    const RESERVED_PREFIX: &str = "litellm_mcp_";
+
+    fn read(relative: &str) -> String {
+        std::fs::read_to_string(workspace_root().join(relative))
+            .unwrap_or_else(|err| panic!("{relative}: {err}"))
+    }
+
+    /// Every `.rs` file under `crates/` plus the schema, concatenated.
+    fn code() -> String {
+        let mut text = read("scripts/schema.sql");
+        let mut stack = vec![workspace_root().join("crates")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    text.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        text
+    }
+
+    fn words(text: &str, accept: impl Fn(char) -> bool) -> BTreeSet<String> {
+        text.split(|c: char| !accept(c))
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn metric_names(text: &str) -> BTreeSet<String> {
+        words(text, |c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+        })
+        .into_iter()
+        .filter(|word| word.starts_with("litellm_") && word.len() > "litellm_".len())
+        .collect()
+    }
+
+    fn routes(text: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for prefix in ["/health/", "/admin/v1/"] {
+            for (at, _) in text.match_indices(prefix) {
+                let route: String = text[at..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "/_{}-".contains(*c))
+                    .collect();
+                found.insert(route);
+            }
+        }
+        found
+    }
+
+    fn dotted_keys(text: &str) -> BTreeSet<String> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|token| {
+                token.contains('.')
+                    && !token.contains('/')
+                    && token
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == '_' || c == '.')
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn has_word(code: &str, word: &str) -> bool {
+        code.match_indices(word).any(|(at, _)| {
+            let before = code[..at].chars().next_back();
+            let after = code[at + word.len()..].chars().next();
+            let edge = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            edge(before) && edge(after)
+        })
+    }
+
+    #[test]
+    fn handbook_names_exist_in_the_code() {
+        let code = code();
+        let handbook = read(HANDBOOK);
+        let baseline = read(BASELINE);
+        let mut missing = Vec::new();
+        for name in metric_names(&handbook).union(&metric_names(&baseline)) {
+            let present = if name == RESERVED_PREFIX {
+                code.contains(&format!("\"{name}"))
+            } else {
+                code.contains(&format!("\"{name}\""))
+            };
+            if !present {
+                missing.push(format!("metric {name}"));
+            }
+        }
+        for route in routes(&handbook) {
+            if !code.contains(&format!("\"{route}")) {
+                missing.push(format!("route {route}"));
+            }
+        }
+        for key in dotted_keys(&handbook) {
+            if !key.split('.').all(|segment| has_word(&code, segment)) {
+                missing.push(format!("configuration key {key}"));
+            }
+        }
+        for name in [
+            "bootstrap_config",
+            "price_backfill",
+            "audit_log",
+            "billing_resolutions",
+        ] {
+            if !has_word(&code, name) {
+                missing.push(format!("name {name}"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "the handbook names things the code does not have: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn the_name_extractors_find_metrics_routes_and_keys() {
+        let sample = "see `litellm_a_b` and `GET /admin/v1/x/{id}/y?state=1`, `billing.lease_ttl`, /health/ready.";
+        assert_eq!(
+            metric_names(sample).into_iter().collect::<Vec<_>>(),
+            ["litellm_a_b"]
+        );
+        assert_eq!(
+            routes(sample).into_iter().collect::<Vec<_>>(),
+            ["/admin/v1/x/{id}/y", "/health/ready"]
+        );
+        assert_eq!(
+            dotted_keys(sample).into_iter().collect::<Vec<_>>(),
+            ["billing.lease_ttl"]
+        );
+        assert!(has_word("a lease_ttl b", "lease_ttl"));
+        assert!(!has_word("a my_lease_ttl_x b", "lease_ttl"));
+    }
 }

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use jiff::Timestamp;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::XtaskError;
@@ -16,6 +17,8 @@ use crate::strict_scan::scan as strict_scan;
 pub const SKIPPED_FILE: &str = "skipped.tsv";
 pub const OPPORTUNISTIC_REASON: &str = "missing: no opportunistic sample (adr_010 §2)";
 pub const TEST_MODE_VARIABLE: &str = "LITELLM_TEST_MODE";
+const ROOT_MANIFEST: &str = "Cargo.toml";
+const CLEANUP_ATTESTATION_PATH: &str = "docs/release/cleanup-attestation.toml";
 const DESIGN_PATH: &str = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md";
 const LEDGER_PATH: &str = "docs/parity/ledger.toml";
 const BENCH_RESULTS_DIR: &str = "docs/bench/results";
@@ -222,6 +225,197 @@ pub struct Report {
     pub n_min: Option<u64>,
     pub replay_samples: Option<u64>,
     pub open_rows: Vec<String>,
+    pub cutover: Option<Cutover>,
+}
+
+/// The ten cutover conditions of the go-live checklist, computed from one `release-gate` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cutover {
+    pub gates_green: bool,
+    pub no_open_rows: bool,
+    pub artifacts_valid: bool,
+    pub replay_fresh: bool,
+    pub bench_conforming: bool,
+    pub drills_recorded: bool,
+    pub live_debts_cleared: bool,
+    pub python_free_path: bool,
+    pub version_ga: bool,
+    pub cleanup_attested: bool,
+}
+
+const GATE_STAGES: [Stage; 5] = [
+    Stage::Static,
+    Stage::Build,
+    Stage::StrictRun,
+    Stage::Coverage,
+    Stage::StrictScan,
+];
+
+fn stage_ok(stages: &[StageResult], stage: Stage) -> bool {
+    stages.iter().any(|s| s.stage == stage && s.ok)
+}
+
+/// A stage that did not run counts as not ok.
+pub fn cutover(
+    stages: &[StageResult],
+    open_rows: &[String],
+    version_ga: bool,
+    cleanup_attested: bool,
+) -> Cutover {
+    Cutover {
+        gates_green: GATE_STAGES.iter().all(|stage| stage_ok(stages, *stage)),
+        no_open_rows: open_rows.is_empty() && stage_ok(stages, Stage::Parity),
+        artifacts_valid: stage_ok(stages, Stage::Parity),
+        replay_fresh: stage_ok(stages, Stage::ReplayGate),
+        bench_conforming: stage_ok(stages, Stage::BenchVerdicts),
+        drills_recorded: stage_ok(stages, Stage::DrillRecords),
+        live_debts_cleared: stage_ok(stages, Stage::LiveDebts),
+        python_free_path: stage_ok(stages, Stage::Preconditions)
+            && stage_ok(stages, Stage::ImageScan),
+        version_ga,
+        cleanup_attested,
+    }
+}
+
+impl Cutover {
+    pub fn items(&self) -> [(&'static str, bool); 10] {
+        [
+            ("gates_green", self.gates_green),
+            ("no_open_rows", self.no_open_rows),
+            ("artifacts_valid", self.artifacts_valid),
+            ("replay_fresh", self.replay_fresh),
+            ("bench_conforming", self.bench_conforming),
+            ("drills_recorded", self.drills_recorded),
+            ("live_debts_cleared", self.live_debts_cleared),
+            ("python_free_path", self.python_free_path),
+            ("version_ga", self.version_ga),
+            ("cleanup_attested", self.cleanup_attested),
+        ]
+    }
+
+    pub fn failing(&self) -> Vec<&'static str> {
+        self.items()
+            .into_iter()
+            .filter(|(_, ok)| !ok)
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    pub fn all_green(&self) -> bool {
+        self.failing().is_empty()
+    }
+}
+
+/// Whether `[workspace.package] version` of the root manifest is at least 1.0.0 (client, CLI and
+/// server are versioned together at GA).
+pub fn workspace_version_is_ga(cargo_toml: &str) -> Result<bool, XtaskError> {
+    let manifest: toml::Value = toml::from_str(cargo_toml)
+        .map_err(|err| XtaskError::Parity(format!("root manifest: {err}")))?;
+    let version = manifest
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| {
+            XtaskError::Parity("root manifest has no workspace.package.version".to_owned())
+        })?;
+    let major = version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u64>().ok())
+        .ok_or_else(|| XtaskError::Parity(format!("workspace version `{version}` has no major")))?;
+    Ok(major >= 1)
+}
+
+/// One environment's post-cutover check that no Python LiteLLM remains.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupEnvironment {
+    pub name: String,
+    pub checked_by: String,
+    pub checked_at: String,
+    pub python_instances: u64,
+    pub python_images: u64,
+    pub python_deploy_configs: u64,
+    pub python_ops_scripts: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCleanup {
+    #[serde(default)]
+    expected: Vec<String>,
+    #[serde(default)]
+    environment: Vec<CleanupEnvironment>,
+}
+
+/// Checks the cleanup attestation: at least one entry, one entry for every name in `expected`,
+/// no duplicate or blank field, a parsable date, and zero Python leftovers everywhere.
+pub fn check_cleanup_attestation(text: &str) -> Result<(), XtaskError> {
+    let raw: RawCleanup = toml::from_str(text)
+        .map_err(|err| XtaskError::Parity(format!("cleanup attestation: {err}")))?;
+    let fail = |detail: String| Err(XtaskError::Parity(format!("cleanup attestation: {detail}")));
+    if raw.environment.is_empty() {
+        return fail("no environment has been attested".to_owned());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &raw.environment {
+        if !seen.insert(entry.name.as_str()) {
+            return fail(format!("environment `{}` is listed twice", entry.name));
+        }
+        if [&entry.name, &entry.checked_by, &entry.checked_at]
+            .iter()
+            .any(|field| field.trim().is_empty())
+        {
+            return fail(format!("environment `{}` has a blank field", entry.name));
+        }
+        if entry.checked_at.parse::<jiff::civil::Date>().is_err()
+            && entry.checked_at.parse::<Timestamp>().is_err()
+        {
+            return fail(format!(
+                "environment `{}` has the unreadable date `{}`",
+                entry.name, entry.checked_at
+            ));
+        }
+        let leftovers = [
+            entry.python_instances,
+            entry.python_images,
+            entry.python_deploy_configs,
+            entry.python_ops_scripts,
+        ];
+        if leftovers.iter().any(|count| *count != 0) {
+            return fail(format!(
+                "environment `{}` still has Python LiteLLM",
+                entry.name
+            ));
+        }
+    }
+    match raw
+        .expected
+        .iter()
+        .find(|name| !seen.contains(name.as_str()))
+    {
+        Some(missing) => fail(format!("environment `{missing}` has no entry")),
+        None => Ok(()),
+    }
+}
+
+fn cutover_inputs(ctx: &Context) -> (bool, bool, Vec<String>) {
+    let mut problems = Vec::new();
+    let version_ga = std::fs::read_to_string(ctx.root.join(ROOT_MANIFEST))
+        .map_err(XtaskError::from)
+        .and_then(|text| workspace_version_is_ga(&text))
+        .unwrap_or_else(|err| {
+            problems.push(err.to_string());
+            false
+        });
+    let cleanup = std::fs::read_to_string(ctx.root.join(CLEANUP_ATTESTATION_PATH))
+        .map_err(XtaskError::from)
+        .and_then(|text| check_cleanup_attestation(&text));
+    if let Err(err) = &cleanup {
+        problems.push(err.to_string());
+    }
+    (version_ga, cleanup.is_ok(), problems)
 }
 
 fn profile_name(profile: Profile) -> &'static str {
@@ -302,6 +496,7 @@ fn report_json(report: &Report) -> serde_json::Value {
         "n_min": report.n_min,
         "replay_samples": report.replay_samples,
         "open_rows": report.open_rows,
+        "cutover": report.cutover.map(|c| c.items().into_iter().map(|(name, ok)| (name.to_owned(), serde_json::Value::from(ok))).collect::<serde_json::Map<_, _>>()),
     })
 }
 
@@ -327,8 +522,16 @@ fn report_markdown(report: &Report) -> String {
         })
         .collect();
     let waivers: String = report.waivers.iter().map(|w| format!("- {w}\n")).collect();
+    let cutover: String = report.cutover.map_or_else(String::new, |state| {
+        let rows: String = state
+            .items()
+            .into_iter()
+            .map(|(name, ok)| format!("- {name}: {}\n", if ok { "ok" } else { "FAILED" }))
+            .collect();
+        format!("## Cutover\n\n{rows}\n")
+    });
     format!(
-        "# Release report ({})\n\nsource tip: {}\nhead: {}\nstarted at: {}\ncatalog sha256: {}\nimage digests: {}\n\ntests: {} passed, {} failed, {} ignored, {} skipped\nopen rows: {}\n\n## Stages\n\n{stages}\n{}{}## Waivers\n\n{waivers}",
+        "# Release report ({})\n\nsource tip: {}\nhead: {}\nstarted at: {}\ncatalog sha256: {}\nimage digests: {}\n\ntests: {} passed, {} failed, {} ignored, {} skipped\nopen rows: {}\n\n## Stages\n\n{stages}\n{}{}{cutover}## Waivers\n\n{waivers}",
         profile_name(report.profile),
         report.source_tip,
         report.head,
@@ -692,6 +895,7 @@ pub fn assemble_report(
     run: &Run,
     open_rows: Vec<String>,
     image_digests: Vec<String>,
+    cutover: Option<Cutover>,
 ) -> Result<Report, XtaskError> {
     Ok(Report {
         source_tip: source_tip(&ctx.root)?,
@@ -711,6 +915,7 @@ pub fn assemble_report(
         n_min: None,
         replay_samples: None,
         open_rows,
+        cutover,
     })
 }
 
@@ -764,6 +969,9 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
                         .then(|| run_dir.join(SKIPPED_FILE))
                         .as_deref(),
                 )?;
+                let (version_ga, attested, problems) = cutover_inputs(ctx);
+                let state = (ctx.profile == Profile::Cutover)
+                    .then(|| cutover(&stages, &open_rows, version_ga, attested));
                 let report = assemble_report(
                     ctx,
                     started_at,
@@ -771,9 +979,24 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
                     &run,
                     open_rows.clone(),
                     digests.clone(),
+                    state,
                 )?;
                 write_report(&report, &run_dir)?;
-                result(Stage::Report, true, run_dir.display().to_string())
+                match state
+                    .map(|s| s.failing())
+                    .filter(|failing| !failing.is_empty())
+                {
+                    Some(failing) => result(
+                        Stage::Report,
+                        false,
+                        format!(
+                            "cutover not green: {}; {}",
+                            failing.join(", "),
+                            problems.join("; ")
+                        ),
+                    ),
+                    None => result(Stage::Report, true, run_dir.display().to_string()),
+                }
             }
         };
         stages.push(outcome);

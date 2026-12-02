@@ -236,7 +236,7 @@ fn package_of<'a>(
 
 /// The client's major version must equal the major of the HTTP API it speaks. A `0.y.z` client is
 /// a pre-release and passes (plan OD-12); the result says so.
-pub fn check_client_major(
+pub fn check_client_release(
     metadata: &serde_json::Value,
     spec: &serde_json::Value,
 ) -> Result<String, XtaskError> {
@@ -244,22 +244,66 @@ pub fn check_client_major(
         .get("version")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| release_error("litellm-client has no version"))?;
-    let major: u64 = version
-        .split('.')
-        .next()
-        .and_then(|part| part.parse().ok())
-        .ok_or_else(|| release_error(format!("`{version}` is not a version")))?;
     let api = api_major(spec)?;
-    if major == 0 {
-        return Ok(format!(
+    Ok(match check_client_major(version, api)? {
+        ClientMajor::PreRelease => format!(
             "litellm-client {version} is a 0.y.z pre-release; 1.0.0 is due with API v{api}"
-        ));
-    }
-    if major == api {
-        Ok(format!("litellm-client {version} follows API v{api}"))
+        ),
+        ClientMajor::Agrees => format!("litellm-client {version} follows API v{api}"),
+    })
+}
+
+/// The versions the release artifacts declare. An artifact that does not exist yet is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactVersions {
+    pub workspace: String,
+    pub chart_app_version: String,
+    pub vscode_extension: String,
+    pub provider: Option<String>,
+    pub client: Option<String>,
+}
+
+/// How the client major version relates to the HTTP API path major version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientMajor {
+    Agrees,
+    /// A `0.y.z` client before GA: the rule applies from `1.0.0` on (plan OD-12).
+    PreRelease,
+}
+
+fn major_of(version: &str) -> Result<u64, XtaskError> {
+    validate_version(version)?;
+    version
+        .split(['.', '-'])
+        .next()
+        .and_then(|major| major.parse().ok())
+        .ok_or_else(|| release_error(format!("`{version}` has no major version")))
+}
+
+/// Fails unless every declared artifact version equals the workspace version.
+pub fn check_versions(versions: &ArtifactVersions) -> Result<(), XtaskError> {
+    validate_version(&versions.workspace)?;
+    let declared = [
+        ("helm chart appVersion", Some(&versions.chart_app_version)),
+        ("vscode extension", Some(&versions.vscode_extension)),
+        ("terraform provider", versions.provider.as_ref()),
+        ("litellm-client", versions.client.as_ref()),
+    ];
+    let differing: Vec<String> = declared
+        .iter()
+        .filter_map(|(label, version)| {
+            version
+                .filter(|version| **version != versions.workspace)
+                .map(|version| format!("{label} is {version}"))
+        })
+        .collect();
+    if differing.is_empty() {
+        Ok(())
     } else {
         Err(release_error(format!(
-            "litellm-client {version} has major {major} but the API is v{api}"
+            "versions disagree with the workspace version {}: {}",
+            versions.workspace,
+            differing.join(", ")
         )))
     }
 }
@@ -305,4 +349,101 @@ pub fn check_client_closure(metadata: &serde_json::Value) -> Result<(), XtaskErr
         ))),
         None => Ok(()),
     }
+}
+
+/// Checks the client major against the `/admin/v<N>` major of the exported API paths. A `0.y.z`
+/// client passes as [`ClientMajor::PreRelease`].
+pub fn check_client_major(client_version: &str, api_major: u64) -> Result<ClientMajor, XtaskError> {
+    let major = major_of(client_version)?;
+    if major == 0 {
+        Ok(ClientMajor::PreRelease)
+    } else if major == api_major {
+        Ok(ClientMajor::Agrees)
+    } else {
+        Err(release_error(format!(
+            "client major {major} differs from the API path major {api_major}"
+        )))
+    }
+}
+
+/// The one `N` of the `/admin/v<N>` prefix of the admin paths of an OpenAPI document; paths of
+/// other surfaces (for example `/ui/v1`) are not admin paths and are ignored.
+pub fn api_path_major(openapi_json: &str) -> Result<u64, XtaskError> {
+    let document: serde_json::Value = serde_json::from_str(openapi_json)
+        .map_err(|err| release_error(format!("openapi document: {err}")))?;
+    api_major(&document)
+}
+
+fn quoted_after(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix(key))
+        .map(|rest| {
+            rest.trim()
+                .trim_matches(|c| c == '"' || c == ',')
+                .to_owned()
+        })
+        .filter(|value| !value.is_empty())
+}
+
+/// `[workspace.package] version` of a root manifest.
+pub fn workspace_version(cargo_toml: &str) -> Result<String, XtaskError> {
+    let manifest: toml::Value =
+        toml::from_str(cargo_toml).map_err(|err| release_error(format!("root manifest: {err}")))?;
+    manifest
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| release_error("root manifest has no workspace.package.version"))
+}
+
+/// The `appVersion` of a Helm `Chart.yaml`.
+pub fn chart_app_version(chart_yaml: &str) -> Result<String, XtaskError> {
+    quoted_after(chart_yaml, "appVersion:")
+        .ok_or_else(|| release_error("Chart.yaml has no appVersion"))
+}
+
+/// The top-level `version` of a `package.json`.
+pub fn extension_version(package_json: &str) -> Result<String, XtaskError> {
+    let package: serde_json::Value = serde_json::from_str(package_json)
+        .map_err(|err| release_error(format!("package.json: {err}")))?;
+    package
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| release_error("package.json has no version"))
+}
+
+const CHART_PATH: &str = "deploy/helm/litellm/Chart.yaml";
+const EXTENSION_PATH: &str = "clients/vscode/package.json";
+const CLIENT_MANIFEST_PATH: &str = "crates/client/Cargo.toml";
+
+/// Reads the versions of the artifacts in the checkout at `root`. The client takes the workspace
+/// version when its manifest says `version.workspace = true`, and is `None` while the crate does
+/// not exist. The provider has no version file yet, so it is always `None`.
+pub fn collect_versions(root: &std::path::Path) -> Result<ArtifactVersions, XtaskError> {
+    let read =
+        |relative: &str| std::fs::read_to_string(root.join(relative)).map_err(XtaskError::from);
+    let workspace = workspace_version(&read("Cargo.toml")?)?;
+    let client = match std::fs::read_to_string(root.join(CLIENT_MANIFEST_PATH)) {
+        Ok(text) => {
+            let manifest: toml::Value = toml::from_str(&text)
+                .map_err(|err| release_error(format!("{CLIENT_MANIFEST_PATH}: {err}")))?;
+            let version = manifest.get("package").and_then(|p| p.get("version"));
+            Some(match version.and_then(toml::Value::as_str) {
+                Some(literal) => literal.to_owned(),
+                None => workspace.clone(),
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    Ok(ArtifactVersions {
+        chart_app_version: chart_app_version(&read(CHART_PATH)?)?,
+        vscode_extension: extension_version(&read(EXTENSION_PATH)?)?,
+        provider: None,
+        client,
+        workspace,
+    })
 }

@@ -908,3 +908,85 @@ mod host_probe {
         assert!(startup_runs(Path::new("true"), &[], "http://127.0.0.1:1/", 0).is_err());
     }
 }
+
+mod verdict_directory {
+    use ::xtask::gates::verdict::{Conclusion, Environment, evaluate, load_inputs};
+    use litellm_test_suite::dist_dir;
+
+    use super::verdict_support::{all_gates_passing, g4, inputs, three};
+    use crate::bench::ATTESTATION;
+
+    const META: &str = "source_tip = \"0123456789abcdef0123456789abcdef01234567\"\n\
+                        k6_version = \"k6 v0.0.0 (test)\"\n";
+
+    /// Writes `meta.toml`, optionally the attestation, and `run-<n>.toml` for each run number.
+    fn results_dir(case: &str, attestation: bool, run_numbers: &[usize]) -> std::path::PathBuf {
+        let dir = dist_dir(case).unwrap();
+        std::fs::write(dir.join("meta.toml"), META).unwrap();
+        if attestation {
+            std::fs::write(dir.join("attestation.toml"), ATTESTATION).unwrap();
+        }
+        let runs = three(all_gates_passing);
+        for (run, number) in runs.iter().zip(run_numbers) {
+            std::fs::write(
+                dir.join(format!("run-{number}.toml")),
+                toml::to_string(run).unwrap(),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_directory_of_three_passing_runs_loads_and_every_gate_passes() {
+        let dir = results_dir("bench_verdict_pass", true, &[1, 2, 3]);
+        let loaded = load_inputs(&dir).unwrap();
+        assert_eq!(loaded, inputs(three(all_gates_passing)));
+        let verdict = evaluate(&loaded).unwrap();
+        assert!(verdict.all_pass(), "{:?}", verdict.gates);
+    }
+
+    #[test]
+    fn a_directory_with_a_gap_in_the_run_numbers_is_refused() {
+        let dir = results_dir("bench_verdict_gap", true, &[1, 3, 4]);
+        let err = load_inputs(&dir).unwrap_err().to_string();
+        assert!(err.contains("without gaps"), "{err}");
+    }
+
+    #[test]
+    fn a_directory_without_runs_or_without_meta_is_refused() {
+        let empty = results_dir("bench_verdict_empty", true, &[]);
+        assert!(load_inputs(&empty).is_err());
+        let no_meta = results_dir("bench_verdict_no_meta", true, &[1, 2, 3]);
+        std::fs::remove_file(no_meta.join("meta.toml")).unwrap();
+        assert!(load_inputs(&no_meta).is_err());
+    }
+
+    #[test]
+    fn a_directory_without_an_attestation_has_no_verdict() {
+        let dir = results_dir("bench_verdict_no_attestation", false, &[1, 2, 3]);
+        let verdict = evaluate(&load_inputs(&dir).unwrap()).unwrap();
+        assert!(verdict.attestation.is_none());
+        let g4 = verdict.gate("g4").unwrap();
+        assert_eq!(g4.environment, Environment::NonConforming);
+        assert_eq!(g4.conclusion, Conclusion::NoVerdict);
+        assert!(!verdict.all_pass());
+    }
+
+    #[test]
+    fn the_summary_names_each_gate_and_the_failing_metric() {
+        let mut runs = three(all_gates_passing);
+        runs[1].measurements.retain(|m| m.gate() != "g4");
+        runs[1].measurements.push(g4(50.0, 90.0));
+        let verdict = evaluate(&inputs(runs)).unwrap();
+        let lines = verdict.summary_lines();
+        assert!(lines.iter().any(|l| l == "g4 conforming fail"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("g4 run 2: g4.session_txn.p50 observed 50")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l == "g1 conforming pass"), "{lines:?}");
+    }
+}

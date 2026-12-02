@@ -9069,6 +9069,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "ed25519-dalek 2.2.0",
+ "flate2",
  "futures-util",
  "hdrhistogram",
  "hex",
@@ -9091,6 +9092,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "ulid",
  "url",

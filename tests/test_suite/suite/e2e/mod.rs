@@ -1,5 +1,6 @@
 //! End-to-end paths through the gateway process (plan Task 32).
 
+mod drills;
 pub(crate) mod ollama;
 mod p4_batches_live;
 mod p4_exit;

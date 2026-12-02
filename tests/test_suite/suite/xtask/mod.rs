@@ -1,5 +1,6 @@
 mod catalog_sync;
 mod client_clippy;
+mod coverage_gate;
 mod db;
 mod deps;
 mod deps_p3;

@@ -36,8 +36,7 @@ use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::cost::catalog::parse_document;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
-    ApiKeyId, CatalogVersionId, DeploymentId, InstanceId, ModelGroupId, OperationId, OrgId,
-    RequestId, TeamId,
+    ApiKeyId, CatalogVersionId, InstanceId, OperationId, OrgId, RequestId, TeamId,
 };
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitScope, ScopeKind};
 use litellm_domain::money::Money;
@@ -55,7 +54,9 @@ use litellm_ports::billing::{
 };
 use litellm_ports::catalog::{CatalogStore, DocKind};
 use litellm_ports::event_payloads::{PayloadRef, SealedPayload};
-use litellm_test_suite::tenant::{FixtureOrg, FixtureTeam, TenantFixture};
+use litellm_test_suite::bench_dataset::{
+    DEPLOYMENTS_PER_GROUP, Dataset, KEYS_PER_TEAM, MODEL_GROUPS, TEAMS_PER_ORG, build, seed_tenants,
+};
 use litellm_test_suite::workspace_root;
 use litellm_util::secret::SecretValue;
 use rand::rngs::StdRng;
@@ -78,15 +79,6 @@ use ulid::Ulid;
 use url::Url;
 use xtask::gates::calibration::{Attestation, Calibration};
 
-/// adr_007 §4 dataset: organizations, teams per organization, keys per team.
-const ORGS: usize = 1000;
-const TEAMS_PER_ORG: usize = 5;
-const KEYS_PER_TEAM: usize = 4;
-/// Every tenth key has a hard budget (10% of keys, adr_007 §4).
-const KEY_BUDGET_EVERY: usize = 10;
-/// adr_007 §4: 20 model groups with 2 deployments each.
-const MODEL_GROUPS: usize = 20;
-const DEPLOYMENTS_PER_GROUP: usize = 2;
 /// Hard limits large enough never to reject (adr_007 §4).
 const HARD_LIMIT: i64 = 1_000_000_000;
 /// Admission bound and settled cost of one request (dollars, scale 2 and 3).
@@ -373,113 +365,12 @@ impl Phase {
 // Dataset
 // ---------------------------------------------------------------------------------------------
 
+/// The shared adr_007 §4 dataset with the price version and content tier of this run.
 #[derive(Debug)]
-struct Key {
-    id: Ulid,
-    budget: bool,
-}
-
-#[derive(Debug)]
-struct Team {
-    id: Ulid,
-    keys: Vec<Key>,
-}
-
-#[derive(Debug)]
-struct Org {
-    id: Ulid,
-    teams: Vec<Team>,
-}
-
-/// The adr_007 §4 tenant dataset; `orgs[0]` is the hot organization.
-#[derive(Debug)]
-struct Dataset {
-    orgs: Vec<Org>,
-    groups: Vec<(ModelGroupId, Vec<DeploymentId>)>,
+struct Workload {
+    dataset: Dataset,
     price: PriceVersion,
-    /// Cumulative Zipf (s = 1.0) weights of `orgs[1..]` by rank.
-    zipf: Vec<f64>,
     content: ContentTier,
-}
-
-impl Dataset {
-    fn generate(price: PriceVersion, content: ContentTier) -> Dataset {
-        let mut key_index = 0usize;
-        let orgs = (0..ORGS)
-            .map(|_| Org {
-                id: Ulid::new(),
-                teams: (0..TEAMS_PER_ORG)
-                    .map(|_| Team {
-                        id: Ulid::new(),
-                        keys: (0..KEYS_PER_TEAM)
-                            .map(|_| {
-                                key_index += 1;
-                                Key {
-                                    id: Ulid::new(),
-                                    budget: key_index.is_multiple_of(KEY_BUDGET_EVERY),
-                                }
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let groups = (0..MODEL_GROUPS)
-            .map(|_| {
-                let deployments = (0..DEPLOYMENTS_PER_GROUP)
-                    .map(|_| DeploymentId::new(Ulid::new()))
-                    .collect();
-                (ModelGroupId::new(Ulid::new()), deployments)
-            })
-            .collect();
-        let mut total = 0.0;
-        let zipf = (1..ORGS)
-            .map(|rank| {
-                total += 1.0 / rank as f64;
-                total
-            })
-            .collect();
-        Dataset {
-            orgs,
-            groups,
-            price,
-            zipf,
-            content,
-        }
-    }
-
-    /// Index of a background organization (1..ORGS), Zipf by rank.
-    fn background_org(&self, rng: &mut StdRng) -> usize {
-        let total = self.zipf.last().copied().unwrap_or(0.0);
-        let u = rng.gen_range(0.0..total.max(f64::MIN_POSITIVE));
-        let rank = self.zipf.partition_point(|w| *w <= u);
-        (rank + 1).min(self.orgs.len().saturating_sub(1))
-    }
-}
-
-/// Inserts the dataset's organizations, teams and keys through the shared tenant fixture (D37).
-async fn seed_tenants(pool: &PgPool, data: &Dataset) -> Result<(), BenchError> {
-    let orgs: Vec<FixtureOrg> = data
-        .orgs
-        .iter()
-        .enumerate()
-        .map(|(i, org)| FixtureOrg {
-            id: org.id,
-            name: format!("bench-org-{i}"),
-            teams: org
-                .teams
-                .iter()
-                .enumerate()
-                .map(|(j, team)| FixtureTeam {
-                    id: team.id,
-                    name: format!("bench-team-{i}-{j}"),
-                    keys: team.keys.iter().map(|key| key.id).collect(),
-                })
-                .collect(),
-        })
-        .collect();
-    TenantFixture::insert_tenants(pool, &orgs).await?;
-    Ok(())
 }
 
 /// Activates the embedded price catalog (P1 `upsert_embedded`) and returns its price version.
@@ -576,7 +467,7 @@ fn money(units: i64, scale: u32) -> Money {
     Money::new(Decimal::new(units, scale))
 }
 
-fn budgets(data: &Dataset, p: &Plan) -> Vec<BudgetScope> {
+fn budgets(data: &Workload, p: &Plan) -> Vec<BudgetScope> {
     let hard = |kind: ScopeKind, id: Ulid| BudgetScope {
         scope: LimitScope::owner(kind, id.to_string()),
         budget: Budget {
@@ -587,7 +478,7 @@ fn budgets(data: &Dataset, p: &Plan) -> Vec<BudgetScope> {
         policy_version: 1,
     };
     let mut scopes = Vec::with_capacity(3);
-    let Some(org) = data.orgs.get(p.org) else {
+    let Some(org) = data.dataset.orgs.get(p.org) else {
         return scopes;
     };
     scopes.push(hard(ScopeKind::Org, org.id));
@@ -600,11 +491,19 @@ fn budgets(data: &Dataset, p: &Plan) -> Vec<BudgetScope> {
     scopes
 }
 
-fn admission(data: &Dataset, p: &Plan) -> Result<AdmissionBatch, String> {
-    let org = data.orgs.get(p.org).ok_or("organization out of range")?;
+fn admission(data: &Workload, p: &Plan) -> Result<AdmissionBatch, String> {
+    let org = data
+        .dataset
+        .orgs
+        .get(p.org)
+        .ok_or("organization out of range")?;
     let team = org.teams.get(p.team).ok_or("team out of range")?;
     let key = team.keys.get(p.key).ok_or("key out of range")?;
-    let (group, _) = data.groups.get(p.group).ok_or("model group out of range")?;
+    let (group, _) = data
+        .dataset
+        .groups
+        .get(p.group)
+        .ok_or("model group out of range")?;
     let request = RequestId::from_ulid(Ulid::new());
     Ok(AdmissionBatch {
         effects: Vec::new(),
@@ -650,11 +549,11 @@ fn admission(data: &Dataset, p: &Plan) -> Result<AdmissionBatch, String> {
 
 /// The sealed body of `--content redacted`: opaque bytes of the size of a typical redacted
 /// conversation, which the ledger stores without opening.
-fn sealed_body(data: &Dataset, p: &Plan) -> Option<SealedPayload> {
+fn sealed_body(data: &Workload, p: &Plan) -> Option<SealedPayload> {
     if data.content == ContentTier::None {
         return None;
     }
-    let team = data.orgs.get(p.org)?.teams.get(p.team)?;
+    let team = data.dataset.orgs.get(p.org)?.teams.get(p.team)?;
     Some(SealedPayload {
         payload_ref: PayloadRef::new(Ulid::new()),
         team: TeamId::new(team.id),
@@ -666,8 +565,12 @@ fn sealed_body(data: &Dataset, p: &Plan) -> Option<SealedPayload> {
     })
 }
 
-fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, String> {
-    let (group, deployments) = data.groups.get(p.group).ok_or("model group out of range")?;
+fn settlement(data: &Workload, p: &Plan, op: OperationId) -> Result<SettleItem, String> {
+    let (group, deployments) = data
+        .dataset
+        .groups
+        .get(p.group)
+        .ok_or("model group out of range")?;
     let deployment = deployments
         .get(p.deployment)
         .ok_or("deployment out of range")?;
@@ -709,7 +612,7 @@ fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, S
 async fn billed_request(
     repo: &PgBillingRepo,
     owner: InstanceId,
-    data: &Dataset,
+    data: &Workload,
     p: &Plan,
 ) -> Result<u64, String> {
     let batch = admission(data, p)?;
@@ -1040,7 +943,7 @@ impl Clock {
 /// The state of one run's load generator.
 struct Generator<'a> {
     settings: &'a Settings,
-    data: Arc<Dataset>,
+    data: Arc<Workload>,
     instances: &'a [Instance],
     rng: StdRng,
     set: JoinSet<Sample>,
@@ -1132,7 +1035,7 @@ impl Generator<'_> {
         let org = if hot {
             0
         } else {
-            self.data.background_org(&mut self.rng)
+            self.data.dataset.background_org(&mut self.rng)
         };
         Plan {
             phase,
@@ -1447,9 +1350,13 @@ impl Bench {
     async fn run(&self, run: u32) -> Result<RunReport, BenchError> {
         rebuild_database(&self.cli.direct_url).await?;
         let price = activate_catalog(&self.cli.direct_url).await?;
-        let data = Arc::new(Dataset::generate(price, self.settings.content));
+        let data = Arc::new(Workload {
+            dataset: build(u64::from(run)),
+            price,
+            content: self.settings.content,
+        });
         let direct = direct_pool(&self.cli.direct_url).await?;
-        seed_tenants(&direct, &data).await?;
+        seed_tenants(&direct, &data.dataset).await?;
         let instances = open_instances(&self.cli.pg_url, &self.settings).await?;
         let phase = Arc::new(AtomicUsize::new(NOT_MEASURING));
         let (stop, stopped) = watch::channel(false);
