@@ -62,9 +62,28 @@ _FALLBACK_IMAGE: Final = "RkFMTEJBQ0s="
 _PNG: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 
 
-def _event_stream(*frames: Mapping[str, object]) -> httpx.Response:
-    body: Final = b"".join(f"event: {frame['type']}\ndata: {json.dumps(dict(frame))}\n\n".encode() for frame in frames)
-    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+class _ClosableEventStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, *frames: Mapping[str, object]) -> None:
+        self.body: Final = b"".join(
+            f"event: {frame['type']}\ndata: {json.dumps(dict(frame))}\n\n".encode() for frame in frames
+        )
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self.body
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _event_stream(upstream: _ClosableEventStream) -> httpx.Response:
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream)
 
 
 def _completed_image(prefix: str) -> Mapping[str, object]:
@@ -141,14 +160,16 @@ async def test_an_image_stream_blocked_before_its_first_event_falls_back_on_cont
     respx_mock: respx.MockRouter, image_router: litellm.Router, kind: str, is_async: bool
 ):
     path: Final = "generations" if kind == "generation" else "edits"
+    blocked_upstream: Final = _ClosableEventStream(_MODERATION_BLOCKED_EVENT)
     blocked: Final = respx_mock.post(f"{_BLOCKED_API_BASE}/images/{path}").mock(
-        return_value=_event_stream(_MODERATION_BLOCKED_EVENT)
+        return_value=_event_stream(blocked_upstream)
     )
     fallback: Final = respx_mock.post(f"{_FALLBACK_API_BASE}/images/{path}").mock(
-        return_value=_event_stream(_completed_image(f"image_{kind}"))
+        return_value=_event_stream(_ClosableEventStream(_completed_image(f"image_{kind}")))
     )
 
     events: Final = await _streamed_image(image_router, kind, is_async)
 
     assert [event.model_dump().get("b64_json") for event in events] == [_FALLBACK_IMAGE]
     assert (blocked.call_count, fallback.call_count) == (1, 1)
+    assert blocked_upstream.closed

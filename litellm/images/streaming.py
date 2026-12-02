@@ -219,7 +219,11 @@ class ImageStream:
         return self
 
     def read_first_event(self) -> None:
-        self._held = next(self)
+        try:
+            self._held = next(self)
+        except Exception:
+            self.close()
+            raise
 
     def __next__(self) -> BaseModel:
         held: Final = self._held
@@ -296,7 +300,11 @@ class AsyncImageStream:
         return self
 
     async def read_first_event(self) -> None:
-        self._held = await self.__anext__()
+        try:
+            self._held = await self.__anext__()
+        except BaseException:
+            await self.aclose()
+            raise
 
     async def __anext__(self) -> BaseModel:
         held: Final = self._held

@@ -252,6 +252,34 @@ async def test_a_stream_whose_pending_read_is_cancelled_is_still_billed_for_the_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["generation", "edit"])
+async def test_a_stream_whose_first_read_is_cancelled_is_still_billed_for_the_image(
+    respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str
+) -> None:
+    path, prefix = ROUTES[kind]
+    _provider(respx_mock, kind, None)
+    await _settled(_call(kind, True))
+    unstreamed_outcome: Final = await outcomes.next_outcome()
+    held: Final = _HeldEventStream(_partial(prefix) + _completed(prefix))
+    respx_mock.post(f"{API_BASE}/images/{path}").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=held)
+    )
+
+    stream: Final = await _settled(_call(kind, True, stream=True, partial_images=1))
+    assert isinstance(stream, AsyncImageStream)
+    first_read: Final = asyncio.ensure_future(stream.read_first_event())
+    await held.read_started.wait()
+    await asyncio.sleep(0)
+    first_read.cancel()
+    held.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first_read
+
+    assert await outcomes.next_outcome() == unstreamed_outcome
+    assert await outcomes.has_no_more()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("kind", ["generation", "edit"])
 async def test_a_stream_that_ends_without_a_completed_event_raises_and_is_logged_as_a_failure(
