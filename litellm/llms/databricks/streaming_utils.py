@@ -35,7 +35,7 @@ _JSON_CHUNK: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=Tru
 def _raise_on_error_frame(chunk: Mapping[str, object]) -> None:
     error_frame: Final = stream_error_frame(chunk)
     if error_frame is not None:
-        raise OpenAILikeError(status_code=error_frame.status_code, message=error_frame.message)
+        raise OpenAILikeError(status_code=error_frame.status_code, message=error_frame.message, body=error_frame.body)
 
 
 class ModelResponseIterator:

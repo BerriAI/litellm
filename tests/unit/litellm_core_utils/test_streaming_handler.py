@@ -52,6 +52,7 @@ from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     ModelResponseIterator as GeminiModelResponseIterator,
 )
+from litellm.proxy.common_utils.openai_error_payload import openai_error_param, relayed_provider_specific_fields
 from litellm.responses.mcp.chat_completions_handler import _add_mcp_metadata_to_response
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.utils import (
@@ -1868,7 +1869,7 @@ _ERROR_FRAME_ROUTES: Final = MappingProxyType(
 
 
 def _error_frame_stream_wrapper(
-    route: str, prefix: str, error: Mapping[str, object], async_stream: bool, logging_obj: Logging
+    route: str, prefix: str, error: object, async_stream: bool, logging_obj: Logging
 ) -> CustomStreamWrapper:
     content_events: Final = (
         (
@@ -1939,6 +1940,47 @@ async def test_in_body_client_error_frame_raises_that_client_error_without_fallb
 
     assert not isinstance(excinfo.value, MidStreamFallbackError)
     assert excinfo.value.status_code == 400
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize(
+    ("error", "status_code", "message"),
+    [
+        pytest.param("Generation aborted.", 500, "Generation aborted.", id="bare_string"),
+        pytest.param({"code": 503, "detail": "busy"}, 503, '{"code": 503, "detail": "busy"}', id="no_message_field"),
+    ],
+)
+async def test_in_body_error_frame_without_a_message_string_raises_with_the_error_text(
+    async_stream: bool, route: str, error: object, status_code: int, message: str, logging_obj: Logging
+) -> None:
+    response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert str(excinfo.value.original_exception).endswith(f" - {message}")
+    assert getattr(excinfo.value.original_exception, "status_code", None) == status_code
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+async def test_in_body_error_frame_keeps_its_param_and_text_code_in_the_client_error(
+    async_stream: bool, route: str, logging_obj: Logging
+) -> None:
+    error: Final = {
+        "message": "Invalid schema for function 'get_weather'.",
+        "type": "invalid_request_error",
+        "param": "tools",
+        "code": "invalid_function_parameters",
+    }
+    response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert openai_error_param(excinfo.value.original_exception) == "tools"
+    assert relayed_provider_specific_fields(excinfo.value.original_exception) == {"code": "invalid_function_parameters"}
 
 
 @pytest.mark.parametrize("async_stream", [False, True])
