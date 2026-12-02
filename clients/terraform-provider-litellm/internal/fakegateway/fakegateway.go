@@ -40,6 +40,8 @@ type Gateway struct {
 	FailPosts int
 	// PageSize limits the items of a list page (0: all).
 	PageSize int
+	// RejectPatch maps a collection to a body field its PATCH refuses with 422 validation_failed.
+	RejectPatch map[string]string
 	// NoIfMatch lists collections whose updates take no version.
 	NoIfMatch map[string]bool
 	// Rename maps a collection to view-field renames applied to stored bodies (`wire` -> `view`).
@@ -52,11 +54,12 @@ type Gateway struct {
 // New starts a gateway; Close stops it.
 func New() *Gateway {
 	g := &Gateway{
-		items:     map[string]map[string]map[string]any{},
-		replays:   map[string]string{},
-		NoIfMatch: map[string]bool{},
-		Rename:    map[string]map[string]string{},
-		singleVer: 1,
+		items:       map[string]map[string]map[string]any{},
+		replays:     map[string]string{},
+		NoIfMatch:   map[string]bool{},
+		RejectPatch: map[string]string{},
+		Rename:      map[string]map[string]string{},
+		singleVer:   1,
 	}
 	g.Server = httptest.NewServer(http.HandlerFunc(g.serve))
 	return g
@@ -324,6 +327,12 @@ func (g *Gateway) item(w http.ResponseWriter, r *http.Request, coll, rawID strin
 	case http.MethodGet:
 		reply(w, http.StatusOK, view, fmt.Sprint(view["version"]))
 	case http.MethodPatch, http.MethodPut:
+		if field := g.RejectPatch[coll]; field != "" {
+			if _, has := body[field]; has {
+				fail(w, http.StatusUnprocessableEntity, "validation_failed", "the request is not valid", map[string]any{"fields": []any{map[string]any{"path": field, "reason": "refused"}}})
+				return
+			}
+		}
 		version := fmt.Sprint(view["version"])
 		if !g.NoIfMatch[coll] {
 			match := r.Header.Get("If-Match")

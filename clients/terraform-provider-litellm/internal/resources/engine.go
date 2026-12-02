@@ -696,23 +696,46 @@ func (r *generic) create(ctx context.Context, plan Values) (Values, diag.Diagnos
 			err = fmt.Errorf("the resource was created but cannot be read back")
 		}
 		apiDiag(&diags, summary, err)
-		return provisional, diags
+		return r.withoutFollowUp(provisional, plan), diags
 	}
 	vals = next
-	if read := r.asRead(vals); r.hasFollowUp(plan, read) {
-		updated, d := r.update(ctx, plan, read)
+	if r.hasConfiguredFollowUp(plan) {
+		// What the gateway holds is judged from its own answer only: a field it does not echo is
+		// not applied, whatever the plan says.
+		held, _, err := r.viewOnly(ctx, vals)
+		if err != nil {
+			apiDiag(&diags, summary, err)
+			return r.withoutFollowUp(provisional, plan), diags
+		}
+		updated, d := r.update(ctx, plan, held)
 		diags.Append(d...)
 		if updated == nil {
-			return provisional, diags
+			return r.withoutFollowUp(provisional, plan), diags
 		}
 		vals = updated
+		after, _, err := r.viewOnly(ctx, vals)
+		if err != nil {
+			apiDiag(&diags, summary, err)
+			return r.withoutFollowUp(provisional, plan), diags
+		}
+		if missing := r.unreflected(plan, after); len(missing) > 0 {
+			diags.AddError(summary, "the gateway created the resource but does not reflect "+strings.Join(missing, ", ")+" after the follow-up update; the resource is kept in the state tainted without those settings")
+			return withoutAttrs(provisional, missing), diags
+		}
 	}
-	if t := r.spec.Toggle; t != nil && plan[t.Attr].B && !plan[t.Attr].Null && !plan[t.Attr].Unknown && !vals[t.Attr].B {
-		if err := r.toggle(ctx, vals, true); err != nil {
+	if t := r.spec.Toggle; t != nil && plan[t.Attr].B && !plan[t.Attr].Null && !plan[t.Attr].Unknown {
+		held, _, err := r.viewOnly(ctx, vals)
+		if err != nil {
 			apiDiag(&diags, summary, err)
 			return nullUnknown(vals), diags
 		}
-		vals[t.Attr] = Val{B: true}
+		if held[t.Attr].Null || !held[t.Attr].B {
+			if err := r.toggle(ctx, vals, true); err != nil {
+				apiDiag(&diags, summary, err)
+				return nullUnknown(vals), diags
+			}
+			vals[t.Attr] = Val{B: true}
+		}
 	}
 	return nullUnknown(vals), diags
 }
@@ -753,29 +776,83 @@ func (r *generic) createSingleton(ctx context.Context, plan Values) (Values, dia
 	return r.update(ctx, plan, state)
 }
 
-// asRead is vals as the gateway holds them: write-only attributes are not known to it.
-func (r *generic) asRead(vals Values) Values {
-	out := cloneVals(vals)
+// viewOnly reads the resource into values built from the gateway's answer alone: only the id and the
+// attributes that select a route are carried over, every other attribute the view does not carry is
+// null.
+func (r *generic) viewOnly(ctx context.Context, vals Values) (Values, bool, error) {
+	base := Values{}
+	for _, a := range r.spec.AllAttrs() {
+		base[a.Name] = Val{Null: true}
+	}
+	for name, v := range vals {
+		a, _ := r.spec.Attr(name)
+		if name == "id" || a.NoBody || contains(r.spec.QueryAttrs, name) {
+			base[name] = v
+		}
+	}
+	return r.refresh(ctx, base)
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// hasConfiguredFollowUp reports whether a mutable attribute outside the create body is configured:
+// it is then always sent in a follow-up update.
+func (r *generic) hasConfiguredFollowUp(plan Values) bool {
 	for _, a := range r.spec.Attrs {
-		if a.WriteOnly {
-			out[a.Name] = Val{Null: true}
+		if a.NoCreate && a.Mutable && !a.NoBody && !plan[a.Name].Null && !plan[a.Name].Unknown {
+			return true
+		}
+	}
+	return false
+}
+
+// unreflected names the configured follow-up attributes the gateway's own view does not hold with the
+// configured value. Write-only attributes are never in a view and cannot be checked; a JSON
+// attribute must be present (its text can differ).
+func (r *generic) unreflected(plan, held Values) []string {
+	var out []string
+	for _, a := range r.spec.Attrs {
+		want := plan[a.Name]
+		if !a.NoCreate || !a.Mutable || a.NoBody || a.WriteOnly || want.Null || want.Unknown {
+			continue
+		}
+		got := held[a.Name]
+		switch {
+		case got.Null || got.Unknown:
+			out = append(out, a.Name)
+		case a.Kind != KindJSON && !got.equal(want):
+			out = append(out, a.Name)
 		}
 	}
 	return out
 }
 
-// hasFollowUp reports whether a mutable attribute outside the create body was configured and the
-// gateway does not already hold that value.
-func (r *generic) hasFollowUp(plan, read Values) bool {
-	if r.spec.Update != UpdatePatch {
-		return false
-	}
+// withoutFollowUp is vals without the configured follow-up attributes: until the gateway has shown them,
+// the state must not claim them.
+func (r *generic) withoutFollowUp(vals, plan Values) Values {
+	var names []string
 	for _, a := range r.spec.Attrs {
-		if a.NoCreate && a.Mutable && !a.NoBody && !plan[a.Name].Null && !plan[a.Name].Unknown && !plan[a.Name].equal(read[a.Name]) {
-			return true
+		if a.NoCreate && a.Mutable && !a.NoBody && !plan[a.Name].Null && !plan[a.Name].Unknown {
+			names = append(names, a.Name)
 		}
 	}
-	return false
+	return withoutAttrs(vals, names)
+}
+
+// withoutAttrs is vals with the named attributes null.
+func withoutAttrs(vals Values, names []string) Values {
+	out := cloneVals(vals)
+	for _, n := range names {
+		out[n] = Val{Null: true}
+	}
+	return out
 }
 
 // ---- update ----
