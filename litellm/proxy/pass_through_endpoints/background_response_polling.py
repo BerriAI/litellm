@@ -459,13 +459,9 @@ async def _credentialed(
     for start in range(0, len(collections), VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE):
         if len(found) >= slots:
             break
-        batch: Final = collections[start : start + VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE]
-        answers: Final = await asyncio.gather(
-            *(_credential_or_none(poll_headers, url, timeout_seconds) for url in batch)
-        )
-        credentials: Final = {
-            url: headers for url, headers in zip(batch, answers, strict=True) if headers is not None
-        }
+        batch = collections[start : start + VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE]
+        answers = await asyncio.gather(*(_credential_or_none(poll_headers, url, timeout_seconds) for url in batch))
+        credentials = {url: headers for url, headers in zip(batch, answers, strict=True) if headers is not None}
         found.extend(
             (creator, credentials[creator.upstream_url])
             for creator in candidates
