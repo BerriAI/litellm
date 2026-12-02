@@ -1,25 +1,29 @@
-//! Which calls run the gateway plugins (design §8.6, §8.23): the rerun a plugin asked for does
-//! not run them again, because the plugin would meet itself; a guarded round of a tool loop is a
-//! client-facing call and keeps them. The guardrails are bound apart from the plugins
-//! (`svc.guardrails` in the pipeline's `freeze`, appended to the plugins as `bound.bindings`), so
-//! a rerun keeps the guardrails its call carries; those are run and refused per round by
-//! `app::mcp::round::a_block_guardrail_on_a_later_round_refuses_that_round_and_keeps_earlier_rounds`.
+//! Which calls run the gateway plugins (design §8.6, §8.23): only a call that is not internal and
+//! the rounds of a tool loop that serve a client (`InternalCall::run_gateway_plugins`). A guardrail
+//! judge call, a sub call and the rerun a plugin asked for do not: a plugin must not rewrite the
+//! model call of a guardrail, and a rerun would meet the plugin that asked for it. The guardrails
+//! are bound apart from the plugins (`svc.guardrails` in the pipeline's `freeze`, appended to the
+//! chain as `bound.bindings`), so they do not depend on that choice; a guarded round runs them as
+//! tested by `app::mcp::round::a_block_guardrail_on_a_later_round_refuses_that_round_and_keeps_earlier_rounds`.
 //!
-//! D2 exception: the upstream is the rig's typed `StubChat`; the plugin is a counter.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_app::auth::Principal;
+use litellm_app::guardrails::binder::RequestModelsFactory;
+use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::inference::CallScope;
 use litellm_app::mcp::bridge::RoundModel;
 use litellm_app::mcp::round::PipelineRoundModel;
 use litellm_app::plugins::rerun::RerunModel;
 use litellm_app::plugins::runtime::PipelineRerun;
 use litellm_app::plugins::{DuringScope, FailureMode, PluginBinding, PluginMode};
+use litellm_app::subcall::{SubCallOpts, SubCallShape};
+use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::{ApiKeyId, RequestId};
+use litellm_ports::guardrail::{ModelCallRequest, ModelCaller};
 use litellm_ports::plugin::{
     CallContextView, HookSet, Plugin, PluginResult, PrincipalSummary, ResponseView,
 };
@@ -29,7 +33,7 @@ use ulid::Ulid;
 
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::rig::{Rig, chat as chat_body};
-use crate::app::subcall::{request, stocked_with};
+use crate::app::subcall::{parent_of, request, runner, stocked_with};
 use crate::support::bounded;
 
 #[derive(Default)]
@@ -152,7 +156,7 @@ async fn a_plugin_rerun_does_not_re_enter_the_plugin_that_asked_for_it() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn a_guarded_round_of_a_tool_loop_still_runs_the_gateway_plugins() {
+async fn a_tool_loop_round_is_seen_by_the_gateway_plugins() {
     bounded(async {
         let (counts, binding) = counting();
         let rig = stocked_with("plugin_rerun_round", Setup::default(), vec![binding]).await;
@@ -173,6 +177,74 @@ async fn a_guarded_round_of_a_tool_loop_still_runs_the_gateway_plugins() {
             "a round keeps the plugins"
         );
         assert_eq!(counts.post.load(Ordering::SeqCst), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_guardrail_judge_call_is_not_seen_by_a_gateway_plugin() {
+    bounded(async {
+        let (counts, binding) = counting();
+        let rig = stocked_with("plugin_rerun_judge", Setup::default(), vec![binding]).await;
+        let parent = parent_of(&rig, UsageOrigin::System).await;
+        counts.pre.store(0, Ordering::SeqCst);
+        counts.post.store(0, Ordering::SeqCst);
+        let models = PipelineModels::default();
+        models.connect(&rig.services());
+        let caller = models.for_request(&parent.principal, parent.request_id.unwrap());
+        caller
+            .0
+            .call(
+                "chat",
+                ModelCallRequest {
+                    system: None,
+                    user: "judge this".to_owned(),
+                    max_output_tokens: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            counts.pre.load(Ordering::SeqCst),
+            0,
+            "a plugin saw the judge call"
+        );
+        assert_eq!(counts.post.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_sub_call_is_not_seen_by_a_gateway_plugin() {
+    bounded(async {
+        let (counts, binding) = counting();
+        let rig = stocked_with("plugin_rerun_subcall", Setup::default(), vec![binding]).await;
+        let parent = parent_of(&rig, UsageOrigin::User).await;
+        counts.pre.store(0, Ordering::SeqCst);
+        counts.post.store(0, Ordering::SeqCst);
+        runner(&rig)
+            .chat(
+                &parent,
+                request("chat"),
+                SubCallOpts {
+                    timeout: Duration::from_secs(30),
+                    shape: SubCallShape::Independent,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            counts.pre.load(Ordering::SeqCst),
+            0,
+            "a plugin saw the sub call"
+        );
+        assert_eq!(counts.post.load(Ordering::SeqCst), 0);
         rig.close().await;
     })
     .await;

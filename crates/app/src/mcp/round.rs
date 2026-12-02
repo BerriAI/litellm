@@ -82,7 +82,7 @@ impl<A: ApiAuthentication + 'static> PipelineRoundModel<A> {
             origin: UsageOrigin::User,
             single_attempt: false,
             part_index: round,
-            skip_plugins: false,
+            run_gateway_plugins: true,
         };
         let CallResponse { body, .. } = self
             .pipeline

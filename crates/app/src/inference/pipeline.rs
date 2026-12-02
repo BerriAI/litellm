@@ -290,10 +290,11 @@ pub struct InternalCall {
     /// The `part_index` of the call's operations: the round of a tool loop whose rounds share one
     /// request id. Zero for every other call.
     pub part_index: u32,
-    /// Set only for the rerun a built-in plugin asked for: the gateway plugins do not run on it,
-    /// because the plugin would meet itself. Every other internal call, a guarded round of a tool
-    /// loop included, keeps them.
-    pub skip_plugins: bool,
+    /// Whether the gateway plugins run on the call. Off for every internal call but the turns of a
+    /// tool loop that serve a client: a guardrail's own model call must not be rewritten by a
+    /// plugin, a sub call is not the client's request, and the rerun a plugin asked for would
+    /// meet that plugin. A call that is not internal always runs them.
+    pub run_gateway_plugins: bool,
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -649,7 +650,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 &row,
                 &mut req,
                 &controls,
-                (&guardrails, origin.4.is_some_and(|call| call.skip_plugins)),
+                (
+                    &guardrails,
+                    origin.4.is_none_or(|call| call.run_gateway_plugins),
+                ),
             ))
             .await?;
         let plugin_controls = scope.take_controls();
@@ -852,12 +856,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         row: &ModelGroupRow,
         req: &mut E::Req,
         controls: &RequestControls,
-        (bound, skip_plugins): (&BoundGuardrails, bool),
+        (bound, run_plugins): (&BoundGuardrails, bool),
     ) -> Result<(PluginChain, CallContextView), AppError> {
-        // The rerun a plugin asked for does not run the gateway plugins again: the plugin would
-        // meet itself. The guardrails are bound apart from them (`bound`, from `svc.guardrails`), so
-        // a rerun keeps whatever guardrails its call carries.
-        let own: &[PluginBinding] = if skip_plugins { &[] } else { &self.svc.plugins };
+        // An internal call runs the gateway plugins only when it says so ([`InternalCall`]). The
+        // guardrails are bound apart from them (`bound`, from `svc.guardrails`), so they do not
+        // depend on this choice.
+        let own: &[PluginBinding] = if run_plugins { &self.svc.plugins } else { &[] };
         let bindings: Vec<PluginBinding> = own.iter().chain(&bound.bindings).cloned().collect();
         if E::stream(req)
             && bindings.iter().any(|binding| {
