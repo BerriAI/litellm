@@ -71,6 +71,21 @@ def test_registry_models_resolve_on_their_published_endpoints(
     assert (info["mode"], info["supported_endpoints"]) == (mode, list(endpoints))
 
 
+def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: None, prices: CostMap) -> None:
+    model: Final = "gemini/gemini-4-live-translate"
+    row: Final = prices[model]
+    usage: Final = Usage(
+        prompt_tokens=10,
+        completion_tokens=15,
+        prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=10, text_tokens=0),
+        completion_tokens_details=CompletionTokensDetailsWrapper(audio_tokens=12, text_tokens=3),
+    )
+
+    assert litellm.cost_per_token(model=model, usage_object=usage) == pytest.approx(
+        (10 * row["input_cost_per_audio_token"], 12 * row["output_cost_per_audio_token"])
+    )
+
+
 @pytest.mark.parametrize(
     "model",
     ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"),
