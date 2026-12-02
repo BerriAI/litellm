@@ -1894,8 +1894,9 @@ async def _update_single_user_helper(
         # the link is dropped instead, which is what makes the documented clear actually clear.
         non_default_values["object_permission_id"] = None
 
-    # Pop agent_max_budget before writing to LiteLLM_UserTable (stored in LiteLLM_UserAgentSpend).
-    agent_max_budget_patch: Final = non_default_values.pop("agent_max_budget", None)
+    # Drop agent_max_budget before writing to LiteLLM_UserTable (stored in LiteLLM_UserAgentSpend).
+    if "agent_max_budget" in non_default_values:
+        del non_default_values["agent_max_budget"]
 
     # Perform the update
     response: Mapping[str, object] | None = None
@@ -1935,13 +1936,15 @@ async def _update_single_user_helper(
             response = inserted_user_row  # pyright: ignore[reportAssignmentType]  # insert_data returns a prisma row
 
     if response is not None:
-        if isinstance(agent_max_budget_patch, Mapping):
-            target_agent_user_id: Final = non_default_values.get("user_id")
+        if user_request.agent_max_budget is not None:
+            target_agent_user_id: Final[object] = (
+                non_default_values["user_id"] if "user_id" in non_default_values else None
+            )
             if isinstance(target_agent_user_id, str):
                 try:
                     await AgentBudgetStore(prisma_client).apply_user_agent_max_budget(
                         user_id=target_agent_user_id,
-                        agent_max_budget=agent_max_budget_patch,
+                        agent_max_budget=user_request.agent_max_budget,
                     )
                 except (ValueError, TypeError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc

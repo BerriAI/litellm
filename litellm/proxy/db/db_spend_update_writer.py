@@ -1160,7 +1160,7 @@ class DBSpendUpdateWriter:
                 return False
 
             await self.record_ai_tool_spend(prisma_client, team_id, user_id, billable_cost, request_fields)
-            payload_agent_id: Final = payload.get("agent_id")
+            payload_agent_id: Final[object] = payload["agent_id"] if "agent_id" in payload else None
             await self.record_agent_spend(
                 prisma_client,
                 payload_agent_id if isinstance(payload_agent_id, str) else None,
@@ -1275,12 +1275,15 @@ class DBSpendUpdateWriter:
             return
         if not spend or spend <= 0:
             return
-        await AgentBudgetStore(prisma_client).record_spend(
-            agent_id=agent_id,
-            team_id=team_id,
-            user_id=user_id,
-            spend=spend,
-        )
+        try:
+            await AgentBudgetStore(prisma_client).record_spend(
+                agent_id=agent_id,
+                team_id=team_id,
+                user_id=user_id,
+                spend=spend,
+            )
+        except Exception:  # noqa: BLE001  # optional agent spend accounting cannot interrupt core spend updates
+            verbose_proxy_logger.debug("Failed to record agent budget spend for agent_id=%s", agent_id)
 
     async def record_ai_tool_spend(
         self,

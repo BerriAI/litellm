@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Final
 
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, UserAPIKeyAuth
@@ -90,12 +91,17 @@ async def load_agent_caller_user(user_api_key_auth: UserAPIKeyAuth) -> LiteLLM_U
     return user_object
 
 
+_METADATA_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
 def allows_caller_user_attribution(user_api_key_auth: UserAPIKeyAuth) -> bool:
     """Whether this agent key explicitly opted into billing and budget attribution to the calling user."""
     if not user_api_key_auth.agent_id:
         return False
-    metadata: Final = user_api_key_auth.metadata
-    return isinstance(metadata, Mapping) and metadata.get("allow_caller_user_attribution") is True
+    metadata: Final[object] = getattr(user_api_key_auth, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return False
+    return _METADATA_ADAPTER.validate_python(metadata).get("allow_caller_user_attribution") is True
 
 
 async def resolve_caller_user_attribution(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKeyAuth:

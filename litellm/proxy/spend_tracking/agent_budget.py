@@ -2,11 +2,12 @@ import inspect
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm import BudgetExceededError
+from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy.common_utils.timezone_utils import compute_budget_reset_at, get_budget_reset_settings
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 AgentBudgetDuration: TypeAlias = Literal["1d", "7d", "30d"]
 WILDCARD_AGENT_ID: Final = "*"
 _DURATION_MAP: Final[Mapping[str, AgentBudgetDuration]] = {"1d": "1d", "7d": "7d", "30d": "30d"}
+_BUDGET_ENTRY_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
 
 def _parse_limit(raw_limit: object) -> float | None:
@@ -46,7 +48,7 @@ def _parse_budget_entry(raw: object) -> tuple[float | None, AgentBudgetDuration 
         return None, None, True
     if not isinstance(raw, Mapping):
         raise TypeError("Agent budget entry must be an object with budget_limit/max_budget and optional time_period.")
-    entry: Final = cast(Mapping[object, object], raw)  # cast-ok: narrowed by isinstance(raw, Mapping)
+    entry: Final = _BUDGET_ENTRY_ADAPTER.validate_python(raw)
     raw_limit: Final = entry.get("budget_limit") if "budget_limit" in entry else entry.get("max_budget")
     has_duration: Final = "time_period" in entry or "budget_duration" in entry
     raw_duration: Final = entry.get("time_period") if "time_period" in entry else entry.get("budget_duration")
@@ -233,7 +235,8 @@ async def _read_counter(counter_key: str, fallback_spend: float) -> float:
     if redis_usage_cache is None:
         return fallback_spend
     try:
-        raw: Final[object] = await redis_usage_cache.async_get_cache(key=counter_key)
+        with service_target("spend_counters"):
+            raw: Final[object] = await redis_usage_cache.async_get_cache(key=counter_key)
         if isinstance(raw, (int, float)):
             return max(fallback_spend, float(raw))
         if isinstance(raw, str):
@@ -249,7 +252,8 @@ async def _increment_counter(prisma: "PrismaClient", counter_key: str, spend: fl
     if redis_usage_cache is None:
         return
     try:
-        _ = await redis_usage_cache.async_increment(key=counter_key, value=spend)
+        with service_target("spend_counters"):
+            _ = await redis_usage_cache.async_increment(key=counter_key, value=spend)
     except Exception:  # noqa: BLE001  # redis counter update is best-effort; DB remains authoritative
         verbose_proxy_logger.debug("Failed to increment agent budget redis counter %s", counter_key)
 

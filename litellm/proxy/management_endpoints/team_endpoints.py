@@ -3188,9 +3188,11 @@ async def update_team(
         if "router_settings" in updated_kv and updated_kv["router_settings"] is not None:
             updated_kv["router_settings"] = safe_dumps(updated_kv["router_settings"])
 
-        # Pop agent_max_budget / team_member_agent_max_budget (stored in LiteLLM_TeamAgentSpend).
-        updated_kv.pop("agent_max_budget", None)
-        updated_kv.pop("team_member_agent_max_budget", None)
+        # Drop agent_max_budget / team_member_agent_max_budget (stored in LiteLLM_TeamAgentSpend).
+        if "agent_max_budget" in updated_kv:
+            del updated_kv["agent_max_budget"]
+        if "team_member_agent_max_budget" in updated_kv:
+            del updated_kv["team_member_agent_max_budget"]
 
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
         team_update_data: Final[Mapping[str, object]] = updated_kv
@@ -5962,7 +5964,7 @@ async def team_info(
         )
         agent_budget_available: Final = AgentBudgetStore.is_available(prisma_client)
         agent_budget_store: Final = AgentBudgetStore(prisma_client) if agent_budget_available else None
-        team_agent_usage: Final = (
+        team_agent_usage: Final[Mapping[str, Mapping[str, object]]] = (
             build_agent_budget_usage_map(await agent_budget_store.list_team(team_id))
             if agent_budget_store is not None
             else {}
