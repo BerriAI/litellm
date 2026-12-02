@@ -2033,8 +2033,11 @@ def _should_skip_optional_params(field_name: str, field_annotation: object) -> b
 
 
 def _is_ui_hidden(field: "FieldInfo") -> bool:
-    extra: Final = field.json_schema_extra
-    return isinstance(extra, dict) and extra.get("ui_hidden") is True
+    match field.json_schema_extra:
+        case {"ui_hidden": True}:
+            return True
+        case _:
+            return False
 
 
 def _unwrap_optional_type(field_annotation: object) -> object:

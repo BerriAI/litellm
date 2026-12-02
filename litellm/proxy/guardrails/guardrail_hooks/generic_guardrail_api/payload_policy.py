@@ -325,11 +325,12 @@ def shape_payload(
     sent_messages: Final = (
         map_messages_image_urls(texted_messages, _omit_image) if policy.shapes_messages else texted_messages
     )
-    shaped: Final = MappingProxyType(
+    sent_text_list: Final[list[JsonValue]] = list(sent_texts)  # mutable-ok: the HTTP client takes JSON lists
+    shaped: Final[Mapping[str, JsonValue]] = MappingProxyType(
         {
             **dumped,
             "structured_messages": sent_messages,
-            "texts": None if dumped_texts is None else list(sent_texts),
+            "texts": None if dumped_texts is None else sent_text_list,
         }
     )
     return ShapedPayload(

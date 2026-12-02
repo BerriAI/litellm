@@ -374,6 +374,6 @@ class GenericGuardrailAPIResponse:
             images=data.get("images"),
             tools=data.get("tools"),
             stream_holdback_chars=stream_holdback_chars,
-            structured_messages=structured_messages_from_json(data.get("structured_messages")),
+            structured_messages=structured_messages_from_json(fields.get("structured_messages")),
             tool_calls=fields.get("tool_calls"),
         )

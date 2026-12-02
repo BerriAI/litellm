@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Final, Literal, Optional
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError, to_jsonable_python
-from typing_extensions import TypeIs
 
 from litellm._logging import verbose_proxy_logger
 from litellm._version import version as litellm_version
@@ -63,6 +62,7 @@ _SENT_TOOL_CALLS: Final[TypeAdapter[tuple[Mapping[str, object], ...] | None]] = 
     tuple[Mapping[str, object], ...] | None
 )
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
+_PARTS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _DECODED_JSON: Final = TypeAdapter(object)
 
 # Headers whose values are forwarded as-is (case-insensitive). Glob patterns supported (e.g. x-stainless-*, x-litellm*).
@@ -193,15 +193,23 @@ def _sanitize_inbound_headers(
     return sanitized or None
 
 
+def _header_mapping(value: object) -> Mapping[object, object] | None:
+    headers: Final = as_str_mapping(value)
+    return None if headers is None else {**headers}
+
+
+def _headers_in(container: object) -> Mapping[object, object] | None:
+    fields: Final = as_str_mapping(container)
+    return _header_mapping(fields.get("headers")) if fields is not None else None
+
+
 def _logged_inbound_headers(details: Mapping[str, object]) -> Mapping[object, object] | None:
     litellm_params: Final = as_str_mapping(details.get("litellm_params", {}))
-    metadata: Final = as_str_mapping(litellm_params.get("metadata", {})) if litellm_params is not None else None
-    headers: Final = metadata.get("headers", None) if metadata is not None else None
-    return headers if isinstance(headers, dict) else None
+    return _headers_in(litellm_params.get("metadata", {})) if litellm_params is not None else None
 
 
 def _extract_inbound_headers(
-    request_data: dict,
+    request_data: Mapping[str, object],
     logging_obj: Optional["LiteLLMLoggingObj"],
     extra_allowlist: set[str] | None = None,
 ) -> dict[str, str] | None:
@@ -215,43 +223,36 @@ def _extract_inbound_headers(
     - response hooks: fallback to logging_obj.model_call_details
     """
     # 1) Most common path (proxy): full request context in proxy_server_request
-    headers = request_data.get("proxy_server_request", {}).get("headers")
-    if headers:
-        return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
-
     # 2) Some guardrails pass proxy_server_request as request_data itself
-    headers = request_data.get("headers")
-    if headers:
-        return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
-
     # 3) Pre-call: headers stored in request metadata
-    metadata_headers: Final = (request_data.get("metadata") or {}).get("headers")
-    if metadata_headers:
-        return _sanitize_inbound_headers(metadata_headers, extra_allowlist=extra_allowlist)
-
-    litellm_metadata_headers: Final = (request_data.get("litellm_metadata") or {}).get("headers")
-    if litellm_metadata_headers:
-        return _sanitize_inbound_headers(litellm_metadata_headers, extra_allowlist=extra_allowlist)
+    for headers in (
+        _headers_in(request_data.get("proxy_server_request")),
+        _header_mapping(request_data.get("headers")),
+        _headers_in(request_data.get("metadata")),
+        _headers_in(request_data.get("litellm_metadata")),
+    ):
+        if headers:
+            return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
 
     # 4) Post-call: headers not present on response; fallback to logging object
     if logging_obj and getattr(logging_obj, "model_call_details", None):
         try:
             details: Final = logging_obj.model_call_details or {}
-            headers = _logged_inbound_headers(details)
-            if headers:
-                return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
+            logged_headers: Final = _logged_inbound_headers(details)
+            if logged_headers:
+                return _sanitize_inbound_headers(logged_headers, extra_allowlist=extra_allowlist)
         except Exception:
             pass
 
     return None
 
 
-def _is_part_list(value: object) -> TypeIs[Sequence[object]]:  # guard-ok: trivial isinstance narrowing
-    return isinstance(value, list)
+def _part_list_or_none(value: object) -> tuple[object, ...] | None:
+    return _PARTS.validate_python(value) if isinstance(value, list) else None
 
 
 def _as_posted_json(value: object) -> JsonValue:
-    """httpx encodes the body with the stdlib codec, so the rows an echo is compared with must go through it too"""
+    """The body is encoded by httpx with the stdlib codec, so the rows an echo is compared with must go through it too"""
     posted: Final[JsonValue] = json.loads(  # pyright: ignore[reportAny]  # untyped stdlib parse of json.dumps output
         json.dumps(value, default=to_jsonable_python)
     )
@@ -261,8 +262,8 @@ def _as_posted_json(value: object) -> JsonValue:
 def _row_as_sent(dumped: JsonValue, caller: Mapping[str, object]) -> JsonValue:
     """The request model dumps a part list holding any part it rejects as [], so such a row is sent with the
     caller's content"""
-    caller_content: Final = caller.get("content")
-    if not isinstance(dumped, dict) or not _is_part_list(caller_content):
+    caller_content: Final = _part_list_or_none(caller.get("content"))
+    if not isinstance(dumped, dict) or caller_content is None:
         return dumped
     dumped_content: Final = dumped.get("content")
     if isinstance(dumped_content, list) and len(dumped_content) == len(caller_content):
@@ -396,6 +397,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         num_retries: int | None = None,
         async_handler: AsyncHTTPHandler | None = None,
         fresh_handler_factory: Callable[[], AsyncHTTPHandler] | None = None,
+        guardrail_name: str | None = None,
         **kwargs,
     ):
         self.async_handler = async_handler or get_async_httpx_client(
@@ -458,13 +460,13 @@ class GenericGuardrailAPI(CustomGuardrail):
             max_messages=max_messages,
             max_text_chars=max_text_chars,
             strip_patterns=strip_patterns,
-            guardrail_name=kwargs.get("guardrail_name"),
+            guardrail_name=guardrail_name,
         )
 
         # Set supported event hooks
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
 
-        super().__init__(**kwargs)
+        super().__init__(guardrail_name=guardrail_name, **kwargs)
 
         verbose_proxy_logger.debug("Generic Guardrail API initialized with api_base: %s", self.api_base)
 
