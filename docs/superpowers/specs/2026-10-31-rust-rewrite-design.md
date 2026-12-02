@@ -4355,6 +4355,8 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 
 规则：① 脱敏在结算事务写入 `event_payloads` **之前**完成，未脱敏正文不落库；② 目的地级还可再声明 `content = none`（更严格）；③ Responses 正文（§8.15）与缓存（§8.5）不受此策略影响，各自独立；④ 错误消息中的正文按 `redact_messages_in_exceptions` 等价开关处理，告警（§8.22）只引用 request_id，不复制正文；⑤ 凭证、Authorization 头、`SecretValue` 永不进入事件（§8.9 的 SecretRedactor）。
 
+**请求级 `litellm.logging.redact = true` 的已定规则（协调员裁定，2026-12-02）**：该请求的请求日志不写任何正文（比"脱敏后的正文"更严），事件正文最多为 `Redacted`；请求日志没有 `allow_request_override`，因此不存在放宽路径。
+
 #### 8.19.9 用户自定义 callback 的替代（generic_api webhook）
 
 - 事件以 `IntegrationEvent` JSON schema 推送，`log_format ∈ {json_array, ndjson, single}`（与旧一致），`event_kinds` 过滤（对应旧 `event_types`）。
