@@ -1,0 +1,316 @@
+//! `litellm_settings.service_callback: [prometheus_system]`: every call the gateway's Redis clients
+//! and database pools make is recorded into the process's metrics, as Python's
+//! `PrometheusServicesLogger` records the calls `RedisCache`, the Rust Redis client it hosts and
+//! its SQLx pools report. The decision is read once at boot, like the clients and pools it reports
+//! for, which a reload keeps.
+
+use std::sync::Arc;
+
+use litellm_callbacks_prometheus::services::{Service, ServiceCall, ServiceOutcome, Services};
+use litellm_circuit_breaker::{State, Transition};
+use litellm_config::{Config, Value};
+use litellm_db::{Observer, Outcome, QueryEvent};
+use litellm_redis_client::{
+    CallEvent, FailureKind, Operation, Outcome as RedisOutcome, RedisEvents,
+};
+
+/// The `service_callback` entry for the Prometheus services logger.
+const PROMETHEUS_SYSTEM: &str = "prometheus_system";
+
+/// What Python names a failed native database call by.
+const DATABASE_ERROR_CLASS: &str = "NativeDatabaseError";
+
+/// Whether the config's `service_callback` is `prometheus_system` alone, the one service callback
+/// the gateway records.
+pub(crate) fn is_prometheus_system(config: &Config) -> bool {
+    matches!(
+        config.litellm_settings.service_callback.as_deref(),
+        Some([Value::String(name)]) if name == PROMETHEUS_SYSTEM
+    )
+}
+
+fn record(services: &Services, call: &ServiceCall<'_>) {
+    if let Err(error) = services.record(call) {
+        tracing::warn!(service = ?call.service, %error, "recording a service call failed");
+    }
+}
+
+/// The database's round trips, logged at debug and recorded when `services` is set.
+pub(crate) struct DatabaseEvents {
+    pub(crate) services: Option<Arc<Services>>,
+}
+
+impl Observer for DatabaseEvents {
+    fn record(&self, event: QueryEvent) {
+        let failure = match &event.outcome {
+            Outcome::Succeeded => None,
+            Outcome::Failed(failure) => Some(failure.as_str()),
+        };
+        tracing::debug!(
+            call = event.call.call_type,
+            table = event.call.table,
+            duration = ?event.duration,
+            failure,
+            "database operation"
+        );
+        let Some(services) = &self.services else {
+            return;
+        };
+        let outcome = match failure {
+            None => ServiceOutcome::Succeeded,
+            Some(_) => ServiceOutcome::Failed {
+                error_class: DATABASE_ERROR_CLASS,
+                function_name: event.call.call_type,
+            },
+        };
+        record(
+            services,
+            &ServiceCall {
+                service: Service::Postgres,
+                duration: event.duration,
+                outcome,
+            },
+        );
+    }
+}
+
+/// The Redis clients' calls, handed to `logged` and recorded when `services` is set.
+pub(crate) struct RedisCalls {
+    pub(crate) logged: Arc<dyn RedisEvents>,
+    pub(crate) services: Option<Arc<Services>>,
+}
+
+/// The redis-py exception class `RedisCache` would have caught, so `error_class` keeps its
+/// labels. A call the open breaker refused never reached Redis and is not recorded.
+fn error_class(kind: FailureKind) -> Option<&'static str> {
+    match kind {
+        FailureKind::Timeout => Some("TimeoutError"),
+        FailureKind::Transport => Some("ConnectionError"),
+        FailureKind::Server => Some("ResponseError"),
+        FailureKind::Decode => Some("InvalidResponse"),
+        FailureKind::BreakerOpen => None,
+    }
+}
+
+fn call_type(operation: Operation) -> &'static str {
+    match operation {
+        Operation::Command(name) => name,
+        Operation::Script => "eval",
+        Operation::Pipeline { .. } => "pipeline",
+    }
+}
+
+impl RedisEvents for RedisCalls {
+    fn call(&self, event: &CallEvent) {
+        self.logged.call(event);
+        let Some(services) = &self.services else {
+            return;
+        };
+        let outcome = match event.outcome {
+            RedisOutcome::Succeeded => ServiceOutcome::Succeeded,
+            RedisOutcome::Failed(kind) => match error_class(kind) {
+                Some(error_class) => ServiceOutcome::Failed {
+                    error_class,
+                    function_name: call_type(event.operation),
+                },
+                None => return,
+            },
+        };
+        record(
+            services,
+            &ServiceCall {
+                service: Service::Redis,
+                duration: event.duration,
+                outcome,
+            },
+        );
+    }
+
+    fn breaker(&self, transition: &Transition<State>) {
+        self.logged.breaker(transition);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use litellm_callbacks_prometheus::{
+        ManualClock, SeriesLimits,
+        exposition::{Scrape, render},
+        families::default_store,
+    };
+    use litellm_db::Call;
+    use rstest::{fixture, rstest};
+
+    use super::*;
+
+    #[fixture]
+    fn store() -> Arc<litellm_callbacks_prometheus::Store> {
+        Arc::new(
+            default_store(
+                SeriesLimits::default(),
+                Box::new(ManualClock::default()),
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{error}")),
+        )
+    }
+
+    fn services(store: &Arc<litellm_callbacks_prometheus::Store>) -> Arc<Services> {
+        Arc::new(Services::register(store.clone()).unwrap_or_else(|error| panic!("{error}")))
+    }
+
+    fn scrape(store: &litellm_callbacks_prometheus::Store) -> String {
+        render(
+            store,
+            &Scrape {
+                names: Vec::new(),
+                is_created_written: false,
+            },
+        )
+    }
+
+    struct Silent;
+
+    impl RedisEvents for Silent {
+        fn call(&self, _: &CallEvent) {}
+
+        fn breaker(&self, _: &Transition<State>) {}
+    }
+
+    fn redis_call(operation: Operation, outcome: RedisOutcome) -> CallEvent {
+        CallEvent {
+            operation,
+            duration: Duration::from_millis(3),
+            outcome,
+        }
+    }
+
+    #[rstest]
+    #[case::alone("litellm_settings:\n  service_callback: [prometheus_system]\n", true)]
+    #[case::one_string("litellm_settings:\n  service_callback: prometheus_system\n", true)]
+    #[case::beside_another(
+        "litellm_settings:\n  service_callback: [prometheus_system, datadog]\n",
+        false
+    )]
+    #[case::another("litellm_settings:\n  service_callback: [datadog]\n", false)]
+    #[case::empty("litellm_settings:\n  service_callback: []\n", false)]
+    #[case::unset("litellm_settings: {}\n", false)]
+    fn only_prometheus_system_alone_is_recorded(#[case] yaml: &str, #[case] expected: bool) {
+        let config = Config::from_yaml(yaml).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(is_prometheus_system(&config), expected);
+    }
+
+    #[rstest]
+    #[case::timeout(FailureKind::Timeout, "TimeoutError")]
+    #[case::transport(FailureKind::Transport, "ConnectionError")]
+    #[case::server(FailureKind::Server, "ResponseError")]
+    #[case::decode(FailureKind::Decode, "InvalidResponse")]
+    fn a_failed_redis_call_is_counted_under_the_redis_py_class(
+        store: Arc<litellm_callbacks_prometheus::Store>,
+        #[case] kind: FailureKind,
+        #[case] class: &str,
+    ) {
+        let calls = RedisCalls {
+            logged: Arc::new(Silent),
+            services: Some(services(&store)),
+        };
+        calls.call(&redis_call(
+            Operation::Command("GET"),
+            RedisOutcome::Failed(kind),
+        ));
+        let text = scrape(&store);
+        assert!(text.contains(&format!(
+            "litellm_redis_failed_requests_total{{error_class=\"{class}\",function_name=\"GET\",redis=\"redis\"}} 1.0\n"
+        )));
+        assert!(text.contains("litellm_redis_total_requests_total{redis=\"redis\"} 1.0\n"));
+    }
+
+    #[rstest]
+    fn a_call_the_open_breaker_refused_is_not_recorded(
+        store: Arc<litellm_callbacks_prometheus::Store>,
+    ) {
+        let calls = RedisCalls {
+            logged: Arc::new(Silent),
+            services: Some(services(&store)),
+        };
+        calls.call(&redis_call(
+            Operation::Command("GET"),
+            RedisOutcome::Failed(FailureKind::BreakerOpen),
+        ));
+        assert!(!scrape(&store).contains("litellm_redis_total_requests_total{"));
+    }
+
+    #[rstest]
+    #[case::script(Operation::Script, "eval")]
+    #[case::pipeline(Operation::Pipeline { ops: 2 }, "pipeline")]
+    fn a_failed_script_or_pipeline_is_named_as_python_names_it(
+        store: Arc<litellm_callbacks_prometheus::Store>,
+        #[case] operation: Operation,
+        #[case] function_name: &str,
+    ) {
+        let calls = RedisCalls {
+            logged: Arc::new(Silent),
+            services: Some(services(&store)),
+        };
+        calls.call(&redis_call(
+            operation,
+            RedisOutcome::Failed(FailureKind::Server),
+        ));
+        assert!(scrape(&store).contains(&format!(
+            "litellm_redis_failed_requests_total{{error_class=\"ResponseError\",function_name=\"{function_name}\",redis=\"redis\"}} 1.0\n"
+        )));
+    }
+
+    #[rstest]
+    fn a_successful_redis_call_observes_its_latency(
+        store: Arc<litellm_callbacks_prometheus::Store>,
+    ) {
+        let calls = RedisCalls {
+            logged: Arc::new(Silent),
+            services: Some(services(&store)),
+        };
+        calls.call(&redis_call(
+            Operation::Command("SET"),
+            RedisOutcome::Succeeded,
+        ));
+        let text = scrape(&store);
+        assert!(text.contains("litellm_redis_latency_count{redis=\"redis\"} 1.0\n"));
+        assert!(text.contains("litellm_redis_total_requests_total{redis=\"redis\"} 1.0\n"));
+    }
+
+    #[rstest]
+    #[case::succeeded(
+        Outcome::Succeeded,
+        "litellm_postgres_latency_count{postgres=\"postgres\"} 1.0\n"
+    )]
+    #[case::failed(
+        Outcome::Failed("pool timed out".to_owned()),
+        "litellm_postgres_failed_requests_total{error_class=\"NativeDatabaseError\",function_name=\"find_unique\",postgres=\"postgres\"} 1.0\n"
+    )]
+    fn a_database_round_trip_is_recorded_as_postgres(
+        store: Arc<litellm_callbacks_prometheus::Store>,
+        #[case] outcome: Outcome,
+        #[case] series: &str,
+    ) {
+        let events = DatabaseEvents {
+            services: Some(services(&store)),
+        };
+        events.record(QueryEvent {
+            call: Call {
+                call_type: "find_unique",
+                table: Some("LiteLLM_VerificationToken"),
+                operation: None,
+            },
+            started_at: std::time::SystemTime::UNIX_EPOCH,
+            duration: Duration::from_millis(4),
+            outcome,
+        });
+        let text = scrape(&store);
+        assert!(text.contains(series));
+        assert!(
+            text.contains("litellm_postgres_total_requests_total{postgres=\"postgres\"} 1.0\n")
+        );
+    }
+}

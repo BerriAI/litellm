@@ -167,7 +167,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
     let file = document.clone().resolve(secrets()).await?;
     let resources = Resources::build(&file)?;
     let environment = resources.environment.clone();
-    let connected = crate::db::connect(&file, &resources.secrets).await?;
+    let connected = crate::db::connect(&file, &resources.secrets, None).await?;
     let Some((pools, database)) = connected.pools() else {
         let on = store_model_in_db(
             file.general_settings.store_model_in_db,
