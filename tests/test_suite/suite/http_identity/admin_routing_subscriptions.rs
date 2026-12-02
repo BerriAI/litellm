@@ -17,12 +17,12 @@ use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
-use litellm_ports::tenancy::NewOrg;
+use litellm_ports::tenancy::{NewMembership, NewOrg};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
 use super::admin_identity::{AdminRig, Browser, code};
-use super::{Base, body_json, body_json_or_null, header};
+use super::{Base, PASSWORD, body_json, body_json_or_null, header};
 
 /// The two route groups over `base`, for the rig that merges them.
 pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge) -> Router {
@@ -898,4 +898,184 @@ async fn agent_spend_counts_each_call_once_and_is_read_as_its_owners() {
     let (status, refused, _) = get(&rig, &oa, &format!("{}&group_by=provider", uri(private))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(field_paths(&refused), ["group_by"]);
+}
+
+fn agent_key(team: impl ToString, name: &str) -> Value {
+    json!({"team_id": team.to_string(), "name": name, "scopes": ["inference"]})
+}
+
+async fn key_agent(rig: &AdminRig, key: &str) -> Option<Ulid> {
+    let key: litellm_domain::ids::ApiKeyId = key.parse().unwrap();
+    sqlx::query_scalar!(
+        "SELECT agent_id FROM api_keys WHERE id = $1",
+        to_uuid(key.ulid())
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap()
+    .map(litellm_infra_postgres::ids::from_uuid)
+}
+
+#[tokio::test]
+async fn an_agent_key_acts_as_its_agent_shows_its_secret_once_and_keeps_the_agent_on_rotation() {
+    let rig = AdminRig::new("agent_key").await;
+    platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let team = rig.base.team;
+    let mine = agent(&rig, Some(org), "key-agent").await;
+    let uri = format!("/admin/v1/agents/{mine}/keys");
+
+    let (status, made) = post(&rig, &oa, &uri, "k1", &agent_key(team, "agent-key")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let secret = made["secret"].as_str().unwrap().to_owned();
+    let key = made["key_id"].as_str().unwrap().to_owned();
+    assert_eq!(key_agent(&rig, &key).await, Some(mine));
+    // The plaintext is stored nowhere: the row holds its hash and prefix only.
+    let stored = sqlx::query!(
+        "SELECT key_hash, key_prefix FROM api_keys WHERE id = $1",
+        to_uuid(key.parse::<litellm_domain::ids::ApiKeyId>().unwrap().ulid())
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_ne!(stored.key_hash.as_deref(), Some(secret.as_bytes()));
+    assert!(secret.starts_with(stored.key_prefix.as_deref().unwrap()));
+
+    // A retry never shows the secret again.
+    let (status, again) = post(&rig, &oa, &uri, "k1", &agent_key(team, "agent-key")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&again), "secret_already_issued");
+    assert!(!again.to_string().contains(&secret));
+    // The same key and body for another agent is another request.
+    let other_agent = agent(&rig, Some(org), "other-agent").await;
+    let (status, mismatch) = post(
+        &rig,
+        &oa,
+        &format!("/admin/v1/agents/{other_agent}/keys"),
+        "k1",
+        &agent_key(team, "agent-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code(&mismatch), "idempotency_mismatch");
+
+    // The keys of the agent are the ones listed with its id, and the key shows the agent.
+    let plain = {
+        let (status, made) = post(&rig, &oa, "/admin/v1/keys", "k2", &agent_key(team, "plain")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        made["key_id"].as_str().unwrap().to_owned()
+    };
+    let (status, listed, _) = get(&rig, &oa, &format!("/admin/v1/keys?agent_id={mine}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [key.as_str()]);
+    assert!(!listed.to_string().contains(&secret));
+    let (_, shown, _) = get(&rig, &oa, &format!("/admin/v1/keys/{key}")).await;
+    assert_eq!(shown["agent_id"], json!(mine.to_string()));
+    let (_, shown, _) = get(&rig, &oa, &format!("/admin/v1/keys/{plain}")).await;
+    assert_eq!(shown["agent_id"], Value::Null);
+    assert_eq!(key_agent(&rig, &plain).await, None);
+
+    // A rotation is the same agent's key: the successor never loses the agent.
+    let (status, rotated) = post_plain_idem(&rig, &oa, &format!("/admin/v1/keys/{key}/rotate"), "k3").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let successor = rotated["key_id"].as_str().unwrap();
+    assert_ne!(successor, key);
+    assert_eq!(key_agent(&rig, successor).await, Some(mine));
+}
+
+async fn post_plain_idem(rig: &AdminRig, who: &Browser, uri: &str, idem: &str) -> (StatusCode, Value) {
+    let resp = who
+        .write(Method::POST, uri)
+        .header("idempotency-key", idem)
+        .json(&json!({}))
+        .send(&rig.app)
+        .await;
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+#[tokio::test]
+async fn an_agent_key_needs_the_agent_and_its_owner_to_match_the_keys_organization() {
+    let rig = AdminRig::new("agent_key_refusals").await;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let org = rig.base.org;
+    let team = rig.base.team;
+    let other = second_org(&rig).await;
+    let mine = agent(&rig, Some(org), "mine").await;
+    let foreign = agent(&rig, Some(other), "foreign").await;
+    let global = agent(&rig, None, "global").await;
+    let key_uri = |agent: Ulid| format!("/admin/v1/agents/{agent}/keys");
+    let org_admin_user: String = sqlx::query_scalar!(
+        "SELECT id FROM users WHERE email = $1",
+        "org-admin@example.test"
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap()
+    .to_string();
+    let owned = |name: &str| {
+        let mut body = agent_key(team, name);
+        body["owner"] = json!({"user_id": litellm_domain::ids::UserId::new(
+            litellm_infra_postgres::ids::from_uuid(org_admin_user.parse().unwrap())
+        ).to_string()});
+        body
+    };
+
+    // An organization's administrator manages its own agents only: not a gateway-wide agent,
+    // another organization's, or one that does not exist (which looks the same).
+    for (idem, agent) in [("r1", global), ("r2", foreign), ("r3", Ulid::new())] {
+        let (status, refused) = post(&rig, &oa, &key_uri(agent), idem, &agent_key(team, "k")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{idem}");
+        assert_eq!(code(&refused), "forbidden", "{idem}");
+    }
+    // A key of one organization never acts as another organization's agent, whoever asks.
+    let (status, _) = post(&rig, &admin, &key_uri(foreign), "r4", &owned("k")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The platform may bind a key to a gateway-wide agent, and to an organization's own.
+    let (status, _) = post(&rig, &admin, &key_uri(global), "r5", &owned("k")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = post(&rig, &admin, &key_uri(mine), "r6", &owned("k2")).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Writing keys is not managing agents: a team administrator cannot make an agent key.
+    let user = rig
+        .base
+        .user_with_password("team-admin@example.test", PASSWORD)
+        .await;
+    rig.base
+        .tenancy
+        .add_membership(
+            &rig.base.root,
+            NewMembership {
+                user,
+                org,
+                team: Some(team),
+                project: None,
+                role: Role::TeamAdmin,
+            },
+        )
+        .await
+        .unwrap();
+    let ta = rig.login("team-admin@example.test", PASSWORD).await;
+    let (status, _) = post(&rig, &ta, "/admin/v1/keys", "r7", &agent_key(team, "plain")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, refused) = post(&rig, &ta, &key_uri(mine), "r8", &agent_key(team, "agent")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code(&refused), "forbidden");
+    let bound = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM api_keys WHERE agent_id = $1"#,
+        to_uuid(mine)
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(bound, 1, "only the platform's key is bound to the agent");
 }

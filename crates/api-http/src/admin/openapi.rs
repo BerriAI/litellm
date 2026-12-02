@@ -56,6 +56,7 @@ pub struct KeyView {
     pub default_tags: Vec<String>,
     pub expires_at: Option<String>,
     pub origin: String,
+    pub agent_id: Option<String>,
     pub version: u64,
     pub deleted: bool,
 }
@@ -226,6 +227,7 @@ pub struct GrantBody {
     ),
     paths(
         super::keys::create,
+        super::keys::create_agent,
         super::keys::rotate,
         super::keys::claim,
         super::keys::revoke,

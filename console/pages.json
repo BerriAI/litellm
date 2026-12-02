@@ -1101,7 +1101,10 @@
         "/admin/v1/agents/{id}",
         "/admin/v1/agents/discover",
         "/admin/v1/agents/{id}/kill-switch",
-        "/admin/v1/agents/{id}/make-public"
+        "/admin/v1/agents/{id}/make-public",
+        "/admin/v1/agents/{id}/keys",
+        "/admin/v1/keys",
+        "/admin/v1/spend"
       ],
       "depends": [
         "P9"

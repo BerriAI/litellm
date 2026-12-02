@@ -5756,6 +5756,11 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - `message/stream` 在打开流时客户端离开，按 `PartialEvidence` 结算并计入输入 token（请求可能已到达 agent），只有策略拒绝等确定未发出的情况才是 `NotInvoked`。
 - `tasks/resubscribe` 只是接着已计费的任务读事件，不再按 token 计费，但流打开期间持有并发许可（`AGENT_STREAM_SHAPE`，不预占预算），其余转发方法只计 rpm。已知限制：原连接断开后才送达的输出不计量，对 token 计价的 agent 不计费，原因是计费以发起任务的那次调用为准；转发方法不预占预算，所以已耗尽预算不会拦住它们（它们本身不产生费用）。
 
+**实现回写（2026-12-02，agent key 与 agent spend 的管理面）**
+- agent key：`POST /admin/v1/agents/{id}/keys`，请求体与 `POST /admin/v1/keys` 相同，由同一套 key 机制签发（`Keys::create_agent`）：secret 只在这一次回复里出现、库里只存哈希与前缀，重试得 409 `secret_already_issued`，同一 `Idempotency-Key` 与同一请求体用于另一个 agent 是 422 `idempotency_mismatch`。除 `keys:write` 外，调用者还必须对 agent 的归属者有 `agents:write`，且 agent 只能是 key 所在组织自己的或全局的（组织 key 不会以另一个组织的 agent 身份行事，平台管理员也一样）；不存在的 agent 对非平台管理员与无权限同样是 403。`GET /admin/v1/keys?agent_id=` 与 key 视图的 `agent_id` 给出 agent 的 key；轮换的后继 key 沿用 `agent_id`。数据面把 `api_keys.agent_id` 作为 actor 与收窄头仍属 Task 31，未接入。
+- agent spend：`GET /admin/v1/spend?scope_type=agent&scope_id=<agent id>` 读 `spend_rollups` 中 `resource_kind = agent` 的 `org_team` 行（每个 operation 恰好一行，所以每次调用只计一次，不受调用方组织影响）；agent 按其归属者读授权（`Read(Spend)` 于归属组织，全局 agent 只有平台角色读得到，读不到的 agent 与不存在的 agent 同为 404，不读任何 spend 的调用者 403），只支持 `group_by=resource`。
+- 无合同，阻塞：agent 的 `identity-providers`。设计只把旧 `/v1/agents/identity/providers`（可信 JWT issuer 列表）与 `/v1/agents/{id}/identity` 归入 "agents（含 identity）"，没有给出可信 issuer 的来源（旧系统取全局 JWT 配置，新系统有平台级与组织级 `identity_providers`）与组织 agent 能否信任平台级 issuer，托管身份的绑定写入也属 Task 31。待用户裁定。
+
 **实现回写（E-P9T54-A2A，数据面装配）**
 - A2A 路由（卡片 `GET /a2a/{agent}/.well-known/agent-card.json|agent.json` 与 JSON-RPC `POST /a2a/{agent}`、`/a2a/{agent}/message/send`、`/v1/a2a/{agent}/message/send`）只挂在数据面，与推理路由共用认证、准入与计费服务；`AgentCaller` 由 `PgAgentRepo`（系统团队 sealer）、`HttpA2aClient`（出站池，`[http.egress] allow_private_cidrs` 作为 `PrivateAllowed` 后端可达的内部网络）、与 passthrough 相同的凭证解析器构成。
 - 卡片要写网关自己的地址，所以路由需要 `server.public_base_url`；未配置时不挂载并在启动时记 `a2a_routes_not_mounted`，不用监听地址猜测一个卡片地址。
@@ -6081,6 +6086,12 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 请求计费：订阅覆盖的 deployment 照常结算（`settlement_basis` 按 §8.7.1 的证据规则），operation 的 `charge_policy = MeteredOnly`（原因 `subscription_covered`，§8.18.1）：金额按目录计算写入 UsageEvent 与 rollup 的 `metered_only_cost`，不计入预算账户与计费 spend。**[设计方决定]** 这样预算不会被订阅覆盖的请求消耗，与旧系统"展示固定费用、请求标记为订阅覆盖"的语义一致。
 - `fixed_cost` 由查询时计算，不写账本。
 - 路由：`/admin/v1/subscription-accounts` 的 CRUD 加 `/usage`。RBAC：全局账户需 platform_admin，组织私有账户需 org_admin。
+
+**实现回写（2026-12-02，订阅账户管理面，P9 Task 49b 的管理部分）**
+- 路由：`GET/POST /admin/v1/subscription-accounts`、`GET/PATCH/DELETE /{id}`（`If-Match`，创建带 `Idempotency-Key`）、`GET /usage?start_date&end_date`。授权：写 `Write(SubscriptionAccounts)` 于账户的归属组织（全局账户只有 platform_admin，组织账户只有该组织的 org_admin）；读与 usage 为 `Read(SubscriptionAccounts)`（platform_admin、platform_viewer、org_admin），列表与 usage 只含调用者可见作用域（组织管理员看不到全局账户），读不到任何账户的调用者 403，看不到的单个账户 404。
+- 账户字段按 DDL：`name`（必填，归属者内唯一）、`provider`（只接受 `SUBSCRIPTION_BACKED_PROVIDERS`，当前只有 `chatgpt`）、`account_id`（与 provider 在归属者内唯一）、`label`、`monthly_fee`（0 至 1e12 的十进制）、`currency`（三位大写）、`billing_period_start`。PATCH 只改 `name`、`label`、`monthly_fee`、`currency`、`billing_period_start`；`provider` 与 `account_id` 标识账户，不可改。DELETE 是软删除，不清除 deployment 的 `subscription_account_id`（旧系统删除费用行后请求仍标记为订阅覆盖）。
+- usage：每个账户一行 `{account, deployments（链接的模型组名）, billing_periods, fixed_cost}`，币种取自账户自身，不跨币种合并；周期按旧 `billing_periods_starting_within` 对等（锚日取月末回退，周期起点落在区间内才计）；区间最长 3660 天，`end_date` 早于 `start_date` 为 422。
+- 顺延：订阅覆盖的 `charge_policy = MeteredOnly`（设计第 3 条）尚未接入结算：deployments 管理面还不写 `subscription_account_id`，快照也不读它，结算项不会转 `MeteredOnly`。接入前账户只是展示用的固定费用。
 
 ---
 
@@ -6522,6 +6533,12 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - `GET /auto_router/session?session_id=`（旧行为已核实，`auto_router_endpoints.py:1033-1090`：任何 key 可调用，只返回该 key 自己写入的 `LiteLLM_AutoRouterSession` DB 汇总行，无记录 404；不返回 Redis 亲和状态）：新系统读 `smart_router_session_rollups`（主体为调用 key），字段 `{session_id, router, router_type, turns, last_model, spend, savings_estimated_turns, savings_estimated_actual_spend, saved_spend, baseline_spend, savings_estimated_baseline_spend, baseline_model, baseline_models}`；汇总异步刷新，尚无记录返回 404；路径 `GET /admin/v1/router-profiles/session?session_id=`（对任何已登录主体与 key 开放，供 `litellm statusline` 使用）。会话亲和状态（Redis `lgw:saff:*`）另提供 `GET /admin/v1/router-profiles/{id}/affinity?session_id=`（admin 视图，能力增强，**[设计方决定]**）。
 - `POST /auto_router/availability`：返回授权额度，`allowances[{key, limit, remaining, used_by_this_router, available}]`，数据来自 §8.17 的 limits。旧规则对等：非 admin 只能查本 team 中自己创建的路由器。
 - 以上全部对应到 `/admin/v1/router-profiles/*`。
+
+**实现回写（2026-12-02，router-profiles 管理面，P9 Task 44b 的 CRUD 与 validate）**
+- 路由：`GET/POST /admin/v1/router-profiles`、`GET/PATCH/DELETE /{id}`、`POST /validate`（无 `{id}`，按请求体里的 `org_id` 与 `kind` 校验，不写库）。授权：写与 validate 为 `Write(RouterProfiles)` 于归属组织（全局 profile 只有 platform_admin，组织 profile 只有该组织的 org_admin，org_admin 对全局行写入得 403、读得 404）；读为 `Read(RouterProfiles)`（platform_admin、platform_viewer、org_admin），列表只含可见作用域。
+- 写入前由 `domain::smart_routing::profile` 解析并校验 `config`（未知成员一律拒绝，错放位置的键报 `unknown_field`），默认目标规则按 kind 的既有规则；校验失败为 422，`fields[]` 的 `path` 是配置内路径、`reason` 是规则名。tier、embedding、classifier 与默认目标引用的 model group 必须对归属者可用：全局 profile 只能指向全局组；组织 profile 可指向本组织私有组，以及授予整个组织（grants 的 `org_id`）的全局组，授予单个 team 或 project 的全局组不算；引用 `smart_router` 组为 `nested_router`。
+- `kind` 与归属者不可改；PATCH 的 `config` 是整份文档的替换，每次更新 `version` 加一并 bump 归属者的配置 revision（语义路由的 embedding 随 version 重建）。DELETE 在仍有未删除 model group 引用该 profile 时为 409 `cascade_conflict`（`model_groups`）。
+- 顺延：`AutoRouter` 门控（`auto_router:<capability>` 计数，未授权每种能力最多 1 个）未接入，因为设计没有给出 config 到能力（heuristic_v2、capability 分类器、llm_v2、customization）的映射，这一规则需要用户裁定后再做；`test-routing`、`benchmarks`、`shadow-evals`、`adaptive-state`、`session`、`availability` 依赖路由执行器与 rollup 的展示面（Task 45 与 46），未实现。
 
 #### 8.24.8 provider 预算路由、tag 路由、请求优先级、子调用计费
 
