@@ -3286,12 +3286,25 @@ async def test_retrieve__managed_batch_still_accounts_inline_without_a_poller(re
 
 
 @pytest.mark.asyncio
-async def test_retrieve__raw_batch_id_is_untouched_by_the_poller_handoff(retrieve_harness, openai_env_creds):
-    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
-        await call_retrieve(retrieve_harness, "batch-raw-xyz")
+@pytest.mark.parametrize(
+    ("poller_owns_it", "batch_ignore_default_logging"),
+    ((True, True), (False, None)),
+    ids=("left_to_the_poller_that_bills_it", "accounted_inline_when_the_poller_does_not_bill_it"),
+)
+async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills_it(
+    retrieve_harness, poller_owns_it, batch_ignore_default_logging
+):
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=poller_owns_it)),
+    ):
+        await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
 
-    metadata = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
-    assert metadata.get("batch_ignore_default_logging") is None
+    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
+    assert metadata.get("batch_ignore_default_logging") is batch_ignore_default_logging
 
 
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:

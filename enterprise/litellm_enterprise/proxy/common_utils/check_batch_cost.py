@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from dataclasses import replace as dataclasses_replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
@@ -62,6 +63,8 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
     "stale_expired",
 )
 
+UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
+
 
 class _ReadableFileContent(Protocol):
     async def read(self) -> bytes: ...
@@ -95,6 +98,12 @@ def _team_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.Li
 def _row_metadata(row: object) -> dict[str, object]:
     metadata: Final = getattr(row, "metadata", None)
     return cast(dict[str, object], metadata) if isinstance(metadata, dict) else {}  # cast-ok: prisma Json object column
+
+
+@dataclass(frozen=True, slots=True)
+class _UnmanagedBatchModel:
+    llm_provider: str
+    bare_model_name: str
 
 
 class CheckBatchCost:
@@ -243,6 +252,13 @@ class CheckBatchCost:
             **({"batch_processed": False} if self._has_batch_processed_column else {}),
         }
 
+    async def _set_aside_unroutable_job(self, job: "ManagedObjectRow") -> None:
+        if self._has_unified_id_without_model(job):
+            await self._retire_job(job, "unified object id has no model id")
+            return
+        if job.status in TERMINAL_MANAGED_OBJECT_STATUSES and self._never_costs_unmanaged_batch(job):
+            await self._retire_job(job, "it is a finished unmanaged batch this poller never costs")
+
     async def _retire_job(self, job: "ManagedObjectRow", reason: str) -> None:
         """
         Take a row that can never be costed out of the poll page. Leaving it selectable
@@ -302,9 +318,9 @@ class CheckBatchCost:
     ) -> None:
         """Give a claimed row back once billing it failed, so a later poll cycle retries it.
 
-        Safe to match on batch_processed=True: while this poller is active the retrieve
-        path leaves the column alone (batch_cost_poller_is_active), so a true value here
-        is always this pod's own claim.
+        Safe to match on batch_processed=True: the retrieve path never clears the column
+        and leaves alone every row this poller owns, so a true value here is always this
+        pod's own claim.
         """
         if not self._has_batch_processed_column:
             return
@@ -451,37 +467,15 @@ class CheckBatchCost:
                 return None
             return model_id, get_batch_id_from_unified_batch_id(decoded)
 
-        if self._track_unmanaged_batch_cost:
-            from litellm.llms.bedrock.batches.transformation import (
-                BedrockBatchesConfig,
+        if not self._track_unmanaged_batch_cost:
+            verbose_proxy_logger.info(
+                f"Skipping job {unified_object_id} because it is not a valid unified object id"
             )
-            from litellm.llms.vertex_ai.batches.transformation import (
-                VertexAIBatchTransformation,
-            )
+            self._record_error(prom_logger, "invalid_unified_id")
+            return None
 
-            input_file_id = self._get_input_file_id(job)
-            if VertexAIBatchTransformation.is_unmanaged_gcs_batch_input_file_id(
-                input_file_id
-            ):
-                assert input_file_id is not None  # narrowed by is_unmanaged_gcs_batch_input_file_id
-                return self._resolve_unmanaged_provider_routing(
-                    job=job,
-                    prom_logger=prom_logger,
-                    llm_provider="vertex_ai",
-                    bare_model_name=VertexAIBatchTransformation.get_bare_model_name_from_gcs_file(
-                        input_file_id
-                    ),
-                )
-            if BedrockBatchesConfig.is_unmanaged_s3_batch_input_file_id(input_file_id):
-                assert input_file_id is not None  # narrowed by is_unmanaged_s3_batch_input_file_id
-                return self._resolve_unmanaged_provider_routing(
-                    job=job,
-                    prom_logger=prom_logger,
-                    llm_provider="bedrock",
-                    bare_model_name=BedrockBatchesConfig.get_bare_model_name_from_s3_file(
-                        input_file_id
-                    ),
-                )
+        unmanaged_model: Final = self._unmanaged_batch_model(job)
+        if unmanaged_model is None:
             verbose_proxy_logger.info(
                 f"Skipping job {unified_object_id}: not a recognized unmanaged batch "
                 "(no gs:// or s3:// input_file_id with an embedded model)"
@@ -489,33 +483,53 @@ class CheckBatchCost:
             self._record_error(prom_logger, "invalid_unified_id")
             return None
 
-        verbose_proxy_logger.info(
-            f"Skipping job {unified_object_id} because it is not a valid unified object id"
-        )
-        self._record_error(prom_logger, "invalid_unified_id")
-        return None
-
-    def _resolve_unmanaged_provider_routing(
-        self,
-        job: "ManagedObjectRow",
-        prom_logger: Optional["PrometheusLogger"],
-        llm_provider: str,
-        bare_model_name: str,
-    ) -> Optional[Tuple[str, str]]:
-        stored_model_id: Final = self._get_stored_model_id(job)
-        if stored_model_id is not None and self._batch_deployment_exists(stored_model_id):
-            return stored_model_id, job.unified_object_id
-
-        deployment_id = self._get_deployment_id_for_bare_model(bare_model_name, llm_provider)
+        deployment_id: Final = self._unmanaged_batch_deployment_id(job, unmanaged_model)
         if deployment_id is None:
             verbose_proxy_logger.info(
-                f"Skipping unmanaged {llm_provider} batch {job.unified_object_id}: no {llm_provider} "
-                f"deployment configured for model {bare_model_name}"
+                f"Skipping unmanaged {unmanaged_model.llm_provider} batch {unified_object_id}: "
+                f"no {unmanaged_model.llm_provider} deployment configured for model {unmanaged_model.bare_model_name}"
             )
             self._record_error(prom_logger, "unmanaged_no_matching_deployment")
             return None
 
-        return deployment_id, job.unified_object_id
+        return deployment_id, unified_object_id
+
+    def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
+        if not self._track_unmanaged_batch_cost or job.status in UNPOLLED_BATCH_STATUSES:
+            return False
+        unmanaged_model: Final = self._unmanaged_batch_model(job)
+        return unmanaged_model is not None and self._unmanaged_batch_deployment_id(job, unmanaged_model) is not None
+
+    def _never_costs_unmanaged_batch(self, job: "ManagedObjectRow") -> bool:
+        return not self._track_unmanaged_batch_cost or self._unmanaged_batch_model(job) is None
+
+    @classmethod
+    def _unmanaged_batch_model(cls, job: "ManagedObjectRow") -> _UnmanagedBatchModel | None:
+        from litellm.llms.bedrock.batches.transformation import BedrockBatchesConfig
+        from litellm.llms.vertex_ai.batches.transformation import VertexAIBatchTransformation
+
+        input_file_id: Final = cls._get_input_file_id(job)
+        if input_file_id is None:
+            return None
+        if VertexAIBatchTransformation.is_unmanaged_gcs_batch_input_file_id(input_file_id):
+            return _UnmanagedBatchModel(
+                llm_provider="vertex_ai",
+                bare_model_name=VertexAIBatchTransformation.get_bare_model_name_from_gcs_file(input_file_id),
+            )
+        if BedrockBatchesConfig.is_unmanaged_s3_batch_input_file_id(input_file_id):
+            return _UnmanagedBatchModel(
+                llm_provider="bedrock",
+                bare_model_name=BedrockBatchesConfig.get_bare_model_name_from_s3_file(input_file_id),
+            )
+        return None
+
+    def _unmanaged_batch_deployment_id(
+        self, job: "ManagedObjectRow", unmanaged_model: _UnmanagedBatchModel
+    ) -> str | None:
+        stored_model_id: Final = self._get_stored_model_id(job)
+        if stored_model_id is not None and self._batch_deployment_exists(stored_model_id):
+            return stored_model_id
+        return self._get_deployment_id_for_bare_model(unmanaged_model.bare_model_name, unmanaged_model.llm_provider)
 
     def _get_deployment_id_for_bare_model(
         self, bare_model_name: str, llm_provider: str
@@ -1143,14 +1157,7 @@ class CheckBatchCost:
                     where={
                         "file_purpose": "batch",
                         "batch_processed": False,
-                        "status": {
-                            "not_in": [
-                                "failed",
-                                "expired",
-                                "cancelled",
-                                "stale_expired",
-                            ]
-                        },
+                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},
                     },
                 )
                 self.batch_processed_support_confirmed = True
@@ -1168,8 +1175,7 @@ class CheckBatchCost:
         for job in jobs:
             routing = self._resolve_job_routing(job, prom_logger)
             if routing is None:
-                if self._has_unified_id_without_model(job):
-                    await self._retire_job(job, "unified object id has no model id")
+                await self._set_aside_unroutable_job(job)
                 continue
             model_id, batch_id = routing
 

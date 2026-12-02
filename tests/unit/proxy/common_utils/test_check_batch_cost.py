@@ -75,8 +75,13 @@ def _batch_cost_result(
     )
 
 
+_UNMANAGED_VERTEX_INPUT_FILE_ID: Final = (
+    "gs://bucket/litellm-vertex-files/publishers/google/models/gemini-2.5-flash/abc.jsonl"
+)
+
+
 def _unmanaged_vertex_file_object(
-    input_file_id="gs://bucket/litellm-vertex-files/publishers/google/models/gemini-2.5-flash/abc.jsonl",
+    input_file_id=_UNMANAGED_VERTEX_INPUT_FILE_ID,
     status="validating",
 ):
     """A LiteLLMBatch JSON blob shaped like what the managed-files hook stores for an
@@ -4525,3 +4530,50 @@ def test_a_404_without_an_output_identity_remains_retryable(output_file_id: str 
 
     error: Final = NotFoundError(message="Output file not found", model="test", llm_provider="openai")
     assert CheckBatchCost._is_output_file_gone_at_provider(error, output_file_id) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("track_unmanaged_batch_cost", "input_file_id", "db_status", "after_the_poll"),
+    (
+        (False, _UNMANAGED_VERTEX_INPUT_FILE_ID, "completed", ("completed", True)),
+        (True, "file-abc-123", "completed", ("completed", True)),
+        (True, _UNMANAGED_VERTEX_INPUT_FILE_ID, "completed", ("completed", False)),
+        (False, _UNMANAGED_VERTEX_INPUT_FILE_ID, "validating", ("validating", False)),
+    ),
+    ids=(
+        "finished_with_unmanaged_tracking_off",
+        "finished_without_a_model_in_its_input_file",
+        "finished_without_a_matching_deployment_yet",
+        "unfinished_with_unmanaged_tracking_off",
+    ),
+)
+async def test_a_finished_unmanaged_batch_the_poller_never_costs_leaves_the_poll_page(
+    track_unmanaged_batch_cost: bool,
+    input_file_id: str,
+    db_status: str,
+    after_the_poll: tuple[str, bool],
+) -> None:
+    from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
+
+    row: Final = _FakeManagedObjectRow()
+    row.status = db_status
+    row.unified_object_id = "8823717160934178816"
+    row.file_object = _unmanaged_vertex_file_object(input_file_id=input_file_id, status=db_status)
+    router: Final = MagicMock()
+    router.registry.return_value.resolve.return_value = None
+    router.registry.return_value.deployments.return_value = []
+    router.aretrieve_batch = AsyncMock()
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = None
+    poller: Final = CheckBatchCost(
+        proxy_logging_obj=proxy_logging_obj,
+        prisma_client=TestMultiPodBatchCostClaim._prisma(row, []),
+        llm_router=router,
+        track_unmanaged_batch_cost=track_unmanaged_batch_cost,
+    )
+
+    await poller.check_batch_cost()
+
+    assert (row.status, row.batch_processed) == after_the_poll
+    router.aretrieve_batch.assert_not_awaited()
