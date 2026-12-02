@@ -5,4 +5,5 @@ mod memory;
 mod plugin_admin;
 mod skills;
 mod traces;
+mod ui_plugins;
 mod workflows;

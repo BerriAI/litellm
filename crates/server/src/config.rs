@@ -253,6 +253,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) harness: HarnessSection,
     #[serde(default)]
+    pub(crate) ui_plugins: UiPluginsSection,
+    #[serde(default)]
     pub(crate) sandbox_client: SandboxClientSection,
     #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
@@ -394,6 +396,7 @@ impl BootstrapConfig {
         self.prompts.check()?;
         self.a2a.check()?;
         self.harness.check(self.server.public_base_url())?;
+        self.ui_plugins.check()?;
         self.sandbox_client.check()?;
         self.mcp.check()?;
         self.public_catalog.check()?;
@@ -1671,6 +1674,73 @@ fn de_opt_secret_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretRef
     de_secret_ref(d).map(Some)
 }
 
+/// `[ui_plugins]` (design §8.23.21): how long an identity claim of a plugin is good, how much the
+/// plugin proxy carries in one request or answer, and the headers that carry keys in this
+/// deployment besides the gateway's own (they are never sent on to a plugin).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct UiPluginsSection {
+    #[serde(deserialize_with = "de_duration")]
+    claim_lifetime: Duration,
+    #[serde(deserialize_with = "de_byte_size")]
+    max_body_bytes: u64,
+    custom_key_headers: Vec<String>,
+}
+
+impl Default for UiPluginsSection {
+    fn default() -> Self {
+        UiPluginsSection {
+            claim_lifetime: Duration::from_secs(30),
+            max_body_bytes: 10 << 20,
+            custom_key_headers: Vec::new(),
+        }
+    }
+}
+
+const MIN_CLAIM_LIFETIME_SECONDS: u64 = 5;
+const MAX_CLAIM_LIFETIME_SECONDS: u64 = 300;
+const MIN_PROXY_BODY_BYTES: u64 = 1024;
+const MAX_PROXY_BODY_BYTES: u64 = 100 << 20;
+
+impl UiPluginsSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "ui_plugins.claim_lifetime",
+            self.claim_lifetime.as_secs(),
+            MIN_CLAIM_LIFETIME_SECONDS,
+            MAX_CLAIM_LIFETIME_SECONDS,
+        )?;
+        within(
+            "ui_plugins.max_body_bytes",
+            self.max_body_bytes,
+            MIN_PROXY_BODY_BYTES,
+            MAX_PROXY_BODY_BYTES,
+        )?;
+        for name in &self.custom_key_headers {
+            if http::HeaderName::from_bytes(name.as_bytes()).is_err()
+                || name.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                return Err(invalid(
+                    "ui_plugins.custom_key_headers",
+                    "each entry must be a lowercase HTTP header name",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn claim_lifetime_seconds(&self) -> i64 {
+        i64::try_from(self.claim_lifetime.as_secs()).unwrap_or(i64::MAX)
+    }
+
+    pub(crate) fn max_body_bytes(&self) -> usize {
+        usize::try_from(self.max_body_bytes).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn custom_key_headers(&self) -> Vec<String> {
+        self.custom_key_headers.clone()
+    }
+}
 /// A non-zero humantime duration (`"30s"`, `"6h"`).
 fn de_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
     let raw = String::deserialize(d)?;

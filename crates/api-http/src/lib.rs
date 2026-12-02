@@ -44,4 +44,5 @@ pub mod skill_hub;
 mod session_summary;
 pub mod skills_local;
 pub mod ui_config;
+pub mod ui_plugins;
 pub mod workflows;

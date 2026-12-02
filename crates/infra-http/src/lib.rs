@@ -19,6 +19,7 @@ mod resolver;
 pub mod runner;
 mod stream;
 mod txt;
+pub mod ui_plugin;
 mod upload;
 pub mod ws;
 

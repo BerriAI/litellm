@@ -76,6 +76,7 @@ pub(super) struct AdminRig {
     pub(super) base: Base,
     pub(super) app: Router,
     pub(super) delivery: Recording,
+    pub(super) plugins: super::admin_ui_plugins::Handles,
 }
 
 struct NoWebhookSecrets;
@@ -170,6 +171,12 @@ impl Browser {
         Req::new(method, uri)
             .cookie(&self.cookies)
             .header("x-csrf-token", &self.csrf)
+    }
+
+    /// The session cookies without the CSRF header: what a script that cannot read the console's
+    /// CSRF cookie sends.
+    pub(super) fn write_without_csrf(&self, method: Method, uri: &str) -> Req {
+        Req::new(method, uri).cookie(&self.cookies)
     }
 }
 
@@ -270,8 +277,9 @@ impl AdminRig {
             Arc::clone(&providers),
         ));
         let (invitations, delivery) = build_onboarding(&base);
+        let api = Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator)));
         let admin_auth = AdminAuth::new(
-            Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator))),
+            Arc::clone(&api),
             Arc::clone(&base.sessions),
             public_edge.clone(),
         );
@@ -603,6 +611,12 @@ impl AdminRig {
             super::admin_pricing::routes(&base, admin_auth.clone(), public_edge.clone());
         let passthrough_routes =
             super::admin_passthrough::routes(&base, admin_auth.clone(), public_edge.clone());
+        let (plugin_routes, plugins) = super::admin_ui_plugins::routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+            Arc::clone(&api),
+        );
         let app = admin_router(state)
             .merge(me_routes)
             .merge(ops_routes)
@@ -628,11 +642,13 @@ impl AdminRig {
             .merge(models_routes)
             .merge(pricing_routes)
             .merge(passthrough_routes)
+            .merge(plugin_routes)
             .merge(public);
         AdminRig {
             base,
             app,
             delivery,
+            plugins,
         }
     }
 

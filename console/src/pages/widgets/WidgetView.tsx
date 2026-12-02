@@ -3,10 +3,12 @@ import { useTranslation } from 'react-i18next';
 import { useMe } from '../../auth/AuthProvider';
 import type { WidgetPanel } from '../kit/types';
 import { ApiReference } from './ApiReference';
+import { ClientConfig } from './ClientConfig';
 import { ProviderConnections } from './ProviderConnections';
 import { ReleaseNotes } from './ReleaseNotes';
 import { SpendExport } from './SpendExport';
 import { TraceLink } from './TraceLink';
+import { UiPlugins } from './UiPlugins';
 import { TransformRequest } from './TransformRequest';
 
 function Body({ name }: { name: WidgetPanel['name'] }) {
@@ -21,6 +23,10 @@ function Body({ name }: { name: WidgetPanel['name'] }) {
       return <ReleaseNotes />;
     case 'provider_connections':
       return <ProviderConnections />;
+    case 'client_config':
+      return <ClientConfig />;
+    case 'ui_plugins':
+      return <UiPlugins />;
     case 'trace_link':
       return <TraceLink />;
   }

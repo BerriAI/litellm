@@ -178,6 +178,7 @@ define_ulid_id!(
     LimitTemplateId,
     PluginId,
     ClaudeCodePluginId,
+    UiPluginId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

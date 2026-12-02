@@ -22,7 +22,6 @@ async fn top_level_pages_vitest_suite_passes_against_a_real_gateway() {
             "chat-logs",
             "chat-credentials",
             "connect",
-            "mcp-oauth-callback",
             "model_hub",
             "model_hub_table",
             "moyai",

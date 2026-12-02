@@ -102,3 +102,8 @@ fn legacy_ops_and_secret_override_route_parity() {
 fn legacy_health_route_parity() {
     check(&["g49-health"]);
 }
+
+#[test]
+fn legacy_ui_plugin_route_parity() {
+    check(&["ui-plugins"]);
+}

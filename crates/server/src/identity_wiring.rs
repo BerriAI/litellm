@@ -729,6 +729,7 @@ pub(crate) async fn build(
         &admin_auth,
         &public_edge,
         &gate,
+        (&subkeys, &api),
     ))
     .merge(ui_config_routes)
     .merge(model_hub_routes);

@@ -93,4 +93,5 @@ pub mod system_admin;
 pub mod team_deks;
 pub mod traces;
 pub mod tenancy;
+pub mod ui_plugins;
 pub mod workflows;
