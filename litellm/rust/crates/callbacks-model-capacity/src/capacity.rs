@@ -334,6 +334,31 @@ fn capped_idle_share(
     Some((cap?.clone(), tokens))
 }
 
+/// What a settlement just did: the holds it released and the operations still queued behind the response.
+#[derive(Clone, Copy)]
+pub struct Settled<'a> {
+    pub holds: &'a Holds,
+    pub queued: &'a [ReservationOp],
+}
+
+fn queued_tokens(queued: &[ReservationOp], counter: &Counter) -> i64 {
+    queued
+        .iter()
+        .filter_map(|operation| match operation {
+            ReservationOp::Increment {
+                counter: queued,
+                amount,
+                ..
+            }
+            | ReservationOp::Guarded {
+                counter: queued,
+                amount,
+                ..
+            } => (queued == counter).then_some(*amount),
+        })
+        .fold(0, i64::saturating_add)
+}
+
 fn team_settlement(
     state: &ShareState,
     served: Option<&Hold>,
@@ -1360,7 +1385,7 @@ impl Engine {
         };
         let Some(model_group) = group.filter(|group| group.truthy) else {
             if !team_tokens.is_empty() {
-                self.limiter.apply(&team_tokens, redis).await?;
+                let _queued = self.limiter.apply(&team_tokens, redis).await?;
             }
             return Ok(());
         };
@@ -1391,11 +1416,17 @@ impl Engine {
             ));
         }
         operations.extend(team_tokens);
-        if !operations.is_empty() {
-            self.limiter.apply(&operations, redis).await?;
-        }
+        let queued = if operations.is_empty() {
+            Vec::new()
+        } else {
+            self.limiter.apply(&operations, redis).await?
+        };
         if !operations.is_empty() || charged_by_turns {
-            self.record_team_share(settings, stash, Some(model_group), settlement, &served)
+            let settled = Settled {
+                holds: &served,
+                queued: &queued,
+            };
+            self.record_team_share(settings, stash, Some(model_group), settlement, settled)
                 .await;
         }
         Ok(())
@@ -1439,12 +1470,12 @@ impl Engine {
             ));
             operations
         };
-        let applied = self.limiter.apply(&operations, redis).await;
+        let applied = self.limiter.apply(&operations, redis).await.map(|_| ());
         if applied.is_err() {
             let mut stash = stash.lock();
             stash.turn_settled_tokens = stash.turn_settled_tokens.saturating_sub(turn.tokens);
         }
-        applied.map(|_| ())
+        applied
     }
 
     /// Settle a failed attempt: a borrower's admitting reservation is refunded or charged the usage the attempt
@@ -1456,7 +1487,7 @@ impl Engine {
         failed_group: Option<&LoggedGroup>,
         used: i64,
         redis: Option<&RequestRedis>,
-    ) -> Result<[Option<Arc<Hold>>; 3], CapacityError> {
+    ) -> Result<(Holds, Vec<ReservationOp>), CapacityError> {
         let (refund, failed) = {
             let mut stash = stash.lock();
             let failed = match failed_group {
@@ -1468,10 +1499,12 @@ impl Engine {
             release_holds(&mut stash, &failed);
             (refund, failed)
         };
-        if !refund.is_empty() {
-            self.limiter.apply(&refund, redis).await?;
-        }
-        Ok(failed)
+        let queued = if refund.is_empty() {
+            Vec::new()
+        } else {
+            self.limiter.apply(&refund, redis).await?
+        };
+        Ok((failed, queued))
     }
 
     pub async fn release_admission(
@@ -1493,7 +1526,7 @@ impl Engine {
         if refund.is_empty() {
             return Ok(());
         }
-        self.limiter.apply(&refund, redis).await
+        self.limiter.apply(&refund, redis).await.map(|_| ())
     }
 
     pub async fn record_team_share(
@@ -1502,10 +1535,10 @@ impl Engine {
         stash: Option<&SharedStash>,
         model_group: Option<&str>,
         settlement: &Settlement<'_>,
-        holds: &[Option<Arc<Hold>>; 3],
+        settled: Settled<'_>,
     ) {
         if let Err(error) = self
-            .try_record_team_share(settings, stash, model_group, settlement, holds)
+            .try_record_team_share(settings, stash, model_group, settlement, settled)
             .await
         {
             tracing::warn!(
@@ -1523,8 +1556,9 @@ impl Engine {
         stash: Option<&SharedStash>,
         model_group: Option<&str>,
         settlement: &Settlement<'_>,
-        holds: &[Option<Arc<Hold>>; 3],
+        settled: Settled<'_>,
     ) -> Result<(), CapacityError> {
+        let holds = settled.holds;
         if !self.host.metrics_enabled().await? {
             return Ok(());
         }
@@ -1576,16 +1610,15 @@ impl Engine {
             Value::from("default")
         };
         for (holder, (descriptor, share_tokens)) in shares {
+            let counter = descriptor.counter(CounterKind::Tokens);
             let used = self
-                .counter_value(
-                    &descriptor.counter(CounterKind::Tokens),
-                    &settings.saturation_check_cache_ttl,
-                )
+                .counter_value(&counter, &settings.saturation_check_cache_ttl)
                 .await?;
-            let used_tokens = match used {
+            let stored_tokens = match used {
                 None => 0,
                 Some(value) => number::float_of(&value)? as i64,
             };
+            let used_tokens = stored_tokens.saturating_add(queued_tokens(settled.queued, &counter));
             let gauge = crate::host::ShareGauge {
                 model_group: model_group.to_owned(),
                 holder_kind: holder.kind,
@@ -1737,8 +1770,8 @@ mod tests {
             &'a self,
             _operations: &'a [ReservationOp],
             _redis: Option<&'a RequestRedis>,
-        ) -> SeamFuture<'a, ()> {
-            Box::pin(async move { Ok(()) })
+        ) -> SeamFuture<'a, Vec<ReservationOp>> {
+            Box::pin(async move { Ok(Vec::new()) })
         }
     }
 
@@ -2255,6 +2288,32 @@ mod tests {
             amount,
             ttl: Some(60),
         }
+    }
+
+    fn guarded(descriptor: &Descriptor, amount: i64) -> ReservationOp {
+        ReservationOp::Guarded {
+            counter: descriptor.counter(CounterKind::Tokens),
+            amount,
+            ttl: Some(60),
+            expected_window_start: "100".into(),
+            backend: "redis".into(),
+        }
+    }
+
+    #[rstest]
+    #[case::nothing_queued(Vec::new(), 0)]
+    #[case::the_settled_request(vec![refund(Some(&tokens("team", Some(100))), 60)], 60)]
+    #[case::a_guarded_refund_nets_against_the_charge(
+        vec![refund(Some(&tokens("team", Some(100))), 60), guarded(&tokens("team", Some(100)), -15)],
+        45
+    )]
+    #[case::another_holders_counter_is_left_out(vec![refund(Some(&tokens("key", Some(100))), 60)], 0)]
+    fn the_share_gauge_counts_what_is_still_queued_on_its_own_counter(
+        #[case] queued: Vec<ReservationOp>,
+        #[case] expected: i64,
+    ) {
+        let counter = tokens("team", Some(100)).counter(CounterKind::Tokens);
+        assert_eq!(queued_tokens(&queued, &counter), expected);
     }
 
     #[rstest]
