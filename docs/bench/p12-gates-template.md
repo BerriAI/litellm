@@ -121,6 +121,15 @@ Each conditional row of the adr_007 section 1 table is measured separately and i
 | streamed_response_resume | subscription 1, PG 1 plus 1 per wake | | | |
 | batch_cancel | PG 1 | | | |
 | provider_view_resource_get | upstream 0 or 1 | | | |
+| rate_limit_compensation | Redis 1 | | | |
+| cooldown_probe | Redis 1 (SET NX) | | | |
+| pre_attached_dispatch | PG 1, upstream 1 to k | | | |
+| rebound | PG 1 | | | |
+| l2_exact_cache | Redis 1 | | | |
+| lease_renewal | PG 1 per TTL/5 | | | |
+| post_guardrail | upstream 1 to k | | | |
+| retry_fallback | Redis +1, PG +2, upstream +1 per retry | | | |
+| transcription_guardrail_turn | Session shape table | | | |
 
 A row whose owning phase has not delivered the path is written as "owning phase not delivered", never left empty. `xtask/bench/conditional.js` lists such rows under `not_measured`. The rows from rate_limit_compensation on need operator configuration: a key with a token limit (RATE_LIMITED_API_KEYS), or a model group set up for that path (COOLDOWN_MODEL, ATTACHED_MODEL, REBOUND_MODEL, CACHE_MODEL, LONG_STREAM_MODEL, POST_GUARDRAIL_MODEL, FALLBACK_MODEL, TRANSCRIPTION_GUARDRAIL_MODEL). A name left unset leaves the row under `not_measured`. The transcription row times one realtime turn from `response.create` to `response.done`, which includes the upstream turn time (2 s on the mock).
 
