@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -13,6 +15,7 @@ from litellm.llms.github_copilot.chat.transformation import GithubCopilotConfig
 from litellm.llms.github_copilot.common_utils import (
     GetAccessTokenError,
 )
+from litellm.types.llms.openai import AllMessageValues
 
 
 def test_github_copilot_config_get_openai_compatible_provider_info():
@@ -161,6 +164,49 @@ def test_transform_messages_disable_copilot_system_to_assistant(monkeypatch):
     finally:
         # Restore original value
         litellm.disable_copilot_system_to_assistant = original_flag
+
+
+@pytest.mark.parametrize(("keep_system", "role"), [(True, "system"), (False, "assistant")])
+def test_system_text_blocks_flatten_without_losing_cache_control(
+    monkeypatch: pytest.MonkeyPatch, keep_system: bool, role: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_copilot_system_to_assistant", keep_system)
+    block_marker: Final = {"type": "ephemeral"}
+    message_marker: Final = {"type": "ephemeral", "ttl": "1h"}
+    text: Final = [
+        {"type": "text", "text": "Keep the instruction.", "cache_control": block_marker},
+        {"type": "text", "text": "Keep the order."},
+    ]
+    mixed: Final = [*text, {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}]
+    user: Final = {"role": "user", "content": text}
+    messages: Final = [
+        {"role": "system", "content": text, "name": "policy"},
+        {"role": "system", "content": text, "cache_control": message_marker},
+        {"role": "system", "content": mixed},
+        {"role": "system", "content": []},
+        {"role": "system", "content": [{"type": "text", "text": ""}]},
+        user,
+    ]
+    original: Final = json.loads(json.dumps(messages))
+
+    transformed: Final = GithubCopilotConfig().transform_messages(
+        cast(list[AllMessageValues], messages), model="github_copilot/claude-sonnet-5.5"
+    )
+
+    assert transformed == [
+        {
+            "role": role,
+            "content": "Keep the instruction.\nKeep the order.",
+            "cache_control": block_marker,
+            "name": "policy",
+        },
+        {"role": role, "content": "Keep the instruction.\nKeep the order.", "cache_control": message_marker},
+        {"role": role, "content": mixed},
+        {"role": role, "content": []},
+        {"role": role, "content": ""},
+        user,
+    ]
+    assert messages == original
 
 
 def test_x_initiator_header_user_request():
@@ -939,3 +985,56 @@ def test_transform_response_carries_upstream_usage():
     assert result.usage.prompt_tokens == 11
     assert result.usage.completion_tokens == 7
     assert result.usage.total_tokens == 18
+
+
+def _config_signed_in_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, client_id: str | None
+) -> GithubCopilotConfig:
+    (tmp_path / "access-token").write_text("ghu_test-token")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    if client_id is None:
+        monkeypatch.delenv("GITHUB_COPILOT_CLIENT_ID", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_COPILOT_CLIENT_ID", client_id)
+    return GithubCopilotConfig()
+
+
+@pytest.mark.parametrize(
+    ("client_id", "integration_id"),
+    [
+        (None, "vscode-chat"),
+        ("Iv1.b507a08c87ecfe98", "vscode-chat"),
+        ("Iv23liCustomApp", "copilot-developer-cli"),
+    ],
+    ids=["default_app", "default_app_set_explicitly", "custom_github_app"],
+)
+def test_shared_login_tells_copilot_the_integration_its_github_app_is_allowed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, client_id: str | None, integration_id: str
+) -> None:
+    config: Final = _config_signed_in_through(monkeypatch, tmp_path, client_id)
+
+    headers: Final = config.validate_environment(
+        headers={},
+        model="github_copilot/claude-opus-4.5",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={},
+    )
+
+    assert headers["copilot-integration-id"] == integration_id, headers
+
+
+def test_caller_integration_id_header_still_wins_for_a_custom_github_app(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config: Final = _config_signed_in_through(monkeypatch, tmp_path, "Iv23liCustomApp")
+
+    headers: Final = config.validate_environment(
+        headers={"copilot-integration-id": "vscode-chat"},
+        model="github_copilot/gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={},
+    )
+
+    assert headers["copilot-integration-id"] == "vscode-chat", headers
