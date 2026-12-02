@@ -1853,6 +1853,15 @@ def bedrock_supports_per_turn_control(model: str, model_info: Mapping[str, objec
     return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_control", "bedrock")
 
 
+def bedrock_supports_per_turn_effort(model: str, litellm_params: object) -> bool:
+    from litellm.llms.anthropic.common_utils import supports_per_turn_effort
+    from litellm.utils import deployment_base_model
+
+    return supports_per_turn_effort(
+        bedrock_capability_model(model, deployment_base_model(litellm_params)), "bedrock", litellm_params
+    )
+
+
 def supports_bedrock_prompt_cache_ttl(model: str) -> bool:
     """
     Whether Bedrock accepts a ``ttl`` ("5m"/"1h") on prompt ``cache_control``

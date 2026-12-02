@@ -4199,11 +4199,16 @@ class _DeploymentModelInfo(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
     model_info: Mapping[str, object] | None = None
+    base_model: object = None
 
 
 def deployment_model_info(litellm_params: object) -> Mapping[str, object] | None:
     """The deployment's own ``model_info`` read off its litellm params."""
     return _DeploymentModelInfo.model_validate(litellm_params).model_info
+
+
+def deployment_base_model(litellm_params: object) -> object:
+    return _DeploymentModelInfo.model_validate(litellm_params).base_model
 
 
 def deployment_declared_mid_conversation_system_support(model_info: object) -> bool | None:
@@ -8200,6 +8205,7 @@ def _look_up_model_info(
                 thinking_on_by_default=_model_info.get("thinking_on_by_default", None),
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
+                supports_per_turn_effort=_model_info.get("supports_per_turn_effort", None),
                 supports_server_side_fallback=_model_info.get("supports_server_side_fallback", None),
                 supports_mid_conversation_system=_model_info.get("supports_mid_conversation_system", None),
                 supports_anthropic_thinking_payload=_model_info.get("supports_anthropic_thinking_payload", None),
