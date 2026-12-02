@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, cast
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy.agent_endpoints.identity_store import forget_bindings
 from litellm.proxy.agent_endpoints.kill_switch import restore_kill_switch
 from litellm.proxy.agent_endpoints.managed_identity import managed_write_fields, raise_identity_failure
+from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -30,7 +31,7 @@ from litellm.repositories.table_repositories import (
     RetiredAgentIdentityRepository,
 )
 from litellm.types.agents import AgentConfig, AgentKillSwitchConfig, AgentResponse, PatchAgentRequest
-from litellm.types.proxy.agent_identity import AgentIdentityFailure
+from litellm.types.proxy.agent_identity import AgentIdentityFailure, OktaIdentityConfig
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -174,7 +175,10 @@ async def _managed_fields(
     updated_by: str,
     client: PrismaClient,
 ) -> Mapping[str, object]:
-    result: Final = managed_write_fields(incoming, existing, updated_by)
+    from litellm.proxy.proxy_server import litellm_jwtauth
+
+    okta_orgs: Final = MappingProxyType({issuer: okta.org for issuer, okta in okta_issuers(litellm_jwtauth).items()})
+    result: Final = managed_write_fields(incoming, existing, updated_by, okta_orgs)
     if isinstance(result, AgentIdentityFailure):
         raise_identity_failure(result, 400)
     history: Final = result.get("retired_identities")
@@ -192,7 +196,8 @@ async def _managed_fields(
     if prior is None:
         return result
     if existing is None or prior.agent_id != existing.agent_id:
-        raise HTTPException(409, "Entra application was already registered to another agent")
+        provider: Final = "Okta" if entry["provider"] == "okta" else "Entra"
+        raise HTTPException(409, f"{provider} application was already registered to another agent")
     return MappingProxyType({key: value for key, value in result.items() if key != "retired_identities"})
 
 
@@ -221,6 +226,15 @@ async def _forget_bindings(*identities: _BoundIdentity | None) -> None:
 async def _forgetting_bindings(written: AgentResponse, previous: AgentResponse | None = None) -> AgentResponse:
     await _forget_bindings(previous.identity if previous is not None else None, written.identity)
     return written
+
+
+def _registration_conflict(agent: Mapping[str, object]) -> HTTPException:
+    identity: Final = agent.get("identity")
+    is_okta: Final[bool] = isinstance(identity, OktaIdentityConfig) or (
+        isinstance(identity, Mapping) and cast(Mapping[object, object], identity).get("provider") == "okta"
+    )
+    application: Final = "Okta" if is_okta else "Entra"
+    return HTTPException(409, f"Agent name or {application} application is already registered")
 
 
 def _dump_agent_params(raw: Mapping[str, object]) -> dict[str, object]:
@@ -715,7 +729,7 @@ class AgentRegistry:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise HTTPException(409, "Agent name or Entra application is already registered") from e
+                raise _registration_conflict(agent) from e
             raise
 
     async def delete_agent_from_db(self, agent_id: str, prisma_client: PrismaClient) -> Mapping[str, object]:
@@ -833,7 +847,7 @@ class AgentRegistry:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise HTTPException(409, "Agent name or Entra application is already registered") from e
+                raise _registration_conflict(agent) from e
             raise
 
     async def update_agent_in_db(
@@ -943,7 +957,7 @@ class AgentRegistry:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise HTTPException(409, "Agent name or Entra application is already registered") from e
+                raise _registration_conflict(agent) from e
             raise
 
     @staticmethod
