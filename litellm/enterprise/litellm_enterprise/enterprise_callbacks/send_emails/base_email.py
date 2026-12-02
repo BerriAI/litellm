@@ -127,7 +127,10 @@ class BaseEmailLogger(CustomLogger):
         pass
 
     async def send_key_created_email(
-        self, send_key_created_email_event: SendKeyCreatedEmailEvent
+        self,
+        send_key_created_email_event: SendKeyCreatedEmailEvent,
+        *,
+        await_delivery: bool = False,
     ):
         """
         Send email to user after creating key for the user
@@ -165,13 +168,13 @@ class BaseEmailLogger(CustomLogger):
             email_footer=email_params.signature,
         )
 
-        await self.send_email(
+        send = self.send_email_and_confirm if await_delivery else self.send_email
+        await send(
             from_email=self.DEFAULT_LITELLM_EMAIL,
             to_email=[email_params.recipient_email],
             subject=email_params.subject,
             html_body=email_html_content,
         )
-        pass
 
     async def send_key_expiring_email(
         self,
@@ -1023,3 +1026,13 @@ class BaseEmailLogger(CustomLogger):
         html_body: str,
     ):
         pass
+
+    async def send_email_and_confirm(
+        self,
+        from_email: str,
+        to_email: List[str],
+        subject: str,
+        html_body: str,
+    ) -> None:
+        """Send and raise when the provider is known to have refused the email."""
+        await self.send_email(from_email=from_email, to_email=to_email, subject=subject, html_body=html_body)
