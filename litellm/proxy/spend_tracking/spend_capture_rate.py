@@ -12,6 +12,7 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
 
@@ -36,6 +37,7 @@ from litellm.llms.azure.cost_management import (
 )
 from litellm.llms.bedrock.cost_explorer import (
     AWS_COST_EXPLORER_ENDPOINT_ENV_VAR,
+    AWS_COST_EXPLORER_ROLE_ARN_ENV_VAR,
     AwsCostExplorerRequestFailed,
     AwsRequestSigner,
     BillingHttpPost,
@@ -265,6 +267,11 @@ _DEFAULT_GCP_SCOPE: Final = GcpBillingScope()
 _DEFAULT_GCP_TRANSPORT: Final = GcpBillingTransport()
 
 
+def _configured(env_var: str) -> Sequence[str]:
+    """The billing endpoint or role a bill is read through is part of which bill it is; neither is a credential."""
+    return (get_secret_str(env_var) or "",)
+
+
 def _bill_filters(
     provider: SpendCaptureProvider,
     *,
@@ -275,13 +282,23 @@ def _bill_filters(
 ) -> Sequence[Sequence[str]]:
     match provider:
         case "openai":
-            return (openai_project_ids,)
+            return (openai_project_ids, _configured(OPENAI_ADMIN_API_BASE_ENV_VAR))
         case "bedrock":
-            return (bedrock_scope.services, bedrock_scope.linked_account_ids)
+            return (
+                bedrock_scope.services,
+                bedrock_scope.linked_account_ids,
+                _configured(AWS_COST_EXPLORER_ENDPOINT_ENV_VAR),
+                _configured(AWS_COST_EXPLORER_ROLE_ARN_ENV_VAR),
+            )
         case "azure":
-            return (azure_scope.scopes, azure_scope.service_names)
+            return (azure_scope.scopes, azure_scope.service_names, _configured(AZURE_COST_MANAGEMENT_ENDPOINT_ENV_VAR))
         case "vertex_ai":
-            return ((gcp_scope.table or "",), gcp_scope.service_names, gcp_scope.project_ids)
+            return (
+                (gcp_scope.table or "",),
+                gcp_scope.service_names,
+                gcp_scope.project_ids,
+                _configured(GCP_BILLING_BIGQUERY_ENDPOINT_ENV_VAR),
+            )
         case _:
             assert_never(provider)
 
@@ -397,6 +414,14 @@ _BILLED_LITELLM_PROVIDERS: Final[Mapping[SpendCaptureProvider, Sequence[str]]] =
 )
 
 
+def _missing_spans(days: Sequence[date], stored: Mapping[str, float]) -> tuple[tuple[date, date], ...]:
+    """Each unbroken run of days with no stored bill, so a stored stretch between two runs is not read again."""
+    missing: Final = tuple(day for day in days if day.isoformat() not in stored)
+    starts: Final = tuple(day for day in missing if (day - timedelta(days=1)).isoformat() in stored or day == days[0])
+    ends: Final = tuple(day for day in missing if (day + timedelta(days=1)).isoformat() in stored or day == days[-1])
+    return tuple(zip(starts, ends, strict=True))
+
+
 async def capture_rate_report(
     prisma_client: "PrismaClient",
     *,
@@ -433,14 +458,11 @@ async def capture_rate_report(
         if use_stored_bill
         else {}
     )
-    missing: Final = tuple(day for day in _days(start_date, end_date) if day.isoformat() not in stored)
-    billed: Final = (
-        stored
-        if not missing
-        else await _provider_bill(
+    read: Final = [
+        await _provider_bill(
             provider,
-            missing[0],
-            missing[-1],
+            first,
+            last,
             openai_project_ids=openai_project_ids,
             bedrock_scope=bedrock_scope,
             azure_scope=azure_scope,
@@ -450,9 +472,15 @@ async def capture_rate_report(
             azure_transport=azure_transport,
             gcp_transport=gcp_transport,
         )
+        for first, last in _missing_spans(_days(start_date, end_date), stored)
+    ]
+    failure: Final = next(
+        (bill for bill in read if isinstance(bill, (ProviderBillingCredentialMissing, ProviderBillingRequestFailed))),
+        None,
     )
-    if isinstance(billed, (ProviderBillingCredentialMissing, ProviderBillingRequestFailed)):
-        return billed
+    if failure is not None:
+        return failure
+    billed: Final = dict(chain.from_iterable(bill.items() for bill in read if isinstance(bill, Mapping)))
     captured: Final = await captured_spend_by_day(
         prisma_client,
         litellm_providers=_BILLED_LITELLM_PROVIDERS[provider],

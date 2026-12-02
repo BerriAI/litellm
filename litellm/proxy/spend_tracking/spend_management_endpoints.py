@@ -1362,7 +1362,7 @@ async def get_spend_capture_rate(
         end_date=end_date,
         threshold=threshold,
         upper_threshold=upper_threshold,
-        openai_project_ids=tuple(project_ids or ()),
+        openai_project_ids=tuple(project_ids) if project_ids else configured.openai_project_ids,
         bedrock_scope=BedrockBillingScope(
             configured.bedrock_cost_explorer_services, configured.bedrock_linked_account_ids
         ),

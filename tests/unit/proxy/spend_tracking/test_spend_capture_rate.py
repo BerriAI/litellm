@@ -637,6 +637,62 @@ async def test_report_asks_the_provider_only_for_the_days_not_stored_yet(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_report_reads_each_run_of_unstored_days_and_leaves_the_stored_days_between_them_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    db: Final = _FakeSpendDb({}, bill={("openai", "2026-09-20"): 50.0, ("openai", "2026-09-21"): 60.0})
+    costs_api: Final = _FakeCostsApi(_page(_bucket("2026-09-19", 10.0)), _page(_bucket("2026-09-22", 30.0)))
+
+    report: Final = await capture_rate_report(
+        _spend_prisma(db),
+        provider="openai",
+        start_date=date(2026, 9, 19),
+        end_date=date(2026, 9, 22),
+        threshold=0.9,
+        http_get=costs_api,
+        use_stored_bill=True,
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert [day.provider_spend for day in report.days] == [10.0, 50.0, 60.0, 30.0]
+    assert [(params["start_time"], params["end_time"]) for _, params, _ in costs_api.calls] == [
+        (_utc_midnight("2026-09-19"), _utc_midnight("2026-09-20")),
+        (_utc_midnight("2026-09-22"), _utc_midnight("2026-09-23")),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_report_does_not_reuse_a_day_stored_through_a_different_billing_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    db: Final = _FakeSpendDb({})
+    await run_spend_capture_rate_check(
+        _spend_prisma(db),
+        SpendCaptureRateCheckSettings(lookback_days=1, settle_days=1),
+        alert=AsyncMock(),
+        publish=MagicMock(),
+        today=date(2026, 9, 21),
+        http_get=_FakeCostsApi(_page(_bucket("2026-09-20", 50.0))),
+    )
+    monkeypatch.setenv(OPENAI_ADMIN_API_BASE_ENV_VAR, "https://api.openai.example/v1")
+
+    report: Final = await capture_rate_report(
+        _spend_prisma(db),
+        provider="openai",
+        start_date=date(2026, 9, 20),
+        end_date=date(2026, 9, 20),
+        threshold=0.9,
+        http_get=_FakeCostsApi(_page(_bucket("2026-09-20", 100.0))),
+        use_stored_bill=True,
+    )
+
+    assert isinstance(report, CaptureRateReport)
+    assert report.provider_spend == 100.0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stored_projects", "requested_projects", "billed"),
     [
