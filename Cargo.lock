@@ -9061,6 +9061,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "ed25519-dalek 2.2.0",
+ "flate2",
  "futures-util",
  "hdrhistogram",
  "hex",

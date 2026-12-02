@@ -50,7 +50,7 @@ use xtask::strict_scan::scan as strict_scan;
 use xtask::ttfb_probe::{
     ProbeArgs, ProbeConfig, USAGE as TTFB_USAGE, run as run_ttfb_probe, write_report,
 };
-use xtask::zero_python::{PythonHit, scan};
+use xtask::zero_python::{PythonHit, scan, scan_image};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -162,11 +162,16 @@ fn console_command(build: bool) -> ExitCode {
 }
 
 fn zero_python_command(flags: &[String]) -> ExitCode {
+    if let [flag, image] = flags
+        && flag == "--image"
+    {
+        return zero_python_image_command(image);
+    }
     let set = match flags {
         [] => FileSet::Tracked,
         [flag] if flag == "--staged" => FileSet::Staged,
         _ => {
-            eprintln!("usage: xtask zero-python [--staged]");
+            eprintln!("usage: xtask zero-python [--staged | --image <oci-or-docker-save-tar>]");
             return ExitCode::from(2);
         }
     };
@@ -176,6 +181,22 @@ fn zero_python_command(flags: &[String]) -> ExitCode {
             for hit in &hits {
                 let reasons: Vec<String> = hit.reasons.iter().map(ToString::to_string).collect();
                 println!("{}: {}", hit.path.display(), reasons.join("; "));
+            }
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("xtask zero-python: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn zero_python_image_command(image: &str) -> ExitCode {
+    match scan_image(std::path::Path::new(image)) {
+        Ok(hits) if hits.is_empty() => ExitCode::SUCCESS,
+        Ok(hits) => {
+            for hit in &hits {
+                println!("{} ({}): {}", hit.path, hit.layer, hit.reason);
             }
             ExitCode::from(1)
         }
