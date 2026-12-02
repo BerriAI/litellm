@@ -185,6 +185,34 @@ pub(crate) fn check(path: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Reads only the `[server]` table of `path`: what the `healthcheck` and `drain` subcommands need.
+/// Nothing else in the file is parsed, so an error elsewhere, or a secret reference that is not
+/// resolvable here, does not matter to a probe. Errors name the key path and never echo a value.
+pub(crate) fn load_server_section(path: &Path) -> Result<ServerSection, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|error| ConfigError::Read {
+        path: path.to_owned(),
+        error,
+    })?;
+    let raw: toml::Table =
+        toml::from_str(&text).map_err(|error| toml_error(&text, "<file>".to_owned(), &error))?;
+    let server = raw
+        .get("server")
+        .ok_or_else(|| invalid("server", "the [server] table is missing"))?;
+    serde_path_to_error::deserialize(server.clone()).map_err(|error| {
+        let path = error.path().to_string();
+        let key = if path == "." {
+            "server".to_owned()
+        } else {
+            format!("server.{path}")
+        };
+        ConfigError::Invalid {
+            key,
+            line: None,
+            reason: value_free_de_message(error.into_inner().message()),
+        }
+    })
+}
+
 /// Reads and checks the seed file at `path` (syntax, payloads, references) and returns its text.
 /// Errors name the credential or reference at fault and never echo a payload.
 pub(crate) fn load_seed(path: &Path) -> Result<String, ConfigError> {
