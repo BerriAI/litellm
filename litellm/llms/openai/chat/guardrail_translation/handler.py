@@ -30,6 +30,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     replayed_tool_search_tool_names,
 )
+from litellm.litellm_core_utils.served_output_texts import keeps_original_output
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -1364,6 +1365,13 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             content_idx_optional = cast(int | None, mapping[1])
             guardrail_map[(choice_idx, content_idx_optional)] = guardrail_response
 
+        original_texts: Final = self._combine_streaming_texts(responses)
+        hidden_choice_indexes: Final = frozenset(
+            position[0]
+            for position, guardrailed_text in guardrail_map.items()
+            if not keeps_original_output(original_texts.get(position), guardrailed_text)
+        )
+
         # Track which choices we've already set the guardrailed text for
         # Key: (choice_idx, content_idx), Value: boolean (True if already set)
         already_set: Final[dict[tuple[int, int | None], bool]] = {}
@@ -1379,6 +1387,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     content = choice.message.content
                 else:
                     continue
+
+                if choice.index in hidden_choice_indexes:
+                    choice.logprobs = None
 
                 refusal_key: tuple[int, int | None] = (choice.index, _REFUSAL_CONTENT_POSITION)
                 if refusal_key in guardrail_map and choice_refusal(choice) is not None:
