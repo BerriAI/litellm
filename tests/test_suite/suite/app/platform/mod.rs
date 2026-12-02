@@ -1,4 +1,5 @@
 mod admin_resources;
+mod beta_headers;
 mod decisions;
 mod marketplace;
 mod memory;

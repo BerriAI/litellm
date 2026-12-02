@@ -6,6 +6,7 @@ mod audit_action;
 mod authz;
 mod authz_identity;
 mod authz_matrix;
+mod beta_headers;
 mod billing;
 mod billing_p2;
 mod bound;

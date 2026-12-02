@@ -8,11 +8,12 @@ use crate::ops_wiring::{PgTeamSealer, SharedSealer};
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
-    agent_identity, agents, claude_code_plugins, compliance as admin_compliance, mcp_settings,
-    memories, policies, prompts, provider_budgets, router_profiles, sandbox, search_tools, skills,
-    subscription_accounts, vector_stores, workflows as admin_workflows,
+    agent_identity, agents, beta_headers, claude_code_plugins, compliance as admin_compliance,
+    mcp_settings, memories, policies, prompts, provider_budgets, router_profiles, sandbox,
+    search_tools, skills, subscription_accounts, vector_stores, workflows as admin_workflows,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
+use litellm_api_http::claude_code_gateway::{self, TelemetryApi};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::compliance::{self, ComplianceApi};
@@ -45,6 +46,7 @@ use litellm_app::platform::memory::MemoryService;
 use litellm_app::platform::skills::SkillAdmin;
 use litellm_app::platform::skills::{SkillDeps, SkillEdge, SkillService, SkillsThrottle};
 use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
+use litellm_app::platform::beta_headers::{BetaHeaderAdmin, BetaHeaderLimits};
 use litellm_app::platform::traces::TraceService;
 use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
 use litellm_app::resources::vector_stores::{
@@ -64,6 +66,7 @@ use litellm_domain::router::Timeouts;
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_documents::ZipInspector;
+use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
 use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
@@ -73,6 +76,8 @@ use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::blobs::PgBlobStore;
 use litellm_infra_postgres::claude_code_plugins::PgClaudeCodePluginRepo;
 use litellm_infra_postgres::compliance::PgComplianceRepo;
+use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
+use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::memories::PgMemoryRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
@@ -321,6 +326,25 @@ where
     })
 }
 
+/// `POST /v1/traces` and `POST /v1/logs` (410) and the Claude Code gateway telemetry sinks, which
+/// authenticate like every data-plane route and discard what they read (design §8.23.12).
+pub(crate) fn telemetry_routes<A>(
+    services: &PipelineServices<A>,
+    edge: &Edge,
+    max_body_bytes: usize,
+) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    claude_code_gateway::telemetry_router(TelemetryApi {
+        auth: Arc::new(services.auth.clone()),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+        max_body_bytes,
+    })
+}
+
 /// What the agent-to-agent routes are assembled from.
 pub(crate) struct A2aParts<'a, A: ApiAuthentication, S> {
     pub(crate) cfg: &'a BootstrapConfig,
@@ -406,6 +430,13 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) provider_credentials: Arc<dyn CredentialResolver>,
     pub(crate) team_sealer: Arc<PgTeamSealer>,
     pub(crate) vector_store_resources: VectorStoreResourceParts,
+    pub(crate) beta_headers: BetaHeadersParts,
+}
+
+/// What the beta header catalog management routes need besides the pools.
+pub(crate) struct BetaHeadersParts {
+    pub(crate) source: Option<RemoteCatalogSource>,
+    pub(crate) limits: BetaHeaderLimits,
 }
 
 /// The management routes of the memories, the hosted skills and the Claude Code plugins
@@ -460,6 +491,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         provider_credentials,
         team_sealer,
         vector_store_resources,
+        beta_headers,
     } = parts;
     let resource_routes = platform_resource_routes(identity, pools, &team_sealer);
     let tools = Arc::new(SearchToolService::new(
@@ -584,6 +616,17 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         )),
         identity.edge(),
     );
+    let beta_header_routes = beta_headers::router(
+        identity.admin_auth(),
+        Arc::new(BetaHeaderAdmin::new(
+            PgBetaHeaderRepo::new(pools, Arc::new(UlidGen)),
+            PgCatalogStore::new(pools, Arc::new(UlidGen)),
+            beta_headers.source,
+            beta_headers.limits,
+            UlidGen,
+        )),
+        identity.edge(),
+    );
     search
         .merge(probe_routes)
         .merge(allowance_routes)
@@ -600,6 +643,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(router_profile_routes)
         .merge(identity_routes)
         .merge(provider_budget_routes)
+        .merge(beta_header_routes)
 }
 
 /// What the external prompt sync job is assembled from.

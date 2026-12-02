@@ -338,6 +338,30 @@ impl CatalogStore for OneCatalog {
         Err(CatalogStoreError::Db("read-only test catalog".to_owned()))
     }
 
+    async fn load_raw(&self, _: CatalogVersionId, _: usize) -> Result<Vec<u8>, CatalogStoreError> {
+        Err(CatalogStoreError::Db("read-only test catalog".to_owned()))
+    }
+
+    async fn upsert_embedded_raw(
+        &self,
+        _: DocKind,
+        _: &[u8],
+        _: &litellm_ports::catalog::DocumentSummary,
+    ) -> Result<UpsertOutcome, CatalogStoreError> {
+        Err(CatalogStoreError::Db("read-only test catalog".to_owned()))
+    }
+
+    async fn insert_and_activate_raw(
+        &self,
+        _: &litellm_ports::jobs::LeaderLease,
+        _: DocKind,
+        _: &[u8],
+        _: &litellm_ports::catalog::DocumentSummary,
+        _: &str,
+    ) -> Result<CatalogVersionId, CatalogStoreError> {
+        Err(CatalogStoreError::Db("read-only test catalog".to_owned()))
+    }
+
     async fn specs_of(&self, _: CatalogVersionId) -> Result<Vec<StoredSpec>, CatalogStoreError> {
         Ok(Vec::new())
     }
@@ -640,6 +664,7 @@ impl World {
                 deployments: self.deployments.clone(),
                 credentials: self.credentials.clone(),
                 active_catalog,
+                active_beta_headers: None,
                 kek: self.kek.clone(),
                 overrides_revision: 0,
                 price_overrides: None,

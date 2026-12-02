@@ -1796,3 +1796,70 @@ async fn sampling_params_are_unsupported_from_the_version_that_removed_them() {
         }
     }
 }
+
+/// Places betas by the embedded beta header catalog, as the gateway's snapshot does.
+#[derive(Debug)]
+struct EmbeddedPlacements(litellm_domain::catalog::beta_headers::Catalog);
+
+impl litellm_ports::provider::BetaPlacements for EmbeddedPlacements {
+    fn placement(
+        &self,
+        provider: &str,
+        beta: &str,
+    ) -> litellm_domain::catalog::beta_headers::Placement {
+        litellm_domain::catalog::beta_headers::resolve(&self.0, provider, beta)
+    }
+}
+
+#[tokio::test]
+async fn beta_catalog_narrows_the_allowlist_and_never_widens_it() {
+    let catalog = litellm_domain::catalog::beta_headers::parse(
+        litellm_infra_catalog::embedded::EMBEDDED_BETA_HEADERS,
+    )
+    .unwrap();
+    // `bash_20241022` is null for anthropic in the catalog; `not-in-the-catalog` is not listed.
+    let policy = BetaPolicy::new([
+        "computer-use-2025-01-24".to_owned(),
+        "bash_20241022".to_owned(),
+        "not-in-the-catalog".to_owned(),
+    ])
+    .with_catalog(Arc::new(EmbeddedPlacements(catalog)));
+    assert_eq!(
+        policy
+            .header("computer-use-2025-01-24, bash_20241022, not-in-the-catalog")
+            .unwrap(),
+        "computer-use-2025-01-24",
+        "what the catalog strips is not sent although the allowlist names it"
+    );
+    assert!(
+        policy.header("advisor-tool-2026-03-01").is_none(),
+        "what the allowlist does not name is not sent although the catalog accepts it"
+    );
+    assert!(policy.header("bash_20241022").is_none());
+}
+
+#[tokio::test]
+async fn beta_catalog_rename_is_what_the_provider_is_sent() {
+    #[derive(Debug)]
+    struct Renaming;
+    impl litellm_ports::provider::BetaPlacements for Renaming {
+        fn placement(
+            &self,
+            _: &str,
+            beta: &str,
+        ) -> litellm_domain::catalog::beta_headers::Placement {
+            use litellm_domain::catalog::beta_headers::Placement;
+            match beta {
+                "old-1" => Placement::Mapped("new-1".to_owned()),
+                "body-1" => Placement::Body,
+                _ => Placement::Strip,
+            }
+        }
+    }
+    let policy = BetaPolicy::new(["old-1".to_owned(), "body-1".to_owned(), "other".to_owned()])
+        .with_catalog(Arc::new(Renaming));
+    assert_eq!(
+        policy.header("old-1, body-1, other").unwrap(),
+        "body-1,new-1"
+    );
+}

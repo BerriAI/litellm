@@ -13,6 +13,7 @@ pub mod agent_identity;
 pub mod agents;
 pub mod analytics;
 pub mod audit;
+pub mod beta_headers;
 pub mod billing_import;
 pub mod billing_ops;
 pub mod bootstrap;

@@ -932,3 +932,118 @@ async fn a_health_reference_must_belong_to_the_backend_of_its_section() {
         "{stderr}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn claude_code_telemetry_cap_is_configurable_and_never_zero() {
+    let fx = Fixture::new("server_claude_code_telemetry_cap");
+    let (code, stderr) = check_config(
+        "server_claude_code_telemetry_cap_ok",
+        &with(
+            &fx,
+            "inference.claude_code_telemetry_max_bytes",
+            toml::Value::Integer(1_048_576),
+        ),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = check_config(
+        "server_claude_code_telemetry_cap_zero",
+        &with(
+            &fx,
+            "inference.claude_code_telemetry_max_bytes",
+            toml::Value::Integer(0),
+        ),
+    );
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("inference.claude_code_telemetry_max_bytes"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn beta_headers_private_networks_are_empty_by_default_and_never_metadata_ranges() {
+    let fx = Fixture::new("server_beta_headers_cidrs");
+    let cidrs = |ranges: &[&str]| {
+        toml::Value::Array(
+            ranges
+                .iter()
+                .map(|range| toml::Value::String((*range).to_owned()))
+                .collect(),
+        )
+    };
+    let (code, stderr) = check_config(
+        "server_beta_headers_cidrs_default",
+        &with(
+            &fx,
+            "catalog.beta_headers.refresh_url",
+            toml::Value::String("https://example.com/beta.json".to_owned()),
+        ),
+    );
+    assert_eq!(code, Some(0), "an empty list is the default: {stderr}");
+    let (code, stderr) = check_config(
+        "server_beta_headers_cidrs_internal",
+        &with(
+            &fx,
+            "catalog.beta_headers.allow_private_cidrs",
+            cidrs(&["10.0.0.0/8"]),
+        ),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    for range in ["169.254.0.0/16", "100.100.100.200/32", "224.0.0.0/4"] {
+        let (code, stderr) = check_config(
+            "server_beta_headers_cidrs_forbidden",
+            &with(
+                &fx,
+                "catalog.beta_headers.allow_private_cidrs",
+                cidrs(&[range]),
+            ),
+        );
+        assert_eq!(code, Some(2), "{range}: {stderr}");
+        assert!(
+            stderr.contains("catalog.beta_headers.allow_private_cidrs"),
+            "{range}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn price_catalog_private_networks_never_overlap_metadata_ranges() {
+    let fx = Fixture::new("server_catalog_cidrs");
+    let enabled = |ranges: &[&str]| {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "catalog.refresh_enabled",
+            toml::Value::Boolean(true),
+        );
+        set(
+            &mut config,
+            "catalog.refresh_url",
+            toml::Value::String("https://example.com/prices.json".to_owned()),
+        );
+        set(
+            &mut config,
+            "catalog.allow_private_cidrs",
+            toml::Value::Array(
+                ranges
+                    .iter()
+                    .map(|range| toml::Value::String((*range).to_owned()))
+                    .collect(),
+            ),
+        );
+        toml::to_string(&config).unwrap()
+    };
+    let (code, stderr) = check_config("server_catalog_cidrs_internal", &enabled(&["10.0.0.0/8"]));
+    assert_eq!(code, Some(0), "{stderr}");
+    for range in ["169.254.0.0/16", "100.100.100.200/32", "224.0.0.0/4"] {
+        let (code, stderr) = check_config("server_catalog_cidrs_forbidden", &enabled(&[range]));
+        assert_eq!(code, Some(2), "{range}: {stderr}");
+        assert!(
+            stderr.contains("catalog.allow_private_cidrs"),
+            "{range}: {stderr}"
+        );
+    }
+}

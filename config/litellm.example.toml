@@ -211,6 +211,20 @@ refresh_interval = "6h"
 # Internal networks the source may resolve to (public addresses only by default).
 allow_private_cidrs = []
 
+[catalog.beta_headers]
+# The Anthropic beta header catalog (design §8.23.19) starts from the document embedded in the
+# binary. With a refresh_url it can be reloaded on demand and refreshed on a schedule set through
+# PUT /admin/v1/catalogs/anthropic-beta-headers/schedule. local_only = true (offline mode) uses the
+# embedded document only and ignores refresh_url.
+local_only = false
+# refresh_url = "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/anthropic_beta_headers_config.json"
+# How often the leader looks at the schedule; the interval itself is the scheduled hours.
+poll_interval = "1m"
+# A fetched document listing fewer than this share (per mille) of the active version's entries
+# is refused.
+min_retained_permille = 500
+allow_private_cidrs = []
+
 [seed]
 # Declarative seed (design §8.12): gateway-wide credentials, model groups and deployments, imported
 # once under an advisory lock when the database has not imported a seed yet; afterwards the
@@ -320,6 +334,9 @@ settle_retries = 3
 stream_write_timeout = "30s"
 # Platform switch of the fault_injection control.
 allow_fault_injection = false
+# Most body bytes a Claude Code gateway telemetry post (/claude_code_gateway/v1/traces, logs, metrics)
+# is read before the answer is 413; the body is discarded, never kept.
+claude_code_telemetry_max_bytes = 4194304
 # Capabilities every principal holds until RBAC supplies them per key and team (mock,
 # deployment_pin, byok_request, redaction_opt_out, transform_debug). None by default: those controls
 # and the `POST /v1/utils/transform_request` preview are refused.

@@ -42,6 +42,7 @@ use litellm_app::responses::background::BackgroundConfig;
 use litellm_app::session::WsResponsesConfig;
 use litellm_app::uploads::{BodyLimits, UploadRoute};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::catalog::beta_headers::MAX_BETA_CATALOG_BYTES;
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
@@ -355,6 +356,33 @@ impl BootstrapConfig {
             .transpose()
     }
 
+    /// The remote beta header catalog source, when one is configured and the gateway is not
+    /// local-only (design §8.23.19).
+    pub(crate) fn beta_headers_source(
+        &self,
+        http: &HttpClients,
+    ) -> Result<Option<RemoteCatalogSource>, ConfigError> {
+        let section = &self.catalog.beta_headers;
+        section
+            .url
+            .as_ref()
+            .map(|url| {
+                RemoteCatalogSource::new(
+                    http,
+                    RefreshSourceConfig {
+                        url: url.clone(),
+                        expected_sha256: None,
+                        pinned_commit: None,
+                        allow_private: section.allow_private_cidrs.clone(),
+                        max_bytes: MAX_BETA_CATALOG_BYTES,
+                        retry: RetryPolicy::default(),
+                    },
+                )
+                .map_err(|error| invalid("catalog.beta_headers", error))
+            })
+            .transpose()
+    }
+
     /// Cross-field rules and the syntax of every connection URL given inline (a `secret://`
     /// reference is checked once resolved, in the `secrets_kek` step).
     fn check_rules(&self) -> Result<(), ConfigError> {
@@ -429,26 +457,43 @@ impl BootstrapConfig {
         Ok(())
     }
 
-    /// `http.egress.allow_private_cidrs` may not overlap [`FORBIDDEN_EGRESS`]. A range of that list
-    /// that does not parse fails every configuration, so a mistyped literal cannot silently drop
-    /// its protection.
+    /// The `allow_private_cidrs` lists (`http.egress`, the price catalog's refresh and the beta
+    /// header catalog's refresh) may not overlap [`FORBIDDEN_EGRESS`]. A range of that list that
+    /// does not parse fails every configuration, so a mistyped literal cannot silently drop its
+    /// protection.
     fn check_egress(&self) -> Result<(), ConfigError> {
+        let egress: Vec<IpNet> = self
+            .http
+            .egress
+            .allow_private_cidrs
+            .iter()
+            .map(|cidr| cidr.0)
+            .collect();
+        let price_refresh: &[IpNet] = self
+            .catalog
+            .refresh
+            .as_ref()
+            .map_or(&[][..], |refresh| refresh.allow_private_cidrs.as_slice());
+        let lists: [(&'static str, &[IpNet]); 3] = [
+            ("http.egress.allow_private_cidrs", &egress),
+            ("catalog.allow_private_cidrs", price_refresh),
+            (
+                "catalog.beta_headers.allow_private_cidrs",
+                &self.catalog.beta_headers.allow_private_cidrs,
+            ),
+        ];
         for range in FORBIDDEN_EGRESS {
             let blocked = IpNet::from_str(range)
                 .map_err(|_| ConfigError::ForbiddenEgressRangeInvalid { range })?;
             let overlaps =
                 |net: &IpNet| net.contains(&blocked.network()) || blocked.contains(&net.network());
-            if self
-                .http
-                .egress
-                .allow_private_cidrs
-                .iter()
-                .any(|cidr| overlaps(&cidr.0))
-            {
-                return Err(invalid(
-                    "http.egress.allow_private_cidrs",
-                    "overlaps link-local, metadata, multicast or unspecified addresses",
-                ));
+            for (key, list) in lists {
+                if list.iter().any(overlaps) {
+                    return Err(invalid(
+                        key,
+                        "overlaps link-local, metadata, multicast or unspecified addresses",
+                    ));
+                }
             }
         }
         Ok(())
@@ -1612,6 +1657,36 @@ struct RawCatalog {
     expected_sha256: Option<String>,
     pinned_commit: Option<String>,
     allow_private_cidrs: Vec<Cidr>,
+    beta_headers: RawBetaHeaders,
+}
+
+/// `[catalog.beta_headers]`: the Anthropic beta header catalog (design §8.23.19).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawBetaHeaders {
+    /// Only the document embedded in the binary is used (offline mode); no source is built.
+    local_only: bool,
+    #[serde(deserialize_with = "de_opt_url")]
+    refresh_url: Option<Url>,
+    /// How often the leader looks at the schedule (the schedule itself is set through the API).
+    #[serde(deserialize_with = "de_duration")]
+    poll_interval: Duration,
+    /// A fetched document listing fewer than this share (per mille) of the active version's
+    /// entries is refused.
+    min_retained_permille: u32,
+    allow_private_cidrs: Vec<Cidr>,
+}
+
+impl Default for RawBetaHeaders {
+    fn default() -> Self {
+        RawBetaHeaders {
+            local_only: false,
+            refresh_url: None,
+            poll_interval: Duration::from_secs(60),
+            min_retained_permille: 500,
+            allow_private_cidrs: Vec::new(),
+        }
+    }
 }
 
 /// Ranges no `allow_private_cidrs` entry may overlap: link-local and the cloud metadata addresses
@@ -1636,6 +1711,7 @@ impl Default for RawCatalog {
             expected_sha256: None,
             pinned_commit: None,
             allow_private_cidrs: Vec::new(),
+            beta_headers: RawBetaHeaders::default(),
         }
     }
 }
@@ -1645,6 +1721,28 @@ impl Default for RawCatalog {
 #[serde(try_from = "RawCatalog")]
 pub(crate) struct CatalogSection {
     pub(crate) refresh: Option<CatalogRefresh>,
+    pub(crate) beta_headers: BetaHeadersSection,
+}
+
+/// The beta header catalog's source, poll period and shrink guard.
+#[derive(Debug)]
+pub(crate) struct BetaHeadersSection {
+    url: Option<Url>,
+    allow_private_cidrs: Vec<IpNet>,
+    pub(crate) poll_interval: Duration,
+    pub(crate) min_retained_permille: u32,
+}
+
+impl Default for BetaHeadersSection {
+    fn default() -> Self {
+        let raw = RawBetaHeaders::default();
+        BetaHeadersSection {
+            url: None,
+            allow_private_cidrs: Vec::new(),
+            poll_interval: raw.poll_interval,
+            min_retained_permille: raw.min_retained_permille,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1660,8 +1758,24 @@ impl TryFrom<RawCatalog> for CatalogSection {
     type Error = &'static str;
 
     fn try_from(raw: RawCatalog) -> Result<Self, Self::Error> {
+        let beta = raw.beta_headers;
+        if beta.poll_interval.is_zero() {
+            return Err("catalog.beta_headers.poll_interval must be positive");
+        }
+        if beta.min_retained_permille > 1000 {
+            return Err("catalog.beta_headers.min_retained_permille must be at most 1000");
+        }
+        let beta_headers = BetaHeadersSection {
+            url: beta.refresh_url.filter(|_| !beta.local_only),
+            allow_private_cidrs: beta.allow_private_cidrs.into_iter().map(|c| c.0).collect(),
+            poll_interval: beta.poll_interval,
+            min_retained_permille: beta.min_retained_permille,
+        };
         if !raw.refresh_enabled {
-            return Ok(CatalogSection { refresh: None });
+            return Ok(CatalogSection {
+                refresh: None,
+                beta_headers,
+            });
         }
         let url = raw
             .refresh_url
@@ -1674,6 +1788,7 @@ impl TryFrom<RawCatalog> for CatalogSection {
                 pinned_commit: raw.pinned_commit,
                 allow_private_cidrs: raw.allow_private_cidrs.into_iter().map(|c| c.0).collect(),
             }),
+            beta_headers,
         })
     }
 }
@@ -2382,6 +2497,9 @@ pub(crate) struct InferenceSection {
     #[serde(deserialize_with = "de_duration")]
     stream_write_timeout: Duration,
     /// Platform switch of the `fault_injection` control.
+    /// Most body bytes the Claude Code gateway telemetry sinks (`/claude_code_gateway/v1/{traces,logs,metrics}`)
+    /// read before they answer 413; the body is discarded, never kept.
+    claude_code_telemetry_max_bytes: NonZeroUsize,
     allow_fault_injection: bool,
     /// The platform table of capabilities every principal holds (per key and team ones are decided
     /// with plan OD-17); none by default, so the `Capability` controls are refused.
@@ -2399,12 +2517,17 @@ impl Default for InferenceSection {
             part_buffer: size(256),
             stream_write_timeout: Duration::from_secs(30),
             allow_fault_injection: false,
+            claude_code_telemetry_max_bytes: size(4_194_304),
             capabilities: BTreeSet::new(),
         }
     }
 }
 
 impl InferenceSection {
+    pub(crate) fn claude_code_telemetry_max_bytes(&self) -> usize {
+        self.claude_code_telemetry_max_bytes.get()
+    }
+
     pub(crate) fn capabilities(&self) -> BTreeSet<Capability> {
         self.capabilities.clone()
     }
