@@ -21,6 +21,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.llms.anthropic.pass_through.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
 )
@@ -558,7 +559,7 @@ class TestAnOpenAIChatRouteRequestGetsTheResponsesBridgeThinkingControls:
             model, provider, thinking=None, messages=MESSAGES, output_config={"effort": "high"}
         )
 
-        assert sent.get("reasoning_effort") == "high"
+        assert reasoning_effort_level(sent.get("reasoning_effort")) == "high"
 
     @pytest.mark.parametrize(
         "thinking, messages",
@@ -1164,6 +1165,42 @@ class TestTheEffortBesideThinkingReachesTheTarget:
         ],
         ids=["chat-route", "responses-bridge"],
     )
+    async def test_between_tools_after_a_tool_result_gets_the_models_declared_default(
+        self,
+        respx_mock: respx.MockRouter,
+        monkeypatch: pytest.MonkeyPatch,
+        uses_chat_route: bool,
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+    ) -> None:
+        monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", uses_chat_route)
+        deployment: Final = {"model": "openai/gpt-5-mini", "api_key": "fake-key"}
+
+        async def sent(model_info: Mapping[str, object], **messages_params: object) -> object:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                deployment,
+                model_info,
+                upstream_url,
+                upstream_body,
+                messages=TOOL_RESULT_TURN,
+                tools=[MULTIPLY_TOOL],
+                thinking={"type": "between_tools"},
+                **messages_params,
+            )
+            return _reasoning_in(body)
+
+        assert await sent({"default_reasoning_effort": "low"}) == await sent({}, output_config={"effort": "low"})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "uses_chat_route, upstream_url, upstream_body",
+        [
+            (True, r"https://api\.openai\.com/v1/chat/completions", _CHAT_COMPLETION),
+            (False, r"https://api\.openai\.com/v1/responses", _RESPONSE),
+        ],
+        ids=["chat-route", "responses-bridge"],
+    )
     @pytest.mark.parametrize(
         "messages_params",
         [
@@ -1440,8 +1477,9 @@ class TestABareEffortOnAModelTheCostMapDoesNotList:
             ({"supports_reasoning": True}, "high"),
             ({"reasoning_effort_levels": ["none", "low", "high"], "reasoning_effort_rounding": "down"}, "high"),
             ({"reasoning_effort_levels": ["none"]}, None),
+            ({"reasoning_effort_levels": ["low", "high"], "supports_reasoning": False}, None),
         ],
-        ids=["undeclared", "declared-to-reason", "declaring-its-levels", "declaring-only-none"],
+        ids=["undeclared", "declared-to-reason", "declaring-its-levels", "declaring-only-none", "declared-not-to-reason"],
     )
     async def test_it_is_sent_only_once_the_deployment_says_the_model_reasons(
         self,
@@ -1460,3 +1498,54 @@ class TestABareEffortOnAModelTheCostMapDoesNotList:
         )
 
         assert body.get("reasoning_effort") == effort
+
+
+def _gemini_reply_with_thoughts_only_when_asked(request: httpx.Request) -> httpx.Response:
+    generation_config: Final = json.loads(request.read()).get("generationConfig", {})
+    asks_for_thoughts: Final = generation_config.get("thinkingConfig", {}).get("includeThoughts") is True
+    thought: Final = [{"text": "48 times 99 is 4800 minus 48.", "thought": True}] if asks_for_thoughts else []
+    return httpx.Response(
+        200,
+        json={
+            "candidates": [
+                {"content": {"role": "model", "parts": [*thought, {"text": "4752"}]}, "finishReason": "STOP"}
+            ],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+        },
+    )
+
+
+class TestABareEffortOnGemini:
+    @pytest.fixture(autouse=True)
+    def _httpx_transport(self, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None) -> None:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["gemini/gemini-3.1-pro-preview", "gemini/gemini-2.5-flash"])
+    @pytest.mark.parametrize(
+        "thinking, block_types",
+        [(None, ["text"]), ({"type": "adaptive"}, ["thinking", "text"])],
+        ids=["no-thinking", "adaptive-thinking"],
+    )
+    async def test_it_sets_the_thinking_depth_and_returns_thinking_only_when_the_client_asked(
+        self,
+        respx_mock: respx.MockRouter,
+        model: str,
+        thinking: Mapping[str, object] | None,
+        block_types: list[str],
+    ) -> None:
+        route: Final = respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*").mock(
+            side_effect=_gemini_reply_with_thoughts_only_when_asked
+        )
+        router: Final = Router(
+            model_list=[{"model_name": "group", "litellm_params": {"model": model, "api_key": "fake-key"}}]
+        )
+        thinking_param: Final = {} if thinking is None else {"thinking": thinking}
+
+        response: Final = await router.aanthropic_messages(
+            model="group", messages=MESSAGES, max_tokens=4096, output_config={"effort": "high"}, **thinking_param
+        )
+        thinking_config: Final = json.loads(route.calls.last.request.read())["generationConfig"]["thinkingConfig"]
+
+        assert [block["type"] for block in response["content"]] == block_types
+        assert thinking_config.keys() & {"thinkingLevel", "thinkingBudget"}
