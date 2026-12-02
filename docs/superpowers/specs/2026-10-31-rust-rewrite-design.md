@@ -9143,7 +9143,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | langsmith | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | langtrace | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | levo | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| litellm_agent | Literal | 未开始 |
+| litellm_agent | Literal | 实现中（模型名解析阶段去掉一个前导 `litellm_agent/`，去前缀后的名字按普通请求名解析与授权；`app::auth::resolve_requested_model`，用例 `domain::models::agent_model_prefix_is_removed_once_and_only_at_the_start`、`app::config::router_profiles::agent_model_prefix_resolves_the_named_group_under_the_normal_rules`） |
 | literalai | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | logfire | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | mavvrik | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
@@ -9307,7 +9307,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | azure_content_safety | 输入与输出文本送 Azure Content Safety，任一类别超过阈值 400 | §8.20 驱动 `azure/text_moderations` | 旧 `azure_content_safety_params` 导入为该驱动实例 | 实现中（驱动 `azure/text_moderations` 已在 `infra-guardrails-core` 清单） |
 | responses_id_security | 用加密把 user/team 编进 Responses id，续接时校验归属，403 | §8.15 Responses 存储 | 新系统网关自存 Responses，归属由 `responses` 表的 team 与 owner 校验，不需要加密 id；旧系统签发的 id 一律 404（§11），不存在"未托管 id"放行开关 **P4 用例**：app::responses（visibility_matrix_is_uniform_404、continuation_requires_same_team_and_owner、get_delete_input_items_share_one_visibility_rule）。 | 实现中（见 **P4 用例**） |
 | sensitive_data_routing | guardrail 调用 `set_session_routing` 后，同 session 后续请求改写到固定模型；Redis 键按租户隔离，TTL 3600 | §8.20 `Route` 判决 + §8.3 亲和 | `Route` 判决在第 2 步冻结前生效并重新授权；会话钉选存 Redis `aff:{org}:{session}`，TTL 可配 | 实现中（驱动 `sensitive_data_routing` 已在 `infra-guardrails-core` 清单） |
-| cache_control_check | 请求 `cache` 字段中的每个控制项须在 key 的 `allowed_cache_controls` 中，否则 403 | §8.5 缓存 + §8.2 授权 | 同语义，403 `cache_control_forbidden` | 未开始 |
+| cache_control_check | 请求 `cache` 字段中的每个控制项须在 key 的 `allowed_cache_controls` 中，否则 403 | §8.5 缓存 + §8.2 授权 | 同语义，403 `cache_control_forbidden` | 实现中（**[设计方决定]** 清单名沿用旧拼写 `no-cache`、`no-store`、`ttl`、`s-maxage`，与 `litellm.cache.{no_cache,no_store,ttl,max_age}` 一一对应；`api_keys.allowed_cache_controls`，签发时给出、轮换继承、创建后不改；NULL 或空数组 = 不限（沿用旧系统，空列表视同未配置，清单只能收窄请求控制项，不放宽任何缓存行为）；校验在 `domain::controls::check_controls`，与其余请求控制项同在第 1 步，不另设钩子；用例 `domain::controls::each_cache_control_needs_its_own_entry_in_the_key_list`、`app::keys::cache_control_list_is_stored_with_the_key_and_kept_by_its_successor`） |
 | prompt_cache_prediction | 成功响应后记录 Anthropic prompt cache 前缀观测（指纹、cached_tokens、过期时间），供 `/cost/predict-cache` | §8.3 亲和（`prompt_prefix`）+ §8.23 成本优化 | 观测记录写 Redis（与亲和映射同 slot），由结算后的异步步骤写入，不在请求路径 | 未开始 |
 | autorouter_baseline_cache | 为 auto-router 节省估算记录"基线 deployment 的缓存成本观测" | §8.24 智能路由 | 作为 auto_router 的节省估算组件，数据来自 UsageEvent（requested 与 served group） | 未开始 |
 | search_free_tier | 按 provider/组/周期在 Redis 计 grounding/web search 单元，免费额度内费用置零 | §8.8 成本（`server_tool_calls` 计费单元的免费额度规则） | 免费额度计数改为 PG 表 `free_quota_counters`（§6.4、§8.23.9，在结算事务中原子扣减），**差异**：旧无 Redis 时全价计费，新系统始终准确 | 实现中（免费额度计数 `free_quota_counters` 在结算事务中扣减，`infra-postgres/src/billing/settle.rs`） |

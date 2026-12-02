@@ -62,6 +62,7 @@ pub fn control_context(
             shares,
         },
         key_regions: None,
+        key_cache_controls: p.key_admission.cache_controls.clone(),
         platform_allow_fault_injection: allow_fault_injection,
     })
 }

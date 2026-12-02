@@ -447,7 +447,7 @@ async fn insert_successor(
                                end_user_sources, priority_class, kind,
                                origin, expires_at, predecessor_key_id, claim_expires_at,
                                rotation_interval_s, next_rotation_at, allowed_cidrs,
-                               allowed_routes)
+                               allowed_routes, allowed_cache_controls)
          SELECT $1, lineage_root_id, org_id, team_id, project_id,
                 CASE WHEN $4::bigint IS NULL THEN 'pending_claim' ELSE 'active' END,
                 owner_user_id, owner_service_account_id, bound_role, name, $2, $3,
@@ -457,7 +457,7 @@ async fn insert_successor(
                 timestamptz 'epoch' + $5::bigint * interval '1 microsecond', rotation_interval_s,
                 timestamptz 'epoch' + $4::bigint * interval '1 microsecond'
                   + rotation_interval_s * interval '1 second',
-                allowed_cidrs, allowed_routes
+                allowed_cidrs, allowed_routes, allowed_cache_controls
            FROM api_keys WHERE id = $6
          ON CONFLICT (predecessor_key_id) WHERE state = 'pending_claim' DO NOTHING
          RETURNING id",
@@ -1067,14 +1067,15 @@ pub(crate) async fn insert_key(
                                    allowed_prompts, allowed_search_tools, policies, allowed_tags,
                                    default_tags,
                                    limit_policy, expires_at, rotation_interval_s,
-                                   next_rotation_at, allowed_cidrs, allowed_routes, kind, origin)
+                                   next_rotation_at, allowed_cidrs, allowed_routes, kind, origin,
+                                   allowed_cache_controls)
              VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
                      $12, $13, $14, $23, $15, $16, $17, $18,
                      timestamptz 'epoch' + $19::bigint * interval '1 microsecond', $20,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond'
                        + $20::bigint * interval '1 second',
-                     $21::text[]::cidr[], $22, $24, $25)",
+                     $21::text[]::cidr[], $22, $24, $25, $26)",
         to_uuid(k.id.ulid()),
         p.org,
         p.team,
@@ -1099,7 +1100,8 @@ pub(crate) async fn insert_key(
         k.allowed_routes.as_deref(),
         &k.allowed_search_tools,
         k.kind.name(),
-        k.origin.name()
+        k.origin.name(),
+        k.allowed_cache_controls.as_deref()
     )
     .execute(&mut *tx)
     .await

@@ -373,3 +373,33 @@ async fn smart_router_group_resolves_through_the_normal_resolution_order() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn agent_model_prefix_resolves_the_named_group_under_the_normal_rules() {
+    bounded(async {
+        let mut world = World::new();
+        let own = world.private_group(None, "gpt-x");
+        let snapshot = world.publish().await;
+        let principal = world.principal();
+        let resolve = |name: &str| resolve_requested_model(&snapshot.load(), &principal, name);
+
+        let Resolution::Resolved(by_prefix) = resolve("litellm_agent/gpt-x") else {
+            panic!("the prefixed name resolves to the group it names")
+        };
+        assert_eq!(by_prefix.group, own);
+        let Resolution::Resolved(plain) = resolve("gpt-x") else {
+            panic!("the plain name resolves")
+        };
+        assert_eq!(plain.group, own);
+
+        assert_eq!(
+            resolve("litellm_agent/litellm_agent/gpt-x"),
+            Resolution::NotFound,
+            "only one prefix is removed"
+        );
+        assert_eq!(resolve("x/litellm_agent/gpt-x"), Resolution::NotFound);
+        assert_eq!(resolve("litellm_agent/"), Resolution::NotFound);
+        assert_eq!(resolve("litellm_agent/unknown"), Resolution::NotFound);
+    })
+    .await;
+}

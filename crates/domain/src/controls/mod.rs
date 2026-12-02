@@ -205,7 +205,8 @@ pub struct LoggingControls {
 }
 
 /// What the caller and the target group allow. `group_cache_ttl` is the group's cache TTL
-/// (`None` when the group does not cache); `key_regions = None` means unrestricted.
+/// (`None` when the group does not cache); `key_regions = None` means unrestricted, and so does
+/// `key_cache_controls = None` (the key's `allowed_cache_controls`, by `cache_control_name`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlContext {
     pub capabilities: BTreeSet<rules::Capability>,
@@ -215,6 +216,7 @@ pub struct ControlContext {
     pub group_cache_ttl: Option<Duration>,
     pub priority: PriorityInputs,
     pub key_regions: Option<BTreeSet<String>>,
+    pub key_cache_controls: Option<BTreeSet<String>>,
     pub platform_allow_fault_injection: bool,
 }
 
@@ -253,6 +255,8 @@ pub enum ControlError {
     NotPermitted { name: String, rule: ControlRule },
     #[error("control parameter `{name}` is not accepted")]
     Rejected { name: String },
+    #[error("control parameter `{name}` is not allowed for this key")]
+    CacheControlForbidden { name: String },
     #[error("control parameter `{name}` exceeds the limit of {max}")]
     TooLarge { name: String, max: usize },
     #[error("control parameter `{name}` has an invalid value")]
@@ -371,10 +375,31 @@ pub fn check_controls(
         .filter(|f| is_set(*f, c))
         .map(|field| {
             let rule = rule_of(field);
+            key_allows(field, ctx)?;
             permit(field, rule, c, ctx)?;
             Ok(UsedControl { field, rule })
         })
         .collect()
+}
+
+/// A cache control the key's `allowed_cache_controls` does not list is refused (A.3.3
+/// `cache_control_check`); a key with no list allows every cache control.
+fn key_allows(field: ControlField, ctx: &ControlContext) -> Result<(), ControlError> {
+    match (field.cache_control_name(), &ctx.key_cache_controls) {
+        (Some(control), Some(allowed)) if !allowed.contains(control) => {
+            Err(ControlError::CacheControlForbidden {
+                name: field.path().to_owned(),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `name` is a cache control a key's `allowed_cache_controls` may list.
+pub fn is_cache_control_name(name: &str) -> bool {
+    ControlField::ALL
+        .into_iter()
+        .any(|field| field.cache_control_name() == Some(name))
 }
 
 fn invalid(name: &str) -> ControlError {

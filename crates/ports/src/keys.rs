@@ -68,6 +68,9 @@ pub struct NewKey {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
+    /// The cache controls the key may set on a request (`cache_control_check`); `None` or empty
+    /// allows every cache control.
+    pub allowed_cache_controls: Option<Vec<String>>,
     pub kind: KeyKind,
     pub origin: KeyOrigin,
 }
