@@ -1518,3 +1518,55 @@ async fn a_binding_needs_a_trusted_issuer_of_the_owner_scope_and_the_owners_auth
         "the platform's issuers are not an organization's to read"
     );
 }
+
+#[tokio::test]
+async fn a_microsoft_login_registers_the_person_and_the_first_account_keeps_the_object_id() {
+    use litellm_ports::agent_identity::{
+        AgentIdentityRepo, VerifiedSubjectLogin, VerifiedSubjectSink,
+    };
+    let rig = AdminRig::new("verified_subjects").await;
+    let repo = PgAgentIdentityRepo::admin(&rig.base.pools);
+    let first = rig
+        .base
+        .user_with_password("first@example.test", super::PASSWORD)
+        .await;
+    let second = rig
+        .base
+        .user_with_password("second@example.test", super::PASSWORD)
+        .await;
+    let login = |user| VerifiedSubjectLogin {
+        user,
+        issuer: ISSUER.to_owned(),
+        tenant_id: "tenant-1".to_owned(),
+        oid: "human-oid".to_owned(),
+    };
+    assert!(
+        !repo
+            .verified_subject(ISSUER, "tenant-1", "human-oid")
+            .await
+            .unwrap()
+    );
+    repo.register(login(first)).await;
+    assert!(
+        repo.verified_subject(ISSUER, "tenant-1", "human-oid")
+            .await
+            .unwrap()
+    );
+    // Another account arriving with the same object id does not take it over.
+    repo.register(login(second)).await;
+    let owner =
+        sqlx::query_scalar!("SELECT user_id FROM verified_subjects WHERE oid = 'human-oid'")
+            .fetch_one(&rig.base.pool)
+            .await
+            .unwrap();
+    assert_eq!(owner, Some(to_uuid(first.ulid())));
+    // The same person logging in again changes nothing but the time; another tenant is another
+    // subject.
+    repo.register(login(first)).await;
+    assert!(
+        !repo
+            .verified_subject(ISSUER, "tenant-2", "human-oid")
+            .await
+            .unwrap()
+    );
+}

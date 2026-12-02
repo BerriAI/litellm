@@ -358,7 +358,8 @@ pub(crate) async fn build(
     let sso = match &parts.login_capture {
         Some(sink) => sso.with_login_capture(Arc::clone(sink)),
         None => sso,
-    };
+    }
+    .with_verified_subjects(Arc::new(PgAgentIdentityRepo::admin(parts.pools)));
     let local = Arc::new(LocalLogin::new(
         Argon2Hasher::new(),
         HibpClient::new(parts.http),
