@@ -1044,7 +1044,7 @@ async fn main_operation(b: &Billed, end_user: Option<&str>) -> RequestId {
         role: OperationRole::Primary,
         parent: None,
         origin: litellm_domain::billing::UsageOrigin::User,
-        resource: ResourceRef::Guardrail(b.id),
+        resource: ResourceRef::ModelGroup(litellm_domain::ids::ModelGroupId::new(b.id.ulid())),
         contract: SettlementContract::Metered,
         charge: ChargePolicy::Billable,
         bound: UpperBound {
