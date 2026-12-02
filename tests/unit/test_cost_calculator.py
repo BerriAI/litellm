@@ -3,7 +3,7 @@ import asyncio
 import math
 import datetime
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, cast
@@ -11161,6 +11161,140 @@ async def test_router_stream_takes_the_serving_streams_final_cost(async_mode: bo
 
     assert stream._hidden_params["additional_headers"]["x-litellm-attempted-fallbacks"] == int(primary_fails)
     assert stream._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+
+
+_ROLE_ONLY_CHUNK: Final = _custom_pricing_chunk(
+    [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]
+).encode()
+
+
+class _StreamThatDiesBeforeAnyContent(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __iter__(self) -> Iterator[bytes]:
+        yield _ROLE_ONLY_CHUNK
+        raise httpx.RemoteProtocolError("peer closed connection mid-stream")
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _ROLE_ONLY_CHUNK
+        raise httpx.RemoteProtocolError("peer closed connection mid-stream")
+
+
+def _primary_dies_mid_stream(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=_StreamThatDiesBeforeAnyContent()
+    )
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+@respx.mock
+async def test_router_stream_that_falls_back_mid_stream_bills_the_fallbacks_final_cost(
+    async_mode: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    callback: Final = ResponseCostCapture()
+    monkeypatch.setattr(litellm, "_async_success_callback" if async_mode else "success_callback", [callback])
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    respx.post("https://primary.example/v1/chat/completions").mock(side_effect=_primary_dies_mid_stream)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/primary-dies",
+                    "api_key": "sk-test",
+                    "api_base": "https://primary.example/v1",
+                },
+            },
+            {
+                "model_name": "fallback",
+                "litellm_params": {
+                    "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+                    "api_key": "sk-test",
+                    **_CUSTOM_PRICING_RATES,
+                },
+            },
+        ],
+        fallbacks=[{"primary": ["fallback"]}],
+        num_retries=0,
+    )
+    request: Final = {
+        "model": "primary",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+    stream: Final = await router.acompletion(**request) if async_mode else router.completion(**request)
+    chunks: Final = [chunk async for chunk in stream] if async_mode else list(stream)
+
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "I am ready to help."
+    assert await asyncio.to_thread(callback.success_event.wait, 10.0)
+    assert callback.success_cost == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+    assert stream._hidden_params["response_cost"] == pytest.approx(_CUSTOM_PRICING_EXPECTED_COST)
+
+
+def _primary_breaks_after_content(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        text=_custom_pricing_chunk(
+            [{"index": 0, "delta": {"role": "assistant", "content": "I am"}, "finish_reason": None}]
+        )
+        + f"data: {json.dumps({'error': {'message': 'overloaded', 'type': 'server_error', 'code': '500'}})}\n\n",
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.asyncio
+@respx.mock
+async def test_router_stream_continued_on_its_fallback_reports_the_cost_it_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callback: Final = ResponseCostCapture()
+    monkeypatch.setattr(litellm, "_async_success_callback", [callback])
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    respx.post("https://primary.example/v1/chat/completions").mock(side_effect=_primary_breaks_after_content)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/primary-breaks",
+                    "api_key": "sk-test",
+                    "api_base": "https://primary.example/v1",
+                    **_CUSTOM_PRICING_RATES,
+                },
+            },
+            {
+                "model_name": "fallback",
+                "litellm_params": {
+                    "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+                    "api_key": "sk-test",
+                    **_CUSTOM_PRICING_RATES,
+                },
+                "model_info": {"supports_assistant_prefill": True},
+            },
+        ],
+        fallbacks=[{"primary": ["fallback"]}],
+        num_retries=0,
+        enable_mid_stream_fallback_continuation=True,
+    )
+
+    stream: Final = await router.acompletion(
+        model="primary",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    _ = [chunk async for chunk in stream]
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert await asyncio.to_thread(callback.success_event.wait, 10.0)
+    assert callback.success_cost is not None
+    assert callback.success_cost > _CUSTOM_PRICING_EXPECTED_COST
+    assert stream._hidden_params["response_cost"] == pytest.approx(callback.success_cost)
 
 
 @pytest.mark.usefixtures("isolated_pricing_registry")

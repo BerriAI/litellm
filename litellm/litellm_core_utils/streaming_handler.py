@@ -2736,7 +2736,9 @@ class CustomStreamWrapper:
     async def _async_record_final_response_cost(
         self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
     ) -> None:
-        if self._final_response_cost_needs_pricing(complete_streaming_response):
+        if not self._final_response_cost_needs_pricing(complete_streaming_response):
+            return
+        with anyio.CancelScope(shield=True):
             self._hidden_params["response_cost"] = await asyncify(self.logging_obj.response_cost_calculator)(
                 result=complete_streaming_response
             )
