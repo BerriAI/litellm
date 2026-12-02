@@ -152,11 +152,12 @@ async fn reading_a_plugin_returns_its_fields_and_maps_unknown_forbidden_and_malf
         Req::get(&path(FORBIDDEN)).send(&router).await.status(),
         StatusCode::FORBIDDEN
     );
+    // An id taken from a path that does not parse names nothing, so it is not found (`path_id`).
     assert_eq!(
         Req::get("/admin/v1/claude-code-plugins/not-an-id")
             .send(&router)
             .await
             .status(),
-        StatusCode::BAD_REQUEST
+        StatusCode::NOT_FOUND
     );
 }
