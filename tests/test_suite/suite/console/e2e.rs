@@ -194,3 +194,113 @@ fn missing_browser_skips_in_local_mode_and_fails_in_release_mode() {
         );
     }
 }
+
+/// The case title of a page batch's spec: one per batch, see `console/e2e/support/pages.ts`.
+fn batch_case(batch: &str) -> String {
+    format!("{batch}_pages_show_every_declared_function_to_the_platform_administrator")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn top() {
+    run_batch("console_e2e::top", "top.spec.ts", &[&batch_case("top")]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn tenancy() {
+    run_batch(
+        "console_e2e::tenancy",
+        "tenancy.spec.ts",
+        &[&batch_case("tenancy")],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn admin_panel() {
+    run_batch(
+        "console_e2e::admin_panel",
+        "admin-panel.spec.ts",
+        &[&batch_case("admin_panel")],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn models() {
+    run_batch(
+        "console_e2e::models",
+        "models.spec.ts",
+        &[&batch_case("models")],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn usage() {
+    run_batch(
+        "console_e2e::usage",
+        "usage.spec.ts",
+        &[&batch_case("usage")],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn integrations() {
+    run_batch(
+        "console_e2e::integrations",
+        "integrations.spec.ts",
+        &[&batch_case("integrations")],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn platform() {
+    run_batch(
+        "console_e2e::platform",
+        "platform.spec.ts",
+        &[&batch_case("platform")],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn csp_has_zero_violations_on_every_route() {
+    run_batch(
+        "console_e2e::csp_has_zero_violations_on_every_route",
+        "routes.spec.ts",
+        &["csp_has_zero_violations_on_every_route"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn color_contrast_and_focus_visibility() {
+    run_batch(
+        "console_e2e::color_contrast_and_focus_visibility",
+        "routes.spec.ts",
+        &["color_contrast_and_focus_visibility"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn three_states_for_every_page() {
+    run_batch(
+        "console_e2e::three_states_for_every_page",
+        "routes.spec.ts",
+        &["three_states_for_every_page"],
+    )
+    .await;
+}

@@ -208,6 +208,7 @@ impl<R: McpPermissionRepo> McpAuthorizer<R> {
             upstream_credential: authenticated.upstream_credential,
             consumed: authenticated.consumed,
             headers: request.headers.clone(),
+            client_ip: Some(request.ctx.client_ip),
         })
     }
 

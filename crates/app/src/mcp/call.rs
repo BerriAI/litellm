@@ -23,6 +23,7 @@ use litellm_domain::mcp::outcome::ServerOutcome;
 use litellm_domain::mcp::price::price_for;
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::money::Money;
+use litellm_domain::request_log::{RouteFamily, Surface};
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::detail::UsageDetail;
@@ -46,8 +47,8 @@ use tracing::Instrument;
 
 use super::catalog::{AccessIssue, CatalogCredentials, CatalogService, ResolveError, ResolvedTool};
 use super::{
-    DuringVerdict, FrozenMcpHooks, HookCall, HookRefusal, McpCallHooks, McpPrincipal, PostVerdict,
-    PreVerdict,
+    DuringVerdict, FrozenMcpHooks, HookCall, HookGuardrails, HookRefusal, McpCallHooks,
+    McpPrincipal, PostVerdict, PreVerdict,
 };
 use crate::admission::{
     AdmissionFailure, AdmissionService, AdmissionShape, PlannedOp, SettleError, SettleRetry,
@@ -356,6 +357,85 @@ fn is_error_result(result: &Value) -> bool {
     result.get("isError").and_then(Value::as_bool) == Some(true)
 }
 
+/// Tells the request log what the hooks know of the guardrails of this call: bodies are stored
+/// only when resolution completed and none applies; a bound or unresolved set stores nothing
+/// (the MCP hooks hand over no masked version of a body).
+fn note_hook_guardrails(hooks: &dyn FrozenMcpHooks) {
+    let knowledge = hooks.guardrails();
+    crate::request_log::RequestLogContext::with_current(|log| match knowledge {
+        HookGuardrails::None => log.set_guardrails_free(),
+        HookGuardrails::Bound => log.set_guardrails_bound(),
+        HookGuardrails::Unknown => {}
+    });
+}
+
+/// The request log record of one tool call, ended when the call is: a call dropped before it
+/// ended (the client left) is recorded as cancelled.
+struct ToolCallLog {
+    context: Arc<crate::request_log::RequestLogContext>,
+    request_id: RequestId,
+    finished: bool,
+}
+
+impl ToolCallLog {
+    fn context(&self) -> Arc<crate::request_log::RequestLogContext> {
+        Arc::clone(&self.context)
+    }
+
+    fn end(&mut self, status: u16, at: Timestamp, cancelled: bool) {
+        self.finished = true;
+        self.context.end_response(crate::request_log::ResponseEnd {
+            request_id: Some(self.request_id),
+            http_status: status,
+            ended_at: at,
+            cancelled_by_client: cancelled,
+            ttft_ms: None,
+        });
+    }
+
+    /// What the call came to: the status and error code its failure maps to, or its cost and, for
+    /// a result the model reads, the body.
+    fn finish(mut self, result: &Result<ToolCallOutcome, McpCallError>, at: Timestamp) {
+        let status = match result {
+            Ok(outcome) if !outcome.is_error => {
+                self.context.set_settlement(outcome.usage.cost);
+                if let Ok(bytes) = serde_json::to_vec(&outcome.content) {
+                    self.context
+                        .set_bodies(None, Some(bytes::Bytes::from(bytes)));
+                }
+                200
+            }
+            Ok(outcome) => {
+                self.context.set_settlement(outcome.usage.cost);
+                // A call that was never sent was refused by the gateway; one that was sent and
+                // failed is the upstream's.
+                let (status, code) = if outcome.usage.calls == 0 {
+                    (403, "tool_refused")
+                } else {
+                    (502, "upstream_tool_error")
+                };
+                self.context
+                    .set_error(code, "the tool call returned an error result");
+                status
+            }
+            Err(error) => {
+                let mapping = error.mapping();
+                self.context.set_error(mapping.kind, &error.to_string());
+                mapping.http_status
+            }
+        };
+        self.end(status, at, false);
+    }
+}
+
+impl Drop for ToolCallLog {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.end(499, Timestamp::now(), true);
+        }
+    }
+}
+
 pub struct ToolCallPipeline<K, C, H, R, B, L, E, Ck, G, U>
 where
     B: BillingRepo + Clone + 'static,
@@ -372,6 +452,7 @@ where
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
     tool_ids: Cache<(McpServerId, String), McpToolId>,
+    request_log: Option<Arc<crate::request_log::RequestLogHook>>,
 }
 
 impl<K, C, H, R, B, L, E, Ck, G, U> std::fmt::Debug
@@ -423,7 +504,15 @@ where
             clock,
             ids,
             tool_ids: Cache::new(TOOL_ID_CAPACITY),
+            request_log: None,
         }
+    }
+
+    /// Writes one request log record per tool call that no request log context already covers.
+    #[must_use]
+    pub fn with_request_log(mut self, hook: Arc<crate::request_log::RequestLogHook>) -> Self {
+        self.request_log = Some(hook);
+        self
     }
 
     pub async fn call(
@@ -439,9 +528,43 @@ where
             scope = scope.kind(),
             source = req.source.name(),
         );
-        self.call_in_scope(p, scope, req, cancel)
-            .instrument(span)
-            .await
+        let request_id = RequestId::from_ulid(self.ids.ulid());
+        let work = self
+            .call_in_scope(p, scope, req, cancel, request_id)
+            .instrument(span);
+        let Some(log) = self.tool_log(p, request_id) else {
+            return work.await;
+        };
+        let result = log.context().scope(work).await;
+        log.finish(&result, self.clock.now());
+        result
+    }
+
+    /// The request log record of this tool call, unless the call runs inside a request that is
+    /// logged already (a tool of a chat). A caller without a client address is recorded with the
+    /// address left empty.
+    /// One call is one record whatever carried it: a batch of calls writes one each, and the other
+    /// methods of the protocol write none.
+    fn tool_log(&self, p: &McpPrincipal, request_id: RequestId) -> Option<ToolCallLog> {
+        let hook = self.request_log.as_ref()?;
+        if crate::request_log::RequestLogContext::current().is_some() {
+            return None;
+        }
+        let user_agent = p
+            .headers
+            .get(http::header::USER_AGENT)
+            .and_then(|value| value.to_str().ok());
+        let context = hook.begin(
+            p.client_ip,
+            user_agent,
+            Surface::Mcp,
+            RouteFamily::new("mcp")?,
+        );
+        Some(ToolCallLog {
+            context,
+            request_id,
+            finished: false,
+        })
     }
 
     async fn call_in_scope(
@@ -450,9 +573,17 @@ where
         scope: &RouteScope,
         req: ToolCallRequest,
         cancel: CancellationToken,
+        request_id: RequestId,
     ) -> Result<ToolCallOutcome, McpCallError> {
-        crate::request_log::RequestLogContext::with_current(|log| log.set_principal(&p.principal));
-        let target = self.target(p, scope, &req).await?;
+        crate::request_log::RequestLogContext::with_current(|log| {
+            log.set_principal(&p.principal);
+            if log.wants_bodies()
+                && let Ok(arguments) = serde_json::to_vec(&req.arguments)
+            {
+                log.set_early_request(bytes::Bytes::from(arguments));
+            }
+        });
+        let target = self.target(p, scope, &req, request_id).await?;
         self.enforce_policy(p, &target)?;
         let hooks = self.catalog.hooks().freeze(p, target.resolved.server);
         crate::request_log::RequestLogContext::with_current(|log| {
@@ -475,6 +606,7 @@ where
         p: &McpPrincipal,
         scope: &RouteScope,
         req: &ToolCallRequest,
+        request_id: RequestId,
     ) -> Result<Target, McpCallError> {
         let resolved = self
             .catalog
@@ -510,7 +642,7 @@ where
             tool_id,
             price,
             key: OperationKey {
-                request_id: RequestId::from_ulid(self.ids.ulid()),
+                request_id,
                 attempt_index: 0,
                 part_index: 0,
                 slot: Slot::PRIMARY,
@@ -605,14 +737,15 @@ where
     ) -> Result<ToolCallOutcome, McpCallError> {
         let original = target.resolved.tool.original_name.as_str();
         let server = target.resolved.server;
-        let arguments = match hooks
+        let verdict = hooks
             .pre_call(&HookCall {
                 server,
                 tool: original,
                 arguments: &req.arguments,
             })
-            .await
-        {
+            .await;
+        note_hook_guardrails(hooks);
+        let arguments = match verdict {
             PreVerdict::Proceed => req.arguments.clone(),
             PreVerdict::Rewrite(rewritten) => match self.revalidate(target, &rewritten) {
                 Ok(()) => rewritten,

@@ -10,10 +10,11 @@ use std::future::Future;
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::authz::{Action, AdminResource, Target};
 use litellm_domain::ids::EventId;
+use litellm_domain::secret_ref::SecretRef;
 use litellm_ports::audit::{AuditEntry as StandaloneAudit, AuditSink};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry};
-use litellm_ports::secrets::{KekState, KekStore, KekStoreError};
+use litellm_ports::secrets::{KekState, KekStore, KekStoreError, SecretError, SecretProbe};
 use litellm_ports::system_admin::{
     DefaultPartitionRows, SystemProbe, SystemRepo, SystemRepoError, WarningAck,
 };
@@ -74,6 +75,69 @@ impl DropWindow {
         let dropped = total.saturating_sub(base);
         if dropped > self.threshold { dropped } else { 0 }
     }
+}
+
+/// A secret backend of the bootstrap configuration and the canary reference its operator named
+/// (`health_reference`): the one reference a connection test may ask the backend for. No request
+/// ever names a reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretBackendTarget {
+    pub name: &'static str,
+    pub canary: Option<SecretRef>,
+}
+
+fn error_class(error: &SecretError) -> &'static str {
+    match error {
+        SecretError::NotFound => "not_found",
+        SecretError::Denied => "denied",
+        SecretError::BackendNotConfigured(_) => "backend_not_configured",
+        SecretError::Malformed(_) => "malformed",
+        SecretError::Integrity(_) => "integrity",
+        SecretError::Transport(_) => "transport",
+    }
+}
+
+/// The status of each secret backend. Without `test`, and for a backend that has no canary, the
+/// answer rests on the configuration alone and says so (`reachable` is never set from it). With
+/// `test` and a canary the backend is asked for the canary now, without the read cache; the result
+/// is the outcome, the failure class and the latency, never the value or a backend message.
+pub async fn probe_secret_backends<P: SecretProbe>(
+    probe: &P,
+    targets: &[SecretBackendTarget],
+    test: bool,
+) -> Vec<DependencyStatus> {
+    let mut statuses = Vec::with_capacity(targets.len());
+    for target in targets {
+        let (reachable, latency_ms, failure, basis) = match (&target.canary, test) {
+            (Some(canary), true) => {
+                let started = std::time::Instant::now();
+                let outcome = probe.probe(canary).await;
+                let took = u64::try_from(started.elapsed().as_millis()).ok();
+                match outcome {
+                    Ok(()) => (Some(true), took, None, "canary"),
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "secret_backend_canary_failed",
+                            backend = target.name,
+                            class = error_class(&error)
+                        );
+                        (Some(false), took, Some(error_class(&error)), "canary")
+                    }
+                }
+            }
+            (Some(_), false) => (None, None, None, "canary"),
+            (None, _) => (None, None, None, "configuration_only"),
+        };
+        statuses.push(DependencyStatus {
+            name: target.name,
+            configured: true,
+            reachable,
+            latency_ms,
+            error_class: failure,
+            basis,
+        });
+    }
+    statuses
 }
 
 /// What the warnings are computed from; every field is a fact, not a decision.

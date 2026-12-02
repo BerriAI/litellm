@@ -138,6 +138,8 @@ fn statuses(items: &[DependencyStatus]) -> Value {
                 configured: d.configured,
                 reachable: shape(&d.reachable),
                 latency_ms: shape(&d.latency_ms),
+                error_class: shape(&d.error_class),
+                basis: shape(&d.basis),
             })
             .collect(),
     })
@@ -296,6 +298,12 @@ pub struct DependencyStatusView {
     pub reachable: Value,
     #[schema(value_type = Option<u64>)]
     pub latency_ms: Value,
+    /// The failure class of a probe that failed; never a message of the backend.
+    #[schema(value_type = Option<String>)]
+    pub error_class: Value,
+    /// `live`, `canary` or `configuration_only`: what the answer rests on.
+    #[schema(value_type = String)]
+    pub basis: Value,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]

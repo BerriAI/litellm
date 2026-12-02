@@ -892,4 +892,42 @@ async fn ui_plugins_section_accepts_its_bounds_and_refuses_values_outside_them()
         assert_eq!(code, Some(2), "{case}: {stderr}");
         assert!(stderr.contains("ui_plugins"), "{case}: {stderr}");
     }
+} 
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_health_reference_must_belong_to_the_backend_of_its_section() {
+    let fx = Fixture::new("server_check_config_health_reference");
+    let with_vault = |reference: &str| {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "secrets.vault.addr",
+            toml::Value::String("https://vault.example.test:8200".to_owned()),
+        );
+        set(
+            &mut config,
+            "secrets.vault.auth.token.token",
+            toml::Value::String("secret://env/VAULT_TOKEN".to_owned()),
+        );
+        set(
+            &mut config,
+            "secrets.vault.health_reference",
+            toml::Value::String(reference.to_owned()),
+        );
+        toml::to_string(&config).unwrap()
+    };
+    let (code, stderr) = check_config(
+        "server_check_config_health_reference_ok",
+        &with_vault("secret://vault/kv/health#ok"),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = check_config(
+        "server_check_config_health_reference_other_backend",
+        &with_vault("secret://aws-sm/some-secret"),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("secrets.vault.health_reference"),
+        "{stderr}"
+    );
 }

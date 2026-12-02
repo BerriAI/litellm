@@ -585,6 +585,20 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         // nothing of this one.
         log_body(|log, body| log.set_early_request(body), &req);
         let resolution = resolve_requested_model(&snapshot, &principal, E::model(&req));
+        if origin.4.is_none() {
+            let asked = match &resolution {
+                Resolution::Resolved(resolved) => Some(resolved.group),
+                Resolution::Unavailable(group) => Some(*group),
+                Resolution::NotFound => None,
+            };
+            crate::request_log::RequestLogContext::with_current(|log| {
+                log.set_route(E::model(&req), asked, None, None, None);
+                log.set_session(
+                    controls.session_id.as_deref(),
+                    origin.3.map(|t| hex::encode(t.trace_id)).as_deref(),
+                );
+            });
+        }
         self.note_guardrails_free(&principal, &controls, E::model(&req), &resolution)
             .await;
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;

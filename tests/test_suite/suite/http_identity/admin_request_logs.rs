@@ -1017,3 +1017,599 @@ async fn tag_activity_comes_from_the_rollups_and_follows_the_organization_scope(
         "tags belong to an organization, so a team scope sees none"
     );
 }
+
+fn plain(org: OrgId, team: TeamId, user: Option<UserId>) -> Seed {
+    Seed {
+        org: Some(org),
+        team: Some(team),
+        user,
+        outcome: "success",
+        status: 200,
+        body: None,
+    }
+}
+
+#[tokio::test]
+async fn pages_follow_the_cursor_newest_first_without_gaps_or_repeats() {
+    let rig = AdminRig::new("rl_http_cursor").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let mut inserted = Vec::new();
+    for _ in 0..5 {
+        inserted.push(seed(&rig, plain(base.org, base.team, None)).await);
+    }
+    inserted.reverse();
+    let admin = rig.admin_browser().await;
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let uri = match &cursor {
+            Some(c) => format!("/admin/v1/request-logs?{}&limit=2&cursor={c}", window()),
+            None => format!("/admin/v1/request-logs?{}&limit=2", window()),
+        };
+        let page = body_json(admin.get(&uri).send(&rig.app).await).await;
+        assert!(page["items"].as_array().unwrap().len() <= 2);
+        seen.extend(ids(&page));
+        pages += 1;
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 10, "the cursor never ends");
+    }
+    assert_eq!(pages, 3, "five rows in pages of two");
+    assert_eq!(seen, inserted, "newest first, each row once");
+    let bad = admin
+        .get(&format!(
+            "/admin/v1/request-logs?{}&cursor=nonsense",
+            window()
+        ))
+        .send(&rig.app)
+        .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_team_admin_sees_its_own_team_and_the_body_stays_closed_to_every_role_but_platform_admin()
+{
+    let rig = AdminRig::new("rl_http_roles").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let sibling = base
+        .tenancy
+        .create_team(
+            &base.root,
+            NewTeam {
+                org: base.org,
+                name: "sibling".into(),
+                limit_policy: None,
+                allowed_models: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, team_admin) = member_of(
+        &rig,
+        "ta@example.test",
+        Role::TeamAdmin,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    let billing = rig
+        .browser_with("billing@example.test", Some(Role::BillingAdmin), false)
+        .await;
+    let viewer = rig
+        .browser_with("viewer@example.test", Some(Role::PlatformViewer), false)
+        .await;
+    let stored = seed(
+        &rig,
+        Seed {
+            body: Some("hello"),
+            ..plain(base.org, base.team, None)
+        },
+    )
+    .await;
+    let sibling_row = seed(&rig, plain(base.org, sibling, None)).await;
+    let org_level = seed(
+        &rig,
+        Seed {
+            team: None,
+            ..plain(base.org, base.team, None)
+        },
+    )
+    .await;
+    let list = |who: &Browser| {
+        let uri = format!("/admin/v1/request-logs?{}", window());
+        who.get(&uri).send(&rig.app)
+    };
+    let team_sees = ids(&body_json(list(&team_admin).await).await);
+    assert!(team_sees.contains(&stored));
+    assert!(
+        !team_sees.contains(&sibling_row) && !team_sees.contains(&org_level),
+        "a team administrator sees its team's rows only"
+    );
+    for who in [&billing, &viewer] {
+        let rows = ids(&body_json(list(who).await).await);
+        for id in [&stored, &sibling_row, &org_level] {
+            assert!(rows.contains(id), "platform roles list every row");
+        }
+    }
+    let body = |id: &str| format!("/admin/v1/request-logs/{id}/body");
+    for (who, name) in [
+        (&team_admin, "team_admin"),
+        (&billing, "billing_admin"),
+        (&viewer, "platform_viewer"),
+    ] {
+        let denied = who.get(&body(&stored)).send(&rig.app).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{name}");
+    }
+    // The row a team administrator cannot see is as absent as one that never existed, on every route.
+    for path in [
+        format!("/admin/v1/request-logs/{sibling_row}"),
+        format!("/admin/v1/request-logs/{sibling_row}/body"),
+        format!("/admin/v1/request-logs/req_{}", Ulid::new()),
+        format!("/admin/v1/request-logs/req_{}/body", Ulid::new()),
+    ] {
+        let resp = team_admin.get(&path).send(&rig.app).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(code(&body_json(resp).await), "not_found", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_lists_the_last_seven_days_unless_a_window_is_given() {
+    let rig = AdminRig::new("rl_http_session").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let recent = seed(&rig, plain(base.org, base.team, None)).await;
+    let old = format!("req_{}", Ulid::new());
+    sqlx::query!(
+        r#"INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, org_id, team_id)
+           VALUES ($1, now() - interval '8 days', 'inference', 'chat', 'success', $2, $3)"#,
+        old,
+        to_uuid(base.org.ulid()),
+        to_uuid(base.team.ulid())
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "UPDATE request_logs SET session_id = 'sess-1' WHERE request_id = ANY($1)",
+        &[recent.clone(), old.clone()][..]
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    let admin = rig.admin_browser().await;
+    let default = body_json(
+        admin
+            .get("/admin/v1/sessions/sess-1/request-logs")
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(
+        ids(&default),
+        vec![recent.clone()],
+        "the default window is 7 days"
+    );
+    let now = jiff::Timestamp::now();
+    let from = now
+        .checked_sub(jiff::SignedDuration::from_hours(24 * 10))
+        .unwrap();
+    let wide = body_json(
+        admin
+            .get(&format!(
+                "/admin/v1/sessions/sess-1/request-logs?from={from}&to={now}"
+            ))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    let mut both = ids(&wide);
+    both.sort();
+    let mut expected = vec![recent, old];
+    expected.sort();
+    assert_eq!(both, expected);
+}
+
+struct Rollup {
+    key: Option<Ulid>,
+    user: Option<Ulid>,
+    group: Option<Ulid>,
+    deployment: Option<Ulid>,
+    status: i16,
+    cache_hit: bool,
+    client: &'static str,
+    days_ago: i32,
+    requests: i64,
+    errors: i64,
+}
+
+async fn rollup_detail(rig: &AdminRig, r: Rollup) {
+    let base = &rig.base;
+    sqlx::query!(
+        r#"INSERT INTO request_rollups (day, org_id, team_id, key_id, user_id, served_group_id, deployment_id,
+                                        provider, route_family, http_status, cache_hit, client_kind, requests, errors)
+           VALUES (current_date - $1::int, $2, $3, $4, $5, $6, $7, 'openai', 'chat', $8, $9, $10, $11, $12)"#,
+        r.days_ago,
+        to_uuid(base.org.ulid()),
+        to_uuid(base.team.ulid()),
+        r.key.map(to_uuid),
+        r.user.map(to_uuid),
+        r.group.map(to_uuid),
+        r.deployment.map(to_uuid),
+        r.status,
+        r.cache_hit,
+        r.client,
+        r.requests,
+        r.errors
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+}
+
+fn find<'a>(report: &'a Value, field: &str, id: &str) -> &'a Value {
+    report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row[field] == id)
+        .unwrap_or_else(|| panic!("no row with {field} = {id}"))
+}
+
+#[tokio::test]
+async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_rollups() {
+    let rig = AdminRig::new("rl_http_reports").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let (key1, key2, user1, user2, user3) = (
+        Ulid::new(),
+        Ulid::new(),
+        Ulid::new(),
+        Ulid::new(),
+        Ulid::new(),
+    );
+    let (group1, group2, dep1, dep2) = (Ulid::new(), Ulid::new(), Ulid::new(), Ulid::new());
+    let rollup =
+        |key, user, group, deployment, status, cache_hit, client, days_ago, requests, errors| {
+            Rollup {
+                key,
+                user,
+                group,
+                deployment,
+                status,
+                cache_hit,
+                client,
+                days_ago,
+                requests,
+                errors,
+            }
+        };
+    for r in [
+        rollup(
+            Some(key1),
+            Some(user1),
+            Some(group1),
+            Some(dep1),
+            200,
+            true,
+            "curl",
+            0,
+            10,
+            0,
+        ),
+        rollup(
+            Some(key1),
+            Some(user1),
+            Some(group1),
+            Some(dep1),
+            200,
+            false,
+            "curl",
+            0,
+            30,
+            0,
+        ),
+        rollup(
+            Some(key1),
+            Some(user1),
+            Some(group1),
+            Some(dep1),
+            500,
+            false,
+            "curl",
+            0,
+            5,
+            5,
+        ),
+        rollup(
+            Some(key2),
+            Some(user2),
+            Some(group2),
+            Some(dep2),
+            502,
+            false,
+            "vscode",
+            0,
+            8,
+            8,
+        ),
+        rollup(
+            Some(key1),
+            Some(user1),
+            Some(group1),
+            Some(dep1),
+            200,
+            false,
+            "vscode",
+            0,
+            1,
+            0,
+        ),
+        rollup(
+            Some(key2),
+            Some(user3),
+            Some(group2),
+            Some(dep2),
+            200,
+            false,
+            "curl",
+            3,
+            2,
+            0,
+        ),
+    ] {
+        rollup_detail(&rig, r).await;
+    }
+    // Twenty-seven more callers that failed once each: every ranking keeps 25.
+    sqlx::query!(
+        r#"INSERT INTO request_rollups (day, org_id, team_id, key_id, user_id, served_group_id, deployment_id,
+                                        route_family, http_status, requests, errors)
+           SELECT current_date, $1, $2, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),
+                  'chat', 500, 1, 1
+             FROM generate_series(1, 27)"#,
+        to_uuid(base.org.ulid()),
+        to_uuid(base.team.ulid())
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    let server = Ulid::new();
+    sqlx::query!(
+        r#"INSERT INTO tool_call_rollups (day, mcp_server_id, tool_name, org_id, team_id, calls, errors, duration_ms_sum)
+           VALUES (current_date, $1, 'search', $2, $3, 9, 2, 900), (current_date, $1, 'fetch', $2, $3, 4, 0, 40)"#,
+        to_uuid(server),
+        to_uuid(base.org.ulid()),
+        to_uuid(base.team.ulid())
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    let guardrail = Ulid::new();
+    sqlx::query!(
+        r#"INSERT INTO guardrail_rollups (day, subject_kind, subject_id, org_id, team_id, decision, count, duration_ms_sum)
+           VALUES (current_date, 'guardrail', $1, $2, $3, 'block', 3, 30), (current_date, 'guardrail', $1, $2, $3, 'allow', 7, 70),
+                  (current_date, 'guardrail', $4, $2, $3, 'allow', 1, 10)"#,
+        to_uuid(guardrail),
+        to_uuid(base.org.ulid()),
+        to_uuid(base.team.ulid()),
+        to_uuid(Ulid::new())
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    // A key that wrote the prompt cache and never read it, and one that read it back.
+    let (leaky, healthy) = (Ulid::new(), Ulid::new());
+    for (key, usage) in [
+        (leaky, json!({"cache_read": 0, "cache_write_5m": 40})),
+        (leaky, json!({"cache_write_1h": 2})),
+        (healthy, json!({"cache_read": 5, "cache_write_5m": 40})),
+    ] {
+        sqlx::query!(
+            r#"INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, org_id, team_id, key_id, usage_summary)
+               VALUES ($1, now(), 'inference', 'chat', 'success', $2, $3, $4, $5)"#,
+            format!("req_{}", Ulid::new()),
+            to_uuid(base.org.ulid()),
+            to_uuid(base.team.ulid()),
+            to_uuid(key),
+            usage
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    let admin = rig.admin_browser().await;
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
+    let from = today.checked_sub(jiff::Span::new().days(5)).unwrap();
+    let q = format!("from={from}&to={today}");
+    let get = |path: &str| {
+        let uri = format!("/admin/v1/analytics/{path}?{q}");
+        let admin = &admin;
+        let app = &rig.app;
+        async move { body_json(admin.get(&uri).send(app).await).await }
+    };
+
+    let errors = get("errors").await;
+    let top_keys = errors["top_keys"].as_array().unwrap();
+    assert_eq!(top_keys.len(), 25, "a ranking keeps 25 entries");
+    assert_eq!(top_keys[0]["id"], key2.to_string(), "most failures first");
+    assert_eq!(top_keys[0]["errors"], 8);
+    assert_eq!(top_keys[1]["id"], key1.to_string());
+    assert_eq!(top_keys[1]["errors"], 5);
+    assert_eq!(errors["top_users"][0]["id"], user2.to_string());
+    assert_eq!(errors["top_groups"][0]["id"], group2.to_string());
+    assert_eq!(errors["top_deployments"][0]["id"], dep2.to_string());
+    assert_eq!(errors["top_teams"][0]["id"], base.team.to_string());
+    assert_eq!(errors["top_teams"][0]["errors"], 8 + 5 + 27);
+    assert_eq!(
+        errors["top_users"].as_array().unwrap().len(),
+        25,
+        "a ranking keeps 25 entries"
+    );
+    let overview = get("overview").await;
+    assert_eq!(
+        total(&overview["requests"]),
+        10 + 30 + 5 + 8 + 1 + 2 + 27,
+        "the overview counts every rollup row of the window"
+    );
+
+    let cache = get("cache").await;
+    let rate = find(&cache, "model_group_id", &group1.to_string());
+    assert_eq!(
+        (rate["requests"].as_i64(), rate["cache_hits"].as_i64()),
+        (Some(46), Some(10))
+    );
+    let rate2 = find(&cache, "model_group_id", &group2.to_string());
+    assert_eq!(rate2["cache_hits"], 0);
+
+    let agents = get("user-agents").await;
+    let activity = |kind: &str| find(&agents["activity"], "client_kind", kind).clone();
+    let (curl, vscode) = (activity("curl"), activity("vscode"));
+    assert_eq!(
+        (
+            curl["dau"].as_i64(),
+            curl["wau"].as_i64(),
+            curl["mau"].as_i64()
+        ),
+        (Some(1), Some(2), Some(2)),
+        "user3 was active three days ago: in the week, not in the day"
+    );
+    assert_eq!(
+        (
+            vscode["dau"].as_i64(),
+            vscode["wau"].as_i64(),
+            vscode["mau"].as_i64()
+        ),
+        (Some(2), Some(2), Some(2))
+    );
+    let users = agents["users"].as_array().unwrap();
+    assert_eq!(
+        users[0]["user_id"],
+        user1.to_string(),
+        "the busiest user first"
+    );
+
+    let tools = get("tools").await;
+    let search = tools["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool_name"] == "search")
+        .unwrap();
+    assert_eq!(
+        (
+            search["calls"].as_i64(),
+            search["errors"].as_i64(),
+            search["duration_ms_sum"].as_i64()
+        ),
+        (Some(9), Some(2), Some(900))
+    );
+    assert_eq!(tools["items"][0]["tool_name"], "search", "most calls first");
+
+    let guardrails = get("guardrails").await;
+    assert_eq!(guardrails["items"].as_array().unwrap().len(), 3);
+    let one = body_json(
+        admin
+            .get(&format!("/admin/v1/analytics/guardrails/{}?{q}", guardrail))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    let decisions: Vec<(&str, i64)> = one["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["decision"].as_str().unwrap(),
+                r["count"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        [("allow", 7), ("block", 3)],
+        "one guardrail, most decisions first"
+    );
+
+    let leaky_report = get("prompt-caching/leaky-keys").await;
+    let keys = leaky_report["items"].as_array().unwrap();
+    assert_eq!(
+        keys.len(),
+        1,
+        "only the key that never read the cache is listed"
+    );
+    assert_eq!(keys[0]["key_id"], leaky.to_string());
+    assert_eq!(keys[0]["cache_write_tokens"], 42);
+    assert_eq!(keys[0]["requests"], 2);
+
+    // An organization administrator reads the tools of its own organization.
+    let (_, org_admin) = member_of(&rig, "oa@example.test", Role::OrgAdmin, base.org, None).await;
+    let own = body_json(
+        org_admin
+            .get(&format!("/admin/v1/analytics/tools?{q}"))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(
+        own["items"].as_array().unwrap().len(),
+        2,
+        "an org admin reads its organization's tools"
+    );
+}
+
+#[tokio::test]
+async fn leaky_keys_are_weighted_by_the_sample_weight_like_prompt_caching() {
+    let rig = AdminRig::new("rl_http_leaky_weight").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let (sampled_leaker, reader) = (Ulid::new(), Ulid::new());
+    for (key, weight, usage) in [
+        // A sampled success stands for four requests: 4 x 10 written, 4 requests, no read.
+        (sampled_leaker, 4, json!({"cache_write_5m": 10})),
+        (sampled_leaker, 1, json!({"cache_write_1h": 5})),
+        // A sampled row that read the cache clears the key whatever its weight.
+        (reader, 1, json!({"cache_write_5m": 10})),
+        (reader, 8, json!({"cache_read": 1})),
+    ] {
+        sqlx::query!(
+            r#"INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, org_id, team_id, key_id,
+                                         usage_summary, sample_weight)
+               VALUES ($1, now(), 'inference', 'chat', 'success', $2, $3, $4, $5, $6)"#,
+            format!("req_{}", Ulid::new()),
+            to_uuid(base.org.ulid()),
+            to_uuid(base.team.ulid()),
+            to_uuid(key),
+            usage,
+            weight
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    let admin = rig.admin_browser().await;
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
+    let report = body_json(
+        admin
+            .get(&format!(
+                "/admin/v1/analytics/prompt-caching/leaky-keys?from={today}&to={today}"
+            ))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    let keys = report["items"].as_array().unwrap();
+    assert_eq!(keys.len(), 1, "{report}");
+    assert_eq!(keys[0]["key_id"], sampled_leaker.to_string());
+    assert_eq!(keys[0]["cache_write_tokens"], 45, "4 x 10 + 1 x 5");
+    assert_eq!(keys[0]["requests"], 5, "the weights, not the row count");
+}

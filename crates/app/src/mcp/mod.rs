@@ -60,6 +60,8 @@ pub struct McpPrincipal {
     /// The downstream request headers, the source of the headers an upstream server is
     /// configured to receive.
     pub headers: HeaderMap,
+    /// The client address of the request, for the request log of a tool call made over HTTP.
+    pub client_ip: Option<std::net::IpAddr>,
 }
 
 impl fmt::Debug for McpPrincipal {
@@ -147,12 +149,33 @@ pub trait FrozenMcpHooks: Send + Sync {
         call: &'a HookCall<'a>,
         result: &'a serde_json::Value,
     ) -> BoxFuture<'a, PostVerdict>;
+
+    /// Whether any guardrail applies to this call, as far as the hooks know after `pre_call` ran.
+    /// Anything but a settled `None` keeps the request log from storing the call's bodies.
+    fn guardrails(&self) -> HookGuardrails {
+        HookGuardrails::Unknown
+    }
+}
+
+/// What a frozen hook set knows of the guardrails of its call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookGuardrails {
+    /// Not resolved, or resolution failed: nothing is known.
+    Unknown,
+    /// Resolution completed and no guardrail applies.
+    None,
+    /// At least one guardrail applies.
+    Bound,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct NoFrozenHooks;
 
 impl FrozenMcpHooks for NoFrozenHooks {
+    fn guardrails(&self) -> HookGuardrails {
+        HookGuardrails::None
+    }
+
     fn pre_call<'a>(&'a self, _call: &'a HookCall<'a>) -> BoxFuture<'a, PreVerdict> {
         Box::pin(async { PreVerdict::Proceed })
     }

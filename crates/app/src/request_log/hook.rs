@@ -148,7 +148,7 @@ impl RequestLogHook {
     /// Opens the context of a request that arrived now.
     pub fn begin(
         self: &Arc<Self>,
-        client_ip: IpAddr,
+        client_ip: impl Into<Option<IpAddr>>,
         user_agent: Option<&str>,
         surface: Surface,
         route_family: RouteFamily,
@@ -156,7 +156,7 @@ impl RequestLogHook {
         Arc::new(RequestLogContext {
             hook: Arc::clone(self),
             started_at: self.clock.now(),
-            client_ip,
+            client_ip: client_ip.into(),
             user_agent: user_agent.map(|ua| truncate_text(ua, MAX_USER_AGENT_BYTES)),
             surface,
             route_family,
@@ -171,7 +171,8 @@ impl RequestLogHook {
 pub struct RequestLogContext {
     hook: Arc<RequestLogHook>,
     started_at: Timestamp,
-    client_ip: IpAddr,
+    /// `None` when the caller has no address (a tool call that arrived without one).
+    client_ip: Option<IpAddr>,
     user_agent: Option<String>,
     surface: Surface,
     route_family: RouteFamily,
@@ -298,6 +299,9 @@ impl RequestLogContext {
         }
     }
 
+    /// The route of the call: what the client asked for (always set, so a refused call still says
+    /// what it asked for) and, when known, what served it. A `None` of the serving side never
+    /// erases what an earlier round of the same request or a settlement already recorded.
     pub fn set_route(
         &self,
         requested_model: &str,
@@ -309,9 +313,9 @@ impl RequestLogContext {
         self.with(|f| {
             f.requested_model = Some(truncate_text(requested_model, MAX_REQUESTED_MODEL_BYTES));
             f.requested_group = requested;
-            f.served_group = served;
-            f.deployment = deployment;
-            f.provider = provider.map(str::to_owned);
+            f.served_group = served.or(f.served_group);
+            f.deployment = deployment.or(f.deployment);
+            f.provider = provider.map(str::to_owned).or_else(|| f.provider.take());
         });
     }
 
@@ -323,18 +327,31 @@ impl RequestLogContext {
         });
     }
 
-    pub fn set_session(&self, session_id: Option<&str>, trace_id: Option<&str>, tags: &[String]) {
+    /// The session and the W3C trace the client attached to the call.
+    pub fn set_session(&self, session_id: Option<&str>, trace_id: Option<&str>) {
         self.with(|f| {
             f.session_id = session_id.map(|s| truncate_text(s, 256));
             f.trace_id = trace_id.map(str::to_owned);
-            f.tags = tags.to_vec();
         });
     }
 
-    pub fn set_end_user(&self, end_user: Option<EndUserId>, agent: Option<AgentId>) {
+    /// The agent an A2A call or an `a2a/<agent>` chat resolved to.
+    pub fn set_agent(&self, agent: AgentId) {
+        self.with(|f| f.agent = Some(agent));
+    }
+
+    /// What admission attributed the call to: the end user the request resolved to and the
+    /// effective tags (the checked ones, never the raw request values). Calls the gateway makes
+    /// for the request (a judge, an embedding) are admitted under the same context, so what they
+    /// add is merged: nothing the request's own admission recorded is ever taken away.
+    pub fn set_attribution(&self, end_user: Option<EndUserId>, tags: Vec<String>) {
         self.with(|f| {
-            f.end_user = end_user;
-            f.agent = agent;
+            f.end_user = end_user.or(f.end_user);
+            for tag in tags {
+                if !f.tags.contains(&tag) {
+                    f.tags.push(tag);
+                }
+            }
         });
     }
 
@@ -473,7 +490,10 @@ impl RequestLogContext {
                 policy.success_sample_rate,
                 draw,
                 &mut limiter,
-                self.client_ip,
+                // Only the per-address limit of failed authentications reads it; a call without an
+                // address shares the unspecified one.
+                self.client_ip
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
                 end.ended_at,
             )
         };
@@ -601,7 +621,7 @@ impl RequestLogContext {
             service_account_id: p.and_then(|p| p.service_account),
             end_user_id: facts.end_user.filter(|_| p.is_some()),
             agent_id: facts.agent.filter(|_| p.is_some()),
-            client_ip: Some(self.client_ip),
+            client_ip: self.client_ip,
             user_agent: self.user_agent.clone(),
             session_id: facts.session_id.clone().filter(|_| p.is_some()),
             tags: facts.tags.clone(),
