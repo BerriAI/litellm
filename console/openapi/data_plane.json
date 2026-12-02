@@ -463,6 +463,124 @@
         }
       }
     },
+    "/api/plugins": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "api_plugins_list",
+        "responses": {
+          "200": {
+            "description": "The enabled plugins",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PublicPluginView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/plugins/auth-token": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "api_plugins_auth_token",
+        "parameters": [
+          {
+            "name": "plugin_name",
+            "in": "query",
+            "description": "the plugin the claim is for",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionClaimReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/plugins/verify-token": {
+      "post": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "operationId": "api_plugins_verify_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyTokenBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityClaimReply"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/assistants": {
       "get": {
         "tags": [
@@ -1501,6 +1619,52 @@
           }
         },
         "security": []
+      }
+    },
+    "/claude-code/marketplace.json": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "claude_code_marketplace",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarketplaceReply"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/claude_code_gateway/.well-known/oauth-authorization-server": {
@@ -7306,6 +7470,746 @@
         }
       }
     },
+    "/plugin-proxy/{plugin}": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "GET /plugin-proxy/{plugin}",
+        "operationId": "get_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "PUT /plugin-proxy/{plugin}",
+        "operationId": "put_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "POST /plugin-proxy/{plugin}",
+        "operationId": "post_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "DELETE /plugin-proxy/{plugin}",
+        "operationId": "delete_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "PATCH /plugin-proxy/{plugin}",
+        "operationId": "patch_plugin_proxy_plugin",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/plugin-proxy/{plugin}/{path}": {
+      "get": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "GET /plugin-proxy/{plugin}/{*path}",
+        "operationId": "get_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "PUT /plugin-proxy/{plugin}/{*path}",
+        "operationId": "put_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "POST /plugin-proxy/{plugin}/{*path}",
+        "operationId": "post_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "DELETE /plugin-proxy/{plugin}/{*path}",
+        "operationId": "delete_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "ui-plugins"
+        ],
+        "summary": "PATCH /plugin-proxy/{plugin}/{*path}",
+        "operationId": "patch_plugin_proxy_plugin_path",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/public/agent_hub": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_agent_hub",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentHubReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/agents/fields": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_agent_fields",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/autorouter_presets": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_autorouter_presets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/complexity_router/fuse_presets": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_complexity_fuse_presets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/complexity_router/scorer_defaults": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_complexity_scorer_defaults",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/endpoints": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_endpoints",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/litellm_blog_posts": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_blog_posts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/litellm_model_cost_map": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "summary": "`?catalog_only=true` leaves the gateway's price overrides out; `false` or no value is the\ntable with them. Any other query is refused, since a parameter that is silently ignored would\nserve the caller something they did not ask for.",
+        "operationId": "public_cost_map",
+        "parameters": [
+          {
+            "name": "catalog_only",
+            "in": "query",
+            "description": "true: the catalog as loaded, without the gateway's price overrides",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/public/mcp_hub": {
       "get": {
         "tags": [
@@ -7336,6 +8240,511 @@
           }
         },
         "security": []
+      }
+    },
+    "/public/model_hub": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_model_hub",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelHubReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/model_hub/info": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_model_hub_info",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelHubInfoReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/providers": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_providers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/providers/fields": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_provider_fields",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/skill_hub": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_skill_hub",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillHubReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/v1/model_hub": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_v1_model_hub",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "default 50, at most 100",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "model_group, providers, mode or features, comma separated, `-` for descending",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[providers]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[providers][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[mode]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[mode][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[features][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelHubListReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/public/v1/model_hub/{facet}": {
+      "get": {
+        "tags": [
+          "console"
+        ],
+        "operationId": "public_v1_model_hub_facet",
+        "parameters": [
+          {
+            "name": "facet",
+            "in": "path",
+            "description": "providers, modes or features",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[providers]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[providers][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[mode]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[mode][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filter[features][in]",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelHubFacetReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodeReply"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemReply"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/rag/ingest": {
@@ -10650,7 +12059,7 @@
     "/v1/logs": {
       "post": {
         "tags": [
-          "claude-code-gateway"
+          "traces"
         ],
         "summary": "POST /v1/logs",
         "operationId": "post_v1_logs",
@@ -14610,6 +16019,21 @@
           }
         }
       },
+      "AgentHubReply": {
+        "type": "object",
+        "description": "The public agents, each as the card its own card route serves.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
       "AuthorizationServerDocument": {
         "oneOf": [
           {
@@ -15107,6 +16531,55 @@
           }
         }
       },
+      "HubPageMeta": {
+        "type": "object",
+        "description": "The paging block of a `/public/v1` reply.",
+        "required": [
+          "page",
+          "page_size",
+          "has_more"
+        ],
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "IdentityClaimReply": {
+        "type": "object",
+        "description": "The identity a verified token claims.",
+        "required": [
+          "plugin",
+          "user_id",
+          "user_role",
+          "exp"
+        ],
+        "properties": {
+          "exp": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "plugin": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "user_role": {
+            "type": "string"
+          }
+        }
+      },
       "InactiveIntrospection": {
         "type": "object",
         "description": "The introspection of a token that is not active, unknown or not the caller's to see.",
@@ -15272,6 +16745,40 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/JsonWebKey"
+            }
+          }
+        }
+      },
+      "MarketplaceOwner": {
+        "type": "object",
+        "description": "The marketplace document: a name, its owner and the plugin entries.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "MarketplaceReply": {
+        "type": "object",
+        "required": [
+          "name",
+          "owner",
+          "plugins"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/MarketplaceOwner"
+          },
+          "plugins": {
+            "type": "array",
+            "items": {
+              "type": "object"
             }
           }
         }
@@ -15716,6 +17223,142 @@
           }
         }
       },
+      "ModelHubFacetReply": {
+        "type": "object",
+        "description": "One page of the distinct values of a facet.",
+        "required": [
+          "data",
+          "meta"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "meta": {
+            "$ref": "#/components/schemas/HubPageMeta"
+          }
+        }
+      },
+      "ModelHubGroupView": {
+        "type": "object",
+        "description": "A model group of the public catalog.",
+        "required": [
+          "model_group",
+          "providers",
+          "modes",
+          "features"
+        ],
+        "properties": {
+          "features": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The capabilities of those models (`function_calling`, `vision`, ...), from the catalog."
+          },
+          "health": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ModelHubHealthView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_group": {
+            "type": "string"
+          },
+          "modes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The modes of the models the group serves, from the price catalog."
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ModelHubHealthView": {
+        "type": "object",
+        "description": "The latest probe of a group.",
+        "required": [
+          "status",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ModelHubInfoReply": {
+        "type": "object",
+        "description": "The hub's introduction and links.",
+        "required": [
+          "useful_links"
+        ],
+        "properties": {
+          "introduction": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "useful_links": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ModelHubListReply": {
+        "type": "object",
+        "description": "One page of the public model groups.",
+        "required": [
+          "data",
+          "meta"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelHubGroupView"
+            }
+          },
+          "meta": {
+            "$ref": "#/components/schemas/HubPageMeta"
+          }
+        }
+      },
+      "ModelHubReply": {
+        "type": "object",
+        "description": "The public catalog: the global model groups marked public.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelHubGroupView"
+            }
+          }
+        }
+      },
       "OAuthErrorBody": {
         "type": "object",
         "description": "An RFC 6749 error body. The description is a fixed sentence, never upstream text; `slow_down`\n(`429`) carries none.",
@@ -15731,6 +17374,41 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ProblemReply": {
+        "type": "object",
+        "description": "An RFC 9457 problem, the error shape of `/public/v1`.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "allowed": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "detail": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
           }
         }
       },
@@ -15756,6 +17434,38 @@
             }
           },
           "resource": {
+            "type": "string"
+          }
+        }
+      },
+      "PublicPluginView": {
+        "type": "object",
+        "description": "A plugin as `GET /api/plugins` lists it: never its key.",
+        "required": [
+          "name",
+          "display_name",
+          "url"
+        ],
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "SessionClaimReply": {
+        "type": "object",
+        "description": "`{\"session_claim\": \"<sealed identity claim>\"}`.",
+        "required": [
+          "session_claim"
+        ],
+        "properties": {
+          "session_claim": {
             "type": "string"
           }
         }
@@ -15814,6 +17524,52 @@
           }
         },
         "additionalProperties": false
+      },
+      "SkillHubPluginView": {
+        "type": "object",
+        "description": "A plugin of the public hub.",
+        "required": [
+          "name",
+          "source"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SkillHubReply": {
+        "type": "object",
+        "description": "The public hub: the enabled global plugins.",
+        "required": [
+          "plugins"
+        ],
+        "properties": {
+          "plugins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkillHubPluginView"
+            }
+          }
+        }
       },
       "TokenIntrospectionForm": {
         "type": "object",
@@ -15956,6 +17712,22 @@
             "type": "string"
           }
         }
+      },
+      "VerifyTokenBody": {
+        "type": "object",
+        "required": [
+          "plugin_name",
+          "token"
+        ],
+        "properties": {
+          "plugin_name": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       }
     },
     "securitySchemes": {
@@ -16032,6 +17804,9 @@
       "name": "traces"
     },
     {
+      "name": "ui-plugins"
+    },
+    {
       "name": "workflows"
     },
     {
@@ -16062,6 +17837,10 @@
     {
       "name": "mcp-rest",
       "description": "The REST face of the MCP tool surface."
+    },
+    {
+      "name": "console",
+      "description": "The console's public catalogs and the Claude Code marketplace; no gateway key."
     },
     {
       "name": "mcp-registry",

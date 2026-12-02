@@ -3202,11 +3202,10 @@
         "operationId": "beta_headers_reload",
         "responses": {
           "200": {
-            "description": "`{outcome: unchanged|activated, id}`",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ReloadReply"
                 }
               }
             }
@@ -3261,11 +3260,10 @@
         },
         "responses": {
           "200": {
-            "description": "`{scheduled, interval_hours, last_run, last_error, next_run}`",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ScheduleStatusReply"
                 }
               }
             }
@@ -3299,11 +3297,10 @@
         "operationId": "beta_headers_schedule_clear",
         "responses": {
           "200": {
-            "description": "`{scheduled: false, ...}`",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ScheduleStatusReply"
                 }
               }
             }
@@ -3328,11 +3325,10 @@
         "operationId": "beta_headers_schedule_status",
         "responses": {
           "200": {
-            "description": "`{scheduled, interval_hours, last_run, last_error, next_run}`",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ScheduleStatusReply"
                 }
               }
             }
@@ -18474,6 +18470,133 @@
         }
       }
     },
+    "/admin/v1/router-profiles/adaptive-state": {
+      "get": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_adaptive_states",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The state of every adaptive profile the caller may read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdaptiveStatePage"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/router-profiles/availability": {
+      "post": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_availability",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RouterAvailabilityBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouterAvailabilityReply"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/router-profiles/session": {
+      "get": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_session",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The caller's own auto-routed session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouterSessionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No flushed turn of the session under the caller's identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/v1/router-profiles/validate": {
       "post": {
         "tags": [
@@ -18657,6 +18780,124 @@
             }
           },
           "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/router-profiles/{id}/adaptive-state": {
+      "get": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_adaptive_state",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdaptiveStateView"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/v1/router-profiles/{id}/benchmarks": {
+      "get": {
+        "tags": [
+          "router-profiles"
+        ],
+        "operationId": "router_profiles_benchmarks",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "start_date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "end_date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "api_key_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Turns, spend, savings, session shape and caching of each router group of the profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouterBenchmarksView"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -24522,170 +24763,6 @@
         }
       }
     },
-    "/api/plugins": {
-      "get": {
-        "tags": [
-          "ui-plugins"
-        ],
-        "operationId": "api_plugins_list",
-        "responses": {
-          "200": {
-            "description": "The enabled plugins",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/PublicPluginView"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/plugins/auth-token": {
-      "get": {
-        "tags": [
-          "ui-plugins"
-        ],
-        "operationId": "api_plugins_auth_token",
-        "parameters": [
-          {
-            "name": "plugin_name",
-            "in": "query",
-            "description": "the plugin the claim is for",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SessionClaimReply"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/plugins/verify-token": {
-      "post": {
-        "tags": [
-          "ui-plugins"
-        ],
-        "operationId": "api_plugins_verify_token",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/VerifyTokenBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/IdentityClaimReply"
-                }
-              }
-            }
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/claude-code/marketplace.json": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "claude_code_marketplace",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MarketplaceReply"
-                }
-              }
-            }
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/plugin-proxy/{plugin}": {
       "get": {
         "tags": [
@@ -25184,903 +25261,6 @@
         }
       }
     },
-    "/public/agent_hub": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_agent_hub",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentHubReply"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/agents/fields": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_agent_fields",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "object"
-                  }
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/autorouter_presets": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_autorouter_presets",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/complexity_router/fuse_presets": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_complexity_fuse_presets",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/complexity_router/scorer_defaults": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_complexity_scorer_defaults",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/endpoints": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_endpoints",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/litellm_blog_posts": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_blog_posts",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/litellm_model_cost_map": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "summary": "`?catalog_only=true` leaves the gateway's price overrides out; `false` or no value is the\ntable with them. Any other query is refused, since a parameter that is silently ignored would\nserve the caller something they did not ask for.",
-        "operationId": "public_cost_map",
-        "parameters": [
-          {
-            "name": "catalog_only",
-            "in": "query",
-            "description": "true: the catalog as loaded, without the gateway's price overrides",
-            "required": false,
-            "schema": {
-              "type": "boolean"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/model_hub": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_model_hub",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ModelHubReply"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/model_hub/info": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_model_hub_info",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ModelHubInfoReply"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/providers": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_providers",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/providers/fields": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_provider_fields",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "object"
-                  }
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/skill_hub": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_skill_hub",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SkillHubReply"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/v1/model_hub": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_v1_model_hub",
-        "parameters": [
-          {
-            "name": "page",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
-            }
-          },
-          {
-            "name": "page_size",
-            "in": "query",
-            "description": "default 50, at most 100",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
-            }
-          },
-          {
-            "name": "sort",
-            "in": "query",
-            "description": "model_group, providers, mode or features, comma separated, `-` for descending",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[providers]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[providers][in]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[mode]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[mode][in]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[features][in]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ModelHubListReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemReply"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/public/v1/model_hub/{facet}": {
-      "get": {
-        "tags": [
-          "console"
-        ],
-        "operationId": "public_v1_model_hub_facet",
-        "parameters": [
-          {
-            "name": "facet",
-            "in": "path",
-            "description": "providers, modes or features",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "page",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
-            }
-          },
-          {
-            "name": "page_size",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64",
-              "minimum": 0
-            }
-          },
-          {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[providers]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[providers][in]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[mode]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[mode][in]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "filter[features][in]",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ModelHubFacetReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemReply"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemReply"
-                }
-              }
-            }
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CodeReply"
-                }
-              }
-            }
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/ui/v1/config": {
       "get": {
         "tags": [
@@ -26340,6 +25520,201 @@
           }
         },
         "additionalProperties": false
+      },
+      "AdaptiveCellView": {
+        "type": "object",
+        "description": "One cell of the bandit: only the deltas to the prior are stored.",
+        "required": [
+          "request_type",
+          "model",
+          "alpha_delta",
+          "beta_delta",
+          "total_samples"
+        ],
+        "properties": {
+          "alpha_delta": {
+            "type": "number",
+            "format": "double"
+          },
+          "beta_delta": {
+            "type": "number",
+            "format": "double"
+          },
+          "model": {
+            "type": "string"
+          },
+          "request_type": {
+            "type": "string"
+          },
+          "total_samples": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AdaptiveInstanceView": {
+        "type": "object",
+        "description": "What the instance that answers has done with its own unflushed updates.",
+        "required": [
+          "pending_updates",
+          "flushed_updates",
+          "dropped_over_cap",
+          "unknown_model",
+          "failed_flushes",
+          "dropped_pending_full"
+        ],
+        "properties": {
+          "dropped_over_cap": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "dropped_pending_full": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failed_flushes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "flushed_updates": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pending_updates": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unknown_model": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AdaptiveSessionView": {
+        "type": "object",
+        "description": "The counters of one model's sessions, summed; no message content.",
+        "required": [
+          "model",
+          "sessions",
+          "misalignment",
+          "stagnation",
+          "disengagement",
+          "satisfaction",
+          "failure",
+          "loops",
+          "exhaustion"
+        ],
+        "properties": {
+          "disengagement": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "exhaustion": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failure": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "loops": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "misalignment": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string"
+          },
+          "satisfaction": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sessions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "stagnation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AdaptiveStatePage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdaptiveStateView"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AdaptiveStateView": {
+        "type": "object",
+        "required": [
+          "profile_id",
+          "name",
+          "cells",
+          "sessions",
+          "instance"
+        ],
+        "properties": {
+          "cells": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdaptiveCellView"
+            }
+          },
+          "instance": {
+            "$ref": "#/components/schemas/AdaptiveInstanceView"
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdaptiveSessionView"
+            }
+          }
+        }
       },
       "AdjustBody": {
         "type": "object",
@@ -30050,6 +29425,17 @@
             ],
             "description": "Prices a private deployment of this organization under its own price overrides."
           },
+          "predict_cache": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PredictCacheBody",
+                "description": "Asks for the prompt-cache state of a native Anthropic messages request, from what the\nprovider reported for the owner team; needs `org_id`. The estimate is then priced with the\nexpected cached tokens as cache reads, and the response gains `cache_prediction`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "price_version": {
             "oneOf": [
               {
@@ -31308,31 +30694,6 @@
             "items": {
               "$ref": "#/components/schemas/IdentityCheckView"
             }
-          }
-        }
-      },
-      "IdentityClaimReply": {
-        "type": "object",
-        "description": "The identity a verified token claims.",
-        "required": [
-          "plugin",
-          "user_id",
-          "user_role",
-          "exp"
-        ],
-        "properties": {
-          "exp": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "plugin": {
-            "type": "string"
-          },
-          "user_id": {
-            "type": "string"
-          },
-          "user_role": {
-            "type": "string"
           }
         }
       },
@@ -37636,6 +36997,28 @@
         },
         "additionalProperties": false
       },
+      "PredictCacheBody": {
+        "type": "object",
+        "required": [
+          "team_id",
+          "deployment_id",
+          "request"
+        ],
+        "properties": {
+          "deployment_id": {
+            "type": "string"
+          },
+          "request": {
+            "type": "object",
+            "description": "The native Anthropic messages request the next call would send."
+          },
+          "team_id": {
+            "type": "string",
+            "description": "The team whose observations are read; the caller must be able to read its prices."
+          }
+        },
+        "additionalProperties": false
+      },
       "ProbeSummaryView": {
         "type": "object",
         "description": "The result of a connection check; no credential is sent.",
@@ -38621,26 +38004,6 @@
           }
         }
       },
-      "PublicPluginView": {
-        "type": "object",
-        "description": "A plugin as `GET /api/plugins` lists it: never its key.",
-        "required": [
-          "name",
-          "display_name",
-          "url"
-        ],
-        "properties": {
-          "display_name": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "url": {
-            "type": "string"
-          }
-        }
-      },
       "RedactionRuleBody": {
         "oneOf": [
           {
@@ -38790,6 +38153,26 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ReloadReply": {
+        "type": "object",
+        "description": "`reload`: whether the fetched document replaced the active one.",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new catalog version, `null` when unchanged."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`unchanged` or `activated`."
           }
         }
       },
@@ -39005,6 +38388,118 @@
           }
         }
       },
+      "RouterAllowanceView": {
+        "type": "object",
+        "required": [
+          "key",
+          "used_by_this_router",
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string",
+            "description": "`heuristic_v2`, `capability`, `llm_v2` or `customization`."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Routers that may use the capability; null is unlimited.",
+            "minimum": 0
+          },
+          "remaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "used_by_this_router": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RouterAvailabilityBody": {
+        "type": "object",
+        "properties": {
+          "config": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "A complexity configuration about to be saved."
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owning organization of a configuration not saved yet; absent for a gateway-wide one."
+          },
+          "profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A saved profile: its capabilities count as held by this router."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RouterAvailabilityReply": {
+        "type": "object",
+        "required": [
+          "allowances"
+        ],
+        "properties": {
+          "allowances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RouterAllowanceView"
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "RouterBenchmarksView": {
+        "type": "object",
+        "description": "The figures of the router groups of one profile over a window of UTC days.",
+        "required": [
+          "profile_id",
+          "start_date",
+          "end_date",
+          "routers"
+        ],
+        "properties": {
+          "end_date": {
+            "type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "routers": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "One entry per router group of the profile; a group with no traffic reads as zeros."
+          },
+          "start_date": {
+            "type": "string"
+          }
+        }
+      },
       "RouterProfileCreateBody": {
         "type": "object",
         "required": [
@@ -39210,6 +38705,79 @@
             }
           },
           "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "RouterSessionView": {
+        "type": "object",
+        "description": "One auto-routed session of the caller.",
+        "required": [
+          "session_id",
+          "router",
+          "router_type",
+          "turns",
+          "last_model",
+          "spend",
+          "savings_estimated_turns",
+          "savings_estimated_actual_spend",
+          "baseline_models"
+        ],
+        "properties": {
+          "baseline_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "baseline_models": {
+            "type": "object"
+          },
+          "baseline_spend": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_model": {
+            "type": "string"
+          },
+          "router": {
+            "type": "string"
+          },
+          "router_type": {
+            "type": "string"
+          },
+          "saved_spend": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Unknown (null) when routed turns have neither a recorded saving nor an estimate."
+          },
+          "savings_estimated_actual_spend": {
+            "type": "string"
+          },
+          "savings_estimated_baseline_spend": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "savings_estimated_turns": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "spend": {
+            "type": "string"
+          },
+          "turns": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
@@ -39857,6 +39425,44 @@
           }
         },
         "additionalProperties": false
+      },
+      "ScheduleStatusReply": {
+        "type": "object",
+        "description": "The refresh schedule and how its last run went.",
+        "required": [
+          "scheduled"
+        ],
+        "properties": {
+          "interval_hours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_run": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_run": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scheduled": {
+            "type": "boolean"
+          }
+        }
       },
       "ScimGroupLinkView": {
         "type": "object",
@@ -40539,18 +40145,6 @@
               "string",
               "null"
             ]
-          }
-        }
-      },
-      "SessionClaimReply": {
-        "type": "object",
-        "description": "`{\"session_claim\": \"<sealed identity claim>\"}`.",
-        "required": [
-          "session_claim"
-        ],
-        "properties": {
-          "session_claim": {
-            "type": "string"
           }
         }
       },
@@ -43416,22 +43010,6 @@
             ]
           }
         }
-      },
-      "VerifyTokenBody": {
-        "type": "object",
-        "required": [
-          "plugin_name",
-          "token"
-        ],
-        "properties": {
-          "plugin_name": {
-            "type": "string"
-          },
-          "token": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
       },
       "VersionBody": {
         "type": "object",
