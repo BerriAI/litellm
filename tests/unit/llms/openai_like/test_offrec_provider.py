@@ -40,6 +40,9 @@ _EXPECTED_ENDPOINTS: Final = {
     "rerank": False,
 }
 OFFREC_MODELS: Final = tuple(sorted(name for name in litellm.model_cost if name.startswith("offrec/")))
+OFFREC_CACHE_WRITE_MODELS: Final = tuple(
+    name for name in OFFREC_MODELS if "cache_creation_input_token_cost" in litellm.model_cost[name]
+)
 
 
 def test_offrec_is_a_registered_provider():
@@ -171,6 +174,41 @@ def test_offrec_haiku_long_prompt_bills_every_token_at_the_long_context_rate():
     assert short_out == pytest.approx(1_000 * 0.50 / 1e6)
     assert long_in == pytest.approx(100_001 * 0.50 / 1e6)
     assert long_out == pytest.approx(1_000 * 2.50 / 1e6)
+
+
+@pytest.mark.parametrize("model", OFFREC_MODELS)
+def test_offrec_prompt_caching_flag_matches_a_cache_read_price(model: str):
+    entry: Final = litellm.model_cost[model]
+
+    assert entry["supports_prompt_caching"] is ("cache_read_input_token_cost" in entry)
+
+
+@pytest.mark.parametrize("model", OFFREC_CACHE_WRITE_MODELS)
+def test_offrec_usage_cache_reads_and_writes_bill_at_the_row_prices(model: str):
+    """offrec counts cache reads and writes inside prompt_tokens and reports them as
+    prompt_tokens_details.cached_tokens and prompt_tokens_details.cache_write_tokens."""
+    from litellm.types.utils import ModelResponse, Usage
+
+    entry: Final = litellm.model_cost[model]
+    usage: Final = Usage(
+        prompt_tokens=1_000,
+        completion_tokens=10,
+        total_tokens=1_010,
+        prompt_tokens_details={"cached_tokens": 300, "cache_write_tokens": 600},
+    )
+
+    cost: Final = litellm.completion_cost(
+        completion_response=ModelResponse(model=model.removeprefix("offrec/"), usage=usage),
+        model=model,
+        custom_llm_provider="offrec",
+    )
+
+    assert cost == pytest.approx(
+        100 * entry["input_cost_per_token"]
+        + 300 * entry["cache_read_input_token_cost"]
+        + 600 * entry["cache_creation_input_token_cost"]
+        + 10 * entry["output_cost_per_token"]
+    )
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
