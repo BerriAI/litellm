@@ -5992,6 +5992,14 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - `auth_required` 为平台级与组织级开关，语义对等（401 带 `WWW-Authenticate: Bearer`；DB 不可用时返回 503，在新系统中对应配置快照不可用）。
   - **[设计方决定]** 组织私有插件从不匿名暴露。
 - 写操作：全局插件需 platform_admin，私有插件需 org_admin。
+- **实现回写（P9 Task 49 余项，`GET /claude-code/marketplace.json`）**：
+  - **可见集合**：匿名读者只得 enabled 的全局插件。带 key 的读者（`Authorization` 等凭证头优先，否则 `?key=`）得到：enabled 的全局插件、其组织 enabled 的私有插件，以及 `grants.claude_code_plugin_id` 以该 key 的组织、team 或 project 为被授权者的 disabled 插件（所有者只能是全局或该组织）。别的组织的插件永远不在其中。
+  - **allowed 列表**：key、project、team 三层的 `allowed_plugins`，空列表不限制，非空的每一层都必须列出该插件（取交集，`domain::platform::marketplace::allowed_by_layers`）。找不到读者所属的某一层（key 与 team 不匹配、项目不属于该 team 等）时返回空目录，不是不受限。
+  - **`auth_required`**：类型化设置命名空间 `claude-code-marketplace`（`{auth_required: bool}`，不新增表；`settings.namespace` 的 CHECK 增加该值）。平台行对所有读者生效；组织行只对本组织的 key 生效，组织只能打开、不能在平台已打开时关闭（与请求日志策略的"只收紧"覆盖同一规则，`put_override`）。生效时匿名读者与放在 URL 里的 key 返回 401 带 `WWW-Authenticate: Bearer`，放在头里的有效 key 通过。设置读不出或值非法时返回 503（不猜）。
+  - **偏差一（列表的加载位置）**：`allowed_plugins` 在读取时由 `MarketplaceRepo::allowed_lists` 从 PostgreSQL 读（key、project、team 三层各一列），不放进 `Principal`。理由：目录是低频读取，`Principal` 加字段要改 key 记录、团队与项目配置快照和全部构造点，收益只是少一次查询；读不到即空目录（fail closed）。
+  - **偏差二（访问组）**：设计写"access group 可以包含插件"，但 `access_group_members` 没有插件列（成员只能是 model_group、mcp_server、agent），本次不改 DDL，访问组授权的插件暂不可见；直接 grants 已实现。记入欠账。
+  - **偏差三（配置读取）**：设计把"配置不可用"对应到配置快照不可用的 503；这里设置与 allowed 列表直接读 PostgreSQL（不进快照，`affects_requests` 为假），读失败同样 503。
+  - **`/public/skill_hub`**：开关就是公共模型目录的 `hub` 设置的 `public_catalog`（`HubSettingsSwitch`，同一设置源），默认关；只列 enabled 的全局插件，平台级 `auth_required` 打开时返回空列表（设计 §8.23.17 表）；经共用的 `admit_public` 按 IP 限流。
 
 ---
 

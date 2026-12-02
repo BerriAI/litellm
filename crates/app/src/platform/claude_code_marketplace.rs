@@ -274,6 +274,10 @@ pub enum SkillHubError {
 /// switch as the public model catalog); a setting that cannot be read is `Unavailable`.
 pub trait SkillHubSwitch: Send + Sync + 'static {
     fn enabled(&self) -> impl Future<Output = Result<bool, SkillHubError>> + Send;
+
+    /// Whether the platform requires a key for the marketplace; the public hub then lists nothing.
+    fn marketplace_requires_auth(&self)
+    -> impl Future<Output = Result<bool, SkillHubError>> + Send;
 }
 
 /// What the public route needs: the enabled global plugins, nothing else.
@@ -300,6 +304,9 @@ where
     async fn plugins(&self) -> Result<Vec<ClaudeCodePlugin>, SkillHubError> {
         if !self.switch.enabled().await? {
             return Err(SkillHubError::Disabled);
+        }
+        if self.switch.marketplace_requires_auth().await? {
+            return Ok(Vec::new());
         }
         self.repo.enabled_global().await.map_err(|error| {
             tracing::error!(event = "skill_hub_read_failed", %error);
@@ -459,6 +466,30 @@ impl<S: SettingsRepo + 'static> SkillHubSwitch for HubSettingsSwitch<S> {
             .map(|hub| hub.public_catalog)
             .map_err(|error| {
                 tracing::error!(event = "hub_setting_invalid", %error);
+                SkillHubError::Unavailable
+            })
+    }
+
+    async fn marketplace_requires_auth(&self) -> Result<bool, SkillHubError> {
+        self.read_marketplace().await
+    }
+}
+
+impl<S: SettingsRepo + 'static> HubSettingsSwitch<S> {
+    async fn read_marketplace(&self) -> Result<bool, SkillHubError> {
+        let row = self
+            .settings
+            .get("claude-code-marketplace", None, None)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "marketplace_setting_unreadable", ?error);
+                SkillHubError::Unavailable
+            })?;
+        let Some(row) = row else { return Ok(false) };
+        serde_json::from_value::<ClaudeCodeMarketplaceSettings>(row.value)
+            .map(|setting| setting.auth_required)
+            .map_err(|error| {
+                tracing::error!(event = "marketplace_setting_invalid", %error);
                 SkillHubError::Unavailable
             })
     }
