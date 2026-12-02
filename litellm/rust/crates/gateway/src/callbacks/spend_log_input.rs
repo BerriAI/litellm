@@ -17,7 +17,7 @@ use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use serde::Serialize;
 
-/// `cache_key` of a request the proxy's cache did not see.
+/// `cache_key` of a call no cached answer served.
 const CACHE_OFF: &str = "Cache OFF";
 
 /// `SpendLogInput::Success`, as the spend log callback reads it.
@@ -166,7 +166,7 @@ struct Row<'a> {
     metadata: Metadata<'a>,
     litellm_params: LitellmParams<'a>,
     kwargs: Kwargs<'a>,
-    cache_key: &'static str,
+    cache_key: &'a str,
 }
 
 /// What a served call tells its spend log input.
@@ -184,6 +184,8 @@ pub(super) struct Served<'a> {
     pub(super) user_agent: Option<&'a str>,
     pub(super) deployment_tags: &'a [String],
     pub(super) call: &'a ServedCall,
+    /// The key of the cached answer the call was served from.
+    pub(super) cache_key: Option<&'a str>,
 }
 
 /// The `spend_log_input` document of `served`.
@@ -238,8 +240,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             litellm_call_id: served.call_id,
             litellm_trace_id: served.trace_id,
         },
-        // And the proxy's cache never saw the request.
-        cache_key: CACHE_OFF,
+        cache_key: served.cache_key.unwrap_or(CACHE_OFF),
     };
     let input = SpendLogInput::Success {
         identity: Identity {
@@ -343,6 +344,17 @@ mod tests {
         call: &ServedCall,
         stream: bool,
     ) -> Value {
+        served(deployment_tags, user_agent, charged, call, stream, None)
+    }
+
+    fn served(
+        deployment_tags: &[String],
+        user_agent: Option<&str>,
+        charged: &Charged,
+        call: &ServedCall,
+        stream: bool,
+        cache_key: Option<&str>,
+    ) -> Value {
         success(&Served {
             call_type: CallType::AnthropicMessages,
             route: "/v1/messages",
@@ -356,6 +368,7 @@ mod tests {
             user_agent,
             deployment_tags,
             call,
+            cache_key,
         })
         .unwrap()
     }
@@ -376,15 +389,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_provider_answer(None, false, "False")]
-    #[case::a_cache_hit(Some(Cost::CacheHit), true, "True")]
-    fn a_cache_hit_is_logged_as_its_own_row_beside_the_answer_it_replays(
+    #[case::a_provider_answer(None, None, false, "False", "Cache OFF")]
+    #[case::a_cache_hit(Some(Cost::CacheHit), Some("hit-key"), true, "True", "hit-key")]
+    fn a_cache_hit_is_logged_as_its_own_row_under_the_key_it_was_read_from(
         #[case] cost: Option<Cost>,
+        #[case] hit_key: Option<&str>,
         #[case] own_row: bool,
         #[case] cache_hit: &str,
+        #[case] cache_key: &str,
     ) {
         let charged = key();
-        let served = ServedCall {
+        let call = ServedCall {
             charge: Charge {
                 cost,
                 ..call(None).charge
@@ -392,15 +407,15 @@ mod tests {
             ..call(None)
         };
 
-        let row = row(&input(&charged, &served, false));
+        let row = row(&served(&[], None, &charged, &call, false, hit_key));
 
         let named = match row.request_id.split_once("_cache_hit") {
             Some((answer, _)) => (answer, true),
             None => (row.request_id.as_str(), false),
         };
         assert_eq!(
-            (named, row.cache_hit.as_str()),
-            (("msg_1", own_row), cache_hit)
+            (named, row.cache_hit.as_str(), row.cache_key.as_str()),
+            (("msg_1", own_row), cache_hit, cache_key)
         );
     }
 

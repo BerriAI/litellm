@@ -178,7 +178,7 @@ pub(super) async fn execute(
         route
             .cache
             .as_ref()
-            .filter(|_| caller_keyed || request.cacheable()),
+            .filter(|cache| caller_keyed || request.cacheable_in(&cache.scope)),
         context.cache,
         &request.identity,
         &request.wire,

@@ -1,4 +1,6 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use axum::http::{HeaderMap, header::CACHE_CONTROL};
 
 use litellm_cache_response::{CacheOptions, CachePolicy, CacheScope, ResponseCacheService};
 use litellm_gateway_auth::Authenticated;
@@ -21,6 +23,9 @@ struct Controls {
 }
 
 type Prepared = (Map<String, Value>, CacheOptions);
+
+/// The `Cache-Control` directives the proxy turns into cache controls.
+const HEADER_CONTROLS: [&str; 2] = ["no-cache", "no-store"];
 
 /// The response cache a gateway serves calls from, and the most `messages` a call it looks up or
 /// stores may send, as `Cache.max_messages` limits it. `None` is no limit.
@@ -60,12 +65,20 @@ fn scope<R: Rows<Key: StoredKey>>(caller: &Caller<R>) -> String {
 
 pub(crate) fn prepare<R: Rows<Key: StoredKey>>(
     identity: &Authenticated<R>,
+    headers: &HeaderMap,
     body: Map<String, Value>,
 ) -> Result<Prepared, BodyError> {
-    let controls: Controls = match body.get("cache").filter(|value| !value.is_null()) {
-        Some(value) => serde_json::from_value(value.clone()).map_err(BodyError::CacheControls)?,
-        None => Controls::default(),
+    let controls = match body.get("cache").filter(|value| !value.is_null()) {
+        Some(Value::Object(sent)) => Value::Object(
+            header_controls(headers)
+                .into_iter()
+                .chain(sent.clone())
+                .collect(),
+        ),
+        Some(sent) => sent.clone(),
+        None => Value::Object(header_controls(headers)),
     };
+    let controls: Controls = serde_json::from_value(controls).map_err(BodyError::CacheControls)?;
     let caching: Option<bool> = body
         .get("caching")
         .filter(|value| !value.is_null())
@@ -88,6 +101,32 @@ pub(crate) fn prepare<R: Rows<Key: StoredKey>>(
             .collect(),
         options,
     ))
+}
+
+/// `no-cache` and `no-store` as `_header_cache_controls` reads them from the first
+/// `Cache-Control` header: a directive named in any case, set when it has no value or a non-empty
+/// one, the last of the same name winning.
+fn header_controls(headers: &HeaderMap) -> Map<String, Value> {
+    let Some(header) = headers.get(CACHE_CONTROL) else {
+        return Map::new();
+    };
+    let directives: HashMap<String, bool> = String::from_utf8_lossy(header.as_bytes())
+        .split(',')
+        .filter_map(|directive| {
+            let (name, value) = match directive.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (directive, None),
+            };
+            let name = name.trim().to_lowercase();
+            let set = value.is_none_or(|value| !value.trim().is_empty());
+            (!name.is_empty()).then_some((name, set))
+        })
+        .collect();
+    HEADER_CONTROLS
+        .into_iter()
+        .filter(|control| directives.get(*control) == Some(&true))
+        .map(|control| (control.to_owned(), Value::Bool(true)))
+        .collect()
 }
 
 fn duration(seconds: f64) -> Result<Duration, BodyError> {

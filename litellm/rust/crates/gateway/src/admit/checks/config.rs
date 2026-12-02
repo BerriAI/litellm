@@ -834,7 +834,7 @@ mod tests {
             Config::from_yaml("general_settings:\n  store_prompts_in_spend_logs: false\n").unwrap();
 
         assert_eq!(
-            unhonored(&config, &Environment::read(&lookup).unwrap())
+            unhonored_settings(&config, &Environment::read(&lookup).unwrap())
                 .map(String::from)
                 .collect::<Vec<_>>(),
             named

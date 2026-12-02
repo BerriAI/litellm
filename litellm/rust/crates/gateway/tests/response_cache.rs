@@ -50,10 +50,26 @@ async fn cached_answers(deployment: &RedisDeployment) -> Vec<String> {
         .collect()
 }
 
+/// A deployment keyed by an API key the wire request carries.
+const ANTHROPIC: &str = "      model: anthropic/test-model\n      api_key: test-key\n";
+/// A deployment whose requests are signed with AWS credentials when they are sent.
+const SIGNED_BEDROCK: &str = "      model: bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0\n      aws_access_key_id: test-access\n      aws_secret_access_key: test-secret\n      aws_region_name: us-west-2\n";
+
 /// The same Messages call sent twice to a gateway whose `cache_params` connects as `connection`
 /// says and adds `cache_settings`, answering whether the second carried a cache key, and how many
 /// calls reached the provider.
 async fn sent_twice(connection: &str, cache_settings: &str) -> (bool, u64) {
+    sent_twice_to(ANTHROPIC, connection, cache_settings, [None, None]).await
+}
+
+/// [`sent_twice`] to the deployment `litellm_params` describes, each call sending the
+/// `Cache-Control` header `cache_control` names for it.
+async fn sent_twice_to(
+    litellm_params: &str,
+    connection: &str,
+    cache_settings: &str,
+    cache_control: [Option<&str>; 2],
+) -> (bool, u64) {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -64,7 +80,7 @@ async fn sent_twice(connection: &str, cache_settings: &str) -> (bool, u64) {
         .mount(&upstream)
         .await;
     let config = Config::from_yaml(&format!(
-        "model_list:\n  - model_name: public/model\n    litellm_params:\n      model: anthropic/test-model\n      api_key: test-key\n      api_base: \"{}\"\ngeneral_settings:\n  master_key: sk-master\nlitellm_settings:\n  cache: true\n  cache_params:\n      type: redis\n      namespace: {NAMESPACE}\n      ttl: 600\n{connection}{cache_settings}",
+        "model_list:\n  - model_name: public/model\n    litellm_params:\n{litellm_params}      api_base: \"{}\"\ngeneral_settings:\n  master_key: sk-master\nlitellm_settings:\n  cache: true\n  cache_params:\n      type: redis\n      namespace: {NAMESPACE}\n      ttl: 600\n{connection}{cache_settings}",
         upstream.uri(),
     ))
     .unwrap();
@@ -76,8 +92,12 @@ async fn sent_twice(connection: &str, cache_settings: &str) -> (bool, u64) {
     let body = json!({"model": "public/model", "max_tokens": 16,
         "messages": [{"role": "user", "content": "hi"}]});
     let mut answers = Vec::new();
-    for _ in 0..2 {
-        let request = Request::post("/v1/messages")
+    for cache_control in cache_control {
+        let request = cache_control
+            .into_iter()
+            .fold(Request::post("/v1/messages"), |request, value| {
+                request.header("cache-control", value)
+            })
             .header("authorization", "Bearer sk-master")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
@@ -200,4 +220,32 @@ async fn a_tls_redis_is_reached_with_its_ca() {
     );
 
     assert_eq!(sent_twice(&connection, "").await, (true, 1));
+}
+
+#[rstest]
+#[case::no_cache_skips_the_lookup([None, Some("no-cache")], (false, 2))]
+#[case::no_store_skips_the_write([Some("no-store"), None], (false, 2))]
+#[case::directives_are_read_in_any_case([None, Some("max-age=0, No-Cache")], (false, 2))]
+#[case::a_directive_with_an_empty_value_is_off([None, Some("no-cache=")], (true, 1))]
+#[case::other_directives_are_ignored([Some("max-age=0"), Some("private")], (true, 1))]
+#[tokio::test]
+async fn the_cache_control_header_opts_a_call_out_as_python_reads_it(
+    #[case] cache_control: [Option<&str>; 2],
+    #[case] expected: (bool, u64),
+) {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+
+    let answered = sent_twice_to(ANTHROPIC, &connection(&deployment), "", cache_control).await;
+
+    assert_eq!(answered, expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_signed_bedrock_call_is_answered_from_the_cache() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+
+    let answered = sent_twice_to(SIGNED_BEDROCK, &connection(&deployment), "", [None, None]).await;
+
+    assert_eq!(answered, (true, 1));
 }
