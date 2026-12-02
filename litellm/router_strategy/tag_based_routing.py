@@ -517,6 +517,13 @@ def without_baggage_mapped_tags(
     return tuple(tag for tag in request_tags if tag not in stamp.tags or tag in asked_for_tags) or None
 
 
+def _without_ai_tool_routing_tags(request_tags: Sequence[str]) -> Sequence[str]:
+    filtered: Final = without_ai_tool_tags(request_tags)
+    if len(filtered) == len(request_tags):
+        return request_tags
+    return list(filtered) if isinstance(request_tags, list) else filtered
+
+
 def baggage_stamp_for_serving_deployment(metadata: object, deployment_tags: object) -> BaggageMappedTagsStamp | None:
     typed_metadata: Final = as_str_mapping(metadata)
     if typed_metadata is None:
@@ -598,7 +605,7 @@ async def get_deployments_for_tag(
     verbose_logger.debug("request metadata: %s", request_kwargs.get(metadata_variable_name))
     if metadata_variable_name in request_kwargs:
         metadata: Final = request_kwargs[metadata_variable_name]
-        request_tags: Final = without_ai_tool_tags(
+        request_tags: Final = _without_ai_tool_routing_tags(
             without_baggage_mapped_tags(_request_tags_after_router_consumption(metadata, model), metadata) or ()
         )
         match_any: Final = ctx.settings().tag_filtering_match_any
@@ -816,7 +823,7 @@ def _request_metadata(request_kwargs: Mapping[str, object]) -> object:
 
 
 def get_routing_tags_from_request_kwargs(request_kwargs: Mapping[str, object]) -> Sequence[str]:
-    return without_ai_tool_tags(
+    return _without_ai_tool_routing_tags(
         without_baggage_mapped_tags(get_tags_from_request_kwargs(request_kwargs), _request_metadata(request_kwargs))
         or ()
     )
