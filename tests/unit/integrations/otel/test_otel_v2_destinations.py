@@ -36,7 +36,11 @@ from litellm.integrations.otel.logger import (
     publish_global_otel_v2_provider,
 )
 from litellm.integrations.otel.mappers import resolve_mappers
-from litellm.integrations.otel.mappers.langfuse import LANGFUSE_REQUEST_METADATA_ATTRIBUTES, LangfuseMapper
+from litellm.integrations.otel.mappers.langfuse import (
+    LANGFUSE_OBSERVATION_TYPE,
+    LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
+    LangfuseMapper,
+)
 from litellm.integrations.otel.model.config import (
     CaptureMessageContent,
     ExporterOwner,
@@ -910,6 +914,7 @@ class TestFanOut:
             "db.system": "postgresql",
             "db.operation.name": "get_data",
             "error.type": "PrismaError",
+            LANGFUSE_OBSERVATION_TYPE: "span",
         }
         assert list(tenant_db.events) == []
         assert tenant_db.status.status_code is StatusCode.ERROR, "the tenant still sees that the call failed"
@@ -966,6 +971,7 @@ class TestFanOut:
         assert dict(tenant["execute_guardrail pii"].attributes) == {
             "litellm.guardrail.name": "pii",
             "litellm.guardrail.status": failure_status,
+            LANGFUSE_OBSERVATION_TYPE: "span",
         }
         assert "guardrail.internal.example" not in tenant["execute_guardrail pii"].to_json()
         assert tenant["execute_guardrail toxicity"].attributes["litellm.guardrail.response"] == verdict
@@ -1018,6 +1024,7 @@ class TestFanOut:
             "http.url": f"http://proxy.example:4000{path}",
             "url.path": path,
             "http.status_code": 200,
+            LANGFUSE_OBSERVATION_TYPE: "span",
         }
         assert "sk-another-members-virtual-key" not in tenant[f"POST {path}"].to_json()
         assert tenant["generate_content gemini-2.5-flash"].attributes["url.full"] == (
@@ -1059,7 +1066,11 @@ class TestFanOut:
         in_fresh_context(run)
 
         tenant = dest_exporter.get_finished_spans()[0]
-        assert dict(tenant.attributes) == {"http.request.method": "POST", "http.route": "/v1/chat/completions"}
+        assert dict(tenant.attributes) == {
+            "http.request.method": "POST",
+            "http.route": "/v1/chat/completions",
+            LANGFUSE_OBSERVATION_TYPE: "span",
+        }
         assert bearer not in tenant.to_json()
         assert tenant.status.status_code is StatusCode.ERROR
         operator = operator_exporter.get_finished_spans()[0]
@@ -1117,7 +1128,11 @@ class TestFanOut:
         assert set(tenant) == {"POST /v1/chat/completions", "auth /v1/chat/completions", "chat claude-haiku"}
         for name in ("POST /v1/chat/completions", "auth /v1/chat/completions"):
             proxy_span = tenant[name]
-            assert dict(proxy_span.attributes) == {"error.type": "ProxyException", "litellm.provider.error.code": "500"}
+            assert dict(proxy_span.attributes) == {
+                "error.type": "ProxyException",
+                "litellm.provider.error.code": "500",
+                LANGFUSE_OBSERVATION_TYPE: "span",
+            }
             assert list(proxy_span.events) == []
             assert proxy_span.status.status_code is StatusCode.ERROR
             assert proxy_span.status.description is None

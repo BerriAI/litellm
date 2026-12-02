@@ -45,6 +45,7 @@ from litellm._version import version as litellm_version
 from litellm.integrations.otel.mappers.langfuse import (
     LANGFUSE_OBSERVATION_INPUT,
     LANGFUSE_OBSERVATION_OUTPUT,
+    LANGFUSE_OBSERVATION_TYPE,
     LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
     LANGFUSE_TRACE_NAME,
     LangfuseMapper,
@@ -518,8 +519,8 @@ class _CountedSpanView(_SpanView):
 
 
 def in_named_trace(span: ReadableSpan) -> ReadableSpan:
-    """``span`` as a Langfuse exporter receives it: a span whose caller named its trace goes out in that trace, with
-    no mark naming it, and linked to the same span in the trace every other exporter gets."""
+    """``span`` in the trace its caller named, with no mark naming it, and linked to the same span in the trace every
+    other exporter gets."""
     named: Final = named_trace_id_of(span)
     context: Final = span.context
     if named is None or context is None:
@@ -559,8 +560,20 @@ def without_named_trace_marks(span: ReadableSpan) -> ReadableSpan:
     )
 
 
+_LANGFUSE_TYPED_BY: Final = frozenset((LANGFUSE_OBSERVATION_TYPE, GenAI.OPERATION_NAME))
+
+
+def _typed_for_langfuse(span: ReadableSpan) -> ReadableSpan:
+    """``span`` typed as a plain span when nothing else types it, since Langfuse calls any span carrying a model (which
+    baggage puts on every span of a request) a generation."""
+    attributes: Final = span.attributes or _NO_ATTRIBUTES
+    if not attributes.keys().isdisjoint(_LANGFUSE_TYPED_BY):
+        return span
+    return _CountedSpanView(span, MappingProxyType({**attributes, LANGFUSE_OBSERVATION_TYPE: "span"}))
+
+
 def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
-    return in_named_trace(span) if langfuse else without_named_trace_marks(span)
+    return _typed_for_langfuse(in_named_trace(span)) if langfuse else without_named_trace_marks(span)
 
 
 class _NamedTraceFilter(SpanProcessor):

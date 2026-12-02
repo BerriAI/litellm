@@ -1,5 +1,6 @@
 """Proxy requests that name a trace (``trace_id`` in ``metadata`` / ``litellm_metadata``) share that trace in Langfuse on
-V2, while every other exporter keeps each request's own trace."""
+V2, while every other exporter keeps each request's own trace. Langfuse alone also gets each span nothing else types
+marked as a plain span."""
 
 import asyncio
 import json
@@ -26,6 +27,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import SpanKind  # noqa: E402
 
 from litellm.integrations.otel.logger import OpenTelemetryV2  # noqa: E402
+from litellm.integrations.otel.mappers.langfuse import LANGFUSE_OBSERVATION_TYPE  # noqa: E402
 from litellm.integrations.otel.model.config import (  # noqa: E402
     ExporterOwner,
     ExporterSpec,
@@ -129,7 +131,9 @@ def _instrumented(monkeypatch, route=None, **instrument_kwargs):
 
     async def llm_route(request: fastapi.Request):
         body: Final = await request.body()
-        tracer.start_span("llm", context=resolve_request_span_context()).end()
+        tracer.start_span(
+            "llm", context=resolve_request_span_context(), attributes={GenAI.OPERATION_NAME: "chat"}
+        ).end()
         tracer.start_span("detached", context=trace.set_span_in_context(trace.INVALID_SPAN)).end()
         return fastapi.Response(content=body, media_type=request.headers.get("content-type"))
 
@@ -250,6 +254,45 @@ def test_a_destination_other_than_langfuse_gets_the_requests_own_trace_with_noth
     assert len(exported) == 2
     assert int(UUID_HEX, 16) not in {span.context.trace_id for span in exported}
     assert all(LiteLLM.NAMED_TRACE_ID not in span.attributes for span in exported)
+
+
+def test_langfuse_gets_every_span_of_a_request_but_its_model_call_typed_as_a_plain_span(proxy):
+    proxy.client.post(PATHS[0], json={"model": "m"})
+
+    received: Final = proxy.langfuse.get_finished_spans()
+    seen: Final = proxy.otel.get_finished_spans()
+    types: Final = {span.name: span.attributes.get(LANGFUSE_OBSERVATION_TYPE) for span in received}
+    assert types == {name: "span" for name in types} | {"llm": None}
+    (root,) = [span for span in received if span.kind is SpanKind.SERVER]
+    (seen_root,) = [span for span in seen if span.kind is SpanKind.SERVER]
+    assert dict(root.attributes) == {**seen_root.attributes, LANGFUSE_OBSERVATION_TYPE: "span"}
+    assert all(LANGFUSE_OBSERVATION_TYPE not in span.attributes for span in seen)
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        pytest.param({GenAI.OPERATION_NAME: "execute_tool", GenAI.REQUEST_MODEL: "m"}, id="tool-call"),
+        pytest.param({GenAI.OPERATION_NAME: "chat", LANGFUSE_OBSERVATION_TYPE: "generation"}, id="model-call"),
+        pytest.param({LANGFUSE_OBSERVATION_TYPE: "guardrail", GenAI.REQUEST_MODEL: "m"}, id="typed-by-the-caller"),
+    ],
+)
+def test_langfuse_gets_a_span_something_already_types_as_it_was(attributes):
+    logger, exported = _logger()
+
+    logger._tracer_provider.get_tracer("test").start_span("typed", attributes=attributes).end()
+
+    assert [dict(span.attributes) for span in exported.langfuse.get_finished_spans()] == [attributes]
+
+
+@pytest.mark.parametrize(("callback_name", "request_type"), [("langfuse_otel", "span"), ("arize", None)])
+def test_only_a_langfuse_destination_gets_the_request_span_typed_as_a_plain_span(callback_name, request_type):
+    destination, other = _named_call_through_a_destination(callback_name)
+
+    exported: Final = destination.get_finished_spans()
+    types: Final = {span.name: span.attributes.get(LANGFUSE_OBSERVATION_TYPE) for span in exported}
+    assert types == {"request": request_type, "chat m": None}
+    assert all(LANGFUSE_OBSERVATION_TYPE not in span.attributes for span in other.get_finished_spans())
 
 
 @pytest.mark.parametrize(
