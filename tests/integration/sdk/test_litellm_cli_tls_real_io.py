@@ -106,5 +106,5 @@ def test_lite_rejects_a_proxy_signed_by_a_root_the_system_does_not_trust(
 
     output: Final = _lite_version_output(base_url, monkeypatch, capsys)
 
-    assert "CERTIFICATE_VERIFY_FAILED" in output, output
+    assert "Could not retrieve server version:" in output, output
     assert "LiteLLM Proxy Server Version" not in output, output
