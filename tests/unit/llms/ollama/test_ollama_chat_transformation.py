@@ -1101,10 +1101,52 @@ class TestOllamaToolCallTransformation:
             {"id": "call_abc123", "function": {"name": "read_file", "arguments": expected}}
         ]
 
+    def test_replayed_glued_tool_call_is_split_into_calls_that_each_have_a_tool_result(self):
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b",
+            messages=self._replayed_history('{"path": "a.rs"}{"path": "b.rs"}'),
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        tool_calls: Final = result["messages"][1]["tool_calls"]
+        call_ids: Final = [tool_call["id"] for tool_call in tool_calls]
+        assert [tool_call["function"] for tool_call in tool_calls] == [
+            {"name": "read_file", "arguments": {"path": "a.rs"}},
+            {"name": "read_file", "arguments": {"path": "b.rs"}},
+        ]
+        assert call_ids[0] == "call_abc123"
+        assert len(set(call_ids)) == 2
+        assert [
+            (message["role"], message["tool_call_id"], message["content"]) for message in result["messages"][2:]
+        ] == [("tool", call_id, "fn main() {}") for call_id in call_ids]
+
+    def test_replayed_tool_call_repeating_one_object_stays_one_call(self):
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b",
+            messages=self._replayed_history('{"path": "a.rs"}{"path": "a.rs"}'),
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        assert result["messages"][1]["tool_calls"] == [
+            {"id": "call_abc123", "function": {"name": "read_file", "arguments": {"path": "a.rs"}}}
+        ]
+        assert [message["tool_call_id"] for message in result["messages"][2:]] == ["call_abc123"]
+
     @pytest.mark.parametrize(
         "arguments",
-        ['{"path": "a.rs"}{"path": "b.rs"}', '["a.rs", "b.rs"]', '[["path", "a.rs"]]', "[]"],
-        ids=["glued", "array", "pairs", "empty_array"],
+        [
+            '{"path": "a.rs"}{"path": "b.rs"} trailing',
+            '{"path": "a.rs"}["b.rs"]',
+            "".join(f'{{"path": "{n}.rs"}}' for n in range(9)),
+            '["a.rs", "b.rs"]',
+            '[["path", "a.rs"]]',
+            "[]",
+        ],
+        ids=["glued_then_garbage", "glued_array", "glued_past_the_cap", "array", "pairs", "empty_array"],
     )
     def test_replayed_tool_call_arguments_that_are_not_an_object_answer_400_without_echoing_them(
         self, arguments: str
