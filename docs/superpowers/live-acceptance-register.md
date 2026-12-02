@@ -1252,3 +1252,7 @@ The filter is covered only against a scripted embedding model, an in-memory inde
 ## (number at merge) Semantic tool filter production path (2026-12-02, not compiled)
 
 `SubCallRunner::embed_unbooked` and the `CatalogToolSource` classification run only against fakes: not run against a real embedding adapter (which upstream error class an over-long embedding input maps to, usage reporting of each adapter) nor against the real catalog and authorizer with a caller whose access differs from the platform's. The response headers `x-litellm-semantic-filter(-tools)` are covered by the typed pipeline only, not through a real proxy in front.
+
+## (number at merge) Semantic tool filter overflow alert (2026-12-02), accepted design gap
+
+The embedding-context-overflow alert of the semantic tool filter goes to `LogAlerts` (a structured `mcp_semantic_filter_context_overflow` warning), not to the alert router: the design defines no `AlertType` for it, so there is nothing to route. Accepted by the coordinator; an `AlertType` and its detector settings need a design decision first (design §8.10.11 asks for "退回不过滤并告警" without naming the alert).
