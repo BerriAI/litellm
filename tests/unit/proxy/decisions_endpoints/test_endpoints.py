@@ -2298,6 +2298,25 @@ def test_a_multipart_systemone_request_with_no_asset_parts_reaches_typesafe_as_s
     assert json.loads(upstream.calls[0].request.content) == {**text_request, "model": "jev-1.14.0"}
 
 
+def test_a_multipart_request_part_holding_megabytes_of_state_reaches_typesafe_with_its_image_inline(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    long_request: Final = {**_IMAGE_REQUEST, "state": {"photo": "photo-1", "notes": "a" * (2 * 1024 * 1024)}}
+
+    response: Final = client.post(
+        "/v1/systemone", files=_multipart(long_request, ("asset-0", _PNG, "image/png")), headers=_IMAGES_HEADER
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **_inline_image_request(long_request),
+        "model": "jev-1.14.0",
+    }
+
+
 def test_an_inline_asset_next_to_a_multipart_asset_reaches_typesafe_unchanged(
     client: TestClient,
     typesafe_router: None,
@@ -2613,6 +2632,21 @@ def test_a_multipart_body_on_a_json_only_route_is_a_client_error(
     response: Final = client.post(endpoint, files=_multipart(_REQUEST))
 
     assert response.status_code == 400, response.text
+    assert len(respx_mock.calls) == 0
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/systemone", "/v1/decisions"))
+def test_json_sent_as_a_url_encoded_form_is_told_the_body_must_be_json(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+) -> None:
+    response: Final = client.post(
+        endpoint, content=json.dumps(_REQUEST).encode(), headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+
+    assert response.status_code == 400, response.text
+    assert "the body must be JSON" in response.json()["error"]["message"]
     assert len(respx_mock.calls) == 0
 
 

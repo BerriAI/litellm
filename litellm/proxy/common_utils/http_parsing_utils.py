@@ -1,5 +1,6 @@
 import json
 import re
+import sys
 from collections.abc import Collection, Mapping
 from types import MappingProxyType, UnionType
 from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias, Union, get_args, get_origin
@@ -107,6 +108,10 @@ def _normalize_media_type(content_type: str) -> str:
     if not content_type:
         return ""
     return content_type.split(";", 1)[0].strip().lower()
+
+
+def is_multipart_content_type(content_type: str) -> bool:
+    return _normalize_media_type(content_type) == "multipart/form-data"
 
 
 def is_form_content_type(content_type: str) -> bool:
@@ -336,12 +341,12 @@ def _invalid_form_payload(reason: str) -> ProxyException:
     )
 
 
-async def _read_form_data(request: Request) -> FormData:
+async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
     earlier_failure: Final[object] = request.scope.get(_FORM_PAYLOAD_FAILURE_SCOPE_KEY)
     if isinstance(earlier_failure, str):
         raise _invalid_form_payload(earlier_failure)
     try:
-        form_data: Final = await request.form()
+        form_data: Final = await (request.form(max_part_size=sys.maxsize) if uncapped_fields else request.form())
         _record_body_sent(request, len(form_data) > 0)
         _mark_body_received(_declared_content_length(request.headers))
     except ClientDisconnect:
@@ -360,7 +365,7 @@ async def _read_form_data(request: Request) -> FormData:
     return form_data
 
 
-async def read_request_body(request: Request | None) -> dict:
+async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
     """
     Safely read the request body and parse it as JSON.
 
@@ -388,7 +393,7 @@ async def read_request_body(request: Request | None) -> dict:
             binary_body: Final = await _receive_body(request)
             parsed_body = _parse_binary_body(binary_body)
         elif kind == "form":
-            form_body: Final[dict[str, object]] = dict(await _read_form_data(request))
+            form_body: Final[dict[str, object]] = dict(await _read_form_data(request, uncapped_form_fields))
             raw_metadata: Final = form_body.get("metadata")
             parsed_body = (
                 {**form_body, "metadata": parse_form_metadata(raw_metadata)}

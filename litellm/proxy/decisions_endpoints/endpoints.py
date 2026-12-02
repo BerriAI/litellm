@@ -26,6 +26,7 @@ from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.http_parsing_utils import (
     cache_form_as_served_body,
     is_form_content_type,
+    is_multipart_content_type,
     read_request_body,
 )
 from litellm.types.decisions import (
@@ -278,11 +279,11 @@ async def _systemone_form_body(
     api_key: Annotated[str | None, Security(api_key_header)],
     custom_key_header: Annotated[str | None, Security(custom_litellm_key_header)],
 ) -> _SystemOneFormBody:
-    if not is_form_content_type(request.headers.get("content-type", "")):
+    if not is_multipart_content_type(request.headers.get("content-type", "")):
         return None
     await run_pre_body_auth_checks(request=request, api_key=api_key, custom_litellm_key_header=custom_key_header)
     try:
-        await read_request_body(request)
+        await read_request_body(request, uncapped_form_fields=True)
     except ProxyException as unreadable:
         return _InvalidFormBody(unreadable.message)
     form_body: Final = await _form_body(await request.form())
