@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from pydantic import ValidationError
 
 import litellm
 from litellm.llms.ollama.completion.handler import (
@@ -159,29 +160,31 @@ class _ThreeTokenEncoder:
         return (0, 0, 0)
 
 
-@pytest.mark.parametrize("reported", [None, "5", 5.0, [5]])
-def test_non_integer_prompt_eval_count_is_estimated_with_encoding(reported: object) -> None:
-    response: Final = _process_ollama_embedding_response(
+def _usage_for_reported_count(reported: object) -> litellm.Usage | None:
+    return _process_ollama_embedding_response(
         response_json={"embeddings": [[0.1, 0.2]], "prompt_eval_count": reported},
         prompts=["hello"],
         model="nomic-embed-text",
         model_response=EmbeddingResponse(),
         encoding=_ThreeTokenEncoder(),
+    ).usage
+
+
+def test_null_prompt_eval_count_is_estimated_with_encoding() -> None:
+    assert _usage_for_reported_count(None) == litellm.Usage(prompt_tokens=3, completion_tokens=0, total_tokens=3)
+
+
+@pytest.mark.parametrize(("reported", "expected"), [(7, 7), (5.0, 5), ("5", 5), ("", 0), (False, 0)])
+def test_reported_prompt_eval_count_is_kept_with_lax_integer_conversion(reported: object, expected: int) -> None:
+    assert _usage_for_reported_count(reported) == litellm.Usage(
+        prompt_tokens=expected, completion_tokens=0, total_tokens=expected
     )
 
-    assert response.usage == litellm.Usage(prompt_tokens=3, completion_tokens=0, total_tokens=3)
 
-
-def test_integer_prompt_eval_count_is_reported_instead_of_estimated() -> None:
-    response: Final = _process_ollama_embedding_response(
-        response_json={"embeddings": [[0.1, 0.2]], "prompt_eval_count": 7},
-        prompts=["hello"],
-        model="nomic-embed-text",
-        model_response=EmbeddingResponse(),
-        encoding=_ThreeTokenEncoder(),
-    )
-
-    assert response.usage == litellm.Usage(prompt_tokens=7, completion_tokens=0, total_tokens=7)
+@pytest.mark.parametrize("reported", [[5], 5.5, "five"])
+def test_prompt_eval_count_that_is_not_an_integer_is_rejected(reported: object) -> None:
+    with pytest.raises(ValidationError):
+        _usage_for_reported_count(reported)
 
 
 @pytest.mark.asyncio

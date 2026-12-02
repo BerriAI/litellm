@@ -35,6 +35,7 @@ class OllamaEmbeddingResponse(TypedDict):
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_TOKEN_COUNT: Final = TypeAdapter(int)
 
 
 def _prepare_ollama_embedding_payload(
@@ -68,7 +69,7 @@ def _process_ollama_embedding_response(
         output_data.append({"object": "embedding", "index": idx, "embedding": emb})
 
     reported_tokens: Final = require_get(response_json).get("prompt_eval_count", None)
-    input_tokens = reported_tokens if isinstance(reported_tokens, int) else None
+    input_tokens = None if reported_tokens is None else _TOKEN_COUNT.validate_python(reported_tokens or 0)
 
     if input_tokens is None:
         if encoding is not None:
