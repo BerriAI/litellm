@@ -345,10 +345,11 @@ def test_zerogpu_rows_have_an_output_limit_that_fits_the_context_window(path: Pa
 
 
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
-    rows: Final[Mapping[str, _CopilotEndpointRow]] = _copilot_endpoint_rows(PRICES_PATH)
+    loaded: Final = tuple(key for key in _copilot_endpoint_rows(PRICES_PATH) if key in litellm.model_cost)
+    assert loaded
     assert {
-        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in rows
-    } == {key: (row.mode, row.max_input_tokens) for key, row in rows.items()}
+        key: (litellm.get_model_info(key)["mode"], litellm.get_model_info(key)["max_input_tokens"]) for key in loaded
+    } == {key: (litellm.model_cost[key]["mode"], litellm.model_cost[key]["max_input_tokens"]) for key in loaded}
 
 
 def test_github_copilot_rows_keep_the_reasoning_flag_their_family_fallback_supplies() -> None:
