@@ -9440,7 +9440,7 @@ P11 已写入的正式 ADR（2026-12-02 补写）：`adr_043`（单一加密 pro
 | `mcp_end_user_permission` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
 | `block_code_execution` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
 | `akto` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
-| `mcp_jwt_signer` | 可注册名称 | 已实现为 §8.10.9 的 `JwtSigner` 上游认证方式（驱动已在 `infra-guardrails-core` 清单） |
+| `mcp_jwt_signer` | 可注册名称 | 实现中（已实现为 §8.10.9 的 `JwtSigner` 上游认证方式；驱动已在 `infra-guardrails-core` 清单） |
 | `llm_as_a_judge` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
 | `deepkeep` | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
 | `qostodian_nexus`（实现目录名为 `qohash`） | 可注册名称 | 实现中（驱动已在 `infra-guardrails-core` 清单） |
