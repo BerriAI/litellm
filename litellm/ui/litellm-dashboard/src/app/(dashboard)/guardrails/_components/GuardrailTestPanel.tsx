@@ -85,7 +85,8 @@ export function GuardrailTestPanel({
     }
   };
 
-  const hasInput = inputText.trim() !== "" || image !== null;
+  const hasText = inputText.trim() !== "";
+  const hasInput = hasText || image !== null;
 
   const handleSubmit = () => {
     if (isReadingImage) {
@@ -104,7 +105,7 @@ export function GuardrailTestPanel({
     }
     setMetadataError(null);
 
-    onSubmit(inputText, metadata, image?.dataUri ?? null);
+    onSubmit(hasText ? inputText : "", metadata, image?.dataUri ?? null);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -252,6 +253,7 @@ export function GuardrailTestPanel({
               accept={GUARDRAIL_TEST_IMAGE_ACCEPT}
               className="sr-only"
               tabIndex={-1}
+              disabled={isReadingImage}
               onChange={handleImageChange}
             />
             {image ? (

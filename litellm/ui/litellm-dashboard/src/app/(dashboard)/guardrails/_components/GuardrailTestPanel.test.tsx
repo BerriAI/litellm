@@ -193,6 +193,69 @@ describe("GuardrailTestPanel", () => {
     expect(mockOnSubmit).toHaveBeenCalledWith("Is this safe?", null, "data:image/png;base64,Y2F0");
   });
 
+  it("should send no text when only spaces are typed next to an attached image", async () => {
+    const user = userEvent.setup();
+
+    render(
+      <GuardrailTestPanel
+        guardrailNames={mockGuardrailNames}
+        onSubmit={mockOnSubmit}
+        isLoading={false}
+        results={null}
+        errors={null}
+        onClose={mockOnClose}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File(["png-bytes"], "cat.png", { type: "image/png" }),
+    );
+    await screen.findByRole("img", { name: "cat.png" });
+    await user.type(screen.getByPlaceholderText("Enter text to test with guardrails..."), "   ");
+    await user.click(screen.getByRole("button", { name: /Test 2 guardrails/ }));
+
+    expect(mockOnSubmit).toHaveBeenCalledWith("", null, `data:image/png;base64,${btoa("png-bytes")}`);
+  });
+
+  it("should ignore another pick while an attached image is still loading", async () => {
+    const user = userEvent.setup();
+    const finishReading = { resolve: (_dataUri: string) => {} };
+    convertImageToBase64.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          finishReading.resolve = resolve;
+        }),
+    );
+
+    render(
+      <GuardrailTestPanel
+        guardrailNames={mockGuardrailNames}
+        onSubmit={mockOnSubmit}
+        isLoading={false}
+        results={null}
+        errors={null}
+        onClose={mockOnClose}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File(["png-bytes"], "cat.png", { type: "image/png" }),
+    );
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File([new Uint8Array(4 * 1024 * 1024 + 1)], "big.png", { type: "image/png" }),
+    );
+
+    expect(screen.queryByText("Image must be 4 MB or smaller")).not.toBeInTheDocument();
+
+    await act(async () => finishReading.resolve("data:image/png;base64,Y2F0"));
+
+    expect(await screen.findByRole("img", { name: "cat.png" })).toBeInTheDocument();
+    expect(screen.queryByText("Image must be 4 MB or smaller")).not.toBeInTheDocument();
+  });
+
   it("should refuse an image over 4 MB and keep the test button disabled", async () => {
     const user = userEvent.setup();
 
