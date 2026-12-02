@@ -1557,6 +1557,55 @@ class TestTheEffortBesideThinkingReachesTheTarget:
         assert await sent() == await sent(output_config={"effort": "high"})
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
+    @pytest.mark.parametrize(
+        "declared_default, effort", [("low", "low"), ("none", "high")], ids=["declared-low", "declared-none"]
+    )
+    async def test_effortless_adaptive_thinking_gets_the_models_declared_default_unless_it_is_none(
+        self,
+        respx_mock: respx.MockRouter,
+        litellm_params: Mapping[str, object],
+        model_info: Mapping[str, object],
+        upstream_url: str,
+        upstream_body: Mapping[str, object],
+        declared_default: str,
+        effort: str,
+    ) -> None:
+        async def sent(declared_model_info: Mapping[str, object], **messages_params: object) -> object:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                litellm_params,
+                declared_model_info,
+                upstream_url,
+                upstream_body,
+                thinking={"type": "adaptive"},
+                **messages_params,
+            )
+            return _reasoning_in(body)
+
+        assert await sent({**model_info, "default_reasoning_effort": declared_default}) == await sent(
+            model_info, output_config={"effort": effort}
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["kyma/claude-opus-5.5", "kyma/claude-haiku-5.5"])
+    async def test_effortless_adaptive_thinking_on_a_claude_model_served_over_reasoning_effort_gets_its_medium_default(
+        self, respx_mock: respx.MockRouter, model: str
+    ) -> None:
+        """Anthropic documents medium as the default effort of Claude Opus 5.5 and Haiku 5.5
+        (https://platform.claude.com/docs/en/build-with-claude/effort, checked 2026-12-01)."""
+        body: Final = await _body_sent_upstream(
+            respx_mock,
+            {"model": model, "api_key": "fake-key"},
+            {},
+            r"https://kymaapi\.com/v1/chat/completions",
+            _CHAT_COMPLETION,
+            thinking={"type": "adaptive"},
+        )
+
+        assert body.get("reasoning_effort") == "medium"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("deployment_effort", ["turbo", "none"])
     @pytest.mark.parametrize("litellm_params, upstream_url, upstream_body", _REFUSING_TARGETS)
     async def test_drop_params_leaves_the_target_at_its_own_default_when_it_cannot_take_the_deployment_effort(
@@ -1603,8 +1652,13 @@ class TestABareEffortOnAModelTheCostMapDoesNotList:
     @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
     @pytest.mark.parametrize(
         "model_info, effort",
-        [({}, None), ({"supports_reasoning": True}, "high")],
-        ids=["undeclared", "declared-to-reason"],
+        [
+            ({}, None),
+            ({"supports_reasoning": True}, "high"),
+            ({"reasoning_effort_levels": ["none", "low", "high"], "reasoning_effort_rounding": "down"}, "high"),
+            ({"reasoning_effort_levels": ["none"]}, None),
+        ],
+        ids=["undeclared", "declared-to-reason", "declaring-its-levels", "declaring-only-none"],
     )
     async def test_it_is_sent_only_once_the_deployment_says_the_model_reasons(
         self,
