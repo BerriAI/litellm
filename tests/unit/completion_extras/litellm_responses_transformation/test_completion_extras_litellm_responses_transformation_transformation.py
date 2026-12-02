@@ -2997,7 +2997,11 @@ def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_the
     )
 
     assembled: Final = {
-        index: "".join(tc.function.arguments or "" for tc in tool_call_deltas if tc.index == index)
+        index: "".join(
+            (tc.custom.input if tc.type == "custom" else tc.function.arguments) or ""
+            for tc in tool_call_deltas
+            if tc.index == index
+        )
         for index in {tc.index for tc in tool_call_deltas}
     }
     assert assembled == expected_arguments
@@ -5142,8 +5146,8 @@ async def test_acompletion_bridge_normalizes_stream_options_on_the_wire(stream_o
 def test_chunk_parser_custom_tool_call_stream_sequence():
     """Cursor agent mode drives grammar/freeform ``custom_tool_call`` items (e.g. its
     ApplyPatch tool). The stream converter must surface them as chat-completions
-    tool_call deltas: the added event opens the call (id from ``call_id``, name, empty
-    arguments), each ``custom_tool_call_input.delta`` streams arguments, the done event
+    custom tool_call deltas: the added event opens the call (id from ``call_id``, name,
+    empty input), each ``custom_tool_call_input.delta`` streams ``custom.input``, the done event
     must NOT finish the stream, and ``response.completed`` must report
     finish_reason="tool_calls". Before the fix every one of these events fell through
     to an empty-content chunk and the completed event said "stop", so Cursor never saw
@@ -5169,10 +5173,12 @@ def test_chunk_parser_custom_tool_call_stream_sequence():
     )
     tool_call = added.choices[0].delta.tool_calls[0]
     assert tool_call.id == "call_patch1"
-    assert tool_call.type == "function"
-    assert tool_call.function.name == "ApplyPatch"
-    assert tool_call.function.arguments == ""
-    assert tool_call.index == 0
+    assert tool_call.model_dump() == {
+        "id": "call_patch1",
+        "type": "custom",
+        "custom": {"name": "ApplyPatch", "input": ""},
+        "index": 0,
+    }
     assert added.choices[0].finish_reason is None
 
     delta = iterator.chunk_parser(
@@ -5183,8 +5189,12 @@ def test_chunk_parser_custom_tool_call_stream_sequence():
         }
     )
     delta_tool_call = delta.choices[0].delta.tool_calls[0]
-    assert delta_tool_call.function.arguments == "*** Begin Patch"
-    assert delta_tool_call.index == 0
+    assert delta_tool_call.model_dump() == {
+        "id": None,
+        "type": "custom",
+        "custom": {"name": None, "input": "*** Begin Patch"},
+        "index": 0,
+    }
     assert delta.choices[0].finish_reason is None
 
     done = iterator.chunk_parser(
@@ -5283,7 +5293,7 @@ def test_chunk_parser_remaps_tool_call_indices_sequentially():
 
 def test_convert_response_output_custom_tool_call_to_tool_calls_choice():
     """Non-streaming twin of the custom_tool_call fix: a typed ResponseCustomToolCall
-    output item must become a chat tool_call (arguments = the raw custom input string,
+    output item must become a chat custom tool_call (custom.input = the raw input string,
     id = call_id) in a finish_reason="tool_calls" choice instead of being silently
     dropped, which left Cursor agent mode with an empty assistant message."""
     from openai.types.responses import ResponseCustomToolCall
@@ -5306,9 +5316,11 @@ def test_convert_response_output_custom_tool_call_to_tool_calls_choice():
     choice = choices[0]
     assert choice.finish_reason == "tool_calls"
     tool_call = choice.message.tool_calls[0]
-    assert tool_call.id == "call_custom9"
-    assert tool_call.function.name == "ApplyPatch"
-    assert tool_call.function.arguments == "*** Begin Patch\n*** End Patch"
+    assert tool_call.model_dump() == {
+        "id": "call_custom9",
+        "type": "custom",
+        "custom": {"name": "ApplyPatch", "input": "*** Begin Patch\n*** End Patch"},
+    }
 
 
 def test_convert_response_output_accumulates_raw_tool_calls_into_one_choice():
@@ -5352,9 +5364,11 @@ def test_convert_response_output_accumulates_raw_tool_calls_into_one_choice():
     assert tool_calls[0].id == "call_read42"
     assert tool_calls[0].function.name == "read_file"
     assert tool_calls[0].function.arguments == '{"path": "a.py"}'
-    assert tool_calls[1].id == "call_patch42"
-    assert tool_calls[1].function.name == "ApplyPatch"
-    assert tool_calls[1].function.arguments == "*** Begin Patch"
+    assert tool_calls[1].model_dump() == {
+        "id": "call_patch42",
+        "type": "custom",
+        "custom": {"name": "ApplyPatch", "input": "*** Begin Patch"},
+    }
 
 
 def test_convert_response_output_generic_pydantic_message_item():
