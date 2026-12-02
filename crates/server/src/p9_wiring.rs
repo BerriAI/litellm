@@ -1439,10 +1439,14 @@ where
         identity.edge(),
     );
     PlatformPlane {
-        routes: memory_routes
-            .merge(public_skills)
-            .merge(marketplace)
-            .merge(hub),
+        routes: litellm_api_http::request_log_mw::log_platform_routes(
+            memory_routes
+                .merge(public_skills)
+                .merge(marketplace)
+                .merge(hub),
+            edge.request_log.clone(),
+            edge.trusted_proxies.clone(),
+        ),
         skills: skills_edge,
     }
 }
