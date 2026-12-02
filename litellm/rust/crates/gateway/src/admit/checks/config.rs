@@ -4,7 +4,7 @@
 
 use axum::http::request::Parts;
 use litellm_config::{
-    CacheSettings, Config, Environment, GeneralSettings, LiteLlmSettings,
+    CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
     PriorityReservationSettings, RouterSettings, Unread,
     db::switches::{DbObject, SupportedDbObjects},
 };
@@ -445,8 +445,10 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
-/// unless [`s3_log::python_hosted`] names them. The others the Rust app does not read only shape
-/// another route or the UI.
+/// unless [`s3_log::python_hosted`] names them. The Prometheus logger reads
+/// `prometheus_emit_stream_label` unless it is written as a value `lax_bool` reads as on and the
+/// proxy's `is True` as off, where the two would label the same requests differently. The others
+/// the Rust app does not read only shape another route or the UI.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
         ssl_verify: _,
@@ -464,6 +466,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         json_logs: _,
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
+        prometheus_emit_stream_label,
         enable_redis_auth_cache: _,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
@@ -499,7 +502,10 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
-            model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config)
+            model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
+            prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
+                flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            }
         ]
     )
     .chain(response_cache(*cache, cache_params.as_ref()))
@@ -678,6 +684,14 @@ mod tests {
         "general_settings:\n  store_prompts_in_spend_logs: 1\n",
         "general_settings.store_prompts_in_spend_logs"
     )]
+    #[case::prometheus_emit_stream_label_is_true_text(
+        "litellm_settings:\n  prometheus_emit_stream_label: \"true\"\n",
+        "litellm_settings.prometheus_emit_stream_label"
+    )]
+    #[case::prometheus_emit_stream_label_is_one(
+        "litellm_settings:\n  prometheus_emit_stream_label: 1\n",
+        "litellm_settings.prometheus_emit_stream_label"
+    )]
     #[case::use_redis_transaction_buffer_is_false(
         "general_settings:\n  use_redis_transaction_buffer: false\n",
         "general_settings.use_redis_transaction_buffer"
@@ -826,7 +840,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n";
 
         assert_eq!(
             (
