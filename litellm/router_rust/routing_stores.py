@@ -20,6 +20,8 @@ from litellm.router_utils.health_state_cache import health_states_of
 
 __all__ = (
     "CACHE_STEP",
+    "AddLimitUsageStep",
+    "AddLimitUsagesStep",
     "CacheStep",
     "CooldownsStep",
     "CountFailureStep",
@@ -114,14 +116,17 @@ class CountFailureStep(_Step):
 
 
 class LimitCounter(_Step):
-    """A counter router-core's ``enforce_model_rate_limits`` reads (``UsageCounter.for_deployment``)."""
+    """A counter router-core's ``enforce_model_rate_limits`` reads."""
 
     deployment_id: str
     model: str
-    kind: Literal["tpm", "rpm", "tpd", "rpd"]
+    kind: Literal["tpm", "rpm", "tpd", "rpd", "itpm", "otpm"]
     window: str
 
     def counter(self) -> UsageCounter:
+        """The usage store counter: itpm and otpm are the router's own ``global_router`` ones."""
+        if self.kind in ("itpm", "otpm"):
+            return UsageCounter("global_router", self.deployment_id, self.model, self.window, self.kind)
         return UsageCounter.for_deployment(self.deployment_id, self.model, self.kind, self.window)
 
 

@@ -214,6 +214,34 @@ fn limit(kind: LimitKind, window: &str) -> LimitCounter {
     }
 }
 
+/// The io token windows are the router's own counters, as `ModelRateLimitingCheck` keys them.
+#[rstest]
+#[case::input(
+    LimitKind::Itpm,
+    "global_router:dep:anthropic/claude-sonnet-5-5:itpm:12-34"
+)]
+#[case::output(
+    LimitKind::Otpm,
+    "global_router:dep:anthropic/claude-sonnet-5-5:otpm:12-34"
+)]
+#[tokio::test]
+async fn an_io_token_window_is_counted_under_the_routers_own_key(
+    #[case] kind: LimitKind,
+    #[case] key: &str,
+) {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let counter = limit(kind, "12-34");
+
+    let reserved = routing(&deployment)
+        .add_limit_usage(&counter, 40, Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let stored: Option<String> = raw.send(commands::get(key)).await.unwrap();
+    assert_eq!((reserved, stored), (Some(40.0), Some("40".to_owned())));
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_deployments_limit_counters_are_shared_under_the_model_rate_limit_checks_keys(

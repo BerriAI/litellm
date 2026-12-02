@@ -625,6 +625,7 @@ mod tests {
         }))
         .unwrap();
         Attempt {
+            io_reservation: None,
             op: Op::ANTHROPIC_MESSAGES,
             request: Arc::default(),
             deployment: Arc::new(Deployment::from_spec(spec).unwrap()),

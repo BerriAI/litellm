@@ -119,6 +119,7 @@ from litellm.router_rust.invoke.endpoints import (
     endpoint_names,
     failover_fields,
     generic_plan,
+    invoked_handler_name,
     is_batch_upload,
     log_refused_call,
     log_refused_call_sync,
@@ -179,7 +180,7 @@ from litellm.router_rust.steps.precall import (
     serves_route_capability,
 )
 from litellm.router_rust.steps.prerouting import PreRouter, PreRoutingStrategies, picks_async
-from litellm.router_rust.steps.rate_limits import model_rate_limit_error, name_refused_deployment
+from litellm.router_rust.steps.rate_limits import IoTakes, model_rate_limit_error, name_refused_deployment
 from litellm.router_rust.steps.selection import (
     SELECTOR_ATTRIBUTES,
     StrategySelectors,
@@ -293,7 +294,12 @@ from litellm.router_utils.kubernetes_pod_discovery import (
     resolve_pods_after_bound,
 )
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import release_io_token_reservation
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+    async_io_token_facts,
+    io_token_facts,
+    release_io_token_reservation,
+    release_router_reservation,
+)
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     find_deployment_metadata,
     get_deployment_failures_for_current_minute,
@@ -3190,6 +3196,15 @@ class RustCore(
         self, driver: "_Driver", call: "RouterCall[_CallSteps]"
     ) -> "tuple[_Driver, Mapping[str, object]]":
         """``_run``'s loop over the call's steps."""
+        try:
+            return await self._run_call_steps(driver, call)
+        except asyncio.CancelledError:
+            _ = driver.io_takes.release()
+            raise
+
+    async def _run_call_steps(
+        self, driver: "_Driver", call: "RouterCall[_CallSteps]"
+    ) -> "tuple[_Driver, Mapping[str, object]]":
         outcome: object = None  # rebind-ok: the answer to the last step
         while True:
             step = call.next(outcome)
@@ -3202,6 +3217,7 @@ class RustCore(
                 case "prepare_attempt":
                     outcome = await driver.prepare_attempt(step)
                 case "attempt":
+                    driver.io_takes.handed_over()
                     outcome = await driver.attempt(step)
                 case "release_attempt":
                     await driver.release_attempt()
@@ -3217,7 +3233,7 @@ class RustCore(
                 case "refuse_fallbacks":
                     outcome = driver.refuse_fallbacks(step)
                 case "cache":
-                    outcome = await self._answer_cache(step)
+                    outcome = await driver.io_takes.answer(step, self._answer_cache)
                 case "select":
                     outcome = await driver.select(step)
                 case "pre_route":
@@ -4801,10 +4817,11 @@ _ENDED: Final = object()
 
 
 async def _next_outcome(
-    attempt: AsyncGenerator[Mapping[str, object] | None, None],
+    attempt: AsyncGenerator[Mapping[str, object] | None, Mapping[str, object] | None],
+    sending: Mapping[str, object] | None = None,
 ) -> Mapping[str, object] | None:
     """The attempt's pause before its send (None), or its outcome, after which it runs to its end."""
-    outcome: Final = await anext(attempt)
+    outcome: Final = await attempt.asend(sending)
     # None is the pause before the send. Anything else is the attempt's outcome, served or failed, and its last yield
     if outcome is None:
         return None
@@ -4837,6 +4854,7 @@ class _Driver:
         caller_key_origin: str | None = None,
     ) -> None:
         self._core: Final = core
+        self.io_takes: Final = IoTakes(core._usage)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         self._sync: Final = sync
         self._passthrough: Final = passthrough
         self._plan: Final = plan
@@ -4896,7 +4914,7 @@ class _Driver:
         # only place the outcome message is appended: not its early raises, nor its order path.
         self._explains_failure: bool = False
         self._fallback_ran: bool = False
-        self._prepared: AsyncGenerator[Mapping[str, object] | None, None] | None = None
+        self._prepared: AsyncGenerator[Mapping[str, object] | None, Mapping[str, object] | None] | None = None
 
     def clear_errors(self) -> None:
         self._last_error = None
@@ -5737,6 +5755,7 @@ class _Driver:
 
     async def prepare_attempt(self, step: Mapping[str, object]) -> Mapping[str, object] | None:
         """Ready the attempt up to its send, or the failure that ended it unsent."""
+        self.io_takes.begin_attempt()
         if self._passthrough is not None and not step.get("deployment_id"):
             return None
         prepared: Final = self._routed_attempt(step)
@@ -5752,7 +5771,7 @@ class _Driver:
         if prepared is None:
             raise RuntimeError("router-core asked to send an attempt it did not prepare")
         self._prepared = None
-        outcome: Final = await _next_outcome(prepared)
+        outcome: Final = await _next_outcome(prepared, step)
         if outcome is None:
             raise RuntimeError("a prepared attempt paused twice before its send")
         return outcome
@@ -5764,7 +5783,7 @@ class _Driver:
             await prepared.aclose()
 
     def _release(
-        self, call: AttemptCall, attempt: RoutedAttempt, *, refund_io_tokens: bool
+        self, call: AttemptCall, attempt: RoutedAttempt, *, refund_io_tokens: bool, router_reservation: object = None
     ) -> "tuple[asyncio.Task[None], ...]":
         """What a failed or cancelled attempt still holds, whatever its logging object (shared across
         attempts, it logs only the first failure). Tokens a provider already spent are kept counted."""
@@ -5777,6 +5796,7 @@ class _Driver:
             )
             if refund_io_tokens
             else None,
+            release_router_reservation(core._usage, router_reservation) if refund_io_tokens else None,  # pyright: ignore[reportPrivateUsage]  # see above
         )
         return tuple(release for release in releases if release is not None)
 
@@ -5911,9 +5931,12 @@ class _Driver:
         reading_stream.report_first_chunk_failure(error)
         return {**failed, "recorded": True}
 
-    async def _routed_attempt(self, step: Mapping[str, object]) -> AsyncGenerator[Mapping[str, object] | None, None]:
-        """One routed attempt, paused once (yielding None) where it is ready to send, until router-core admits it.
-        It then yields its outcome; an outcome it yields first ended it unsent."""
+    async def _routed_attempt(
+        self, step: Mapping[str, object]
+    ) -> AsyncGenerator[Mapping[str, object] | None, Mapping[str, object] | None]:
+        """One routed attempt, paused once (yielding None) where it is ready to send, until router-core admits it
+        and sends the step it sends the attempt with. It then yields its outcome; an outcome it yields first ended
+        it unsent."""
         with routed_attempt() as attempt:
             step = await self._resolve_pods(step)  # rebind-ok: the picked deployment, resolved to a pod
             deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: the picked one
@@ -5927,6 +5950,7 @@ class _Driver:
             reading_stream: StreamAttempt | None = None  # rebind-ok: set while the first chunk is read
             admission: Admission | None = None  # rebind-ok: the dynamic queue's turn, held until the outcome is known
             sent: bool = False  # rebind-ok: set once the request goes to the provider
+            sending: Mapping[str, object] | None = None  # rebind-ok: the step router-core sends the attempt with
             refused_call: Final = self._default_call_error(step)
             if refused_call is not None:
                 yield {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
@@ -5947,7 +5971,7 @@ class _Driver:
                 # The deployment's max_parallel_requests slot; an open chat or speech stream takes it along.
                 port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
                 with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
-                    yield None
+                    sending = yield None
                     # A search tool is no deployment: nothing to check; Python's `_arerank` and
                     # `amoderation` run no routing pre-call checks either.
                     if self._plan.kind not in _NO_ROUTING_PRE_CALL_CHECKS:
@@ -5999,7 +6023,12 @@ class _Driver:
                 finally:
                     if call is not None:
                         await released(
-                            self._release(call, attempt, refund_io_tokens=not attempt.answered),
+                            self._release(
+                                call,
+                                attempt,
+                                refund_io_tokens=not attempt.answered,
+                                router_reservation=None if sending is None else sending.get("io_reservation"),
+                            ),
                             ATTEMPT_SETTLEMENT_GRACE_SECONDS,
                         )
                 raise
@@ -6095,8 +6124,66 @@ class _Driver:
             }
         return self._succeeded(call, response, "", stream)
 
+    def _io_token_deployment(self, step: Mapping[str, object]) -> Mapping[str, object] | None:
+        """The deployment an `io_tokens` step asks about, or `None` for an attempt that opens a
+        Responses websocket, whose turns the io token check admits itself."""
+        if invoked_handler_name(self._core._port, self._plan) == "_aresponses_websocket":  # pyright: ignore[reportPrivateUsage]  # see above
+            return None
+        deployment: Final = as_str_mapping(step.get("deployment"))
+        if deployment is not None:
+            return deployment
+        (deployment_id,) = _as_list(step.get("candidates"))
+        return as_str_mapping(self._core._handle.deployment(str(deployment_id)))  # pyright: ignore[reportPrivateUsage]  # see above
+
+    def _request_for_io_token_facts(
+        self, step: Mapping[str, object], request: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        defaults: Final = self._core._port.shaping.default_litellm_params  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        deployment: Final = self._io_token_deployment(step)
+        deployment_id: Final = (
+            (as_str_mapping(deployment.get("model_info")) or {}).get("id") if deployment is not None else None
+        )
+        inherited: Mapping[str, object] = (
+            {**defaults, **request}
+            if deployment is None
+            else self._core.params_sent_to_deployment(request, deployment_id)
+        )
+        if deployment is not None and self._plan.handler in {"aresponses", "responses"}:
+            inherited = {
+                key: value
+                for key, value in inherited.items()
+                if key not in {"max_tokens", "max_completion_tokens"} or key in request
+            }
+        return self._attempt_request(step, inherited)
+
+    async def _io_token_facts(self, step: Mapping[str, object], request: Mapping[str, object]) -> object:
+        """A request whose tokens cannot be sized reserves nothing, as the Python check let it through."""
+        from litellm._logging import verbose_router_logger
+
+        deployment: Final = self._io_token_deployment(step)
+        try:
+            attempt_request: Final = self._request_for_io_token_facts(step, request)
+            return None if deployment is None else await async_io_token_facts(deployment, attempt_request)
+        except Exception as e:  # noqa: BLE001  # see the docstring
+            verbose_router_logger.debug("io token facts unavailable: %s", e)
+            return None
+
+    def _io_token_facts_sync(self, step: Mapping[str, object], request: Mapping[str, object]) -> object:
+        """``_io_token_facts`` on a sync call."""
+        from litellm._logging import verbose_router_logger
+
+        deployment: Final = self._io_token_deployment(step)
+        try:
+            attempt_request: Final = self._request_for_io_token_facts(step, request)
+            return None if deployment is None else io_token_facts(deployment, attempt_request)
+        except Exception as e:  # noqa: BLE001  # see _io_token_facts
+            verbose_router_logger.debug("io token facts unavailable: %s", e)
+            return None
+
     async def select(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
+        if step.get("stage") == "io_tokens":
+            return await self._io_token_facts(step, request)
         messages, input = self._plan.pick_input(request)
         if step.get("stage") == "callback_filters":
             answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
@@ -6111,6 +6198,8 @@ class _Driver:
 
     def select_sync(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
+        if step.get("stage") == "io_tokens":
+            return self._io_token_facts_sync(step, request)
         try:
             return self._core._answer_select_sync(step, request, *self._plan.pick_input(request))  # pyright: ignore[reportPrivateUsage]  # see above
         except Exception as error:  # noqa: BLE001  # see select

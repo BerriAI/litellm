@@ -1,6 +1,6 @@
 import asyncio
 import dataclasses
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import Final, TypeVar
 
 import httpx
@@ -12,7 +12,7 @@ import litellm
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.total_deadline import total_deadline
 from litellm.redis.stores.connection import RedisStores
-from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
+from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.redis.stores.router_usage.handle import RouterUsageHandle
 from litellm.router import router_arguments
 from litellm.router_config import build_router_config
@@ -702,9 +702,17 @@ class _RefundWaits(RouterUsageStore):
 
     async def increment(self, counter: UsageCounter, value: float, ttl: int) -> float | None:
         if value < 0:
-            self._refunding.set()
-            await self._gate.wait()
+            await self._held()
         return await super().increment(counter, value, ttl)
+
+    async def increment_pipeline(self, increments: Sequence[CounterIncrement]) -> Sequence[float] | None:
+        if any(increment.amount < 0 for increment in increments):
+            await self._held()
+        return await super().increment_pipeline(increments)
+
+    async def _held(self) -> None:
+        self._refunding.set()
+        await self._gate.wait()
 
 
 class _RateLimitedProviderHost(_QueueHost):

@@ -43,6 +43,7 @@ mod tests {
     #[fixture]
     fn attempt() -> Attempt {
         Attempt {
+            io_reservation: None,
             op: Op::new("acompletion"),
             request: Arc::default(),
             deployment: deployment(json!({"model": "openai/gpt-4o"})),

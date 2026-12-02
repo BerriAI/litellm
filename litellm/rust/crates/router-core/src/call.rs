@@ -17,15 +17,15 @@ use crate::{
     fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
     health::{GroupShape, should_retry_status, team_model_has_alternatives},
     host::{
-        Attempt, AttemptFailure, Blocked, PickError, RetryCause, RouterEvent, RouterHost,
-        RouterRequest, Served, UncountedRetries,
+        Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
+        UncountedRetries,
     },
     host_index::id_text,
     lookup::Lookup,
     mock::MockFailure,
     model_info::provider_model_id,
     outcome::{OutcomeCallbacks, OutcomeWrite},
-    pre_call_checks::Settled,
+    pre_call_checks::{Admitted, Settled},
     precall::{PreCallFacts, named_model},
     prerouting::{PreRoute, PreRouted},
     registry::{Deployment, ResolveKind, ResolveScope},
@@ -1442,6 +1442,7 @@ impl<H: RouterHost> Call<'_, H> {
                 Ok(None)
             );
         let attempt = Attempt {
+            io_reservation: None,
             op: op.clone(),
             request: request.clone(),
             deployment: deployment.clone(),
@@ -1470,34 +1471,48 @@ impl<H: RouterHost> Call<'_, H> {
         // (`increment_deployment_usage_for_response`), its success or failure when the host reports
         // the stream's end.
         let checks = &self.core.config.pre_call_checks;
-        let ran = match self.host.prepare(&attempt).await {
-            Err(failure) => Err(self.record_attempt_failure(failure, Some(&deployment.id))),
-            Ok(()) => match checks
-                .admit(self.host.cache(), &deployment, self.core.clock.now())
-                .await
-            {
-                Err(refusal) => {
-                    self.host.release(&attempt).await;
-                    Err(refusal)
-                }
-                Ok(admitted) => match self.host.attempt(&attempt).await {
-                    Ok(output) => Ok(output),
-                    Err(failure) => {
-                        if let AttemptFailure::Failed { facts, .. } = &failure
-                            && facts.unsent
-                        {
-                            checks
-                                .settle(
-                                    self.host.cache(),
-                                    Settled::Unsent(&admitted),
-                                    self.core.clock.now(),
-                                )
-                                .await;
-                        }
-                        Err(self.record_attempt_failure(failure, Some(&deployment.id)))
+        let (attempt, admitted, ran) = match self.host.prepare(&attempt).await {
+            Err(failure) => {
+                let failed = self.record_attempt_failure(failure, Some(&deployment.id));
+                (attempt, None, Err(failed))
+            }
+            Ok(()) => {
+                let io_facts = match checks.reserves_io_tokens(&attempt.op, &deployment) {
+                    true => self
+                        .host
+                        .io_token_facts(&attempt)
+                        .await
+                        .unwrap_or_else(|error| {
+                            warn!(deployment_id = %deployment.id, %error, "no io token facts; nothing reserved");
+                            None
+                        }),
+                    false => None,
+                };
+                let admitted = checks
+                    .admit(
+                        self.host.cache(),
+                        &deployment,
+                        io_facts.as_ref(),
+                        self.core.clock.now(),
+                    )
+                    .await;
+                match admitted {
+                    Err(refusal) => {
+                        self.host.release(&attempt).await;
+                        (attempt, None, Err(refusal))
                     }
-                },
-            },
+                    Ok(admitted) => {
+                        let attempt = Attempt {
+                            io_reservation: admitted.io_reservation().cloned(),
+                            ..attempt
+                        };
+                        let ran = self.host.attempt(&attempt).await.map_err(|failure| {
+                            self.record_attempt_failure(failure, Some(&deployment.id))
+                        });
+                        (attempt, Some(admitted), ran)
+                    }
+                }
+            }
         };
         match ran {
             Ok(output) => {
@@ -1507,6 +1522,7 @@ impl<H: RouterHost> Call<'_, H> {
                             self.host.cache(),
                             Settled::LoggedUsage {
                                 deployment: &deployment,
+                                admitted: admitted.as_ref(),
                                 used,
                             },
                             self.core.clock.now(),
@@ -1591,6 +1607,14 @@ impl<H: RouterHost> Call<'_, H> {
                 })
             }
             Err(mut error) => {
+                let unlogged = admitted
+                    .as_ref()
+                    .and_then(|admitted| settled_unlogged(admitted, &error));
+                if let Some(settled) = unlogged {
+                    checks
+                        .settle(self.host.cache(), settled, self.core.clock.now())
+                        .await;
+                }
                 let failed_deployment = match &mut error {
                     Error::Attempt { failure, raised_by } => {
                         match raised_by {
@@ -1614,6 +1638,7 @@ impl<H: RouterHost> Call<'_, H> {
                                     request,
                                     &candidates,
                                     &deployment,
+                                    admitted.as_ref(),
                                     failure,
                                 )
                                 .await;
@@ -1739,6 +1764,7 @@ impl<H: RouterHost> Call<'_, H> {
             crate::registry::Deployment::unrouted_stand_in(&target.group).map_err(Error::from)?,
         );
         let attempt = Attempt {
+            io_reservation: None,
             op: op.clone(),
             request: request.clone(),
             deployment,
@@ -1856,6 +1882,7 @@ impl<H: RouterHost> Call<'_, H> {
         request: &RouterRequest,
         candidates: &Candidates,
         deployment: &crate::registry::Deployment,
+        admitted: Option<&Admitted>,
         failure: &AttemptError,
     ) {
         self.host.observe(&RouterEvent::AttemptFailed {
@@ -1871,6 +1898,7 @@ impl<H: RouterHost> Call<'_, H> {
                     self.host.cache(),
                     Settled::LoggedUsage {
                         deployment,
+                        admitted,
                         used: billed.used,
                     },
                     self.core.clock.now(),
@@ -2073,4 +2101,17 @@ impl Level<'_> {
 /// The name a pre-routing hook rewrote the level's group to for this pick, if it did.
 fn routed_name(target: &Target, candidates: &Candidates) -> Option<String> {
     (candidates.name != target.group).then(|| candidates.name.clone())
+}
+
+/// What a failed attempt settles of what admitting it took, when no log reports tokens for it:
+/// one that never reached the provider hands back everything, and one the provider billed nothing
+/// for hands back the tokens it reserved. A failure the provider billed settles nothing here. Its
+/// log settles it on the tokens billed (`record_failure`), and it keeps its reservation when no
+/// failure is logged for it.
+fn settled_unlogged<'a>(admitted: &'a Admitted, error: &Error) -> Option<Settled<'a>> {
+    match error {
+        Error::Attempt { failure, .. } if failure.unsent => Some(Settled::Unsent(admitted)),
+        Error::Attempt { failure, .. } if failure.billed().is_some() => None,
+        _ => Some(Settled::Unbilled(admitted)),
+    }
 }

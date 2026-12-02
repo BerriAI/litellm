@@ -24,7 +24,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import token_counter
@@ -33,7 +33,6 @@ from litellm._logging import verbose_router_logger
 from litellm._uuid import uuid
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
-from litellm.litellm_core_utils.core_helpers import coerce_token_limit
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
     IO_TOKEN_RESERVATION_ID_KEY,
@@ -45,7 +44,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 )
 from litellm.litellm_core_utils.token_counter import deployment_openai_model, offload_token_count
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
-from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
+from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.types.router import RouterErrors
 from litellm.utils import get_utc_datetime
 
@@ -195,12 +194,12 @@ def _served_model(deployment: object) -> str:
     return served if isinstance(served, str) else ""
 
 
-def _tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
+def tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
     served: Final = _served_model(deployment)
     return deployment_openai_model(deployment) or served, served
 
 
-def _estimate_input_tokens(request_kwargs: Mapping[str, Any] | None, model: str = "") -> int:
+def estimate_input_tokens(request_kwargs: Mapping[str, Any] | None, model: str = "") -> int:
     if not request_kwargs:
         return 0
     messages: Final = request_kwargs.get("messages")
@@ -216,7 +215,7 @@ def _estimate_input_tokens(request_kwargs: Mapping[str, Any] | None, model: str 
     return 0
 
 
-def _model_max_output_tokens(model_name: str) -> int | None:
+def model_max_output_tokens(model_name: str) -> int | None:
     # litellm.get_model_info raises a bare Exception for an unrecognized model;
     # this lookup is a fallback default and must never fail the request.
     with contextlib.suppress(Exception):
@@ -232,7 +231,7 @@ _RESPONSES_OUTPUT_CAP_KEYS: Final = ("max_output_tokens",)
 _OUTPUT_CAP_KEYS: Final = _CHAT_OUTPUT_CAP_KEYS + _RESPONSES_OUTPUT_CAP_KEYS
 
 
-def _explicit_max_tokens(
+def explicit_max_tokens(
     request_kwargs: Mapping[str, object] | None, cap_keys: tuple[str, ...] = _OUTPUT_CAP_KEYS
 ) -> int | None:
     if not request_kwargs:
@@ -246,54 +245,6 @@ def _explicit_max_tokens(
             return max(0, int(explicit))
         case _:
             return None
-
-
-def _sent_deployment_cap_keys(request_kwargs: Mapping[str, object] | None) -> tuple[str, ...]:
-    is_responses_request: Final = (
-        request_kwargs is not None and "input" in request_kwargs and "messages" not in request_kwargs
-    )
-    return _RESPONSES_OUTPUT_CAP_KEYS if is_responses_request else _CHAT_OUTPUT_CAP_KEYS
-
-
-def _deployment_output_cap(request_kwargs: Mapping[str, object] | None, deployment: Mapping[str, object]) -> int | None:
-    params: Final = deployment.get("litellm_params")
-    return (
-        _explicit_max_tokens(params, _sent_deployment_cap_keys(request_kwargs))
-        if is_str_keyed_mapping(params)
-        else None
-    )
-
-
-def _default_otpm_reservation(deployment: Mapping[str, object], model_name: str, otpm_limit: int) -> int:
-    model_info: Final[object] = deployment.get("model_info")
-    configured_model_max: Final = (
-        coerce_token_limit(_MODEL_INFO_ADAPTER.validate_python(model_info).get("max_output_tokens"))
-        if isinstance(model_info, Mapping)
-        else None
-    )
-    model_max: Final = (
-        max(0, configured_model_max)
-        if configured_model_max is not None
-        else _model_max_output_tokens(model_name)
-        if model_name
-        else None
-    )
-    share_of_limit: Final = max(1, int(otpm_limit * NO_MAX_TOKENS_TPM_RESERVATION_FRACTION))
-    return min(4096 if model_max is None else model_max, share_of_limit)
-
-
-def _otpm_reservation(
-    request_kwargs: Mapping[str, object] | None,
-    deployment: Mapping[str, object],
-    model_name: str,
-    otpm_limit: int,
-) -> int:
-    from_request: Final = _explicit_max_tokens(request_kwargs)
-    if from_request is not None:
-        return from_request
-    default: Final = _default_otpm_reservation(deployment, model_name, otpm_limit)
-    from_deployment: Final = _deployment_output_cap(request_kwargs, deployment)
-    return default if from_deployment is None else min(from_deployment, default)
 
 
 def _usage_field(container: object, name: str) -> object:
@@ -549,207 +500,15 @@ def _rate_limit_error(limit_label: str, limit: int, current: float) -> litellm.R
 
 
 @with_service_target(ROUTER_USAGE_TARGET)
-def _sync_increment_with_rollback(
-    usage: RouterUsage,
-    counter: UsageCounter,
-    value: int,
-    limit: int | None,
-    *,
-    limit_label: str,
-) -> None:
-    if value <= 0 or limit is None:
-        return
-    if value > min(limit, MAX_INCREMENT):
-        raise _rate_limit_error(limit_label, limit, value)
-    current: Final = usage.increment_sync(counter, value, RoutingArgsTTL)
-    if current is not None and current > limit:
-        usage.increment_sync(counter, -value, RoutingArgsTTL)
-        raise _rate_limit_error(limit_label, limit, current)
-
-
-@with_service_target(ROUTER_USAGE_TARGET)
-async def _increment_with_rollback(
-    usage: RouterUsage,
-    counter: UsageCounter,
-    value: int,
-    limit: int | None,
-    *,
-    limit_label: str,
-) -> None:
-    if value <= 0 or limit is None:
-        return
-    if value > min(limit, MAX_INCREMENT):
-        raise _rate_limit_error(limit_label, limit, value)
-    current: Final = await usage.increment(counter, value, RoutingArgsTTL)
-    if current is not None and current > limit:
-        await usage.increment(counter, -value, RoutingArgsTTL)
-        raise _rate_limit_error(limit_label, limit, current)
-
-
-@with_service_target(ROUTER_USAGE_TARGET)
-def io_token_pre_call_check(
-    usage: RouterUsage,
-    deployment: dict[str, object],
-) -> dict[str, object] | None:
-    itpm_limit, otpm_limit = get_deployment_io_token_limits(deployment)
-    if itpm_limit is None and otpm_limit is None:
-        return deployment
-
+async def async_admit_socket_opening(usage: RouterUsage, deployment: dict[str, object]) -> None:
+    """An attempt that opens a Responses websocket admits its first turn and holds a zero
+    reservation its turns settle against. Router-core reserves every other attempt's io tokens."""
     request: Final = _io_token_rate_limit_request.get()
-    request_kwargs: Final = None if request is None else request.kwargs
-    _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = _estimate_input_tokens(request_kwargs, model=_model)
-    otpm_to_reserve: Final = (
-        _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
-    )
-
-    dt: Final = get_utc_datetime()
-    current_minute: Final = dt.strftime("%H-%M")
-    counters: Final = _get_counters(deployment, current_minute)
-    if counters is None:
-        return deployment
-    itpm_counter, otpm_counter = counters
-
-    itpm_reserved = 0
-    otpm_reserved = 0
-
-    if itpm_limit is not None:
-        itpm_reserved = _reservation_value(estimated_input, itpm_limit)
-        _sync_increment_with_rollback(
-            usage,
-            itpm_counter,
-            itpm_reserved,
-            itpm_limit,
-            limit_label="ITPM",
-        )
-
-    if otpm_limit is not None:
-        otpm_reserved = otpm_to_reserve
-        try:
-            _sync_increment_with_rollback(
-                usage,
-                otpm_counter,
-                otpm_reserved,
-                otpm_limit,
-                limit_label="OTPM",
-            )
-        except Exception:
-            if itpm_reserved > 0:
-                usage.increment_sync(itpm_counter, -itpm_reserved, RoutingArgsTTL)
-            raise
-
+    if request is None or not request.opens_responses_socket or not deployment_has_io_token_limits(deployment):
+        return
     _stash_reservation_in_metadata(
         request,
-        _reservation(
-            itpm_reserved,
-            otpm_reserved,
-            itpm_counter if itpm_limit is not None else None,
-            otpm_counter if otpm_limit is not None else None,
-        ),
-    )
-    return deployment
-
-
-@with_service_target(ROUTER_USAGE_TARGET)
-async def async_io_token_pre_call_check(
-    usage: RouterUsage,
-    deployment: dict[str, object],
-) -> dict[str, object] | None:
-    itpm_limit, otpm_limit = get_deployment_io_token_limits(deployment)
-    if itpm_limit is None and otpm_limit is None:
-        return deployment
-
-    request: Final = _io_token_rate_limit_request.get()
-    request_kwargs: Final = None if request is None else request.kwargs
-    if request is not None and request.opens_responses_socket:
-        _stash_reservation_in_metadata(
-            request,
-            await async_admit_io_token_turn(usage, deployment, get_utc_datetime(), request_kwargs),
-        )
-        return deployment
-    _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(request_kwargs, model=_model)
-    otpm_to_reserve: Final = (
-        _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
-    )
-
-    dt: Final = get_utc_datetime()
-    current_minute: Final = dt.strftime("%H-%M")
-    counters: Final = _get_counters(deployment, current_minute)
-    if counters is None:
-        return deployment
-    itpm_counter, otpm_counter = counters
-
-    # The reservation runs in a task of its own: a request cancelled mid-reservation never knows how much
-    # it took, so the task finishes and then hands back whatever it reserved.
-    reserving: Final = asyncio.get_running_loop().create_task(
-        _async_reserve(
-            usage,
-            itpm_counter,
-            otpm_counter,
-            _reservation_value(estimated_input, itpm_limit) if itpm_limit is not None else 0,
-            otpm_to_reserve,
-            itpm_limit,
-            otpm_limit,
-        )
-    )
-    try:
-        reservation: Final = await asyncio.shield(reserving)
-    except asyncio.CancelledError:
-        _ = release_in_background(_refund_once_reserved(usage, reserving))
-        raise
-    _stash_reservation_in_metadata(request, reservation)
-    return deployment
-
-
-async def _refund_once_reserved(usage: RouterUsage, reserving: asyncio.Task[Mapping[str, object]]) -> None:
-    try:
-        reservation: Final = await reserving
-    except Exception:  # noqa: BLE001  # a refused or failed reservation holds nothing
-        return
-    await _async_increment_all(usage, _refunds(_extract_reservation(reservation)))
-
-
-async def _async_reserve(
-    usage: RouterUsage,
-    itpm_counter: UsageCounter,
-    otpm_counter: UsageCounter,
-    itpm_reserved: int,
-    otpm_reserved: int,
-    itpm_limit: int | None,
-    otpm_limit: int | None,
-) -> Mapping[str, object]:
-    if itpm_limit is not None:
-        await _increment_with_rollback(
-            usage,
-            itpm_counter,
-            itpm_reserved,
-            itpm_limit,
-            limit_label="ITPM",
-        )
-
-    if otpm_limit is not None:
-        try:
-            await _increment_with_rollback(
-                usage,
-                otpm_counter,
-                otpm_reserved,
-                otpm_limit,
-                limit_label="OTPM",
-            )
-        except Exception:
-            # Any failure reserving OTPM (a 429 or a transient cache error) must
-            # release the ITPM reservation already made, or it stays inflated
-            # until the TTL expires.
-            if itpm_reserved > 0:
-                await usage.increment(itpm_counter, -itpm_reserved, RoutingArgsTTL)
-            raise
-
-    return _reservation(
-        itpm_reserved,
-        otpm_reserved if otpm_limit is not None else 0,
-        itpm_counter if itpm_limit is not None else None,
-        otpm_counter if otpm_limit is not None else None,
+        await async_admit_io_token_turn(usage, deployment, get_utc_datetime(), request.kwargs),
     )
 
 
@@ -766,13 +525,13 @@ async def _turn_itpm_tokens(
     limit: int,
     turn_params: Mapping[str, object] | None,
 ) -> int:
-    tokenizer_model, _ = _tokenizer_and_served_models(deployment)
+    tokenizer_model, _ = tokenizer_and_served_models(deployment)
     turn_input: Final = (
         MappingProxyType({"input": turn_params.get("input")})
         if turn_params and turn_params.get("generate") is not False
         else None
     )
-    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(turn_input, model=tokenizer_model)
+    estimated_input: Final = await offload_token_count(estimate_input_tokens)(turn_input, model=tokenizer_model)
     return _reservation_value(estimated_input, limit)
 
 
@@ -983,6 +742,7 @@ def _refunds(reservation: _Reservation) -> tuple[tuple[UsageCounter, int], ...]:
     return tuple((counter, -reserved) for counter, reserved in held if counter is not None and reserved > 0)
 
 
+@with_service_target(ROUTER_USAGE_TARGET)
 async def _async_increment_all(usage: RouterUsage, increments: tuple[tuple[UsageCounter, int], ...]) -> None:
     for counter, delta in increments:
         await usage.increment(counter, delta, RoutingArgsTTL)
@@ -1008,3 +768,76 @@ def build_io_token_rate_limit_headers(
         headers["x-ratelimit-remaining-output-tokens"] = max(0, otpm_limit - usage)
         headers["x-ratelimit-reset-output-tokens"] = reset
     return headers
+
+
+_LARGEST_COUNT: Final = 2**64 - 1
+
+
+def _clamped(tokens: int | None) -> int | None:
+    """A cap past what router-core counts in is still past every limit: router-core refuses it."""
+    return None if tokens is None else min(tokens, _LARGEST_COUNT)
+
+
+def _io_token_facts(
+    deployment: Mapping[str, object], request: Mapping[str, object], estimated_input: int
+) -> Mapping[str, object]:
+    _, served_model = tokenizer_and_served_models(deployment)
+    return MappingProxyType(
+        {
+            "input_tokens": min(estimated_input, _LARGEST_COUNT),
+            "requested_output": _clamped(explicit_max_tokens(request)),
+            "responses": "input" in request and "messages" not in request,
+            "catalog_max_output": model_max_output_tokens(served_model) if served_model else None,
+            "output_share": NO_MAX_TOKENS_TPM_RESERVATION_FRACTION,
+        }
+    )
+
+
+async def async_io_token_facts(deployment: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
+    """What router-core sizes an attempt's itpm/otpm reservation by (``IoTokenFacts``)."""
+    tokenizer_model, _ = tokenizer_and_served_models(deployment)
+    estimated: Final = await offload_token_count(estimate_input_tokens)(request, model=tokenizer_model)
+    return _io_token_facts(deployment, request, estimated)
+
+
+def io_token_facts(deployment: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
+    """``async_io_token_facts`` on a sync call."""
+    tokenizer_model, _ = tokenizer_and_served_models(deployment)
+    return _io_token_facts(deployment, request, estimate_input_tokens(request, model=tokenizer_model))
+
+
+class _RouterTaken(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    counter: Mapping[str, str]
+    tokens: int
+
+
+class _RouterReservation(BaseModel):
+    """Router-core's ``IoReservation``, as an attempt step carries it."""
+
+    model_config = ConfigDict(frozen=True)
+    input: _RouterTaken | None = None
+    output: _RouterTaken | None = None
+
+
+def release_router_reservation(usage: RouterUsage, reservation: object) -> asyncio.Task[None] | None:
+    """Hand back what router-core reserved for an attempt the host saw cancelled: router-core never
+    sees that attempt end."""
+    if reservation is None:
+        return None
+    parsed: Final = _RouterReservation.model_validate(reservation)
+    refunds: Final = tuple(
+        (
+            UsageCounter(
+                "global_router",
+                taken.counter["deployment_id"],
+                taken.counter["model"],
+                taken.counter["window"],
+                "itpm" if taken.counter["kind"] == "itpm" else "otpm",
+            ),
+            -taken.tokens,
+        )
+        for taken in (parsed.input, parsed.output)
+        if taken is not None and taken.tokens
+    )
+    return release_in_background(_async_increment_all(usage, refunds)) if refunds else None

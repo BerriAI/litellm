@@ -6,7 +6,7 @@
 use litellm_core_utils::core_helpers::usage_from_parts;
 use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
-use litellm_router_core::{Modalities, TokenUsage, TokensUsed};
+use litellm_router_core::{CacheReads, Modalities, TokenUsage, TokensUsed};
 
 /// The tokens an event's `usage` counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -72,6 +72,10 @@ impl Counts {
             total: prompt_tokens + output,
             split: Some(TokenUsage {
                 prompt_tokens,
+                cache_read: CacheReads {
+                    text: self.cache_read_input_tokens.unwrap_or(0),
+                    ..CacheReads::default()
+                },
                 output: Modalities {
                     text: output,
                     ..Modalities::default()
