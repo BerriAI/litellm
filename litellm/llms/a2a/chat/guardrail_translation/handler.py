@@ -76,6 +76,14 @@ class _TextPart:
     text: str
     parts_path: tuple[str, ...]
     index: int
+    stream_key: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamedTextPart:
+    result: Mapping[str, object]
+    part: _TextPart
+    rewritable: bool
 
 
 def _part_text(part: object) -> str:
@@ -86,32 +94,59 @@ def _part_text(part: object) -> str:
     return text if isinstance(text, str) else ""
 
 
-def _text_parts(container: object, parts_path: tuple[str, ...]) -> tuple[_TextPart, ...]:
+def _text_parts(container: object, parts_path: tuple[str, ...], stream_key: tuple[str, ...]) -> tuple[_TextPart, ...]:
     fields: Final = as_str_mapping(container)
     parts: Final = as_object_list(fields.get("parts")) if fields is not None else None
     texts: Final = tuple(_part_text(part) for part in parts or ())
-    return tuple(_TextPart(text=text, parts_path=parts_path, index=index) for index, text in enumerate(texts) if text)
+    return tuple(
+        _TextPart(text=text, parts_path=parts_path, index=index, stream_key=stream_key)
+        for index, text in enumerate(texts)
+        if text
+    )
+
+
+def _artifact_key(artifact: object, fallback: str) -> tuple[str, ...]:
+    fields: Final = as_str_mapping(artifact)
+    artifact_id: Final = None if fields is None else fields.get("artifactId", fields.get("artifact_id"))
+    return ("artifact", artifact_id if isinstance(artifact_id, str) else fallback)
 
 
 def _result_text_parts(result: Mapping[str, object]) -> tuple[_TextPart, ...]:
     prefix, body = unwrap_a2a_v1_envelope(result)
     status: Final = as_str_mapping(body.get("status"))
+    artifact: Final = body.get("artifact")
     artifacts: Final = as_object_list(body.get("artifacts")) or ()
     return (
-        *_text_parts(body, (*prefix, "parts")),
-        *_text_parts(body.get("message"), (*prefix, "message", "parts")),
-        *_text_parts(body.get("artifact"), (*prefix, "artifact", "parts")),
-        *_text_parts(None if status is None else status.get("message"), (*prefix, "status", "message", "parts")),
+        *_text_parts(body, (*prefix, "parts"), ("message",)),
+        *_text_parts(body.get("message"), (*prefix, "message", "parts"), ("message",)),
+        *_text_parts(artifact, (*prefix, "artifact", "parts"), _artifact_key(artifact, "")),
+        *_text_parts(
+            None if status is None else status.get("message"), (*prefix, "status", "message", "parts"), ("status",)
+        ),
         *chain.from_iterable(
-            _text_parts(artifact, (*prefix, "artifacts", str(index), "parts"))
+            _text_parts(artifact, (*prefix, "artifacts", str(index), "parts"), _artifact_key(artifact, str(index)))
             for index, artifact in enumerate(artifacts)
         ),
     )
 
 
-def _texts_by_container(text_parts: tuple[_TextPart, ...]) -> tuple[tuple[str, ...], ...]:
+def _containers(text_parts: tuple[_TextPart, ...]) -> tuple[tuple[_TextPart, ...], ...]:
     paths: Final = tuple(dict.fromkeys(text_part.parts_path for text_part in text_parts))
-    return tuple(tuple(text_part.text for text_part in text_parts if text_part.parts_path == path) for path in paths)
+    return tuple(tuple(text_part for text_part in text_parts if text_part.parts_path == path) for path in paths)
+
+
+def _joined_text(text_parts: Sequence[_TextPart]) -> str:
+    return "".join(text_part.text for text_part in text_parts)
+
+
+def _set_part_text(result: Mapping[str, object], text_part: _TextPart, text: str) -> None:
+    parts: Final = reduce(_path_step, text_part.parts_path, result)
+    _item_assignment_target(subscript(parts, text_part.index))["text"] = text
+
+
+def _collapse_into_first_part(targets: Sequence[tuple[Mapping[str, object], _TextPart]], text: str) -> None:
+    for position, (result, text_part) in enumerate(targets):
+        _set_part_text(result, text_part, text if position == 0 else "")
 
 
 def _streamed_result(item: object) -> Mapping[str, object] | None:
@@ -119,14 +154,26 @@ def _streamed_result(item: object) -> Mapping[str, object] | None:
     return None if event is None else as_str_mapping(event.get("result"))
 
 
-def _streamed_event_text(item: object) -> str:
+def _streamed_text_parts(item: object) -> tuple[_StreamedTextPart, ...]:
     result: Final = _streamed_result(item)
-    containers: Final = () if result is None else _texts_by_container(_result_text_parts(result))
-    return " ".join("".join(texts) for texts in containers)
+    if result is None:
+        return ()
+    return tuple(
+        _StreamedTextPart(result=result, part=part, rewritable=isinstance(item, dict))
+        for part in _result_text_parts(result)
+    )
 
 
-def _streamed_text(responses_so_far: Sequence[object]) -> str:
-    return "".join(_streamed_event_text(item) for item in responses_so_far)
+def _streamed_groups(responses_so_far: Sequence[object]) -> tuple[tuple[_StreamedTextPart, ...], ...]:
+    streamed: Final = tuple(chain.from_iterable(_streamed_text_parts(item) for item in responses_so_far))
+    keys: Final = tuple(dict.fromkeys(streamed_part.part.stream_key for streamed_part in streamed))
+    return tuple(
+        tuple(streamed_part for streamed_part in streamed if streamed_part.part.stream_key == key) for key in keys
+    )
+
+
+def _streamed_group_text(group: Sequence[_StreamedTextPart]) -> str:
+    return _joined_text(tuple(streamed_part.part for streamed_part in group))
 
 
 class A2AGuardrailHandler(BaseTranslation):
@@ -164,48 +211,30 @@ class A2AGuardrailHandler(BaseTranslation):
         # A2A request format: { "params": { "message": { "parts": [...] } } }
         params: Final = data.get("params", {})
         message: Final = params.get("message", {})
-        parts: Final = message.get("parts", [])
+        text_parts: Final = _text_parts(message, ("params", "message", "parts"), ("message",))
 
-        if not parts:
-            verbose_proxy_logger.debug("A2A: No parts in message, skipping guardrail")
+        if not text_parts:
+            verbose_proxy_logger.debug("A2A: No text parts in message, skipping guardrail")
             return data
 
-        texts_to_check: Final[list[str]] = []
-        text_part_indices: Final[list[int]] = []  # Track which parts contain text
+        message_text: Final = _joined_text(text_parts)
+        inputs: Final = GenericGuardrailAPIInputs(texts=[message_text])
+        inputs["structured_messages"] = [message]
 
-        # Step 1: Extract text from all text parts
-        for part_idx, part in enumerate(parts):
-            if is_a2a_text_part(part):
-                text = part.get("text", "")
-                if text:
-                    texts_to_check.append(text)
-                    text_part_indices.append(part_idx)
+        model: Final = data.get("model")
+        if model:
+            inputs["model"] = model
 
-        # Step 2: Apply guardrail to all texts in batch
-        if texts_to_check:
-            inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
+        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+            inputs=inputs,
+            request_data=data,
+            input_type="request",
+            logging_obj=litellm_logging_obj,
+        )
 
-            # Pass the structured A2A message to guardrails
-            inputs["structured_messages"] = [message]
-
-            # Include agent model info if available
-            model: Final = data.get("model")
-            if model:
-                inputs["model"] = model
-
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=data,
-                input_type="request",
-                logging_obj=litellm_logging_obj,
-            )
-
-            guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-
-            # Step 3: Apply guardrailed text back to original parts
-            if guardrailed_texts and len(guardrailed_texts) == len(text_part_indices):
-                for task_idx, part_idx in enumerate(text_part_indices):
-                    parts[part_idx]["text"] = guardrailed_texts[task_idx]
+        guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
+        if len(guardrailed_texts) == 1 and guardrailed_texts[0] != message_text:
+            _collapse_into_first_part(tuple((data, text_part) for text_part in text_parts), guardrailed_texts[0])
 
         verbose_proxy_logger.debug("A2A: Processed input message: %s", message)
 
@@ -269,27 +298,21 @@ class A2AGuardrailHandler(BaseTranslation):
             if user_metadata:
                 request_data["litellm_metadata"] = user_metadata
 
-        split_texts: Final = tuple("".join(texts) for texts in _texts_by_container(text_parts) if len(texts) > 1)
-        inputs: Final = GenericGuardrailAPIInputs(texts=[*(text_part.text for text_part in text_parts), *split_texts])
+        containers: Final = _containers(text_parts)
+        container_texts: Final = tuple(_joined_text(container) for container in containers)
 
         guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-            inputs=inputs,
+            inputs=GenericGuardrailAPIInputs(texts=list(container_texts)),
             request_data=request_data,
             input_type="response",
             logging_obj=litellm_logging_obj,
         )
 
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-
-        # Step 3: Apply guardrailed text back to original response
-        if guardrailed_texts and len(guardrailed_texts) == len(text_parts) + len(split_texts):
-            for text_part, guardrailed_text in zip(text_parts, guardrailed_texts):
-                self._apply_text_to_path(
-                    result=result,
-                    path=text_part.parts_path,
-                    part_idx=text_part.index,
-                    text=guardrailed_text,
-                )
+        if len(guardrailed_texts) == len(containers):
+            for container, container_text, guardrailed_text in zip(containers, container_texts, guardrailed_texts):
+                if guardrailed_text != container_text:
+                    _collapse_into_first_part(tuple((result, text_part) for text_part in container), guardrailed_text)
 
         verbose_proxy_logger.debug("A2A: Processed output response")
 
@@ -304,9 +327,10 @@ class A2AGuardrailHandler(BaseTranslation):
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
         request_data: dict[str, object] | None = None,
     ) -> list[object]:
-        combined_text: Final = _streamed_text(responses_so_far)
-        if not combined_text:
+        groups: Final = _streamed_groups(responses_so_far)
+        if not groups:
             return responses_so_far
+        group_texts: Final = tuple(_streamed_group_text(group) for group in groups)
 
         if request_data is None:
             request_data = {"responses_so_far": responses_so_far}
@@ -319,24 +343,22 @@ class A2AGuardrailHandler(BaseTranslation):
             if user_metadata:
                 request_data["litellm_metadata"] = user_metadata
 
-        await guardrail_to_apply.apply_guardrail(
-            inputs=GenericGuardrailAPIInputs(texts=[combined_text]),
+        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(texts=list(group_texts)),
             request_data=request_data,
             input_type="response",
             logging_obj=litellm_logging_obj,
         )
+        guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
+        if len(guardrailed_texts) == len(groups):
+            for group, group_text, guardrailed_text in zip(groups, group_texts, guardrailed_texts):
+                if guardrailed_text != group_text and all(streamed_part.rewritable for streamed_part in group):
+                    _collapse_into_first_part(
+                        tuple((streamed_part.result, streamed_part.part) for streamed_part in group), guardrailed_text
+                    )
         return responses_so_far
 
     def get_streaming_scan_key(self, responses_so_far: Sequence[object]) -> StreamingScanKey | None:
-        return StreamingScanKey(texts=(_streamed_text(responses_so_far),))
-
-    def _apply_text_to_path(
-        self,
-        result: Mapping[str, object],
-        path: tuple[str, ...],
-        part_idx: int,
-        text: str,
-    ) -> None:
-        """Apply guardrailed text back to the specified path in the result."""
-        parts: Final = reduce(_path_step, path, result)
-        _item_assignment_target(subscript(parts, part_idx))["text"] = text
+        return StreamingScanKey(
+            texts=tuple(_streamed_group_text(group) for group in _streamed_groups(responses_so_far))
+        )

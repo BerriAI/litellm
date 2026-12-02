@@ -468,6 +468,32 @@ async def test_a2a_stream_events_reach_the_client_while_the_agent_is_still_strea
     ]
 
 
+class _PhoneMaskingGuardrail(CustomGuardrail):
+    streaming_buffer_until_moderated = True
+
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        return {"texts": [text.replace("555-0100", "[PHONE]") for text in inputs.get("texts", [])]}
+
+
+@pytest.mark.asyncio
+async def test_a2a_stream_held_for_a_masking_guardrail_reaches_the_client_masked(monkeypatch):
+    events = [_a2a_v1_stream_event(text) for text in ("Call", " me at", " 555-", "0100", " today")]
+
+    served = await _served_a2a_stream(
+        monkeypatch,
+        events,
+        guardrail=_PhoneMaskingGuardrail(guardrail_name="mask-phone", event_hook="post_call", default_on=True),
+    )
+
+    assert [chunk["result"]["artifactUpdate"]["artifact"]["parts"][0]["text"] for chunk in served] == [
+        "Call me at [PHONE] today",
+        "",
+        "",
+        "",
+        "",
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "event",

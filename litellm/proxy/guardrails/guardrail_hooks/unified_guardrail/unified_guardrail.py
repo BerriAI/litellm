@@ -1238,7 +1238,9 @@ class UnifiedLLMGuardrails(CustomLogger):
         buffer_until_moderated: object = _streaming_setting(
             "streaming_buffer_until_moderated", buffer_until_moderated_default
         )
-        release_on_scan: Final = _streaming_setting("streaming_buffer_release_on_scan", moderate_each_chunk_default)
+        release_on_scan: Final = _streaming_setting(
+            "streaming_buffer_release_on_scan", moderate_each_chunk_default and buffer_until_moderated_default
+        )
         # On a stream released before its end-of-stream verdict, hold everything from the first tool call
         # the client would run, so a blocked tool call never reaches the client. Text before it stays live.
         # A stream buffered until moderated already waits for a scan.
