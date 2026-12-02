@@ -217,6 +217,9 @@ impl Kind {
 pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
     match error {
         AppError::Auth(e) => auth_status_and_code(e),
+        AppError::Control(ControlError::CacheControlForbidden { .. }) => {
+            (StatusCode::FORBIDDEN, "cache_control_forbidden")
+        }
         AppError::Control(_) => (StatusCode::BAD_REQUEST, "invalid_control"),
         AppError::InvalidRequest { .. } => (StatusCode::BAD_REQUEST, "invalid_request"),
         AppError::Admission(failure) => (admission_status(failure), failure.code()),
@@ -411,6 +414,7 @@ fn control_name(error: &ControlError) -> &str {
         | ControlError::Widening { name }
         | ControlError::NotPermitted { name, .. }
         | ControlError::Rejected { name }
+        | ControlError::CacheControlForbidden { name }
         | ControlError::TooLarge { name, .. }
         | ControlError::Invalid { name } => name,
     }

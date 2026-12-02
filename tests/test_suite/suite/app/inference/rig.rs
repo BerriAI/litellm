@@ -158,6 +158,8 @@ impl CredentialResolver for Keys {
         let key = request_key.map_or_else(|| SecretValue::new(PROVIDER_KEY), Clone::clone);
         let credentials = if [
             STUB,
+            ANTHROPIC_STUB,
+            OPENAI_STUB,
             STUB_MESSAGES,
             STUB_EMBED,
             STUB_RESPONSES,
@@ -622,6 +624,10 @@ pub(crate) struct Rig {
     pub(in crate::app) event_controls: Arc<EventControlSlot>,
     pub(in crate::app) content: Arc<ContentSlot>,
     pub(crate) stub: Arc<StubChat>,
+    /// Chat stubs registered under the provider ids `anthropic` and `openai`, for the cases whose
+    /// request depends on who serves it.
+    pub(in crate::app) stub_anthropic: Arc<StubChat>,
+    pub(in crate::app) stub_openai: Arc<StubChat>,
     pub(in crate::app) stub_messages: Arc<StubMessages>,
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
     pub(in crate::app) stub_count: Arc<StubCount>,
@@ -996,6 +1002,8 @@ impl Rig {
         });
         let clock = Arc::new(SystemClock);
         let stub = Arc::new(StubChat::default());
+        let stub_anthropic = Arc::new(StubChat::named(ANTHROPIC_STUB));
+        let stub_openai = Arc::new(StubChat::named(OPENAI_STUB));
         let stub_messages = Arc::new(StubMessages::default());
         let stub_embed = Arc::new(StubEmbeddings::default());
         let stub_count = Arc::new(StubCount::default());
@@ -1010,6 +1018,8 @@ impl Rig {
                     .into_iter()
                     .chain([
                         stub.ports(),
+                        stub_anthropic.ports(),
+                        stub_openai.ports(),
                         stub_messages.ports(),
                         stub_embed.ports(),
                         stub_count.ports(),
@@ -1263,6 +1273,8 @@ impl Rig {
             stub_responses,
             stub_realtime,
             stub,
+            stub_anthropic,
+            stub_openai,
             stub_messages,
             stub_embed,
             stub_count,
@@ -1635,11 +1647,17 @@ pub(in crate::app) fn binding(edit: Edit) -> PluginBinding {
 /// The provider id of [`StubChat`].
 pub(crate) const STUB: &str = "stubchat";
 
+/// The provider ids a request-shaping gate keys on, answered by a chat stub.
+pub(in crate::app) const ANTHROPIC_STUB: &str = "anthropic";
+pub(in crate::app) const OPENAI_STUB: &str = "openai";
+
 /// A typed `ChatProvider` injected through the port (plan E-T21-1, the narrow exception to D2):
 /// it returns `Outcome::Complete` with a usage the test chooses, only so that the repository's
 /// settlement arithmetic, headers, cache write and plugin flow run. It imitates no provider's
 /// bytes; real-byte replays belong to Task 33.
 pub(crate) struct StubChat {
+    /// The provider id the stub answers to (`STUB` unless it stands in for a named provider).
+    pub(in crate::app) id: &'static str,
     pub(crate) calls: AtomicUsize,
     pub(in crate::app) usage: litellm_domain::usage::Usage,
     /// The usage the next complete calls report instead of `usage`.
@@ -1738,6 +1756,7 @@ pub(in crate::app) fn default_script(usage: &litellm_domain::usage::Usage) -> Ve
 impl Default for StubChat {
     fn default() -> StubChat {
         StubChat {
+            id: STUB,
             calls: AtomicUsize::new(0),
             usage: litellm_domain::usage::Usage {
                 input_uncached: 10,
@@ -1764,6 +1783,16 @@ impl Default for StubChat {
 }
 
 impl StubChat {
+    /// A stub registered under the provider id `id`.
+    fn named(id: &'static str) -> StubChat {
+        StubChat {
+            id,
+            ..StubChat::default()
+        }
+    }
+}
+
+impl StubChat {
     fn ports(self: &Arc<StubChat>) -> litellm_ports::provider::ProviderPorts {
         litellm_ports::provider::ProviderPorts {
             chat: Some(Arc::clone(self) as Arc<dyn litellm_ports::provider::ChatProvider>),
@@ -1781,7 +1810,7 @@ impl StubChat {
 
 impl litellm_ports::provider::Provider for StubChat {
     fn id(&self) -> litellm_ports::provider::ProviderId {
-        litellm_ports::provider::ProviderId(STUB.to_owned())
+        litellm_ports::provider::ProviderId(self.id.to_owned())
     }
 
     /// The stub declares 422 as a status it does not bill.

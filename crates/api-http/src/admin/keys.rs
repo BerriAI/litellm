@@ -87,6 +87,10 @@ struct CreateBody {
     allowed_cidrs: Option<Vec<IpNet>>,
     #[serde(default)]
     allowed_routes: Option<Vec<String>>,
+    /// The cache controls a request through the key may set: `no-cache`, `no-store`, `ttl`,
+    /// `s-maxage`. Absent: every cache control; an empty list: none.
+    #[serde(default)]
+    allowed_cache_controls: Option<Vec<String>>,
 }
 
 fn caller_user(caller: &AdminCaller) -> Result<UserId, AdminError> {
@@ -150,6 +154,7 @@ fn request_of(body: CreateBody, caller: &AdminCaller) -> Result<KeyRequest, Admi
         rotation_interval: body.rotation_interval_seconds.map(Duration::from_secs),
         allowed_cidrs: body.allowed_cidrs,
         allowed_routes: body.allowed_routes,
+        allowed_cache_controls: body.allowed_cache_controls,
     })
 }
 

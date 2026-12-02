@@ -4264,7 +4264,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 
 | 名称 | 旧行为 | 新归属 |
 |---|---|---|
-| anthropic_cache_control_hook | 按 `cache_control_injection_points` 注入 Anthropic cache_control（`integrations/anthropic_cache_control_hook.py`） | pre_call 插件（§8.6），作为 model group 配置项 |
+| anthropic_cache_control_hook | 按 `cache_control_injection_points` 注入 Anthropic cache_control（`integrations/anthropic_cache_control_hook.py`） | **[设计方决定，2026-12-02，按 Python 参考]** 不新增插件 crate（§8.6 pre_call 链无生产实现）：在逐次尝试的请求变换处（`CallPipeline::prepare`）经 `CallEndpoint::inject_cache_control` 落在 chat 与 messages 两个端点上；纯逻辑在 `domain/cache.rs`。配置：model group 的 `cache_policy` JSONB（无新表）新增 `cache_control_injection_points`（默认空）与 `auto_cache_control`（默认 false），仅 group 配置可设，客户端字段不能新增或放宽。语法：`{location:"message", role|index, control?:{type:"ephemeral", ttl?:"5m"|"1h"}}`，role 取 system/developer/user/assistant/tool/function，负 index 从尾部数，越界不命中，role 与 index 同时给出时 index 优先（同 Python）；`tool_config` 与未知字段在加载时拒绝（无 Bedrock converse 请求构造，不静默忽略）。预算：每请求至多 4 个断点，含客户端已有标记（消息、system、tools、顶层 `cache_control`），按配置顺序先到先得，已带标记的目标不覆盖、不占新槽；`/v1/messages` 上 system 角色的点先作用于 `system` 字段。作用对象：provider 为 `anthropic` 的部署写 `cache_control`（字符串内容改写为单个 text block，因 chat 适配器只读 part 级标记）；provider 为 `openai` 且 base URL 主机为 `api.openai.com`、模型为 gpt-5.6 及以上（非 o 系列、非 fine-tune）的部署写 OpenAI 方言 `prompt_cache_breakpoint:{mode:"explicit"}`（仅 chat 端点，assistant 消息不写，且客户端未设时补 `prompt_cache_options:{mode:"implicit"}`，OpenAI 方言不为 tools 预留槽位）。默认注入：仅当未配置点、`auto_cache_control` 为 true 且请求无任何客户端标记时，注入 system 与最后一条消息；已配置的点不因客户端标记而退让。**[DESIGN-GAP，未实现，原因已记录]** Claude Code 子代理识别（依赖 User-Agent、system 块，`prepare` 不可见）、server tool 调用标记识别（依赖 chat→Anthropic 重建 server_tool_use，计数偏保守即少注入）、逐 key 的 `enable_prompt_caching` 覆盖（Python 取自 key metadata，本设计 key 无此字段）、全局 `anthropic_prompt_caching_ttl`（以点上的 `control.ttl` 代替）、Bedrock/Vertex 上的 Claude（需各自转换层）、目录 `supports_prompt_cache_breakpoint` 标志（仅用模型名规则）。 |
 | compression_interception | 压缩请求（`integrations/compression_interception/handler.py`） | §8.23 压缩 pre_call 插件 |
 | code_interpreter_interception、websearch_interception | 拦截工具调用并在网关执行（sandbox / 搜索） | §8.23 sandbox 与 search tools；作为 post_call 工具循环插件 |
 | vector_store_pre_call_hook | 先 `vector_stores.search()` 再注入上下文 | §8.18 RAG 的 pre_call 插件 |
@@ -9306,7 +9306,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | 名称 | 来源 | 状态 |
 |---|---|---|
 | agentops | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| anthropic_cache_control_hook | Literal | 未开始 |
+| anthropic_cache_control_hook | Literal | 实现中（见 A.3.3 E 表该行的决定；管理 API `PUT cache_policy` 已接受新字段） |
 | argilla | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | arize | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | arize_phoenix | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
@@ -9338,7 +9338,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | langsmith | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | langtrace | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | levo | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
-| litellm_agent | Literal | 未开始 |
+| litellm_agent | Literal | 实现中（模型名解析阶段去掉一个前导 `litellm_agent/`，去前缀后的名字按普通请求名解析与授权；`app::auth::resolve_requested_model`，用例 `domain::models::agent_model_prefix_is_removed_once_and_only_at_the_start`、`app::config::router_profiles::agent_model_prefix_resolves_the_named_group_under_the_normal_rules`） |
 | literalai | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | logfire | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
 | mavvrik | Literal | 实现中（驱动已在 `infra-integrations-core/manifest.toml`） |
@@ -9502,7 +9502,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 | azure_content_safety | 输入与输出文本送 Azure Content Safety，任一类别超过阈值 400 | §8.20 驱动 `azure/text_moderations` | 旧 `azure_content_safety_params` 导入为该驱动实例 | 实现中（驱动 `azure/text_moderations` 已在 `infra-guardrails-core` 清单） |
 | responses_id_security | 用加密把 user/team 编进 Responses id，续接时校验归属，403 | §8.15 Responses 存储 | 新系统网关自存 Responses，归属由 `responses` 表的 team 与 owner 校验，不需要加密 id；旧系统签发的 id 一律 404（§11），不存在"未托管 id"放行开关 **P4 用例**：app::responses（visibility_matrix_is_uniform_404、continuation_requires_same_team_and_owner、get_delete_input_items_share_one_visibility_rule）。 | 实现中（见 **P4 用例**） |
 | sensitive_data_routing | guardrail 调用 `set_session_routing` 后，同 session 后续请求改写到固定模型；Redis 键按租户隔离，TTL 3600 | §8.20 `Route` 判决 + §8.3 亲和 | `Route` 判决在第 2 步冻结前生效并重新授权；会话钉选存 Redis `aff:{org}:{session}`，TTL 可配 | 实现中（驱动 `sensitive_data_routing` 已在 `infra-guardrails-core` 清单） |
-| cache_control_check | 请求 `cache` 字段中的每个控制项须在 key 的 `allowed_cache_controls` 中，否则 403 | §8.5 缓存 + §8.2 授权 | 同语义，403 `cache_control_forbidden` | 未开始 |
+| cache_control_check | 请求 `cache` 字段中的每个控制项须在 key 的 `allowed_cache_controls` 中，否则 403 | §8.5 缓存 + §8.2 授权 | 同语义，403 `cache_control_forbidden` | 实现中（**[设计方决定]** 清单名沿用旧拼写 `no-cache`、`no-store`、`ttl`、`s-maxage`，与 `litellm.cache.{no_cache,no_store,ttl,max_age}` 一一对应；`api_keys.allowed_cache_controls`，签发时给出、轮换继承、创建后不改；NULL = 不限，空数组 = 一个缓存控制项都不许（**[协调方裁定 2026-12-02]** fail closed，与旧系统"空列表视同未配置"不同；清单只能收窄请求控制项，不放宽任何缓存行为）；顶层 `caching: false` 在 `parse_body` 处折算为 `no_cache` 加 `no_store`（`domain::controls::apply_caching_flag`），`caching: true` 拒绝（设计 A.3.13.2 表第 9845 行明确判定拒绝：是否缓存由管理员按 group 决定；Python default_off 模式的请求级 opt-in 是 `cache={"use-cache": true}`（`caching/caching.py` `should_use_cache`），不是 `caching`，设计既无 group 缓存 mode 也无 `use-cache` 字段，记 DESIGN-GAP，不臆造）；`Cache-Control: s-maxage` 头折算为 `cache.max_age`，同受清单约束；校验在 `domain::controls::check_controls`，与其余请求控制项同在第 1 步，不另设钩子；用例 `domain::controls::each_cache_control_needs_its_own_entry_in_the_key_list`、`app::keys::cache_control_list_is_stored_with_the_key_and_kept_by_its_successor`） |
 | prompt_cache_prediction | 成功响应后记录 Anthropic prompt cache 前缀观测（指纹、cached_tokens、过期时间），供 `/cost/predict-cache` | §8.3 亲和（`prompt_prefix`）+ §8.23 成本优化 | 观测记录写 Redis（与亲和映射同 slot），由结算后的异步步骤写入，不在请求路径 | 未开始 |
 | autorouter_baseline_cache | 为 auto-router 节省估算记录"基线 deployment 的缓存成本观测" | §8.24 智能路由 | 作为 auto_router 的节省估算组件，数据来自 UsageEvent（requested 与 served group） | 未开始 |
 | search_free_tier | 按 provider/组/周期在 Redis 计 grounding/web search 单元，免费额度内费用置零 | §8.8 成本（`server_tool_calls` 计费单元的免费额度规则） | 免费额度计数改为 PG 表 `free_quota_counters`（§6.4、§8.23.9，在结算事务中原子扣减），**差异**：旧无 Redis 时全价计费，新系统始终准确 | 实现中（免费额度计数 `free_quota_counters` 在结算事务中扣减，`infra-postgres/src/billing/settle.rs`） |
