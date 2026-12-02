@@ -816,6 +816,10 @@ async def update_organization(
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")
 
+    reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
+    if reassigned_budget_id is not None:
+        await _require_assignable_budget(prisma_client, user_api_key_dict, reassigned_budget_id)
+
     updated_organization_row_json: Final = data.model_dump(exclude_none=True)
     # Merge metadata from existing organization with updated metadata
     if updated_organization_row_json.get("metadata") is not None:
@@ -846,10 +850,6 @@ async def update_organization(
         for k, v in _STR_OBJECT_DICT_ADAPTER.validate_python(data.model_dump()).items()
         if k in _BUDGET_SETTABLE_FIELDS and k in data.model_fields_set
     }
-
-    reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
-    if reassigned_budget_id is not None:
-        await _require_assignable_budget(prisma_client, user_api_key_dict, reassigned_budget_id)
 
     target_budget_id: Final = reassigned_budget_id or existing_organization_row.budget_id
     if budget_fields and target_budget_id:
