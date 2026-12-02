@@ -31,6 +31,7 @@ hyper-util = { workspace = true, features = ["client-legacy"] }
 http-body-util.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+tokio-tungstenite.workspace = true
 humantime.workspace = true
 litellm-util.workspace = true
 litellm-infra-license.workspace = true
