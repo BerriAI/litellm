@@ -34,8 +34,12 @@ use serde_json::{Map, Value};
 /// The `kind` of a step dict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 pub(crate) enum StepKind {
+    #[strum(serialize = "prepare_attempt")]
+    PrepareAttempt,
     #[strum(serialize = "attempt")]
     Attempt,
+    #[strum(serialize = "release_attempt")]
+    ReleaseAttempt,
     #[strum(serialize = "sleep")]
     Sleep,
     #[strum(serialize = "allow_fallback")]
@@ -233,7 +237,9 @@ pub(crate) struct DictTargets(#[redact(with = "[REDACTED]")] pub(crate) Vec<Map<
 /// What a call is blocked on, for Python to run.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HostCall {
+    /// One attempt: readied ([`AttemptPhase::Prepare`]), then sent once the core admits it.
     Attempt {
+        phase: AttemptPhase,
         deployment_id: String,
         /// The picked deployment as configured: `model_name`, `litellm_params`, `model_info`
         /// (with its `id`). The host builds the request from it; it never looks the deployment up
@@ -262,6 +268,8 @@ pub(crate) enum HostCall {
         refused_ids: Vec<String>,
         provider_refused_window: bool,
     },
+    /// Give back what the prepared attempt holds: the core refused to send it.
+    ReleaseAttempt,
     Sleep {
         seconds: f64,
     },
@@ -319,7 +327,15 @@ pub(crate) enum HostCall {
 impl HostCall {
     pub(crate) fn kind(&self) -> StepKind {
         match self {
-            Self::Attempt { .. } => StepKind::Attempt,
+            Self::Attempt {
+                phase: AttemptPhase::Prepare,
+                ..
+            } => StepKind::PrepareAttempt,
+            Self::Attempt {
+                phase: AttemptPhase::Send,
+                ..
+            } => StepKind::Attempt,
+            Self::ReleaseAttempt => StepKind::ReleaseAttempt,
             Self::Sleep { .. } => StepKind::Sleep,
             Self::AllowFallback { .. } => StepKind::AllowFallback,
             Self::RefuseFallbacks { .. } => StepKind::RefuseFallbacks,
@@ -333,9 +349,18 @@ impl HostCall {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, strum::VariantArray)]
+pub(crate) enum AttemptPhase {
+    Prepare,
+    Send,
+}
+
 /// Python's response to a [`HostCall`].
 #[derive(Debug)]
 pub(crate) enum HostCallResponse {
+    /// The attempt is ready to send, or its failure while it was readied.
+    Prepared(Result<(), AttemptError>),
+    Released,
     /// The attempt's total tokens, or its failure.
     Attempt(Result<u64, AttemptError>),
     /// A successful attempt whose response the provider blocked, or a stream whose outcome the
@@ -379,7 +404,9 @@ pub(crate) enum HostCallResponse {
 impl HostCallResponse {
     fn kind(&self) -> StepKind {
         match self {
+            Self::Prepared(_) => StepKind::PrepareAttempt,
             Self::Attempt(_) | Self::Served { .. } => StepKind::Attempt,
+            Self::Released => StepKind::ReleaseAttempt,
             // Answers whichever step raised it (`check`).
             Self::Raised(_) => StepKind::Select,
             Self::Slept => StepKind::Sleep,
@@ -858,46 +885,66 @@ impl Randomness for PythonRandomness {
 /// The [`Host`] every `RouterCoreHandle` router runs on.
 pub(crate) struct PythonRouterHost;
 
+fn attempt_call(attempt: &Attempt, phase: AttemptPhase) -> HostCall {
+    HostCall::Attempt {
+        phase,
+        deployment_id: attempt.deployment.id.clone(),
+        deployment: deployment_record(&attempt.deployment),
+        model: attempt.name.clone(),
+        model_group: attempt.model_group.clone(),
+        routed: attempt.routed.clone(),
+        target_order: attempt.target_order,
+        candidate_ids: attempt.candidate_ids.clone(),
+        retry: attempt.retry,
+        fallback_depth: attempt.fallback_depth,
+        fallback_level: attempt.fallback_level,
+        timeout: attempt.timeout.map(|timeout| timeout.as_secs_f64()),
+        params: attempt
+            .params
+            .as_ref()
+            .map(|params| Box::new(Value::Object(Map::clone(params)))),
+        scope: attempt.scope,
+        max_retries: attempt.max_retries,
+        model_group_size: attempt.model_group_size,
+        shape: AttemptShape::of(attempt),
+        refused_ids: attempt.refused_ids.clone(),
+        provider_refused_window: attempt.provider_refused_window,
+    }
+}
+
 impl RouterHost for PythonRouterHost {
     /// Python keeps the response and the exception of every attempt it ran.
     type Response = ();
     type Failure = ();
     type Cache = PythonRouterCache;
 
+    async fn prepare(&self, attempt: &Attempt) -> Result<(), AttemptFailure<()>> {
+        let HostCallResponse::Prepared(prepared) =
+            call_host(attempt_call(attempt, AttemptPhase::Prepare)).await
+        else {
+            unreachable!("{CHECKED}");
+        };
+        prepared.map_err(|facts| AttemptFailure::Failed { facts, raised: () })
+    }
+
+    async fn release(&self, _attempt: &Attempt) {
+        let HostCallResponse::Released = call_host(HostCall::ReleaseAttempt).await else {
+            unreachable!("{CHECKED}");
+        };
+    }
+
     async fn attempt(&self, attempt: &Attempt) -> Result<Served<()>, AttemptFailure<()>> {
-        let call = HostCall::Attempt {
-            deployment_id: attempt.deployment.id.clone(),
-            deployment: deployment_record(&attempt.deployment),
-            model: attempt.name.clone(),
-            model_group: attempt.model_group.clone(),
-            routed: attempt.routed.clone(),
-            target_order: attempt.target_order,
-            candidate_ids: attempt.candidate_ids.clone(),
-            retry: attempt.retry,
-            fallback_depth: attempt.fallback_depth,
-            fallback_level: attempt.fallback_level,
-            timeout: attempt.timeout.map(|timeout| timeout.as_secs_f64()),
-            params: attempt
-                .params
-                .as_ref()
-                .map(|params| Box::new(Value::Object(Map::clone(params)))),
-            scope: attempt.scope,
-            max_retries: attempt.max_retries,
-            model_group_size: attempt.model_group_size,
-            shape: AttemptShape::of(attempt),
-            refused_ids: attempt.refused_ids.clone(),
-            provider_refused_window: attempt.provider_refused_window,
-        };
-        let (result, blocked, deferred, tracks_usage) = match call_host(call).await {
-            HostCallResponse::Attempt(result) => (result, None, false, None),
-            HostCallResponse::Served {
-                total_tokens,
-                blocked,
-                deferred,
-                tracks_usage,
-            } => (Ok(total_tokens), blocked, deferred, tracks_usage),
-            _ => unreachable!("{CHECKED}"),
-        };
+        let (result, blocked, deferred, tracks_usage) =
+            match call_host(attempt_call(attempt, AttemptPhase::Send)).await {
+                HostCallResponse::Attempt(result) => (result, None, false, None),
+                HostCallResponse::Served {
+                    total_tokens,
+                    blocked,
+                    deferred,
+                    tracks_usage,
+                } => (Ok(total_tokens), blocked, deferred, tracks_usage),
+                _ => unreachable!("{CHECKED}"),
+            };
         result
             .map(|total_tokens| Served {
                 blocked,
@@ -1401,15 +1448,20 @@ mod tests {
             HostCallResponse::Cache(outcome.now_or_never().unwrap().unwrap())
         }
 
-        /// Resume with `response`, answering every cache step on the way, up to the next other
-        /// step.
+        /// Resume with `response`, answering every cache step and readying every attempt on the
+        /// way, up to the next other step.
         fn resume(&mut self, driver: &mut Driver, response: Option<HostCallResponse>) -> Step {
             let mut step = driver.resume(response).unwrap();
-            while let Step::HostCall(call @ HostCall::Cache { .. }) = &step {
-                let response = self.respond(call);
+            loop {
+                let response = match &step {
+                    Step::HostCall(call @ HostCall::Cache { .. }) => self.respond(call),
+                    Step::HostCall(call) if call.kind() == StepKind::PrepareAttempt => {
+                        HostCallResponse::Prepared(Ok(()))
+                    }
+                    _ => return step,
+                };
                 step = driver.resume(Some(response)).unwrap();
             }
-            step
         }
     }
 

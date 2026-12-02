@@ -35,7 +35,7 @@ use serde_json::Value;
 use litellm_redis_store::router_usage::{Counter, Kind, Scope};
 
 use self::host::{
-    CacheOp, CacheOutcome, DriveError, Driver, Finish, HostCall, HostCallResponse,
+    AttemptPhase, CacheOp, CacheOutcome, DriveError, Driver, Finish, HostCall, HostCallResponse,
     PythonRandomness, PythonRouterCache, PythonRouterHost, Stage, Step, StepKind,
 };
 use crate::errors::RustBridgeDeclined;
@@ -1211,7 +1211,25 @@ fn host_call_response(
             outcome.ok_or_else(missing)?.extract()?,
         )),
         HostCall::PreRoute { .. } => pre_route_outcome(outcome).map(HostCallResponse::PreRoute),
-        HostCall::Attempt { .. } => {
+        HostCall::Attempt {
+            phase: AttemptPhase::Prepare,
+            ..
+        } => match outcome {
+            Some(failure) if !failure.is_none() => {
+                match attempt_outcome(failure.cast::<PyDict>()?)? {
+                    Err(error) => Ok(HostCallResponse::Prepared(Err(error))),
+                    Ok(_) => Err(PyValueError::new_err(
+                        "a `prepare_attempt` outcome is None or a failure",
+                    )),
+                }
+            }
+            _ => Ok(HostCallResponse::Prepared(Ok(()))),
+        },
+        HostCall::ReleaseAttempt => Ok(HostCallResponse::Released),
+        HostCall::Attempt {
+            phase: AttemptPhase::Send,
+            ..
+        } => {
             let outcome = outcome.ok_or_else(missing)?;
             let outcome = outcome.cast::<PyDict>()?;
             let blocked = match outcome.get_item("blocked")? {
@@ -1781,6 +1799,7 @@ pub(crate) struct NameServing {
 fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> PyResult<()> {
     match call {
         HostCall::Attempt {
+            phase: _,
             deployment_id,
             deployment,
             model,
@@ -1819,6 +1838,7 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             dict.set_item("timeout", timeout)?;
             dict.set_item("params", params.map(|p| to_py(py, &p)).transpose()?)
         }
+        HostCall::ReleaseAttempt => Ok(()),
         HostCall::Sleep { seconds } => dict.set_item("seconds", seconds),
         HostCall::AllowFallback { target } => dict.set_item("target", target),
         HostCall::RefuseFallbacks { level, targets } => {
@@ -2084,10 +2104,14 @@ def answer_cache(step):
         return None
     raise AssertionError(op)
 
+prepared = []
+
 def drive(call, outcome):
     step = call.next(outcome)
-    while step["kind"] == "cache":
-        step = call.next(answer_cache(step))
+    while step["kind"] in ("cache", "prepare_attempt"):
+        if step["kind"] == "prepare_attempt":
+            prepared.append(step["deployment_id"])
+        step = call.next(answer_cache(step) if step["kind"] == "cache" else None)
     return step
 
 handle = rust.RouterCoreHandle(config, {"num_retries": 1})
@@ -2104,6 +2128,7 @@ steps.append(drive(call, {"ok": False, "kind": "RateLimitError", "status": 429})
 steps.append(drive(call, None))
 steps.append(drive(call, {"ok": True, "total_tokens": 5}))
 kinds = [step["kind"] for step in steps]
+assert prepared == [step["deployment_id"] for step in steps if step["kind"] == "attempt"], prepared
 
 cooled = rust.RouterCoreHandle(pair, {"num_retries": 0})
 call = cooled.start("acompletion", {"model": "primary"})
