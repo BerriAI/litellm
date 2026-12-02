@@ -3157,11 +3157,14 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 # last-added middleware outermost): it inspects the decoded request body, and
 # guard's own 403/429 rejections still leave with CORS and security headers.
 # It stays outside the auth dependencies, so screened-and-blocked requests
-# never reach key validation. See middleware/guard_middleware.py.
+# never reach key validation. PrometheusAuthMiddleware is added first so it
+# nests inside guard and its 401s on /metrics are screened and rate limited
+# too. See middleware/guard_middleware.py.
 from litellm.proxy.middleware.guard_middleware import (  # noqa: E402  # mid-file attach: the middleware stack freezes once the lifespan runs
     GuardMiddleware,
 )
 
+app.add_middleware(PrometheusAuthMiddleware)
 app.add_middleware(GuardMiddleware)
 
 
@@ -3193,7 +3196,6 @@ app.add_middleware(
     expose_headers=[*LITELLM_UI_ALLOW_HEADERS, *trace_response_expose_headers()],
 )
 
-app.add_middleware(PrometheusAuthMiddleware)
 # Added before InFlightRequestsMiddleware so it nests *inside* it: Starlette
 # makes the last-added middleware outermost. The billable count is recorded
 # after the inner app returns, so if this sat outside the in-flight tracker a

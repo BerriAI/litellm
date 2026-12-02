@@ -526,6 +526,22 @@ def test_probes_are_not_rate_limited_but_other_health_routes_are(monkeypatch):
     assert metrics_codes == [429, 429, 429]
 
 
+@pytest.mark.skipif(not _GUARD_AVAILABLE, reason="fastapi-guard not installed")
+def test_proxy_app_rate_limits_invalid_metrics_keys(monkeypatch):
+    """The metrics auth rejection must sit behind guard, so a client that keeps
+    sending a wrong key to /metrics is rate limited instead of getting 401 forever."""
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_GUARD_ENABLED", "true")
+    monkeypatch.setenv("LITELLM_GUARD_RATE_LIMIT", "2")
+    monkeypatch.setenv("LITELLM_GUARD_RATE_LIMIT_WINDOW", "60")
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master")
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    client: Final = _client(_unique_ip(), proxy_server.app)
+    codes: Final = [client.get("/metrics", headers={"Authorization": "Bearer sk-wrong"}).status_code for _ in range(4)]
+    assert codes == [401, 401, 429, 429]
+
+
 def _ws_scope_lines(peer, *forwarded_for_lines):
     headers: Final = [(b"x-forwarded-for", line.encode()) for line in forwarded_for_lines]
     return {"type": "websocket", "path": "/v1/realtime", "headers": headers, "client": (peer, 50000)}
