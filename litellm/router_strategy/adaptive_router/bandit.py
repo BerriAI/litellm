@@ -19,6 +19,7 @@ from litellm.router_strategy.adaptive_router.config import (
     COLD_START_MASS,
     DEFAULT_COST_WEIGHT,
     DEFAULT_QUALITY_WEIGHT,
+    MIN_BETA_SHAPE,
     SAMPLE_CAP,
     STRENGTH_BONUS,
 )
@@ -78,7 +79,9 @@ def apply_delta(cell: BanditCell, delta_alpha: float, delta_beta: float) -> Band
 def thompson_sample(cell: BanditCell, rng: random.Random | None = None) -> float:
     """Draw a sample from Beta(alpha, beta). Returns a quality estimate in [0, 1]."""
     r: Final = rng if rng is not None else random
-    return r.betavariate(cell.alpha, cell.beta)
+    return r.betavariate(
+        cell.alpha if cell.alpha > 0.0 else MIN_BETA_SHAPE, cell.beta if cell.beta > 0.0 else MIN_BETA_SHAPE
+    )
 
 
 def normalized_cost(model_cost: float, all_costs: list[float]) -> float:

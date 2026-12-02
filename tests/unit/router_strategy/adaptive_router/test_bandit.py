@@ -29,26 +29,20 @@ def test_initial_cell_tier_only():
 
 
 def test_initial_cell_with_matching_strength():
-    prefs = AdaptiveRouterPreferences(
-        quality_tier=2, strengths=[RequestType.CODE_GENERATION]
-    )
+    prefs = AdaptiveRouterPreferences(quality_tier=2, strengths=[RequestType.CODE_GENERATION])
     cell = initial_cell(prefs, RequestType.CODE_GENERATION)
     expected_mean = BASE_TIER_WEIGHT[2] + STRENGTH_BONUS
     assert abs(cell.mean - expected_mean) < 0.001
 
 
 def test_initial_cell_strength_does_not_apply_to_other_types():
-    prefs = AdaptiveRouterPreferences(
-        quality_tier=2, strengths=[RequestType.CODE_GENERATION]
-    )
+    prefs = AdaptiveRouterPreferences(quality_tier=2, strengths=[RequestType.CODE_GENERATION])
     cell = initial_cell(prefs, RequestType.WRITING)
     assert abs(cell.mean - BASE_TIER_WEIGHT[2]) < 0.001
 
 
 def test_initial_cell_caps_mean_at_0_95():
-    prefs = AdaptiveRouterPreferences(
-        quality_tier=3, strengths=[RequestType.CODE_GENERATION]
-    )
+    prefs = AdaptiveRouterPreferences(quality_tier=3, strengths=[RequestType.CODE_GENERATION])
     cell = initial_cell(prefs, RequestType.CODE_GENERATION)
     assert cell.mean <= 0.95
 
@@ -73,6 +67,35 @@ def test_thompson_sample_in_range():
     for _ in range(100):
         s = thompson_sample(cell, rng=rng)
         assert 0.0 <= s <= 1.0
+
+
+@pytest.mark.parametrize(
+    ("alpha", "beta"),
+    [
+        (0.0, 1.0),
+        (1.0, 0.0),
+        (0.0, 0.0),
+        (-5.0, 1.0),
+        (1.0, -5.0),
+    ],
+)
+def test_thompson_sample_floors_non_positive_shapes(alpha: float, beta: float):
+    cell = BanditCell(alpha=alpha, beta=beta)
+    rng = random.Random(42)
+    for _ in range(20):
+        s = thompson_sample(cell, rng=rng)
+        assert 0.0 <= s <= 1.0
+
+
+def test_pick_best_ranks_poisoned_cell_last_without_raising():
+    cells = {
+        "poisoned": BanditCell(alpha=0.0, beta=1.0),
+        "healthy": BanditCell(alpha=5.0, beta=5.0),
+    }
+    costs = {"poisoned": 0.001, "healthy": 0.001}
+    rng = random.Random(42)
+    for _ in range(50):
+        assert pick_best(cells, costs, rng=rng) == "healthy"
 
 
 def test_normalized_cost_cheapest_wins():
@@ -100,7 +123,7 @@ def test_score_combines_quality_and_cost():
 
 
 def test_pick_best_empty_dict_raises():
-    with pytest.raises(ValueError, match='pick_best called with no models'):
+    with pytest.raises(ValueError, match="pick_best called with no models"):
         pick_best({}, {})
 
 
@@ -129,6 +152,4 @@ def test_thompson_converges_to_better_model():
 
     last_50 = picks[-50:]
     a_share = last_50.count("A") / 50
-    assert (
-        a_share >= 0.80
-    ), f"Expected A to dominate ({a_share=}); priors aren't biasing the sample correctly"
+    assert a_share >= 0.80, f"Expected A to dominate ({a_share=}); priors aren't biasing the sample correctly"
