@@ -5529,6 +5529,8 @@ pipeline 执行器：
 - 写权限：管理员任意行，行的用户本人，纯团队行（无 `user_id`）的 team_admin。可见但不可写返回 403，不可见返回 404，PUT 一个存在但不可见的 key 返回 409。服务账号 key 创建的行只有 team，只能由 team_admin 或 org_admin 修改。
 - 创建：`user_id` 与 `team_id` 缺省为调用者的 user 与 key 的 team。非管理员指定他人 `user_id` 或不属于自己的 `team_id` 返回 403。管理员可指定本组织内的 user（有成员关系或 `home_org_id` 为本组织）与 team，否则 400 `invalid_scope`。
 - 偏差：响应没有 `updated_by`（DDL 只由 Task 1 至 3 修改，表里没有该列）。`metadata` 省略时存 JSON null 并读回 null，PUT 带 `metadata: null` 清空，省略则保持。key 最长 1024 字符且不含控制字符，value 最大 1 MiB，metadata 最大 64 KiB（设计未给数值），超限 413 `memory_too_large`，非法 key 400。`page_size` 不在 1 到 500、`page` 小于 1 或偏移溢出返回 400（旧系统为 422）。错误体不回显 key、value 与 metadata，重复 key 为 409 `memory_key_taken`。
+- **管理视图回写（`/admin/v1/memories`，§8.23.26 `memories`）**：管理 API 的读写权限就是 `memories:read` / `memories:write`（平台管理员、组织管理员、平台只读角色只读），可见范围由 `visible_scope` 决定（平台全部行，组织管理员本组织行），不另设规则；team_admin 与 member 通过数据面 `/v1/memory` 访问自己的行，管理视图对其 fail closed（列表 403，单行 404）。提供列表（`org_id`、`user_id`、`team_id`、`key_prefix` 过滤，按 id 游标分页）、单行读取、`PUT`（`If-Match`，`value` 与 `metadata`，`metadata: null` 清空）与 `DELETE`；不提供创建（创建走数据面）。列表不含 value；单行只对有写权限的角色解密 value，只读角色只见元数据。
+- **skills 与 claude-code-plugins 管理视图回写**：`/admin/v1/skills` 提供列表、读取、删除与 `PUT .../visibility`（公共索引开关，只有平台管理员，与数据面一致），上传与下载留在数据面 `/v1/skills`；回复不含 skill 正文与归档内容。`/admin/v1/claude-code-plugins` 提供 CRUD、`enable`、`disable`（替换与启停带 `If-Match`），全局插件只有 platform_admin，私有插件属其组织的 org_admin；回复里插件自身版本字段名为 `plugin_version`，`version` 是行版本。`/public/skill_hub` 只列 enabled 的全局插件的 name、版本、说明与 source，默认关闭（沿用公共模型目录的 hub 开关），经共用的 `admit_public` 按 IP 限流。
 
 ---
 
