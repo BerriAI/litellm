@@ -42,6 +42,7 @@ from opentelemetry.util.types import Attributes, AttributeValue
 
 from litellm._logging import verbose_logger
 from litellm._version import version as litellm_version
+from litellm.integrations._types.open_inference import SpanAttributes as OpenInferenceSpanAttributes
 from litellm.integrations.otel.mappers.langfuse import (
     LANGFUSE_OBSERVATION_INPUT,
     LANGFUSE_OBSERVATION_OUTPUT,
@@ -560,12 +561,19 @@ def without_named_trace_marks(span: ReadableSpan) -> ReadableSpan:
     )
 
 
-_LANGFUSE_TYPED_BY: Final = frozenset((LANGFUSE_OBSERVATION_TYPE, GenAI.OPERATION_NAME))
+_LANGFUSE_TYPED_BY: Final = frozenset(
+    (LANGFUSE_OBSERVATION_TYPE, GenAI.OPERATION_NAME, OpenInferenceSpanAttributes.OPENINFERENCE_SPAN_KIND)
+)
+_LITELLM_WRITTEN_SCOPES: Final = frozenset((LITELLM_TRACER_NAME, "opentelemetry.instrumentation.fastapi"))
 
 
 def _typed_for_langfuse(span: ReadableSpan) -> ReadableSpan:
-    """``span`` typed as a plain span when nothing else types it, since Langfuse calls any span carrying a model (which
-    baggage puts on every span of a request) a generation."""
+    """``span`` typed as a plain span when LiteLLM wrote it and nothing else types it, since Langfuse calls any span
+    carrying a model (which baggage puts on every span of a request) a generation. Application and third-party spans
+    keep whatever type Langfuse gives them."""
+    scope: Final = span.instrumentation_scope
+    if scope is None or scope.name not in _LITELLM_WRITTEN_SCOPES:
+        return span
     attributes: Final = span.attributes or _NO_ATTRIBUTES
     if not attributes.keys().isdisjoint(_LANGFUSE_TYPED_BY):
         return span

@@ -26,6 +26,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: E402
 from opentelemetry.trace import SpanKind  # noqa: E402
 
+import litellm  # noqa: E402
 from litellm.integrations.otel.logger import OpenTelemetryV2  # noqa: E402
 from litellm.integrations.otel.mappers.langfuse import LANGFUSE_OBSERVATION_TYPE  # noqa: E402
 from litellm.integrations.otel.model.config import (  # noqa: E402
@@ -44,7 +45,9 @@ from litellm.integrations.otel.plumbing.context import (  # noqa: E402
     set_request_destinations,
 )
 from litellm.integrations.otel.plumbing.providers import (  # noqa: E402
+    LITELLM_TRACER_NAME,
     TenantFanOutSpanProcessor,
+    get_tracer,
     parse_headers,
     register_exporter_factory,
 )
@@ -126,7 +129,7 @@ def _instrumented(monkeypatch, route=None, **instrument_kwargs):
     is_otel_v2_enabled.cache_clear()
     logger, exported = _logger()
     provider: Final = logger._tracer_provider
-    tracer: Final = provider.get_tracer("test")
+    tracer: Final = get_tracer(provider)
     app: Final = fastapi.FastAPI()
 
     async def llm_route(request: fastapi.Request):
@@ -215,7 +218,7 @@ def _named_call_through_a_destination(
             operator_sinks=MappingProxyType({}),
         )
     )
-    tracer: Final = provider.get_tracer("test")
+    tracer: Final = get_tracer(provider)
     token: Final = set_request_destinations(
         (
             OtelDestination(
@@ -270,19 +273,41 @@ def test_langfuse_gets_every_span_of_a_request_but_its_model_call_typed_as_a_pla
 
 
 @pytest.mark.parametrize(
-    "attributes",
+    ("scope", "attributes"),
     [
-        pytest.param({GenAI.OPERATION_NAME: "execute_tool", GenAI.REQUEST_MODEL: "m"}, id="tool-call"),
-        pytest.param({GenAI.OPERATION_NAME: "chat", LANGFUSE_OBSERVATION_TYPE: "generation"}, id="model-call"),
-        pytest.param({LANGFUSE_OBSERVATION_TYPE: "guardrail", GenAI.REQUEST_MODEL: "m"}, id="typed-by-the-caller"),
+        pytest.param(
+            LITELLM_TRACER_NAME, {GenAI.OPERATION_NAME: "execute_tool", GenAI.REQUEST_MODEL: "m"}, id="tool-call"
+        ),
+        pytest.param(
+            LITELLM_TRACER_NAME, {GenAI.OPERATION_NAME: "chat", LANGFUSE_OBSERVATION_TYPE: "generation"}, id="model-call"
+        ),
+        pytest.param(
+            LITELLM_TRACER_NAME,
+            {LANGFUSE_OBSERVATION_TYPE: "guardrail", GenAI.REQUEST_MODEL: "m"},
+            id="typed-by-the-caller",
+        ),
+        pytest.param("my_app", {GenAI.REQUEST_MODEL: "m"}, id="written-by-the-application"),
     ],
 )
-def test_langfuse_gets_a_span_something_already_types_as_it_was(attributes):
+def test_langfuse_gets_a_span_something_else_types_or_litellm_did_not_write_as_it_was(scope, attributes):
     logger, exported = _logger()
 
-    logger._tracer_provider.get_tracer("test").start_span("typed", attributes=attributes).end()
+    logger._tracer_provider.get_tracer(scope).start_span("typed", attributes=attributes).end()
 
     assert [dict(span.attributes) for span in exported.langfuse.get_finished_spans()] == [attributes]
+
+
+def test_langfuse_gets_a_trace_agent_span_as_the_agent_it_is(monkeypatch):
+    logger, exported = _logger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+
+    with litellm.trace_agent("planner"):
+        pass
+
+    (agent,) = exported.langfuse.get_finished_spans()
+    (seen,) = exported.otel.get_finished_spans()
+    assert agent.attributes["openinference.span.kind"] == "AGENT"
+    assert dict(agent.attributes) == dict(seen.attributes)
 
 
 @pytest.mark.parametrize(("callback_name", "request_type"), [("langfuse_otel", "span"), ("arize", None)])
