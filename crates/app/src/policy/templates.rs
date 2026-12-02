@@ -38,15 +38,13 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+use crate::config::SnapshotHandle;
 use crate::guardrails::admin::trial_input;
 use crate::guardrails::binder::RefusingModels;
 use crate::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::PipelineServices;
-use crate::subcall::{
-    SubCallError, SubCallOpts, SubCallParent, SubCallRunner, SubCallShape,
-};
-use crate::config::SnapshotHandle;
+use crate::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner, SubCallShape};
 
 /// A tool a model is forced to call.
 #[derive(Debug, Clone, PartialEq)]

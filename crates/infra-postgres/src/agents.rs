@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use litellm_domain::ids::{AgentId, ApiKeyId, CredentialId, GrantId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{
+    AgentId, ApiKeyId, CredentialId, GrantId, OrgId, ProjectId, TeamId, UserId,
+};
 use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
 use litellm_domain::platform::agent::price::AgentPrice;
 use litellm_domain::platform::agent::record::{
@@ -14,8 +16,8 @@ use litellm_ports::blob::SealFailure;
 use litellm_ports::config::{ConfigScope, Grantee};
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::platform::{
-    AgentGrant, AgentGrantError, AgentGrantFacts, AgentGrants, AgentRepo, AgentRepoError, AgentScope, AgentSealer, Created, SearchModelError,
-    SearchModelSource,
+    AgentGrant, AgentGrantError, AgentGrantFacts, AgentGrants, AgentRepo, AgentRepoError,
+    AgentScope, AgentSealer, Created, SearchModelError, SearchModelSource,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde::{Deserialize, Serialize};

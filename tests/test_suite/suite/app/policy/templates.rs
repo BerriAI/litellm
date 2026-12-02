@@ -12,12 +12,12 @@ use litellm_app::policy::templates::{
     EnrichRequest, OutboundTemplateSource, PolicyTemplates, RefreshOutcome, RemoteMode,
     SourceError, SuggestRequest, TemplateError, TemplateSource, TestEntry,
 };
-use litellm_ports::platform::{
-    AgentOutbound, NetworkScope, OutboundCall, OutboundFailure, OutboundReply,
-};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, UserId};
 use litellm_domain::platform::policy::templates::{Template, TestAction, builtin};
+use litellm_ports::platform::{
+    AgentOutbound, NetworkScope, OutboundCall, OutboundFailure, OutboundReply,
+};
 use litellm_ports::tenancy::Actor;
 use serde_json::{Map, Value, json};
 use ulid::Ulid;
@@ -513,8 +513,8 @@ async fn remote_refresh_failure_falls_back_to_builtin_and_offline_never_fetches(
         PolicyTemplates::new(&model, Fixed(Vec::new())).with_remote(empty, RemoteMode::Refresh);
     assert_eq!(service.refresh().await, RefreshOutcome::Kept);
     let repeated = Remote::answering(Ok(vec![one_template("x"), one_template("x")]));
-    let service = PolicyTemplates::new(&model, Fixed(Vec::new()))
-        .with_remote(repeated, RemoteMode::Refresh);
+    let service =
+        PolicyTemplates::new(&model, Fixed(Vec::new())).with_remote(repeated, RemoteMode::Refresh);
     assert_eq!(service.refresh().await, RefreshOutcome::Kept);
     assert_eq!(service.list(&org_admin()).unwrap().len(), builtin().len());
 

@@ -2,6 +2,7 @@
 
 pub mod call;
 pub mod flows;
+pub mod guardrails;
 pub mod kill_switch;
 pub mod sealer;
 pub mod service;
@@ -13,6 +14,7 @@ pub use call::{
     AgentRequest, AgentResponse,
 };
 pub use flows::AgentFlows;
+pub use guardrails::{AgentGuardrails, GuardrailAnswer, SnapshotAgentGuardrails};
 pub use kill_switch::{
     AgentCredentials, CredentialOwner, CredentialsUnavailable, Fired, SnapshotAgentCredentials,
 };

@@ -26,6 +26,7 @@ use litellm_domain::cost::meter::{InputUnit, Meter};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{AgentId, ModelGroupId, RequestId};
 use litellm_domain::money::{Money, Quantity, UnitPrice};
+use litellm_domain::platform::agent::access::{NarrowHeaders, Restriction, agent_access};
 use litellm_domain::platform::agent::bridge::BridgeConfig;
 use litellm_domain::platform::agent::card::{rpc_endpoint, served};
 use litellm_domain::platform::agent::headers::{AgentCfg, CallerFacts, outbound};
@@ -48,7 +49,7 @@ use litellm_ports::a2a::{
 };
 use litellm_ports::billing::{AdmittedOp, EventMeta, OperationKey, SettleItem};
 use litellm_ports::passthrough::PassthroughCredentials;
-use litellm_ports::platform::{AgentRepo, AgentScope, NetworkScope};
+use litellm_ports::platform::{AgentGrants, AgentRepo, AgentScope, NetworkScope};
 use litellm_ports::provider::{ResolvedCredentials, UpstreamError};
 use litellm_protocol::a2a::{
     FAILED_STATES, Unrepresentable, chat_request, message_of_chat, result_text, state_of,
@@ -64,6 +65,7 @@ use tokio_util::task::TaskTracker;
 use ulid::Ulid;
 use url::Url;
 
+use super::guardrails::{AgentGuardrails, GuardrailAnswer};
 use super::session;
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, Ticket};
 use crate::auth::Principal;
@@ -135,6 +137,10 @@ pub struct AgentCallParts<R> {
     /// a kind with no bridge here answers 501.
     pub bridges: Vec<Arc<dyn AgentBridge>>,
     pub credentials: Arc<dyn PassthroughCredentials>,
+    /// The grants of keys and teams on agents; a call is served only to a caller both allow.
+    pub grants: Arc<dyn AgentGrants>,
+    /// Checks the message sent to an agent that names guardrails.
+    pub guardrails: Arc<dyn AgentGuardrails>,
     pub admission: Arc<dyn CallAdmission>,
     pub snapshot: SnapshotHandle,
     pub tasks: TaskTracker,
@@ -435,7 +441,11 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
 
     /// The enabled agent `key` (an id or a name) names that `principal` may reach. Every cause of
     /// a refusal is `NotFound`; a registry that cannot answer is a 503 and never an allow.
-    async fn reachable(&self, principal: &Principal, key: &str) -> Result<Agent, AppError> {
+    async fn reachable(
+        &self,
+        principal: &Principal,
+        key: &str,
+    ) -> Result<(Agent, Option<AgentId>), AppError> {
         let scope = AgentScope {
             org: principal.org,
             team: Some(principal.team),
@@ -458,7 +468,29 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         if !agent.spec.enabled || agent.identity_managed {
             return Err(AppError::NotFound);
         }
-        Ok(agent.clone())
+        let facts = self
+            .p
+            .grants
+            .facts(principal.key, principal.team)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "a2a_grants_unavailable", %error);
+                unavailable()
+            })?;
+        let restriction = |list: Option<Vec<AgentId>>| match list {
+            None => Restriction::Unrestricted,
+            Some(ids) => Restriction::Restricted(ids.into_iter().collect()),
+        };
+        let access = agent_access(
+            restriction(facts.key),
+            restriction(facts.team),
+            false,
+            &NarrowHeaders::default(),
+        );
+        if !access.allows(&agent.id) {
+            return Err(AppError::NotFound);
+        }
+        Ok((agent.clone(), facts.actor))
     }
 
     pub async fn card(
@@ -468,7 +500,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         gateway_url: &str,
         client_headers: &[(String, String)],
     ) -> Result<Value, AppError> {
-        let agent = self.reachable(principal, agent).await?;
+        let (agent, _) = self.reachable(principal, agent).await?;
         let version = served_version(&agent, client_headers);
         Ok(served(&agent.spec.card, gateway_url, version))
     }
@@ -479,7 +511,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         agent: &str,
         request: AgentRequest,
     ) -> Result<AgentResponse, AppError> {
-        let agent = self.reachable(principal, agent).await?;
+        let (agent, actor) = self.reachable(principal, agent).await?;
         let plain = |body| AgentResponse {
             ratelimit: None,
             body,
@@ -507,6 +539,9 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             rpc_request.method,
             Method::MessageSend | Method::MessageStream
         );
+        if sends && let Some(refusal) = self.guarded(principal, &agent, &rpc_request).await {
+            return Ok(plain(refusal));
+        }
         if sends && self.bridge_of(&agent).is_some() && message_text(&rpc_request.params).is_none()
         {
             return Ok(plain(rpc(
@@ -521,11 +556,48 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             .await?;
         if sends {
             return self
-                .billed(principal, &agent, &request, rpc_request, upstream)
+                .billed(principal, (&agent, actor), &request, rpc_request, upstream)
                 .await;
         }
         self.forwarded(principal, &agent, &request, rpc_request, upstream)
             .await
+    }
+
+    /// The refusal of the guardrails an agent names, when they refuse the message or cannot be
+    /// applied; none when the agent names none or they allow it.
+    async fn guarded(
+        &self,
+        principal: &Principal,
+        agent: &Agent,
+        rpc_request: &RpcRequest,
+    ) -> Option<AgentBody> {
+        if agent.spec.guardrails.is_empty() {
+            return None;
+        }
+        let id = rpc_request.id.clone();
+        match self
+            .p
+            .guardrails
+            .check_input(principal, &agent.spec.guardrails, &input_text(rpc_request))
+            .await
+        {
+            GuardrailAnswer::Allow => None,
+            GuardrailAnswer::Blocked(reason) => Some(rpc(
+                400,
+                &id,
+                ErrorCode::InvalidRequest,
+                &format!("the message was refused by a guardrail of this agent: {reason}"),
+            )),
+            GuardrailAnswer::Unavailable => {
+                tracing::error!(event = "a2a_agent_guardrails_unavailable", agent = %agent.id);
+                Some(rpc(
+                    503,
+                    &id,
+                    ErrorCode::Server,
+                    "the guardrails of this agent cannot be applied",
+                ))
+            }
+        }
     }
 
     fn bridge_of(&self, agent: &Agent) -> Option<&Arc<dyn AgentBridge>> {
@@ -588,15 +660,6 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             if let Some(refusal) = self.bridge_refusal(agent, bridge, id) {
                 return Some(refusal);
             }
-        }
-        if !agent.spec.guardrails.is_empty() {
-            tracing::error!(event = "a2a_agent_guardrails_not_applied", agent = %agent.id);
-            return Some(rpc(
-                503,
-                id,
-                ErrorCode::Server,
-                "the guardrails of this agent cannot be applied",
-            ));
         }
         if agent.spec.require_trace_id && header(&request.headers, TRACE_HEADER).is_none() {
             return Some(rpc(
@@ -983,6 +1046,8 @@ struct Ledger {
     op: AdmittedOp,
     version: PriceVersion,
     agent: AgentId,
+    /// The agent a key of an agent identity acts as, when the call is made by one.
+    actor: Option<AgentId>,
     price: AgentPrice,
     bound: Option<Money>,
     retries: u32,
@@ -1136,7 +1201,7 @@ impl Ledger {
             evidence,
             meta: EventMeta {
                 agent: Some(AgentAttribution {
-                    actor: None,
+                    actor: self.actor,
                     target: Some(self.agent),
                 }),
                 ..EventMeta::default()
@@ -1226,7 +1291,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
     async fn admit(
         &self,
         principal: &Principal,
-        agent: &Agent,
+        (agent, actor): (&Agent, Option<AgentId>),
         request: &AgentRequest,
         rpc_request: &RpcRequest,
     ) -> Result<(Ledger, RateLimitHeaders), AppError> {
@@ -1285,6 +1350,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 op,
                 version,
                 agent: agent.id,
+                actor,
                 price,
                 bound,
                 retries: self.p.cfg.settle_retries,
@@ -1298,12 +1364,14 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
     async fn billed(
         &self,
         principal: &Principal,
-        agent: &Agent,
+        (agent, actor): (&Agent, Option<AgentId>),
         request: &AgentRequest,
         rpc_request: RpcRequest,
         upstream: Upstream,
     ) -> Result<AgentResponse, AppError> {
-        let (ledger, headers) = self.admit(principal, agent, request, &rpc_request).await?;
+        let (ledger, headers) = self
+            .admit(principal, (agent, actor), request, &rpc_request)
+            .await?;
         let call = self.call_for(agent, &rpc_request);
         let body = if rpc_request.method == Method::MessageStream {
             self.streamed(ledger, &upstream, &call, request).await
