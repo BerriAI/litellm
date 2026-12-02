@@ -265,6 +265,16 @@ async fn rig(
     decision: RuntimeDecision,
     kinds: &[(&str, Value, Option<&str>)],
 ) -> (Rig, Vec<ChannelId>, Arc<StubGate>) {
+    let gate = StubGate::new(decision);
+    let (rig, ids) = rig_with_gate(case, gate.clone(), kinds).await;
+    (rig, ids, gate)
+}
+
+async fn rig_with_gate(
+    case: &str,
+    gate: Arc<dyn RuntimeGate>,
+    kinds: &[(&str, Value, Option<&str>)],
+) -> (Rig, Vec<ChannelId>) {
     let db = Db::open(case).await;
     let mut ids = Vec::new();
     let mut captures = HashMap::new();
@@ -273,7 +283,6 @@ async fn rig(
         captures.insert(id, Capture::answering(200));
         ids.push(id);
     }
-    let gate = StubGate::new(decision);
     let clock: Arc<dyn Clock> = Arc::new(Now);
     let sender = ChannelSender::new(
         db.repo.clone(),
@@ -292,7 +301,7 @@ async fn rig(
             wait_scale: 0.0,
         },
     )
-    .with_license(gate.clone(), db.repo.clone())
+    .with_license(gate, db.repo.clone())
     .with_email_events(db.repo.clone());
     (
         Rig {
@@ -301,7 +310,6 @@ async fn rig(
             captures,
         },
         ids,
-        gate,
     )
 }
 
@@ -525,6 +533,70 @@ async fn disabled_event_email_is_not_sent_and_budget_alerts_still_route() {
             [EMAIL_EVENT_DISABLED, DELIVERED]
         );
         rig.db.close().await;
+    })
+    .await;
+}
+
+struct OnlyFeature(FeatureId);
+
+impl RuntimeGate for OnlyFeature {
+    fn runtime(&self, feature: FeatureId, _scope_key: &str) -> RuntimeDecision {
+        if feature == self.0 {
+            RuntimeDecision::Allowed
+        } else {
+            RuntimeDecision::Skip
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn each_controlled_channel_is_delivered_only_under_its_own_license_feature() {
+    bounded(async {
+        let cases = [
+            ("pagerduty", FeatureId::AlertPagerduty, pd_config()),
+            ("sendgrid", FeatureId::AlertEmailSendgrid, mail_config()),
+            ("resend", FeatureId::AlertEmailResend, mail_config()),
+        ];
+        let all = [
+            FeatureId::AlertPagerduty,
+            FeatureId::AlertEmailSendgrid,
+            FeatureId::AlertEmailResend,
+        ];
+        for (kind, own, config) in cases {
+            for licensed in all {
+                let (rig, ids) = rig_with_gate(
+                    "alert_own_feature",
+                    Arc::new(OnlyFeature(licensed)),
+                    &[
+                        (kind, config.clone(), Some("low")),
+                        ("webhook", hook_config(), Some("low")),
+                    ],
+                )
+                .await;
+                let outcome = rig
+                    .sender
+                    .send(ids[0], &message(AlertType::OutageAlerts))
+                    .await
+                    .unwrap();
+                let (gated, core) = (
+                    rig.captures[&ids[0]].requests(),
+                    rig.captures[&ids[1]].requests(),
+                );
+                if licensed == own {
+                    assert_eq!(outcome, DELIVERED, "{kind} licensed");
+                    assert_eq!((gated.len(), core.len()), (1, 0), "{kind} licensed");
+                } else {
+                    assert_eq!(outcome, REROUTED_UNLICENSED, "{kind} under {licensed:?}");
+                    assert_eq!(
+                        (gated.len(), core.len()),
+                        (0, 1),
+                        "{kind} under {licensed:?}"
+                    );
+                }
+                rig.db.close().await;
+            }
+        }
     })
     .await;
 }
