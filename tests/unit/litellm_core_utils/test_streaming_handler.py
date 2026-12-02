@@ -1790,9 +1790,10 @@ def _error_frame_stream_wrapper(
         if prefix
         else ()
     )
+    error_event: Final = {"choices": None, "error": error} if null_choices else {"error": error}
     raw_response: Final = httpx.Response(
         200,
-        content="".join(f"data: {json.dumps(event)}\n\n" for event in (*content_events, {"choices": None, "error": error} if null_choices else {"error": error}))
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in (*content_events, error_event))
         + "data: [DONE]\n\n",
         headers={"content-type": "text/event-stream"},
         request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
