@@ -300,12 +300,16 @@ def search_tools(query: str, tools: Sequence[Tool], top_k: int = 5) -> tuple[Too
     return tuple(_tool_result(tool) for _, tool in _top_hits(tools, scores, minimum=1.0, limit=top_k))
 
 
+def _keyword_hits(query: str, tools: Sequence[Tool], minimum: float, size: int) -> tuple[MCPToolSearchHit, ...]:
+    scores: Final = tuple(_keyword_score(query, tool) for tool in tools)
+    return tuple(MCPToolSearchHit(tool) for _, tool in _top_hits(tools, scores, minimum=minimum, limit=size))
+
+
 async def _base_hits(
     query: str, tools: Sequence[Tool], settings: MCPToolSearchSettings, ranker: SemanticToolRanker | None, size: int
 ) -> tuple[MCPToolSearchHit, ...] | EmbeddingFailed:
     if ranker is None:
-        scores: Final = tuple(_keyword_score(query, tool) for tool in tools)
-        return tuple(MCPToolSearchHit(tool) for _, tool in _top_hits(tools, scores, minimum=1.0, limit=size))
+        return _keyword_hits(query, tools, minimum=1.0, size=size)
     semantic_scores: Final = await ranker.index.scores(
         query, tuple(_tool_text(tool) for tool in tools), ranker.embed, ranker.embedding_model
     )
@@ -318,15 +322,19 @@ async def _base_hits(
 
 
 async def _reranked(
-    query: str, hits: tuple[MCPToolSearchHit, ...], limit: int, reranker: Reranker | None
+    query: str,
+    candidates: tuple[MCPToolSearchHit, ...],
+    base: tuple[MCPToolSearchHit, ...],
+    limit: int,
+    reranker: Reranker | None,
 ) -> tuple[MCPToolSearchHit, ...]:
-    if reranker is None or len(hits) < 2:
-        return hits[:limit]
-    order: Final = await rerank_order(query, tuple(_tool_text(hit.tool) for hit in hits), reranker)
+    if reranker is None or len(candidates) < 2:
+        return base[:limit]
+    order: Final = await rerank_order(query, tuple(_tool_text(hit.tool) for hit in candidates), reranker)
     if isinstance(order, RerankFailed):
         verbose_proxy_logger.warning("mcp_tool_search kept the base order: %s", order.reason)
-        return hits[:limit]
-    return tuple(MCPToolSearchHit(hits[scored.index].tool, scored.score) for scored in order[:limit])
+        return base[:limit]
+    return tuple(MCPToolSearchHit(candidates[scored.index].tool, scored.score) for scored in order[:limit])
 
 
 async def rank_mcp_tools(
@@ -347,7 +355,12 @@ async def rank_mcp_tools(
     )
     if isinstance(shortlist, EmbeddingFailed):
         return shortlist
-    return (*core_hits, *await _reranked(query, shortlist, limit, reranker))
+    candidates: Final = (
+        _keyword_hits(query, rest, minimum=0.0, size=max(limit, RERANK_SHORTLIST_SIZE))
+        if ranker is None and reranker is not None
+        else shortlist
+    )
+    return (*core_hits, *await _reranked(query, candidates, shortlist, limit, reranker))
 
 
 async def search_mcp_tools(
@@ -389,6 +402,7 @@ def _reranker_for(
     llm_router: Router | None,
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    request_headers: Mapping[str, str] | None,
 ) -> Reranker | None:
     if settings.rerank_model is None or llm_router is None:
         return None
@@ -398,6 +412,7 @@ def _reranker_for(
         settings.rerank_model,
         user_api_key_dict,
         proxy_logging_obj,
+        request_headers or {},
     )
 
 
@@ -660,7 +675,7 @@ async def handle_mcp_tool_search(
         top_k,
         settings,
         ranker,
-        _reranker_for(settings, llm_router, user_api_key_dict, proxy_logging_obj),
+        _reranker_for(settings, llm_router, user_api_key_dict, proxy_logging_obj, raw_headers),
     )
     if isinstance(results, EmbeddingFailed):
         return _text_tool_result(results.reason, is_error=True)
@@ -725,7 +740,7 @@ async def handle_mcp_proxy_tool(
             5,
             settings,
             ranker,
-            _reranker_for(settings, llm_router, user_api_key_dict, proxy_logging_obj),
+            _reranker_for(settings, llm_router, user_api_key_dict, proxy_logging_obj, raw_headers),
         )
         if isinstance(results, EmbeddingFailed):
             return _text_tool_result(results.reason, is_error=True)

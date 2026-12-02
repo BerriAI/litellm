@@ -3684,6 +3684,44 @@ class TestMcpToolSearchSettingsEndpoints:
         assert litellm.mcp_tool_search == payload
         assert mock_proxy_config["config"]["litellm_settings"]["mcp_tool_search"] == payload
 
+    @pytest.mark.parametrize(
+        ("deployed_model", "rerank_model", "warned"),
+        (
+            ("rerank-2.5", "rerank-2.5", False),
+            ("*", "voyage/rerank-2.5", False),
+            ("rerank-2.5", "rerank-2.5-typo", True),
+            ("openai/*", "rerank-2.5-typo", True),
+            (None, "rerank-2.5", True),
+        ),
+        ids=("known-model", "wildcard-route", "unknown-model", "unmatched-wildcard", "no-model-list"),
+    )
+    def test_update_saves_an_unroutable_rerank_model_with_a_warning(
+        self, mock_proxy_config, monkeypatch, deployed_model, rerank_model, warned
+    ):
+        import litellm
+
+        router = (
+            None
+            if deployed_model is None
+            else litellm.Router(
+                model_list=[{"model_name": deployed_model, "litellm_params": {"model": "voyage/rerank-2.5"}}]
+            )
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+        monkeypatch.setattr(litellm, "mcp_tool_search", None)
+        self._override_auth(LitellmUserRoles.PROXY_ADMIN)
+        try:
+            resp = client.patch("/update/mcp_tool_search_settings", json={"rerank_model": rerank_model})
+        finally:
+            app.dependency_overrides.clear()
+
+        assert resp.status_code == 200, resp.text
+        assert mock_proxy_config["config"]["litellm_settings"]["mcp_tool_search"]["rerank_model"] == rerank_model
+        assert ("warning" in resp.json()) is warned
+        if warned:
+            assert rerank_model in resp.json()["warning"]
+
     def test_update_rejects_out_of_range_top_k(self, mock_proxy_config, monkeypatch):
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
         self._override_auth(LitellmUserRoles.PROXY_ADMIN)

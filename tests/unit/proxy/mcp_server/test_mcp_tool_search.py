@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 from mcp.types import ListToolsResult, Tool
 from pydantic import JsonValue
 
@@ -374,11 +375,11 @@ class TestSearchMcpTools:
 
 class TestRerankedMcpToolSearch:
     @pytest.mark.asyncio
-    async def test_rerank_reorders_the_keyword_shortlist_and_reports_its_scores(self) -> None:
+    async def test_keyword_mode_reranks_the_whole_catalog_so_a_tool_sharing_no_query_word_can_lead(self) -> None:
         reranker = ScriptedReranker()
         results = await search_mcp_tools("get", CATALOG, 5, MCPToolSearchSettings(), None, reranker)
-        assert results == (_scored(WEATHER_TOOL, 0.9), _scored(FX_TOOL, 0.2))
-        assert reranker.calls == [("get", (_text(FX_TOOL), _text(WEATHER_TOOL)))]
+        assert results == (_scored(CALENDAR_TOOL, 0.95), _scored(WEATHER_TOOL, 0.9), _scored(FX_TOOL, 0.2))
+        assert reranker.calls == [("get", (_text(FX_TOOL), _text(WEATHER_TOOL), _text(CALENDAR_TOOL)))]
 
     @pytest.mark.asyncio
     async def test_rerank_promotes_a_tool_the_embedding_order_ranked_below_top_k(self) -> None:
@@ -405,12 +406,14 @@ class TestRerankedMcpToolSearch:
         assert reranker.calls == [("FX", (_text(FX_TOOL), _text(WEATHER_TOOL)))]
 
     @pytest.mark.asyncio
-    async def test_an_empty_query_or_a_single_match_makes_no_rerank_call(self) -> None:
+    async def test_an_empty_query_or_a_single_candidate_makes_no_rerank_call(self) -> None:
         reranker = ScriptedReranker()
         assert await search_mcp_tools("", CATALOG, 5, MCPToolSearchSettings(), None, reranker) == ()
-        assert _names(await search_mcp_tools("foreign", CATALOG, 5, MCPToolSearchSettings(), None, reranker)) == [
+        assert _names(await search_mcp_tools("foreign", (FX_TOOL,), 5, MCPToolSearchSettings(), None, reranker)) == [
             FX_TOOL.name
         ]
+        settings = MCPToolSearchSettings(embedding_model="emb", similarity_threshold=0.5)
+        assert _names(await search_mcp_tools("FX", CATALOG, 5, settings, _ranker(), reranker)) == [FX_TOOL.name]
         assert reranker.calls == []
 
     @pytest.mark.parametrize(
@@ -419,11 +422,22 @@ class TestRerankedMcpToolSearch:
             ScriptedReranker(error=litellm.APIConnectionError(message="down", model="rr", llm_provider="voyage")),
             ScriptedReranker(error=litellm.Timeout(message="slow", model="rr", llm_provider="voyage")),
             ScriptedReranker(error=ValueError("unparseable body")),
+            ScriptedReranker(error=ProxyRateLimitError(detail="rpm exceeded")),
+            ScriptedReranker(error=HTTPException(status_code=400, detail="blocked by guardrail")),
             ScriptedReranker(answer=(RerankScore(0, 0.9), RerankScore(0, 0.8), RerankScore(2, 0.1))),
             ScriptedReranker(answer=(RerankScore(0, 0.9), RerankScore(1, float("nan")), RerankScore(2, 0.1))),
             ScriptedReranker(answer=(RerankScore(2, 0.9),)),
         ),
-        ids=("provider-error", "timeout", "unparseable", "duplicate-index", "nan-score", "partial-answer"),
+        ids=(
+            "provider-error",
+            "timeout",
+            "unparseable",
+            "rate-limit",
+            "guardrail",
+            "duplicate-index",
+            "nan-score",
+            "partial-answer",
+        ),
     )
     @pytest.mark.asyncio
     async def test_a_failed_rerank_keeps_the_base_result(self, reranker: ScriptedReranker) -> None:
@@ -433,10 +447,12 @@ class TestRerankedMcpToolSearch:
         assert len(reranker.calls) == 1
 
     @pytest.mark.asyncio
-    async def test_a_rate_limited_rerank_call_reaches_the_caller(self) -> None:
+    async def test_a_failed_keyword_mode_rerank_returns_only_the_keyword_matches(self) -> None:
         reranker = ScriptedReranker(error=ProxyRateLimitError(detail="rpm exceeded"))
-        with pytest.raises(ProxyRateLimitError):
-            await search_mcp_tools("get", CATALOG, 5, MCPToolSearchSettings(), None, reranker)
+        results = await search_mcp_tools("get", CATALOG, 5, MCPToolSearchSettings(), None, reranker)
+        assert results == await search_mcp_tools("get", CATALOG, 5, MCPToolSearchSettings(), None)
+        assert _names(results) == [FX_TOOL.name, WEATHER_TOOL.name]
+        assert len(reranker.calls) == 1
 
 
 class TestMcpToolSearchSettings:
@@ -1148,6 +1164,8 @@ class TestCallToolRestApiVirtualTools:
         router, provider = self._rerank_router(monkeypatch, respx_mock)
         key_limits = MagicMock()
         key_limits.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+        request = self._semantic_request("get")
+        request.headers = {"x-litellm-enable-message-redaction": "true", "litellm-disable-message-redaction": "true"}
         with (
             patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
                 "litellm.proxy.proxy_server.llm_router", router
@@ -1161,14 +1179,18 @@ class TestCallToolRestApiVirtualTools:
                 return_value=AggregateToolListing(tools=list(CATALOG), outcomes={}),
             ),
         ):
-            result = await self._get_call_fn()(
-                request=self._semantic_request("get"), user_api_key_dict=user_api_key_dict
-            )
+            result = await self._get_call_fn()(request=request, user_api_key_dict=user_api_key_dict)
 
         assert result.is_error is False
-        assert json.loads(result.content[0].text) == [_scored(WEATHER_TOOL, 0.9), _scored(FX_TOOL, 0.2)]
-        assert key_limits.pre_call_hook.await_args.kwargs["call_type"] == "arerank"
-        assert key_limits.pre_call_hook.await_args.kwargs["data"]["metadata"]["user_api_key_team_id"] == "team-1"
+        assert json.loads(result.content[0].text) == [
+            _scored(CALENDAR_TOOL, 0.95),
+            _scored(WEATHER_TOOL, 0.9),
+            _scored(FX_TOOL, 0.2),
+        ]
+        checked = key_limits.pre_call_hook.await_args.kwargs
+        assert checked["call_type"] == "arerank"
+        assert checked["data"]["metadata"]["user_api_key_team_id"] == "team-1"
+        assert checked["data"]["metadata"]["headers"] == {"x-litellm-enable-message-redaction": "true"}
         assert json.loads(provider.calls.last.request.content)["query"] == "get"
 
     @pytest.mark.asyncio
@@ -1249,6 +1271,7 @@ class TestCallToolRestApiVirtualTools:
 
         assert result.is_error is False
         assert [(hit["name"], hit["score"]) for hit in json.loads(result.content[0].text)] == [
+            (CALENDAR_TOOL.name, 0.95),
             (WEATHER_TOOL.name, 0.9),
             (FX_TOOL.name, 0.2),
         ]

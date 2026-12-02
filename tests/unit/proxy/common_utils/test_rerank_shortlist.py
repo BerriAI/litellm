@@ -51,7 +51,7 @@ async def _allow_every_model(model: str) -> CallerModelVerdict:
 
 
 def _allowed_reranker(route: AsyncMock, caller: UserAPIKeyAuth, key_limits: MagicMock) -> Reranker:
-    return router_reranker(route, _allow_every_model, "rerank-2.5", caller, key_limits)
+    return router_reranker(route, _allow_every_model, "rerank-2.5", caller, key_limits, {})
 
 
 def _pass_through_key_limits() -> MagicMock:
@@ -138,27 +138,16 @@ async def test_an_invalid_answer_is_a_failure(scores: tuple[RerankScore, ...], r
         litellm.APIConnectionError(message="provider unreachable", model="rerank-2.5", llm_provider="voyage"),
         BudgetExceededError(current_cost=2.0, max_budget=1.0, message="budget exceeded"),
         ValueError("response body did not parse"),
+        ProxyRateLimitError(detail="rpm exceeded"),
+        HTTPException(status_code=400, detail="blocked by guardrail"),
     ),
-    ids=("timeout", "provider-error", "budget", "unparseable-body"),
+    ids=("timeout", "provider-error", "budget", "unparseable-body", "rate-limit", "guardrail"),
 )
 @pytest.mark.asyncio
 async def test_a_failed_call_is_a_failure(error: Exception) -> None:
     outcome: Final = await rerank_order(QUERY, DOCUMENTS, FakeReranker(error=error))
 
     assert outcome == RerankFailed(reason=f"rerank call failed: {error}")
-
-
-@pytest.mark.parametrize(
-    "error",
-    (ProxyRateLimitError(detail="rpm exceeded"), HTTPException(status_code=400, detail="blocked by guardrail")),
-    ids=("rate-limit", "guardrail"),
-)
-@pytest.mark.asyncio
-async def test_admission_refusals_reach_the_caller(error: HTTPException) -> None:
-    with pytest.raises(HTTPException) as raised:
-        await rerank_order(QUERY, DOCUMENTS, FakeReranker(error=error))
-
-    assert raised.value is error
 
 
 @pytest.mark.asyncio
@@ -238,15 +227,12 @@ async def test_a_guardrail_assigned_to_the_calling_key_runs_on_the_rerank_call()
     key_limits = MagicMock()
     key_limits.pre_call_hook = AsyncMock(side_effect=_pii_guardrail)
 
-    with (
-        patch(  # test-quality-ok: key guardrails are gated on this proxy global, as on /rerank
-            "litellm.proxy.proxy_server.premium_user", True
-        ),
-        pytest.raises(HTTPException) as raised,
+    with patch(  # test-quality-ok: key guardrails are gated on this proxy global, as on /rerank
+        "litellm.proxy.proxy_server.premium_user", True
     ):
-        await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, caller, key_limits))
+        outcome: Final = await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, caller, key_limits))
 
-    assert raised.value.detail == "blocked by pii-mask"
+    assert outcome == RerankFailed(reason="rerank call failed: 400: blocked by pii-mask")
     route.assert_not_awaited()
 
 
@@ -308,14 +294,54 @@ async def test_rerank_spend_counts_toward_the_callers_per_model_budget(
 @pytest.mark.asyncio
 async def test_a_key_over_its_limit_never_reaches_the_rerank_model() -> None:
     route = _rerank_route()
+    over_limit: Final = ProxyRateLimitError(detail="rpm exceeded")
     key_limits = MagicMock()
-    key_limits.pre_call_hook = AsyncMock(side_effect=ProxyRateLimitError(detail="rpm exceeded"))
+    key_limits.pre_call_hook = AsyncMock(side_effect=over_limit)
 
-    with pytest.raises(ProxyRateLimitError) as raised:
-        await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, CALLER, key_limits))
+    outcome: Final = await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, CALLER, key_limits))
 
-    assert raised.value.status_code == 429
+    assert outcome == RerankFailed(reason=f"rerank call failed: {over_limit}")
     route.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_rerank_call_logs_with_the_callers_tags_and_redaction_opt_in() -> None:
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-caller-key",
+        metadata={"tags": ["key-tag", "shared"]},
+        team_metadata={"tags": ["team-tag", "shared"]},
+        project_metadata={"tags": ["project-tag"]},
+    )
+    route = _rerank_route()
+    reranker: Final = router_reranker(
+        route,
+        _allow_every_model,
+        "rerank-2.5",
+        caller,
+        _pass_through_key_limits(),
+        {
+            "Authorization": "Bearer sk-caller",
+            "LiteLLM-Enable-Message-Redaction": "true",
+            "litellm-disable-message-redaction": "true",
+        },
+    )
+
+    await rerank_order(QUERY, DOCUMENTS, reranker)
+
+    sent_metadata: Final = route.await_args.args[0]["metadata"]
+    assert sent_metadata["tags"] == ["key-tag", "shared", "team-tag", "project-tag"]
+    assert sent_metadata["headers"] == {"litellm-enable-message-redaction": "true"}
+
+
+@pytest.mark.asyncio
+async def test_a_caller_without_tags_or_redaction_headers_adds_neither() -> None:
+    route = _rerank_route()
+
+    await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, CALLER, _pass_through_key_limits()))
+
+    sent_metadata: Final = route.await_args.args[0]["metadata"]
+    assert "tags" not in sent_metadata
+    assert "headers" not in sent_metadata
 
 
 @pytest.mark.asyncio
@@ -367,6 +393,7 @@ async def test_the_proxy_route_sends_the_rerank_call_to_the_configured_deploymen
         "team-rerank",
         caller,
         _pass_through_key_limits(),
+        {},
     )
 
     outcome: Final = await rerank_order(QUERY, DOCUMENTS, reranker)
@@ -387,6 +414,7 @@ async def test_a_rerank_model_missing_from_model_list_keeps_the_base_order(
         "not-in-model-list",
         CALLER,
         _pass_through_key_limits(),
+        {},
     )
 
     outcome: Final = await rerank_order(QUERY, DOCUMENTS, reranker)
@@ -404,7 +432,7 @@ async def test_a_key_whose_model_allowlist_lacks_the_rerank_model_keeps_the_base
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", models=["text-embedding-3-small"])
     key_limits: Final = _pass_through_key_limits()
     reranker: Final = router_reranker(
-        proxy_rerank_route(router, caller), caller_model_gate(router, caller), "team-rerank", caller, key_limits
+        proxy_rerank_route(router, caller), caller_model_gate(router, caller), "team-rerank", caller, key_limits, {}
     )
 
     outcome: Final = await rerank_order(QUERY, DOCUMENTS, reranker)

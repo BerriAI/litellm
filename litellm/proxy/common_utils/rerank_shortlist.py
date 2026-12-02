@@ -12,6 +12,7 @@ from openai import OpenAIError
 from pydantic import ConfigDict
 
 from litellm.exceptions import BudgetExceededError
+from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
 from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -70,6 +71,23 @@ class _RerankRequest(LiteLLMBaseModel):
     query: str
     documents: tuple[str, ...]
     metadata: dict[str, object]  # mutable-ok: the router mutates the metadata dict it is handed
+
+
+def routable_model(router: Router | None, model: str) -> bool:
+    """Whether some caller's /rerank could reach the model, by the same lookups the proxy's request routing makes."""
+    if router is None:
+        return False
+    registry: Final = router.registry()
+    settings: Final = router.settings()
+    return (
+        model in registry.names(kind="group_set")
+        or model in registry.names(kind="team_public")
+        or model in registry.names(kind="deployment_names")
+        or registry.resolve(model, kind="recognized")
+        or bool(registry.patterns().get_pattern(model))
+        or settings.default_deployment is not None
+        or settings.router_general_settings.pass_through_all_models
+    )
 
 
 def proxy_rerank_route(router: Router, user_api_key_dict: UserAPIKeyAuth) -> RerankRoute:
@@ -136,12 +154,33 @@ def _model_budget_metadata(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, ob
     }
 
 
+def _caller_logging_metadata(
+    user_api_key_dict: UserAPIKeyAuth, request_headers: Mapping[str, str]
+) -> Mapping[str, object]:
+    """The key, team and project tags and the redaction opt-in a direct /rerank call logs with.
+
+    Only the enable headers pass, as on every MCP path, so a client cannot turn off redaction an admin configured."""
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    tags: Final = LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
+    redaction_headers: Final = {
+        name.lower(): value
+        for name, value in request_headers.items()
+        if name.lower() in MESSAGE_REDACTION_ENABLE_HEADERS
+    }
+    return {
+        **({"tags": list(tags)} if tags else {}),
+        **({"headers": redaction_headers} if redaction_headers else {}),
+    }
+
+
 def router_reranker(
     route: RerankRoute,
     caller_gate: CallerModelGate,
     rerank_model: str,
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    request_headers: Mapping[str, str],
 ) -> Reranker:
     """Reranks once the caller may use the model, after the rate-limit, budget and guardrail hooks /rerank runs."""
 
@@ -157,7 +196,11 @@ def router_reranker(
             "model": rerank_model,
             "query": query,
             "documents": list(documents),
-            "metadata": {**embedding_spend_metadata(user_api_key_dict), **_model_budget_metadata(user_api_key_dict)},
+            "metadata": {
+                **embedding_spend_metadata(user_api_key_dict),
+                **_model_budget_metadata(user_api_key_dict),
+                **_caller_logging_metadata(user_api_key_dict, request_headers),
+            },
         }
         await move_guardrails_to_metadata(
             data=request, _metadata_variable_name="metadata", user_api_key_dict=user_api_key_dict
@@ -197,12 +240,10 @@ def _invalid_answer(scores: Sequence[RerankScore], document_count: int) -> str |
 async def rerank_order(
     query: str, documents: Sequence[str], rerank: Reranker
 ) -> tuple[RerankScore, ...] | RerankFailed:
-    """Scores best first, ties in document order. A rate-limit or guardrail HTTPException still reaches the caller."""
+    """Scores best first, ties in document order."""
     try:
         answer: Final = await rerank(query, documents)
-    except HTTPException:
-        raise
-    except (OpenAIError, ValueError, BudgetExceededError) as exc:
+    except (HTTPException, OpenAIError, ValueError, BudgetExceededError) as exc:
         return RerankFailed(reason=f"rerank call failed: {exc}")
     if isinstance(answer, RerankFailed):
         return answer
