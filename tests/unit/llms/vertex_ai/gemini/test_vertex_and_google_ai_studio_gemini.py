@@ -5337,44 +5337,41 @@ def test_retired_gemini_3_name_keeps_its_penalty_handling_once_its_successor_ser
     [{"reasoning_effort": "none"}, {"thinking": {"type": "enabled", "budget_tokens": 0}}],
     ids=["reasoning-effort-none", "zero-thinking-budget"],
 )
-def test_ai_studio_drops_a_zero_thinking_budget_its_gemini_3_successor_rejects_under_drop_params(
+def test_ai_studio_sends_the_lowest_thinking_budget_for_thinking_off_once_a_gemini_3_successor_serves_a_retired_model(
     thinking_request: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.utils import get_optional_params
 
-    _retire_to_gemini_3_successor(monkeypatch, {"supports_none_reasoning_effort": False})
+    _retire_to_gemini_3_successor(monkeypatch, {})
 
-    optional_params: Final = get_optional_params(
-        model="gemini-2.5-zeta", custom_llm_provider="gemini", drop_params=True, **thinking_request
+    thinking_off: Final = get_optional_params(
+        model="gemini-2.5-zeta", custom_llm_provider="gemini", **thinking_request
     )
+    minimal: Final = get_optional_params(model="gemini-2.5-zeta", custom_llm_provider="gemini", reasoning_effort="minimal")
 
-    assert optional_params["thinkingConfig"] == {"includeThoughts": False}
-
-
-def test_ai_studio_answers_400_for_a_zero_thinking_budget_its_gemini_3_successor_rejects(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.utils import get_optional_params
-
-    _retire_to_gemini_3_successor(monkeypatch, {"supports_none_reasoning_effort": False})
-
-    with pytest.raises(litellm.UnsupportedParamsError, match="turning thinking off") as excinfo:
-        get_optional_params(model="gemini-2.5-zeta", custom_llm_provider="gemini", reasoning_effort="none")
-
-    assert excinfo.value.status_code == 400
+    assert minimal["thinkingConfig"]["thinkingBudget"] > 0
+    assert thinking_off["thinkingConfig"] == {
+        "thinkingBudget": minimal["thinkingConfig"]["thinkingBudget"],
+        "includeThoughts": False,
+    }
 
 
 @pytest.mark.parametrize(
-    ("successor_row", "allowed_openai_params"),
-    [({}, None), ({"supports_none_reasoning_effort": False}, ["reasoning_effort"])],
-    ids=["successor-turns-thinking-off", "allowed-openai-params"],
+    ("deprecation_date", "allowed_openai_params"),
+    [("2000-01-01", ["reasoning_effort"]), ("2999-01-01", None)],
+    ids=["allowed-openai-params", "not-yet-retired"],
 )
-def test_ai_studio_forwards_a_zero_thinking_budget_unless_its_gemini_3_successor_rejects_it(
-    successor_row: dict[str, object], allowed_openai_params: list[str] | None, monkeypatch: pytest.MonkeyPatch
+def test_ai_studio_forwards_a_zero_thinking_budget_when_allowed_or_before_a_gemini_3_successor_serves_the_model(
+    deprecation_date: str, allowed_openai_params: list[str] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.utils import get_optional_params
 
-    _retire_to_gemini_3_successor(monkeypatch, successor_row)
+    _retire_to_gemini_3_successor(monkeypatch, {})
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gemini/gemini-2.5-zeta",
+        {**litellm.model_cost["gemini/gemini-2.5-zeta"], "deprecation_date": deprecation_date},
+    )
 
     optional_params: Final = get_optional_params(
         model="gemini-2.5-zeta",

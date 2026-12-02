@@ -1575,7 +1575,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         *,
         param: str,
         model: str,
-        drop_params: bool,
         allowed_openai_params: Sequence[str],
     ) -> GeminiThinkingConfig:
         return thinking_config
@@ -1758,7 +1757,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         ),
                         param=param,
                         model=model,
-                        drop_params=drop_params,
                         allowed_openai_params=allowed_openai_params,
                     )
             elif param == "thinking":
@@ -1772,7 +1770,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     VertexGeminiConfig._map_thinking_param(cast(AnthropicThinkingParam, value), model=model),
                     param=param,
                     model=model,
-                    drop_params=drop_params,
                     allowed_openai_params=allowed_openai_params,
                 )
             elif param == "modalities" and isinstance(value, list):

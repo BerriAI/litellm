@@ -134,24 +134,15 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
         *,
         param: str,
         model: str,
-        drop_params: bool,
         allowed_openai_params: Sequence[str],
     ) -> GeminiThinkingConfig:
-        successor: Final = self.gemini_3_successor_serving(model)
-        if successor is None or thinking_config.get("thinkingBudget") != 0 or param in allowed_openai_params:
+        if (
+            thinking_config.get("thinkingBudget") != 0
+            or param in allowed_openai_params
+            or not self.is_served_by_gemini_3_successor(model)
+        ):
             return thinking_config
-        if _cost_map_rows().get(successor, {}).get("supports_none_reasoning_effort") is not False:
-            return thinking_config
-        if not drops_unsupported_params(drop_params):
-            raise litellm.UnsupportedParamsError(
-                status_code=400,
-                message=(
-                    f"gemini does not support turning thinking off for model={model}, which Google now serves "
-                    f"with {successor}. To drop this, set `litellm.drop_params=True`, or send "
-                    f"allowed_openai_params=['{param}'] to pass it through."
-                ),
-            )
-        return {"includeThoughts": False}
+        return self._map_reasoning_effort_to_thinking_budget("minimal", model, include_thoughts=False)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         supported_params: Final = [
