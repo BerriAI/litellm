@@ -229,3 +229,101 @@ async def test_customer_daily_and_lifetime_totals_commit_once_after_delivery_rep
     assert ledger.daily["api_requests"] == 1
     assert ledger.entities == {"organization": 0.75, "team": 0.75, "member": 0.75}
     assert ledger.pending is False
+
+
+@dataclass(frozen=True, slots=True)
+class _Queued:
+    delivery_id: str
+    team_id: str
+    attempts: int
+
+
+class _ContendedLedger:
+    """Postgres stand-in where another transaction holds the roster lock of every team in ``held``."""
+
+    def __init__(self, queued: tuple[_Queued, ...], held: frozenset[str]) -> None:
+        self.queued = queued
+        self.held = held
+        self.applied: tuple[str, ...] = ()
+        self.deferred: tuple[str, ...] = ()
+        self.team_spend: Mapping[str, float] = {}
+
+    def _due(self, retry: bool) -> tuple[_Queued, ...]:
+        settled: Final = frozenset((*self.applied, *self.deferred))
+        return tuple(row for row in self.queued if row.delivery_id not in settled and (row.attempts > 0) is retry)
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts"):
+            limit: Final = TypeAdapter(int).validate_python(args[0])
+            return tuple(
+                {
+                    "delivery_id": row.delivery_id,
+                    "attempts": row.attempts,
+                    "accounting_payload": json.dumps(
+                        {
+                            "request_id": row.delivery_id,
+                            "spend": 0.5,
+                            "metadata": {"accounting_entities": {"team_id": row.team_id}},
+                        }
+                    ),
+                }
+                for row in self._due(args[1] is True)[:limit]
+            )
+        if query.startswith("SELECT pg_try_advisory_xact_lock"):
+            return ({"locked": args[0] not in self.held},)
+        if "pending_count" in query:
+            pending: Final = len(self.queued) - len(self.applied)
+            return ({"pending_count": pending, "parked_count": 0, "oldest_pending_seconds": 0},)
+        if "table_bytes" in query:
+            return ({"batch_count": 0, "table_bytes": 0},)
+        raise AssertionError(f"Unexpected ledger query: {query}")
+
+    async def execute(self, query: str, *args: object) -> int:
+        ids: Final = TypeAdapter(tuple[str, ...]).validate_python(args[0]) if "ANY($1::text[])" in query else ()
+        if "pg_advisory_xact_lock(" in query and args[0] in self.held:
+            raise AssertionError(f"Delivery waited on the contended roster lock of {args[0]}")
+        if "SET state = 'applied'" in query:
+            self.applied = (*self.applied, *ids)
+        if "SET next_attempt_at" in query:
+            self.deferred = (*self.deferred, *ids)
+        return len(ids)
+
+    def update_team(self, *, where: object, data: object) -> None:
+        team_id: Final = str(_FIELDS.validate_python(where)["team_id"])
+        spend: Final = _INCREMENTS.validate_python({"spend": _FIELDS.validate_python(data)["spend"]})["spend"]
+        self.team_spend = {**self.team_spend, team_id: self.team_spend.get(team_id, 0.0) + spend["increment"]}
+
+
+@pytest.mark.asyncio
+async def test_one_flush_charges_cold_teams_queued_behind_contended_hot_team_deliveries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "2")
+    ledger: Final = _ContendedLedger(
+        (
+            _Queued("hot-1", "team-hot", 0),
+            _Queued("hot-2", "team-hot", 0),
+            _Queued("cold-1", "team-cold", 0),
+            _Queued("hot-retry", "team-hot", 1),
+            _Queued("cold-retry", "team-cold", 1),
+        ),
+        held=frozenset({"team-hot"}),
+    )
+    transaction: Final = MagicMock()
+    transaction.query_raw = AsyncMock(side_effect=ledger.query)
+    transaction.execute_raw = AsyncMock(side_effect=ledger.execute)
+    batcher: Final = MagicMock()
+    batcher.litellm_teamtable.update_many.side_effect = ledger.update_team
+    transaction.batch_.return_value.__aenter__ = AsyncMock(return_value=batcher)
+    transaction.batch_.return_value.__aexit__ = AsyncMock(return_value=False)
+    database: Final = MagicMock(spec=PrismaClient)
+    database.tx.return_value.__aenter__ = AsyncMock(return_value=transaction)
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0), database, ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+
+    assert ledger.team_spend == {"team-cold": 1.0}
+    assert sorted(ledger.applied) == ["cold-1", "cold-retry"]
+    assert sorted(ledger.deferred) == ["hot-1", "hot-2", "hot-retry"]

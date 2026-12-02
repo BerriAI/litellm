@@ -763,6 +763,7 @@ async def _requeue_daily_spend_the_commit_left_behind(
 # so the roster check below cannot interleave with their writes. A row lock would deadlock with the
 # access-group endpoints, which lock a team row after an access-group lock.
 _TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS NULL AS locked"
+TEAM_ADVISORY_TRY_LOCK_SQL: Final = "SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked"
 
 # One statement adds every member's cost to their membership row. A missing row is created only
 # while the user is still on the team's roster, so a spend flush landing after a removal never
@@ -889,7 +890,7 @@ def _org_members_in_key_order(spend_by_member_key: Mapping[str, float]) -> tuple
     return tuple(sorted(decoded))
 
 
-def _charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
+def charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
     members: Final = updates.get("team_member_list_transactions") or {}
     return tuple(
         sorted(
@@ -1004,6 +1005,7 @@ class DBSpendUpdateWriter:
     ):
         self.redis_cache = redis_cache
         self.session_spend_totals: Final = session_spend_totals
+        self.accounting_clock: Final = accounting_clock
         self.accounting_storage_checks = Cadence(accounting_clock)
         self.accounting_delay_alerts = Cadence(accounting_clock)
         self.redis_update_buffer = RedisUpdateBuffer(redis_cache=self.redis_cache)
@@ -2879,7 +2881,7 @@ class DBSpendUpdateWriter:
     ) -> None:
         """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
         applying a batch of charges cannot deadlock with a concurrent roster change."""
-        for team_id in _charged_team_ids(updates):
+        for team_id in charged_team_ids(updates):
             _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
         await self._commit_spend_updates_to_db(
             prisma_client, 0, proxy_logging_obj, updates, outer_transaction=transaction

@@ -1,5 +1,4 @@
 import os
-import time
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -9,7 +8,7 @@ from typing import (
 )
 
 from litellm._logging import verbose_proxy_logger
-from litellm.accounting.application import AppliedDeliveries, apply_deliveries
+from litellm.accounting.application import AppliedDeliveries, apply_deliveries, lock_eligible_deliveries
 from litellm.accounting.delivery_projection import entity_transactions
 from litellm.accounting.metrics import record_backlog, record_storage
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
@@ -37,11 +36,11 @@ _JOB: Final = "accounting_delivery"
 
 
 def _filled(result: DeliveryBatchResult, batch_size: int) -> bool:
-    return result.applied + len(result.parked) >= batch_size
+    return result.applied + len(result.parked) + result.deferred >= batch_size
 
 
 def _progressed(result: DeliveryBatchResult) -> bool:
-    return bool(result.applied or result.failed)
+    return bool(result.applied or result.failed or result.deferred)
 
 
 async def flush_accounting_deliveries(
@@ -59,11 +58,14 @@ async def flush_accounting_deliveries(
         LedgerDatabase, prisma_client
     )
     repository: Final = AccountingDeliveryRepository(database)
-    started: Final = time.monotonic()
+    clock: Final = writer.accounting_clock
+    started: Final = clock()
     batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
 
     async def run_batch(*, retry_only: bool) -> DeliveryBatchResult:
-        result: Final = await repository.apply_pending(apply, batch_size=batch_size, retry_only=retry_only)
+        result: Final = await repository.apply_pending(
+            apply, batch_size=batch_size, retry_only=retry_only, eligible=lock_eligible_deliveries
+        )
         if result.applied:
             await writer.invalidate_accounting_entities(applied.contributions, proxy_logging_obj)
             await CustomerBudgetAlerting.detect_committed_batch(
@@ -82,28 +84,28 @@ async def flush_accounting_deliveries(
             )
         return result
 
-    fresh_deadline: Final = time.monotonic() + 5
+    fresh_deadline: Final = clock() + 5
     for _ in range(batch_size):
-        if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
+        if not _filled(await run_batch(retry_only=False), batch_size) or clock() >= fresh_deadline:
             break
-    retry_deadline: Final = time.monotonic() + 5
+    retry_deadline: Final = clock() + 5
     for _ in range(batch_size):
-        if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
+        if clock() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
             break
     acquired: Final = await writer.pod_lock_manager.acquire_lock(cronjob_id=_JOB, allow_reentrant=False)
     if acquired is False:
         return
     try:
         retention_days: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_RETENTION_DAYS", "1"))
-        cleanup_deadline: Final = time.monotonic() + 5
+        cleanup_deadline: Final = clock() + 5
         for _ in range(batch_size):
             if (
                 await repository.cleanup_applied(retention_days=retention_days, batch_size=batch_size * 2)
                 < batch_size * 2
-                or time.monotonic() >= cleanup_deadline
+                or clock() >= cleanup_deadline
             ):
                 break
-        await _report(writer, repository, proxy_logging_obj, time.monotonic() - started)
+        await _report(writer, repository, proxy_logging_obj, clock() - started)
     finally:
         if acquired:
             await writer.pod_lock_manager.release_lock(cronjob_id=_JOB)

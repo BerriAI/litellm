@@ -70,6 +70,7 @@ class DeliveryBatchResult:
     failed: int = 0
     parked: tuple[str, ...] = ()
     error: str | None = None
+    deferred: int = 0
 
 
 class DeliveryBacklog(BaseModel):
@@ -115,6 +116,9 @@ SET attempts = attempts + 1, last_error = $2,
 FROM failed
 WHERE delivery.delivery_id = failed.delivery_id
 RETURNING delivery.delivery_id, delivery.attempts"""
+_DEFERRED: Final = """UPDATE "LiteLLM_SpendLogDelivery"
+SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') + make_interval(secs => 5)
+WHERE delivery_id = ANY($1::text[]) AND state = 'pending'"""
 _BACKLOG: Final = """SELECT COUNT(*) FILTER (WHERE state = 'pending') AS pending_count,
     COUNT(*) FILTER (WHERE state = 'parked') AS parked_count,
     COALESCE(EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC') - MIN(created_at) FILTER (WHERE state = 'pending')), 0)
@@ -177,6 +181,8 @@ class AccountingDeliveryRepository:
         batch_size: int = 100,
         max_attempts: int = 5,
         retry_only: bool | None = None,
+        eligible: Callable[[LedgerTransaction, tuple[DeliveryProjection, ...]], Awaitable[tuple[bool, ...]]]
+        | None = None,
     ) -> DeliveryBatchResult:
         if batch_size < 1 or max_attempts < 1:
             raise ValueError("Delivery batch size and maximum attempts must be positive")
@@ -199,10 +205,22 @@ class AccountingDeliveryRepository:
                 if undecodable:
                     await transaction.execute_raw(_UNDECODABLE, undecodable)
                 claimed = tuple(row for row, _ in applicable)  # rebind-ok: retain claimed identities after rollback
+                selected: Final = (
+                    await eligible(transaction, tuple(projection for _, projection in applicable))
+                    if eligible is not None and applicable
+                    else tuple(True for _ in applicable)
+                )
+                deferred: Final = tuple(
+                    row.delivery_id for (row, _), due in zip(applicable, selected, strict=True) if not due
+                )
+                if deferred:
+                    await transaction.execute_raw(_DEFERRED, deferred)
+                due_now: Final = tuple(item for item, due in zip(applicable, selected, strict=True) if due)
+                claimed = tuple(row for row, _ in due_now)  # rebind-ok: deferred rows roll back untouched on failure
                 if claimed:
-                    await apply(transaction, tuple(projection for _, projection in applicable))
+                    await apply(transaction, tuple(projection for _, projection in due_now))
                     await transaction.execute_raw(_APPLIED, tuple(row.delivery_id for row in claimed))
-            return DeliveryBatchResult(applied=len(claimed), parked=undecodable)
+            return DeliveryBatchResult(applied=len(claimed), parked=undecodable, deferred=len(deferred))
         except Exception as error:  # noqa: BLE001  # roll back all destinations before recording a retry
             if not claimed:
                 raise
