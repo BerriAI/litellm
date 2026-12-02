@@ -981,6 +981,8 @@ impl litellm_ports::cache_admin::KeyDelete for L2Store {
             L2Store::Gcs(store) => store.delete_key(k),
             L2Store::AzureBlob(store) => store.delete_key(k),
         }
+    }
+}
 
 /// How often one address may read the unauthenticated catalogs, and how many addresses are tracked.
 const CATALOG_RATE: PublicRateLimit = PublicRateLimit {
