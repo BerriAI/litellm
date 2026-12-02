@@ -109,7 +109,11 @@ impl From<litellm_redis_store::Error> for EngineError {
 
 pub const UNAVAILABLE: &str = "Budget enforcement unavailable: the budget reservation could not be written to the spend counter backend, and fail_closed_budget_enforcement is enabled, so the request was rejected to avoid exceeding the configured budget. Retry shortly.";
 
-fn exceeded(counter: &Counter, current_cost: f64, estimated_cost: Option<f64>) -> EngineError {
+fn budget_exceeded_error(
+    counter: &Counter,
+    current_cost: f64,
+    estimated_cost: Option<f64>,
+) -> EngineError {
     let planned = &counter.planned;
     let estimate = estimated_cost
         .map(|cost| format!("Estimated request cost: {}, ", float_repr(cost)))
@@ -350,10 +354,14 @@ impl Admission<'_> {
         }
         let remaining = counter.planned.max_budget - (current - self.cost);
         if remaining <= EPSILON {
-            return Err(exceeded(counter, current, None));
+            return Err(budget_exceeded_error(counter, current, None));
         }
         if self.plan.fail_closed && current - counter.planned.max_budget > EPSILON {
-            return Err(exceeded(counter, current - self.cost, Some(self.cost)));
+            return Err(budget_exceeded_error(
+                counter,
+                current - self.cost,
+                Some(self.cost),
+            ));
         }
         apply_actual(
             self.store,
@@ -426,7 +434,7 @@ pub struct Settle<'a> {
     pub apply_consistent: bool,
 }
 
-fn rejected(rejected: Option<&[String]>, member: &str) -> bool {
+fn is_rejected(rejected: Option<&[String]>, member: &str) -> bool {
     rejected.is_some_and(|names| names.iter().any(|name| name == member))
 }
 
@@ -447,7 +455,7 @@ fn held_adjustment(
     now: &Moment,
 ) -> Result<Option<(Adjustment, f64)>, EngineError> {
     let names = entry.rejected.as_deref();
-    if rejected(names, "counter_key") {
+    if is_rejected(names, "counter_key") {
         return Err(ReservationError::type_error(
             "str() of a reservation entry counter_key raises",
         )
@@ -462,10 +470,10 @@ fn held_adjustment(
         actual,
     );
     let reserved_cost = match entry.reserved_cost {
-        Some(cost) if !rejected(names, "reserved_cost") => cost,
+        Some(cost) if !is_rejected(names, "reserved_cost") => cost,
         _ => default_reserved_cost,
     };
-    if rejected(names, "applied_adjustment") {
+    if is_rejected(names, "applied_adjustment") {
         return Err(ReservationError::value_error(
             "could not convert the reservation entry applied_adjustment to float",
         )

@@ -13,6 +13,7 @@ from pydantic import JsonValue
 import litellm
 from litellm import anthropic_beta_headers_manager
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.anthropic.common_utils import DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
@@ -806,6 +807,44 @@ def test_a_request_without_a_thread_still_strips_advisor_blocks_when_the_tool_is
         headers={},
     )
     assert request["messages"][0]["content"] == [{"type": "text", "text": "done"}]
+
+
+_LIST_ID_ADVISOR_TURN: Final = (
+    {"type": "server_tool_use", "id": "srvtoolu_01", "name": "advisor", "input": {}},
+    {"type": "advisor_tool_result", "tool_use_id": ["srvtoolu_01"], "content": "ok"},
+    {"type": "text", "text": "done"},
+)
+
+
+@pytest.mark.parametrize(
+    ("drop_params", "expected", "warned"),
+    [
+        pytest.param(None, list(_LIST_ID_ADVISOR_TURN[1:]), [], id="kept-for-the-provider"),
+        pytest.param(
+            True,
+            [{"type": "text", "text": "done"}],
+            [DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING % (1, "claude-opus-4-8")],
+            id="dropped-under-drop-params",
+        ),
+    ],
+)
+def test_an_advisor_block_with_a_list_id_is_dropped_only_under_drop_params(
+    caplog: pytest.LogCaptureFixture, drop_params: bool | None, expected: list[dict[str, object]], warned: list[str]
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+            model="claude-opus-4-8",
+            messages=[
+                {"role": "assistant", "content": list(_LIST_ID_ADVISOR_TURN)},
+                {"role": "user", "content": "and now?"},
+            ],
+            anthropic_messages_optional_request_params={"max_tokens": 64},
+            litellm_params=GenericLiteLLMParams(drop_params=drop_params),
+            headers={},
+        )
+
+    warnings: Final = [record.getMessage() for record in caplog.records if "advisor block" in record.getMessage()]
+    assert (request["messages"][0]["content"], warnings) == (expected, warned)
 
 
 @pytest.mark.parametrize(

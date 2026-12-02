@@ -131,10 +131,13 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["agents", "default"],
   ["alerts", "default"],
   ["api-keys", "fill"],
+  ["app-groups", "default"],
+  ["apps", "default"],
   ["budgets", "fill"],
   ["caching", "default"],
   ["cost-optimization", "default"],
   ["cost-tracking", "default"],
+  ["customers", "default"],
   ["guardrails", "default"],
   ["guardrails-monitor", "default"],
   ["home", "default"],
@@ -169,7 +172,6 @@ function CloseMobileSidebarOnNavigation({ navigationKey }: { navigationKey: stri
 const CUSTOMER_PORTAL_SEGMENTS = new Set(["customers", "apps", "app-groups"]);
 
 function DashboardShell({ children }: { children: React.ReactNode }) {
-  const { t } = useTranslation();
   const { accessToken } = useAuth();
   const { mode, setMode } = usePluginMode();
   const pathname = usePathname();

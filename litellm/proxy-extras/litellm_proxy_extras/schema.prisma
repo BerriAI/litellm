@@ -414,6 +414,7 @@ model LiteLLM_TeamTable {
     litellm_model_table LiteLLM_ModelTable? @relation(fields: [model_id], references: [id])
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
     projects LiteLLM_ProjectTable[]
+    ai_tool_spend LiteLLM_TeamAIToolSpend[]
 
     @@index([organization_id])
     @@index([team_alias])
@@ -551,6 +552,7 @@ model LiteLLM_ObjectPermissionTable {
   mcp_toolsets          String[]       @default([]) // Toolset IDs granted to this key/team/user
   search_tools          String[]       @default([]) // search_tool_name values this key/team/user may call
   mcp_tool_search_enabled Boolean?
+  mcp_auth_profiles     Json?          @ignore
   skills                String[]       @default([]) // Claude Code plugin names granted to this key/team beyond the public (enabled) set
   apps                  String[]       @default([])
   teams                 LiteLLM_TeamTable[]
@@ -623,12 +625,14 @@ model LiteLLM_MCPServerTable {
   timeout               Float?
   max_concurrent_requests Int?
   rpm                   Int?
+  events                Json?
   // BYOM submission lifecycle
   approval_status  String?   @default("active")
   submitted_by     String?
   submitted_at     DateTime?
   reviewed_at      DateTime?
   review_notes     String?
+  additional_auth  Json?          @ignore
 
   @@index([approval_status])
 }
@@ -1014,7 +1018,34 @@ model LiteLLM_TeamMembership {
   total_spend Float @default(0.0)
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
+  ai_tool_spend LiteLLM_TeamMemberAIToolSpend[]
   @@id([user_id, team_id])
+}
+
+model LiteLLM_TeamAIToolSpend {
+  team_id    String
+  tool_id    String
+  spend      Float @default(0)
+  max_budget Float?
+  default_member_max_budget Float?
+  budget_duration String?
+  window_spend Float @default(0)
+  window_end DateTime?
+  team       LiteLLM_TeamTable @relation(fields: [team_id], references: [team_id], onDelete: Cascade)
+  @@id([team_id, tool_id])
+}
+
+model LiteLLM_TeamMemberAIToolSpend {
+  team_id    String
+  user_id    String
+  tool_id    String
+  spend      Float @default(0)
+  max_budget Float?
+  budget_duration String?
+  window_spend Float @default(0)
+  window_end DateTime?
+  membership LiteLLM_TeamMembership @relation(fields: [user_id, team_id], references: [user_id, team_id], onDelete: Cascade)
+  @@id([team_id, user_id, tool_id])
 }
 
 model LiteLLM_OrganizationMembership {

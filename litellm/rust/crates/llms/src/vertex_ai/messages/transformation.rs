@@ -2,6 +2,7 @@
 //! the body, model in the URL, Vertex's betas and labels), sent with a Google access token to the
 //! project and region the call resolves.
 
+use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::vertex_ai::common_utils::vertex_region;
 use litellm_auth::VertexParams;
 use litellm_auth_gcp::{
@@ -133,7 +134,7 @@ impl MessagesDialect for VertexAiMessagesConfig {
         request: MessagesRequest,
         options: MessagesShapeOptions,
     ) -> Result<MessagesRequest, Error> {
-        ANTHROPIC_MESSAGES_CONFIG.shape_request(request, options)
+        shape_anthropic_messages_request(request, options)
     }
 
     fn tool_custom_field(&self, model: &str) -> ToolCustomField {
@@ -926,7 +927,8 @@ mod tests {
             detail.to_string(),
             format!(
                 "claude-sonnet-4-5 does not support anthropic-version={requested}. \
-                 To drop unsupported params, set `litellm.drop_params = True`."
+                 To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` \
+                 under `litellm_settings` in the proxy config."
             )
         );
     }
@@ -948,17 +950,17 @@ mod tests {
             body.params
                 .temperature
                 .as_ref()
-                .and_then(Recognized::known)
+                .and_then(Recognized::as_known)
                 .copied(),
             body.params
                 .top_p
                 .as_ref()
-                .and_then(Recognized::known)
+                .and_then(Recognized::as_known)
                 .copied(),
             body.params
                 .top_k
                 .as_ref()
-                .and_then(Recognized::known)
+                .and_then(Recognized::as_known)
                 .copied(),
         )
     }
@@ -993,7 +995,8 @@ mod tests {
             detail.to_string(),
             "claude-sonnet-4-5 does not support temperature=1.0. anthropic-version 2026-10-21 \
              removed temperature, top_p and top_k. To drop unsupported params, set \
-             `litellm.drop_params = True`."
+             `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the \
+             proxy config."
         );
     }
 
@@ -1514,7 +1517,7 @@ mod tests {
     struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
     impl litellm_tracing::Sink for Warnings {
-        fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
             *metadata.level() == litellm_tracing::Level::WARN
         }
 
