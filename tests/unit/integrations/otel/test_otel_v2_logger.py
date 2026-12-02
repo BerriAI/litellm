@@ -26,6 +26,7 @@ pytest.importorskip("opentelemetry")
 
 from opentelemetry import baggage, trace  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.context import attach  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from opentelemetry.sdk.trace import ReadableSpan  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
 )
@@ -1880,7 +1881,7 @@ _KEY_IDENTITY_ATTRIBUTES: Final = frozenset(
 )
 
 
-def _key_identity_attributes(span) -> frozenset[str]:
+def _key_identity_attributes(span: ReadableSpan) -> frozenset[str]:
     return frozenset(
         key
         for key in span.attributes
@@ -1889,7 +1890,9 @@ def _key_identity_attributes(span) -> frozenset[str]:
 
 
 @pytest.mark.parametrize("opened_at_provider_handoff", [True, False])
-def test_redact_user_api_key_info_keeps_key_identity_off_every_span(monkeypatch, opened_at_provider_handoff):
+def test_redact_user_api_key_info_keeps_key_identity_off_every_span(
+    monkeypatch: pytest.MonkeyPatch, opened_at_provider_handoff: bool
+) -> None:
     import litellm
 
     class _EndUserAuth(_Auth):
@@ -1934,7 +1937,7 @@ def test_redact_user_api_key_info_keeps_key_identity_off_every_span(monkeypatch,
         "api_call_start_time": datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc),
     }
 
-    async def _flow():
+    async def _flow() -> None:
         await logger.async_pre_call_hook(_EndUserAuth(), None, {"model": "gpt-4o"}, "completion")
         if opened_at_provider_handoff:
             logger.log_pre_api_call(model="gpt-4o", messages=[], kwargs=kwargs)

@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("opentelemetry")
 
-from opentelemetry.sdk.trace import SpanLimits, TracerProvider  # noqa: E402
+from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider  # noqa: E402
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: E402
 from opentelemetry.trace import INVALID_SPAN, SpanKind  # noqa: E402
@@ -901,7 +901,7 @@ def test_indexed_messages_follow_the_span_limits_of_a_per_request_tracer_overrid
     assert span.attributes["llm.output_messages.0.message.content"] == "reply 0"
 
 
-def _team_conversation_span(with_request_metadata, max_span_attributes):
+def _team_conversation_span(with_request_metadata: bool, max_span_attributes: int) -> ReadableSpan:
     cfg = OpenTelemetryV2Config(
         exporter="in_memory",
         mapper_names=["genai", "openinference", "langfuse"],
@@ -917,7 +917,7 @@ def _team_conversation_span(with_request_metadata, max_span_attributes):
     return span
 
 
-def test_langfuse_identity_sheds_before_any_attribute_the_span_carries_without_it():
+def test_langfuse_identity_sheds_before_any_attribute_the_span_carries_without_it() -> None:
     """At its attribute limit a span drops the Langfuse identity keys first, then exactly what it drops without them."""
     plain = _team_conversation_span(False, SpanLimits.UNSET).attributes
     full = _team_conversation_span(True, SpanLimits.UNSET).attributes
