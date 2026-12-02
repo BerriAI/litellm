@@ -37,17 +37,17 @@ fn platform_roles_read_all_others_read_owned_only() {
     }
     let team = TeamId::new(Ulid::new());
     let member = scope_of(&session(user, &[(Role::Member, RoleScope::Team(team))]));
-    let TraceScope::Owned {
-        visible,
-        user: owner,
-        key,
-    } = member
-    else {
-        panic!("a member does not read every trace");
+    let TraceScope::Visible(visible) = member else {
+        panic!("a member reads the rows the request log shows it, not every trace");
     };
-    assert_eq!(owner, Some(user));
-    assert_eq!(key, None);
-    assert_ne!(visible, VisibleScope::Platform);
+    // Own rows only inside the team whose grant allows them, the request log predicate.
+    assert_eq!(
+        visible,
+        VisibleScope::Own {
+            user,
+            teams: BTreeSet::from([team])
+        }
+    );
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn owned_scope_includes_readable_teams_and_never_other_users_traces() {
     let other_team = TeamId::new(Ulid::new());
     let org = OrgId::new(Ulid::new());
     let admin = scope_of(&session(user, &[(Role::TeamAdmin, RoleScope::Team(team))]));
-    let TraceScope::Owned { visible, .. } = admin else {
+    let TraceScope::Visible(visible) = admin else {
         panic!("a team administrator does not read every trace");
     };
     assert_eq!(visible, VisibleScope::Teams(BTreeSet::from([team])));
@@ -68,22 +68,14 @@ fn owned_scope_includes_readable_teams_and_never_other_users_traces() {
     let org_admin = scope_of(&session(user, &[(Role::OrgAdmin, RoleScope::Org(org))]));
     assert!(matches!(
         org_admin,
-        TraceScope::Owned { visible: VisibleScope::Orgs(ref o), .. } if o.contains(&org)
+        TraceScope::Visible(VisibleScope::Orgs(ref o)) if o.contains(&org)
     ));
-    // A caller with no role still owns its own rows, and nothing else.
-    let nobody = scope_of(&session(user, &[]));
-    assert_eq!(
-        nobody,
-        TraceScope::Owned {
-            visible: VisibleScope::Nothing,
-            user: Some(user),
-            key: None
-        }
-    );
+    // A session with no role reads nothing, not even rows that carry its user id.
+    assert_eq!(scope_of(&session(user, &[])), TraceScope::Nothing);
 }
 
 #[test]
-fn a_key_without_the_admin_read_scope_sees_only_its_own_rows_even_for_a_platform_admin() {
+fn a_key_without_the_admin_read_scope_sees_only_its_own_key_never_its_owners_other_rows() {
     let user = UserId::new(Ulid::new());
     let key = ApiKeyId::new(Ulid::new());
     let grants = vec![RoleGrant {
@@ -98,14 +90,7 @@ fn a_key_without_the_admin_read_scope_sees_only_its_own_rows_even_for_a_platform
         },
         grants: grants.clone(),
     };
-    assert_eq!(
-        scope_of(&inference_only),
-        TraceScope::Owned {
-            visible: VisibleScope::Nothing,
-            user: Some(user),
-            key: Some(key)
-        }
-    );
+    assert_eq!(scope_of(&inference_only), TraceScope::Key(key));
     let admin_read = Subject {
         caller: Caller::Key {
             key,

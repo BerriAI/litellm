@@ -9,8 +9,8 @@ use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::platform::traces::{
     NotConfiguredTraceRepo, TraceConfig, TraceError, TraceFlows, TraceService,
 };
-use litellm_domain::authz::{Role, RoleGrant, RoleScope};
-use litellm_domain::ids::{OrgId, TeamId, UserId};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope};
+use litellm_domain::ids::{ApiKeyId, OrgId, TeamId, UserId};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::traces::PgTraceRepo;
 use serde_json::json;
@@ -64,6 +64,7 @@ fn who(env: &Env, user: UserId, team: TeamId, grants: Vec<RoleGrant>) -> Arc<Pri
     principal.user = Some(user);
     principal.team = team;
     principal.key = None;
+    principal.subject.caller = Caller::Session { user };
     principal.subject.grants = grants;
     Arc::new(principal)
 }
@@ -361,6 +362,109 @@ async fn window_and_pages_are_bounded_and_the_retention_is_never_crossed() {
                 .unwrap_err(),
             TraceError::InvalidWindow(_)
         ));
+        env.rig.close().await;
+    })
+    .await;
+}
+
+/// A span written by one key of a user in a team.
+async fn key_span(env: &Env, trace: &str, key: Ulid, user: UserId, team: TeamId) {
+    sqlx::query!(
+        "INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, http_status,
+                                   org_id, team_id, user_id, key_id, trace_id, duration_ms)
+         VALUES ($1, now(), 'inference', 'chat', 'success', 200, $2, $3, $4, $5, $6, 5)",
+        format!("req_{}", Ulid::new()),
+        to_uuid(env.owner.org.ulid()),
+        to_uuid(team.ulid()),
+        to_uuid(user.ulid()),
+        to_uuid(key),
+        trace
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+}
+
+fn as_key(env: &Env, key: Ulid, user: UserId, team: TeamId, scopes: &[KeyScope]) -> Arc<Principal> {
+    let mut principal = (*env.owner).clone();
+    principal.user = Some(user);
+    principal.team = team;
+    principal.key = Some(ApiKeyId::new(key));
+    principal.subject.caller = Caller::Key {
+        key: ApiKeyId::new(key),
+        owner_user: Some(user),
+        scopes: scopes.iter().copied().collect(),
+    };
+    principal.subject.grants = vec![RoleGrant {
+        role: Role::Member,
+        scope: RoleScope::Team(team),
+    }];
+    Arc::new(principal)
+}
+
+#[tokio::test]
+async fn a_key_sees_its_own_traces_and_never_a_sibling_keys_or_the_owners_other_rows() {
+    bounded(async {
+        let env = env("traces_key_scope").await;
+        let team = TeamId::new(Ulid::new());
+        let other_team = TeamId::new(Ulid::new());
+        let user = UserId::new(Ulid::new());
+        let (mine, sibling) = (Ulid::new(), Ulid::new());
+        key_span(&env, "trace-mine", mine, user, team).await;
+        key_span(&env, "trace-sibling", sibling, user, team).await;
+        key_span(&env, "trace-other-team", sibling, user, other_team).await;
+        let key = as_key(&env, mine, user, team, &[KeyScope::Inference]);
+        let page = env.svc.list(&key, None, None, None, None).await.unwrap();
+        assert_eq!(trace_ids(&page), ["trace-mine"]);
+        assert_eq!(
+            env.svc.trace(&key, "trace-sibling").await.unwrap_err(),
+            TraceError::NotFound
+        );
+        assert!(env.svc.agents(&key, None, None).await.unwrap().is_empty());
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_member_reads_its_own_traces_only_in_the_team_that_allows_them() {
+    bounded(async {
+        let env = env("traces_own_team_scope").await;
+        let team_a = TeamId::new(Ulid::new());
+        let team_b = TeamId::new(Ulid::new());
+        let user = UserId::new(Ulid::new());
+        key_span(&env, "trace-in-a", Ulid::new(), user, team_a).await;
+        key_span(&env, "trace-in-b", Ulid::new(), user, team_b).await;
+        // Granted in team A only: the rows of the same user in team B are not its to read.
+        let member = who(
+            &env,
+            user,
+            team_a,
+            vec![RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(team_a),
+            }],
+        );
+        let page = env.svc.list(&member, None, None, None, None).await.unwrap();
+        assert_eq!(trace_ids(&page), ["trace-in-a"]);
+        assert_eq!(
+            env.svc.trace(&member, "trace-in-b").await.unwrap_err(),
+            TraceError::NotFound
+        );
+        // No grant at all reads nothing, although every row carries the user's id.
+        let bare = who(&env, user, team_a, vec![]);
+        assert!(
+            env.svc
+                .list(&bare, None, None, None, None)
+                .await
+                .unwrap()
+                .traces
+                .is_empty()
+        );
+        assert_eq!(
+            env.svc.trace(&bare, "trace-in-a").await.unwrap_err(),
+            TraceError::NotFound
+        );
         env.rig.close().await;
     })
     .await;

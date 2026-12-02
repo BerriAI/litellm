@@ -33,41 +33,43 @@ struct Scope {
     projects: Vec<Uuid>,
     own_user: Option<Uuid>,
     own_teams: Vec<Uuid>,
-    user: Option<Uuid>,
     key: Option<Uuid>,
 }
 
 fn scope_of(scope: &TraceScope) -> Scope {
+    let empty = || Scope {
+        platform: false,
+        orgs: vec![],
+        teams: vec![],
+        projects: vec![],
+        own_user: None,
+        own_teams: vec![],
+        key: None,
+    };
     match scope {
         TraceScope::All => Scope {
             platform: true,
-            orgs: vec![],
-            teams: vec![],
-            projects: vec![],
-            own_user: None,
-            own_teams: vec![],
-            user: None,
-            key: None,
+            ..empty()
         },
-        TraceScope::Owned { visible, user, key } => {
-            let base = scope_params(visible);
-            Scope {
-                platform: false,
-                orgs: base.as_ref().map(|b| b.orgs.clone()).unwrap_or_default(),
-                teams: base.as_ref().map(|b| b.teams.clone()).unwrap_or_default(),
-                projects: base
-                    .as_ref()
-                    .map(|b| b.projects.clone())
-                    .unwrap_or_default(),
-                own_user: base.as_ref().and_then(|b| b.own_user),
-                own_teams: base
-                    .as_ref()
-                    .map(|b| b.own_teams.clone())
-                    .unwrap_or_default(),
-                user: user.map(|u| to_uuid(u.ulid())),
-                key: key.map(|k| to_uuid(k.ulid())),
-            }
-        }
+        // The request log's own predicate parameters, so a trace is visible exactly where its
+        // request log row is.
+        TraceScope::Visible(visible) => match scope_params(visible) {
+            Some(base) => Scope {
+                platform: base.platform,
+                orgs: base.orgs,
+                teams: base.teams,
+                projects: base.projects,
+                own_user: base.own_user,
+                own_teams: base.own_teams,
+                key: None,
+            },
+            None => empty(),
+        },
+        TraceScope::Key(key) => Scope {
+            key: Some(to_uuid(key.ulid())),
+            ..empty()
+        },
+        TraceScope::Nothing => empty(),
     }
 }
 
@@ -174,13 +176,13 @@ impl PgTraceRepo {
                   AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)
                        OR ((user_id = $7 OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $7))
                            AND team_id = ANY($8))
-                       OR user_id = $9 OR key_id = $10)
+                       OR key_id = $9)
                 GROUP BY trace_id
-               HAVING ($11::bigint IS NULL
+               HAVING ($10::bigint IS NULL
                        OR (min(started_at), trace_id)
-                          < (timestamptz 'epoch' + $11::bigint * interval '1 microsecond', $12::text))
+                          < (timestamptz 'epoch' + $10::bigint * interval '1 microsecond', $11::text))
                 ORDER BY min(started_at) DESC, trace_id DESC
-                LIMIT $13"#,
+                LIMIT $12"#,
             micros(window.from),
             micros(window.to),
             s.platform,
@@ -189,7 +191,6 @@ impl PgTraceRepo {
             &s.projects,
             s.own_user,
             &s.own_teams,
-            s.user,
             s.key,
             cursor_us,
             cursor_id,
@@ -233,7 +234,7 @@ impl PgTraceRepo {
                   AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)
                        OR ((user_id = $7 OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $7))
                            AND team_id = ANY($8))
-                       OR user_id = $9 OR key_id = $10)
+                       OR key_id = $9)
                 GROUP BY agent_id
                 ORDER BY max(started_at) DESC, agent_id"#,
             micros(window.from),
@@ -244,7 +245,6 @@ impl PgTraceRepo {
             &s.projects,
             s.own_user,
             &s.own_teams,
-            s.user,
             s.key
         )
         .fetch_all(&mut *tx)
@@ -287,9 +287,9 @@ impl PgTraceRepo {
                   AND ($4 OR org_id = ANY($5) OR team_id = ANY($6) OR project_id = ANY($7)
                        OR ((user_id = $8 OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $8))
                            AND team_id = ANY($9))
-                       OR user_id = $10 OR key_id = $11)
+                       OR key_id = $10)
                 ORDER BY started_at, request_id
-                LIMIT $12"#,
+                LIMIT $11"#,
             micros(window.from),
             micros(window.to),
             trace_id,
@@ -299,7 +299,6 @@ impl PgTraceRepo {
             &s.projects,
             s.own_user,
             &s.own_teams,
-            s.user,
             s.key,
             i64::from(limit)
         )
@@ -332,7 +331,7 @@ impl PgTraceRepo {
                   AND ($5 OR org_id = ANY($6) OR team_id = ANY($7) OR project_id = ANY($8)
                        OR ((user_id = $9 OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $9))
                            AND team_id = ANY($10))
-                       OR user_id = $11 OR key_id = $12)"#,
+                       OR key_id = $11)"#,
             micros(window.from),
             micros(window.to),
             trace_id,
@@ -343,7 +342,6 @@ impl PgTraceRepo {
             &s.projects,
             s.own_user,
             &s.own_teams,
-            s.user,
             s.key
         )
         .fetch_optional(&mut *tx)
