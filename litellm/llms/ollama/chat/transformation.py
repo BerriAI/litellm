@@ -106,8 +106,10 @@ def _ollama_tool_call(tool_id: str | None, function: OllamaToolCallFunction) -> 
 def _salvaged_tool_calls(
     name: str, raw_arguments: object, tool_id: str | None, split_ids: Mapping[str, tuple[str, ...]]
 ) -> tuple[OllamaToolCall, ...]:
-    objects: Final = salvage_concatenated_tool_arguments(raw_arguments) if isinstance(raw_arguments, str) else ()
-    call_ids: Final = (tool_id, *split_ids.get(tool_id, ())) if tool_id else (None,) * len(objects)
+    if not tool_id or not isinstance(raw_arguments, str):
+        return ()
+    objects: Final = salvage_concatenated_tool_arguments(raw_arguments)
+    call_ids: Final = (tool_id, *split_ids.get(tool_id, ()))
     if len(objects) > len(call_ids):
         return ()
     return tuple(
