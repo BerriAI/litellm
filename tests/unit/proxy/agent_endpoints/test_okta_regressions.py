@@ -180,7 +180,9 @@ async def _maria(claims: Mapping[str, object], team: str | None) -> SubjectIdent
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("issuer", [CUSTOM, ORG_SERVER])
-async def test_an_id_jag_from_an_issuer_not_opted_in_redeems_as_on_main(plain: Plain, issuer: str) -> None:
+async def test_an_id_jag_from_an_issuer_not_opted_in_redeems_as_on_main(
+    plain: Plain, issuer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     plain.configure()
     claims: Final = {
         "iss": issuer,
@@ -196,11 +198,15 @@ async def test_an_id_jag_from_an_issuer_not_opted_in_redeems_as_on_main(plain: P
     async def decode(assertion: str, audience: object, required: object) -> Mapping[str, object]:
         return claims
 
+    def assertion_header(assertion: str) -> dict[str, str]:
+        assert assertion == "fake-jwt"
+        return {"typ": ID_JAG_TYP}
+
+    monkeypatch.setattr(jwt, "get_unverified_header", assertion_header)
+
     identity: Final = await identity_from_id_jag(
         AssertionRedemption(
-            assertion=jwt.encode(
-                claims, "unused-by-the-fake-verifier-but-long-enough-for-hs256", headers={"typ": ID_JAG_TYP}
-            ),
+            assertion="fake-jwt",
             client_id=APP,
             client_secret=None,
             authorization_header=None,
