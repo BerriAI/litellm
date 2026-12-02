@@ -58,7 +58,8 @@ use litellm_app::mcp::settings::SettingsService;
 use litellm_app::policy::admin::PolicyAdmin;
 use litellm_app::policy::preview::{self as policy_preview, SnapshotPipelineDryRun};
 use litellm_app::policy::templates::{
-    ContentFilterTester, OutboundTemplateSource, PolicyTemplates, SubCallAssist,
+    AssistFailure, AssistModel, AssistReply, AssistRequest, ContentFilterTester,
+    OutboundTemplateSource, PolicyTemplates, RemoteMode, SubCallAssist,
 };
 use litellm_app::prompts::{ON_DEMAND_LIMITS, PromptService, PromptSources, RepoPromptExpander};
 use litellm_app::sandbox::profiles::SandboxProfileService;
@@ -77,7 +78,7 @@ use litellm_domain::secret_ref::SecretField;
 
 use crate::config::{BootstrapConfig, RunnerSettings};
 use crate::identity_wiring::Identity;
-use crate::startup::{Exit, StartupError, fail};
+use crate::startup::{Exit, StartupError, Tasks, fail};
 
 /// What the prompt expander is assembled from.
 pub(crate) struct PromptExpanderParts<'a> {
@@ -645,18 +646,31 @@ pub(crate) struct PolicyAssistParts<'a> {
     pub(crate) guardrail_timeout: std::time::Duration,
 }
 
+/// The model an instance without a data plane (an admin instance) asks template helpers questions
+/// with: none. The discovery of names reports it in `warnings` and a suggestion answers 503, the
+/// same way the agent search by meaning is refused there; the other helpers work.
+struct NoPipelineAssist;
+
+impl AssistModel for NoPipelineAssist {
+    fn ask<'a>(
+        &'a self,
+        _actor: &'a litellm_ports::tenancy::Actor,
+        _request: AssistRequest,
+    ) -> BoxFuture<'a, Result<AssistReply, AssistFailure>> {
+        Box::pin(std::future::ready(Err(AssistFailure::Failed)))
+    }
+}
+
 /// The policy previews (`/admin/v1/policies/resolve` and `test-pipeline`) and the policy template
-/// helpers (`/admin/v1/policy-templates`) of an instance that serves the data plane: the template
-/// helpers call a model through the inference pipeline of the instance, as the system team of the
-/// caller's organization. The dry run and the template tests run guardrails with the runner of the
-/// request path. A configured remote template list is read once, in the background, through the
-/// public-only outbound client; a failure keeps the built-in templates.
-pub(crate) fn policy_assist_routes<A>(
-    parts: PolicyAssistParts<'_>,
-    services: Arc<PipelineServices<A>>,
-) -> Router
+/// helpers (`/admin/v1/policy-templates`), behind the authentication of the identity side. They
+/// are management routes: the caller mounts them where the other management routes are (roles
+/// `all` and `admin`). `assist` makes the model calls of the helpers. The dry run and the template
+/// tests run guardrails with the runner of the request path. A configured remote template list is
+/// refreshed in the background every `[policy] templates_refresh_interval` on this instance (the
+/// served list lives in its memory, so every instance that serves the routes refreshes its own).
+fn policy_assist_routes<M>(parts: PolicyAssistParts<'_>, assist: M, tasks: Tasks<'_>) -> Router
 where
-    A: ApiAuthentication + 'static,
+    M: AssistModel + 'static,
 {
     let PolicyAssistParts {
         pools,
@@ -675,11 +689,9 @@ where
     );
     let preview_routes =
         policies::preview_router(identity.admin_auth(), Arc::new(preview), identity.edge());
-    let mut templates = PolicyTemplates::new(
-        SubCallAssist::new(services, snapshot.clone(), cfg.policy.assist_timeout),
-        ContentFilterTester::new(runner, guardrail_timeout),
-    );
-    if let Some((url, timeout, mode)) = cfg.policy.templates_source() {
+    let mut templates = PolicyTemplates::new(assist, ContentFilterTester::new(runner, guardrail_timeout));
+    let source = cfg.policy.templates_source();
+    if let Some((url, timeout, mode)) = source {
         let outbound = HttpAgentOutbound::new(Arc::new(http.clone()), Vec::new());
         templates = templates.with_remote(
             Arc::new(OutboundTemplateSource::new(outbound, url.clone(), timeout)),
@@ -687,10 +699,12 @@ where
         );
     }
     let templates = Arc::new(templates);
-    let refreshed = Arc::clone(&templates);
-    tokio::spawn(async move {
-        refreshed.refresh().await;
-    });
+    if matches!(source, Some((_, _, RemoteMode::Refresh))) {
+        let refreshed = Arc::clone(&templates);
+        let stop = tasks.stop.clone();
+        let every = cfg.policy.templates_refresh_interval;
+        tasks.set.spawn(async move { refreshed.refresh_every(every, &stop).await });
+    }
     let template_routes = policy_templates::router(
         identity.admin_auth(),
         templates,
@@ -698,4 +712,27 @@ where
         cfg.policy.enrich_keepalive,
     );
     preview_routes.merge(template_routes)
+}
+
+/// The policy helper routes of an instance that serves the data plane too: the helpers call a
+/// model through the inference pipeline of the instance, as the system team of the caller's
+/// organization.
+pub(crate) fn policy_assist_with_pipeline<A>(
+    parts: PolicyAssistParts<'_>,
+    services: Arc<PipelineServices<A>>,
+    tasks: Tasks<'_>,
+) -> Router
+where
+    A: ApiAuthentication + 'static,
+{
+    let assist = SubCallAssist::new(services, parts.snapshot.clone(), parts.cfg.policy.assist_timeout);
+    policy_assist_routes(parts, assist, tasks)
+}
+
+/// The policy helper routes of an instance without a data plane: no model is asked.
+pub(crate) fn policy_assist_without_pipeline(
+    parts: PolicyAssistParts<'_>,
+    tasks: Tasks<'_>,
+) -> Router {
+    policy_assist_routes(parts, NoPipelineAssist, tasks)
 }

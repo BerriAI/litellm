@@ -542,3 +542,44 @@ async fn split_roles_serve_console_and_data_plane_with_cross_origin_playground_c
     .await;
     assert_eq!(other.header("access-control-allow-origin"), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn policy_previews_and_templates_are_served_by_all_and_admin_and_absent_on_data_plane() {
+    let fx = Fixture::new("server_policy_roles");
+    let all = fx.spawn("server_policy_roles_all", &fx.config(), &["--role", "all"]);
+    let admin = fx.spawn(
+        "server_policy_roles_admin",
+        &fx.config(),
+        &["--role", "admin"],
+    );
+    let data_plane = fx.spawn(
+        "server_policy_roles_data_plane",
+        &fx.config(),
+        &["--role", "data-plane"],
+    );
+    for server in [&all, &admin, &data_plane] {
+        server.wait_ready(STARTUP).await.unwrap();
+    }
+    for server in [&all, &admin] {
+        for (method, path) in [
+            ("GET", "/admin/v1/policy-templates"),
+            ("POST", "/admin/v1/policy-templates/suggest"),
+            ("POST", "/admin/v1/policies/resolve"),
+            ("POST", "/admin/v1/policies/test-pipeline"),
+        ] {
+            let (status, body) = http(server, method, path, &[], "{}").await;
+            assert_eq!(status, 401, "{method} {path} asks for credentials: {body}");
+        }
+    }
+    for (method, path) in [
+        ("GET", "/admin/v1/policy-templates"),
+        ("POST", "/admin/v1/policies/resolve"),
+    ] {
+        let (status, body) = http(&data_plane, method, path, &[], "{}").await;
+        assert_eq!(
+            status, 404,
+            "{method} {path} must not exist on the data plane: {body}"
+        );
+    }
+}
