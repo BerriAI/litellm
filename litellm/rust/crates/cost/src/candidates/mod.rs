@@ -97,7 +97,8 @@ pub enum RustRefusal {
 /// What a catalog's `get_model_info(model, provider)` walk finds
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelInfoLookup {
-    /// The first name whose row's provider matches: its key, and what that row declares
+    /// The first name whose row's provider matches: its key, and what the row declares once capability rules fill
+    /// in its provider's missing fields (`declared_cost_map_pricing`)
     Row { key: String, rates: Rates },
     /// No name is a key and a capability rule matches
     Rule(Rates),
@@ -226,7 +227,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         }
         if let Some(base_model) = &call.base_model
             && !call.custom_pricing
-            && !declares_rates(&self.table.lookup(base_model, provider))
+            && !self.declares_rates(&self.table.lookup(base_model, provider))
         {
             return Err(RustRefusal::BaseModelProvider);
         }
@@ -527,22 +528,19 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
             .transpose()
     }
 
+    /// Port of `_declares_rates` over a lookup: a key whose own row, without what rules fill in, prices anything
+    fn declares_rates(&self, lookup: &ModelInfoLookup) -> bool {
+        match lookup {
+            ModelInfoLookup::Row { key, .. } => self.table.row_rates(key) == Some(Rates::Declared),
+            ModelInfoLookup::Rule(_) | ModelInfoLookup::Missing => false,
+        }
+    }
+
     fn priced_elsewhere(&self, name: &str) -> bool {
         let lower = name.to_lowercase();
         self.table.names().renamed_models.contains(name)
             || OTHER_PATHS.iter().any(|path| lower.contains(path))
     }
-}
-
-/// Port of `_declares_rates` over a lookup: a key whose own row prices anything
-fn declares_rates(lookup: &ModelInfoLookup) -> bool {
-    matches!(
-        lookup,
-        ModelInfoLookup::Row {
-            rates: Rates::Declared,
-            ..
-        }
-    )
 }
 
 /// `cost_per_token` keeps one `{provider}/` of a repeated chain such as `openai/openai/gpt-5.5`
