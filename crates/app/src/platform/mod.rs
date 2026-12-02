@@ -1,5 +1,6 @@
 //! Platform features of design §8.23 and §8.24 (P9).
 
+pub mod claude_code_marketplace;
 pub mod decisions;
 pub mod error;
 pub mod memory;
@@ -75,4 +76,24 @@ pub(crate) fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
             RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
         })
         .collect()
+}
+
+/// The part of the visible scope of `resource` that a platform repository can honour: every row
+/// for a platform role, the rows of these organizations for organization roles. Any other scope
+/// (a team, a project, own objects, nothing) is `None`, so the caller is refused.
+pub(crate) fn admin_reach(
+    actor: &Actor,
+    resource: litellm_domain::authz::AdminResource,
+) -> Option<litellm_ports::platform::AdminReach> {
+    use litellm_domain::admin::{VisibleScope, visible_scope};
+    use litellm_ports::platform::AdminReach;
+    match visible_scope(&actor.subject, resource) {
+        VisibleScope::Platform => Some(AdminReach::All),
+        VisibleScope::Orgs(orgs) => Some(AdminReach::Orgs(orgs.into_iter().collect())),
+        VisibleScope::Teams(_)
+        | VisibleScope::Projects(_)
+        | VisibleScope::Own { .. }
+        | VisibleScope::Scoped { .. }
+        | VisibleScope::Nothing => None,
+    }
 }

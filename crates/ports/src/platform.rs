@@ -1854,3 +1854,151 @@ pub trait TraceReadRepo: Send + Sync {
         span_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<SpanSummary>, TraceReadError>>;
 }
+
+/// Which organizations' rows an administrator's listing may include: every row (global ones too),
+/// or only those of these organizations. It is the part of a `VisibleScope` the platform
+/// resources can honour; the app layer refuses every other scope before it reaches a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminReach {
+    All,
+    Orgs(Vec<OrgId>),
+}
+
+/// How the administrator's listing of memories narrows. `key_prefix` is a literal prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MemoryAdminFilter {
+    pub org: Option<OrgId>,
+    pub user: Option<UserId>,
+    pub team: Option<TeamId>,
+    pub key_prefix: Option<String>,
+}
+
+/// The administrator's view of memories (design §8.23.5, the `memories` resource of §8.23.26).
+pub trait MemoryAdminRepo: Send + Sync {
+    /// The rows `reach` covers that match `filter`, ordered by id, those after `after`, at most
+    /// `limit`.
+    fn list_in(
+        &self,
+        reach: &AdminReach,
+        filter: &MemoryAdminFilter,
+        after: Option<MemoryId>,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<StoredMemory>, MemoryRepoError>> + Send;
+
+    fn get_by_id(
+        &self,
+        id: MemoryId,
+    ) -> impl Future<Output = Result<Option<StoredMemory>, MemoryRepoError>> + Send;
+
+    /// Applies `change` only while the row is at `expected`; `None` when the row is gone or has
+    /// changed since.
+    fn update_at_version(
+        &self,
+        audit: &AuditEntry,
+        id: MemoryId,
+        expected: u64,
+        change: &MemoryChange<'_>,
+    ) -> impl Future<Output = Result<Option<StoredMemory>, MemoryRepoError>> + Send;
+
+    fn delete_row(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        id: MemoryId,
+    ) -> impl Future<Output = Result<(), MemoryRepoError>> + Send;
+}
+
+/// The administrator's listing of skills.
+pub trait SkillAdminRepo: Send + Sync {
+    /// The live skills `reach` covers, ordered by id.
+    fn list_in(
+        &self,
+        reach: &AdminReach,
+    ) -> impl Future<Output = Result<Vec<Skill>, SkillRepoError>> + Send;
+}
+
+/// A Claude Code plugin of the marketplace (§8.23.16): metadata and a source reference only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeCodePlugin {
+    pub id: litellm_domain::ids::ClaudeCodePluginId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub plugin_version: Option<String>,
+    pub description: Option<String>,
+    pub manifest: serde_json::Value,
+    pub enabled: bool,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+/// What a plugin is made of; the owner and the name are fixed at creation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeCodePluginSpec {
+    pub plugin_version: Option<String>,
+    pub description: Option<String>,
+    pub manifest: serde_json::Value,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClaudeCodePluginRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("a plugin of this owner already uses the name")]
+    DuplicateName,
+    #[error("the plugin changed since it was read")]
+    VersionConflict,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+pub trait ClaudeCodePluginRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+        owner_org: Option<OrgId>,
+        name: &str,
+        spec: &ClaudeCodePluginSpec,
+    ) -> impl Future<Output = Result<ClaudeCodePlugin, ClaudeCodePluginRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+    ) -> impl Future<Output = Result<Option<ClaudeCodePlugin>, ClaudeCodePluginRepoError>> + Send;
+
+    /// The live plugins `reach` covers, ordered by id.
+    fn list_in(
+        &self,
+        reach: &AdminReach,
+    ) -> impl Future<Output = Result<Vec<ClaudeCodePlugin>, ClaudeCodePluginRepoError>> + Send;
+
+    /// Replaces the mutable fields while the row is at `expected`.
+    fn replace(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+        expected: u64,
+        spec: &ClaudeCodePluginSpec,
+    ) -> impl Future<Output = Result<ClaudeCodePlugin, ClaudeCodePluginRepoError>> + Send;
+
+    fn set_enabled(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+        expected: u64,
+        enabled: bool,
+    ) -> impl Future<Output = Result<ClaudeCodePlugin, ClaudeCodePluginRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::ClaudeCodePluginId,
+    ) -> impl Future<Output = Result<(), ClaudeCodePluginRepoError>> + Send;
+
+    /// The enabled plugins that belong to no organization: what an unauthenticated reader may see.
+    fn enabled_global(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ClaudeCodePlugin>, ClaudeCodePluginRepoError>> + Send;
+}
