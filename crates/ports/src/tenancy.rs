@@ -501,6 +501,12 @@ pub struct TeamPatch {
     pub allowed_plugins: Option<Vec<String>>,
     pub allowed_search_tools: Option<Vec<String>>,
     pub allowed_harnesses: Option<Vec<String>>,
+    /// Whether a request of the team may carry `guardrails`, `policies` and the opt-out fields.
+    pub allow_request_modification: Option<bool>,
+    /// Opts the team out of every `default_on` global guardrail.
+    pub disable_global_guardrails: Option<bool>,
+    /// The global guardrails the team opts out of; replaces the whole list.
+    pub opted_out_global_guardrails: Option<Vec<litellm_domain::ids::GuardrailId>>,
 }
 
 /// Fields of a project an administrator may change.
@@ -643,6 +649,9 @@ pub struct TeamDetail {
     pub allowed_plugins: Vec<String>,
     pub allowed_search_tools: Vec<String>,
     pub allowed_harnesses: Vec<String>,
+    pub allow_request_modification: bool,
+    pub disable_global_guardrails: bool,
+    pub opted_out_global_guardrails: Vec<litellm_domain::ids::GuardrailId>,
 }
 
 /// A project as the API reads it.

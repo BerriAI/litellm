@@ -517,6 +517,9 @@ pub(super) fn require_name(what: &str, name: &str) -> Result<(), TenancyError> {
 }
 
 /// The object-permission lists of a team or project: names well formed and not too many.
+/// The most global guardrails one team may opt out of by id.
+const MAX_OPTED_OUT_GUARDRAILS: usize = 256;
+
 fn validate_object_lists(
     policies: Option<&Vec<String>>,
     prompts: Option<&Vec<String>>,
@@ -789,6 +792,15 @@ where
             patch.allowed_prompts.as_ref(),
             patch.allowed_search_tools.as_ref(),
         )?;
+        if patch
+            .opted_out_global_guardrails
+            .as_ref()
+            .is_some_and(|ids| ids.len() > MAX_OPTED_OUT_GUARDRAILS)
+        {
+            return Err(TenancyError::Validation(format!(
+                "`opted_out_global_guardrails` holds more than {MAX_OPTED_OUT_GUARDRAILS} guardrails"
+            )));
+        }
         if let Some(Some(share)) = patch.ptu_share
             && (share <= rust_decimal::Decimal::ZERO || share > rust_decimal::Decimal::ONE)
         {

@@ -184,6 +184,23 @@ where
         self.check_owner(actor, &stored.owner, &stored.target)
             .await?;
         let team = stored.target.team.ok_or(KeyError::Forbidden)?;
+        if patch.disable_global_guardrails.is_some() {
+            // Opting a key out of the global guardrails is guardrail governance, not key upkeep:
+            // it needs the right to write teams of the key's organization, which the key's own
+            // owner and a team admin do not hold.
+            let org_level = litellm_domain::authz::Target {
+                org: stored.target.org,
+                ..litellm_domain::authz::Target::default()
+            };
+            if authorize(
+                &actor.subject,
+                &Action::Write(AdminResource::Teams),
+                &org_level,
+            ) != Decision::Allow
+            {
+                return Err(KeyError::Forbidden);
+            }
+        }
         let tags_changed = patch.allowed_tags.is_some() || patch.default_tags.is_some();
         if tags_changed {
             let current = self.admin.get_key(id).await?;

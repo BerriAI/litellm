@@ -212,6 +212,7 @@ macro_rules! key_record {
                     .map(serde_json::from_value::<LoggingPolicy>)
                     .transpose()
                     .map_err(|_| persistence("stored logging policy is invalid"))?,
+                disable_global_guardrails: r.disable_global_guardrails,
                 expires_at: ts(r.expires_us)?,
                 grace_until: ts(r.grace_us)?,
                 allowed_cidrs: cidrs(r.allowed_cidrs)?,
@@ -237,6 +238,7 @@ async fn lookup(
                   k.name AS "key_name?", k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, COALESCE(r.limit_policy, rt.policy) AS limit_policy, r.limit_version,
                   r.logging_policy,
+                  k.disable_global_guardrails,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
                   k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
                   (k.kind = 'sandbox_session') AS "session_key!",
@@ -273,6 +275,7 @@ async fn lookup_id(
                   k.name AS "key_name?", k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, COALESCE(r.limit_policy, rt.policy) AS limit_policy, r.limit_version,
                   r.logging_policy,
+                  k.disable_global_guardrails,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
                   k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
                   (k.kind = 'sandbox_session') AS "session_key!",

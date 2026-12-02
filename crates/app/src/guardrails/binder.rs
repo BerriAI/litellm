@@ -433,18 +433,27 @@ impl SnapshotGuardrailBinder {
                 may_test: may_test_policies(ctx.principal),
             },
         };
+        let (team, opts) = self.controls_of(ctx.principal);
         self.resolver
             .resolve(&ResolveRequest {
                 ctx: &facts,
                 stage: ResolveStage::PreCall,
-                team: TeamGuardrailFlags {
-                    allow_request_modification: false,
-                },
-                opts: ResolveOptions::default(),
+                team,
+                opts,
                 fields: ctx.controls.guardrails.fields,
                 requested: &ctx.controls.guardrails.requested,
             })
             .await
+    }
+
+    /// What the management plane says about the principal's team and key: whether a request may
+    /// carry guardrail fields, and the global guardrails they opted out of.
+    fn controls_of(&self, principal: &Principal) -> (TeamGuardrailFlags, ResolveOptions) {
+        self.resolver.controls(
+            principal.org,
+            principal.team,
+            principal.key_admission.disable_global_guardrails,
+        )
     }
 
     async fn pinned(&self, session: Option<&SessionPin>) -> Option<ModelGroupId> {
@@ -790,15 +799,14 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                     may_test: may_test_policies(ctx.principal),
                 },
             };
+            let (team, opts) = self.controls_of(ctx.principal);
             let resolved = self
                 .resolver
                 .resolve(&ResolveRequest {
                     ctx: &facts,
                     stage: ResolveStage::PreCall,
-                    team: TeamGuardrailFlags {
-                        allow_request_modification: false,
-                    },
-                    opts: ResolveOptions::default(),
+                    team,
+                    opts,
                     fields: ctx.controls.guardrails.fields,
                     requested: &ctx.controls.guardrails.requested,
                 })
@@ -914,14 +922,13 @@ impl SnapshotGuardrailBinder {
                 ..PolicyFacts::default()
             },
         };
+        let (team, opts) = self.controls_of(principal);
         self.resolver
             .resolve(&ResolveRequest {
                 ctx: &facts,
                 stage: ResolveStage::PreCall,
-                team: TeamGuardrailFlags {
-                    allow_request_modification: false,
-                },
-                opts: ResolveOptions::default(),
+                team,
+                opts,
                 fields: RequestGuardrailFields::default(),
                 requested: &[],
             })

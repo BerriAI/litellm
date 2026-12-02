@@ -196,6 +196,13 @@ pub struct TeamRow {
     pub body_retention_days: Option<u32>,
     /// The organization's `org-system` team (D30).
     pub is_system: bool,
+    /// A request of this team may carry `guardrails`, `policies` and the opt-out fields (§8.20.3);
+    /// `false` refuses them.
+    pub allow_request_modification: bool,
+    /// The team opts out of every `default_on` global guardrail (license `guardrail_opt_out`).
+    pub disable_global_guardrails: bool,
+    /// The global guardrails the team opts out of by id (license `guardrail_opt_out`).
+    pub opted_out_global_guardrails: BTreeSet<GuardrailId>,
 }
 
 /// A stored, non-deleted model group; `owner_org = None` means gateway-wide.
