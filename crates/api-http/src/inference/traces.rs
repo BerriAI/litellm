@@ -2,7 +2,8 @@
 //! request log. Every route authenticates as an inference caller; the use case scopes what the
 //! caller sees, a trace outside it is a 404, and no reply carries a request or response body.
 //! The query language of the old `POST /v1/traces/query` is not defined, so the query and help
-//! routes answer 501.
+//! routes answer 501. Traces are not stored here: `POST /v1/traces` and `/v1/logs` answer 410, and the
+//! Claude Code gateway's OTLP intake answers 200 to a caller with a key and discards the body.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -29,6 +30,8 @@ use crate::ops::json_response;
 use crate::session::{form_pairs, only};
 
 const PATH: &str = "/v1/traces";
+/// The largest body the Claude Code gateway's OTLP intake reads before it discards it.
+const INGEST_MAX_BYTES: usize = 4 * 1024 * 1024;
 const QUERY_NAMES: [&str; 4] = ["from", "to", "cursor", "limit"];
 
 pub struct TracesApi<A: ApiAuthentication, S> {
@@ -45,7 +48,11 @@ where
     S: TraceFlows,
 {
     Router::new()
-        .route(PATH, get(list::<A, S>))
+        .route(PATH, get(list::<A, S>).post(gone::<A, S>))
+        .route("/v1/logs", post(gone::<A, S>))
+        .route("/claude_code_gateway/v1/traces", post(discard::<A, S>))
+        .route("/claude_code_gateway/v1/logs", post(discard::<A, S>))
+        .route("/claude_code_gateway/v1/metrics", post(discard::<A, S>))
         .route("/v1/traces/agents", get(agents::<A, S>))
         .route("/v1/traces/query", post(query_language::<A, S>))
         .route("/v1/traces/query/help", get(query_language::<A, S>))
@@ -402,4 +409,45 @@ where
         "query_language_not_defined",
         "the trace query language is not defined",
     )
+}
+
+/// `POST /v1/traces` and `POST /v1/logs` (design §8.23.13): the gateway stores no trace, so the
+/// answer is a fixed 410 that points the client at the trace backend.
+async fn gone<A, S>(State(api): State<Arc<TracesApi<A, S>>>, req: Request) -> Response
+where
+    A: ApiAuthentication + 'static,
+    S: TraceFlows,
+{
+    let (parts, _) = req.into_parts();
+    if let Err(response) = authenticate(&api, &parts).await {
+        return *response;
+    }
+    refusal(
+        StatusCode::GONE,
+        "invalid_request_error",
+        "traces_not_stored",
+        "the gateway stores no traces; send them to the trace backend directly",
+    )
+}
+
+/// `POST /claude_code_gateway/v1/{traces,logs,metrics}` (design §8.23.13): a caller with a key gets
+/// 200 and the body, at most 4 MiB, is read and dropped.
+async fn discard<A, S>(State(api): State<Arc<TracesApi<A, S>>>, req: Request) -> Response
+where
+    A: ApiAuthentication + 'static,
+    S: TraceFlows,
+{
+    let (parts, body) = req.into_parts();
+    if let Err(response) = authenticate(&api, &parts).await {
+        return *response;
+    }
+    match axum::body::to_bytes(body, INGEST_MAX_BYTES).await {
+        Ok(_) => private(json_response(StatusCode::OK, &json!({}))),
+        Err(_) => refusal(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            "payload_too_large",
+            "the telemetry body is larger than the gateway reads",
+        ),
+    }
 }

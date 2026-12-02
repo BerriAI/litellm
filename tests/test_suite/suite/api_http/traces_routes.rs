@@ -204,3 +204,56 @@ async fn an_instance_without_a_request_log_answers_501_traces_not_configured() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn trace_intake_routes_answer_410_and_the_claude_code_intake_discards_after_authentication() {
+    bounded(async {
+        let site = Site::open("http_trace_intake", Setup::default(), 100).await;
+        let app = app(
+            &site,
+            TraceService::new(NotConfiguredTraceRepo, SystemClock, CONFIG),
+        );
+        let key = site.key().to_owned();
+        let body = || Body::from(r#"{"resourceSpans":[]}"#);
+
+        for path in ["/v1/traces", "/v1/logs"] {
+            for presented in [None, Some("sk-not-a-key")] {
+                let (status, _, _) = send(&app, request("POST", path, presented, body())).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {presented:?}");
+            }
+            let (status, headers, bytes) =
+                send(&app, request("POST", path, Some(&key), body())).await;
+            assert_eq!(status, StatusCode::GONE, "{path}");
+            assert_eq!(headers["cache-control"], "no-store", "{path}");
+            let answer: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(answer["error"]["code"], "traces_not_stored", "{path}");
+        }
+
+        for path in [
+            "/claude_code_gateway/v1/traces",
+            "/claude_code_gateway/v1/logs",
+            "/claude_code_gateway/v1/metrics",
+        ] {
+            for presented in [None, Some("sk-not-a-key")] {
+                let (status, _, _) = send(&app, request("POST", path, presented, body())).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {presented:?}");
+            }
+            let (status, _, _) = send(&app, request("POST", path, Some(&key), body())).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+
+            let at_limit = Body::from(vec![b'x'; 4 * 1024 * 1024]);
+            let (status, _, _) = send(&app, request("POST", path, Some(&key), at_limit)).await;
+            assert_eq!(status, StatusCode::OK, "{path}: a body of exactly 4 MiB");
+            let over = Body::from(vec![b'x'; 4 * 1024 * 1024 + 1]);
+            let (status, _, _) = send(&app, request("POST", path, Some(&key), over)).await;
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{path}: one byte over"
+            );
+        }
+        site.close().await;
+    })
+    .await;
+}
