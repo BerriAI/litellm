@@ -1546,13 +1546,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             frames,
             error: unstored,
         } = self.stored_end(&mut run, &ending).await;
-        if let Some(body) = run.body.as_mut() {
-            if completed || stopped {
-                frames
-                    .iter()
-                    .chain(&done_frames::<E>())
-                    .for_each(|frame| body.push(frame));
-            }
+        if let Some(body) = run.body.as_mut()
+            && (completed || stopped)
+        {
+            frames
+                .iter()
+                .chain(&done_frames::<E>())
+                .for_each(|frame| body.push(frame));
         }
         drop(run.feed);
         let report = (completed || stopped || failure.is_some()).then_some((run.ttft, failure));

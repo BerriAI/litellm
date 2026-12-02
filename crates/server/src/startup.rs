@@ -3145,7 +3145,7 @@ async fn request_log_hook(
     let log_metrics: Arc<dyn litellm_ports::request_log::RequestLogMetrics> =
         Arc::new(ServiceLogMetrics(metrics));
     let rollups = Arc::new(litellm_domain::request_log::RollupAccumulator::new());
-    let (sink, receiver) = RequestLogQueue::new(
+    let (sink, receiver) = RequestLogQueue::channel(
         section.queue_capacity,
         Arc::clone(&log_metrics),
         Arc::clone(&rollups),

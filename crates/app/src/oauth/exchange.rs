@@ -428,20 +428,21 @@ fn form_decode(raw: &str) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        match bytes[at] {
-            b'%' => {
+        match bytes.get(at).copied() {
+            Some(b'%') => {
                 let hex = raw.get(at + 1..at + 3)?;
                 out.push(u8::from_str_radix(hex, 16).ok()?);
                 at += 3;
             }
-            b'+' => {
+            Some(b'+') => {
                 out.push(b' ');
                 at += 1;
             }
-            other => {
+            Some(other) => {
                 out.push(other);
                 at += 1;
             }
+            None => break,
         }
     }
     String::from_utf8(out).ok()

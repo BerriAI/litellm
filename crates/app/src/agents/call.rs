@@ -1027,14 +1027,16 @@ impl Tally {
     /// The evidence of a completed settlement: an estimate says so and keeps what the platform
     /// reported next to it.
     fn evidence(&self) -> Value {
-        let mut evidence = json!({"estimated": !self.reported});
-        if let Some(upstream) = self.upstream {
-            evidence["upstream_usage"] = json!({
-                "input_tokens": upstream.input_tokens,
-                "output_tokens": upstream.output_tokens,
-            });
+        match self.upstream {
+            Some(upstream) => json!({
+                "estimated": !self.reported,
+                "upstream_usage": {
+                    "input_tokens": upstream.input_tokens,
+                    "output_tokens": upstream.output_tokens,
+                },
+            }),
+            None => json!({"estimated": !self.reported}),
         }
-        evidence
     }
 }
 

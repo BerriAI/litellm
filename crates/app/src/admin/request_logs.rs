@@ -348,8 +348,7 @@ impl<Q: RequestLogQuery, G: IdGen, C: Clock> RequestLogAdmin<Q, G, C> {
         }
         let digest =
             Sha256::digest([principal_id(actor).as_bytes(), b"\0", key.as_bytes()].concat());
-        let mut raw = [0u8; 16];
-        raw.copy_from_slice(&digest[..16]);
+        let raw: [u8; 16] = digest.first_chunk().copied().unwrap_or_default();
         let id = ulid::Ulid::from(u128::from_be_bytes(raw));
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         self.query

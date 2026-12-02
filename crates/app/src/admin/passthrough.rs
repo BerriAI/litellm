@@ -36,7 +36,7 @@ pub type TargetCheck = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
 /// What a create answered.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Created {
-    New(EndpointRow),
+    New(Box<EndpointRow>),
     /// The same request already ran: what it answered.
     Replay(Value),
 }
@@ -386,7 +386,7 @@ where
                 {
                     tracing::error!(%error, "the idempotency record of an endpoint create was not completed");
                 }
-                Ok(Created::New(row))
+                Ok(Created::New(Box::new(row)))
             }
             Err(error) => {
                 if let Err(release) = self.idempotency.abandon(&record).await {

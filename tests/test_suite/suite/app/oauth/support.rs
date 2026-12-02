@@ -69,9 +69,11 @@ impl IdGen for Ids {
     }
 }
 
+type FlowRows = Arc<Mutex<HashMap<(String, String), Vec<u8>>>>;
+
 #[derive(Clone, Default)]
 pub struct MemFlows {
-    rows: Arc<Mutex<HashMap<(String, String), Vec<u8>>>>,
+    rows: FlowRows,
 }
 
 fn kind_name(kind: FlowKind) -> String {

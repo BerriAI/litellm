@@ -421,6 +421,9 @@ pub struct KeyPatch {
 }
 
 /// Listing, reading and editing keys for the management API (design §8.11.3).
+/// A key's passthrough route ACL as stored: `(allowed, denied)`, `None` for no list.
+pub type PassthroughAcl = (Option<Vec<String>>, Option<Vec<String>>);
+
 pub trait KeyAdminRepo: Send + Sync {
     /// The keys `scope` can see, narrowed by `filter`, ordered by id after `after`; the
     /// visibility predicate is part of the query.
@@ -438,7 +441,7 @@ pub trait KeyAdminRepo: Send + Sync {
     fn passthrough_acl(
         &self,
         id: ApiKeyId,
-    ) -> impl Future<Output = Result<(Option<Vec<String>>, Option<Vec<String>>), KeyError>> + Send;
+    ) -> impl Future<Output = Result<PassthroughAcl, KeyError>> + Send;
 
     /// Updates the key at `expected_version` (`Validation` naming the version when it moved),
     /// audits the write and bumps its organization's revision; returns the new version.

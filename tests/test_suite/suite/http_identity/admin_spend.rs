@@ -17,6 +17,8 @@ use super::body_json;
 pub(super) const DAY: &str = "2026-03-10";
 
 /// One rollup row; `cost` is a decimal string.
+// A rollup row has these eight columns; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn rollup(
     pool: &PgPool,
     scope_type: &str,

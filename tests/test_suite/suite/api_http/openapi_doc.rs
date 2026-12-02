@@ -480,12 +480,12 @@ fn no_admin_operation_has_an_untyped_json_body_off_the_allowlist() {
         let free_listed = FREE_FORM_BODIES
             .iter()
             .any(|(m, p, _)| *m == method && *p == path);
-        if let Some(schema) = json_schema(&operation["requestBody"]["content"]) {
-            if says_nothing(schema) {
-                free_form.insert((method.clone(), path.clone()));
-                if !free_listed {
-                    untyped.push(format!("{} {path}: request body", method.to_uppercase()));
-                }
+        if let Some(schema) = json_schema(&operation["requestBody"]["content"])
+            && says_nothing(schema)
+        {
+            free_form.insert((method.clone(), path.clone()));
+            if !free_listed {
+                untyped.push(format!("{} {path}: request body", method.to_uppercase()));
             }
         }
         let raw_listed = RAW_REPLIES

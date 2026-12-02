@@ -252,7 +252,7 @@ fn a_margin_and_a_discount_scale_every_billed_rate() {
     let lowered = entry(both_priced());
     let usage = match llm_call() {
         UsageDetail::Llm { usage, .. } => usage,
-        _ => unreachable!(),
+        _ => panic!(),
     };
     let base = apply(&lowered.prices, &lowered.adjustments, &usage, &ctx()).unwrap();
     assert_eq!(base.total, money("0.0024"));

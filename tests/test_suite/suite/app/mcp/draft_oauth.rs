@@ -656,12 +656,13 @@ async fn the_callback_attaches_the_token_to_the_draft_and_the_state_is_single_us
     assert_eq!(token.secret.expose(), "draft-access-token");
     assert_eq!(token.scopes, ["mcp.read"]);
     assert_eq!(token.issuer.as_deref(), Some("https://idp.example/"));
-    let redeems = w.upstream.0.redeems.lock().unwrap();
-    assert_eq!(redeems.len(), 1);
-    assert_eq!(redeems[0].user, w.creator);
-    assert_eq!(redeems[0].client_id, "minted-1");
-    assert_eq!(redeems[0].state, state);
-    drop(redeems);
+    {
+        let redeems = w.upstream.0.redeems.lock().unwrap();
+        assert_eq!(redeems.len(), 1);
+        assert_eq!(redeems[0].user, w.creator);
+        assert_eq!(redeems[0].client_id, "minted-1");
+        assert_eq!(redeems[0].state, state);
+    }
     assert!(
         w.drafts.client(&id).is_none(),
         "the token is attached, the ephemeral client is not"

@@ -1922,8 +1922,11 @@ pub(in crate::app) fn offset_from_now(seconds: i64) -> jiff::Timestamp {
 
 /// An override version holding one margin of `provider` over `window` (start, optional end) and,
 /// when given, the price fields `org_prices` of `model` for `org`.
+/// A margin: the provider, its percentage and the window it holds over.
+pub(in crate::app) type Margin<'a> = (&'a str, &'a str, (jiff::Timestamp, Option<jiff::Timestamp>));
+
 pub(in crate::app) fn price_content(
-    margin: Option<(&str, &str, (jiff::Timestamp, Option<jiff::Timestamp>))>,
+    margin: Option<Margin<'_>>,
     org_prices: Option<(litellm_domain::ids::OrgId, &str, serde_json::Value)>,
 ) -> serde_json::Value {
     let mut content = serde_json::Map::new();

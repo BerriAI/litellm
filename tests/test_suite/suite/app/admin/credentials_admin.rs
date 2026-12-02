@@ -51,7 +51,7 @@ async fn credential_payload_is_never_returned() {
     assert_eq!(created.allowed_provider.as_deref(), Some("openai"));
     let read = rig.credentials.get(&rig.admin_a, created.id).await.unwrap();
     let listed = rig.credentials.list(&rig.admin_a, None, 10).await.unwrap();
-    assert_eq!(listed, [read.clone()]);
+    assert_eq!(listed, std::slice::from_ref(&read));
     // Replacing the payload and renaming return a version and nothing else.
     let replaced = rig
         .credentials

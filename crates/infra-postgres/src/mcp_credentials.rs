@@ -58,9 +58,7 @@ fn seal_failure(e: OrgSealError) -> UserCredentialError {
         OrgSealError::NoActiveKek | OrgSealError::Dek(OrgDekError::StaleKek) => {
             UserCredentialError::StaleKek
         }
-        OrgSealError::Dek(_) | OrgSealError::Envelope(_) => {
-            UserCredentialError::Unreadable
-        }
+        OrgSealError::Dek(_) | OrgSealError::Envelope(_) => UserCredentialError::Unreadable,
     }
 }
 
@@ -154,12 +152,14 @@ impl<S: OrgRowSealer> PgUpstreamCredentials<S> {
             record_credential(
                 &mut tx,
                 audit,
-                "mcp_user_credential_write",
-                "mcp_user_credential",
-                credential.org,
-                credential.user,
-                credential.server,
-                credential.kind.name(),
+                CredentialWrite {
+                    action: "mcp_user_credential_write",
+                    target_kind: "mcp_user_credential",
+                    org: credential.org,
+                    user: credential.user,
+                    server: credential.server,
+                    kind: credential.kind.name(),
+                },
             )
             .await?;
         }
@@ -211,12 +211,14 @@ impl<S: OrgRowSealer> PgUpstreamCredentials<S> {
             record_credential(
                 &mut tx,
                 audit,
-                "mcp_user_credential_write",
-                "mcp_user_credential",
-                credential.org,
-                credential.user,
-                credential.server,
-                credential.kind.name(),
+                CredentialWrite {
+                    action: "mcp_user_credential_write",
+                    target_kind: "mcp_user_credential",
+                    org: credential.org,
+                    user: credential.user,
+                    server: credential.server,
+                    kind: credential.kind.name(),
+                },
             )
             .await?;
         }
@@ -225,20 +227,33 @@ impl<S: OrgRowSealer> PgUpstreamCredentials<S> {
     }
 }
 
+/// What a credential or variable write is, for its audit row.
+struct CredentialWrite<'a> {
+    action: &'a str,
+    target_kind: &'a str,
+    org: OrgId,
+    user: UserId,
+    server: McpServerId,
+    kind: &'a str,
+}
+
 /// The `audit_log` row (and its outbox event) of a credential or variable write. It names the user,
 /// the server and the credential kind, never a value.
 async fn record_credential(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     audit: &AuditEntry,
-    action: &str,
-    target_kind: &str,
-    org: OrgId,
-    user: UserId,
-    server: McpServerId,
-    kind: &str,
+    write: CredentialWrite<'_>,
 ) -> Result<(), UserCredentialError> {
+    let CredentialWrite {
+        action,
+        target_kind,
+        org,
+        user,
+        server,
+        kind,
+    } = write;
     write_audit_details(
-        &mut **tx,
+        tx,
         audit,
         Audited {
             action,
@@ -363,12 +378,14 @@ impl<S: OrgRowSealer> UpstreamCredentialStore for PgUpstreamCredentials<S> {
         record_credential(
             &mut tx,
             audit,
-            "mcp_user_credential_delete",
-            "mcp_user_credential",
-            OrgId::new(from_uuid(row.org_id)),
-            user,
-            server,
-            kind.name(),
+            CredentialWrite {
+                action: "mcp_user_credential_delete",
+                target_kind: "mcp_user_credential",
+                org: OrgId::new(from_uuid(row.org_id)),
+                user,
+                server,
+                kind: kind.name(),
+            },
         )
         .await?;
         tx.commit().await.map_err(db)?;
@@ -508,12 +525,14 @@ impl<S: OrgRowSealer> PgUserVariables<S> {
         record_credential(
             &mut tx,
             audit,
-            "mcp_user_variables_write",
-            "mcp_user_variables",
-            org,
-            user,
-            server,
-            "variables",
+            CredentialWrite {
+                action: "mcp_user_variables_write",
+                target_kind: "mcp_user_variables",
+                org,
+                user,
+                server,
+                kind: "variables",
+            },
         )
         .await?;
         tx.commit().await.map_err(db)?;
@@ -555,12 +574,14 @@ impl<S: OrgRowSealer> PgUserVariables<S> {
         record_credential(
             &mut tx,
             audit,
-            "mcp_user_variables_write",
-            "mcp_user_variables",
-            org,
-            user,
-            server,
-            "variables",
+            CredentialWrite {
+                action: "mcp_user_variables_write",
+                target_kind: "mcp_user_variables",
+                org,
+                user,
+                server,
+                kind: "variables",
+            },
         )
         .await?;
         tx.commit().await.map_err(db)?;
@@ -658,12 +679,14 @@ impl<S: OrgRowSealer> UserVariableStore for PgUserVariables<S> {
         record_credential(
             &mut tx,
             audit,
-            "mcp_user_variables_delete",
-            "mcp_user_variables",
-            OrgId::new(from_uuid(row.org_id)),
-            user,
-            server,
-            "variables",
+            CredentialWrite {
+                action: "mcp_user_variables_delete",
+                target_kind: "mcp_user_variables",
+                org: OrgId::new(from_uuid(row.org_id)),
+                user,
+                server,
+                kind: "variables",
+            },
         )
         .await?;
         tx.commit().await.map_err(db)?;

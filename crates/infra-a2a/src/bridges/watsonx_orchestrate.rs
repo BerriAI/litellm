@@ -45,7 +45,8 @@ fn auth_mode(params: &Map<String, Value>) -> Result<AuthMode, BridgeConfigError>
 
 pub struct WatsonxOrchestrateBridge {
     client: Arc<HttpA2aClient>,
-    iam_url: Url,
+    /// The IBM Cloud token endpoint; `None` only if the constant did not parse, which refuses the call.
+    iam_url: Option<Url>,
     poll_interval: Duration,
     poll_attempts: u32,
 }
@@ -62,7 +63,7 @@ impl WatsonxOrchestrateBridge {
     pub fn new(client: Arc<HttpA2aClient>) -> WatsonxOrchestrateBridge {
         WatsonxOrchestrateBridge {
             client,
-            iam_url: Url::parse(IAM_URL).unwrap_or_else(|_| unreachable!("a constant url")),
+            iam_url: Url::parse(IAM_URL).ok(),
             poll_interval: POLL_INTERVAL,
             poll_attempts: POLL_ATTEMPTS,
         }
@@ -75,7 +76,7 @@ impl WatsonxOrchestrateBridge {
         poll_interval: Duration,
         poll_attempts: u32,
     ) -> WatsonxOrchestrateBridge {
-        self.iam_url = iam_url;
+        self.iam_url = Some(iam_url);
         self.poll_interval = poll_interval;
         self.poll_attempts = poll_attempts;
         self
@@ -95,7 +96,7 @@ impl WatsonxOrchestrateBridge {
                     .append_pair("apikey", key.expose())
                     .finish();
                 (
-                    self.iam_url.clone(),
+                    self.iam_url.clone().ok_or(A2aError::Refused)?,
                     "application/x-www-form-urlencoded",
                     Bytes::from(form),
                 )
@@ -157,8 +158,11 @@ impl WatsonxOrchestrateBridge {
                 "content": [{"response_type": "text", "text": request.text}],
             },
         });
-        if let Some(thread) = text_param(request.params, "thread_id") {
-            body["thread_id"] = json!(thread);
+        if let (Some(thread), Some(fields)) = (
+            text_param(request.params, "thread_id"),
+            body.as_object_mut(),
+        ) {
+            fields.insert("thread_id".to_owned(), json!(thread));
         }
         let started = self
             .send(
@@ -298,7 +302,7 @@ impl AgentBridge for WatsonxOrchestrateBridge {
     /// Cloud Pak for Data key.
     fn credential_origin(&self, params: &Map<String, Value>, url: Option<&Url>) -> Option<String> {
         match auth_mode(params).ok()? {
-            AuthMode::IbmCloud => Some(origin_text(&self.iam_url)),
+            AuthMode::IbmCloud => self.iam_url.as_ref().map(origin_text),
             AuthMode::Cp4d => url.map(origin_text),
         }
     }

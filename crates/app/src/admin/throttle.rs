@@ -61,8 +61,7 @@ impl<L: RateLimiter> AdminThrottle<L> {
         class: AdminCallClass,
     ) -> Result<(), AdminFailure> {
         let digest = Sha256::digest(principal_id.as_bytes());
-        let mut principal = [0u8; 16];
-        principal.copy_from_slice(&digest[..16]);
+        let principal: [u8; 16] = digest.first_chunk().copied().unwrap_or_default();
         let scope = AuthFailureScope::AdminPrincipal { principal, class };
         match self
             .limiter

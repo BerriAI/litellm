@@ -244,7 +244,7 @@ async fn manual_check_delegates_to_the_probe_with_the_requester() {
         assert_eq!(entry.status, "healthy");
         assert_eq!(
             rig.probe.requested_by.lock().unwrap().as_slice(),
-            [rig.fx.h.root.audit_id.clone()]
+            std::slice::from_ref(&rig.fx.h.root.audit_id)
         );
         let rows = rig
             .service
@@ -461,7 +461,10 @@ async fn clear_contract_pause_lifts_the_pause_audits_and_requires_idempotency_ke
         let root = &rig.fx.h.root;
         assert!(rig.service.contract_pause(root, id).await.unwrap().paused);
         assert_eq!(
-            rig.service.clear_contract_pause(root, id, None).await.unwrap_err(),
+            rig.service
+                .clear_contract_pause(root, id, None)
+                .await
+                .unwrap_err(),
             AdminFailure::IdempotencyKeyRequired
         );
         rig.service

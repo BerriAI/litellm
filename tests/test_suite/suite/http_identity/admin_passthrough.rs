@@ -849,7 +849,7 @@ async fn only_platform_admin_attests() {
     let rig = AdminRig::new("ps_roles").await;
     let admin = platform(&rig).await;
     let acme = stored_spec("acme_ai", "attested");
-    pin_specs(&rig, &[acme.clone()]).await;
+    pin_specs(&rig, std::slice::from_ref(&acme)).await;
     let body = json!({"spec_hash": hex::encode(acme.spec_hash), "contract_evidence": evidence()});
     let uri = "/admin/v1/provider-specs/acme_ai/attestations";
     let oa = org_admin(&rig).await;
@@ -881,7 +881,7 @@ async fn attestation_is_audited() {
     let rig = AdminRig::new("ps_audit").await;
     let admin = platform(&rig).await;
     let acme = stored_spec("acme_ai", "attested");
-    pin_specs(&rig, &[acme.clone()]).await;
+    pin_specs(&rig, std::slice::from_ref(&acme)).await;
     let (status, _) = post(
         &rig,
         &admin,

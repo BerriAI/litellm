@@ -88,10 +88,10 @@ fn limit_of(query: &Option<String>) -> Result<u32, AdminError> {
 }
 
 fn filter_of(query: &Option<String>) -> Result<(LogFilter, bool), AdminError> {
-    let me = match query_param::<String>(query, "user_id")?.as_deref() {
-        Some("me") => true,
-        _ => false,
-    };
+    let me = matches!(
+        query_param::<String>(query, "user_id")?.as_deref(),
+        Some("me")
+    );
     let filter = LogFilter {
         org_id: uuid_param(query, "org_id")?,
         team_id: uuid_param(query, "team_id")?,
@@ -168,10 +168,12 @@ fn row_json(r: &LogRow, with_cost: bool) -> Value {
         "sample_weight": r.sample_weight,
         "sampled": r.sample_weight > 1,
     });
-    if with_cost {
-        v["cost_display"] = r
-            .cost_display
-            .map_or(Value::Null, |c| Value::String(c.to_string()));
+    if with_cost && let Some(fields) = v.as_object_mut() {
+        fields.insert(
+            "cost_display".to_owned(),
+            r.cost_display
+                .map_or(Value::Null, |c| Value::String(c.to_string())),
+        );
     }
     v
 }
@@ -185,7 +187,7 @@ fn page_json(page: &LogPage) -> Value {
 
 fn detail_json(d: &LogDetail) -> Value {
     let mut v = row_json(&d.row, true);
-    v["ledger"] = Value::Array(
+    let ledger = Value::Array(
         d.ledger
             .iter()
             .map(|l| {
@@ -198,6 +200,9 @@ fn detail_json(d: &LogDetail) -> Value {
             })
             .collect(),
     );
+    if let Some(fields) = v.as_object_mut() {
+        fields.insert("ledger".to_owned(), ledger);
+    }
     v
 }
 

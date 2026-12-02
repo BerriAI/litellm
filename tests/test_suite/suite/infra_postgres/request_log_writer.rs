@@ -1,5 +1,8 @@
 //! The request log writer over real PostgreSQL (plan P10 Task 28; design §8.26.3).
 
+// Locks, triggers and a function the writer is checked against are DDL, not checked queries.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -110,7 +113,7 @@ async fn rig(case: &str, capacity: usize, cfg: WriterConfig) -> Rig {
     let metrics = Arc::new(Metrics::default());
     let alerts = Arc::new(Alerts::default());
     let rollups = Arc::new(RollupAccumulator::new());
-    let (sink, rx) = RequestLogQueue::new(capacity, metrics.clone(), rollups.clone());
+    let (sink, rx) = RequestLogQueue::channel(capacity, metrics.clone(), rollups.clone());
     let writer = RequestLogWriter::new(
         pool.clone(),
         Arc::new(Mask),
@@ -562,7 +565,11 @@ async fn a_batch_in_flight_is_written_at_once_when_shutdown_begins() {
     }
     // The writer holds the first record and waits for more until the interval ends.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(rows(&r.pool).await, 0, "nothing is written before the interval");
+    assert_eq!(
+        rows(&r.pool).await,
+        0,
+        "nothing is written before the interval"
+    );
     let started = std::time::Instant::now();
     r.stop.cancel();
     r.task.await.unwrap();
@@ -571,6 +578,10 @@ async fn a_batch_in_flight_is_written_at_once_when_shutdown_begins() {
         "the writer waited out the batch interval instead of flushing: {:?}",
         started.elapsed()
     );
-    assert_eq!(rows(&r.pool).await, 3, "the batch in flight was flushed, not dropped");
+    assert_eq!(
+        rows(&r.pool).await,
+        3,
+        "the batch in flight was flushed, not dropped"
+    );
     assert_eq!(r.metrics.shutdown.load(Ordering::SeqCst), 0);
 }

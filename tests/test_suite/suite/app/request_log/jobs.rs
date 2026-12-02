@@ -1,5 +1,8 @@
 //! The request log jobs over real PostgreSQL (plan P10 Task 32; design §8.16, §8.26.4, §8.26.5).
 
+// The partition checks read the catalog and create partitions by name: DDL, not checked queries.
+#![allow(clippy::disallowed_methods)]
+
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};

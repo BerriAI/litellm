@@ -940,7 +940,7 @@ impl AsyncJobService {
             return Err(AppError::Admission(error));
         }
         let pricing_entry = self.snapshot.load().priced_entry(
-            &deployment,
+            deployment,
             &deployment.upstream_model,
             admission.priced_at,
         );

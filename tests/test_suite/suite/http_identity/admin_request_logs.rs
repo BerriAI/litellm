@@ -514,6 +514,8 @@ async fn analytics_money_comes_from_the_ledger_and_windows_are_bounded() {
 }
 
 #[tokio::test]
+// Each case sets the one column its filter reads, so the UPDATE is built from the case.
+#[allow(clippy::disallowed_methods)]
 async fn each_documented_list_filter_selects_exactly_the_rows_that_match() {
     let rig = AdminRig::new("rl_http_filters").await;
     rig.bootstrap().await;

@@ -191,7 +191,7 @@ async fn role_above_inviter_ceiling_at_accept_time_is_refused() {
         let rig = Rig::new("accept_ceiling").await;
         let inviter_actor = rig.org_admin_actor("issuer@example.test").await;
         let Caller::Session { user: inviter } = inviter_actor.subject.caller else {
-            unreachable!("the rig builds session actors");
+            panic!("the rig builds session actors");
         };
         let created = rig
             .invite_member(&inviter_actor, None, EMAIL, Role::OrgAdmin)
