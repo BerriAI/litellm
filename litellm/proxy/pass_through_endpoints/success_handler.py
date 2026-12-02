@@ -721,24 +721,19 @@ class PassThroughEndpointLogging:
     def normalize_vertex_interaction_creator_bill(
         self,
         httpx_response: httpx.Response,
-        response_body: object,
         request_body: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj,
         url_route: str,
-        result: str,
         start_time: datetime,
         end_time: datetime,
-        cache_hit: bool,
-        custom_llm_provider: str | None = None,
-        background_response_settled_before: bool = False,
-        **kwargs: object,
+        forwarded: Mapping[str, object],
     ) -> NormalizedPassThroughLoggingPayload:
         creator_bill: Final = VertexPassthroughLoggingHandler.background_interaction_creator_bill_handler(
             httpx_response=httpx_response,
             request_body=request_body,
             logging_obj=logging_obj,
             url_route=url_route,
-            kwargs=kwargs,
+            kwargs=forwarded,
             start_time=start_time,
             end_time=end_time,
         )
@@ -1157,25 +1152,32 @@ class PassThroughEndpointLogging:
         bills_vertex_interaction_creator: bool,
         forwarded: Mapping[str, object],
     ) -> bool:
-        normalize: Final = (
-            self.normalize_vertex_interaction_creator_bill
-            if bills_vertex_interaction_creator
-            else self.normalize_llm_passthrough_logging_payload
-        )
         try:
-            normalized_llm_passthrough_logging_payload: Final = normalize(
-                httpx_response=httpx_response,
-                response_body=response_body,
-                request_body=request_body,
-                logging_obj=logging_obj,
-                url_route=url_route,
-                result=result,
-                start_time=start_time,
-                end_time=end_time,
-                cache_hit=cache_hit,
-                custom_llm_provider=custom_llm_provider,
-                background_response_settled_before=background_response_settled_before,
-                **forwarded,
+            normalized_llm_passthrough_logging_payload: Final = (
+                self.normalize_vertex_interaction_creator_bill(
+                    httpx_response=httpx_response,
+                    request_body=request_body,
+                    logging_obj=logging_obj,
+                    url_route=url_route,
+                    start_time=start_time,
+                    end_time=end_time,
+                    forwarded=forwarded,
+                )
+                if bills_vertex_interaction_creator
+                else self.normalize_llm_passthrough_logging_payload(
+                    httpx_response=httpx_response,
+                    response_body=response_body,
+                    request_body=request_body,
+                    logging_obj=logging_obj,
+                    url_route=url_route,
+                    result=result,
+                    start_time=start_time,
+                    end_time=end_time,
+                    cache_hit=cache_hit,
+                    custom_llm_provider=custom_llm_provider,
+                    background_response_settled_before=background_response_settled_before,
+                    **forwarded,
+                )
             )
         except Exception:
             if not finalize_before_dispatch:
