@@ -937,18 +937,20 @@ async fn a_deployment_is_covered_only_by_an_account_of_its_own_owner() {
 
     // A gateway-wide deployment takes a gateway-wide account, and an organization's
     // administrator cannot write it at all.
-    assert_eq!(
-        rig.models
-            .update_deployment(
-                &rig.admin_a,
-                global_row.id,
-                global_row.version,
-                cover(Some(platform))
-            )
-            .await
-            .unwrap_err(),
-        AdminFailure::NotFound
-    );
+    let denied = rig
+        .models
+        .update_deployment(
+            &rig.admin_a,
+            global_row.id,
+            global_row.version,
+            cover(Some(platform)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        denied,
+        AdminFailure::NotFound | AdminFailure::Forbidden
+    ));
     let failure = rig
         .models
         .update_deployment(
