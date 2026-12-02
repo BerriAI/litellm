@@ -2398,6 +2398,50 @@ def _serve_cached_key(monkeypatch: pytest.MonkeyPatch, user_key: str, cached_key
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", prisma_with_empty_config())
 
 
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_a_key_over_its_model_budget_reaches_typesafe_on_its_budget_fallback_model(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": "jev", "litellm_params": {"model": "typesafe/jev-1.14.0", "api_key": "k"}},
+                {"model_name": "jev-backup", "litellm_params": {"model": "typesafe/jev-1.13.0", "api_key": "k"}},
+            ]
+        ),
+    )
+    user_key: Final = "sk-jev-budget-spent"
+    _serve_cached_key(
+        monkeypatch,
+        user_key,
+        UserAPIKeyAuth(
+            token=hash_token(user_key),
+            model_max_budget={"jev": {"budget_limit": 0.0, "time_period": "1d"}},
+            budget_fallbacks={"jev": ["jev-backup"]},
+        ),
+    )
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    inline_request: Final = {
+        **_IMAGE_REQUEST,
+        "assets": {"photo-1": {"type": "image", "format": "png", "data_base64": base64.b64encode(_PNG).decode()}},
+    }
+    headers: Final = {**_IMAGES_HEADER, "authorization": f"Bearer {user_key}"}
+
+    response: Final = (
+        client.post("/v1/systemone", files=_multipart(_IMAGE_REQUEST, ("asset-0", _PNG, "image/png")), headers=headers)
+        if body_kind == "multipart"
+        else client.post("/v1/systemone", json=inline_request, headers=headers)
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**inline_request, "model": "jev-1.13.0"}
+
+
 async def _status_and_whether_the_body_was_read(multipart: httpx.Request, user_key: str) -> tuple[int, bool]:
     body_read: Final = asyncio.Event()
     payload: Final = multipart.read()

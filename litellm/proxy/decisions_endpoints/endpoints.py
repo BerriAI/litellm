@@ -235,13 +235,13 @@ async def _inline_asset(asset: Mapping[str, JsonValue], files: Mapping[str, Uplo
     }
 
 
-async def _inlined_form_data(form_body: _FormBody) -> Mapping[str, JsonValue]:
-    if len(form_body.files) == 0:
-        return form_body.data
-    assets: Final = _form_assets(form_body.data.get("assets"))
+async def _inlined_form_data(data: Mapping[str, JsonValue], files: Mapping[str, UploadFile]) -> Mapping[str, JsonValue]:
+    if len(files) == 0:
+        return data
+    assets: Final = _form_assets(data.get("assets"))
     return {
-        **form_body.data,
-        "assets": {name: dict(await _inline_asset(asset, form_body.files)) for name, asset in assets.items()},
+        **data,
+        "assets": {name: dict(await _inline_asset(asset, files)) for name, asset in assets.items()},
     }
 
 
@@ -308,8 +308,9 @@ async def _request_body(
     request: Request, form_body: _SystemOneFormBody, user_api_key_dict: UserAPIKeyAuth, api_name: _ApiName
 ) -> Mapping[str, JsonValue]:
     match form_body:
-        case _FormBody():
-            return await _inlined_form_data(form_body)
+        case _FormBody(files=files):
+            authorized_data: Final = _REQUEST_DATA_ADAPTER.validate_python(await read_request_body(request))
+            return await _inlined_form_data(authorized_data, files)
         case _InvalidFormBody(message=message):
             raise await _invalid_request(
                 raw_data={}, error=message, user_api_key_dict=user_api_key_dict, api_name=api_name
