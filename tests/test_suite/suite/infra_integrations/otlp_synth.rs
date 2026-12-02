@@ -792,6 +792,8 @@ fn request_end_event(first: &UsageEvent, seq: u64) -> IntegrationEvent {
         parent_request_id: None,
         org: first.org,
         team: first.team,
+        key: first.key,
+        controls: None,
         trace: Some(TRACE),
         received: at(0),
         completed: at(9),

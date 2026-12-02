@@ -231,6 +231,12 @@ pub struct RequestEnd {
     pub parent_request_id: Option<RequestId>,
     pub org: OrgId,
     pub team: TeamId,
+    /// The key the request came in on, so a key-scoped destination receives the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<ApiKeyId>,
+    /// What the request asked of the destinations, the same value its usage events carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<EventControls>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceRef>,
     pub received: jiff::Timestamp,
