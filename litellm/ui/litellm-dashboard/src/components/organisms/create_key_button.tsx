@@ -150,9 +150,11 @@ function FormGroup({
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  useEffect(() => {
+  const [seenSignal, setSeenSignal] = useState(revealSignal);
+  if (revealSignal !== seenSignal) {
+    setSeenSignal(revealSignal);
     if (revealSignal !== false) setOpen(true);
-  }, [revealSignal]);
+  }
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="mt-4 mb-4 overflow-hidden rounded-lg border">
       <CollapsibleTrigger className={SECTION_HEADER_CLASS}>
