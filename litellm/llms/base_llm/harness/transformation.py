@@ -150,6 +150,16 @@ class BaseCLIHarnessConfig(BaseHarnessConfig[OptionsT], Generic[OptionsT, Stream
         """The copy to import and continue, from the export command's stdout, or None to continue the original."""
         return None
 
+    def transform_version_command(self) -> Sequence[str] | None:
+        """Command that prints the runtime's version, run once by the handler after the binary check.
+
+        None (the default) means the config builds the same commands for every version.
+        """
+        return None
+
+    def note_version_output(self, output: str) -> None:
+        """The version command's stdout. Configs that adapt to the runtime version parse it here."""
+
     @abstractmethod
     def create_stream_state(self) -> StreamStateT:
         """Fresh per-turn parser state."""
