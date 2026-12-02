@@ -549,6 +549,42 @@ fn an_enterprise_route_is_flagged_and_a_plain_one_is_not() {
 mod results_parsing {
     use ::xtask::parity::results::{SkipRow, TestOutcome, parse_list, parse_run, parse_skipped};
 
+    const FIXTURE_HINT: &str = "capture it as fixtures/xtask/CAPTURE.md says";
+
+    fn captured(name: &str) -> String {
+        let path = litellm_test_suite::fixture_path(&format!("xtask/{name}"));
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}; {FIXTURE_HINT}", path.display()))
+    }
+
+    #[test]
+    fn the_captured_list_output_names_every_harness_test() {
+        let text = captured("libtest_list.txt");
+        let listed = parse_list(&text);
+        let test_lines = text.lines().filter(|line| line.ends_with(": test")).count();
+        assert!(!listed.is_empty());
+        assert_eq!(listed.len(), test_lines);
+        assert!(
+            listed.iter().all(|id| id.starts_with("harness::")),
+            "{listed:?}"
+        );
+    }
+
+    #[test]
+    fn the_captured_run_output_accounts_for_the_listed_tests() {
+        let listed = parse_list(&captured("libtest_list.txt"));
+        let outcomes = parse_run(&captured("libtest_run.txt")).unwrap();
+        assert!(!outcomes.is_empty());
+        assert!(
+            outcomes.keys().all(|id| listed.contains(id)),
+            "a test ran that the list does not name"
+        );
+        assert!(
+            listed.iter().all(|id| outcomes.contains_key(id)),
+            "a listed test has no result line, so the run was filtered or cut short"
+        );
+    }
+
     #[test]
     fn list_parser_reads_only_test_entries() {
         let listed = parse_list(
