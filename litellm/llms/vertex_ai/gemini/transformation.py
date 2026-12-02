@@ -6,9 +6,11 @@ Why separate file? Make it easy to see how transformation works
 
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import quote
 
@@ -374,6 +376,64 @@ def openai_messages_may_need_sync_gcs_metadata_fetch(
                 ):
                     return True
     return False
+
+
+_LINKED_MEDIA_PART_TYPES: Final = MappingProxyType(
+    {
+        "user": frozenset({"image_url", "video_url", "file"}),
+        "system": frozenset({"image_url", "video_url", "file"}),
+        "assistant": frozenset({"video_url"}),
+    }
+)
+
+
+def _linked_media_url(part_type: str, media: object, media_fields: Mapping[str, object]) -> object:
+    if part_type == "file":
+        return media_fields.get("file_id") or media_fields.get("file_data")
+    return media if isinstance(media, str) else media_fields.get("url")
+
+
+def _linked_media(part: object, part_types: frozenset[str]) -> RemoteMedia | None:
+    fields: Final = as_str_mapping(part)
+    part_type: Final = fields.get("type") if fields is not None else None
+    if fields is None or not isinstance(part_type, str) or part_type not in part_types:
+        return None
+    media: Final = fields.get(part_type)
+    media_fields: Final = as_str_mapping(media) or {}
+    url: Final = _linked_media_url(part_type, media, media_fields)
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return None
+    return RemoteMedia(url, media_fields, part_type)
+
+
+def _content_linked_media(fields: Mapping[str, object]) -> Iterator[RemoteMedia]:
+    part_types: Final = _LINKED_MEDIA_PART_TYPES.get(str(fields.get("role")), frozenset())
+    links: Final = (_linked_media(part, part_types) for part in as_object_list(fields.get("content")) or ())
+    return (link for link in links if link is not None)
+
+
+def _assistant_image_links(fields: Mapping[str, object]) -> Iterator[RemoteMedia]:
+    if fields.get("role") != "assistant":
+        return iter(())
+    items: Final = (as_str_mapping(item) for item in as_object_list(fields.get("images")) or ())
+    sources: Final = (_assistant_image_source(item, drop_params=True) for item in items if item is not None)
+    return (
+        RemoteMedia(source.url, {"format": source.format}, "image_url")
+        for source in sources
+        if isinstance(source, _AssistantImageSource) and source.url.startswith(("http://", "https://"))
+    )
+
+
+def _message_linked_media(message: object) -> Iterator[RemoteMedia]:
+    fields: Final = _message_fields(message)
+    if fields is None:
+        return iter(())
+    return chain(_content_linked_media(fields), _assistant_image_links(fields))
+
+
+def web_media_gemini_fetches(messages: Sequence[object]) -> tuple[str, ...]:
+    links: Final = chain.from_iterable(_message_linked_media(message) for message in messages)
+    return tuple(link.url for link in links if not _vertex_inlines(link))
 
 
 def _get_gcs_object_content_type(
