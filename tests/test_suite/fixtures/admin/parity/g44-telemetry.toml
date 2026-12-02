@@ -1,0 +1,9 @@
+# Legacy product telemetry routes (appendix A.2 g44). The design does not implement product
+# telemetry (appendix A.4 "产品遥测", decided not applicable 2026-11-01).
+rows = [
+  ["GET", "/telemetry/reports", "not_applicable", "product telemetry is not implemented: the gateway sends no data to a vendor (design appendix A.4)"],
+  ["GET", "/telemetry/settings", "not_applicable", "product telemetry is not implemented: the gateway sends no data to a vendor (design appendix A.4)"],
+  ["PUT", "/telemetry/settings", "not_applicable", "product telemetry is not implemented: the gateway sends no data to a vendor (design appendix A.4)"],
+  ["POST", "/telemetry/ui_events", "not_applicable", "product telemetry is not implemented: the gateway sends no data to a vendor (design appendix A.4)"],
+  ["GET", "/telemetry/ui_events/enabled", "not_applicable", "product telemetry is not implemented: the gateway sends no data to a vendor (design appendix A.4)"],
+]
