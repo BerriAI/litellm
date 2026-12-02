@@ -240,3 +240,77 @@ async fn another_teams_store_is_404_malware_is_400_and_an_oversized_document_is_
     })
     .await;
 }
+
+const BOUNDARY: &str = "ragingestboundary";
+
+/// A `multipart/form-data` body: the `request` field (the JSON without `file`), then one `file` part.
+fn multipart_body(store: &str, filename: &str, content: &str) -> Vec<u8> {
+    let request = json!({"ingest_options": {"vector_store": {"vector_store_id": store}}});
+    format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"request\"\r\n\
+         Content-Type: application/json\r\n\r\n{request}\r\n\
+         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+         Content-Type: text/plain\r\n\r\n{content}\r\n--{BOUNDARY}--\r\n"
+    )
+    .into_bytes()
+}
+
+async fn post_multipart(app: &Router, path: &str, key: &str, body: Vec<u8>) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .extension(ConnectInfo(std::net::SocketAddr::from(([10, 1, 2, 3], 40_000))))
+        .body(Body::from(body))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_multipart_file_part_is_stored_and_attached_to_the_callers_store_on_both_paths() {
+    bounded(async {
+        let w = ingesting("ingest_http_multipart", |_| {}).await;
+        let app = app_of(&w);
+        let key = w.v.w.rig.stack.key.secret.expose().to_owned();
+        for (index, path) in PATHS.into_iter().enumerate() {
+            let body = multipart_body(&w.store.id, &format!("part-{index}.txt"), "hello multipart");
+            let (status, reply) = post_multipart(&app, path, &key, body).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {reply}");
+            assert_eq!(reply["status"], "completed");
+            assert_eq!(reply["vector_store_id"], json!(w.store.id));
+            assert!(reply["file_id"].as_str().is_some_and(|id| !id.is_empty()));
+        }
+        assert_eq!(locked(&w.v.stub.attached).len(), 2, "attached once per ingest");
+        let files = w.v.vs.list_files(&w.owner, &w.store.id, None, 100).await.unwrap();
+        assert_eq!(files.data.len(), 2);
+        w.v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_oversized_multipart_file_part_is_413_on_both_paths_and_nothing_is_stored() {
+    bounded(async {
+        let w = ingesting("ingest_http_multipart_big", |limits| limits.max_bytes = 100).await;
+        let app = app_of(&w);
+        let key = w.v.w.rig.stack.key.secret.expose().to_owned();
+        for path in PATHS {
+            let body = multipart_body(&w.store.id, "big.txt", &"x".repeat(200));
+            let (status, _) = post_multipart(&app, path, &key, body).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: over the size cap");
+        }
+        assert!(w.provider_files.received().is_empty(), "no refused document is stored");
+        assert_eq!(locked(&w.v.stub.attached).len(), 0);
+        w.v.close().await;
+    })
+    .await;
+}
