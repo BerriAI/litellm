@@ -315,6 +315,7 @@ mod tests {
             &held.database(),
             &RedisClients::default(),
             &Environment::default(),
+            std::time::Duration::from_secs(10),
             crate::host::auth::keys::memory_cache(),
         );
         let inference = build_inference(
