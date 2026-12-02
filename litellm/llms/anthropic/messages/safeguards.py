@@ -392,7 +392,12 @@ def render_classifier_context(classifier_context: object) -> str:
     return _prompt_json({**selected, "git_state": reduced_git_state})
 
 
-def render_transcript(messages: Sequence[Mapping[str, object]], limits: TranscriptLimits = TranscriptLimits()) -> str:
+DEFAULT_TRANSCRIPT_LIMITS: Final = TranscriptLimits()
+
+
+def render_transcript(
+    messages: Sequence[Mapping[str, object]], limits: TranscriptLimits = DEFAULT_TRANSCRIPT_LIMITS
+) -> str:
     opening: Final = tuple(chain.from_iterable(_transcript_lines(message, limits) for message in messages[:1]))
     later: Final = tuple(chain.from_iterable(_transcript_lines(message, limits) for message in messages[1:]))
     return "\n".join(_lines_within_budget(opening, later, limits.char_budget))
