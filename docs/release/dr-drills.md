@@ -162,3 +162,56 @@ Lifting and the gate (design 13.1, write-back under the PITR paragraph):
 - `e2e::drills::kek_loss_without_backup_makes_the_instance_not_ready_and_leaves_the_ledger`: the active KEK in `kek_state` becomes one the instance does not hold. Readiness reports `kek: active_not_loaded` with 503 and the ledger is unchanged. Re-entering credentials and the expiry of stored Responses are runbook steps, not asserted.
 - `e2e::drills::config_rollback_through_catalog_version_rollback_restores_the_previous_version`: activate a second price catalog version over HTTP, roll it back, check the first is active again, both writes are audited and a version that is not active cannot be rolled back (409).
 - `e2e::drills::rolling_restart_fails_a_background_response_that_outlasts_the_grace`: a background Responses execution past `shutdown_grace` is cancelled and ends as `failed` (`gateway_shutdown`) with a `partial_evidence` settlement, readable from the other instance.
+
+## Capability switches (design 13, "功能开关", design line 7292)
+
+The design asks that a new capability can be switched off alone in the bootstrap configuration. It names no keys and no error, so the following was fixed as a ruling (write-back under design 13). All switches default to on, are checked when the file is loaded and take effect with the next start (bootstrap configuration, no hot reload).
+
+| Capability | Key | What an off switch does |
+|---|---|---|
+| endpoint family | `[endpoints] disabled = ["chat", "embeddings", ...]`, closed set: chat, completions, messages, embeddings, responses, realtime, files, batches, fine_tuning, images, audio, videos, moderations, rerank, ocr, assistants, search | 503 `capability_disabled` before authentication and admission, nothing reserved or billed, no upstream call |
+| provider family | `[providers] disabled = ["mistral", ...]` (a provider id or an alias; an unknown name exits with code 2, `providers_disabled_unknown`) | its deployments are left out of the configuration snapshot, a call to a group only it serves is refused before dispatch and nothing is billed |
+| guardrails | `[guardrails] enabled = false` | guardrail instances and mounts are left out of the snapshot, calls run without guardrail evaluation |
+| smart routing | `[routing] smart_enabled = false` | router profiles are left out of the snapshot |
+
+Cases: `api_http::capability_switch::*` (path to family map, closed set, gate before handler), `app::providers::p5_aliases` (the snapshot effects, both load paths and scopes), `e2e::drills::switching_one_endpoint_family_off_refuses_it_before_admission_and_leaves_the_others`, `switching_a_provider_family_off_refuses_its_calls_and_an_unknown_name_refuses_the_start`, `the_guardrail_and_smart_routing_switches_are_accepted_and_inference_keeps_serving`, `disabling_one_capability_affects_only_that_capability` (request log). Switches that already existed: `request_log.enabled`, `console.enabled`, `mcp.public_registry.enabled`, `providers.model_info_refresh`, `catalog.refresh_enabled`.
+
+## Restore gate record types
+
+The gate accepts these JSON lines, applied in file order (list the key revocations and member removals first, because a project or team with live keys is refused). Each goes through the resource's own repository, with its cascade, revision bump and audit row, and each is `Reapplied`, `AlreadyApplied` (the row is marked deleted) or `Absent` (no row: never there, or deleted for good for credentials, grants and memberships).
+
+| kind | id field | repository |
+|---|---|---|
+| `key_revoked` | `key_id` | `KeyRepo::revoke` |
+| `response_deleted` | `response_id` | soft delete of the response |
+| `team_deleted` | `team_id` | `TenancyRepo::delete_team` (mode `Revoke`) |
+| `project_deleted` | `project_id` | `TenancyRepo::delete_project` |
+| `credential_deleted` | `credential_id` | `TenancyRepo::delete_credential` |
+| `mcp_server_deleted` | `server_id` | `McpServerRepo::delete` |
+| `prompt_deleted` | `prompt_id` | `PromptRepo::soft_delete` |
+| `grant_revoked` | `grant_id` | `TenancyRepo::revoke_grant` |
+| `membership_removed` | `membership_id` | `TenancyRepo::remove_member` |
+
+Extraction on the isolated replica of the original timeline (`:t` is the restore point). Soft-deleted rows come from their tables, rows deleted for good from the audit log:
+
+```sql
+SELECT json_build_object('kind','team_deleted','team_id',id) FROM teams WHERE deleted_at > :t;
+SELECT json_build_object('kind','project_deleted','project_id',id) FROM projects WHERE deleted_at > :t;
+SELECT json_build_object('kind','mcp_server_deleted','server_id',id) FROM mcp_servers WHERE deleted_at > :t;
+SELECT json_build_object('kind','prompt_deleted','prompt_id',id) FROM prompts WHERE deleted_at > :t;
+SELECT json_build_object('kind','credential_deleted','credential_id',target_id) FROM audit_log WHERE action='credential.delete' AND at > :t;
+SELECT json_build_object('kind','grant_revoked','grant_id',target_id) FROM audit_log WHERE action='grant.revoke' AND at > :t;
+SELECT json_build_object('kind','membership_removed','membership_id',target_id) FROM audit_log WHERE action='membership.remove' AND at > :t;
+```
+
+Not covered: model groups and deployments, search tools, agents and other resources the gate has no record type for yet (add a kind per resource through its repository). Case: `e2e::drills::restore_gate_reapplies_the_deletions_and_narrowing_of_the_other_resources`.
+
+## Rolling drill classes
+
+| Class | Case |
+|---|---|
+| ordinary calls | `e2e::drills::rolling_restart_drains_ordinary_calls_within_the_grace` |
+| background Responses | `e2e::drills::rolling_restart_fails_a_background_response_that_outlasts_the_grace` |
+| WebSocket sessions | `e2e::drills::rolling_restart_ends_a_websocket_session_and_leaves_no_open_operation` (WebSocket passthrough over the local `WsUpstream`; `/v1/realtime` has no local upstream and stays a live case) |
+| async jobs | `app::async_jobs::poller::a_job_whose_instance_ended_mid_poll_is_finished_by_another_instance` (typed `StubJobs`, real PostgreSQL; the suite has no HTTP fake of a provider job API, so there is no process-level case) |
+| MCP resumption with `Last-Event-ID` | not duplicated. DEPENDS ON branch `feature/mcp-interop-tests` (read only): `infra_mcp::fault_injection::{sigterm_drain_writes_retry_and_replays, three_instances_rolling_restart_keeps_sessions, sigkill_owner_then_resume_elsewhere}` with `ServerGroup` and `McpTestClient`. They run once that branch is merged into the integration branch |

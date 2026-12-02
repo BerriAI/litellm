@@ -10,7 +10,7 @@ mod config;
 mod core;
 mod provider;
 mod usage;
-mod ws;
+pub(crate) mod ws;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};

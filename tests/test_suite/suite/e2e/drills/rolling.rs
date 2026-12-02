@@ -213,3 +213,102 @@ async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
+
+/// WebSocket sessions (design 13, 8.18.5.4): the session form is shared by the realtime sockets and
+/// the WebSocket passthrough. The drill uses the passthrough, which the suite can serve with its
+/// local WebSocket upstream (`app::passthrough::ws::WsUpstream`): a client session open when the
+/// instance is signalled is ended, the process leaves within the worst shutdown time, and no
+/// operation is left reserved or dispatched. The `/v1/realtime` route itself has no local
+/// upstream, so it stays a live case.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn rolling_restart_ends_a_websocket_session_and_leaves_no_open_operation() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let upstream = Upstream::start(Duration::ZERO).await;
+    let ws = crate::app::passthrough::ws::WsUpstream::start().await;
+    let mut gateway = Gateway::open_configured(
+        "e2e_drills_rolling_ws",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, config| {
+            set(config, "passthrough.route_reload_seconds", 1.into());
+        },
+    )
+    .await;
+    let key = gateway.key().to_owned();
+    let credential =
+        sqlx::query_scalar!(r#"SELECT id AS "id!" FROM credentials WHERE name = 'mistral-main'"#)
+            .fetch_one(gateway.pool())
+            .await
+            .unwrap();
+    sqlx::query!(
+        "INSERT INTO passthrough_endpoints (id, org_id, path, target, inject_credential_id)
+         VALUES ($1, NULL, '/pt/ws', $2, $3)",
+        litellm_infra_postgres::ids::to_uuid(ulid::Ulid::new()),
+        ws.http_url(),
+        credential
+    )
+    .execute(gateway.pool())
+    .await
+    .unwrap();
+
+    let mut request = format!("ws://127.0.0.1:{}/pt/ws", gateway.port())
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {key}").parse().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut socket = loop {
+        match tokio_tungstenite::connect_async(request.clone()).await {
+            Ok((socket, _)) => break socket,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the WebSocket route never served: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ws.connections() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the gateway never opened the upstream socket"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    gateway.server.sigterm().unwrap();
+    // The session ends: a close frame, an error or the end of the stream, within the grace.
+    let ended = tokio::time::timeout(WORST_SHUTDOWN, async {
+        loop {
+            match socket.next().await {
+                None
+                | Some(Err(_))
+                | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                    return;
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the session was still open after the worst shutdown time"
+    );
+    let exit = gateway.server.wait_exit(WORST_SHUTDOWN).await.unwrap();
+    assert_eq!(exit.code(), Some(0), "{}", gateway.server.output_text());
+    let open = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state IN ('reserved', 'dispatched')"#
+    )
+    .fetch_one(gateway.pool())
+    .await
+    .unwrap();
+    assert_eq!(open, 0, "an operation of the session was left open");
+}
