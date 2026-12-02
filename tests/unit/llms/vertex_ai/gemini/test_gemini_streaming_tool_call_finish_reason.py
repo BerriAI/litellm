@@ -491,6 +491,54 @@ def test_stream_cut_off_inside_a_streamed_call_reports_length():
     assert "".join(delta.function.arguments for delta in deltas) == '{"location": "Paris'
 
 
+# Observed from Vertex with and without streamFunctionCallArguments on gemini-4-hydrogen, 2026-12-02
+_EMPTY_CONTAINERS_STREAMED: Final = [
+    _parts_chunk({"functionCall": {"name": "create_event", "id": "ev1", "willContinue": True}}),
+    _parts_chunk(
+        {
+            "functionCall": {
+                "partialArgs": [
+                    {"jsonPath": "$.attendee_count", "numberValue": 50},
+                    {"jsonPath": "$.duration_hours", "numberValue": 1.5},
+                    {"jsonPath": "$.options{}"},
+                    {"jsonPath": "$.public", "boolValue": False},
+                    {"jsonPath": "$.tags[]"},
+                ],
+                "willContinue": True,
+            }
+        }
+    ),
+    _parts_chunk(_partial("$.title", "Team sync", True)),
+    _parts_chunk(_partial("$.title", "")),
+    _parts_chunk({"functionCall": {}}),
+]
+_EMPTY_CONTAINERS_WHOLE: Final = _parts_chunk(
+    {
+        "functionCall": {
+            "name": "create_event",
+            "args": {
+                "public": False,
+                "options": {},
+                "attendee_count": 50,
+                "title": "Team sync",
+                "tags": [],
+                "duration_hours": 1.5,
+            },
+            "id": "call_1",
+        }
+    }
+)
+
+
+def _arguments(chunks: list[dict]) -> str:
+    joined: Final = "".join(delta.function.arguments for delta in _tool_deltas(_iterator(), chunks))
+    return json.dumps(json.loads(joined), sort_keys=True)
+
+
+def test_streamed_arguments_match_the_same_call_made_without_streaming():
+    assert _arguments(_EMPTY_CONTAINERS_STREAMED) == _arguments([_EMPTY_CONTAINERS_WHOLE])
+
+
 @pytest.fixture
 def _gemini_httpx_transport(monkeypatch: pytest.MonkeyPatch):
     from litellm.caching.llm_caching_handler import LLMClientCache

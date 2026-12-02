@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from itertools import accumulate, chain
@@ -8,6 +9,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from litellm._logging import verbose_logger
 from litellm.llms.vertex_ai.gemini.streamed_function_call_args import (
     Advance,
     CallHeader,
@@ -59,6 +61,10 @@ def _text(path: str, value: str, will_continue: bool = False) -> dict:
 
 
 END: Final = {"functionCall": {}}
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(r.getMessage() for r in caplog.records if r.name == verbose_logger.name)
 
 
 def test_observed_vertex_shape_streams_arguments_that_match_the_whole_call():
@@ -289,12 +295,87 @@ def test_new_name_while_a_call_is_open_closes_that_call_first():
             {"title": "Sync"},
             id="malformed-path",
         ),
+        pytest.param(
+            [{"jsonPath": "$.title"}, _text("$.unit", "C")],
+            {"unit": "C"},
+            id="value-less-entry-without-open-string",
+        ),
+        pytest.param(
+            [_text("$.tags[0]", "a"), {"jsonPath": "$.tags{}"}, _text("$.tags[1]", "b")],
+            {"tags": ["a", "b"]},
+            id="object-marker-on-open-array",
+        ),
+        pytest.param(
+            [_text("$.location.city", "Rome"), _text("$.title", "Sync"), {"jsonPath": "$.location{}"}],
+            {"location": {"city": "Rome"}, "title": "Sync"},
+            id="marker-on-closed-container",
+        ),
+        pytest.param(
+            [_text("$.title", "Sync"), {"jsonPath": "$.title[]"}],
+            {"title": "Sync"},
+            id="marker-on-finished-leaf",
+        ),
+        pytest.param(
+            [_text("$.title", "Sy", True), {"jsonPath": "$.title{}"}, _text("$.title", "nc")],
+            {"title": "Sync"},
+            id="marker-into-open-string",
+        ),
+        pytest.param(
+            [{"jsonPath": "$[]"}, _text("$.title", "Sync")],
+            {"title": "Sync"},
+            id="array-marker-on-root-object",
+        ),
+        pytest.param(
+            [_text("$.tags[]", "x"), _text("$.title", "Sync")],
+            {"title": "Sync"},
+            id="value-on-a-marker-path",
+        ),
     ],
 )
-def test_entries_that_cannot_be_appended_are_dropped_and_the_call_stays_valid_json(entries: list[dict], expected: dict):
-    calls: Final = _stream([_call("f"), *(_call(None, entry) for entry in entries), END])
+def test_entries_that_cannot_be_appended_are_dropped_with_a_warning_and_the_call_stays_valid_json(
+    entries: list[dict], expected: dict, caplog: pytest.LogCaptureFixture
+):
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        calls: Final = _stream([_call("f"), *(_call(None, entry) for entry in entries), END])
 
     assert json.loads(calls[0].arguments) == expected
+    assert len(_warnings(caplog)) == 1, _warnings(caplog)
+
+
+@pytest.mark.parametrize(
+    ("entries", "arguments"),
+    [
+        pytest.param([{"jsonPath": "$.tags[]"}, {"jsonPath": "$.options{}"}], '{"tags": [], "options": {}}', id="top"),
+        pytest.param([{"jsonPath": "$.options.reminders[]"}], '{"options": {"reminders": []}}', id="in-new-object"),
+        pytest.param([{"jsonPath": "$.rows[0]{}"}, {"jsonPath": "$.rows[1]{}"}], '{"rows": [{}, {}]}', id="in-array"),
+    ],
+)
+def test_value_less_path_ending_in_brackets_or_braces_writes_an_empty_container(entries: list[dict], arguments: str):
+    calls: Final = _stream([_call("create_event"), _call(None, *entries), END])
+
+    assert calls[0].arguments == arguments
+
+
+def test_marker_on_a_container_that_is_still_open_writes_nothing_and_logs_nothing(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        calls: Final = _stream(
+            [
+                _call("create_event"),
+                _call(None, _text("$.location.city", "Rome")),
+                _call(None, _text("$.location.room", "B2")),
+                _call(None, {"jsonPath": "$.location{}"}),
+                _call(None, {"jsonPath": "$.options.reminders[0]", "numberValue": 10}),
+                _call(None, {"jsonPath": "$.options.reminders[]"}, {"jsonPath": "$.options{}"}),
+                _call(None, _text("$.tags[0]", "work")),
+                _call(None, {"jsonPath": "$.tags[]"}),
+                _call(None, {"jsonPath": "${}"}),
+                END,
+            ]
+        )
+
+    expected: Final = {"location": {"city": "Rome", "room": "B2"}, "options": {"reminders": [10]}, "tags": ["work"]}
+    assert calls[0].arguments == json.dumps(expected)
+    assert _warnings(caplog) == ()
 
 
 def test_entry_without_a_value_ends_the_open_string():
@@ -341,9 +422,7 @@ _LEAVES: Final = (
 )
 _VALUES: Final = st.recursive(
     _LEAVES,
-    lambda children: (
-        st.lists(children, min_size=1, max_size=4) | st.dictionaries(_KEYS, children, min_size=1, max_size=4)
-    ),
+    lambda children: st.lists(children, max_size=4) | st.dictionaries(_KEYS, children, max_size=4),
     max_leaves=12,
 )
 _ARGUMENTS: Final = st.dictionaries(_KEYS, _VALUES, max_size=5)
@@ -356,18 +435,7 @@ def _path(segments: tuple[str | int, ...]) -> str:
     )
 
 
-def _leaves(value: JsonValue, segments: tuple[str | int, ...] = ()) -> Iterable[tuple[tuple[str | int, ...], JsonLeaf]]:
-    if isinstance(value, dict):
-        for key, child in value.items():
-            yield from _leaves(child, (*segments, key))
-    elif isinstance(value, list):
-        for position, child in enumerate(value):
-            yield from _leaves(child, (*segments, position))
-    else:
-        yield segments, value
-
-
-def _entries(path: str, leaf: JsonLeaf, cuts: list[int]) -> Iterable[dict]:
+def _leaf_entries(path: str, leaf: JsonLeaf, cuts: list[int]) -> Iterable[dict]:
     if isinstance(leaf, str):
         bounds: Final = sorted({0, len(leaf), *(cut % (len(leaf) + 1) for cut in cuts)})
         yield from (_text(path, leaf[start:end], True) for start, end in zip(bounds, bounds[1:]))
@@ -380,11 +448,27 @@ def _entries(path: str, leaf: JsonLeaf, cuts: list[int]) -> Iterable[dict]:
         yield {"jsonPath": path, "numberValue": leaf}
 
 
+def _entries(value: JsonValue, segments: tuple[str | int, ...], cuts: list[int], end_markers: bool) -> Iterable[dict]:
+    if not isinstance(value, dict | list):
+        yield from _leaf_entries(_path(segments), value, cuts)
+        return
+    members: Final = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, child in members:
+        yield from _entries(child, (*segments, key), cuts, end_markers)
+    if end_markers or not value:
+        yield {"jsonPath": _path(segments) + ("{}" if isinstance(value, dict) else "[]")}
+
+
 @settings(max_examples=300, deadline=None)
-@given(arguments=_ARGUMENTS, cuts=st.lists(st.integers(min_value=0, max_value=40), max_size=4))
-def test_any_argument_object_streams_to_the_same_text_as_the_whole_call(arguments: dict, cuts: list[int]):
-    entries: Final = chain.from_iterable(_entries(_path(segments), leaf, cuts) for segments, leaf in _leaves(arguments))
-    parts: Final = [_call("f"), *(_call(None, entry) for entry in entries), END]
+@given(
+    arguments=_ARGUMENTS,
+    cuts=st.lists(st.integers(min_value=0, max_value=40), max_size=4),
+    end_markers=st.booleans(),
+)
+def test_any_argument_object_streams_to_the_same_text_as_the_whole_call(
+    arguments: dict, cuts: list[int], end_markers: bool
+):
+    parts: Final = [_call("f"), *(_call(None, entry) for entry in _entries(arguments, (), cuts, end_markers)), END]
 
     calls: Final = _stream(parts)
 

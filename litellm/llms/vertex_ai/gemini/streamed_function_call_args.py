@@ -2,6 +2,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 from functools import reduce
+from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -91,11 +92,21 @@ class _Scalar:
 
 
 @dataclass(frozen=True, slots=True)
+class _EmptyContainer:
+    is_array: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _NoValue:
     pass
 
 
-_Leaf: TypeAlias = _StringPiece | _Scalar | _NoValue
+_Value: TypeAlias = _StringPiece | _Scalar | _EmptyContainer
+_Leaf: TypeAlias = _Value | _NoValue
+
+_CONTAINER_MARKERS: Final = MappingProxyType(
+    {"{}": _EmptyContainer(is_array=False), "[]": _EmptyContainer(is_array=True)}
+)
 
 
 def _segment(match: re.Match[str]) -> Segment:
@@ -124,6 +135,14 @@ def _leaf(arg: PartialArg) -> _Leaf:
     return _NoValue()
 
 
+def _target(arg: PartialArg) -> tuple[JsonPath | None, _Leaf]:
+    leaf: Final = _leaf(arg)
+    marker: Final = _CONTAINER_MARKERS.get(arg.json_path[-2:])
+    if marker is None or not isinstance(leaf, _NoValue):
+        return parse_json_path(arg.json_path), leaf
+    return parse_json_path(arg.json_path[:-2]), marker
+
+
 def _escaped(text: str) -> str:
     return json.dumps(text, ensure_ascii=False)[1:-1]
 
@@ -148,6 +167,12 @@ def _accepts_member(container: _Container, segment: Segment) -> bool:
 
 def _open_ancestors(state: OpenCall, path: JsonPath) -> tuple[_Container, ...]:
     return tuple(container for container in state.containers if path[: len(container.path)] == container.path)
+
+
+def _completes_open_container(state: OpenCall, path: JsonPath, leaf: _Leaf) -> bool:
+    return isinstance(leaf, _EmptyContainer) and any(
+        container.path == path and container.is_array == leaf.is_array for container in state.containers
+    )
 
 
 def _appendable(state: OpenCall, path: JsonPath) -> bool:
@@ -205,12 +230,12 @@ def _continue_string(state: OpenCall, leaf: _Leaf, json_path: str) -> tuple[Open
             return (state if leaf.continues else replace(state, open_string=None)), _string_piece_text(leaf)
         case _NoValue():
             return replace(state, open_string=None), '"'
-        case _Scalar():
+        case _Scalar() | _EmptyContainer():
             verbose_logger.warning("Gemini streamed a non-string value into the open string at %s; dropped", json_path)
             return state, ""
 
 
-def _write_leaf(state: OpenCall, path: JsonPath, leaf: _StringPiece | _Scalar) -> tuple[OpenCall, str]:
+def _write_leaf(state: OpenCall, path: JsonPath, leaf: _Value) -> tuple[OpenCall, str]:
     ended, ended_text = _end_string(state)
     moved, moved_text = _move_to(ended, path)
     match leaf:
@@ -219,15 +244,18 @@ def _write_leaf(state: OpenCall, path: JsonPath, leaf: _StringPiece | _Scalar) -
             return opened, ended_text + moved_text + '"' + _string_piece_text(leaf)
         case _Scalar():
             return moved, ended_text + moved_text + leaf.json_text
+        case _EmptyContainer():
+            return moved, ended_text + moved_text + ("[]" if leaf.is_array else "{}")
 
 
 def _write(step: tuple[OpenCall, str], arg: PartialArg) -> tuple[OpenCall, str]:
     state, text = step
-    path: Final = parse_json_path(arg.json_path)
-    leaf: Final = _leaf(arg)
+    path, leaf = _target(arg)
     if path is not None and path == state.open_string:
         continued, continued_text = _continue_string(state, leaf, arg.json_path)
         return continued, text + continued_text
+    if path is not None and _completes_open_container(state, path, leaf):
+        return state, text
     if path is None or isinstance(leaf, _NoValue) or not _appendable(state, path):
         verbose_logger.warning("Gemini streamed an argument at %s that cannot be appended; dropped", arg.json_path)
         return state, text
