@@ -1,4 +1,8 @@
-import { autoRouterListKey } from "@/app/(dashboard)/hooks/models/useModels";
+import {
+  type AutoRouterDeployment,
+  autoRouterListKey,
+  useAutoRouterListCache,
+} from "@/app/(dashboard)/hooks/models/useModels";
 import { normalizeTierModels } from "./complexity_router_tiers";
 import {
   openAutoRouterAdvanced,
@@ -129,6 +133,7 @@ vi.mock("../networking", () => ({
   modelCostMap: vi.fn().mockResolvedValue({}),
   modelCreateCall: vi.fn().mockResolvedValue({}),
   modelAvailableCall: vi.fn().mockResolvedValue({ data: [] }),
+  modelInfoCall: vi.fn(async () => ({ data: (await mockFetchAllModelDeployments()) ?? [], total_pages: 1 })),
   testAutoRouterRouting: vi.fn(),
   validateAutoRouterConfig,
   getRouterSettingsCall,
@@ -139,10 +144,9 @@ vi.mock("@/components/llm_calls/fetch_models", () => ({
   fetchAutoRouterModels: mockFetchAvailableModels,
 }));
 
-vi.mock("@/app/(dashboard)/hooks/models/useModels", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/app/(dashboard)/hooks/models/useModels")>();
-  return { ...actual, fetchAllModelDeployments: mockFetchAllModelDeployments };
-});
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
+  default: () => ({ accessToken: null, userId: null, userRole: "Admin" }),
+}));
 
 vi.mock("./handle_add_auto_router_submit", () => ({
   handleAddAutoRouterSubmit: vi.fn(),
@@ -202,6 +206,35 @@ describe("AddAutoRouterTab", () => {
     mockFetchAllModelDeployments.mockResolvedValue([]);
     getRouterSettingsCall.mockResolvedValue({ current_values: {} });
     vi.mocked(modelCostMap).mockResolvedValue({});
+  });
+
+  it("keeps a router this client just created when the form re-reads the list from a stale worker", async () => {
+    mockFetchAllModelDeployments.mockResolvedValue([]);
+    const listKey = autoRouterListKey("", "Admin");
+    const created: AutoRouterDeployment = {
+      model_name: "just-created",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "created-1", db_model: true },
+    };
+    const cache: { confirmCreated?: (deployment: AutoRouterDeployment) => void } = {};
+    const Creator = () => {
+      cache.confirmCreated = useAutoRouterListCache().confirmCreated;
+      return null;
+    };
+    renderWithProviders(
+      <>
+        <Creator />
+        <Harness />
+      </>,
+    );
+    await waitFor(() => expect(testQueryClient.getQueryState(listKey)?.status).toBe("success"));
+    act(() => cache.confirmCreated?.(created));
+    const readsBeforeRefetch = mockFetchAllModelDeployments.mock.calls.length;
+
+    await act(() => testQueryClient.refetchQueries({ queryKey: listKey }));
+
+    expect(mockFetchAllModelDeployments).toHaveBeenCalledTimes(readsBeforeRefetch + 1);
+    expect(testQueryClient.getQueryData<AutoRouterDeployment[]>(listKey)).toEqual([created]);
   });
 
   it("swaps the tiers for the Switchyard fields and saves Switchyard through the same form", async () => {

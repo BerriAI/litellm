@@ -1,4 +1,4 @@
-import { useQuery, useInfiniteQuery, useQueryClient, UseQueryResult } from "@tanstack/react-query";
+import { queryOptions, useQuery, useInfiniteQuery, useQueryClient, UseQueryResult } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { createQueryKeys } from "../common/queryKeysFactory";
 import { modelInfoCall, modelHubCall, modelAvailableCall } from "@/components/networking";
@@ -221,7 +221,7 @@ interface ConfirmedAutoRouter {
 }
 
 const confirmedAutoRoutersKey = (userId: string | null, userRole: string | null) =>
-  [...modelKeys.all, "confirmedAutoRouters", { userId, userRole }] as const;
+  [...modelKeys.all, "confirmedAutoRouters", { ...(userId && { userId }), ...(userRole && { userRole }) }] as const;
 
 const deploymentId = (deployment: AutoRouterDeployment): string | null => deployment.model_info?.id ?? null;
 
@@ -248,30 +248,37 @@ const reconcileConfirmed = (
   }));
 };
 
-const useDeployments = <TSelected>(
-  select: (deployments: AutoRouterDeployment[]) => TSelected,
-): UseQueryResult<TSelected, Error> => {
-  const { accessToken, userId, userRole } = useAuthorized();
-  const queryClient = useQueryClient();
-  return useQuery<AutoRouterDeployment[], Error, TSelected>({
+export const autoRouterListQueryOptions = (
+  accessToken: string | null,
+  userId: string | null,
+  userRole: string | null,
+) =>
+  queryOptions({
     queryKey: autoRouterListKey(userId, userRole),
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ signal, client }): Promise<AutoRouterDeployment[]> => {
       const fetched = await fetchAllModelDeployments(accessToken!, userId!, userRole!);
       const confirmedKey = confirmedAutoRoutersKey(userId, userRole);
-      const previous = queryClient.getQueryData<ConfirmedAutoRouter[]>(confirmedKey);
+      const previous = client.getQueryData<ConfirmedAutoRouter[]>(confirmedKey);
       if (previous === undefined || signal.aborted) return fetched;
       const confirmed = reconcileConfirmed(previous, fetched, Date.now());
-      queryClient.setQueryData(confirmedKey, confirmed);
+      client.setQueryData(confirmedKey, confirmed);
       const listed = new Set(fetched.map(deploymentId));
       const missing = confirmed.filter((entry) => !listed.has(deploymentId(entry.deployment)));
       return [...fetched, ...missing.map((entry) => entry.deployment)];
     },
+  });
+
+const useDeployments = <TSelected>(
+  select: (deployments: AutoRouterDeployment[]) => TSelected,
+): UseQueryResult<TSelected, Error> => {
+  const { accessToken, userId, userRole } = useAuthorized();
+  return useQuery({
+    ...autoRouterListQueryOptions(accessToken, userId, userRole),
     enabled: Boolean(accessToken && userId && userRole),
     select,
   });
 };
 
-/** Keeps the auto-router list in step with writes this client made, without waiting on a refetch. */
 export const useAutoRouterListCache = () => {
   const queryClient = useQueryClient();
   const { userId, userRole } = useAuthorized();

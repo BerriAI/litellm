@@ -28,7 +28,7 @@ import { canCreateAutoRouterForTeam, canModifyModel, type ModelWriteScope } from
 import TeamDropdown from "../common_components/team_dropdown";
 import { type AddAutoRouterValues, handleAddAutoRouterSubmit } from "./handle_add_auto_router_submit";
 import { fetchAutoRouterModels, fetchAvailableModels, type ModelGroup } from "@/components/llm_calls/fetch_models";
-import { autoRouterListKey, fetchAllModelDeployments } from "@/app/(dashboard)/hooks/models/useModels";
+import { autoRouterListQueryOptions } from "@/app/(dashboard)/hooks/models/useModels";
 import type { AutoRouterDeployment } from "@/app/(dashboard)/hooks/models/useModels";
 import ComplexityRouterConfig, {
   ComplexityRouterConfigValue,
@@ -252,8 +252,7 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
     isError: deploymentsError,
     refetch: refetchDeployments,
   } = useQuery({
-    queryKey: autoRouterListKey(userId ?? "", userRole),
-    queryFn: () => fetchAllModelDeployments(accessToken, userId ?? "", userRole),
+    ...autoRouterListQueryOptions(accessToken, userId ?? "", userRole),
     enabled: Boolean(accessToken),
   });
   const { data: aliasTargets = NO_ALIASES, isLoading: aliasesLoading } = useQuery({

@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
-import { autoRouterListKey, fetchAllModelDeployments } from "@/app/(dashboard)/hooks/models/useModels";
+import { autoRouterListQueryOptions } from "@/app/(dashboard)/hooks/models/useModels";
 import DecisionModelSelect from "../add_model/DecisionModelSelect";
 import { AutoRouterAvailabilityContext, useAutoRouterAvailability } from "../add_model/AutoRouterAvailability";
 import AutoRouterClassifierTabs from "../add_model/AutoRouterClassifierTabs";
@@ -261,8 +261,7 @@ const EditClassifierTabs = ({
   const { userId } = useAuthorized();
   const hasDeployment = Boolean(value.jev_classifier_config?.deployment_name);
   const { data: deployments } = useQuery({
-    queryKey: autoRouterListKey(userId ?? "", userRole),
-    queryFn: () => fetchAllModelDeployments(accessToken, userId ?? "", userRole),
+    ...autoRouterListQueryOptions(accessToken, userId ?? "", userRole),
     enabled: Boolean(isVisible && accessToken && hasDeployment),
   });
   return (
