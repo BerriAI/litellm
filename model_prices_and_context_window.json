@@ -51459,6 +51459,10 @@
         "supports_function_calling": true,
         "supports_tool_choice": true
     },
+    "nvidia_nim/thinkingmachines/inkling-2-small": {
+        "litellm_provider": "nvidia_nim",
+        "source": "https://integrate.api.nvidia.com/v1/models"
+    },
     "nvidia_nim/writer/palmyra-creative-122b": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
@@ -86199,6 +86203,8 @@
         "cache_read_input_token_cost_batches": 1e-07,
         "cache_read_input_token_cost_flex": 1e-07,
         "cache_read_input_token_cost_priority": 3.6e-07,
+        "deprecation_date": "2026-12-15",
+        "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "google_maps_grounding_cost_per_query": 0.014,
         "input_cost_per_token": 4e-06,
         "input_cost_per_token_batches": 2e-06,
@@ -86218,6 +86224,7 @@
         "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "successor_model": "gemini/gemini-4-carbon",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/completions"
@@ -86372,15 +86379,15 @@
         "web_search_billing_unit": "per_query"
     },
     "github_copilot/gemini-4-argon": {
-        "cache_read_input_token_cost": 1e-07,
+        "cache_read_input_token_cost": 2e-07,
         "deprecation_date": "2026-12-14",
         "deprecation_source": "https://github.blog/changelog/2026-11-13-upcoming-deprecation-of-selected-github-copilot-models-in-december",
-        "input_cost_per_token": 2e-06,
+        "input_cost_per_token": 4e-06,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 983040,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 1e-05,
+        "output_cost_per_token": 2e-05,
         "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
         "successor_model": "github_copilot/gemini-4-carbon",
         "supported_endpoints": [
