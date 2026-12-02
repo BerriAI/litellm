@@ -9,6 +9,7 @@ mod envelope_binding;
 pub(crate) mod features;
 mod jobs;
 mod round;
+mod semantic_filter;
 mod server_credentials;
 mod settings;
 mod stdio_inputs;

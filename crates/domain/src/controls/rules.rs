@@ -10,6 +10,8 @@ pub enum Capability {
     ByokRequest,
     RedactionOptOut,
     TransformDebug,
+
+    SemanticFilterOptOut,
 }
 
 persisted_names!(Capability, name, {
@@ -18,6 +20,8 @@ persisted_names!(Capability, name, {
     ByokRequest => "byok_request",
     RedactionOptOut => "redaction_opt_out",
     TransformDebug => "transform_debug",
+
+    SemanticFilterOptOut => "semantic_filter_opt_out",
 });
 
 /// A switch in the target model group's `RoutingPolicy` that a `GroupOpt` control needs.
@@ -121,6 +125,7 @@ pub enum ControlField {
     AgentId,
     SemanticFilter,
     SemanticFilterTools,
+    SemanticFilterOptOut,
 }
 
 /// One row of the static table: dotted path in the `litellm` object, rule, header form.
@@ -131,7 +136,7 @@ struct Row(
 );
 
 impl ControlField {
-    pub const ALL: [ControlField; 47] = [
+    pub const ALL: [ControlField; 48] = [
         ControlField::Fallbacks,
         ControlField::ContextWindowFallbacks,
         ControlField::ContentPolicyFallbacks,
@@ -179,6 +184,7 @@ impl ControlField {
         ControlField::AgentId,
         ControlField::SemanticFilter,
         ControlField::SemanticFilterTools,
+        ControlField::SemanticFilterOptOut,
     ];
 
     fn row(self) -> Row {
@@ -295,6 +301,11 @@ impl ControlField {
                 "x-litellm-semantic-filter-tools",
                 Open,
                 Some(("semantic-filter-tools", List)),
+            ),
+            ControlField::SemanticFilterOptOut => Row(
+                "x-litellm-semantic-filter",
+                ControlRule::Capability(C::SemanticFilterOptOut),
+                None,
             ),
         }
     }

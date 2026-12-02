@@ -1357,6 +1357,14 @@ fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
         set(&mut headers, "x-litellm-applied-policies", &applied);
         set(&mut headers, "x-litellm-policy-sources", &sources);
     }
+    for (name, value) in &source.extra {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
     if let Some(cost) = &source.response_cost {
         set(
             &mut headers,
