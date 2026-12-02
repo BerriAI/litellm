@@ -1,0 +1,63 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT trace_id AS \"trace_id!\",\n                      (extract(epoch FROM min(started_at)) * 1000000)::bigint AS \"first_us!\",\n                      (extract(epoch FROM max(started_at)) * 1000000)::bigint AS \"last_us!\",\n                      count(*) AS \"spans!\",\n                      count(*) FILTER (WHERE outcome <> 'success') AS \"errors!\",\n                      COALESCE(sum(duration_ms), 0)::bigint AS \"duration_ms!\"\n                 FROM request_logs\n                WHERE started_at >= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'\n                  AND started_at < timestamptz 'epoch' + $2::bigint * interval '1 microsecond'\n                  AND trace_id IS NOT NULL\n                  AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)\n                       OR ((user_id = $7 OR key_id IN (SELECT id FROM api_keys WHERE owner_user_id = $7))\n                           AND team_id = ANY($8))\n                       OR key_id = $9)\n                GROUP BY trace_id\n               HAVING ($10::bigint IS NULL\n                       OR (min(started_at), trace_id)\n                          < (timestamptz 'epoch' + $10::bigint * interval '1 microsecond', $11::text))\n                ORDER BY min(started_at) DESC, trace_id DESC\n                LIMIT $12",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "trace_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "first_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "last_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "spans!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "errors!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "duration_ms!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "Uuid",
+        "UuidArray",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d75a3d0a3b97a339ccb8673dbab723601b85715d4da475cbca1e086e342acc29"
+}
