@@ -218,7 +218,7 @@ impl AdminRig {
             SecretValue::new(base._db.url()),
             format!("litellm-test-http-admin-{}", Ulid::new()),
         );
-        let (_reloader, snapshot) = Reloader::new(
+        let (mut reloader, snapshot) = Reloader::new(
             source,
             PgCatalogStore::new(&base.pools, Arc::new(UlidGen)),
             SystemClock,
@@ -227,6 +227,7 @@ impl AdminRig {
                 deadline: Duration::from_secs(120),
             },
         );
+        reloader.start().await.unwrap();
         let limiter = RedisLimiter::new(
             base.client.clone(),
             KeySpace::new(base.redis.prefix()),
