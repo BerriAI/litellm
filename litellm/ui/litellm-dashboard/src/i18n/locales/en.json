@@ -3844,7 +3844,7 @@
       "searchPlaceholder": "Search by budget ID…",
       "emptyState": {
         "title": "No budgets yet",
-        "description": "Create a budget to set spend, TPM and RPM limits for customers.",
+        "description": "Create a budget to set spend, TPM and RPM limits for keys, customers, organizations, projects and tags.",
         "noMatchTitle": "No matching budgets",
         "noMatchDescription": "No budget matches your search or filters."
       },

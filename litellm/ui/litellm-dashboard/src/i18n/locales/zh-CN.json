@@ -3844,7 +3844,7 @@
       "searchPlaceholder": "按预算 ID 搜索…",
       "emptyState": {
         "title": "暂无预算",
-        "description": "创建预算，为客户设置费用、TPM 和 RPM 限额。",
+        "description": "创建预算，为密钥、客户、组织、项目和标签设置费用、TPM 和 RPM 限额。",
         "noMatchTitle": "没有匹配的预算",
         "noMatchDescription": "没有符合搜索或筛选条件的预算。"
       },
