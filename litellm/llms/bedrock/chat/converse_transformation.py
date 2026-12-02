@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_tools_pt,
     assistant_turns_as_converse_sends_them,
     make_valid_bedrock_tool_name,
+    original_bedrock_tool_names,
     user_turns_as_converse_sends_them,
 )
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
@@ -158,7 +159,6 @@ from ..common_utils import (
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
     get_anthropic_beta_from_headers,
-    get_bedrock_tool_name,
     is_bedrock_application_inference_profile_arn,
     normalize_bedrock_opus_output_config_effort,
 )
@@ -290,6 +290,15 @@ def _with_the_response_format_tool(
         if _JSON_OBJECT.validate_python(tool.get("function", {})).get("name") == RESPONSE_FORMAT_TOOL_NAME
     )
     return {"tools": [*response_format_tools, *sent_tools]} if response_format_tools else {}
+
+
+def converse_original_tool_names(
+    optional_params: Mapping[str, object], messages: Iterable[object]
+) -> Mapping[str, str]:
+    tools: Final = _with_extra_body_fields(optional_params, True).get("tools")
+    return original_bedrock_tool_names(
+        _TOOLS_AS_RECEIVED.validate_python(tools) if isinstance(tools, list) else (), messages
+    )
 
 
 def _bad_request(message: str) -> litellm.exceptions.BadRequestError:
@@ -3288,7 +3297,7 @@ class AmazonConverseConfig(BaseConfig):
         return message, returned_finish_reason
 
     def _translate_message_content(
-        self, content_blocks: list[ContentBlock]
+        self, content_blocks: list[ContentBlock], original_tool_names: Mapping[str, str]
     ) -> tuple[
         str,
         list[ChatCompletionToolCallChunk],
@@ -3321,11 +3330,9 @@ class AmazonConverseConfig(BaseConfig):
                 if _content_str is not None:
                     content_str += _content_str
             if "toolUse" in content:
-                ## check tool name was formatted by litellm
                 _response_tool_name = content["toolUse"]["name"]
-                response_tool_name = get_bedrock_tool_name(response_tool_name=_response_tool_name)
                 _function_chunk = ChatCompletionToolCallFunctionChunk(
-                    name=response_tool_name,
+                    name=original_tool_names.get(_response_tool_name, _response_tool_name),
                     arguments=json.dumps(content["toolUse"]["input"]),
                 )
 
@@ -3581,7 +3588,10 @@ class AmazonConverseConfig(BaseConfig):
                 tools,
                 reasoningContentBlocks,
                 citationsContentBlocks,
-            ) = self._translate_message_content(message["content"])
+            ) = self._translate_message_content(
+                message["content"],
+                converse_original_tool_names(_JSON_OBJECT.validate_python(optional_params), messages),
+            )
 
         # Initialize provider_specific_fields if we have any special content blocks
         provider_specific_fields: Final[dict[str, object]] = {}

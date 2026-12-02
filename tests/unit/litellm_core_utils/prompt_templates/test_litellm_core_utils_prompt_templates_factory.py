@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     llama_2_chat_pt,
     make_valid_bedrock_tool_name,
     map_system_message_pt,
+    original_bedrock_tool_names,
     ollama_pt,
     parse_mime_type,
     prompt_factory,
@@ -5830,6 +5831,79 @@ def test_make_valid_bedrock_tool_name_preserves_hyphens():
         make_valid_bedrock_tool_name("CreateCaseKnowledgeArticle_foTWsqR6yDt-OnSsvR5e6Q")
         == "CreateCaseKnowledgeArticle_foTWsqR6yDt-OnSsvR5e6Q"
     )
+
+
+def _weather_function(name: str) -> dict:
+    return {"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}
+
+
+def _assistant_calling(name: str) -> dict:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": name, "arguments": "{}"}}],
+    }
+
+
+@pytest.mark.parametrize(
+    ("tools", "messages", "expected"),
+    [
+        pytest.param([_weather_function("get.weather")], [], {"get_weather": "get.weather"}, id="declared-renamed"),
+        pytest.param(
+            [{"name": "get weather", "input_schema": {"type": "object"}}],
+            [],
+            {"get_weather": "get weather"},
+            id="anthropic-shape-renamed",
+        ),
+        pytest.param([_weather_function("get_weather")], [], {}, id="valid-name-kept"),
+        pytest.param([], [_assistant_calling("get.weather")], {"get_weather": "get.weather"}, id="history-renamed"),
+        pytest.param(
+            [],
+            [
+                litellm.Message(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[{"id": "call_1", "type": "function", "function": {"name": "get.weather", "arguments": "{}"}}],
+                )
+            ],
+            {"get_weather": "get.weather"},
+            id="history-replayed-response-message",
+        ),
+        pytest.param(
+            [_weather_function("get.weather")],
+            [_assistant_calling("get:weather")],
+            {"get_weather": "get.weather"},
+            id="declared-beats-history",
+        ),
+        pytest.param(
+            [_weather_function("get_weather")], [_assistant_calling("get.weather")], {}, id="declared-as-is-beats-history"
+        ),
+        pytest.param(
+            [{"toolSpec": {"name": "get_weather", "inputSchema": {"json": {"type": "object"}}}}],
+            [_assistant_calling("get.weather")],
+            {},
+            id="bedrock-tool-spec-beats-history",
+        ),
+        pytest.param(
+            [{"type": "web_search_20250305", "name": "web_search"}],
+            [_assistant_calling("web.search")],
+            {},
+            id="anthropic-server-tool-beats-history",
+        ),
+        pytest.param([_weather_function("")], [], {}, id="unnamed-function-tool"),
+        pytest.param(
+            [{"cachePoint": {"type": "default"}}, _weather_function("get.weather")],
+            [],
+            {"get_weather": "get.weather"},
+            id="cache-point-entry-skipped",
+        ),
+        pytest.param([], [{"role": "user", "content": "get.weather"}], {}, id="no-tool-calls"),
+    ],
+)
+def test_original_bedrock_tool_names_maps_back_only_the_names_this_request_renamed(
+    tools: list, messages: list, expected: dict
+):
+    assert dict(original_bedrock_tool_names(tools, messages)) == expected
 
 
 def test_bedrock_tool_name_sanitized_consistently_in_tools_and_tool_use():
