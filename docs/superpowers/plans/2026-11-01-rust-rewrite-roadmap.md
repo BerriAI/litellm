@@ -212,6 +212,7 @@
   - 来源 IP（经 §8.21.9 可信代理解析）接入 `bootstrap`、`authenticate`、`authenticate_admin`；
   - 组织默认 EndUser 策略的写入必须同事务递增 `organizations.version`，EndUser 删除必须同事务递减 `org_end_user_quota.used`。
 - **P6 转来（执行期回写，P6 计划 D1、D25、E-T31-1、Task 32）**：① 管理 API 在 P6 的 `api-http::admin` 骨架上扩展（`AdminAuth`、`Idempotency-Key`、`If-Match`、游标分页、统一错误信封），不另建；`utoipa` 派生在 P10 补（P6 的 handler 只用 serde 类型）；`me/playground-keys`、`me/provider-connections`、`me/mcp-servers` 在 P10。② model group `admission` 的管理写入经 `Gate::check_write`（D-P4 的写入侧，D25），key 更新接口落地时同样经 `Gate::check_write`（`scoped_ip_allowlist`、`key_route_acl` 的收窄、扩大、删除写入点）。③ `AdminAuth` 目前用 `public_context` 构造请求上下文，没有身份头与 webhook 头名称，P10 扩展管理面时必须把 `AuthHeaderNames` 接入 `AdminAuth`，或明确管理面不接受可信头与 webhook 认证并回写设计 §8.21.8。④ `POST /admin/v1/identity-providers/{id}/jwks/refresh` 只刷新受理请求的实例，P10 若要求跨实例即时刷新需要新增全局失效通道。
+- **执行期回写（P10 收尾，计划 Task 47、48，2026-12-02）**：① **范围调整**（计划"阶段边界"表）：身份与会话资源、`mcp-*` 与 `oauth-clients`、集成与告警与 guardrail、平台功能资源分别留在 P6、P7、P8、P9，P10 交付其余管理资源与控制台的全部页面；`me/mcp-servers` 与 MCP 访问组成员的合并以 `integration-notes-2026-12-01` 为准（只挂租户路由的 `access-groups`，成员写入同时接受 `model_group_ids` 与 `mcp_server_ids`）。② **新增交付**：Task 46b（PITR 维护开关 `billing.maintenance` 与账本幂等导入，只有 platform_admin 可导入）。③ **仍未交付**（阻塞项与设计待决，见计划"P10 收尾记录"）：trace 读取路由（P9 Task 53b 的 `TraceReadRepo` 不在树内）、控制台"not available"功能键、按 key 与 team 的能力存储（设计 §8.12 待定，保持全局）、Playwright 对 39 页的端到端（只覆盖壳、会话、Aria 与四个数据页批）。④ **live 欠账**登记于 `docs/superpowers/live-acceptance-register.md` §95、§98、§99、§100、§103，另见计划"live 与欠账"表；这些行保持"实现中"，不记"已验收"。
 - **入口**：P2–P9 用例层就绪。
 - **退出**：控制台 Playwright 端到端用例、请求日志洪泛/队列满/正文读取权限行通过；A.2 管理能力域、A.3.11 验收。
 - **依赖**：P2–P9。
@@ -273,6 +274,8 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | provider 凭证 | P3 Task 34–44 | 15 个样板 provider 的录制与回放 | 同上 | 用户提供凭证后按 Task 33 流程录制（未在本次决定内，仍待用户提供） |
 | 真实 DNS 域名 | P6 Task 22 的两个 live 用例 | 真实 `TxtResolver` | 解析器超时与真实应答未测 | 提供可写 TXT 的测试域名与 `LITELLM_TEST_DNS_TXT_*` |
 | P4 的真实上游与 G3 | P4 Task 7、9、10、11、17、19、21、22、25、26、28 | Responses、Realtime、Files、Batches、微调、视频、媒体、assistants 族、Gemini 原生与 passthrough 对真实字节的验收；官方 SDK 的 Responses 全流程、文件与 batch 创建、Realtime 回合；G3 完整混合负载（`xtask/bench/g3_hot_account.js`，本机无 `k6`） | 适配器与计费只有单元与类型化桩验证，用量解析与线格式未对真实字节核对；`p4_exit.rs` 另有六个名字未写（验证欠账） | 提供各 provider 的凭证变量并在 `release` 模式通过 `e2e::p4_*_live`、`e2e::p4_sdk_live`、`e2e::p4_exit` 的 live 用例，用户在 adr_007 第 2 节环境运行 G3；清单见 live 登记第 8 至 16 节 |
+
+| P10 的浏览器、npm 网络与真实对端 | P10 Task 14、15、21、36 至 45、48 | Playwright 对 39 页的真实 cookie、CSRF、CSP 与布局；`LITELLM_TEST_NETWORK=1` 下的 `npm audit` 与页面 vitest；真实 GitHub 设备授权；真实上游手动健康检查；Keycloak 页面；邀请邮件真实投递；非本机 PG 副本 | 控制台逐页三态只有 jsdom 与真实网关进程验证；个人连接与健康检查的真实对端未测 | 见 P10 计划"live 与欠账"表与 `live-acceptance-register.md` §95、§98、§99、§100、§103（清偿条件逐项写在那里） |
 
 执行规则：① 依赖上述环境的任务正常实现，不得因环境缺失而停工或降低实现标准；② 其 live 用例必须真实编写（不得用模拟 IdP 或模拟上游替代，也不得删除），环境缺失时跳过；③ 每个这类任务的报告与评审必须列出被跳过的用例名；④ 评审对此类任务按"无 live 验证"加严：只靠静态推演与本地夹具的部分，必须有更多的负向用例与改坏验证；⑤ Task 45 / Task 32（P6）/ P12 回写时，把本表带入验收行（保持"实现中"）。
 

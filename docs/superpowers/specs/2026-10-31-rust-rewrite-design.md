@@ -2725,6 +2725,17 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 
 **权限模型 [设计方决定]**：权限名统一为 `<resource>:<action>`，action 只有 `read`、`write`（创建、更新、删除）和少数特权动作（如 `keys:rotate`、`billing:resolve`、`request_logs:read_body`）。角色到权限的映射是 domain 中的静态表（§6.2 的扩展），按"作用域 × 权限"判定。下表"作用域"一列说明谁可以执行 write：`P` 为 platform_admin，`O` 为 org_admin（只限本组织资源），`T` 为 team_admin（只限本团队），`M` 为 member（只限自己的对象），`B` 为 billing_admin。read 默认对同一作用域下的 viewer 角色开放，`platform_viewer` 可读一切，但读正文类权限（`request_logs:read_body`）例外。门控列只使用 §8.17.4 表 C 已定义的 `FeatureId` 或 §8.17.9 的 limit，逐处映射以 §8.17.4 表 A、表 C 为准；"—（核心）"表示该能力属 §8.17.2 核心清单，或旧系统虽有授权判定或 premium 提示但 §8.17.4 已归核心，不受控；"—"表示新旧系统都不受控。
 
+**实现期回写（P10 收尾，Task 47，来源为 P10 台账与 `docs/superpowers/integration-notes-2026-12-01.md`）** **[设计方决定]**：
+- **列表与拒绝的形态**：列表资源的行是"调用方可见的行"（`visible_scope` 的模型），调用方一行也读不到时返回 200 与空页，不返回 403（403 会告诉调用方这些行存在）；整体受权限门控的读（`settings`、`ui-settings`、报表类）与写返回 403。读取对"不存在"与"不可见"一律 404，写入对二者一律 403（计划 D3）。
+- **从未写入的设置**：`settings/{namespace}`、`ui-settings`、`hub-settings` 从未写入时 `GET` 返回 404，不返回服务端默认值；控制台把 404 当作"尚未写入"，显示空文档，首次 `PUT` 不带 `If-Match`。
+- **P8 路由器的认证**：`integrations`（含 `exports`、`policies`、`consents`）、`alerting`（`alert-channels` 等）、`guardrails`、`guardrail-lists`（`content-filter-lists`）与 identity、models、tenancy 路由一样取 `AdminAuthority`：API key 走既有 API 认证链；没有 key 时认 session cookie，且不安全方法还需 CSRF token；认证失败的错误体是管理面信封。每条路由的权限仍由用例决定，边缘层不判断。拒绝的形态不同：`integrations`（`app::integrations::admin`）与 `guardrails`（`app::guardrails::admin`）对"无权读取"的行隐藏为 404（key scope 不足仍为 403），`alerting`（`app::alerting::admin`）一律 403。`api-http::ops` 的 `/health/backlog`、`/health/shared-status` 是数据面运维端点，只认排空令牌或 platform_admin key，不接 session。
+- **Agent 管理路由的挂载**：`/admin/v1/agents` 只挂在管理侧，即 `Role::All` 与 `Role::Admin`，`Role::DataPlane` 没有；只有同时服务数据面的实例用推理管线做语义检索，仅管理侧的实例以"语义检索不可用"拒绝。
+- **个人 provider 连接是自助资源**：`me/provider-connections`（list/start/poll/delete）对任何 console session 开放，作用域是自己（`owner_user` 等于调用方），与角色无关；key 与外部调用方一律不可。这是 §8.11.1 `me` 行"已登录即可、自己"的落地，不是 `member` 角色或平台角色的权限。
+- **组织资料更新**：`organizations:update_profile` 只允许 org_admin 改本组织的 `name`；`allowed_models`、终端用户开关、组织限额与 search-tools 的 `deny_by_default` 仍是 `organizations:write`，只有 platform_admin（表中已写）。
+- **能力集合保持全局**：`api_keys.capabilities` 与 `teams.capabilities` 两列不加（OD-17 不采纳）；§8.12 的全局 `[inference].capabilities` 是唯一来源，由 `RbacCapabilities` 取代 `PlatformCapabilities` 装配（平台表作为每个 principal 的基线）。`domain::permissions::effective_capabilities` 已备好 key 与 team 的并集，等 RBAC 提供按 key、按 team 的能力存储（需要设计决定）时再接。
+- **可自助加入的 team（OD-18）**：`teams.joinable` 默认 false，由 P、O 设置；`GET teams?joinable=true` 只列"可加入、未删除、非系统、未封锁、调用方已在其组织内有成员关系且尚未加入"的 team；`POST teams/{id}/join` 仅 console session，一个事务内锁定 team 并重查这些条件，加入角色固定为 `member`，写审计与组织 revision；重复加入返回既有成员关系，其他情形（含 team 不存在）一律 403。`teams/{id}/member-permissions`（OD-19）只读，返回 `member` 角色的有效权限名集合，没有 PUT，旧 `/team/permissions_*` 记不适用。
+- **其他**：`system/egress-ips`（OD-21）的来源是引导配置 `[system] egress_ips`（部署方声明，只读返回）。租户默认值与成员批量添加见 §8.11.2 的 P10 回写；限额模板被 `end_users`、`api_keys`（谱系根行）、`teams` 的 `limit_template_id` 列引用，与内联 `limit_policy` 互斥，加载 Principal 与快照时模板取代内联值，被引用的模板不能删除（409 `cascade_conflict`，计划 D19）。`request_logs` 的 `client_kind` 取值为 `claude_code`、`codex`、`cursor`、`openai_sdk`、`anthropic_sdk`、`browser`、`curl`、`other`，按 User-Agent 子串由最具体者优先判定（`domain::request_log::client_kind`，设计只点名 claude-code、codex、cursor，其余类为本回写所定）。
+
 #### 8.11.1 身份、会话与访问（`app::identity`）
 
 | 资源 | 操作 | 权限 | 作用域 | 门控 |
@@ -2735,7 +2746,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 | 网关授权服务器端点（§8.10.12） | `/.well-known/*` discovery、`/register`（DCR）、`/authorize`、`/token`、`/revoke`、`/oauth/device_authorization`；CLI 与 MCP 客户端共用（§8.27.1） | 公开（受限流） | — | — |
 | `oauth-clients` | list、revoke（查看与吊销 CLI 与 MCP 客户端在 §8.10.12 授权服务器上的授权，表 `oauth_clients`、`oauth_grants`） | `oauth_clients:read/write` | P；M（只限自己的授权） | — |
 | 身份资源（§8.21.14） | `identity-providers`（含 `role-mappings`、`scim-tokens`、`scim-guard`、`scim-group-links`、`test`、`debug-login`、`jwks/refresh`；kind 覆盖 OIDC、SAML、SCIM、JWT、OAuth2 introspection、oauth2-proxy、认证 webhook）、`org-email-domains`、`jwt-key-mappings`、`user-identities`、`platform-settings/auth`（平台 IP 白名单、密码策略、登录限流、会话）、`organizations/{id}/auth-policy`、`sessions` | 见 §8.21.12 | P；O（组织级） | 见 §8.21.2 |
-| `invitations` | list、update、revoke；create 在 P8 邮件通道就绪前不暴露（§8.23.23）；领取走 `/onboarding/*`，没有 `/auth/v1/invitations/{token}`（§8.21.14） | `invitations:write` | P；O；T | — |
+| `invitations` | list、update、revoke、`POST invitations/{id}/resend`（换新链接并重投，限流类别 `Expensive`）；create 在 P8 邮件通道就绪前不暴露（§8.23.23）；领取走 `/onboarding/*`，没有 `/auth/v1/invitations/{token}`（§8.21.14）；已登录的现有账户用 `POST me/invitations/accept` 加入（只加成员关系，不建用户、不改密码；邮箱须等于当次 SSO 断言且 `email_verified` 为真的邮箱，本地密码账户不可；角色上限按邀请者当时的角色重新校验；OD-5，P10 Task 15） | `invitations:write` | P；O；T | — |
 
 #### 8.11.2 租户与成员（`app::admin::tenancy`）
 
@@ -2820,7 +2831,8 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 | `spend`、`spend/events`、`spend/exports` | 原有（§8.11）；`scope_type` 增加 `agent`、`project`、`end_user` | `spend:read` | P；B；O；T；M（自己） | **核心**，不设 FeatureId：旧 `/spend/report`、`/global/spend/report` 的 premium 判定（`P/spend_tracking/spend_management_endpoints.py:1526,1841`）在 §8.17.4 表 A 已归核心（§8.17.2 计费），跨组织范围只由 RBAC（`platform_*`）决定 **[设计方决定]** |
 | `budget-balances` | 原有 | `spend:read` | 同上 | — |
 | `billing-operations` | 原有（查询、`resolve`） | `billing:read`、`billing:resolve` | P；B | — |
-| `request-logs` | list、get、`body`（§8.26.5） | `request_logs:read`、`request_logs:read_body` | P；O；T；M（自己）；B（不含 body） | —（核心：正文保留与脱敏设置在 §8.17.4 表 A 无对应判定点） |
+| `billing-imports` | `POST`（PITR 恢复后，在维护模式下按原 `operation_id`、`event_id` 幂等导入可信记录，§13.1；必带 `Idempotency-Key`）。**实现期回写（P10，Task 46b，协调者裁定 2026-12-01）**：只有 platform_admin 可导入，`billing_admin` 不可（导入写账本与预算账户，范围大于人工核对） | `billing:import` | P | — |
+| `request-logs` | list、get、`body`（§8.26.5） | `request_logs:read`、`request_logs:read_body` | P；O；T；M（自己）；B（不含 body）。**`request_logs:read_body` 只有 P**（org_admin、team_admin、member、billing_admin、platform_viewer 均无；实现期回写 P10，协调者裁定 2026-12-01，取较严的失败关闭读法，`oa_body` 用例钉住） | —（核心：正文保留与脱敏设置在 §8.17.4 表 A 无对应判定点） |
 | `sessions/{id}/request-logs` | list（会话视图，供 `debug` 命令使用） | `request_logs:read` | 同上 | — |
 | `request-logs/erasure` | `POST`（按 user 或 end-user 删除正文、匿名化标识） | `request_logs:erase` | P；O | — |
 | `analytics/*` | `overview`、`requests`、`errors`、`cache`、`model-insights`、`tags`、`user-agents`、`tools`、`guardrails(/{id})`、`prompt-caching(/leaky-keys)` | `analytics:read` | P；B；O；T（范围内） | — |
@@ -6024,7 +6036,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 不能自引用；不能成环（domain 检查整张 fallback 图）；
   - 目标必须对该组的 owner 可用：全局组只能指向全局组；组织私有组可以指向本组织私有组，或已授权给本组织的全局组。
 - RBAC：全局组需 platform_admin，私有组需 org_admin。
-- 写入递增 `config_revision`，即时生效。旧系统"配置文件所有的键只能改 router、不写 DB"的情形，在新系统中对应 seed 管理的组，返回 409。
+- 写入递增 `config_revision`，即时生效。旧系统"配置文件所有的键只能改 router、不写 DB"的情形，在新系统中没有对应对象：P1 D27 规定 seed 只一次性导入，导入的行是普通 DB 行，所以没有"seed 管理的组"，也没有对应的 409（实现期回写 P10，OD-20）。
 
 ---
 
@@ -6588,7 +6600,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | 页面 | 用途与功能 | 新 API | 门控 | 旧 API（证据） |
 |---|---|---|---|---|
 | `/login` | 本地密码登录，OIDC/SAML SSO 跳转，未初始化时进入 bootstrap 向导 | `GET /ui/v1/config`；`GET /auth/v1/providers`；`POST /auth/v1/local/login`；`GET /auth/v1/oidc/{provider_id}/login`、`/auth/v1/saml/{provider_id}/login`（§8.21.14）；`POST /admin/v1/bootstrap` | SAML：`saml_sso`；组织级 IdP：`org_idp`；受控 IdP 通道计入 limit `max_idp_users`（§8.17.9）；平台级 OIDC 与本地登录：—（核心） | `/v2/login`、`/fallback/login`、`/litellm/.well-known/litellm-ui-config`、`/sso/get/ui_settings` |
-| `/onboarding` | 受邀用户打开邀请链接，设置密码或绑定 SSO，然后进入控制台 | `GET /auth/v1/invitations/{token}`；`POST /auth/v1/invitations/{token}/claim` | — | `/onboarding/get_token`（ENT）、`/onboarding/claim_token` |
+| `/onboarding` | 受邀用户打开邀请链接，设置密码或绑定 SSO，然后进入控制台 | `GET /onboarding/get_token?invite_link=`；`POST /onboarding/claim_token`（P6 已交付的实际路径，§8.23.23；OD-10）；已登录的现有账户：`POST /admin/v1/me/invitations/accept` | — | `/onboarding/get_token`（ENT）、`/onboarding/claim_token` |
 | `/chat` | 面向普通用户的对话工作台：选择模型、多轮对话、挂接 MCP server、附件 | `POST me/playground-keys`；数据面 `/v1/chat/completions`、`/v1/responses`、`GET /v1/models`；`/mcp`；`GET me/mcp-servers` | — | `/model_group/info`、`/v1/mcp/server`、`/mcp-rest/tools/*` |
 | `/chat/api-keys` | 我的 key：列表、创建、吊销 | `keys?owner=me`、`POST keys`、`POST keys/{id}/revoke` | — | `/key/list`、`/key/generate` |
 | `/chat/usage` | 我的用量与预算余量 | `spend?scope_type=user&scope_id=me`、`budget-balances?scope=me` | — | `/user/daily/activity` |
@@ -6759,7 +6771,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 - 请求头只按白名单保存（`content-type`、`user-agent`、`anthropic-beta`、`openai-beta` 等）。`authorization`、`x-api-key`、`cookie` 以及凭证类头始终剥离。
 - guardrail 掩码或拦截过的内容，只保存掩码后的版本，被拦截的输出不保存（与 §8.6 输出拒绝的语义一致）。
 - 正文用 team DEK 加密。删除 team 后做 crypto-shred（§6.1），已保存的正文随之不可读。
-- 读取正文需要 `request_logs:read_body` 权限，每次读取写一条审计记录（谁、哪个 request_id）。`billing_admin` 默认没有这项权限。
+- 读取正文需要 `request_logs:read_body` 权限，每次读取写一条审计记录（谁、哪个 request_id）。只有 platform_admin 持有这项权限：`org_admin`、`team_admin`、`member`、`billing_admin`、`platform_viewer` 都没有（§8.11.8）。
 
 #### 8.26.5 查询 API
 
@@ -6782,6 +6794,8 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 **可见范围**：platform 角色可见全部；`org_admin` 可见本组织；`team_admin` 可见本团队；`member` 只能看到 `user_id` 等于自己，或 `key_id` 属于自己的记录；认证失败的记录（没有租户）只有 platform 角色可见。
 
 **实现期回写（P10，reqlogs 跟进）** **[设计方决定]**：（1）流式响应的记录等流结算结束后才成文：流的结算任务持有记录的结束持有（`EndHold`），客户端中途断开或上游中途失败的流仍带上服务组、deployment、用量和费用，结果记为 `client_cancelled` 或 `upstream_error`。（2）WebSocket 以 101 接受，记录在连接关闭时成文，状态取关闭原因对应的值：客户端先关闭为 101 成功，客户端异常断开为 `client_cancelled`，帧过大 413，上游先结束 502，达到会话限额 429，客户端帧被拒 400，网关关停 503，其余失败取该错误本身的状态。（3）passthrough 的家族为 `passthrough`、`passthrough_socket`、`passthrough_provider`，A2A 为 `a2a`，MCP 为 `mcp`，都不记为 `other`。（4）`GET /analytics/prompt-caching` 返回按 UTC 日的缓存读、缓存写与未缓存输入 token（`request_logs.usage_summary`，按 `sample_weight` 加权），窗口与 leaky-keys 同为 31 天。（5）正文只保存护栏阶段放行的版本：请求取 `pre_call` 之后的内容，响应取 `post_call` 之后的内容；被护栏掩码时记录 `mask` 并只保存该版本，被拦截的请求或响应不保存。（6）`GET /analytics/errors` 另带 `top_deployments`（按失败数）；`GET /analytics/tags` 按 UTC 日与 tag 返回请求数、token 与费用（来自 `spend_rollups` 的 tag 作用域，只有 platform 与组织范围可见，tag 属于组织，对等 `/tag/daily/activity*`）；流式响应正文超过正文上限时不保存并计入 `litellm_request_log_stream_body_over_bound_total`。
+
+**实现期回写（P10，正文保存的护栏知识与掩码代数，`feature/integration` 的 706a08704c、2cd6a98c3a、17e685f085）** **[设计方决定]**：这是上文"护栏掩码或拦截过的内容只保存掩码后的版本"的语义规则，实现于 `app::request_log::hook`。（1）**护栏知识**：每个请求对"适用的护栏是否已知"有三态，`Unknown`（解析尚未完成，默认）、`Free`（解析完成且没有护栏适用）、`Bound`（至少一个护栏已绑定）。`Unknown` 不保存任何请求正文；`Bound` 只保存插件阶段交出的版本（`pre_call` 之后的请求）；只有 `Free` 才允许保存插件阶段之前读到的早期副本，所以在插件阶段之前就被拒绝的请求（未知模型、限额、规则）仅当确知没有护栏适用时才保留其正文。"确知没有护栏"要先解析请求已知的作用域（主体自己的绑定、模型名解析到的模型组），任何解析失败或解析出结果都保持 `Unknown`，且只有策略保存正文的请求才付这笔解析成本。（2）**掩码标记用代数**：护栏每应用一次编辑，`edits_applied` 加一；每次交出请求正文时 `edits_in_body` 取当时的 `edits_applied`。只有两者相等，正文才是当前版本；正文缺少某次编辑时既不当作掩码版本、也不保存（失败关闭）。"仅保存掩码版本"的策略（`redaction` 的"使用 guardrail 掩码后的版本"）还要求 `edits_applied` 大于 0。（3）**block 清空**：任一 `block` 决定同时清空早期副本、已交出的请求与响应正文、上游请求，并把两个计数归零，被拦截的内容不会因后续交付而重新出现。
 
 #### 8.26.6 健康历史与部署告警
 
@@ -7015,7 +7029,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `budget_adjustments` | 不可变的预算贷记：account_id、amount、reason、actor（§8.11.3） |
 | `limit_policy_templates` | 命名 LimitPolicy，被 end_users、api_keys、teams 引用 |
 | `access_groups`、`access_group_members` | 访问组，成员为 model_group、mcp_server、agent，每种一个可空外键列 + `CHECK num_nonnulls = 1` |
-| `settings` | namespace 主键加 JSONB 值（§8.11.9）；`ui_assets`（logo、favicon 的 `bytea`，≤ 512 KiB）单独成表 |
+| `settings` | 键为 `(namespace, owner_org, owner_team)`（`UNIQUE NULLS NOT DISTINCT`，`owner_team` 非空时 `owner_org` 必非空，全局行两者皆空；组织与 team 覆盖据此存放，D18），JSONB 值与 `version`（§8.11.9）；`ui_assets`（logo、favicon 的 `bytea`，≤ 512 KiB）单独成表 |
 | `cost_adjustments` | 按 provider 或模型组的 margin 与 discount，带生效区间，写入时生成不可变版本行（§8.8） |
 | `user_provider_connections` | 用户个人的 provider 凭证或 OAuth 连接，team DEK 加密 |
 | `tools`、`tool_policies`、`tool_policy_overrides` | 工具注册表与策略（§8.11.5） |
@@ -7315,6 +7329,8 @@ P3 已写入的正式 ADR（实现期回写（P3），计划 Task 45）：`adr_0
 P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_033`（授权为 Ed25519 签名的离线授权文件，`FeatureId` 注册表是受控能力唯一清单，§8.17，设计 ADR-030）；另有无设计编号的 `adr_034`（SAML 验签改走纯 Rust，取代 `adr_009`，§8.21.4，2026-11-03 已写入）。
 
 P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设计编号，同 `adr_034`，编号取目录下一个空号并待控制方确认）：`adr_037`（免费额度的扣减在结算事务内、按固定锁顺序，§8.2、§8.23.9，计划 OD-14）、`adr_038`（非对话服务由 `[services.*]` 声明、非 OpenAI 形的由编译期注册表里的 native 实现承接，§7.4.2，补充 `adr_032`）、`adr_039`（HF tokenizer 按名钉住版本与 SHA-256、文件在树外分发、缺失时失败关闭，§7.3.8，D33）。
+
+P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr_046`（请求日志直接批量写入、尽力而为，不走 outbox，§8.26.3，设计 ADR-040；P10 从 `adr_046` 起编号，见计划 Task 47）。
 
 **两套编号的对应**：正文中 `ADR-0xx` 一律指下表的设计编号；`adr_0xx` 一律指 `docs/adrs/` 下的正式文件。已有文件的设计编号：ADR-003 → `adr_002_calendar_aligned_budget_periods.md`；ADR-009 → `adr_003_delete_old_implementation_on_branch.md`；ADR-019 → `adr_008_mcp_session_resumption_with_rmcp.md`（实现方案）；ADR-021 → `adr_004_disjoint_usage_fields.md`；ADR-023 → `adr_005_settlement_basis_matrix.md`；ADR-028 → `adr_006_full_replacement_zero_python.md`；**P1 写入**：ADR-006 → `adr_011_db_config_listen_notify_snapshots.md`，ADR-007 → `adr_012_credential_envelope_encryption.md`，ADR-013 → `adr_013_runtime_environment_assumptions.md`，ADR-020 → `adr_014_job_scheduler_advisory_lock_leader_epoch.md`，ADR-025 → `adr_015_price_version_catalog_content.md`，ADR-026 → `adr_016_scoped_config_revision.md`；**P2 写入**（实现期回写（P2），计划 Task 24）：ADR-004 → `adr_017_pg_sole_budget_and_ledger_authority.md`，ADR-005 → `adr_018_per_attempt_operation_and_unpartitioned_idempotency.md`，ADR-010 → `adr_019_global_and_org_private_resource_ownership.md`，ADR-012 → `adr_020_intent_before_call_and_settle_before_success.md`，ADR-027 → `adr_021_fan_out_parts_batched_admission.md`；**P3 写入**（实现期回写（P3），计划 Task 45）：ADR-001 → `adr_023_direct_async_provider_traits.md`，ADR-002 → `adr_024_protocol_families_and_explicit_bridges.md`，ADR-008 → `adr_025_compile_time_plugins.md`，ADR-015 → `adr_026_cache_separate_from_responses.md`，ADR-016 → `adr_027_single_hop_bridges.md`，ADR-017 → `adr_028_candidate_selection_order.md`，ADR-018 → `adr_029_streaming_commit_point.md`，ADR-024 → `adr_030_continuity_domains_and_sealed_provenance.md`，ADR-036 → `adr_031_request_controls_namespace.md`，ADR-037 → `adr_032_declarative_provider_specs.md`；**P6 写入**（实现期回写（P6），计划 Task 32）：ADR-030 → `adr_033_offline_license_mechanism.md`。`adr_001`（provider 专有 usage 字段作为 usage extras，参考仓库既有）、`adr_007`、`adr_009`、`adr_010`、`adr_022`（G3 先以事务级驱动测量，修订 `adr_007` §6 G3 与 §7，计划 D2）、`adr_034`（SAML 验签改走纯 Rust，取代 `adr_009`）没有对应的设计编号。其余设计编号尚无文件，按路线图"ADR 归属"表在所属阶段写入，届时在本段补充对应。
 
