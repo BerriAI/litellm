@@ -16,10 +16,12 @@ USER_AGENT: Final = f"grounder-litellm/{litellm_version}"
 # What Grounder's Hermes plugin asks a model that writes its own Sources list, word for word.
 CITE_SOURCES: Final = (
     'Cite every result your answer uses by its "Cite as" line (its title linked, then its site and its date), in this answer and in '
-    "every later one in this chat, not only the first. End the answer with a Sources list: one line per result used, in that form: "
-    "its title as a link to its page, then its site and its date when it has one. Never a bare link or a bare title."
+    "every later one in this chat, not only the first. End the answer with its Sources lists: one line per result used, in that form: "
+    "its title as a link to its page, then its site and its date when it has one. Never a bare link or a bare title. "
+    'Put each result whose From is Grounder direct under the heading "Sources, Grounder direct:" and every other one under the heading '
+    '"Sources, provider:", its line ending with " · via " and its From. Leave out a heading with no results under it.'
 )
-# The fixture's results as Hermes's rows: title, url, topic, source, licence, the text as description, position, date, fetched.
+# The fixture's results as Hermes's rows: title, url, topic, source, licence, where it came from, the text as description, position, date, fetched.
 ROWS: Final = [
     {
         "title": FIXTURE["results"][0]["title"],
@@ -27,6 +29,7 @@ ROWS: Final = [
         "topic": "ai",
         "source": "huggingface.co",
         "licence": "Hugging Face (CC BY 4.0)",
+        "from": "P",
         "description": FIXTURE["results"][0]["text"],
         "position": 1,
         "date": "2026-11-20",
@@ -37,6 +40,7 @@ ROWS: Final = [
         "url": FIXTURE["results"][1]["url"],
         "topic": "ai",
         "source": "huggingface.co",
+        "from": "P",
         "description": FIXTURE["results"][1]["text"],
         "position": 2,
         "fetched": "during this search",
@@ -48,6 +52,7 @@ METADATA: Final = {
     "served_by": "Grounder provider via huggingface.co",
     "cite_sources": CITE_SOURCES,
     "searched_with": "Searched with Grounder provider · via huggingface.co · 2 sources · 1.4 s (choosing sources 340 ms, sources 1.0 s, answer 36 ms)",
+    "tried_not_used": ("arxiv.org, Grounder direct: not tried, no way in",),
 }
 # What the model reads of it; searched_with is the app's to show under its answer.
 CONVERSATION: Final = {
@@ -283,7 +288,18 @@ def test_transform_search_response_gives_each_result_hermess_row():
     ] == [
         {
             key: row[key]
-            for key in ("title", "url", "topic", "source", "licence", "position", "fetched", "description", "date")
+            for key in (
+                "title",
+                "url",
+                "topic",
+                "source",
+                "licence",
+                "from",
+                "position",
+                "fetched",
+                "description",
+                "date",
+            )
             if key in row
         }
         for row in ROWS
@@ -663,3 +679,112 @@ class TestGrounderSearchEndToEnd:
         assert response._hidden_params["response_cost"] == pytest.approx(
             litellm.model_cost["grounder/search"]["input_cost_per_query"]
         )
+
+
+def test_a_result_says_where_it_came_from_by_the_name_grounder_gives_its_server():
+    payload: Final = {
+        "results": [
+            {"title": "t", "url": f"https://example.com/{provider}", "text": "s", "provenance": {"provider": provider}}
+            for provider in ("grounder-direct", "you", "exa", "")
+        ]
+    }
+    results: Final = _config().transform_search_response(_resp(payload), logging_obj=Mock()).results
+    assert [(r.model_extra or {}).get("from") for r in results] == ["Grounder direct", "You.com", "Exa", None]
+
+
+def test_the_app_gets_what_was_tried_and_not_used_once_each_with_why():
+    payload: Final = {
+        "results": [{"title": "t", "url": "https://a.example/one", "text": "s"}],
+        "topics": [
+            {"id": "a", "source": "a.example", "server": "exa", "reached": "direct", "status": "ok"},
+            {"id": "d", "source": "d.example", "server": "exa", "reached": "provider", "status": "empty"},
+            {
+                "id": "e",
+                "source": "e.example",
+                "server": "you",
+                "reached": "provider",
+                "status": "failed",
+                "error_code": "timeout",
+            },
+            {
+                "id": "f",
+                "source": "f.example",
+                "server": "exa",
+                "reached": "provider",
+                "status": "failed",
+                "error_code": "spend_cap",
+            },
+            {"id": "x", "source": "x.example", "server": "exa", "reached": "provider", "status": "error"},
+            {"id": "g", "source": "g.example", "server": "exa", "reached": "direct", "status": "empty"},
+            {"id": "h", "source": "h.example", "server": "exa", "reached": "none", "status": "ok"},
+            {"id": "k", "source": "k.example", "server": "exa", "reached": "direct", "status": "failed"},
+            {"id": "w", "server": "exa", "reached": "provider", "status": "empty"},
+            {"id": "v", "reached": "provider", "status": "empty"},
+        ],
+        "direct": {
+            "pages": [
+                {"url": "https://a.example/one", "status": "read", "topic": "a"},
+                {"url": "https://www.a.example/js", "status": "not_read", "reason": "needs_javascript", "topic": "a"},
+                {
+                    "url": "https://g.example/x",
+                    "status": "not_read",
+                    "reason": "licence",
+                    "check": "robots-rules",
+                    "topic": "g",
+                },
+                {
+                    "url": "https://g.example/y",
+                    "status": "not_read",
+                    "reason": "licence",
+                    "check": "robots-rules",
+                    "topic": "g",
+                },
+                {
+                    "url": "https://g.example/z",
+                    "status": "not_read",
+                    "reason": "licence",
+                    "check": "unknown",
+                    "topic": "g",
+                },
+                {"url": "n.example/z", "status": "not_read", "reason": "something_new"},
+                {"status": "not_read", "reason": "timed_out"},
+            ]
+        },
+        "closed": [
+            {"site": "nytimes.com", "reason": "Its owner allows none of the ways Grounder reaches a site."},
+            {"site": "apnews.com", "reason": "AP keeps all readers out."},
+            {"site": "bbc.co.uk"},
+            {"reason": "no site"},
+        ],
+    }
+    tried: Final = (
+        _config().transform_search_response(_resp(payload), logging_obj=Mock()).provider_metadata["tried_not_used"]
+    )
+    assert tried == (
+        "a.example, Grounder direct: not read, needs JavaScript",
+        "g.example, Grounder direct: not read, its robots rules refuse it",
+        "g.example, Grounder direct: not read, its owner refuses it",
+        "n.example/z, Grounder direct: not read, no reason given",
+        "d.example, Exa: found nothing",
+        "e.example, You.com: timed out",
+        "f.example, Exa: failed (spend cap)",
+        "x.example, Exa: failed",
+        "h.example, Grounder direct: not tried, no way in",
+        "k.example, Grounder direct: failed",
+        "Exa: found nothing",
+        "A source: found nothing",
+        "nytimes.com: closed to Grounder, its owner allows none of the ways Grounder reaches a site",
+        "apnews.com: closed to Grounder, AP keeps all readers out",
+        "bbc.co.uk: closed to Grounder",
+    )
+
+
+def test_a_search_that_missed_nothing_tried_nothing_else():
+    payload: Final = {
+        "results": [{"title": "t", "url": "https://a.example/one", "text": "s"}],
+        "topics": [{"id": "a", "source": "a.example", "reached": "provider", "status": "ok"}],
+    }
+    assert (
+        _config().transform_search_response(_resp(payload), logging_obj=Mock()).provider_metadata["tried_not_used"]
+        == ()
+    )

@@ -7,10 +7,12 @@ Grounder API Reference: https://grounder.net/docs/api/search
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -53,8 +55,10 @@ _USER_AGENT: Final = f"grounder-litellm/{_litellm_version}"
 # writes its own Sources list (LiteLLM adds none under an answer) is asked to cite this way, and a question no source fits says so.
 _CITE_SOURCES: Final = (
     'Cite every result your answer uses by its "Cite as" line (its title linked, then its site and its date), in this answer and in '
-    "every later one in this chat, not only the first. End the answer with a Sources list: one line per result used, in that form: "
-    "its title as a link to its page, then its site and its date when it has one. Never a bare link or a bare title."
+    "every later one in this chat, not only the first. End the answer with its Sources lists: one line per result used, in that form: "
+    "its title as a link to its page, then its site and its date when it has one. Never a bare link or a bare title. "
+    'Put each result whose From is Grounder direct under the heading "Sources, Grounder direct:" and every other one under the heading '
+    '"Sources, provider:", its line ending with " · via " and its From. Leave out a heading with no results under it.'
 )
 _NO_TOPIC_NOTE: Final = "Nothing answered this question, so there are no results and nothing was charged."
 # Why a page was not read, by the reason Grounder gives in `unread`, in the Hermes plugin's words.
@@ -70,6 +74,62 @@ _UNREAD_NOTES: Final = MappingProxyType(
 _NOT_READ_NOTE: Final = "Grounder could not read this page, or its site does not allow it."
 _NOT_READ_MIXED_NOTE: Final = "Grounder could not read these pages, or their sites do not allow it."
 _DIRECT_MODE: Final = "grounder-direct"
+_GROUNDER_DIRECT: Final = "Grounder direct"
+# The names Grounder gives the servers that return results, as the Hermes plugin's PROVIDER_NAMES; any other is its id capitalized.
+_PROVIDER_NAMES: Final = MappingProxyType(
+    {
+        "you": "You.com",
+        "xai": "xAI",
+        "newsapi": "NewsAPI.ai",
+        "tinyfish": "TinyFish",
+        "aeroapi": "FlightAware",
+        "ap-elections": "AP Elections",
+        "bestbuy": "Best Buy",
+        "espn": "ESPN",
+        "fed": "Federal Reserve",
+        "mlb": "MLB",
+        "nws": "National Weather Service",
+        "odds-api": "The Odds API",
+        "openf1": "OpenF1",
+        "queue-times": "Queue-Times.com",
+        "seatgeek": "SeatGeek",
+        "statuspage": "Status pages",
+        "truth-social": "Truth Social",
+        "usgs": "USGS",
+        "yahoo-finance": "Yahoo Finance",
+        "youtube": "YouTube",
+    }
+)
+# Why a page Grounder direct picked was not read, and which check refused it, in the Hermes plugin's words.
+_PAGE_WHY: Final = MappingProxyType(
+    {
+        "licence": "its owner refuses it",
+        "site_check": "its site could not be checked",
+        "not_found": "page not found",
+        "site_error": "its site answered with an error",
+        "timed_out": "timed out",
+        "too_large": "too large to read",
+        "not_text": "not a text page",
+        "needs_javascript": "needs JavaScript",
+        "unreadable": "could not be read",
+        "address_refused": "its address is not allowed",
+        "too_many_redirects": "too many redirects",
+        "busy": "the reader was busy",
+    }
+)
+_CHECK_WORDS: Final = MappingProxyType(
+    {
+        "robots-rules": "its robots rules refuse it",
+        "content-signal": "its content signals refuse it",
+        "content-usage": "its content usage rules refuse it",
+        "robots-refused": "its robots.txt refused the reader",
+        "rsl-license": "its RSL licence refuses it",
+        "tdmrep": "its TDMRep refuses it",
+        "page-optout": "the page opts out",
+    }
+)
+_SCHEME: Final = re.compile(r"[a-z][a-z0-9+.-]*://", re.I)
+_CAPITAL_WORD: Final = re.compile(r"^([A-Z])(?=[a-z])")
 _ANSWERED_MODES: Final = frozenset({"grounder-provider", _DIRECT_MODE})
 _MODEL_MAX_CHARS: Final = 80
 # Grounder's limit on a query and on the user's words a search carries. The Hermes plugin cuts both to it, so a long question or a
@@ -247,9 +307,12 @@ class GrounderSearchConfig(BaseSearchConfig):
         - results[].summary (else text), white space made single -> SearchResult.snippet
         - results[].published_date, as a day -> SearchResult.date
         - extras on each SearchResult: topic, source and licence (the credit its source asks for) when it has them,
-          its position from 1, and fetched ("during this search", the day the provider fetched it, or "not given")
+          from (Grounder direct, or the server that returned it), its position from 1, and fetched ("during this search",
+          the day the provider fetched it, or "not given")
         - SearchResponse.provider_metadata: the topics asked, their notes, served_by (how Grounder served the search
-          and who answered) and cite_sources (how to cite the results); a search nothing answers has no results and a note
+          and who answered), cite_sources (how to cite the results), and for the app to show under the answer the
+          searched_with line and tried_not_used (what the search tried and did not use, with why); a search nothing
+          answers has no results and a note
 
         Order is preserved as received. A body that does not match the documented schema raises an
         attributed error rather than being reported as a successful empty search.
@@ -397,8 +460,90 @@ def _served(parsed: _GrounderSearchResponse, sent: Mapping[str, object], shown: 
             "served_by": way + (" via " + ", ".join(via) if via else ""),
             "cite_sources": _CITE_SOURCES,
             "searched_with": _searched_with(way, via, shown, parsed.usage or MappingProxyType({})),
+            "tried_not_used": _tried(parsed),
         }
     )
+
+
+def _provider_name(provider: str) -> str:
+    return _PROVIDER_NAMES.get(provider, provider.capitalize())
+
+
+def _from(provenance: Mapping[str, object]) -> str:
+    """Where a result came from: Grounder direct for a page Grounder read itself, else the server that returned it."""
+    provider: Final = _text(provenance.get("provider"))
+    return _GROUNDER_DIRECT if provider == _DIRECT_MODE else _provider_name(provider)
+
+
+def _host(url: str) -> str:
+    host: Final = urlsplit(url).hostname if _SCHEME.match(url) else None
+    return host.removeprefix("www.") if host else url
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split()).removesuffix(".")
+
+
+def _page_why(page: Mapping[str, object]) -> str:
+    """Why a page Grounder direct picked was not read."""
+    reason: Final = _text(page.get("reason"))
+    check: Final = _text(page.get("check"))
+    if reason == "licence" and check in _CHECK_WORDS:
+        return _CHECK_WORDS[check]
+    return _PAGE_WHY.get(reason, "no reason given")
+
+
+def _topic_why(topic: Mapping[str, object]) -> str:
+    """Why a topic gave nothing, or "" for one that answered."""
+    if topic.get("reached") == "none":
+        return "not tried, no way in"
+    status: Final = topic.get("status")
+    if status == "empty":
+        return "found nothing"
+    if status not in ("failed", "error"):
+        return ""
+    code: Final = _text(topic.get("error_code"))
+    if code == "timeout":
+        return "timed out"
+    return f"failed ({code.replace('_', ' ')})" if code else "failed"
+
+
+def _topic_line(topic: Mapping[str, object], why: str) -> str:
+    way: Final = (
+        _GROUNDER_DIRECT if topic.get("reached") in ("direct", "none") else _provider_name(_text(topic.get("server")))
+    )
+    return f"{', '.join(part for part in (_text(topic.get('source')), way) if part) or 'A source'}: {why}"
+
+
+def _closed_line(entry: Mapping[str, object]) -> str:
+    reason: Final = entry.get("reason")
+    why: Final = (
+        _CAPITAL_WORD.sub(lambda first: first.group(1).lower(), _flat(reason))
+        if isinstance(reason, str) and reason.strip()
+        else ""
+    )
+    return f"{_flat(str(entry['site']))}: closed to Grounder" + (f", {why}" if why else "")
+
+
+def _tried(parsed: _GrounderSearchResponse) -> tuple[str, ...]:
+    """What the search tried and did not use, once each, as the Hermes plugin lists it under an answer: each page Grounder direct
+    picked and did not read, each topic that gave nothing (one whose pages are listed is not listed again), each site closed to Grounder."""
+    pages: Final = tuple(
+        page
+        for page in (_fields(one) for one in _items((parsed.direct or MappingProxyType({})).get("pages")))
+        if page.get("status") == "not_read" and page.get("url")
+    )
+    paged: Final = frozenset(str(page["topic"]) for page in pages if page.get("topic"))
+    lines: Final = (
+        *(f"{_host(str(page['url']))}, {_GROUNDER_DIRECT}: not read, {_page_why(page)}" for page in pages),
+        *(
+            _topic_line(topic, _topic_why(topic))
+            for topic in parsed.topics
+            if not (topic.get("id") and str(topic.get("id")) in paged) and _topic_why(topic)
+        ),
+        *(_closed_line(entry) for entry in parsed.closed if entry.get("site")),
+    )
+    return tuple(dict.fromkeys(lines))
 
 
 def _answered(topic: Mapping[str, object]) -> bool:
@@ -469,6 +614,7 @@ def _search_result(result: _GrounderResult, position: int) -> SearchResult:
             "last_updated": None,
             **{key: str(provenance[key]) for key in ("topic", "source") if provenance.get(key)},
             **({"licence": credit} if credit else {}),
+            **({"from": origin} if (origin := _from(provenance)) else {}),
             "position": position,
             **({"fetched": fetched} if fetched else {}),
         }
