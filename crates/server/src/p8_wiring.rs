@@ -28,7 +28,9 @@ use litellm_app::guardrails::apply::{ApplyParts, GuardrailApplier};
 use litellm_app::guardrails::binder::RefusingModels;
 use litellm_app::guardrails::binder::{RequestModelsFactory, SnapshotGuardrailBinder};
 use litellm_app::guardrails::content_lists::ContentFilterLists;
-use litellm_app::guardrails::logging::{LoggedContent, LoggingOnlyChecks, LoggingOnlyServices};
+use litellm_app::guardrails::logging::{
+    LedgerPrincipals, LoggedContent, LoggingBilling, LoggingOnlyChecks, LoggingOnlyServices,
+};
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers, NoPolicySource};
 use litellm_app::guardrails::runner::RequestModels;
@@ -482,9 +484,6 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
             parts.pools,
             cfg.guardrails.default_timeout,
         )),
-        // Billing a check to its request needs the principal the request ran as, rebuilt from
-        // its key; no such source exists yet, so checks of guardrails that cost money are not run.
-        billing: None,
         default_timeout: cfg.guardrails.default_timeout,
     }));
     let worker = Arc::new(DeliveryWorker::new(
@@ -713,6 +712,24 @@ impl P8 {
             default_timeout: self.default_timeout,
             settle_retries,
         }))
+    }
+
+    /// Bills the checks of `logging_only` guardrails that cost money to the scope their request's
+    /// main operation recorded in the ledger, through the same admission as every call.
+    pub(crate) fn bill_logging_checks(
+        &self,
+        admission: Arc<dyn litellm_app::inference::CallAdmission>,
+        scopes: Arc<dyn litellm_ports::billing::BillingScopes>,
+        settle_retries: u32,
+    ) {
+        self.logging_only.enable_billing(LoggingBilling {
+            admission,
+            principals: Arc::new(LedgerPrincipals::new(scopes, self.snapshot.clone())),
+            snapshot: self.snapshot.clone(),
+            clock: Arc::clone(&self.clock),
+            ops: self.ops() as Arc<dyn OpsAlertWriter>,
+            settle_retries,
+        });
     }
 
     pub(crate) fn models(&self) -> Arc<PipelineModels<Arc<Api>>> {

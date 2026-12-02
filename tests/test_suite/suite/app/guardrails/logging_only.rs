@@ -288,7 +288,6 @@ impl Rig {
             content: Arc::clone(&content) as Arc<dyn LoggedContent>,
             writer: Arc::clone(&writer) as Arc<dyn GuardrailVerdictWriter>,
             routes: Arc::new(Routes(None)),
-            billing: None,
             default_timeout: std::time::Duration::from_secs(5),
         });
         Rig {
@@ -691,7 +690,6 @@ impl Rig {
             content: Arc::clone(&self.content) as Arc<dyn LoggedContent>,
             writer: Arc::clone(&self.writer) as Arc<dyn GuardrailVerdictWriter>,
             routes: Arc::new(routes),
-            billing: None,
             default_timeout: std::time::Duration::from_secs(5),
         })
     }
@@ -747,6 +745,22 @@ struct Billed {
 
 /// `budget` is the monthly hard budget of the key; `model` the catalog row the driver is priced by.
 async fn billed(case: &str, budget: &str, model: &'static str, known: bool) -> Billed {
+    billed_with(case, budget, model, move |_, principal| {
+        Arc::new(Principals(known.then(|| Arc::clone(principal))))
+    })
+    .await
+}
+
+/// [`billed`] with the source of the principal the checks are billed to.
+async fn billed_with(
+    case: &str,
+    budget: &str,
+    model: &'static str,
+    principals: impl FnOnce(
+        &crate::app::inference::rig::Rig,
+        &Arc<litellm_app::auth::Principal>,
+    ) -> Arc<dyn LoggedPrincipals>,
+) -> Billed {
     use crate::app::admission::e2e::{Setup, policy};
     use crate::infra_postgres::billing::monthly;
     let mut rig = crate::app::inference::rig::Rig::open(
@@ -790,6 +804,7 @@ async fn billed(case: &str, budget: &str, model: &'static str, known: bool) -> B
     let content = Arc::new(Content::default());
     let writer = Arc::new(Writer::default());
     let alerts = Arc::new(Alerts::default());
+    let principals = principals(&rig, &principal);
     let checks = LoggingOnlyChecks::new(LoggingOnlyServices {
         resolver: Arc::new(litellm_app::guardrails::resolver::GuardrailResolver::new(
             rig.svc.snapshot.clone(),
@@ -803,15 +818,15 @@ async fn billed(case: &str, budget: &str, model: &'static str, known: bool) -> B
         content: Arc::clone(&content) as Arc<dyn LoggedContent>,
         writer: Arc::clone(&writer) as Arc<dyn GuardrailVerdictWriter>,
         routes: Arc::new(Routes(Some("chat"))),
-        billing: Some(LoggingBilling {
-            admission: Arc::clone(&rig.svc.admission),
-            principals: Arc::new(Principals(known.then(|| Arc::clone(&principal)))),
-            snapshot: rig.svc.snapshot.clone(),
-            clock: Arc::new(SystemClock),
-            ops: Arc::clone(&alerts) as Arc<dyn OpsAlertWriter>,
-            settle_retries: 1,
-        }),
         default_timeout: std::time::Duration::from_secs(5),
+    });
+    checks.enable_billing(LoggingBilling {
+        admission: Arc::clone(&rig.svc.admission),
+        principals,
+        snapshot: rig.svc.snapshot.clone(),
+        clock: Arc::new(SystemClock),
+        ops: Arc::clone(&alerts) as Arc<dyn OpsAlertWriter>,
+        settle_retries: 1,
     });
     Billed {
         rig,
@@ -995,6 +1010,200 @@ async fn a_check_with_no_principal_to_bill_is_not_run() {
         assert_eq!(written[0].status, GuardrailStatus::NotRun);
         assert_eq!(b.calls.load(Ordering::SeqCst), 0);
         assert_eq!(b.operations().await, 0);
+        b.rig.close().await;
+    })
+    .await;
+}
+
+/// Writes the main operation of a request into the ledger as admission does (and cancels it, which
+/// keeps its row): the request a check is then billed to.
+async fn main_operation(b: &Billed) -> RequestId {
+    use litellm_app::admission::{AdmissionShape, CallPlan, PlannedOp};
+    use litellm_domain::admission::end_user::RequestIdentities;
+    use litellm_domain::billing::{ChargePolicy, SettlementContract};
+    use litellm_domain::cost::bound::UpperBound;
+    use litellm_domain::money::Money;
+    use litellm_domain::ratelimit::InputTokens;
+    use litellm_domain::resource::ResourceRef;
+    use litellm_ports::billing::OperationKey;
+    let request = RequestId::from_ulid(ulid::Ulid::new());
+    let key = OperationKey {
+        request_id: request,
+        attempt_index: 0,
+        part_index: 0,
+        slot: litellm_domain::billing::Slot::PRIMARY,
+    };
+    let op = PlannedOp {
+        key,
+        role: OperationRole::Primary,
+        parent: None,
+        origin: litellm_domain::billing::UsageOrigin::User,
+        resource: ResourceRef::Guardrail(b.id),
+        contract: SettlementContract::Metered,
+        charge: ChargePolicy::Billable,
+        bound: UpperBound {
+            amount: Money::ZERO,
+            units: BTreeMap::new(),
+            price_version: b.rig.stack.price,
+        },
+        priced_at: jiff::Timestamp::now(),
+    };
+    let plan = CallPlan {
+        captured_model: None,
+        served_group: litellm_domain::ids::ModelGroupId::new(b.id.ulid()),
+        deployment: None,
+        provider: None,
+        tags: Vec::new(),
+        requested_class: None,
+        end_user: RequestIdentities {
+            header: None,
+            body_user: None,
+            anthropic_user_id: None,
+            safety_identifier: None,
+        },
+        input: InputTokens {
+            uncached: 0,
+            cache_read: 0,
+        },
+        max_output: 0,
+        unboundable: None,
+        n: 1,
+        ops: vec![op],
+        admit_effects: Vec::new(),
+    };
+    let ticket = b
+        .rig
+        .svc
+        .admission
+        .admit(&b.principal, AdmissionShape::GUARDRAIL_APPLY, plan)
+        .await
+        .unwrap();
+    b.rig.svc.admission.abandon(ticket).await;
+    request
+}
+
+fn ledger(rig: &crate::app::inference::rig::Rig) -> Arc<dyn LoggedPrincipals> {
+    Arc::new(LedgerPrincipals::new(
+        Arc::new(rig.stack.repo.clone()),
+        rig.svc.snapshot.clone(),
+    ))
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_priced_check_settles_on_the_scope_read_from_the_main_operation() {
+    bounded(async {
+        let b = billed_with("gr_logging_only_ledger", "100.00", PRICED_ROW, |rig, _| {
+            ledger(rig)
+        })
+        .await;
+        let request = main_operation(&b).await;
+        let mut usage = b.usage(41);
+        usage.request_id = request;
+        b.handle(41, usage).await;
+        let written = b.writer.written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].status, GuardrailStatus::Flagged);
+        let rows = sqlx::query!(
+            "SELECT role, attached_role, state, org_id, team_id, key_id, project_id
+               FROM billing_operations
+              WHERE request_id = $1 ORDER BY role",
+            litellm_infra_postgres::ids::to_uuid(request.ulid())
+        )
+        .fetch_all(b.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2, "the main operation and the check");
+        let (check, main) = (&rows[0], &rows[1]);
+        assert_eq!(check.role, "attached");
+        assert_eq!(check.attached_role.as_deref(), Some("guardrail_logging"));
+        assert_eq!(check.state, "settled");
+        assert_eq!(main.role, "primary");
+        assert_eq!(
+            (check.org_id, check.team_id, check.key_id, check.project_id),
+            (main.org_id, main.team_id, main.key_id, main.project_id),
+            "the check is billed to the scope the main operation recorded"
+        );
+        b.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_missing_main_operation_records_not_run() {
+    bounded(async {
+        let b = billed_with("gr_logging_only_no_main", "100.00", PRICED_ROW, |rig, _| {
+            ledger(rig)
+        })
+        .await;
+        b.handle(42, b.usage(42)).await;
+        let written = b.writer.written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].status, GuardrailStatus::NotRun);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(b.operations().await, 0);
+        b.rig.close().await;
+    })
+    .await;
+}
+
+/// The ledger's scope of a request, for a key no repository knows.
+struct StoredScope(litellm_ports::billing::BillingScope);
+
+impl litellm_ports::billing::BillingScopes for StoredScope {
+    fn scope_of<'a>(
+        &'a self,
+        _request: RequestId,
+    ) -> BoxFuture<
+        'a,
+        Result<Option<litellm_ports::billing::BillingScope>, litellm_ports::billing::BillingError>,
+    > {
+        Box::pin(async move { Ok(Some(self.0.clone())) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_scope_read_never_consults_credentials() {
+    bounded(async {
+        // The key the ledger names was never issued: no key or authentication repository could
+        // find it, so a check that is billed to it was billed from the stored scope alone.
+        let unknown = litellm_domain::ids::ApiKeyId::new(ulid::Ulid::new());
+        let b = billed_with(
+            "gr_logging_only_no_creds",
+            "100.00",
+            PRICED_ROW,
+            move |rig, p| {
+                let scope = litellm_ports::billing::BillingScope {
+                    org: p.org,
+                    team: p.team,
+                    project: p.project,
+                    key: Some(unknown),
+                    user: None,
+                    end_user: None,
+                };
+                Arc::new(LedgerPrincipals::new(
+                    Arc::new(StoredScope(scope)),
+                    rig.svc.snapshot.clone(),
+                ))
+            },
+        )
+        .await;
+        b.handle(43, b.usage(43)).await;
+        let key = sqlx::query_scalar!(
+            "SELECT key_id FROM billing_operations
+              WHERE resource_kind = 'guardrail' AND resource_id = $1",
+            litellm_infra_postgres::ids::to_uuid(b.id.ulid())
+        )
+        .fetch_one(b.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(
+            key,
+            Some(litellm_infra_postgres::ids::to_uuid(unknown.ulid())),
+            "billed to the recorded key lineage root without looking the key up"
+        );
         b.rig.close().await;
     })
     .await;

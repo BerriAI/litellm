@@ -21,7 +21,7 @@
 //! run and is recorded as `not_run` at no cost.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -45,7 +45,7 @@ use litellm_domain::integrations::{
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_ports::alerting::{OpsAlert, OpsAlertWriter};
-use litellm_ports::billing::{OperationKey, SettleItem};
+use litellm_ports::billing::{BillingScopes, OperationKey, SettleItem};
 use litellm_ports::clock::Clock;
 use litellm_ports::event_payloads::{PayloadRefs, PayloadRepo};
 use litellm_ports::guardrail::{
@@ -66,7 +66,7 @@ use super::resolver::{
 use super::runner::{GuardrailResult, GuardrailRunner, RequestModels, RunCtx};
 use super::view::{GuardrailView, view_for};
 use crate::admission::{AdmissionFailure, AdmissionShape, PlannedOp, Ticket};
-use crate::auth::Principal;
+use crate::auth::{Principal, billed_principal};
 use crate::config::SnapshotHandle;
 use crate::inference::{CallAdmission, price_version, settle_with_retries};
 use crate::integrations::{InternalConsumer, PayloadError, PayloadStore};
@@ -136,14 +136,15 @@ pub struct LoggingOnlyServices {
     pub content: Arc<dyn LoggedContent>,
     pub writer: Arc<dyn GuardrailVerdictWriter>,
     pub routes: Arc<dyn RequestRoutes>,
-    /// Bills the checks of guardrails that cost money; without it those checks are not run.
-    pub billing: Option<LoggingBilling>,
     pub default_timeout: Duration,
 }
 
 /// The internal consumer that runs `logging_only` guardrails on settled requests.
 pub struct LoggingOnlyChecks {
     svc: LoggingOnlyServices,
+    /// Bills the checks of guardrails that cost money; without it those checks are not run. It
+    /// is set once the admission it needs exists.
+    billing: OnceLock<LoggingBilling>,
 }
 
 /// The members of the resolved set that run after the request: the instances flagged
@@ -300,7 +301,17 @@ fn outcome_of(
 
 impl LoggingOnlyChecks {
     pub fn new(svc: LoggingOnlyServices) -> LoggingOnlyChecks {
-        LoggingOnlyChecks { svc }
+        LoggingOnlyChecks {
+            svc,
+            billing: OnceLock::new(),
+        }
+    }
+
+    /// Starts billing the checks of guardrails that cost money. The first call wins.
+    pub fn enable_billing(&self, billing: LoggingBilling) {
+        if self.billing.set(billing).is_err() {
+            tracing::warn!(event = "logging_only_billing_already_enabled");
+        }
     }
 
     /// The guardrails of the request of `usage`. A request whose guardrails cannot be resolved
@@ -438,7 +449,7 @@ impl LoggingOnlyChecks {
         let metering = self.svc.runner.metering(&instance);
         if metering
             .as_ref()
-            .is_some_and(|m| self.svc.billing.is_none() || m.units.is_empty())
+            .is_some_and(|m| self.billing.get().is_none() || m.units.is_empty())
         {
             tracing::warn!(
                 event = "logging_only_metered_refused",
@@ -478,7 +489,7 @@ impl LoggingOnlyChecks {
         if inputs.is_empty() {
             return record(GuardrailStatus::NotRun);
         }
-        let reservation = match (&metering, &self.svc.billing) {
+        let reservation = match (&metering, self.billing.get()) {
             (Some(metering), Some(billing)) => {
                 let bill = Bill {
                     usage,
@@ -506,7 +517,7 @@ impl LoggingOnlyChecks {
             _ => None,
         };
         let results = self.run(member, instance, &inputs).await;
-        if let (Some(reservation), Some(billing)) = (reservation, &self.svc.billing) {
+        if let (Some(reservation), Some(billing)) = (reservation, self.billing.get()) {
             billing.settle(reservation, &results).await;
         }
         Ok(Some(verdict(usage, member, fold(&results))))
@@ -612,10 +623,61 @@ fn billed_size(
     (chars.saturating_add(unit.saturating_mul(sides)), images)
 }
 
-/// Who a logged call belonged to: the principal it ran as, rebuilt from its entities as they are
-/// now. `None` when the principal can no longer act (its key was revoked or deleted).
+/// Who a logged call is billed to: a principal for the billing scope of the request. `None` when
+/// there is none.
 pub trait LoggedPrincipals: Send + Sync {
     fn principal<'a>(&'a self, usage: &'a UsageEvent) -> BoxFuture<'a, Option<Arc<Principal>>>;
+}
+
+/// [`LoggedPrincipals`] from the ledger: the billing scope the request's main operation recorded
+/// (organization, team, project, key lineage root, user), with the limits of the organization,
+/// team and project from the configuration snapshot. This reads stored billing facts only: no key
+/// is looked up and nothing is authenticated. A request with no main operation in the ledger, or
+/// one that recorded another organization or team than its usage event, has no principal.
+pub struct LedgerPrincipals {
+    scopes: Arc<dyn BillingScopes>,
+    snapshot: SnapshotHandle,
+}
+
+impl LedgerPrincipals {
+    pub fn new(scopes: Arc<dyn BillingScopes>, snapshot: SnapshotHandle) -> LedgerPrincipals {
+        LedgerPrincipals { scopes, snapshot }
+    }
+}
+
+impl LoggedPrincipals for LedgerPrincipals {
+    fn principal<'a>(&'a self, usage: &'a UsageEvent) -> BoxFuture<'a, Option<Arc<Principal>>> {
+        Box::pin(async move {
+            let scope = match self.scopes.scope_of(usage.request_id).await {
+                Ok(Some(scope)) => scope,
+                Ok(None) => {
+                    tracing::warn!(
+                        event = "logging_only_no_main_operation",
+                        request = %usage.request_id
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(event = "logging_only_scope_unreadable", %error);
+                    return None;
+                }
+            };
+            if scope.org != usage.org || scope.team != usage.team {
+                tracing::error!(
+                    event = "logging_only_scope_mismatch",
+                    request = %usage.request_id,
+                    "the ledger and the usage event name different owners of a request"
+                );
+                return None;
+            }
+            billed_principal(&self.snapshot.load(), &scope)
+                .map(Arc::new)
+                .map_err(|error| {
+                    tracing::warn!(event = "logging_only_scope_not_servable", %error);
+                })
+                .ok()
+        })
+    }
 }
 
 /// Bills the checks of `logging_only` guardrails that cost money. A check is an attached
