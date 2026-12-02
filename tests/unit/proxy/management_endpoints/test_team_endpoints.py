@@ -14497,7 +14497,7 @@ def test_team_requests_reject_an_unparseable_key_duration_inside_metadata(model_
     from litellm.proxy import _types
 
     model = getattr(_types, model_name)
-    with pytest.raises(ValidationError, match="metadata.team_member_key_duration"):
+    with pytest.raises(ValidationError, match=r"metadata\.team_member_key_duration"):
         model(team_id="t", metadata={"cost_center": "cc-1", "team_member_key_duration": bad})
 
 
