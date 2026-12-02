@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from functools import reduce
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -20,9 +21,11 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 from litellm.proxy.search_endpoints.endpoints import router, search
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 
 TAVILY_SEARCH_URL: Final = "https://api.tavily.com/search"
 TAVILY_RESULT: Final = {"title": "LiteLLM", "url": "https://docs.litellm.ai", "content": "LLM gateway"}
@@ -294,3 +297,182 @@ def test_list_search_tools_reads_the_router_search_tools(monkeypatch: pytest.Mon
 
     assert response.status_code == 200
     assert response.json()["data"] == [{"search_tool_name": "search-a", "search_provider": "tavily"}]
+
+
+OPENAI_ALPHA_SEARCH_URL: Final = "https://api.openai.com/v1/alpha/search"
+ALPHA_SEARCH_COMMANDS: Final = {"search_query": [{"q": "LiteLLM documentation", "recency": None, "domains": None}]}
+
+
+@pytest.fixture
+def upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    monkeypatch.setattr(  # test-quality-ok: respx needs HTTPX enabled to fake the provider HTTP boundary.
+        litellm,
+        "disable_aiohttp_transport",
+        True,
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    with respx.mock(assert_all_called=False) as mock:
+        yield mock
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+def _alpha_search_client(monkeypatch: pytest.MonkeyPatch, litellm_params: dict[str, str]) -> TestClient:
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "codex-alias", "litellm_params": litellm_params}], num_retries=0),
+    )
+    return _client(UserAPIKeyAuth(api_key="sk-caller", user_role=LitellmUserRoles.PROXY_ADMIN))
+
+
+@pytest.mark.parametrize("path", ["/v1/alpha/search", "/alpha/search"])
+@pytest.mark.parametrize(
+    "litellm_params, upstream_url",
+    [
+        ({"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}, OPENAI_ALPHA_SEARCH_URL),
+        (
+            {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test", "api_base": "https://gateway.example/v1"},
+            "https://gateway.example/v1/alpha/search",
+        ),
+    ],
+)
+def test_alpha_search_relays_codex_search_to_the_openai_deployment_behind_the_alias(
+    monkeypatch: pytest.MonkeyPatch,
+    upstream: respx.MockRouter,
+    path: str,
+    litellm_params: dict[str, str],
+    upstream_url: str,
+) -> None:
+    openai_answer: Final = {"output": "LiteLLM's docs are at docs.litellm.ai", "encrypted_output": "gAAAA"}
+    search_route: Final = upstream.post(upstream_url).respond(200, json=openai_answer)
+
+    response: Final = _alpha_search_client(monkeypatch, litellm_params).post(
+        path, json={"id": "search-1", "model": "codex-alias", "commands": ALPHA_SEARCH_COMMANDS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == openai_answer
+    assert search_route.call_count == 1
+    sent: Final = search_route.calls.last.request
+    assert sent.headers["authorization"] == "Bearer sk-openai-test"
+    assert orjson.loads(sent.content) == {"id": "search-1", "model": "gpt-6.2-sol", "commands": ALPHA_SEARCH_COMMANDS}
+
+
+def test_alpha_search_refuses_a_deployment_that_is_not_openai(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter
+) -> None:
+    any_upstream: Final = upstream.route()
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-ant-test"}
+    ).post("/v1/alpha/search", json={"model": "codex-alias", "commands": ALPHA_SEARCH_COMMANDS})
+
+    assert response.status_code == 400, response.text
+    assert (
+        "alpha/search only works with `openai` deployments, but model `claude-sonnet-5-5` routes to `anthropic`"
+        in response.json()["error"]["message"]
+    )
+    assert any_upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "body", [{"commands": ALPHA_SEARCH_COMMANDS}, {"model": "", "commands": ALPHA_SEARCH_COMMANDS}]
+)
+def test_alpha_search_without_a_model_is_a_400(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter, body: dict[str, object]
+) -> None:
+    any_upstream: Final = upstream.route()
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}
+    ).post("/v1/alpha/search", json=body)
+
+    assert response.status_code == 400, response.text
+    assert any_upstream.call_count == 0
+
+
+def _content_filter(action: ContentFilterAction) -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="search-filter",
+        blocked_words=[BlockedWord(keyword="zebrafence", action=action)],
+        event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+        default_on=True,
+    )
+
+
+def test_alpha_search_content_filter_blocks_a_query_before_it_reaches_openai(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    any_upstream: Final = upstream.route()
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}
+    ).post(
+        "/v1/alpha/search",
+        json={"model": "codex-alias", "commands": {"open": [{"ref_id": "https://zebrafence.example"}]}},
+    )
+
+    assert response.status_code == 400, response.text
+    assert any_upstream.call_count == 0
+
+
+def test_alpha_search_content_filter_masks_the_query_and_the_answer_but_not_the_ids(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    search_route: Final = upstream.post(OPENAI_ALPHA_SEARCH_URL).respond(
+        200, json={"output": "zebrafence prices start at $40", "encrypted_output": "zebrafence-opaque"}
+    )
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}
+    ).post(
+        "/v1/alpha/search",
+        json={
+            "id": "zebrafence-call",
+            "model": "codex-alias",
+            "commands": {"search_query": [{"q": "zebrafence prices", "recency": 30}, {"q": "fence prices"}]},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "output": "[KEYWORD_REDACTED] prices start at $40",
+        "encrypted_output": "zebrafence-opaque",
+    }
+    assert orjson.loads(search_route.calls.last.request.content) == {
+        "id": "zebrafence-call",
+        "model": "gpt-6.2-sol",
+        "commands": {"search_query": [{"q": "[KEYWORD_REDACTED] prices", "recency": 30}, {"q": "fence prices"}]},
+    }
+
+
+def test_alpha_search_content_filter_passes_through_an_answer_that_is_not_a_json_object(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    upstream.post(OPENAI_ALPHA_SEARCH_URL).respond(200, json=["zebrafence"])
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}
+    ).post("/v1/alpha/search", json={"model": "codex-alias", "commands": ALPHA_SEARCH_COMMANDS})
+
+    assert response.status_code == 200, response.text
+    assert response.json() == ["zebrafence"]
+
+
+def test_alpha_search_content_filter_blocks_a_query_nested_too_deep_to_scan(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    any_upstream: Final = upstream.route()
+    nested_query: Final = reduce(lambda inner, _: [inner], range(150), "fence prices")
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}
+    ).post("/v1/alpha/search", json={"model": "codex-alias", "commands": {"search_query": [{"q": nested_query}]}})
+
+    assert response.status_code == 400, response.text
+    assert "cannot be scanned" in response.text
+    assert any_upstream.call_count == 0
