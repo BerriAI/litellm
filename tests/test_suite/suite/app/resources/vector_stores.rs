@@ -2152,3 +2152,5 @@ async fn a_provider_margin_prices_the_vector_store_search_bound_and_settlement()
     })
     .await;
 }
+
+mod rag_retrieval;
