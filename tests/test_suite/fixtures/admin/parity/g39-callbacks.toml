@@ -1,0 +1,10 @@
+# Legacy callback routes (appendix A.2 g39) and where they went (design 8.19, the logging-and-alerts page table of 8.25) and the pod discovery route of g31.
+# disposition: route (the served route that replaces the legacy one). Only routes that the management or data-plane document lists are mapped; a legacy route with no served equivalent has no row and is on the P12 gap list.
+rows = [
+  ["GET", "/callbacks/list", "route", "GET /admin/v1/integrations"],
+  ["GET", "/active/callbacks", "route", "GET /admin/v1/integrations"],
+  ["GET", "/get/config/callbacks", "route", "GET /admin/v1/integrations"],
+  ["GET", "/callbacks/configs", "route", "GET /admin/v1/integration-kinds"],
+  ["POST", "/config/callback/delete", "route", "DELETE /admin/v1/integrations/{id}"],
+  ["GET", "/model/{model_id}/kubernetes_pods", "route", "GET /admin/v1/deployments/{id}/k8s-pods"],
+]

@@ -1,0 +1,12 @@
+# Legacy tool management routes (appendix A.2 g23) and where they went (design 8.11.5, app::admin::tools).
+# disposition: route (the served route that replaces the legacy one). Only routes that the management or data-plane document lists are mapped; a legacy route with no served equivalent has no row and is on the P12 gap list.
+rows = [
+  ["GET", "/v1/tool/list", "route", "GET /admin/v1/tools"],
+  ["POST", "/v1/tool/policy", "route", "PUT /admin/v1/tools/{id}/policy"],
+  ["GET", "/v1/tool/policy/options", "route", "GET /admin/v1/tools/policy-options"],
+  ["GET", "/v1/tool/spend", "route", "GET /admin/v1/analytics/tools"],
+  ["GET", "/v1/tool/{tool_name:path}", "route", "GET /admin/v1/tools/{id}"],
+  ["GET", "/v1/tool/{tool_name:path}/detail", "route", "GET /admin/v1/tools/{id}"],
+  ["GET", "/v1/tool/{tool_name:path}/logs", "route", "GET /admin/v1/tools/{id}/logs"],
+  ["DELETE", "/v1/tool/{tool_name:path}/overrides", "route", "DELETE /admin/v1/tools/{id}/overrides/{override_id}"],
+]
