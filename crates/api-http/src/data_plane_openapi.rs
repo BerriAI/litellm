@@ -377,6 +377,11 @@ const FAMILIES: &[Family] = &[
         operations: &[("GET", "/index.json"), ("GET", "/{file}")],
     },
     Family {
+        tag: "skills",
+        prefixes: &["/.well-known/agent-skills"],
+        operations: &[("GET", "/index.json")],
+    },
+    Family {
         tag: "vector_stores",
         prefixes: &[
             "/v1/vector_stores",
