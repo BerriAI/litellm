@@ -4,14 +4,17 @@
 //! host reported for it. Python-shaped interpretation (candidate order, the served tier, reported-cost precedence) happens
 //! before a query is built, never here
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::call::{InferenceGeo, Speed};
 use crate::money::UnitPrice;
-use crate::price::{CacheReadMode, CacheTtl, Residency, SearchContextSize, ServiceTier, TokenKind};
+use crate::price::{
+    CacheReadMode, CacheTtl, InputUnit, Meter, OutputUnit, Residency, SearchContextSize,
+    ServiceTier, TokenKind,
+};
+use crate::priced::Quantity;
 use crate::row::RowRef;
-use crate::usage::{Characters, DurationMeter, Images, Search, Tokens, Usage, WebSearch};
+use crate::usage::Usage;
 
 /// One call to price: what every kind shares, and the call's kind with what its pricing rule reads
 #[derive(Clone, Debug, PartialEq)]
@@ -255,78 +258,73 @@ impl Basis {
 }
 
 impl TokenUsage {
-    /// The quantities `calculate` bills
+    /// The quantities `calculate` bills, each under its meter
     pub fn to_billed_usage(&self) -> Usage {
-        let nonzero = |pairs: Vec<(TokenKind, u64)>| -> BTreeMap<TokenKind, u64> {
-            pairs
-                .into_iter()
-                .filter(|(_, tokens)| *tokens > 0)
-                .collect()
-        };
         let read_mode = if self.cache_read.explicit {
             CacheReadMode::Explicit
         } else {
             CacheReadMode::Implicit
         };
-        Usage {
-            prompt_tokens: self.prompt_tokens,
-            tokens: Tokens {
-                input: nonzero(self.input.by_kind()),
-                cache_read: [
-                    ((TokenKind::Text, read_mode), self.cache_read.text),
-                    ((TokenKind::Audio, read_mode), self.cache_read.audio),
-                    ((TokenKind::Image, read_mode), self.cache_read.image),
-                ]
-                .into_iter()
-                .filter(|(_, tokens)| *tokens > 0)
-                .collect(),
-                cache_write: [
-                    (
-                        (TokenKind::Text, CacheTtl::Default),
-                        self.cache_write.default,
-                    ),
-                    (
-                        (TokenKind::Text, CacheTtl::OneHour),
-                        self.cache_write.one_hour,
-                    ),
-                    (
-                        (TokenKind::Text, CacheTtl::TwelveHours),
-                        self.cache_write.twelve_hours,
-                    ),
-                ]
-                .into_iter()
-                .filter(|(_, tokens)| *tokens > 0)
-                .collect(),
-                output: nonzero(self.output.by_kind()),
-                reasoning: self.reasoning,
-                citation: 0,
-            },
-            characters: Characters {
-                prompt: self.input_characters,
-                completion: 0,
-            },
-            durations: [
-                (DurationMeter::InputAudio, self.input_audio_seconds),
-                (DurationMeter::InputVideo, self.input_video_seconds),
-            ]
+        let input = self
+            .input
+            .by_kind()
             .into_iter()
-            .filter(|(_, seconds)| *seconds > 0.0)
-            .map(|(meter, seconds)| (meter, Duration::from_secs_f64(seconds)))
-            .collect(),
-            images: Images {
-                input: self.input_images,
-                ..Images::default()
-            },
-            search: Search {
-                queries: self.queries,
-                web_search: self.web_search.map(|used| WebSearch {
-                    requests: used.requests,
-                    context: used.context.unwrap_or(SearchContextSize::Medium),
-                }),
-                ..Search::default()
-            },
-            text_messages: 0,
-        }
+            .map(|(kind, tokens)| (Meter::Input(InputUnit::Token(kind)), tokens));
+        let output = self
+            .output
+            .by_kind()
+            .into_iter()
+            .map(|(kind, tokens)| (Meter::Output(OutputUnit::Token(kind)), tokens));
+        let cache_read = [
+            (TokenKind::Text, self.cache_read.text),
+            (TokenKind::Audio, self.cache_read.audio),
+            (TokenKind::Image, self.cache_read.image),
+        ]
+        .map(|(kind, tokens)| {
+            let mode = read_mode;
+            (Meter::CacheRead { kind, mode }, tokens)
+        });
+        let cache_write = [
+            (CacheTtl::Default, self.cache_write.default),
+            (CacheTtl::OneHour, self.cache_write.one_hour),
+            (CacheTtl::TwelveHours, self.cache_write.twelve_hours),
+        ]
+        .map(|(ttl, tokens)| {
+            let kind = TokenKind::Text;
+            (Meter::CacheWrite { kind, ttl }, tokens)
+        });
+        let other = [
+            (Meter::REASONING, self.reasoning),
+            (Meter::Input(InputUnit::Character), self.input_characters),
+            (Meter::Input(InputUnit::Image), self.input_images),
+            (
+                Meter::Input(InputUnit::Query { over_results: None }),
+                self.queries,
+            ),
+        ];
+        let seconds = [
+            (
+                Meter::Input(InputUnit::AudioSecond),
+                self.input_audio_seconds,
+            ),
+            (
+                Meter::Input(InputUnit::VideoSecond { over_seconds: None }),
+                self.input_video_seconds,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, seconds)| *seconds > 0.0)
+        .map(|(meter, seconds)| (meter, Quantity::Duration(Duration::from_secs_f64(seconds))));
+        Usage::new(
+            self.prompt_tokens,
+            input
+                .chain(cache_read)
+                .chain(cache_write)
+                .chain(output)
+                .chain(other)
+                .map(|(meter, units)| (meter, Quantity::Count(units)))
+                .chain(seconds),
+        )
     }
 
     /// Every cache read, whatever its modality
@@ -361,6 +359,8 @@ impl Modalities {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use rstest::rstest;
 
     use super::*;
@@ -418,15 +418,25 @@ mod tests {
         };
         let billed = usage.to_billed_usage();
 
-        assert_eq!(billed.tokens.input, BTreeMap::from([(TokenKind::Text, 10)]));
         assert_eq!(
-            billed.tokens.cache_read,
-            BTreeMap::from([((TokenKind::Text, CacheReadMode::Explicit), 60)])
+            billed.quantities,
+            BTreeMap::from([
+                (Meter::TEXT_INPUT, Quantity::Count(10)),
+                (
+                    Meter::CacheRead {
+                        kind: TokenKind::Text,
+                        mode: CacheReadMode::Explicit,
+                    },
+                    Quantity::Count(60),
+                ),
+                (
+                    Meter::CacheWrite {
+                        kind: TokenKind::Text,
+                        ttl: CacheTtl::OneHour,
+                    },
+                    Quantity::Count(30),
+                ),
+            ])
         );
-        assert_eq!(
-            billed.tokens.cache_write,
-            BTreeMap::from([((TokenKind::Text, CacheTtl::OneHour), 30)])
-        );
-        assert!(billed.durations.is_empty());
     }
 }

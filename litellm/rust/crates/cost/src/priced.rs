@@ -53,6 +53,15 @@ pub enum Quantity {
     Duration(Duration),
 }
 
+impl Quantity {
+    pub fn is_zero(self) -> bool {
+        match self {
+            Self::Count(units) => units == 0,
+            Self::Duration(duration) => duration.is_zero(),
+        }
+    }
+}
+
 /// Meters Python bills as one total (video, Replicate, Amazon Transcribe) take a fixed side, chosen in 09
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {

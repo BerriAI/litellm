@@ -22,7 +22,7 @@ The price vocabulary (meter, band, channel, `When`, `Billing`) is explained in [
 ## Plan
 
 1. Done: one call shape for every kind. `CallKind` is the only enum of kinds, tagged by the call and its pricing rule rather than by what it measured, holding what the host reported and the facts that rule reads (`Tokens { requested_model, usage }` today). Both the host's `Call` and the engine's `PriceQuery` hold it, `Kind` is derived from it, and `engine::price` matches it exhaustively
-2. Next, one usage type keyed by `Meter` for every kind, merging `TokenUsage` and `usage::Usage`, with the band, speed, geo and search context beside the quantities, since one call can bill several meters (tokens and images, audio tokens and voice seconds)
+2. Done: `usage::Usage`, what `calculate` bills, holds each quantity under its `Meter` (beside `prompt_tokens`, which picks the band), since one call can bill several meters (tokens and images, audio tokens and voice seconds). Each `CallKind` variant holds its own typed report of what its host saw (`TokenUsage` for tokens, with the speed, geo and web search facts its rule reads), read into `Usage` once, so a new kind adds meters, not fields
 3. OCR moves next, as `CallKind::Ocr` over OCR meters. It picks its row by whether the row lists an OCR price, never by the Claude walk, and reads each OCR price from the call's own prices, then the deployment's row, then the catalog row, as `ocr_cost` does. Python then calls Rust for OCR and `ocr_cost` is deleted
 4. Each later kind follows the same way, with its own row question built on `Charge` and the meters it bills. Python's `_is_rate_field` goes once no Python walk is left that reads it
 
