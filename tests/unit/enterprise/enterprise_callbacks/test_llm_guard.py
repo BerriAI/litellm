@@ -1,13 +1,16 @@
 from typing import Final, Literal
+from unittest.mock import patch
 
 import pytest
 from litellm_enterprise.enterprise_callbacks.llm_guard import _ENTERPRISE_LLMGuard
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
 import litellm
+from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.utils import hash_token
-from litellm.types.utils import CallTypesLiteral
+from litellm.proxy.utils import ProxyLogging, hash_token
+from litellm.types.utils import CallTypesLiteral, Delta, ModelResponseStream, StreamingChoices
 
 
 @pytest.mark.parametrize(
@@ -237,3 +240,39 @@ def test_llm_guard_request_specific_mode(monkeypatch: pytest.MonkeyPatch) -> Non
     permitted_key: Final = UserAPIKeyAuth(api_key=_api_key, permissions={"enable_llm_guard_check": True})
     permitted_request: Final = {"metadata": {"permissions": {"enable_llm_guard_check": True}}}
     assert llm_guard.should_proceed(user_api_key_dict=permitted_key, data=permitted_request) == True
+
+
+async def _stream_chunk_through_proxy_hooks(is_valid: bool) -> object:
+    llm_guard: Final = _ENTERPRISE_LLMGuard(
+        mock_testing=True,
+        mock_redacted_text={"sanitized_prompt": "One, two,", "is_valid": is_valid},
+    )
+    chunk: Final = ModelResponseStream(
+        id="chatcmpl-stream",
+        model="claude-haiku-5-5",
+        choices=[StreamingChoices(index=0, delta=Delta(content="One, two,", role="assistant"))],
+    )
+    with patch("litellm.callbacks", [llm_guard]):
+        return await ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_hook(
+            data={},
+            response=chunk,
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-98765")),
+        )
+
+
+@pytest.mark.asyncio
+async def test_streamed_chat_chunks_stay_json_after_passing_llm_guard() -> None:
+    sent: Final = await _stream_chunk_through_proxy_hooks(is_valid=True)
+
+    wire: Final = sent.model_dump_json() if isinstance(sent, BaseModel) else str(sent)
+    parsed: Final = ModelResponseStream.model_validate_json(wire)
+    assert parsed.object == "chat.completion.chunk"
+    assert parsed.choices[0].delta.content == "One, two,"
+
+
+@pytest.mark.asyncio
+async def test_streamed_chat_chunk_raises_when_llm_guard_blocks() -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _stream_chunk_through_proxy_hooks(is_valid=False)
+
+    assert exc_info.value.status_code == 400
