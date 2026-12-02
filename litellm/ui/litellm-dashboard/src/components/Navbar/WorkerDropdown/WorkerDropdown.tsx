@@ -24,7 +24,6 @@ interface WorkerDropdownProps {
 interface WorkerOption {
   label: string;
   value: string;
-  disabled: boolean;
 }
 
 const WorkerDropdown: React.FC<WorkerDropdownProps> = ({ onWorkerSwitch, compact = false }) => {
@@ -36,7 +35,6 @@ const WorkerDropdown: React.FC<WorkerDropdownProps> = ({ onWorkerSwitch, compact
   const options: WorkerOption[] = workers.map((w) => ({
     label: w.name,
     value: w.worker_id,
-    disabled: w.worker_id === selectedWorker.worker_id,
   }));
 
   return (
@@ -76,7 +74,7 @@ const WorkerDropdown: React.FC<WorkerDropdownProps> = ({ onWorkerSwitch, compact
         <ComboboxEmpty>{t("shell.workerDropdown.empty")}</ComboboxEmpty>
         <ComboboxList>
           {(option: WorkerOption) => (
-            <ComboboxItem key={option.value} value={option} disabled={option.disabled}>
+            <ComboboxItem key={option.value} value={option}>
               {option.label}
             </ComboboxItem>
           )}

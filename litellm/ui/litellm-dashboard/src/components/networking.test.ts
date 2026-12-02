@@ -1102,11 +1102,10 @@ describe("getUiConfig runtime backend discovery", () => {
     vi.resetModules();
   });
 
-  const loadFreshNetworking = async () => {
-    const storage = new Map<string, string>();
+  const loadFreshNetworking = async (storage = new Map<string, string>(), assign = vi.fn()) => {
     vi.stubGlobal("window", {
-      location: { origin: "https://ui.example.com" },
-      localStorage: {
+      location: { origin: "https://ui.example.com", assign },
+      sessionStorage: {
         getItem: (key: string) => storage.get(key) ?? null,
         setItem: (key: string, value: string) => storage.set(key, value),
         removeItem: (key: string) => storage.delete(key),
@@ -1118,6 +1117,69 @@ describe("getUiConfig runtime backend discovery", () => {
     vi.resetModules();
     return import("./networking");
   };
+
+  const oldWorker = "https://old-worker.example.com";
+  const newWorker = "https://new-worker.example.com";
+  const workerStorage = () =>
+    new Map([
+      ["litellm_selected_worker_id", "primary"],
+      ["litellm_worker_url", oldWorker],
+    ]);
+  const workerConfig = (url: string) =>
+    Response.json({
+      ...discoveryConfig(),
+      is_control_plane: true,
+      workers: [{ worker_id: "primary", url }],
+    });
+
+  it("does not restore a stale worker base after a reload", async () => {
+    const storage = workerStorage();
+    const assign = vi.fn();
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(workerConfig(newWorker));
+    vi.stubGlobal("fetch", fetch);
+    const networking = await loadFreshNetworking(storage, assign);
+
+    await networking.getUiConfig();
+
+    expect(networking.getProxyBaseUrl()).toBe("https://ui.example.com");
+    expect(storage.has("litellm_worker_url")).toBe(false);
+    expect(storage.has("litellm_selected_worker_id")).toBe(false);
+    expect(assign).toHaveBeenCalledExactlyOnceWith("/ui/login/?worker=primary");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("withholds the worker address and credential until discovery confirms the stored binding", async () => {
+    const discovery = Promise.withResolvers<Response>();
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockReturnValueOnce(discovery.promise)
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ user_id: "user" }));
+    vi.stubGlobal("fetch", fetch);
+    const storage = workerStorage();
+    const key = "worker-key";
+    storage.set("litellm_worker_sessions", JSON.stringify({ primary: { url: oldWorker, token: key } }));
+    const networking = await loadFreshNetworking(storage);
+    const { getActiveWorkerToken } = await import("@/utils/workerSessions");
+    const config = networking.getUiConfig();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+
+    const endpoint = "/management/v1/users/me";
+    const request = () => networking.apiClient.get(endpoint, { accessToken: getActiveWorkerToken() });
+    await request();
+    expect(fetch.mock.calls[2][0]).toBe(`https://ui.example.com${endpoint}`);
+    expect(new Headers(fetch.mock.calls[2][1].headers).get("Authorization")).toBeNull();
+
+    discovery.resolve(workerConfig(oldWorker));
+    await config;
+    await expect(request()).resolves.toEqual({ user_id: "user" });
+    expect(fetch.mock.calls[3][0]).toBe(`${oldWorker}${endpoint}`);
+    expect(new Headers(fetch.mock.calls[3][1].headers).get("Authorization")).toBe(`Bearer ${key}`);
+  });
 
   const loadNetworkingWithGateway = async (gatewayBaseUrl: string | null) => {
     const backendBaseUrl = "https://backend.example.com";

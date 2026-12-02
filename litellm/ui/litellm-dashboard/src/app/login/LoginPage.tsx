@@ -7,7 +7,7 @@ import {
   exchangeLoginCode,
   getProxyBaseUrl,
   getRuntimeBackendBaseUrl,
-  switchToWorkerUrl,
+  type LiteLLMWellKnownUiConfig,
 } from "@/components/networking";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { PasswordInput } from "@/components/shared/PasswordInput";
@@ -20,12 +20,21 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { toast } from "@/lib/toast";
 import { clearTokenCookies, getCookieFromDocument } from "@/utils/cookieUtils";
 import { isJwtExpired } from "@/utils/jwtUtils";
 import { consumeReturnUrl, getLoginUrl, getReturnUrl, isValidReturnUrl } from "@/utils/returnUrlUtils";
 import { navigateToUiPage } from "@/utils/uiNavigation";
+import {
+  getActiveWorkerToken,
+  isSelectedWorker,
+  isWorkerRouteInvalidated,
+  readWorkerStorage,
+  SELECTED_WORKER_KEY,
+  WORKER_URL_KEY,
+} from "@/utils/workerSessions";
 import { CircleAlert, Info, TriangleAlert, X } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { type MutableRefObject, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useWorker } from "@/hooks/useWorker";
@@ -92,27 +101,97 @@ function SsoEnabledNotice() {
   );
 }
 
+function hasUnresolvedWorkerSelection(selectedWorkerId: string | null, workers: { worker_id: string }[]): boolean {
+  const hasWorkerBinding = Boolean(selectedWorkerId || readWorkerStorage(WORKER_URL_KEY));
+  return hasWorkerBinding && !workers.some((w) => w.worker_id === selectedWorkerId);
+}
+
+function stripSsoCodeFromUrl(params: URLSearchParams): void {
+  params.delete("code");
+  const cleanSearch = params.toString();
+  window.history.replaceState(null, "", window.location.pathname + (cleanSearch ? `?${cleanSearch}` : ""));
+}
+
+interface HandleSsoCallbackOptions {
+  params: URLSearchParams;
+  uiConfig: LiteLLMWellKnownUiConfig | undefined;
+  disconnectFromWorker: () => void;
+  stopLoading: () => void;
+  exchangingSsoCodeRef: MutableRefObject<string | null>;
+}
+
+function handleSsoCallback({
+  params,
+  uiConfig,
+  disconnectFromWorker,
+  stopLoading,
+  exchangingSsoCodeRef,
+}: HandleSsoCallbackOptions): boolean {
+  if (exchangingSsoCodeRef.current) {
+    return true;
+  }
+  const rawSsoCode = params.get("code");
+  const ssoCode = rawSsoCode && /^[a-zA-Z0-9._~+/=-]+$/.test(rawSsoCode) ? rawSsoCode : null;
+  if (ssoCode) {
+    const workerId = readWorkerStorage(SELECTED_WORKER_KEY);
+    const workerUrl = readWorkerStorage(WORKER_URL_KEY);
+    const hasWorkerContext = Boolean(workerId || workerUrl || params.has("worker"));
+    const worker = workerId ? uiConfig?.workers?.find((entry) => entry.worker_id === workerId) : undefined;
+    if (hasWorkerContext && !uiConfig?.is_control_plane) {
+      toast.error(i18n.t("toast.titles.serviceUnavailable"));
+      stopLoading();
+      return true;
+    }
+    if (hasWorkerContext && (!worker || worker.url !== workerUrl)) {
+      disconnectFromWorker();
+      stripSsoCodeFromUrl(params);
+      toast.error(i18n.t("toast.titles.serviceUnavailable"));
+      stopLoading();
+      return true;
+    }
+    exchangingSsoCodeRef.current = ssoCode;
+    stripSsoCodeFromUrl(params);
+    void exchangeLoginCode(ssoCode, worker?.url ?? null)
+      .then(() => {
+        if (worker && !isSelectedWorker(worker.worker_id, worker.url)) {
+          exchangingSsoCodeRef.current = null;
+          stopLoading();
+          return;
+        }
+        window.location.replace("/ui/?login=success");
+      })
+      .catch(() => {
+        exchangingSsoCodeRef.current = null;
+        if (!worker || isSelectedWorker(worker.worker_id, worker.url)) disconnectFromWorker();
+        stopLoading();
+      });
+    return true;
+  }
+  return false;
+}
+
 function LoginPageContent() {
   const { t } = useTranslation();
   const [isLoading, setIsLoading] = useState(true);
   const { data: uiConfig, isLoading: isConfigLoading } = useUIConfig();
   const loginMutation = useLogin();
-  const { workers, selectWorker } = useWorker();
+  const { workers, selectWorker, disconnectFromWorker } = useWorker();
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
+  const exchangingSsoCodeRef = useRef<string | null>(null);
   const workerFieldId = useId();
   const form = useZodForm(loginSchema, { defaultValues: { username: "", password: "" } });
 
   // Pre-select worker from URL param (e.g. /ui/login?worker=team-b)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const workerParam = params.get("worker");
+    const workerParam = params.get("worker") ?? readWorkerStorage(SELECTED_WORKER_KEY);
     if (workerParam) {
       setSelectedWorkerId(workerParam);
     }
   }, []);
 
   useEffect(() => {
-    if (isConfigLoading) {
+    if (isConfigLoading || isWorkerRouteInvalidated()) {
       return;
     }
 
@@ -122,26 +201,15 @@ function LoginPageContent() {
       return;
     }
 
-    // Cross-origin SSO: worker redirected back with a single-use code.
-    // Exchange it for the JWT via the worker's /v3/login/exchange endpoint.
     const params = new URLSearchParams(window.location.search);
-    const rawSsoCode = params.get("code");
-    // Validate the SSO code is a plausible OAuth authorization code (alphanumeric
-    // plus common URL-safe chars) so that arbitrary user input cannot trigger the
-    // exchange endpoint.
-    const ssoCode = rawSsoCode && /^[a-zA-Z0-9._~+/=-]+$/.test(rawSsoCode) ? rawSsoCode : null;
-    if (ssoCode) {
-      const rawWorkerUrl = localStorage.getItem("litellm_worker_url");
-      // Validate the stored worker URL: only allow http(s) URLs.
-      const workerUrl = rawWorkerUrl && /^https?:\/\/.+/.test(rawWorkerUrl) ? rawWorkerUrl : null;
-      exchangeLoginCode(ssoCode, workerUrl).then(() => {
-        params.delete("code");
-        const cleanSearch = params.toString();
-        window.history.replaceState(null, "", window.location.pathname + (cleanSearch ? `?${cleanSearch}` : ""));
-        window.location.replace("/ui/?login=success");
-      });
-      return;
-    }
+    const ssoCallbackOptions: HandleSsoCallbackOptions = {
+      params,
+      uiConfig,
+      disconnectFromWorker,
+      stopLoading: () => setIsLoading(false),
+      exchangingSsoCodeRef,
+    };
+    if (handleSsoCallback(ssoCallbackOptions)) return;
 
     // If switching workers on a control plane, clear the old token and show login
     const switchingWorker = params.has("worker");
@@ -151,7 +219,8 @@ function LoginPageContent() {
       return;
     }
 
-    const rawToken = getCookieFromDocument("token");
+    const workerUrl = readWorkerStorage(WORKER_URL_KEY);
+    const rawToken = workerUrl ? getActiveWorkerToken() : getCookieFromDocument("token");
     if (rawToken && !isJwtExpired(rawToken)) {
       // User already logged in - redirect to return URL or default
       navigateToUiPage(consumeReturnUrl(getRuntimeBackendBaseUrl()) ?? "/ui", true);
@@ -170,22 +239,24 @@ function LoginPageContent() {
     }
 
     setIsLoading(false);
-  }, [isConfigLoading, uiConfig]);
+  }, [disconnectFromWorker, isConfigLoading, uiConfig]);
 
   const handleSubmit = ({ username, password }: LoginFormValues) => {
     // If a worker is selected, point proxyBaseUrl at it before login
     const selectedWorker = workers.find((w) => w.worker_id === selectedWorkerId);
     if (selectedWorker) {
-      switchToWorkerUrl(selectedWorker.url);
+      selectWorker(selectedWorker.worker_id);
+    } else if (hasUnresolvedWorker) {
+      toast.error(t("toast.titles.serviceUnavailable"));
+      return;
     }
 
     loginMutation.mutate(
       { username, password, useV3: !!selectedWorker },
       {
         onSuccess: (data) => {
-          // Update the worker context with the selected worker
           if (selectedWorker) {
-            selectWorker(selectedWorker.worker_id);
+            if (!isSelectedWorker(selectedWorker.worker_id, selectedWorker.url)) return;
             // Stay on the CP's UI — proxyBaseUrl already points at the worker
             navigateToUiPage("/ui/?login=success");
           } else {
@@ -195,8 +266,8 @@ function LoginPageContent() {
         },
         onError: () => {
           // Reset proxyBaseUrl on login failure
-          if (selectedWorker) {
-            switchToWorkerUrl(null);
+          if (selectedWorker && isSelectedWorker(selectedWorker.worker_id, selectedWorker.url)) {
+            disconnectFromWorker();
           }
         },
       },
@@ -205,6 +276,7 @@ function LoginPageContent() {
 
   const error = loginMutation.error instanceof Error ? loginMutation.error.message : null;
   const isLoginLoading = loginMutation.isPending;
+  const hasUnresolvedWorker = hasUnresolvedWorkerSelection(selectedWorkerId, workers);
 
   if (isConfigLoading || isLoading) {
     return <LoadingScreen />;
@@ -334,7 +406,7 @@ function LoginPageContent() {
                     )}
                   </FormField>
 
-                  <Button type="submit" size="lg" disabled={isLoginLoading} className="w-full">
+                  <Button type="submit" size="lg" disabled={isLoginLoading || hasUnresolvedWorker} className="w-full">
                     {isLoginLoading && (
                       <UiLoadingSpinner className="size-4" role="img" aria-label={t("login.form.loading")} />
                     )}
@@ -355,14 +427,10 @@ function LoginPageContent() {
                       type="button"
                       variant="outline"
                       size="lg"
-                      disabled={isLoginLoading || (!!selectedWorkerId && workers.length === 0)}
+                      disabled={isLoginLoading || hasUnresolvedWorker}
                       onClick={() => {
                         const selectedWorker = workers.find((w) => w.worker_id === selectedWorkerId);
-                        if (selectedWorker) {
-                          // Store worker selection so useWorker hook restores it after redirect
-                          localStorage.setItem("litellm_selected_worker_id", selectedWorkerId!);
-                          switchToWorkerUrl(selectedWorker.url);
-                        }
+                        if (selectedWorker) selectWorker(selectedWorker.worker_id);
                         // SSO on the worker (or this instance if no worker), always
                         // include return_to so the callback redirects back here
                         const ssoBase = selectedWorker?.url ?? getProxyBaseUrl();

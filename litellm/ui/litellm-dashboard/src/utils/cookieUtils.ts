@@ -3,6 +3,17 @@
  */
 
 import { clearAllMcpTokens } from "./mcpTokenStore";
+import {
+  clearActiveWorkerSession,
+  getActiveWorkerToken,
+  isSelectedWorker,
+  isWorkerNavigationPending,
+  isWorkerRouteInvalidated,
+  readWorkerSessions,
+  readWorkerStorage,
+  WORKER_URL_KEY,
+  writeWorkerSessions,
+} from "./workerSessions";
 
 /**
  * Returns the cookie path for the UI.
@@ -24,7 +35,7 @@ function getUiCookiePath(): string {
 /**
  * Clears the token cookie from both root and /ui paths
  */
-export function clearTokenCookies() {
+export function clearTokenCookies(retainWorkerSession = false) {
   if (typeof window === "undefined" || typeof document === "undefined") {
     return;
   }
@@ -69,6 +80,7 @@ export function clearTokenCookies() {
     // sessionStorage may be unavailable
   }
 
+  if (!retainWorkerSession) clearActiveWorkerSession();
   clearAllMcpTokens();
 }
 
@@ -83,9 +95,17 @@ export function clearTokenCookies() {
  *     server-set HttpOnly cookie at path "/".
  *  2. Also store in sessionStorage as a secondary fallback.
  */
-export function storeLoginToken(token: string) {
+export function storeLoginToken(token: string, worker?: { id: string | null; url: string }) {
   if (typeof window === "undefined") return;
   if (!token || !token.trim()) return;
+  if (worker) {
+    if (worker.id && isSelectedWorker(worker.id, worker.url)) {
+      const sessions = readWorkerSessions();
+      sessions.set(worker.id, { url: worker.url, token });
+      writeWorkerSessions(sessions);
+    }
+    return;
+  }
 
   // 1. JS-accessible cookie at /ui — survives same-tab navigations and
   //    is readable by getCookie() via document.cookie.
@@ -132,6 +152,10 @@ export function getCookieFromDocument(name: string) {
  * @returns The cookie value or null if not found
  */
 export function getCookie(name: string) {
+  if (name === "token" && isWorkerRouteInvalidated()) return null;
+  if (name === "token" && (isWorkerNavigationPending() || readWorkerStorage(WORKER_URL_KEY))) {
+    return getActiveWorkerToken();
+  }
   const fromCookie = getCookieFromDocument(name);
   if (fromCookie !== null) return fromCookie;
   // Fallback to sessionStorage — covers the case where a reverse proxy
