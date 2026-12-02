@@ -14,6 +14,7 @@ from litellm.router_strategy.adaptive_router.bandit import (
 from litellm.router_strategy.adaptive_router.config import (
     BASE_TIER_WEIGHT,
     COLD_START_MASS,
+    MIN_BETA_SHAPE,
     SAMPLE_CAP,
     STRENGTH_BONUS,
 )
@@ -59,6 +60,33 @@ def test_apply_delta_respects_sample_cap():
     same_cell = apply_delta(cell, 5.0, 5.0)
     assert same_cell.alpha == cell.alpha
     assert same_cell.beta == cell.beta
+
+
+@pytest.mark.parametrize(
+    ("delta_alpha", "delta_beta", "expected_alpha", "expected_beta"),
+    [
+        (-10.0, 0.0, MIN_BETA_SHAPE, 5.0),
+        (0.0, -10.0, 5.0, MIN_BETA_SHAPE),
+        (-5.0, -5.0, MIN_BETA_SHAPE, MIN_BETA_SHAPE),
+    ],
+)
+def test_apply_delta_floors_non_positive_result(
+    delta_alpha: float,
+    delta_beta: float,
+    expected_alpha: float,
+    expected_beta: float,
+):
+    cell = BanditCell(alpha=5.0, beta=5.0)
+    updated = apply_delta(cell, delta_alpha, delta_beta)
+    assert updated.alpha == expected_alpha
+    assert updated.beta == expected_beta
+
+
+def test_apply_delta_sanitizes_invalid_cell_when_capped():
+    cell = BanditCell(alpha=0.0, beta=float(SAMPLE_CAP))
+    updated = apply_delta(cell, 0.0, 5.0)
+    assert updated.alpha == MIN_BETA_SHAPE
+    assert updated.beta == float(SAMPLE_CAP)
 
 
 def test_thompson_sample_in_range():

@@ -10,6 +10,7 @@ Each (router, request_type, model) cell is a Beta(alpha, beta) posterior.
 Hot path: thompson_sample() — pure function, no I/O.
 """
 
+import math
 import random
 from dataclasses import dataclass
 from typing import Final
@@ -62,6 +63,12 @@ def initial_cell(prefs: AdaptiveRouterPreferences, request_type: RequestType) ->
     return BanditCell(alpha=alpha, beta=beta)
 
 
+def _floor_shape(value: float) -> float:
+    if not math.isfinite(value):
+        return MIN_BETA_SHAPE
+    return max(MIN_BETA_SHAPE, value)
+
+
 def apply_delta(cell: BanditCell, delta_alpha: float, delta_beta: float) -> BanditCell:
     """
     Apply a learning update to a cell, enforcing the sample cap.
@@ -69,19 +76,17 @@ def apply_delta(cell: BanditCell, delta_alpha: float, delta_beta: float) -> Band
     SAMPLE_CAP is a HARD cap on (alpha + beta). When the cap would be exceeded,
     we drop the update. (D5: hard cap, no rescaling — keep v0 simple.)
     """
-    new_alpha: Final = cell.alpha + delta_alpha
-    new_beta: Final = cell.beta + delta_beta
+    new_alpha: Final = _floor_shape(cell.alpha + delta_alpha)
+    new_beta: Final = _floor_shape(cell.beta + delta_beta)
     if new_alpha + new_beta > SAMPLE_CAP:
-        return cell
+        return BanditCell(alpha=_floor_shape(cell.alpha), beta=_floor_shape(cell.beta))
     return BanditCell(alpha=new_alpha, beta=new_beta)
 
 
 def thompson_sample(cell: BanditCell, rng: random.Random | None = None) -> float:
     """Draw a sample from Beta(alpha, beta). Returns a quality estimate in [0, 1]."""
     r: Final = rng if rng is not None else random
-    return r.betavariate(
-        cell.alpha if cell.alpha > 0.0 else MIN_BETA_SHAPE, cell.beta if cell.beta > 0.0 else MIN_BETA_SHAPE
-    )
+    return r.betavariate(_floor_shape(cell.alpha), _floor_shape(cell.beta))
 
 
 def normalized_cost(model_cost: float, all_costs: list[float]) -> float:
