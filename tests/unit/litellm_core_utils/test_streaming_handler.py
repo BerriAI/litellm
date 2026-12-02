@@ -1871,7 +1871,7 @@ _ERROR_FRAME_ROUTES: Final = MappingProxyType(
 
 
 def _error_frame_stream_wrapper(
-    route: str, prefix: str, error: object, async_stream: bool, logging_obj: Logging
+    route: str, prefix: str, error: object, async_stream: bool, logging_obj: Logging, *, null_choices: bool = False
 ) -> CustomStreamWrapper:
     content_events: Final = (
         (
@@ -1888,7 +1888,7 @@ def _error_frame_stream_wrapper(
     )
     raw_response: Final = httpx.Response(
         200,
-        content="".join(f"data: {json.dumps(event)}\n\n" for event in (*content_events, {"error": error}))
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in (*content_events, {"choices": None, "error": error} if null_choices else {"error": error}))
         + "data: [DONE]\n\n",
         headers={"content-type": "text/event-stream"},
         request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
@@ -1947,6 +1947,23 @@ async def test_in_body_client_error_frame_raises_that_client_error_without_fallb
 
 @pytest.mark.parametrize("async_stream", [False, True])
 @pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize("prefix", ["", "Partial answer"])
+async def test_in_body_error_frame_with_null_choices_keeps_its_status_and_message(
+    async_stream: bool, route: str, prefix: str, logging_obj: Logging
+) -> None:
+    error: Final = {"message": "Upstream overloaded", "code": 503}
+    response: Final = _error_frame_stream_wrapper(
+        route, prefix, error, async_stream, logging_obj, null_choices=True
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Upstream overloaded") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert getattr(excinfo.value.original_exception, "status_code", None) == 503
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
 @pytest.mark.parametrize(
     ("error", "status_code", "message"),
     [
@@ -1988,43 +2005,60 @@ async def test_in_body_error_frame_keeps_its_param_and_text_code_in_the_client_e
     assert relayed_provider_specific_fields(excinfo.value) == {"code": "invalid_function_parameters"}
 
 
+_NON_NUMERIC_CODES: Final = pytest.mark.parametrize(
+    "code_fields",
+    [{"code": "backend_code"}, {"code": None}, {}],
+    ids=["text_code", "null_code", "no_code"],
+)
+
+
 @pytest.mark.parametrize("async_stream", [False, True])
 @pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@_NON_NUMERIC_CODES
 @pytest.mark.parametrize(
     ("error_type", "error_class", "status_code"),
     [
+        ("invalid_request_error", litellm.BadRequestError, 400),
         ("authentication_error", litellm.AuthenticationError, 401),
         ("permission_error", litellm.PermissionDeniedError, 403),
         ("not_found_error", litellm.NotFoundError, 404),
     ],
 )
-async def test_in_body_error_frame_with_a_text_code_takes_its_client_status_from_the_error_type(
+async def test_in_body_error_frame_without_a_numeric_code_takes_its_client_status_from_the_error_type(
     async_stream: bool,
     route: str,
+    code_fields: dict[str, str | None],
     error_type: str,
     error_class: type[litellm.APIError],
     status_code: int,
     logging_obj: Logging,
 ) -> None:
-    error: Final = {"message": "Rejected by the backend.", "type": error_type, "code": "backend_rejected"}
+    error: Final = {"message": "Rejected by the backend.", "type": error_type, **code_fields}
     response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
 
     with pytest.raises(error_class, match=r" - Rejected by the backend\.$") as excinfo:
         _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
 
+    assert not isinstance(excinfo.value, MidStreamFallbackError)
     assert excinfo.value.status_code == status_code
 
 
 @pytest.mark.parametrize("async_stream", [False, True])
 @pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@_NON_NUMERIC_CODES
 @pytest.mark.parametrize(
     ("error_type", "status_code"),
     [("rate_limit_error", 429), ("server_error", 500), (None, 500)],
 )
-async def test_in_body_error_frame_with_a_text_code_and_no_client_error_type_falls_back(
-    async_stream: bool, route: str, error_type: str | None, status_code: int, logging_obj: Logging
+async def test_in_body_error_frame_without_a_numeric_code_or_a_client_error_type_falls_back(
+    async_stream: bool,
+    route: str,
+    code_fields: dict[str, str | None],
+    error_type: str | None,
+    status_code: int,
+    logging_obj: Logging,
 ) -> None:
-    error: Final = {"message": "Backend failed.", "type": error_type, "code": "backend_failed"}
+    error: Final = {"message": "Backend failed.", "type": error_type, **code_fields}
     response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
 
     with pytest.raises(MidStreamFallbackError, match="Backend failed") as excinfo:

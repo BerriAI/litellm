@@ -374,7 +374,7 @@ class GroqChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHandler):
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         # Map Groq's 'reasoning' field to LiteLLM's 'reasoning_content' field
         # Groq returns delta.reasoning, but LiteLLM expects delta.reasoning_content
-        choices: Final = chunk.get("choices", [])
+        choices: Final = chunk.get("choices") or []
         for choice in choices:
             delta = choice.get("delta", {})
             if "reasoning" in delta:
