@@ -31,6 +31,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::auth::{credentials, is_websocket_upgrade, offered_subprotocols, websocket_credentials};
+use crate::capability_switch::{EndpointFamily, is_off, refusal};
 use crate::error::{ErrorProtocol, ratelimit_headers};
 use crate::inference::{Http, detached, fail, read_limited_body, traced};
 use crate::realtime::{ReadEnd, header_bytes, is_capacity};
@@ -176,6 +177,9 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
             },
         }
     };
+    if is_off(&parts.extensions, EndpointFamily::Passthrough) {
+        return refusal(EndpointFamily::Passthrough);
+    }
     let body_limit = match &served {
         Served::Endpoint(target) => target.body_limit,
         Served::Provider(_) => service.provider_body_limit(),
