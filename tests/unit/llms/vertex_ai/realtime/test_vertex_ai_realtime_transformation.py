@@ -991,3 +991,21 @@ def test_vertex_only_text_only_live_model_estimates_usage_for_streamed_audio(
 
     assert usage is not None
     assert usage["input_token_details"]["audio_tokens"] > 0
+
+
+def test_vertex_session_update_sends_a_declared_reasoning_effort_as_the_thinking_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {f"vertex_ai/{_SYNTHETIC_LIVE_MODEL}": {"mode": "realtime", "reasoning_effort_levels": ["low", "high"]}},
+    )
+
+    messages: Final = _vertex_config().transform_realtime_request(
+        json.dumps({"type": "session.update", "session": {"reasoning": {"effort": "high"}}}),
+        _SYNTHETIC_LIVE_MODEL,
+        session_configuration_request=None,
+    )
+
+    assert json.loads(messages[0])["setup"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "HIGH"}
