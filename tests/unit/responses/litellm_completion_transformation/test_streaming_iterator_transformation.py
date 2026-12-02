@@ -1833,3 +1833,104 @@ def test_a_cut_stream_still_bills_the_relayed_text_when_the_kept_chunks_cannot_b
     assert incomplete.response.usage.output_tokens == litellm.token_counter(
         model="claude-haiku-4-5", text=first_delta.delta
     )
+
+
+def _streamed_thinking(index: int, thinking: str, signature: str) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+        },
+        {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": thinking}},
+        {"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": signature}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+def _streamed_text(index: int, text: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+_STREAMED_INTERLEAVED_THINKING: Final[tuple[dict[str, object], ...]] = (
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_011ChcoZpA7j6qt6E3ewnn8o",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [],
+            "usage": {"input_tokens": 113, "output_tokens": 1},
+        },
+    },
+    *_streamed_thinking(0, "I'm planning a three-paragraph short story.", "CAQSpxEKEAgUGAI4AUIIdGhpbmtpbmcSDEdrYLlY"),
+    *_streamed_text(1, "Every watch that came into Ines's shop told her how it had been worn."),
+    *_streamed_thinking(
+        2, "I'm weighing a few twist options for the watch.", "CAQS8msKEAgUGAI4AUIIdGhpbmtpbmcSDJiJ9x/N"
+    ),
+    *_streamed_text(3, "Ines opened the caseback and found her own mark."),
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8688}},
+    {"type": "message_stop"},
+)
+_ONE_ITEM_PER_RUN: Final = ["reasoning", "message", "reasoning", "message"]
+_COLLAPSED_RUNS: Final = ["reasoning", "message"]
+_GET_WEATHER: Final = {"type": "function", "name": "get_weather", "parameters": {"type": "object"}}
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "responses_api_request", "output_types"),
+    [
+        ("claude-sonnet-5-5", "anthropic", {"tools": [_GET_WEATHER]}, _ONE_ITEM_PER_RUN),
+        ("claude-sonnet-5-5", "vertex_ai", {"text": {"format": {"type": "text"}}}, _ONE_ITEM_PER_RUN),
+        ("invoke/anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock", {}, _ONE_ITEM_PER_RUN),
+        ("claude-sonnet-4-5", "azure_ai", {}, _ONE_ITEM_PER_RUN),
+        ("anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock", {}, _COLLAPSED_RUNS),
+        ("my-claude-deployment", None, {}, _COLLAPSED_RUNS),
+        ("claude-sonnet-5-5", "anthropic", {"tools": [{"type": "web_search"}, _GET_WEATHER]}, _COLLAPSED_RUNS),
+        ("claude-sonnet-5-5", "anthropic", {"text": {"format": {"type": "json_object"}}}, _COLLAPSED_RUNS),
+    ],
+    ids=[
+        "anthropic_with_client_tools",
+        "vertex_ai_with_text_format",
+        "bedrock_invoke",
+        "azure_ai",
+        "bedrock_converse",
+        "unknown_route",
+        "hosted_web_search_declared",
+        "structured_output",
+    ],
+)
+@pytest.mark.asyncio
+async def test_streamed_interleaved_thinking_gets_a_reasoning_item_per_run_only_where_it_replays_in_order(
+    sync_mode: bool,
+    model: str,
+    custom_llm_provider: str | None,
+    responses_api_request: dict[str, object],
+    output_types: list[str],
+) -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model=model,
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(map(parser.chunk_parser, _STREAMED_INTERLEAVED_THINKING)),
+        request_input="Write a paragraph, think about a twist, then write the twist.",
+        responses_api_request=responses_api_request,
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    added: Final = [
+        event.item.type
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+    ]
+    assert added == output_types
+    assert [item.type for item in events[-1].response.output] == output_types

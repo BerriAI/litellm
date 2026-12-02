@@ -10,16 +10,19 @@ import respx
 from pydantic import BaseModel
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
+from litellm.responses.litellm_completion_transformation.reasoning_items import decode_thinking_blocks
 from litellm.responses.litellm_completion_transformation.tool_search import anthropic_tool_search_chat_tool
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
-from litellm.types.utils import Message, ModelResponse
+from litellm.types.utils import LlmProviders, Message, ModelResponse
+from litellm.utils import ProviderConfigManager
 from tests.unit.proxy.conftest import httpx_transport
 
 
@@ -1187,3 +1190,372 @@ def test_responses_through_chat_keeps_reporting_a_choice_the_provider_received(r
     assert json.loads(route.calls[0].request.content)["tool_choice"]["type"] == "allowed_tools"
     assert response.tool_choice["type"] == "allowed_tools"
     assert list(response.tool_choice["tools"]) == _FLAT_ALLOWED_WEATHER["tools"]
+
+
+_STORY_REQUEST: Final = (
+    {
+        "role": "user",
+        "content": "Write a paragraph, think about a twist, write the twist, then think again and write the ending.",
+    },
+)
+_STORY_FOLLOW_UP: Final = ({"role": "user", "content": "Now give it a title."},)
+_FIRST_THINKING: Final = {
+    "type": "thinking",
+    "thinking": "I'm planning a three-paragraph short story about a watchmaker named Ines.",
+    "signature": "CAQSpxEKEAgUGAI4AUIIdGhpbmtpbmcSDEdrYLlYhKkCe7qC0BoMwi+ZaDs+Pa6d5gHZIjBUE0BnO2cYX8g8a3Ke",
+}
+_FIRST_TEXT: Final = {"type": "text", "text": "Every watch that came into Ines's shop told her how it had been worn."}
+_TWIST_THINKING: Final = {
+    "type": "thinking",
+    "thinking": "I'm weighing a few twist options for the watch: Ines having made it herself.",
+    "signature": "CAQS8msKEAgUGAI4AUIIdGhpbmtpbmcSDJiJ9x/NSx4aEsU/rRoMTTGnu8bPyUj2sDvqIjDqT0g4lPTx6TfLZ9bQ",
+}
+_TWIST_TEXT: Final = {"type": "text", "text": "Ines opened the caseback under the lamp and found her own mark."}
+_ENDING_THINKING: Final = {
+    "type": "thinking",
+    "thinking": "I'm weighing how the ending should resolve: Ines restarting the watch.",
+    "signature": "CAQS8UwKEAgUGAI4AUIIdGhpbmtpbmcSDKP2Ap68C/dyhY6zvRoMAXhvxbX8T6Gm1fYeIjAU4xIvnG7Ff0Kd1qjM",
+}
+_ENDING_TEXT: Final = {"type": "text", "text": "She opened her mouth to apologize, and the reading came out instead."}
+_REDACTED_TWIST: Final = {
+    "type": "redacted_thinking",
+    "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpPkNRj2YnH0u6xWUYHCHRVfdnDBGLlVOO",
+}
+_CITATION: Final = {
+    "type": "char_location",
+    "cited_text": "Ines repaired watches.",
+    "document_index": 0,
+    "document_title": "Story notes",
+    "start_char_index": 0,
+    "end_char_index": 22,
+}
+_CITED_FIRST_TEXT: Final = {**_FIRST_TEXT, "citations": [_CITATION]}
+_STORY_WEATHER_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_01Weather",
+    "name": "get_weather",
+    "input": {"city": "Paris"},
+}
+_STORY_WEATHER_TOOL: Final = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+def _omitted(block: Mapping[str, object]) -> Mapping[str, object]:
+    return {**block, "thinking": ""} if block["type"] == "thinking" else block
+
+
+_INTERLEAVED_SUMMARIZED: Final = (
+    _FIRST_THINKING,
+    _FIRST_TEXT,
+    _TWIST_THINKING,
+    _TWIST_TEXT,
+    _ENDING_THINKING,
+    _ENDING_TEXT,
+)
+_INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
+    "content",
+    [
+        _INTERLEAVED_SUMMARIZED,
+        tuple(map(_omitted, _INTERLEAVED_SUMMARIZED)),
+        (_FIRST_THINKING, _FIRST_TEXT, _REDACTED_TWIST, _TWIST_TEXT, _ENDING_THINKING, _ENDING_TEXT),
+        (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT, _STORY_WEATHER_CALL),
+        (_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
+        (_FIRST_THINKING, _CITED_FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT),
+    ],
+    ids=[
+        "display_summarized",
+        "display_omitted",
+        "redacted_thinking",
+        "trailing_client_tool_call",
+        "text_first",
+        "cited_text",
+    ],
+)
+
+
+def _story_turn(content: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    return {
+        "id": "msg_011ChcoZpA7j6qt6E3ewnn8o",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": list(content),
+        "stop_reason": "tool_use" if content[-1]["type"] == "tool_use" else "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 113, "output_tokens": 8688},
+    }
+
+
+def _streamed_block(index: int, block: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    match block:
+        case {"type": "thinking", "thinking": str() as thinking, "signature": signature}:
+            halves: Final = (thinking[: len(thinking) // 2], thinking[len(thinking) // 2 :])
+            start: Mapping[str, object] = {"type": "thinking", "thinking": "", "signature": ""}
+            deltas: tuple[Mapping[str, object], ...] = (
+                *({"type": "thinking_delta", "thinking": half} for half in halves if half),
+                {"type": "signature_delta", "signature": signature},
+            )
+        case {"type": "text", "text": str() as text}:
+            start = {"type": "text", "text": ""}
+            deltas = (
+                *({"type": "citations_delta", "citation": citation} for citation in block.get("citations", ())),
+                *({"type": "text_delta", "text": part} for part in (text[:20], text[20:])),
+            )
+        case {"type": "tool_use", "input": tool_input}:
+            start = {**block, "input": {}}
+            deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
+        case _:
+            start = block
+            deltas = ()
+    return (
+        {"type": "content_block_start", "index": index, "content_block": start},
+        *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+def _streamed_story_turn(content: Sequence[Mapping[str, object]]) -> httpx.Response:
+    turn: Final = _story_turn(content)
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=_anthropic_sse(
+            {"type": "message_start", "message": {**turn, "content": [], "stop_reason": None}},
+            *chain.from_iterable(map(_streamed_block, range(len(content)), content)),
+            {"type": "message_delta", "delta": {"stop_reason": turn["stop_reason"]}, "usage": {"output_tokens": 8688}},
+            {"type": "message_stop"},
+        ),
+    )
+
+
+def _story_output(respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool) -> respx.Route:
+    return respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _streamed_story_turn(content) if stream else httpx.Response(200, json=_story_turn(content)),
+            _anthropic_message({"type": "text", "text": "The Mark"}),
+        ]
+    )
+
+
+def _first_story_turn(stream: bool) -> Sequence[BaseModel]:
+    result: Final = litellm.responses(
+        model=_MODEL, input=list(_STORY_REQUEST), tools=[_STORY_WEATHER_TOOL], stream=stream, api_key="mock_api_key"
+    )
+    return tuple(result)[-1].response.output if stream else result.output
+
+
+def _replayed_story(output: Sequence[BaseModel]) -> list[object]:
+    tool_outputs: Final = (
+        {"type": "function_call_output", "call_id": item.call_id, "output": "Sunny"}
+        for item in output
+        if item.type == "function_call"
+    )
+    return [
+        *_STORY_REQUEST,
+        *(item.model_dump(exclude_none=True) for item in output),
+        *tool_outputs,
+        *_STORY_FOLLOW_UP,
+    ]
+
+
+def _runs_as_output_types(content: Sequence[Mapping[str, object]]) -> list[str]:
+    output_types: Final = {"thinking": "reasoning", "redacted_thinking": "reasoning", "text": "message"}
+    return [output_types.get(str(block["type"]), "function_call") for block in content]
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [
+        ("claude-sonnet-5-5", "anthropic"),
+        ("claude-sonnet-5-5", "vertex_ai"),
+        ("invoke/anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock"),
+        ("claude-sonnet-4-5", "azure_ai"),
+    ],
+    ids=["anthropic", "vertex_ai", "bedrock_invoke", "azure_ai"],
+)
+def test_interleaved_thinking_gets_an_item_per_run_on_every_route_sharing_the_anthropic_transform(
+    model: str, custom_llm_provider: str
+) -> None:
+    logging_obj: Final = Logging(
+        model=model,
+        messages=list(_STORY_REQUEST),
+        stream=False,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="interleaved-thinking-route",
+        function_id="test",
+    )
+    chat_config: Final = ProviderConfigManager.get_provider_chat_config(
+        model=model, provider=LlmProviders(custom_llm_provider)
+    )
+    assert chat_config is not None
+    chat_completion: Final = chat_config.transform_response(
+        model=model,
+        raw_response=httpx.Response(
+            200, json=_story_turn(_INTERLEAVED_SUMMARIZED), request=httpx.Request("POST", _ANTHROPIC_MESSAGES_URL)
+        ),
+        model_response=ModelResponse(),
+        logging_obj=logging_obj,
+        request_data={"messages": list(_STORY_REQUEST)},
+        messages=list(_STORY_REQUEST),
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+        api_key="mock_api_key",
+        json_mode=False,
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input=list(_STORY_REQUEST), responses_api_request={}, chat_completion_response=chat_completion
+    ).output
+
+    assert [item.type for item in output] == _runs_as_output_types(_INTERLEAVED_SUMMARIZED)
+    assert [item.content[0].text for item in output if item.type == "message"] == [
+        block["text"] for block in _INTERLEAVED_SUMMARIZED if block["type"] == "text"
+    ]
+
+
+@_INTERLEAVED_TURNS
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_anthropic_send_interleaved_thinking_back_in_its_original_order(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool
+) -> None:
+    route: Final = _story_output(respx_mock, content, stream)
+
+    output: Final = _first_story_turn(stream)
+    litellm.responses(model=_MODEL, input=_replayed_story(output), tools=[_STORY_WEATHER_TOOL], api_key="mock_api_key")
+
+    assert [item.type for item in output] == _runs_as_output_types(content)
+    assert _sent_assistant_content(route) == [
+        {key: value for key, value in block.items() if key != "citations"} for block in content
+    ]
+
+
+def _item_events(
+    events: Sequence[BaseModel], event_type: ResponsesAPIStreamEvents
+) -> tuple[tuple[int, BaseModel], ...]:
+    return tuple((position, event) for position, event in enumerate(events) if event.type == event_type)
+
+
+@_INTERLEAVED_TURNS
+@pytest.mark.usefixtures(httpx_transport.__name__)
+async def test_streamed_interleaved_thinking_opens_one_item_per_run_and_completes_with_the_streamed_items(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]]
+) -> None:
+    _story_output(respx_mock, content, stream=True)
+
+    stream: Final = await litellm.aresponses(
+        model=_MODEL, input=list(_STORY_REQUEST), tools=[_STORY_WEATHER_TOOL], stream=True, api_key="mock_api_key"
+    )
+    events: Final = tuple([event async for event in stream])
+    output: Final = events[-1].response.output
+
+    added: Final = _item_events(events, ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED)
+    done: Final = _item_events(events, ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE)
+    opened_at: Final = {event.item.id: (position, event.output_index) for position, event in added}
+    closed_at: Final = {event.item.id: position for position, event in done}
+    deltas: Final = (
+        *_item_events(events, ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA),
+        *_item_events(events, ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA),
+    )
+    text_done: Final = _item_events(events, ResponsesAPIStreamEvents.OUTPUT_TEXT_DONE)
+    reasoning_items: Final = [item for item in output if item.type == "reasoning"]
+
+    assert [event.output_index for _, event in added] == list(range(len(added)))
+    assert len(opened_at) == len(added) == len(closed_at) == len(done)
+    assert [(index, item.type, item.id) for index, item in enumerate(output)] == [
+        (event.output_index, event.item.type, event.item.id) for _, event in added
+    ]
+    assert sorted((event.output_index, event.item.id) for _, event in done) == [
+        (event.output_index, event.item.id) for _, event in added
+    ]
+    assert all(
+        opened_at[event.item_id][0] < position < closed_at[event.item_id]
+        and event.output_index == opened_at[event.item_id][1]
+        for position, event in deltas
+    )
+    assert [event.text for _, event in text_done] == [block["text"] for block in content if block["type"] == "text"]
+    assert [decode_thinking_blocks(item.encrypted_content) for item in reasoning_items] == [
+        (block,) for block in content if block["type"] in ("thinking", "redacted_thinking")
+    ]
+
+
+_PLAIN_TURNS: Final = pytest.mark.parametrize(
+    ("content", "output_types"),
+    [
+        ((_FIRST_THINKING, _TWIST_THINKING, _FIRST_TEXT, _TWIST_TEXT), ["reasoning", "message"]),
+        ((_FIRST_TEXT,), ["message"]),
+        ((_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL), ["reasoning", "message", "function_call"]),
+        (
+            (_FIRST_THINKING, _FIRST_TEXT, _STORY_WEATHER_CALL, _TWIST_THINKING, _TWIST_TEXT),
+            ["reasoning", "message", "function_call"],
+        ),
+    ],
+    ids=[
+        "thinking_then_text",
+        "no_thinking",
+        "thinking_text_then_tool_call",
+        "tool_call_between_runs",
+    ],
+)
+
+
+@_PLAIN_TURNS
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_anthropic_keep_one_reasoning_and_one_message_item_when_runs_cannot_split(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], output_types: list[str], stream: bool
+) -> None:
+    _story_output(respx_mock, content, stream)
+
+    output: Final = _first_story_turn(stream)
+
+    reasoning_blocks: Final = [block for block in content if block["type"] == "thinking"]
+    texts: Final = [block["text"] for block in content if block["type"] == "text"]
+    assert [item.type for item in output] == output_types
+    assert [decode_thinking_blocks(item.encrypted_content) for item in output if item.type == "reasoning"] == (
+        [tuple(reasoning_blocks)] if reasoning_blocks else []
+    )
+    assert [item.content[0].text for item in output if item.type == "message"] == ["".join(texts)]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_anthropic_keep_structured_output_in_one_message_when_thinking_interleaves(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    json_halves: Final = ('{"title": "The Mark",', ' "ending": "She opened her mouth to apologize."}')
+    _story_output(
+        respx_mock,
+        (
+            _FIRST_THINKING,
+            {"type": "text", "text": json_halves[0]},
+            _TWIST_THINKING,
+            {"type": "text", "text": json_halves[1]},
+        ),
+        stream,
+    )
+
+    result: Final = litellm.responses(
+        model=_MODEL,
+        input=list(_STORY_REQUEST),
+        text={
+            "format": {
+                "type": "json_schema",
+                "name": "story",
+                "schema": {
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}, "ending": {"type": "string"}},
+                    "required": ["title", "ending"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        stream=stream,
+        api_key="mock_api_key",
+    )
+    output: Final = tuple(result)[-1].response.output if stream else result.output
+
+    assert [item.type for item in output] == ["reasoning", "message"]
+    assert json.loads(output[1].content[0].text) == json.loads("".join(json_halves))

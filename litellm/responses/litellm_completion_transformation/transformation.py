@@ -51,6 +51,7 @@ from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
+    attribute_or_none,
     drops_unsupported_params,
     normalize_drop_params,
 )
@@ -63,6 +64,13 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.thinking_text_layout import (
+    LayoutRun,
+    TextRun,
+    ThinkingRun,
+    read_thinking_text_layout,
+    split_message_by_layout,
+)
 from litellm.litellm_core_utils.tool_fields import chat_member_name, qualified_member_name
 from litellm.llms.anthropic.common_utils import supports_anthropic_cache_control
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
@@ -314,6 +322,14 @@ class _ToolFunctionDefinition(TypedDict, total=False):
     description: ReadOnly[str]
     parameters: ReadOnly[dict[str, object]]
     strict: ReadOnly[bool | None]
+
+
+def asks_for_structured_output(responses_api_request: Mapping[str, object] | None) -> bool:
+    match responses_api_request:
+        case {"text": {"format": {"type": str() as format_type}}}:
+            return format_type != "text"
+        case _:
+            return False
 
 
 def _attribute_fields(value: object) -> dict[str, object]:
@@ -3322,13 +3338,11 @@ class LiteLLMCompletionResponsesConfig:
         ] = []
 
         responses_output.extend(
-            LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(chat_completion_response, choices)
-        )
-        responses_output.extend(
-            LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
-        )
-        responses_output.extend(
-            LiteLLMCompletionResponsesConfig._extract_message_output_items(chat_completion_response, choices)
+            LiteLLMCompletionResponsesConfig._reasoning_and_message_output_items(
+                chat_completion_response,
+                choices,
+                asks_for_structured_output(responses_api_request),
+            )
         )
         responses_output.extend(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
@@ -3357,6 +3371,68 @@ class LiteLLMCompletionResponsesConfig:
             ]
 
         return responses_output
+
+    @staticmethod
+    def _reasoning_and_message_output_items(
+        chat_completion_response: ModelResponse, choices: Sequence[Choices], keeps_one_message: bool
+    ) -> Sequence[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch]:
+        interleaved: Final = (
+            None
+            if keeps_one_message
+            else LiteLLMCompletionResponsesConfig._interleaved_output_items(chat_completion_response, choices)
+        )
+        if interleaved is not None:
+            return interleaved
+        return (
+            *LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(chat_completion_response, choices),
+            *LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices),
+            *LiteLLMCompletionResponsesConfig._extract_message_output_items(chat_completion_response, choices),
+        )
+
+    @staticmethod
+    def _interleaved_output_items(
+        chat_completion_response: ModelResponse, choices: Sequence[Choices]
+    ) -> tuple[GenericResponseOutputItem | OutputImageGenerationCall, ...] | None:
+        layout: Final = read_thinking_text_layout(get_hidden_params(chat_completion_response))
+        if layout is None or len(choices) != 1:
+            return None
+        choice: Final = choices[0]
+        if not LiteLLMCompletionResponsesConfig._splits_into_runs(chat_completion_response, choice):
+            return None
+        run_messages: Final = split_message_by_layout(choice.message, layout)
+        if run_messages is None:
+            return None
+        return tuple(
+            chain.from_iterable(
+                LiteLLMCompletionResponsesConfig._run_output_items(
+                    chat_completion_response, choice.model_copy(update={"message": message}), run
+                )
+                for run, message in run_messages
+            )
+        )
+
+    @staticmethod
+    def _splits_into_runs(chat_completion_response: ModelResponse, choice: Choices) -> bool:
+        message: Final = choice.message
+        return not (
+            attribute_or_none(message, "images")
+            or attribute_or_none(message, "annotations")
+            or LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(chat_completion_response)
+        )
+
+    @staticmethod
+    def _run_output_items(
+        chat_completion_response: ModelResponse, run_choice: Choices, run: LayoutRun
+    ) -> Sequence[GenericResponseOutputItem | OutputImageGenerationCall]:
+        match run:
+            case ThinkingRun():
+                return LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(
+                    chat_completion_response, (run_choice,)
+                )
+            case TextRun():
+                return LiteLLMCompletionResponsesConfig._extract_message_output_items(
+                    chat_completion_response, (run_choice,)
+                )
 
     @staticmethod
     def _unclaimed_web_search_calls(
@@ -3409,7 +3485,7 @@ class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def _extract_reasoning_output_items(
         chat_completion_response: ModelResponse,
-        choices: list[Choices],
+        choices: Sequence[Choices],
     ) -> list[GenericResponseOutputItem]:
         for choice in choices:
             if hasattr(choice, "message") and choice.message:
@@ -3536,7 +3612,7 @@ class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def _extract_message_output_items(
         chat_completion_response: ModelResponse,
-        choices: list[Choices],
+        choices: Sequence[Choices],
     ) -> list[GenericResponseOutputItem | OutputImageGenerationCall]:
         message_output_items: Final[list[GenericResponseOutputItem | OutputImageGenerationCall]] = []
         for choice in choices:
@@ -3627,7 +3703,7 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def transform_chat_completion_annotations_to_response_output_annotations(
-        annotations: list[ChatCompletionAnnotation] | None,
+        annotations: Sequence[ChatCompletionAnnotation] | None,
     ) -> list[GenericResponseOutputItemContentAnnotation]:
         response_output_annotations: Final[list[GenericResponseOutputItemContentAnnotation]] = []
 
