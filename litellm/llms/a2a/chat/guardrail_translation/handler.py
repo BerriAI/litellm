@@ -44,6 +44,10 @@ class _ModelDumpable(Protocol):
     def model_dump(self) -> object: ...
 
 
+class _JsonRpcResponseModel(Protocol):
+    def model_copy(self, *, update: Mapping[str, object] | None = None) -> object: ...
+
+
 class _ResultLookup(Protocol):
     def get(self, key: str, default: object, /) -> object: ...
 
@@ -316,7 +320,8 @@ class A2AGuardrailHandler(BaseTranslation):
 
         verbose_proxy_logger.debug("A2A: Processed output response")
 
-        _item_assignment_target(response_dict)["result"] = result
+        if has_attributes(response, _JsonRpcResponseModel, "result", "model_copy"):
+            return response.model_copy(update={"result": result})
         return response
 
     async def process_output_streaming_response(
