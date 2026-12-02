@@ -2580,6 +2580,22 @@ def test_none_disables_only_optional_default_thinking(model: str, expected: dict
     assert "reasoning_effort" not in params
 
 
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("databricks-claude-sonnet-5", {"type": "disabled"}),
+        ("databricks-claude-sonnet-5-5", {"type": "between_tools"}),
+        ("databricks-claude-opus-5-5", None),
+        ("databricks-claude-fable-5-1", None),
+    ],
+)
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_on_always_thinking_claude(
+    _use_local_model_cost_map, model: str, expected: dict[str, str] | None
+) -> None:
+    params: Final = DatabricksConfig().map_openai_params({"thinking": {"type": "disabled"}}, {}, model, False)
+    assert params.get("thinking") == expected
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 def test_always_on_none_requires_drop_params(drop_params: bool) -> None:
     if not drop_params:
