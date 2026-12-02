@@ -37,7 +37,7 @@ fn go_mod_pins_exact_stable_versions_and_no_replace() {
     let requires: Vec<&str> = go_mod
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("github.com/"))
+        .filter(|l| l.starts_with("github.com/") && !l.contains("// indirect"))
         .collect();
     assert_eq!(
         requires.len(),

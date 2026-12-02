@@ -18,7 +18,7 @@ import (
 )
 
 // Names are the resource type names that have a data source, as the inventory lists them.
-var Names = []string{"model_group", "organization", "team", "credential"}
+var Names = []string{"model_group", "organization", "team", "credential", "vector_store"}
 
 var (
 	_ datasource.DataSource              = (*byIDOrName)(nil)

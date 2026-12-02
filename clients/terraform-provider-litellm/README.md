@@ -28,12 +28,15 @@ provider "litellm" {
 `litellm_key`, `litellm_grant`, `litellm_access_group`, `litellm_jwt_key_mapping`,
 `litellm_mcp_server`, `litellm_search_tool`, `litellm_sandbox_profile`, `litellm_sandbox_tool`,
 `litellm_integration`, `litellm_guardrail`, `litellm_policy`, `litellm_policy_attachment`,
-`litellm_prompt`, `litellm_agent`, `litellm_alert_channel`, `litellm_alert_route`.
+`litellm_prompt`, `litellm_agent`, `litellm_alert_channel`, `litellm_alert_route`, `litellm_router_profile`,
+`litellm_model_group_fallbacks`, `litellm_model_group_routing_policy`, `litellm_model_group_cache_policy`,
+`litellm_access_group_members`.
 
-Data sources: `litellm_model_group`, `litellm_organization`, `litellm_team`, `litellm_credential`
+Data sources: `litellm_model_group`, `litellm_organization`, `litellm_team`, `litellm_credential`,
+`litellm_vector_store` (read-only: the admin API has no create)
 (by `id`, or by a unique `name`).
 
-Without an admin route (not provided, nothing invented): `router_profile`, `vector_store`.
+`litellm_router_profile` and `litellm_vector_store` need routes of branches not yet merged (see the repository ledger).
 
 ### Rules every resource follows
 

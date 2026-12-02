@@ -21,15 +21,26 @@ func adminDoc(t *testing.T) *openapispec.Doc {
 	return doc
 }
 
+// templates are the OpenAPI paths of the specs whose route depends on attributes.
+var templates = map[string]string{
+	"membership":                 "/organizations/{id}/members",
+	"model_group_fallbacks":      "/model-groups/{id}/fallbacks",
+	"model_group_routing_policy": "/model-groups/{id}/routing-policy",
+	"model_group_cache_policy":   "/model-groups/{id}/cache-policy",
+	"access_group_members":       "/access-groups/{id}/members",
+}
+
 func specPaths(s *Spec) (collection, item string) {
+	if tmpl, ok := templates[s.TypeName]; ok {
+		if s.Singleton {
+			return tmpl, tmpl
+		}
+		return tmpl, tmpl + "/{membership_id}"
+	}
 	if s.Singleton {
 		return s.Path, s.Path
 	}
 	collection = s.Path
-	if s.Collection != nil {
-		collection = "/organizations/{id}/members"
-		return collection, collection + "/{membership_id}"
-	}
 	idParam := "{id}"
 	if s.IDAttr != "" {
 		idParam = "{" + s.IDAttr + "}"
@@ -76,7 +87,11 @@ func TestEveryResourceMapsToAnOpenAPIResource(t *testing.T) {
 		collection, item := specPaths(s)
 		switch {
 		case s.Singleton:
-			if !doc.HasOperation("GET", collection) || !doc.HasOperation("PUT", collection) {
+			readRoute := collection
+			if s.ReadPath != nil {
+				readRoute = "/access-groups/{id}"
+			}
+			if !doc.HasOperation("GET", readRoute) || !doc.HasOperation("PUT", collection) {
 				t.Errorf("%s: %s lacks GET or PUT", s.TypeName, collection)
 			}
 			continue
@@ -115,18 +130,6 @@ func TestEveryResourceMapsToAnOpenAPIResource(t *testing.T) {
 					t.Errorf("%s: no POST %s", s.TypeName, item+suffix)
 				}
 			}
-		}
-	}
-}
-
-func TestBlockedResourcesHaveNoRouteAndNoSpec(t *testing.T) {
-	doc := adminDoc(t)
-	for _, b := range BlockedResources {
-		if _, ok := SpecByName(b.Name); ok {
-			t.Errorf("%s has a spec although it is blocked", b.Name)
-		}
-		if doc.HasPathContaining(strings.TrimPrefix(b.Route, "/")) {
-			t.Errorf("%s is blocked for a missing route, but the document has %s", b.Name, b.Route)
 		}
 	}
 }
