@@ -16,6 +16,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::authz::{
     Action, AdminResource, Decision, DenyReason, RoleScope, Target, authorize,
 };
+use litellm_domain::guardrails::cel_cost::{CelLimits, check_program};
 use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::{FailurePolicy, GuardrailStatus, OnFail};
 use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts, ScanScope};
@@ -256,6 +257,9 @@ pub struct TrialOutcome {
     pub texts: Vec<String>,
     pub detection: Option<Detection>,
     pub took: Duration,
+    /// The compile-time cost estimate of a CEL rule draft, against its `max_cost`; `None` for any
+    /// other driver.
+    pub cel_cost: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -812,6 +816,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             return Err(invalid("mode", "mode_unsupported"));
         }
         self.check(actor, &row, None).await?;
+        let cel_cost = cel_cost_estimate(&row)?;
         let input = trial_input(&texts, mode, row.id);
         let instance = self.trial_instance(&row);
         let set = FrozenGuardrailSet::single(FrozenMember {
@@ -868,6 +873,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             texts,
             detection,
             took,
+            cel_cost,
         })
     }
 
@@ -948,6 +954,43 @@ fn scoped(scopes: &[MountScope]) -> BTreeSet<String> {
         })
         .map(scope_key)
         .collect()
+}
+
+/// The static cost of a CEL rule draft: the program, or every `when` of its rules added up (the
+/// worst case of one evaluation), measured by the same check the driver applies when it compiles
+/// the draft, against the draft's own `max_cost` (at most the platform limit). A draft the check
+/// refuses is `Invalid` on the field that holds the source.
+fn cel_cost_estimate(row: &GuardrailConfigRow) -> Result<Option<u64>, GuardrailAdminError> {
+    if DriverKind::from_name(&row.driver) != Some(DriverKind::CelRule) {
+        return Ok(None);
+    }
+    let mut limits = CelLimits::default();
+    if let Some(max_cost) = row.params.get("max_cost").and_then(Value::as_u64) {
+        if max_cost == 0 || max_cost > limits.max_cost {
+            return Err(invalid("max_cost", "cel_max_cost"));
+        }
+        limits.max_cost = max_cost;
+    }
+    let (field, sources): (&str, Vec<&str>) = match (
+        row.params.get("program").and_then(Value::as_str),
+        row.params.get("rules").and_then(Value::as_array),
+    ) {
+        (Some(program), None) => ("program", vec![program]),
+        (None, Some(rules)) => (
+            "rules",
+            rules
+                .iter()
+                .map(|rule| rule.get("when").and_then(Value::as_str).unwrap_or_default())
+                .collect(),
+        ),
+        _ => return Err(invalid("program", "cel_program")),
+    };
+    let mut total: u64 = 0;
+    for source in sources {
+        let info = check_program(source, &limits).map_err(|_| invalid(field, "cel_program"))?;
+        total = total.saturating_add(info.cost);
+    }
+    Ok(Some(total))
 }
 
 fn trial_input(texts: &[String], mode: Mode, id: GuardrailId) -> GuardrailInput {
