@@ -21,6 +21,7 @@ mod admin_me;
 mod admin_models;
 mod admin_ops;
 mod admin_parity;
+mod admin_provider_budget_routes;
 mod admin_passthrough;
 mod admin_playground;
 mod admin_policies;
