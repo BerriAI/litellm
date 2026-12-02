@@ -35,17 +35,30 @@ from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, Re
 from litellm.types.llms.openai import AllMessageValues
 
 
+@pytest.mark.parametrize(
+    ("model", "sent_thinking"),
+    [
+        pytest.param("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}, id="between_tools"),
+        pytest.param("us.anthropic.claude-haiku-5-5", {"type": "disabled"}, id="disabled"),
+    ],
+)
 @pytest.mark.parametrize("modify_params", [False, True])
-def test_between_tools_survives_tool_results_without_thinking_blocks(
-    monkeypatch: pytest.MonkeyPatch, modify_params: bool
+def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, modify_params: bool, model: str, sent_thinking: dict[str, str]
 ) -> None:
     monkeypatch.setattr(litellm, "modify_params", modify_params)
     config: Final = AmazonConverseConfig()
     optional_params: Final = config.map_openai_params(
-        {"reasoning_effort": "none"}, {}, "us.anthropic.claude-sonnet-5-5", False
+        {
+            "reasoning_effort": "none",
+            "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
+        },
+        {},
+        model,
+        False,
     )
     result: Final = config._transform_request(
-        model="us.anthropic.claude-sonnet-5-5",
+        model=model,
         messages=[
             {"role": "user", "content": "Get the weather"},
             {
@@ -60,7 +73,7 @@ def test_between_tools_survives_tool_results_without_thinking_blocks(
         litellm_params={},
         headers={},
     )
-    assert result["additionalModelRequestFields"]["thinking"] == {"type": "between_tools"}
+    assert result["additionalModelRequestFields"]["thinking"] == sent_thinking
     assert "output_config" not in result["additionalModelRequestFields"]
 
 

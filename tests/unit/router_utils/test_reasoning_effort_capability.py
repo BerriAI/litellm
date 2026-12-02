@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 import litellm
@@ -185,6 +187,22 @@ class TestNoneLevelPolarity:
             deployment_is_mapped=True,
         )
         assert resolved is not None and "none" in resolved
+
+    def test_an_always_thinking_model_advertises_none_only_with_between_tools_thinking(self):
+        always_thinking: Final = {
+            "supports_reasoning": True,
+            "litellm_provider": "anthropic",
+            "key": "claude-opus-5-5",
+            "thinking_always_on": True,
+            "supports_xhigh_reasoning_effort": True,
+            "supports_max_reasoning_effort": True,
+        }
+        refused: Final = resolve_supported_reasoning_efforts(always_thinking, deployment_is_mapped=True)
+        accepted: Final = resolve_supported_reasoning_efforts(
+            {**always_thinking, "supports_between_tools_thinking": True}, deployment_is_mapped=True
+        )
+        assert refused is not None and "none" not in refused
+        assert accepted is not None and "none" in accepted
 
     @pytest.mark.parametrize(
         "model_key",

@@ -2569,6 +2569,7 @@ def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchange
     [
         ("databricks-claude-sonnet-5", {"type": "disabled"}),
         ("databricks-claude-haiku-4-5", None),
+        ("databricks-claude-sonnet-5-5", {"type": "between_tools"}),
     ],
 )
 @pytest.mark.parametrize("drop_params", [False, True])

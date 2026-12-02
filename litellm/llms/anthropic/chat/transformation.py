@@ -304,7 +304,7 @@ def _replays_thinking(messages: Sequence[object]) -> bool:
 
 
 def _thinking_param_lacks_replayed_blocks(thinking: object, messages: Sequence[AllMessageValues]) -> bool:
-    if not litellm.modify_params or thinking in (None, {"type": "between_tools"}):
+    if not litellm.modify_params or thinking in (None, {"type": "between_tools"}, {"type": "disabled"}):
         return False
     turns: Final = list(messages)
     return last_assistant_with_tool_calls_has_no_thinking_blocks(
@@ -1835,7 +1835,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     return AnthropicThinkingParam(type="between_tools")
                 if not (drop_params or litellm.drop_params):
                     raise litellm.exceptions.BadRequestError(
-                        message=f"Model {model} cannot disable thinking. Set drop_params=True to omit reasoning_effort='none'.",
+                        message=(
+                            f"{model} does not support reasoning_effort=none. This model cannot disable thinking. "
+                            "To drop unsupported params, set `litellm.drop_params = True`, "
+                            "or `drop_params: true` under `litellm_settings` in the proxy config."
+                        ),
                         model=model,
                         llm_provider=llm_provider,
                     )
