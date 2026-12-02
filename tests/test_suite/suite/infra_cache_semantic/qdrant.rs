@@ -237,12 +237,12 @@ async fn qdrant_team_flush_removes_the_points_of_that_team_only() {
         let (mine, theirs) = (team(), team());
         for seed in 1..=3 {
             store
-                .put(&namespace(mine, seed), entry(1, &[1.0, 0.0], b"m", 60))
+                .put(&namespace(mine, seed), entry(seed, &[1.0, 0.0], b"m", 60))
                 .await
                 .unwrap();
         }
         store
-            .put(&namespace(theirs, 1), entry(1, &[1.0, 0.0], b"t", 60))
+            .put(&namespace(theirs, 1), entry(9, &[1.0, 0.0], b"t", 60))
             .await
             .unwrap();
         assert_eq!(server.payloads(COLLECTION).len(), 4);
