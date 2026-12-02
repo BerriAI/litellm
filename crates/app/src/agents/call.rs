@@ -574,30 +574,70 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         if agent.spec.guardrails.is_empty() {
             return None;
         }
-        let id = rpc_request.id.clone();
-        match self
+        let answer = self
             .p
             .guardrails
             .check_input(principal, &agent.spec.guardrails, &input_text(rpc_request))
-            .await
-        {
-            GuardrailAnswer::Allow => None,
-            GuardrailAnswer::Blocked(reason) => Some(rpc(
-                400,
-                &id,
-                ErrorCode::InvalidRequest,
-                &format!("the message was refused by a guardrail of this agent: {reason}"),
-            )),
-            GuardrailAnswer::Unavailable => {
-                tracing::error!(event = "a2a_agent_guardrails_unavailable", agent = %agent.id);
-                Some(rpc(
-                    503,
-                    &id,
-                    ErrorCode::Server,
-                    "the guardrails of this agent cannot be applied",
-                ))
-            }
+            .await;
+        guardrail_refusal(answer, (agent, &rpc_request.id), "message")
+    }
+
+    /// The answer of the agent the guardrails it names allow: `body` itself, or the refusal that
+    /// takes its place. An answer that cannot be read or checked is never returned, and a stream
+    /// of an agent with an output check is held whole and sent only after it was checked.
+    async fn guard_output(
+        &self,
+        principal: &Principal,
+        (agent, call_id): (&Agent, &Value),
+        body: AgentBody,
+        cancel: &CancellationToken,
+    ) -> AgentBody {
+        let names = &agent.spec.guardrails;
+        if names.is_empty() || !self.p.guardrails.checks_output(principal, names) {
+            return body;
         }
+        let (body, text) = match body {
+            AgentBody::Json { status: 200, value } if !is_error_answer(&value) => {
+                let text = answer_text(&value);
+                (AgentBody::Json { status: 200, value }, text)
+            }
+            error @ AgentBody::Json { .. } => return error,
+            AgentBody::Sse(mut stream) => {
+                let mut frames = Vec::new();
+                let mut text = Some(String::new());
+                loop {
+                    let next = tokio::select! {
+                        () = cancel.cancelled() => {
+                            return rpc(499, call_id, ErrorCode::Internal, "the client went away");
+                        }
+                        next = stream.next() => next,
+                    };
+                    match next {
+                        None => break,
+                        Some(Ok(chunk)) => {
+                            text = text.and_then(|held| held_text(held, &chunk));
+                            frames.push(chunk);
+                        }
+                        Some(Err(error)) => {
+                            tracing::error!(event = "a2a_agent_stream_unreadable", %error);
+                            return rpc(502, call_id, ErrorCode::Internal, STREAM_BROKEN);
+                        }
+                    }
+                }
+                let held = futures_util::stream::iter(frames.into_iter().map(Ok)).boxed();
+                (AgentBody::Sse(held), text)
+            }
+        };
+        let answer = match text {
+            Some(text) => {
+                self.p
+                    .guardrails
+                    .check_output(principal, names, &text)
+                    .await
+            }
+            None => GuardrailAnswer::Unavailable,
+        };
+        guardrail_refusal(answer, (agent, call_id), "answer").unwrap_or(body)
     }
 
     fn bridge_of(&self, agent: &Agent) -> Option<&Arc<dyn AgentBridge>> {
@@ -1105,6 +1145,57 @@ impl Tally {
     }
 }
 
+/// What the guardrails of an agent answered, as the JSON-RPC refusal that replaces the message or the
+/// answer they refused; none when they allow it. `what` is `message` or `answer`.
+fn guardrail_refusal(
+    answer: GuardrailAnswer,
+    (agent, id): (&Agent, &Value),
+    what: &str,
+) -> Option<AgentBody> {
+    match answer {
+        GuardrailAnswer::Allow => None,
+        GuardrailAnswer::Blocked(reason) => Some(rpc(
+            400,
+            id,
+            ErrorCode::InvalidRequest,
+            &format!("the {what} was refused by a guardrail of this agent: {reason}"),
+        )),
+        GuardrailAnswer::Unavailable => {
+            tracing::error!(event = "a2a_agent_guardrails_unavailable", agent = %agent.id, what);
+            Some(rpc(
+                503,
+                id,
+                ErrorCode::Server,
+                "the guardrails of this agent cannot be applied",
+            ))
+        }
+    }
+}
+
+/// The text of the answer of a JSON-RPC success body; none when it holds no result object.
+fn answer_text(value: &Value) -> Option<String> {
+    value
+        .get("result")
+        .and_then(Value::as_object)
+        .map(result_text)
+}
+
+/// `held` with the text of the events a chunk of an agent stream carries. A `data` line that is
+/// not a JSON object with a result is unreadable, so none: it cannot be checked.
+fn held_text(mut held: String, chunk: &Bytes) -> Option<String> {
+    let text = std::str::from_utf8(chunk).ok()?;
+    for line in text.lines() {
+        let Some(payload) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let event: Value = serde_json::from_str(payload.trim()).ok()?;
+        let result = event.get("result").and_then(Value::as_object)?;
+        held.push_str(&result_text(result));
+        held.push('\n');
+    }
+    Some(held)
+}
+
 fn usage_of(requests: u64, tally: Tally) -> Usage {
     Usage {
         requests,
@@ -1373,11 +1464,14 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             .admit(principal, (agent, actor), request, &rpc_request)
             .await?;
         let call = self.call_for(agent, &rpc_request);
-        let body = if rpc_request.method == Method::MessageStream {
+        let answered = if rpc_request.method == Method::MessageStream {
             self.streamed(ledger, &upstream, &call, request).await
         } else {
             self.sent(ledger, &upstream, &call, request).await
         };
+        let body = self
+            .guard_output(principal, (agent, &call.id), answered, &request.cancel)
+            .await;
         Ok(AgentResponse {
             ratelimit: Some(headers),
             body,

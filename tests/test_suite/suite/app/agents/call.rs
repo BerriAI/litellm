@@ -81,14 +81,29 @@ impl AgentGrants for Grants {
 /// What the guardrails of an agent answer, and the texts they were asked about.
 struct Guards {
     answer: GuardrailAnswer,
+    /// What the output check answers; none means no guardrail checks the answer.
+    output: Option<GuardrailAnswer>,
     seen: Mutex<Vec<(Vec<String>, String)>>,
+    seen_output: Mutex<Vec<String>>,
 }
 
 impl Guards {
     fn answering(answer: GuardrailAnswer) -> Arc<Guards> {
         Arc::new(Guards {
             answer,
+            output: None,
             seen: Mutex::new(Vec::new()),
+            seen_output: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Guardrails that allow every message and answer `output` about every answer.
+    fn checking_output(output: GuardrailAnswer) -> Arc<Guards> {
+        Arc::new(Guards {
+            answer: GuardrailAnswer::Allow,
+            output: Some(output),
+            seen: Mutex::new(Vec::new()),
+            seen_output: Mutex::new(Vec::new()),
         })
     }
 }
@@ -105,6 +120,25 @@ impl AgentGuardrails for Guards {
             .unwrap_or_else(PoisonError::into_inner)
             .push((names.to_vec(), text.to_owned()));
         Box::pin(std::future::ready(self.answer.clone()))
+    }
+
+    fn check_output<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _names: &'a [String],
+        text: &'a str,
+    ) -> BoxFuture<'a, GuardrailAnswer> {
+        self.seen_output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text.to_owned());
+        Box::pin(std::future::ready(
+            self.output.clone().unwrap_or(GuardrailAnswer::Allow),
+        ))
+    }
+
+    fn checks_output(&self, _principal: &Principal, _names: &[String]) -> bool {
+        self.output.is_some()
     }
 }
 
@@ -1528,6 +1562,111 @@ async fn the_agent_a_key_acts_as_is_the_actor_of_the_settlement() {
         let attribution = items[0].meta.agent.as_ref().unwrap();
         assert_eq!(attribution.actor, Some(actor));
         assert_eq!(attribution.target, Some(target));
+        w.close().await;
+    })
+    .await;
+}
+
+async fn guarded_world(case: &str, guards: Arc<Guards>) -> World {
+    let w = world_with_policy(case, Ok(AgentGrantFacts::default()), guards).await;
+    let mut guarded = w.spec_of("guarded");
+    guarded.guardrails = vec!["pii".to_owned()];
+    w.add(guarded).await;
+    w
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_answer_a_guardrail_refuses_or_cannot_check_is_never_returned() {
+    bounded(async {
+        for (answer, status) in [
+            (GuardrailAnswer::Blocked("secret".to_owned()), 400),
+            (GuardrailAnswer::Unavailable, 503),
+        ] {
+            let guards = Guards::checking_output(answer);
+            let w = guarded_world("a2a_output_refused", Arc::clone(&guards)).await;
+            w.server.queue(Reply::json(200, &self::answer()));
+            let (got, value) = json_body(
+                w.call("guarded", &message("message/send"), &[])
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(got, status);
+            assert!(
+                !value.to_string().contains("hello caller"),
+                "the refused answer is not in the reply: {value}"
+            );
+            let seen = guards
+                .seen_output
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            assert_eq!(seen, ["hello caller"]);
+            let items = w.settled_count(1).await;
+            assert_eq!(
+                items.len(),
+                1,
+                "the call the agent answered is still settled"
+            );
+            w.close().await;
+        }
+
+        let guards = Guards::checking_output(GuardrailAnswer::Allow);
+        let w = guarded_world("a2a_output_allowed", guards).await;
+        w.server.queue(Reply::json(200, &answer()));
+        let (status, value) = json_body(
+            w.call("guarded", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
+        assert_eq!((status, &value), (200, &answer()));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_of_an_agent_with_an_output_check_is_held_whole_and_sent_only_when_allowed() {
+    bounded(async {
+        let event = |text: &str| {
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "message", "messageId": "a",
+                "role": "agent", "parts": [{"kind": "text", "text": text}]}})
+            .to_string()
+        };
+        let (one, two) = (event("first"), event("second"));
+
+        let refusing = Guards::checking_output(GuardrailAnswer::Blocked("secret".to_owned()));
+        let w = guarded_world("a2a_stream_refused", Arc::clone(&refusing)).await;
+        w.server.queue(Reply::sse(&[&one, &two]));
+        let response = w
+            .call("guarded", &message("message/stream"), &[])
+            .await
+            .unwrap();
+        let (status, value) = json_body(response);
+        assert_eq!(status, 400, "nothing of a refused stream is sent");
+        assert!(!value.to_string().contains("first"));
+        assert_eq!(
+            refusing
+                .seen_output
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            ["first\nsecond\n"],
+            "the guardrail sees the whole answer"
+        );
+        w.close().await;
+
+        let allowing = Guards::checking_output(GuardrailAnswer::Allow);
+        let w = guarded_world("a2a_stream_allowed", allowing).await;
+        w.server.queue(Reply::sse(&[&one, &two]));
+        let response = w
+            .call("guarded", &message("message/stream"), &[])
+            .await
+            .unwrap();
+        let events = frames(response).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["result"]["parts"][0]["text"], "second");
         w.close().await;
     })
     .await;

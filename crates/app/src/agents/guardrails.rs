@@ -1,11 +1,12 @@
 //! The guardrails of an agent (design §8.23.7, §8.20): the guardrails an agent names check the
-//! text of the message a call sends to it. Everything that cannot be checked refuses the call: a
-//! name the caller's organization cannot see, a guardrail that is not active or is not mounted for
-//! `pre_call`, a driver that costs money or restores what it masked (a call to an agent has no
-//! operation to settle such a check into), a verdict that asks for a route, and a failed check.
-//! A guardrail that would rewrite the message refuses it, because the message of an agent call is
-//! forwarded as the client built it. A check of the agent's answer is not made, so an agent that
-//! names a guardrail with no `pre_call` mode is refused as unavailable, never served unchecked.
+//! text of the message a call sends to it (`pre_call`) and the text of its answer (`post_call`).
+//! Everything that cannot be checked refuses the call: a name the caller's organization cannot
+//! see, a guardrail that is not active or is mounted for neither mode, a driver that costs money
+//! or restores what it masked (a call to an agent has no operation to settle such a check into),
+//! a verdict that asks for a route, and a failed check. A guardrail that would rewrite the text
+//! refuses it, because the message is forwarded and the answer is returned as built. An answer
+//! that a guardrail refuses is never returned, and a stream of an agent with an output check is
+//! held whole until it has been checked.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -38,12 +39,26 @@ pub enum GuardrailAnswer {
 }
 
 pub trait AgentGuardrails: Send + Sync {
+    /// Checks the text of the message a call sends to the agent with the guardrails mounted for
+    /// `pre_call`.
     fn check_input<'a>(
         &'a self,
         principal: &'a Principal,
         names: &'a [String],
         text: &'a str,
     ) -> BoxFuture<'a, GuardrailAnswer>;
+
+    /// Checks the text of the agent's answer with the guardrails mounted for `post_call`.
+    fn check_output<'a>(
+        &'a self,
+        principal: &'a Principal,
+        names: &'a [String],
+        text: &'a str,
+    ) -> BoxFuture<'a, GuardrailAnswer>;
+
+    /// Whether some of `names` checks the answer, so that a stream must be held whole before any
+    /// of it is sent. A name that cannot be resolved counts: its refusal is made on the answer.
+    fn checks_output(&self, principal: &Principal, names: &[String]) -> bool;
 }
 
 const MASKED_REASON: &str =
@@ -74,11 +89,12 @@ impl SnapshotAgentGuardrails {
             tracing::error!(event = "agent_guardrail_missing", guardrail = name);
             return GuardrailAnswer::Unavailable;
         };
-        if row.status != InstanceStatus::Active || !row.modes.contains(&Mode::PreCall) {
+        let mounted = row.modes.contains(&Mode::PreCall) || row.modes.contains(&Mode::PostCall);
+        if row.status != InstanceStatus::Active || !mounted {
             tracing::error!(
-                event = "agent_guardrail_not_pre_call",
+                event = "agent_guardrail_not_mounted",
                 guardrail = name,
-                "an agent guardrail is inactive or not mounted for pre_call"
+                "an agent guardrail is inactive or mounted for neither pre_call nor post_call"
             );
             return GuardrailAnswer::Unavailable;
         }
@@ -105,6 +121,9 @@ impl SnapshotAgentGuardrails {
                 return GuardrailAnswer::Unavailable;
             }
         };
+        if !row.modes.contains(&mode) {
+            return GuardrailAnswer::Allow;
+        }
         if self.runner.metering(&instance).is_some() || self.runner.restores(&instance) {
             tracing::error!(
                 event = "agent_guardrail_driver_unsupported",
@@ -121,12 +140,12 @@ impl SnapshotAgentGuardrails {
             scan_raw_request: false,
         });
         let instances = BTreeMap::from([(row.id, instance)]);
-        let input = trial_input(&[text.to_owned()], Mode::PreCall, row.id);
+        let input = trial_input(&[text.to_owned()], mode, row.id);
         let outcome = self
             .runner
             .run(
                 &set,
-                Mode::PreCall,
+                mode,
                 &input,
                 &RunCtx {
                     instances: &instances,
@@ -143,6 +162,23 @@ impl SnapshotAgentGuardrails {
     }
 }
 
+impl SnapshotAgentGuardrails {
+    async fn check_all(
+        &self,
+        principal: &Principal,
+        names: &[String],
+        (mode, text): (Mode, &str),
+    ) -> GuardrailAnswer {
+        for name in names {
+            match self.check_one(principal, name, (mode, text)).await {
+                GuardrailAnswer::Allow => {}
+                refused => return refused,
+            }
+        }
+        GuardrailAnswer::Allow
+    }
+}
+
 impl AgentGuardrails for SnapshotAgentGuardrails {
     fn check_input<'a>(
         &'a self,
@@ -150,14 +186,23 @@ impl AgentGuardrails for SnapshotAgentGuardrails {
         names: &'a [String],
         text: &'a str,
     ) -> BoxFuture<'a, GuardrailAnswer> {
-        Box::pin(async move {
-            for name in names {
-                match self.check_one(principal, name, text).await {
-                    GuardrailAnswer::Allow => {}
-                    refused => return refused,
-                }
-            }
-            GuardrailAnswer::Allow
+        Box::pin(self.check_all(principal, names, (Mode::PreCall, text)))
+    }
+
+    fn check_output<'a>(
+        &'a self,
+        principal: &'a Principal,
+        names: &'a [String],
+        text: &'a str,
+    ) -> BoxFuture<'a, GuardrailAnswer> {
+        Box::pin(self.check_all(principal, names, (Mode::PostCall, text)))
+    }
+
+    fn checks_output(&self, principal: &Principal, names: &[String]) -> bool {
+        let snapshot = self.snapshot.load();
+        names.iter().any(|name| {
+            guardrail(&snapshot, principal.org, name)
+                .is_none_or(|row| row.modes.contains(&Mode::PostCall))
         })
     }
 }
