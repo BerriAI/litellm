@@ -12,16 +12,23 @@ from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
+from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
+    async_bedrock_invoke_stream_wrapper,
+    sync_bedrock_invoke_stream_wrapper,
+)
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
     merge_bedrock_invoke_headers,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.passthrough.utils import CommonUtils
 from litellm.types.llms.openai import AllMessageValues
+from litellm.utils import CustomStreamWrapper
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -182,3 +189,79 @@ class AmazonBedrockOpenAIConfig(OpenAIGPTConfig, BaseAWSLLM):
     ) -> BedrockError:
         """Return the appropriate error class for Bedrock."""
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
+
+    @property
+    def has_custom_stream_wrapper(self) -> bool:
+        """Route streaming through Bedrock's binary AWS event-stream decoder rather than SSE lines."""
+        return True
+
+    @property
+    def supports_stream_param_in_request_body(self) -> bool:
+        """Bedrock invoke selects streaming via URL route rather than a body `stream` flag."""
+        return False
+
+    @track_llm_api_timing()
+    async def get_async_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: LiteLLMLoggingObj,
+        api_base: str,
+        headers: dict[str, object],
+        data: dict[str, object],
+        messages: list,
+        client: AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        """Return an async `CustomStreamWrapper` decoding Bedrock's OpenAI event-stream frames."""
+        return await async_bedrock_invoke_stream_wrapper(
+            model=model,
+            logging_obj=logging_obj,
+            api_base=api_base,
+            headers=headers,
+            data=data,
+            messages=messages,
+            bedrock_invoke_provider="openai",
+            client=client,
+            json_mode=json_mode,
+            signed_json_body=signed_json_body,
+            litellm_params=litellm_params,
+            timeout=timeout,
+        )
+
+    @track_llm_api_timing()
+    def get_sync_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: LiteLLMLoggingObj,
+        api_base: str,
+        headers: dict[str, object],
+        data: dict[str, object],
+        messages: list,
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        """Return a sync `CustomStreamWrapper` decoding Bedrock's OpenAI event-stream frames."""
+        return sync_bedrock_invoke_stream_wrapper(
+            model=model,
+            logging_obj=logging_obj,
+            api_base=api_base,
+            headers=headers,
+            data=data,
+            messages=messages,
+            bedrock_invoke_provider="openai",
+            client=client,
+            json_mode=json_mode,
+            signed_json_body=signed_json_body,
+            litellm_params=litellm_params,
+            timeout=timeout,
+        )

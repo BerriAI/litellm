@@ -215,7 +215,7 @@ def _stream_decoder(
         )
     if bedrock_invoke_provider == "deepseek_r1":
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
-    if bedrock_invoke_provider == "moonshot":
+    if bedrock_invoke_provider in ("moonshot", "openai"):
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
     return AWSEventStreamDecoder(model=model, json_mode=json_mode)
 
@@ -243,6 +243,7 @@ async def make_call(
     stream_chunk_size: int | None = None,
     timeout: float | httpx.Timeout | None = None,
     optional_params: Mapping[str, object] | None = None,
+    signed_json_body: bytes | None = None,
 ) -> tuple[
     base_model_iterator.MockResponseIterator | AsyncIterator[GChunk | ModelResponseStream | dict[str, object]],
     httpx.Headers,
@@ -261,7 +262,7 @@ async def make_call(
         response: Final = await client.post(
             api_base,
             headers=headers,
-            data=data,
+            data=signed_json_body if signed_json_body is not None else data,
             stream=not fake_stream,
             logging_obj=logging_obj,
             timeout=timeout,

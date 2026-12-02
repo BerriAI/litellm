@@ -10,6 +10,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import BEDROCK_INVOKE_PROVIDERS_LITERAL
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
@@ -133,6 +134,93 @@ def bedrock_invoke_guardrail_headers(raw_guardrail_config: object) -> "dict[str,
         "X-Amzn-Bedrock-Trace": trace.upper() if trace is not None else None,
     }
     return {name: value for name, value in candidate_headers.items() if value is not None}
+
+
+async def async_bedrock_invoke_stream_wrapper(
+    *,
+    model: str,
+    logging_obj: LiteLLMLoggingObj,
+    api_base: str,
+    headers: dict[str, object],
+    data: dict[str, object],
+    messages: list,
+    bedrock_invoke_provider: BEDROCK_INVOKE_PROVIDERS_LITERAL | None,
+    fake_stream: bool = False,
+    client: AsyncHTTPHandler | None = None,
+    json_mode: bool | None = None,
+    signed_json_body: bytes | None = None,
+    litellm_params: Mapping[str, object],
+    timeout: float | httpx.Timeout | None = None,
+) -> CustomStreamWrapper:
+    """Execute an async Bedrock invoke-with-response-stream call and wrap the decoded event stream."""
+    chunk_size: Final = stored_control_options(litellm_params).stream_chunk_size
+    completion_stream, response_headers = await make_call(
+        client=client,
+        api_base=api_base,
+        headers=headers,
+        data=json.dumps(data),
+        model=model,
+        messages=messages,
+        logging_obj=logging_obj,
+        fake_stream=fake_stream,
+        bedrock_invoke_provider=bedrock_invoke_provider,
+        json_mode=json_mode,
+        stream_chunk_size=chunk_size,
+        timeout=timeout,
+        signed_json_body=signed_json_body,
+    )
+    return CustomStreamWrapper(
+        completion_stream=completion_stream,
+        model=model,
+        custom_llm_provider="bedrock",
+        logging_obj=logging_obj,
+        _response_headers=response_headers,
+    )
+
+
+def sync_bedrock_invoke_stream_wrapper(
+    *,
+    model: str,
+    logging_obj: LiteLLMLoggingObj,
+    api_base: str,
+    headers: dict[str, object],
+    data: dict[str, object],
+    messages: list,
+    bedrock_invoke_provider: BEDROCK_INVOKE_PROVIDERS_LITERAL | None,
+    fake_stream: bool = False,
+    client: HTTPHandler | AsyncHTTPHandler | None = None,
+    json_mode: bool | None = None,
+    signed_json_body: bytes | None = None,
+    litellm_params: Mapping[str, object],
+    timeout: float | httpx.Timeout | None = None,
+) -> CustomStreamWrapper:
+    """Execute a sync Bedrock invoke-with-response-stream call and wrap the decoded event stream."""
+    sync_client: Final = (
+        get_httpx_client(params={}) if client is None or isinstance(client, AsyncHTTPHandler) else client
+    )
+    chunk_size: Final = stored_control_options(litellm_params).stream_chunk_size
+    completion_stream, response_headers = make_sync_call(
+        client=sync_client,
+        api_base=api_base,
+        headers=headers,
+        data=json.dumps(data),
+        signed_json_body=signed_json_body,
+        model=model,
+        messages=messages,
+        logging_obj=logging_obj,
+        fake_stream=fake_stream,
+        bedrock_invoke_provider=bedrock_invoke_provider,
+        json_mode=json_mode,
+        stream_chunk_size=chunk_size,
+        timeout=timeout,
+    )
+    return CustomStreamWrapper(
+        completion_stream=completion_stream,
+        model=model,
+        custom_llm_provider="bedrock",
+        logging_obj=logging_obj,
+        _response_headers=response_headers,
+    )
 
 
 class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
@@ -526,29 +614,21 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         litellm_params: Mapping[str, object],
         timeout: float | httpx.Timeout | None = None,
     ) -> CustomStreamWrapper:
-        chunk_size: Final = stored_control_options(litellm_params).stream_chunk_size
-        completion_stream, response_headers = await make_call(
-            client=client,
+        return await async_bedrock_invoke_stream_wrapper(
+            model=model,
+            logging_obj=logging_obj,
             api_base=api_base,
             headers=headers,
-            data=json.dumps(data),
-            model=model,
+            data=data,
             messages=messages,
-            logging_obj=logging_obj,
-            fake_stream=True if "ai21" in api_base else False,
             bedrock_invoke_provider=self.get_bedrock_invoke_provider(model),
+            fake_stream="ai21" in api_base,
+            client=client,
             json_mode=json_mode,
-            stream_chunk_size=chunk_size,
+            signed_json_body=signed_json_body,
+            litellm_params=litellm_params,
             timeout=timeout,
         )
-        streaming_response: Final = CustomStreamWrapper(
-            completion_stream=completion_stream,
-            model=model,
-            custom_llm_provider="bedrock",
-            logging_obj=logging_obj,
-            _response_headers=response_headers,
-        )
-        return streaming_response
 
     @track_llm_api_timing()
     def get_sync_custom_stream_wrapper(
@@ -567,33 +647,21 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         litellm_params: Mapping[str, object],
         timeout: float | httpx.Timeout | None = None,
     ) -> CustomStreamWrapper:
-        sync_client: Final = (
-            get_httpx_client(params={}) if client is None or isinstance(client, AsyncHTTPHandler) else client
-        )
-        chunk_size: Final = stored_control_options(litellm_params).stream_chunk_size
-        completion_stream, response_headers = make_sync_call(
-            client=sync_client,
+        return sync_bedrock_invoke_stream_wrapper(
+            model=model,
+            logging_obj=logging_obj,
             api_base=api_base,
             headers=headers,
-            data=json.dumps(data),
-            signed_json_body=signed_json_body,
-            model=model,
+            data=data,
             messages=messages,
-            logging_obj=logging_obj,
-            fake_stream=True if "ai21" in api_base else False,
             bedrock_invoke_provider=self.get_bedrock_invoke_provider(model),
+            fake_stream="ai21" in api_base,
+            client=client,
             json_mode=json_mode,
-            stream_chunk_size=chunk_size,
+            signed_json_body=signed_json_body,
+            litellm_params=litellm_params,
             timeout=timeout,
         )
-        streaming_response: Final = CustomStreamWrapper(
-            completion_stream=completion_stream,
-            model=model,
-            custom_llm_provider="bedrock",
-            logging_obj=logging_obj,
-            _response_headers=response_headers,
-        )
-        return streaming_response
 
     @property
     def has_custom_stream_wrapper(self) -> bool:
