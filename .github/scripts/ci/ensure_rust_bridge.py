@@ -648,7 +648,8 @@ def _build_local(repository: Path, output: Path) -> None:
         shutil.rmtree(output)
     output.mkdir(parents=True)
     environment: Final[Mapping[str, str]] = {
-        **os.environ,
+        **{key: value for key, value in os.environ.items() if key not in ("DATABASE_URL", "SQLX_OFFLINE")},
+        "SQLX_OFFLINE": "true",
         "CARGO_INCREMENTAL": "0",
         "CARGO_PROFILE_DEV_DEBUG": "0",
         "UV_PYTHON": "3.12",
