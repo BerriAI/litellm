@@ -1,0 +1,17 @@
+# Crate level clippy configuration replaces the workspace one entirely, so every TLS entry of the
+# root clippy.toml is repeated here. Only the construction bans of reqwest::Client are lifted:
+# this crate builds its one client in builder.rs. TLS verification must stay on (design 8.27.1).
+disallowed-methods = [
+    { path = "reqwest::ClientBuilder::danger_accept_invalid_certs", reason = "TLS verification must stay on", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::tls_danger_accept_invalid_certs", reason = "TLS verification must stay on", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::tls_danger_accept_invalid_hostnames", reason = "TLS verification must stay on", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::use_preconfigured_tls", reason = "build clients only in infra-http", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::tls_backend_preconfigured", reason = "build clients only in infra-http", allow-invalid = true },
+    { path = "sqlx::query", reason = "use sqlx::query! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_as", reason = "use sqlx::query_as! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_scalar", reason = "use sqlx::query_scalar! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_with", reason = "use sqlx::query! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_as_with", reason = "use sqlx::query_as! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_scalar_with", reason = "use sqlx::query_scalar! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::raw_sql", reason = "dynamic SQL is forbidden", allow-invalid = true },
+]

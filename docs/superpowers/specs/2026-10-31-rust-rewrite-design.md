@@ -10171,8 +10171,8 @@ UI 能力表共 32 项，第一列为节内唯一的 key。
 | `get_valid_models` | `GET /v1/models` | 含通配 group 的展开（§8.4.2） | 未开始 |
 | `register_model`、`model_cost`（全局 dict）、`get_bundled_model_cost_map` | 管理 API `price-overrides`（自定义模型与价格）、`catalog-versions`（查看/激活/导出目录） | 运行时改价必须版本化（§8.8）；旧代理 `/reload/model_cost_map` 由目录刷新任务替代 | 未开始 |
 | `register_prompt_template` | deployment 的 `prompt_template` 配置（管理 API） | — | 未开始 |
-| `validate_environment`、`check_valid_key` | 管理 API `POST /admin/v1/credentials/{id}/test`、`POST /admin/v1/deployments/{id}/test`（最小真实调用，计费归 `platform-system`/`org-system` team，与 §8.3 探活相同） | — | 未开始 |
-| `health_check`/`ahealth_check` | 管理 API `POST /admin/v1/deployments/{id}/health-check` 与 §8.3 主动探活 | — | 未开始 |
+| `validate_environment`、`check_valid_key` | 管理 API `POST /admin/v1/deployments/{id}/test-connection`（已存在的 deployment）与 `POST /admin/v1/deployments:test-connection`（草稿，带 `credential_secret`）；最小真实调用，计费归 `platform-system`/`org-system` team，与 §8.3 探活相同 | **实现期回写（P11，2026-12-02）**：已交付的路由名是 `test-connection`，没有 `/test`，也没有单独的 credential 测试路由：凭证经草稿 deployment 的 `test-connection` 验证。本表此前写的 `credentials/{id}/test`、`deployments/{id}/test` 不存在 | 未开始 |
+| `health_check`/`ahealth_check` | 管理 API `POST /admin/v1/deployments/{id}/test-connection` 与 §8.3 主动探活 | **实现期回写（P11，2026-12-02）**：没有 `health-check` 路由，一次主动探测就是 `test-connection` | 未开始 |
 | `completion_with_retries`、`responses_with_retries` | 网关 Router 重试（§8.3）与 `litellm.num_retries` | — | 未开始 |
 | `batch_completion`（多模型）、`abatch_completion_fastest_response` | 见 A.3.13.1（多模型批量拒绝；fastest_response 改为 group 策略） | — | 未开始 |
 | `mock_completion` | `litellm.mock`（A.3.13.6） | — | 未开始 |

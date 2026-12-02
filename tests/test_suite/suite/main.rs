@@ -27,6 +27,8 @@ mod domain;
 
 mod deploy;
 
+mod cli;
+
 mod client;
 
 mod console;

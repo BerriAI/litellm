@@ -159,3 +159,73 @@ fn parse_checksums_refuses_malformed_lines_and_conflicting_digests() {
         assert!(parse_checksums(&bad).is_err(), "accepted `{bad}`");
     }
 }
+
+mod client {
+    use ::xtask::release_check::{check_client_closure, check_client_major, client_closure};
+    use litellm_test_suite::workspace_root;
+    use serde_json::{Value, json};
+
+    fn metadata(version: &str, client_deps: &[&str]) -> Value {
+        let deps = |names: &[&str]| -> Vec<Value> {
+            names
+                .iter()
+                .map(|n| json!({"name": n, "kind": null}))
+                .collect()
+        };
+        json!({"packages": [
+            {"name": "litellm-client", "version": version, "dependencies": deps(client_deps)},
+            {"name": "litellm-protocol", "version": "0.1.0", "dependencies": deps(&["litellm-util"])},
+            {"name": "litellm-util", "version": "0.1.0", "dependencies": deps(&[])},
+            {"name": "litellm-domain", "version": "0.1.0", "dependencies": deps(&["litellm-util"])},
+        ]})
+    }
+
+    fn spec(prefix: &str) -> Value {
+        json!({"paths": {format!("{prefix}/keys"): {"get": {"operationId": "keys_list"}}}})
+    }
+
+    #[test]
+    fn client_major_follows_the_api_path_major() {
+        let meta = |v: &str| metadata(v, &["litellm-protocol", "litellm-util"]);
+        assert!(check_client_major(&meta("2.1.0"), &spec("/admin/v2")).is_ok());
+        assert!(check_client_major(&meta("1.4.0"), &spec("/admin/v2")).is_err());
+        let note = check_client_major(&meta("0.3.1"), &spec("/admin/v1")).unwrap();
+        assert!(note.contains("pre-release"), "{note}");
+        let mixed = json!({"paths": {"/admin/v1/a": {}, "/admin/v2/b": {}}});
+        assert!(check_client_major(&meta("1.0.0"), &mixed).is_err());
+    }
+
+    #[test]
+    fn client_dependency_closure_contains_only_protocol_and_util() {
+        let real = ::xtask::deps::cargo_metadata(&workspace_root()).unwrap();
+        check_client_closure(&real).unwrap();
+        let good = metadata("0.1.0", &["litellm-protocol", "litellm-util"]);
+        assert_eq!(
+            client_closure(&good).unwrap(),
+            ["litellm-protocol", "litellm-util"]
+        );
+        let bad = metadata("0.1.0", &["litellm-protocol", "litellm-domain"]);
+        assert!(
+            check_client_closure(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("litellm-domain")
+        );
+    }
+
+    #[test]
+    fn package_list_succeeds_for_the_client() {
+        let out = std::process::Command::new("cargo")
+            .args(["package", "--list", "--offline", "--allow-dirty", "-p", "litellm-client"])
+            .current_dir(workspace_root())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}\n{stdout}", String::from_utf8_lossy(&out.stderr));
+        for file in stdout.lines() {
+            let allowed = file.starts_with("src/")
+                || ["Cargo.toml", "Cargo.toml.orig", "Cargo.lock", "clippy.toml"].contains(&file);
+            assert!(allowed, "`{file}` should not ship with the client crate");
+        }
+    }
+}
