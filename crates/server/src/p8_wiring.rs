@@ -29,7 +29,10 @@ use litellm_app::guardrails::binder::RefusingModels;
 use litellm_app::guardrails::binder::{RequestModelsFactory, SnapshotGuardrailBinder};
 use litellm_app::guardrails::content_lists::ContentFilterLists;
 use litellm_app::guardrails::model_caller::PipelineModels;
-use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers, NoPolicySource};
+use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers};
+use litellm_app::policy::{PolicyResolver, SnapshotPolicySource};
+use litellm_infra_guardrails_local::cel::PolicyCelRunner;
+use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_app::guardrails::runner::RequestModels;
 use litellm_app::guardrails::runner::{BoundInstanceSecrets, GuardrailRunner};
 use litellm_app::guardrails::stream::StreamLimits;
@@ -368,6 +371,21 @@ fn detector_settings(rows: &[litellm_ports::alerting::DetectorSetting]) -> Detec
     settings
 }
 
+/// The policy resolver of the request path and of the previews: production versions from the
+/// snapshot, drafts by id from the repository, conditions decided by the CEL runner.
+pub(crate) fn policy_resolver(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    gate: Arc<dyn RuntimeGate>,
+) -> PolicyResolver<PgPolicyRepo> {
+    PolicyResolver::new(
+        PgPolicyRepo::new(pools),
+        Arc::new(PolicyCelRunner::new(cfg.policy.cel())),
+        gate,
+        cfg.policy.draft_cache(),
+    )
+}
+
 fn startup_failure<E: std::fmt::Display>(kind: &'static str) -> impl FnOnce(E) -> StartupError {
     fail(STEP, Exit::Other, kind)
 }
@@ -550,7 +568,10 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
     let resolver = Arc::new(GuardrailResolver::new(
         parts.snapshot.clone(),
         Arc::clone(&gate),
-        Arc::new(NoPolicySource),
+        Arc::new(SnapshotPolicySource::new(
+            parts.snapshot.clone(),
+            policy_resolver(cfg, parts.pools, Arc::clone(&gate)),
+        )),
         Arc::new(ManifestDrivers),
         draw,
     ));
@@ -668,6 +689,15 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
 }
 
 impl P8 {
+    /// The runner the request path runs guardrails with.
+    pub(crate) fn runner(&self) -> Arc<GuardrailRunner> {
+        Arc::clone(&self.runner)
+    }
+
+    pub(crate) fn default_timeout(&self) -> Duration {
+        self.default_timeout
+    }
+
     pub(crate) fn guardrails(&self) -> Arc<SnapshotGuardrailBinder> {
         Arc::clone(&self.binder)
     }
