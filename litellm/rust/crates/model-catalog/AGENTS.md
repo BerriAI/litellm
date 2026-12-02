@@ -61,13 +61,14 @@ Every price in a row lowers to one `Price { meter, channel, when }` and its `Uni
 
 Catalog errors use one opaque `Error` with typed causes and JSON Pointer accessors (`path`, `key`, `field`). `Error::rejects` alone decides whether an error fails the document, rejects its row or neither, and `ErrorKind` is the stable name hosts report it by
 
-`model_info.rs` holds types only. The functions over it land with its first caller
+`model_info.rs` holds `ModelInfoFields`, types only, and `native_structured_output`, the one `ModelInfoBase` field the gateway's capability probe reads through a rule
 
 `resolve/` holds the catalog's general lookups. Each file is a port of named Python functions and says which. Which rows a call bills, and in which order, is completion_cost's rule and lives in litellm-cost's `candidates`, never here
 
-- `names.rs` builds the seven names `get_model_info` tries for a known provider (`Candidates::potential`)
-- `mod.rs` has `lookup`, the `get_model_info` walk over a `CatalogView`: the first name whose row's provider matches, else a capability rule when no name is a key
+- `names.rs` builds every spelling of a model name (`Spellings::of`), with each provider's rule in that one function, and names the two orders Python tries them in, `MODEL_INFO_ORDER` for `get_model_info` and `REGISTRATION_KEYS` for `runtime_model_cost_registrations`. A walk skips a name an earlier spelling already tried
 - Bedrock model id spellings (routing prefixes, cross-region profiles, region paths, ARNs, base model) live in `litellm_llms_types::providers::bedrock`, which the billing walk, the routes and these lookups all read
+- `lookup.rs` is the one catalog-only `get_model_info` lookup, `model_info_of`: the renames, the provider it reads the names through, the first name whose row's provider matches, else a capability rule when no name is a key. It hands back the matched row in the host's own form (`CatalogSource::Row`) without copying it, and `filled_fields` adds what `mapped_model_fill_missing` fills for a caller that reads the fields. Pricing, the gateway's router model info and the Anthropic capability probe all call it, so there is no second walk
+- `catalog_reads.rs` is `CatalogReads`, the `CatalogSource` over any `CatalogView` and its capability rules. Azure renames are `AZURE_RENAMES`, Vertex renames come from the rows of the Vertex listings, and it infers no provider, since its callers name one
 - `tests/candidate_walk.rs` tests litellm-cost's walk over this catalog against `cost_candidates.json`. The walk cannot see a catalog from litellm-cost, so its parity tests run here
 - `tests/cost_candidates.json` (marked generated) is main's answer for each test case, captured once from `completion_cost` with `RustPrices` spied. Recapture it when main's selection changes on purpose, never to make a Rust change pass
 

@@ -5,6 +5,7 @@ tests/e2e/.fixtures/
 .venv_policy_test
 .venv-mutmut
 mutants/
+mutants.out*/
 .env
 .claude
 CLAUDE.local.md

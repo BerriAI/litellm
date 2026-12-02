@@ -12,10 +12,8 @@ use litellm_llms_types::formats::messages::EffortLevel;
 use litellm_llms_types::providers::bedrock::{
     bedrock_base_model, is_bedrock_region, strip_bedrock_routing_prefix,
 };
-use litellm_model_catalog::{Catalog, wire::Fields};
-use litellm_python_compat::{json::from_json, truthy::truthy};
+use litellm_model_catalog::{Catalog, CatalogReads, native_structured_output, wire::Fields};
 use serde::Deserialize;
-use serde_json::Value;
 
 const SAMPLING_RESTRICTED_NAMES: [&str; 9] = [
     "fable", "opus-4-7", "opus_4_7", "opus-4.7", "opus_4.7", "opus-4-8", "opus_4_8", "opus-4.8",
@@ -25,7 +23,6 @@ const SAMPLING_TOLERANT_PROVIDERS: [&str; 1] = ["openrouter"];
 const BEDROCK: &str = "bedrock";
 const NATIVE_OUTPUT: &str = "supports_native_structured_output";
 const BEDROCK_NATIVE_OUTPUT: &str = "supports_bedrock_native_structured_output";
-const NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_bedrock_native_structured_output_by_default";
 const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
 const SERVER_SIDE_FALLBACK: &str = "supports_server_side_fallback";
@@ -45,10 +42,6 @@ static DATED_RELEASE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-\d{8}$").expect("valid regex"));
 static DOTTED_VERSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d)\.(\d)").expect("valid regex"));
-static TRAILING_NUMBER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"-\d+$").expect("valid regex"));
-static TRAILING_DATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"-\d{4}-\d{2}-\d{2}$").expect("valid regex"));
 
 pub fn anthropic_model_capabilities(
     catalog: &Catalog,
@@ -270,12 +263,10 @@ impl<'a> Probe<'a> {
             catalog,
             declared,
             fallbacks: backstop_candidates(model),
-            info: catalog.model_info(
-                &candidate_names(name, provider)
-                    .each_ref()
-                    .map(String::as_str),
-                provider,
-            ),
+            info: {
+                let reads = CatalogReads::new(catalog, catalog.capability_rules());
+                reads.fields_of(&reads.model_info_of(name, Some(provider)))
+            },
             bare: catalog.lookup(name).map(|found| found.entry.fields()),
         }
     }
@@ -307,13 +298,7 @@ impl<'a> Probe<'a> {
 
 fn model_info_flag(info: &Fields, capability: &str) -> Option<bool> {
     match capability {
-        NATIVE_OUTPUT
-            if info
-                .get(NATIVE_OUTPUT_BY_DEFAULT)
-                .is_some_and(|value| truthy(&from_json(value.clone()))) =>
-        {
-            Some(info.get(BEDROCK_NATIVE_OUTPUT) != Some(&Value::Bool(false)))
-        }
+        NATIVE_OUTPUT => native_structured_output(|field| info.get(field)),
         OUTPUT_CONFIG => None,
         _ => flag(Some(info), capability),
     }
@@ -334,57 +319,10 @@ fn is_bedrock(provider: &str) -> bool {
     matches!(provider, "bedrock" | "bedrock_converse")
 }
 
-fn candidate_names(model: &str, provider: &str) -> [String; 6] {
-    let split = split_model(model, provider);
-    let combined = format!("{provider}/{model}");
-    let (region_free_combined, combined_stripped) = if provider == "bedrock_mantle" {
-        (
-            format!("{provider}/{split}"),
-            format!("{provider}/{}", stripped_model(split, provider)),
-        )
-    } else {
-        (
-            combined.clone(),
-            format!("{provider}/{}", stripped_model(model, provider)),
-        )
-    };
-    [
-        combined,
-        model.to_owned(),
-        region_free_combined,
-        split.to_owned(),
-        combined_stripped,
-        stripped_model(model, provider),
-    ]
-}
-
-fn split_model<'a>(model: &'a str, provider: &str) -> &'a str {
-    if provider == "bedrock_mantle" {
-        return without_region(model);
-    }
-    if !is_bedrock(provider) {
-        return model;
-    }
-    let routed = strip_bedrock_routing_prefix(model);
-    let region_free = without_region(routed);
-    if !region_free.starts_with("arn:") {
-        return routed;
-    }
-    region_free.rsplit('/').next().unwrap_or(region_free)
-}
-
 fn without_region(model: &str) -> &str {
     match model.split_once('/') {
         Some((region, rest)) if is_bedrock_region(region) => rest,
         _ => model,
-    }
-}
-
-fn stripped_model(model: &str, provider: &str) -> String {
-    match provider {
-        provider if is_bedrock(provider) => bedrock_base_model(model).to_owned(),
-        "vertex_ai" | "gemini" | "databricks" => TRAILING_NUMBER.replace(model, "").into_owned(),
-        _ => TRAILING_DATE.replace(model, "").into_owned(),
     }
 }
 

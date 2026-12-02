@@ -1,6 +1,8 @@
 use indexmap::IndexMap;
 use serde_json::Value;
 
+use crate::HostValue;
+
 /// The fields Python's `ModelInfoBase(...)` copies (`litellm/utils.py` at c7c895db45), one typed field each,
 /// read from the raw row without lowering it, so building one never fails
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -200,4 +202,42 @@ pub struct ModelInfoFields {
     pub vertex_ai_audio_api: Option<Value>,
     /// Every key matching `ABOVE_THRESHOLD_COST_KEY_PATTERN`, copied as written
     pub above_threshold_costs: IndexMap<String, Value>,
+}
+
+/// `native_structured_output_support` over a row's fields: a Bedrock row that supports it by default does unless it
+/// turns it off, and any other row says so only as a `bool`
+pub fn native_structured_output<'a, V: HostValue + 'a>(
+    field: impl Fn(&str) -> Option<&'a V>,
+) -> Option<bool> {
+    if field("supports_bedrock_native_structured_output_by_default").is_some_and(HostValue::truthy)
+    {
+        let disabled = field("supports_bedrock_native_structured_output")
+            .and_then(HostValue::as_bool)
+            == Some(false);
+        return Some(!disabled);
+    }
+    field("supports_native_structured_output").and_then(HostValue::as_bool)
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::{Map, json};
+
+    use super::*;
+
+    #[rstest]
+    #[case::by_default(json!({"supports_bedrock_native_structured_output_by_default": true}), Some(true))]
+    #[case::turned_off(json!({"supports_bedrock_native_structured_output_by_default": true, "supports_bedrock_native_structured_output": false}), Some(false))]
+    #[case::a_falsy_default(json!({"supports_bedrock_native_structured_output_by_default": 0, "supports_native_structured_output": true}), Some(true))]
+    #[case::declared(json!({"supports_native_structured_output": false}), Some(false))]
+    #[case::declared_as_text(json!({"supports_native_structured_output": "yes"}), None)]
+    #[case::unset(json!({}), None)]
+    fn native_structured_output_follows_the_bedrock_default(
+        #[case] row: Value,
+        #[case] expected: Option<bool>,
+    ) {
+        let row: Map<String, Value> = serde_json::from_value(row).expect("an object");
+        assert_eq!(native_structured_output(|field| row.get(field)), expected);
+    }
 }

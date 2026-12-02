@@ -36,22 +36,15 @@ use litellm_inference::Error as InferenceError;
 use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity, price_call};
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
-use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, PricingContext};
+use litellm_model_catalog::{
+    AZURE_RENAMES, Catalog, CostLookup, CostMap, KnownNames, PricingContext,
+};
 use litellm_router_core::Deployment;
 use litellm_secrets::source::SecretSource;
 use litellm_token_counter::TokenCounter;
 use serde_json::{Map, Value};
 
 use crate::Error;
-
-const RENAMED_MODELS: [&str; 6] = [
-    "gpt-35-turbo",
-    "gpt-35-turbo-instruct",
-    "azure/gpt-41",
-    "azure/gpt-41-mini",
-    "azure/gpt-41-nano",
-    "ada",
-];
 
 /// Fields of Python's `CustomPricingLiteLLMParams` that the cost map does not read as prices.
 const CUSTOM_PRICING_KEYS_OUTSIDE_PRICES: [&str; 4] = [
@@ -111,9 +104,9 @@ fn context(catalog: &Catalog, config: Arc<CostConfig>) -> PricingContext {
         rules: catalog.capability_rules().clone(),
         names: KnownNames {
             providers,
-            renamed_models: RENAMED_MODELS
+            renamed_models: AZURE_RENAMES
                 .into_iter()
-                .map(str::to_owned)
+                .map(|(name, _)| name.to_owned())
                 .collect::<HashSet<_>>(),
         },
         config,
