@@ -4978,7 +4978,8 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 **未交付项（如实登记，不得当作已完成）**：
 
 - **已登录账户接受邀请**与**邀请创建的每 actor 限流**：两者在 P8 邮件通道落地之前都没有可达路径，落点为 P8。限流放在 `Onboarding::invite` 用例内（两种传输共用），接受路径在 `claim` 之外另加已登录入口。在此之前，被邀请人只能经 `claim_token`（本地密码）或 SSO 登录（§8.21.4 的邀请匹配规则）消费邀请。
-- **`AdminAuth` 构造请求上下文时没有身份头与 webhook 头名称**（用 `public_context`）：可信头（oauth2-proxy）与 webhook 认证只在推理路径生效，管理面请求不会经它们认证。这是当前限制，不是设计意图，登记给 P6 Task 33 的审计与 P10 承接（P10 在管理面扩展时必须把 `AuthHeaderNames` 接入 `AdminAuth`，或明确写出管理面不接受这两种认证并回写 §8.21.8）。
+- **`AdminAuth` 的身份头与 webhook 头名称（实现期回写，P6/P8 余项，已关闭）**：`AdminAuth::with_header_names(Arc<dyn AuthHeaderNames>)` 把身份目录当前配置的头名称接入管理面请求上下文，可信头（只从可信对端收集）与认证 webhook 在管理面与推理面走同一条解析链。无凭证头的请求先试可信头，链答 `Unauthenticated` 时才落到会话 cookie；因可信代理自己的登录 cookie 会随跨站请求到达，经可信头认证的 `POST` 必须声明 `application/json`（表单伪造做不到），否则 415，与会话路径的 CSRF 双提交同一目的。
+
 - **`scoped_ip_allowlist` 与 `key_route_acl` 的授权矩阵**只有创建一个写入点：key 的 CIDR 白名单与路由 ACL 只能在创建 key 时写入（轮换复制，没有更新接口），所以收窄、扩大、删除三类写入在 P6 没有调用点，收窄类以 `Gate::check_write` 的既有用例覆盖。key 更新接口随 P10 落地时必须经 `Gate::check_write`（D24），登记给 P10。
 
 ### 8.22 告警
