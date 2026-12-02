@@ -826,7 +826,8 @@
       "api": [
         "/admin/v1/analytics/guardrails",
         "/admin/v1/analytics/guardrails/{id}",
-        "/admin/v1/request-logs"
+        "/admin/v1/request-logs",
+        "/admin/v1/compliance/{regulation}"
       ],
       "depends": [
         "P8",
@@ -1143,7 +1144,12 @@
       "functions": [
         "runs_list_detail_events_messages"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/workflows/runs",
+        "/admin/v1/workflows/runs/{id}",
+        "/admin/v1/workflows/runs/{id}/events",
+        "/admin/v1/workflows/runs/{id}/messages"
+      ],
       "depends": [
         "P9"
       ]

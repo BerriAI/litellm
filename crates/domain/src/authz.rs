@@ -222,6 +222,10 @@ pub enum AdminResource {
     JobRuns,
     /// A user's own connections to upstream providers; self-service only.
     ProviderConnections,
+    /// Workflow runs with their events and messages (§8.23.14). Organization admins read and
+    /// write their organization's runs, platform viewers read all, a team administrator reads its
+    /// teams' runs, a member its own; the management API only reads.
+    Workflows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -702,7 +706,8 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::Health
         | AdminResource::Pricing
         | AdminResource::Routing
-        | AdminResource::Passthrough => true,
+        | AdminResource::Passthrough
+        | AdminResource::Workflows => true,
         AdminResource::EmailDomains
         | AdminResource::AuthPolicy
         | AdminResource::Sessions
@@ -908,6 +913,7 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Prompts
                 | AdminResource::Invitations
                 | AdminResource::Integrations
+                | AdminResource::Workflows
         ),
         Action::Write(r) => matches!(
             r,
@@ -994,6 +1000,7 @@ fn member_allows(action: &Action) -> bool {
                 | AdminResource::RequestLogs
                 | AdminResource::ProviderConnections
                 | AdminResource::Prompts
+                | AdminResource::Workflows
         ),
         Action::Write(r) => matches!(r, AdminResource::Keys | AdminResource::ProviderConnections),
         // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).

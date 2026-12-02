@@ -175,7 +175,7 @@ export const usageSpecs: Readonly<Record<string, PageSpec>> = {
     detail_and_distribution: report('/admin/v1/analytics/guardrails/{id}', { window: DAYS }),
     log_drilldown: logs(`${REQUEST_LOGS}?guardrail_id={guardrail_id}`),
     evaluation_settings: unavailable('guardrail evaluation settings (no management route is defined)'),
-    compliance_checks: unavailable('/admin/v1/compliance-checks'),
+    compliance_checks: report('/admin/v1/compliance/{regulation}?request_id={request_id}'),
   },
   'tool-policies': {
     registry_and_default_policy: [

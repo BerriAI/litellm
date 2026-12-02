@@ -5,6 +5,7 @@
 //! The edge generates the request id, reads the body under its size limit as it arrives, turns
 //! the pipeline's answer into a response, and renders every refusal through [`crate::error`].
 
+pub mod compliance;
 pub mod harness;
 pub mod traces;
 

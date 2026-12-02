@@ -42,6 +42,7 @@ mod admission_http;
 mod agents_list_routes;
 mod alerting;
 mod apply_guardrail;
+mod compliance_routes;
 mod decisions;
 mod error;
 mod files_routes;
@@ -65,9 +66,9 @@ mod request_log_mw;
 mod resources_routes;
 mod responses_routes;
 mod search_routes;
-mod traces_routes;
 mod session_summary;
 mod skills_routes;
+mod traces_routes;
 mod workflows_routes;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;

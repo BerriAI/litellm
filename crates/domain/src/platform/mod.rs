@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod compliance;
 pub mod limits;
 pub mod policy;
 pub mod prompt;

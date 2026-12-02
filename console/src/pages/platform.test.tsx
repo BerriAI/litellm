@@ -118,6 +118,23 @@ describe('platform', () => {
     expect(result.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => v.id)).toEqual([]);
   });
 
+  it('pages_platform::workflows_runs_are_read_from_the_management_route_not_marked_unavailable', async () => {
+    await openAs('admin', 'workflows');
+    const section = await sectionOf('workflows', 'runs_list_detail_events_messages');
+    await settled(section);
+    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
+    expect(within(section).queryAllByRole('table').length).toBeGreaterThan(0);
+    // Events and messages of a run are read once the run id is given.
+    expect(within(section).getAllByRole('button', { name: say('actions.load') }).length).toBeGreaterThan(0);
+  });
+
+  it('pages_platform::guardrails_monitor_compliance_check_is_read_from_the_management_route', async () => {
+    await openAs('admin', 'guardrails-monitor');
+    const section = await sectionOf('guardrails-monitor', 'compliance_checks');
+    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
+    expect(within(section).getAllByRole('button', { name: say('actions.load') }).length).toBeGreaterThan(0);
+  });
+
   it('pages_platform::telemetry_and_moyai_nav_hidden_unless_flags_are_on', async () => {
     const gateway = connectGateway();
     await signIn(gateway.admin);

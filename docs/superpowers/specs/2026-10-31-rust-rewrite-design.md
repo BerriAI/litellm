@@ -5954,6 +5954,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 限制：workflow_type、event_type、step_name、role 至多 256 字符且非空；input、output、metadata、event data 序列化后至多 1 MiB，message content 至多 1 MiB；入站请求体上限 2 MiB。设计未给数字，均为自选默认。input、output、metadata、data 必须是 JSON 对象，与旧 Mapping 类型一致。
   - 只审计 run 的创建与修改。旧系统对 workflow 写入没有任何审计，§8.23.14 也未要求；事件与消息是编排器高频写入的运行日志，事件本身就是按序号保存的审计性记录（含 step.failed 等改变状态的事件，状态变化可由事件序列还原），逐条再写 audit_log 只会放大写入，所以明确不审计。`session_id` 由服务端生成（`wfs_` 加 ULID）。status 过滤接受逗号分隔的多个状态，未知状态不报错，只是匹配不到。
   - 路由复用推理鉴权，因此 workflows key 需同时带 `inference` 与 `workflows:write`。
+  - **实现期裁定（管理面读，workflows-compliance）**：控制台读 `GET /admin/v1/workflows/runs`、`/{id}`、`/{id}/events`、`/{id}/messages`（§8.11.7 的 `workflows/runs` 资源；回复形状与 `/v1/workflows/runs*` 同一份视图结构，列表为 `{"data": [...]}`，详情带最近一条事件）。管理面只读，写仍只走 `/v1/workflows/runs*`，所以不需要 `workflows:write` scope。新增 `AdminResource::Workflows`（权限名 `workflows:read`、`workflows:write`）：platform_admin 与 org_admin（本组织）读写，platform_viewer 读全部，team_admin 读本 team，member 只读本人；viewer、project_admin、billing_admin 不读，key 与外部调用者另需 `admin:read`。可见范围取自 `visible_scope(Workflows)`：Platform 为全部，Orgs 为这些组织，Teams 为这些 team 加调用者本人（`user:<id>`），Own 只有本人；管理面不限定单一组织，所以请求不带 `org_id`，`workflow_runs` 的列表与详情在 SQL 里按该范围过滤，范围外的 run 与不存在一样是 404，没有任何读角色是 403。数据面 `/v1/workflows/runs*` 此前只有路由与测试，没有挂入 server 启动，本次随 trace 路由一起挂载。
 
 ---
 
@@ -6126,6 +6127,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 **新设计**
 - `domain::compliance` 纯函数，规则逐条移植（含死状态与保守模式判据），golden 输入取自旧系统 spend log 的真实 `guardrail_information` 样本。路径对等，任何持 key 的调用者可调用（对等 `compliance_check_routes`）。
 - **[设计方决定]** 新增 `GET /admin/v1/compliance/{regulation}?request_id=`：从 `spend_events` 与 guardrail 记录重建 `guardrail_information`（状态词汇映射到上述枚举，模式字段保持"配置的模式"语义），调用同一纯函数，RBAC 同 spend 明细。这是能力增强，不影响对等。
+- **实现期裁定（workflows-compliance）**：(1) `POST /compliance/eu-ai-act`、`/compliance/gdpr` 在数据面以推理鉴权认证调用者（任何有效 key），请求体上限 1 MiB，格式错误 400、超限 413；路由不持有任何存储句柄，输出只由请求体决定。`guardrail_information` 的每一项只读 `guardrail_status`（非字符串视为无状态：算已运行，既不是介入也不是通过）与 `guardrail_mode`（缺省或 null 为 pre_call）。(2) 管理面 `GET /admin/v1/compliance/{regulation}?request_id=` 的可见性就是 `GET /admin/v1/spend/events` 的可见性（同一 `SpendFlows::events`：看不到的请求与不存在一样是 404，没有 spend 读角色是 403），不另设范围规则。输入重建：`user_id` 取第一条带用户的 spend 事件，`timestamp` 取最早事件的 `event_at`，`model` 取该请求第一条事件的 `requested_group_id` 对应的 model group 名称（没有 group 的事件为空，Art. 12 或 Art. 30 报 `model` 缺失），guardrail 记录取 `guardrail_results` 中该请求且组织等于事件组织的全部行（另一组织在同一 request id 下的行不进入）。(3) 状态词汇映射：`success`→`success`，`flagged`→`guardrail_flagged`，`intervened`→`guardrail_intervened`，`failed_open` 与 `failed_closed`→`guardrail_failed_to_respond`（既非介入也非通过），`not_run`→`not_run`；`mode` 取行上的实际模式字符串，所以 `logging_only` 等模式不算 pre_call，这是网关日志能给出的最保守值。(4) 模式判据与旧系统一一对应，含 `failed`、`blocked` 两个永不命中的介入状态。(5) golden 输入暂无真实 spend log 样本，由规则逐分支构造，登记欠账。
 
 ---
 

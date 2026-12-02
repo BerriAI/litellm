@@ -3,6 +3,7 @@ import { body, form, id, list, remove, setting, text, unavailable, upload } from
 
 const AGENTS = '/admin/v1/agents';
 const SEARCH = '/admin/v1/search-tools';
+const RUNS = '/admin/v1/workflows/runs';
 
 /** Platform feature pages: agents, memory, skills, workflows, search tools, hub, branding. The
  * telemetry, moyai and playground pages are components of their own (see `registry`). */
@@ -37,7 +38,22 @@ export const platformSpecs: Readonly<Record<string, PageSpec>> = {
     hosted_skills: unavailable('/admin/v1/skills'),
   },
   workflows: {
-    runs_list_detail_events_messages: unavailable('/admin/v1/workflows/runs'),
+    runs_list_detail_events_messages: [
+      list(RUNS, {
+        idField: 'run_id',
+        filters: ['workflow_type', 'status'],
+        columns: ['run_id', 'workflow_type', 'status', 'created_by', 'team_id', 'created_at', 'updated_at'],
+        detail: { path: `${RUNS}/{run_id}` },
+      }),
+      list(`${RUNS}/{id}/events`, {
+        idField: 'event_id',
+        columns: ['sequence_number', 'event_type', 'step_name', 'created_at'],
+      }),
+      list(`${RUNS}/{id}/messages`, {
+        idField: 'message_id',
+        columns: ['sequence_number', 'role', 'content', 'created_at'],
+      }),
+    ],
   },
   'search-tools': {
     crud: list(SEARCH, {

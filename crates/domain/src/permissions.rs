@@ -120,6 +120,7 @@ resource_names! {
     Cache => "cache",
     JobRuns => "job_runs",
     ProviderConnections => "provider_connections",
+    Workflows => "workflows",
 }
 
 /// The permission name of `action`: `<resource>:read` and `<resource>:write` for the resource

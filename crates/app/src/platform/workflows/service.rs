@@ -6,8 +6,9 @@
 
 use std::future::Future;
 
-use litellm_domain::authz::{KeyScope, Role, RoleScope};
-use litellm_domain::ids::{EventId, TeamId, WorkflowRunId};
+use litellm_domain::admin::{VisibleScope, visible_scope};
+use litellm_domain::authz::{AdminResource, KeyScope, Role, RoleScope};
+use litellm_domain::ids::{EventId, TeamId, UserId, WorkflowRunId};
 use litellm_domain::platform::limits::{
     MAX_WORKFLOW_JSON_BYTES, MAX_WORKFLOW_MESSAGE_BYTES, MAX_WORKFLOW_NAME_CHARS,
 };
@@ -15,7 +16,7 @@ use litellm_domain::platform::workflow::{RunStatus, event_status};
 use litellm_ports::clock::IdGen;
 use litellm_ports::platform::{
     NewWorkflowEvent, NewWorkflowMessage, NewWorkflowRun, WorkflowReach, WorkflowRepo,
-    WorkflowRepoError, WorkflowRunChange, WorkflowRunQuery,
+    WorkflowRepoError, WorkflowRunChange, WorkflowRunQuery, WorkflowVisible,
 };
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use serde_json::Value;
@@ -23,7 +24,7 @@ use serde_json::Value;
 use super::{WorkflowEvent, WorkflowMessage, WorkflowRun};
 use crate::admin::tenancy::audit_entry;
 use crate::auth::Principal;
-use crate::platform::{holds_role, principal_id};
+use crate::platform::{acting_user, holds_role, principal_id};
 
 pub const WORKFLOW_RUNS_DEFAULT: u64 = 50;
 pub const WORKFLOW_RUNS_MAX: u64 = 250;
@@ -396,6 +397,146 @@ where
     ) -> Result<Vec<WorkflowMessage>, WorkflowError> {
         let limit = page_limit(limit, WORKFLOW_MESSAGES_MAX)?;
         self.readable(caller, id).await?;
+        Ok(self.repo.list_messages(id, limit).await?)
+    }
+}
+
+/// The reads of the management API: the same runs, events and messages, for the actor of a
+/// console session or an administration key. What an actor may read is its visible scope of the
+/// `Workflows` resource, so a run it may not see is `NotFound` and an actor that holds no role
+/// that reads workflows is `Forbidden`. Writes stay on the data-plane routes.
+pub trait WorkflowAdminFlows: Send + Sync + 'static {
+    fn read_runs(
+        &self,
+        actor: &Actor,
+        query: RunListQuery,
+    ) -> impl Future<Output = Result<Vec<WorkflowRun>, WorkflowError>> + Send;
+
+    fn read_run(
+        &self,
+        actor: &Actor,
+        id: WorkflowRunId,
+    ) -> impl Future<Output = Result<RunDetail, WorkflowError>> + Send;
+
+    fn read_events(
+        &self,
+        actor: &Actor,
+        id: WorkflowRunId,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<WorkflowEvent>, WorkflowError>> + Send;
+
+    fn read_messages(
+        &self,
+        actor: &Actor,
+        id: WorkflowRunId,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<WorkflowMessage>, WorkflowError>> + Send;
+}
+
+/// The runs `actor` may read, from its visible scope. The owner part is the actor's own user: a
+/// team administrator reads its team's runs and its own, a member only its own. A scope that
+/// reaches no run (nothing, or only projects, which no role reads workflows through) is refused.
+fn visible_to(actor: &Actor) -> Result<WorkflowVisible, WorkflowError> {
+    let own = |user: UserId| Some(format!("user:{user}"));
+    let acting = acting_user(actor).and_then(own);
+    match visible_scope(&actor.subject, AdminResource::Workflows) {
+        VisibleScope::Nothing | VisibleScope::Projects(_) => Err(WorkflowError::Forbidden),
+        VisibleScope::Platform => Ok(WorkflowVisible {
+            platform: true,
+            ..WorkflowVisible::default()
+        }),
+        VisibleScope::Orgs(orgs) => Ok(WorkflowVisible {
+            orgs: orgs.into_iter().collect(),
+            ..WorkflowVisible::default()
+        }),
+        VisibleScope::Teams(teams) => Ok(WorkflowVisible {
+            teams: teams.into_iter().collect(),
+            owner: acting,
+            ..WorkflowVisible::default()
+        }),
+        VisibleScope::Own { user, .. } => Ok(WorkflowVisible {
+            owner: own(user),
+            ..WorkflowVisible::default()
+        }),
+        VisibleScope::Scoped {
+            orgs,
+            teams,
+            own: held,
+            ..
+        } => Ok(WorkflowVisible {
+            orgs: orgs.into_iter().collect(),
+            teams: teams.into_iter().collect(),
+            owner: held.and_then(|(user, _)| own(user)).or(acting),
+            ..WorkflowVisible::default()
+        }),
+    }
+}
+
+impl<R, G> WorkflowService<R, G>
+where
+    R: WorkflowRepo,
+    G: IdGen,
+{
+    async fn visible_run(
+        &self,
+        visible: &WorkflowVisible,
+        id: WorkflowRunId,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        self.repo
+            .find_visible_run(id, visible)
+            .await?
+            .ok_or(WorkflowError::NotFound)
+    }
+}
+
+impl<R, G> WorkflowAdminFlows for WorkflowService<R, G>
+where
+    R: WorkflowRepo + 'static,
+    G: IdGen + 'static,
+{
+    async fn read_runs(
+        &self,
+        actor: &Actor,
+        query: RunListQuery,
+    ) -> Result<Vec<WorkflowRun>, WorkflowError> {
+        let visible = visible_to(actor)?;
+        let limit = page_limit(query.limit, WORKFLOW_RUNS_MAX)?;
+        Ok(self
+            .repo
+            .list_visible_runs(
+                &visible,
+                query.workflow_type.as_deref(),
+                &query.statuses,
+                limit,
+            )
+            .await?)
+    }
+
+    async fn read_run(&self, actor: &Actor, id: WorkflowRunId) -> Result<RunDetail, WorkflowError> {
+        let run = self.visible_run(&visible_to(actor)?, id).await?;
+        let latest_event = self.repo.latest_event(id).await?;
+        Ok(RunDetail { run, latest_event })
+    }
+
+    async fn read_events(
+        &self,
+        actor: &Actor,
+        id: WorkflowRunId,
+        limit: u64,
+    ) -> Result<Vec<WorkflowEvent>, WorkflowError> {
+        let limit = page_limit(limit, WORKFLOW_EVENTS_MAX)?;
+        self.visible_run(&visible_to(actor)?, id).await?;
+        Ok(self.repo.list_events(id, limit).await?)
+    }
+
+    async fn read_messages(
+        &self,
+        actor: &Actor,
+        id: WorkflowRunId,
+        limit: u64,
+    ) -> Result<Vec<WorkflowMessage>, WorkflowError> {
+        let limit = page_limit(limit, WORKFLOW_MESSAGES_MAX)?;
+        self.visible_run(&visible_to(actor)?, id).await?;
         Ok(self.repo.list_messages(id, limit).await?)
     }
 }
