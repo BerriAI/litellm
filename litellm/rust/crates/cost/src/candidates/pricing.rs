@@ -176,7 +176,7 @@ pub fn price_call<T: PricingTable + ?Sized>(
 ) -> PriceOutcome {
     let found = match &call.kind {
         CallKind::Tokens { .. } => token_rows(table, &call.named, per_call),
-        CallKind::Ocr { .. } => ocr_rows(table, &call.named, per_call),
+        CallKind::Ocr { channel, .. } => ocr_rows(table, &call.named, *channel, per_call),
     };
     let (candidates, rows, source) = match found {
         Ok(found) => found,
@@ -233,12 +233,13 @@ fn token_rows<T: PricingTable + ?Sized>(
 }
 
 /// An OCR call's rows, read one rate at a time: the call's own prices first, then the first catalog row that lists an
-/// OCR price, of its base model (under the call's provider, then its own), the model the response names and the model
+/// OCR price the call's channel reads, of its base model (under the call's provider, then its own), the model the response names and the model
 /// requested. A custom-priced call reads its requested model's row alone, as Python fills a deployment's missing rates
 /// from it. Never the token walk, whose rules are Claude's
 fn ocr_rows<T: PricingTable + ?Sized>(
     table: &T,
     named: &Named,
+    channel: Channel,
     per_call: Option<impl FnOnce(&str) -> T::Row>,
 ) -> Result<FoundRows<T::Row>, Unpriced> {
     let (provider, names) = match named {
@@ -281,7 +282,7 @@ fn ocr_rows<T: PricingTable + ?Sized>(
             ModelInfoLookup::Missing => return None,
         };
         let row = table.find_lowered_row(&at.key, &at.provider)?;
-        ocr::lists_a_price(row.prices().flat(), Channel::Online).then_some((*name, at))
+        ocr::lists_a_price(row.prices().flat(), channel).then_some((*name, at))
     });
     let Some(named_model) = catalog
         .as_ref()

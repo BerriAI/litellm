@@ -10,7 +10,8 @@ pub use litellm_token_usage::{CacheReads, CacheWrites, Modalities, TokenUsage, W
 
 use crate::money::UnitPrice;
 use crate::price::{
-    CacheReadMode, CacheTtl, InputUnit, Meter, OutputUnit, Residency, ServiceTier, TokenKind,
+    CacheReadMode, CacheTtl, Channel, InputUnit, Meter, OutputUnit, Residency, ServiceTier,
+    TokenKind,
 };
 use crate::priced::Quantity;
 use crate::row::RowRef;
@@ -52,6 +53,9 @@ pub enum CallKind {
         /// `usage_info.credits`, `None` when the response reported none
         #[cfg_attr(feature = "serde", serde(default))]
         credits: Option<f64>,
+        /// `Batch` for a line of a batch output file
+        #[cfg_attr(feature = "serde", serde(default))]
+        channel: Channel,
     },
 }
 

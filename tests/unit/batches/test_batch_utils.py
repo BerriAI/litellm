@@ -2064,52 +2064,54 @@ def _ocr_row(pages_processed, annotation_pages=None, model="mistral-ocr-latest")
     )
 
 
-def test_ocr_rows_are_priced_per_page_at_batch_rate(monkeypatch):
-    monkeypatch.setattr(
-        litellm,
-        "get_model_info",
-        lambda model, custom_llm_provider=None: {"ocr_cost_per_page": 0.004, "ocr_cost_per_page_batches": 0.002},
+OCR_TEST_MODEL = "ocr-batch-test-model"
+
+
+def _publish_ocr_prices(monkeypatch, **prices: float) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, f"mistral/{OCR_TEST_MODEL}", {"litellm_provider": "mistral", "mode": "ocr", **prices}
     )
+
+
+def test_ocr_rows_are_priced_per_page_at_batch_rate(monkeypatch):
+    _publish_ocr_prices(monkeypatch, ocr_cost_per_page=0.004, ocr_cost_per_page_batches=0.002)
     result = bu._aggregate_batch_cost_usage_models(
-        entries=[_ocr_row(3), _ocr_row(5), _failed_row(model="mistral-ocr-latest")],
+        entries=[
+            _ocr_row(3, model=OCR_TEST_MODEL),
+            _ocr_row(5, model=OCR_TEST_MODEL),
+            _failed_row(model=OCR_TEST_MODEL),
+        ],
         custom_llm_provider="mistral",
-        model_name="mistral/mistral-ocr-latest",
+        model_name=f"mistral/{OCR_TEST_MODEL}",
     )
     assert result.cost == pytest.approx(8 * 0.002)
     assert result.prompt_cost == pytest.approx(8 * 0.002)
     assert result.completion_cost == 0.0
     assert (result.successful_requests, result.failed_requests) == (2, 1)
     assert result.usage.total_tokens == 0
-    assert result.models == ["mistral/mistral-ocr-latest"]
+    assert result.models == [f"mistral/{OCR_TEST_MODEL}"]
 
 
 def test_ocr_rows_fall_back_to_sync_page_rate_without_batch_price(monkeypatch):
-    monkeypatch.setattr(litellm, "get_model_info", lambda model, custom_llm_provider=None: {"ocr_cost_per_page": 0.004})
-    result = bu._aggregate_batch_cost_usage_models(entries=[_ocr_row(2)], custom_llm_provider="mistral")
+    _publish_ocr_prices(monkeypatch, ocr_cost_per_page=0.004)
+    result = bu._aggregate_batch_cost_usage_models(
+        entries=[_ocr_row(2, model=OCR_TEST_MODEL)], custom_llm_provider="mistral"
+    )
     assert result.cost == pytest.approx(2 * 0.004)
 
 
 def test_ocr_rows_bill_annotation_pages_separately(monkeypatch):
-    monkeypatch.setattr(
-        litellm,
-        "get_model_info",
-        lambda model, custom_llm_provider=None: {
-            "ocr_cost_per_page_batches": 0.002,
-            "annotation_cost_per_page_batches": 0.0025,
-        },
-    )
+    _publish_ocr_prices(monkeypatch, ocr_cost_per_page_batches=0.002, annotation_cost_per_page_batches=0.0025)
     result = bu._aggregate_batch_cost_usage_models(
-        entries=[_ocr_row(4, annotation_pages=4)], custom_llm_provider="mistral"
+        entries=[_ocr_row(4, annotation_pages=4, model=OCR_TEST_MODEL)], custom_llm_provider="mistral"
     )
     assert result.cost == pytest.approx(4 * 0.002 + 4 * 0.0025)
 
 
 def test_ocr_rows_use_deployment_model_info_pricing_over_cost_map(monkeypatch):
-    monkeypatch.setattr(
-        litellm, "get_model_info", lambda model, custom_llm_provider=None: pytest.fail("cost map must not be consulted")
-    )
+    _publish_ocr_prices(monkeypatch, ocr_cost_per_page_batches=0.5)
     result = bu._aggregate_batch_cost_usage_models(
-        entries=[_ocr_row(10)],
+        entries=[_ocr_row(10, model=OCR_TEST_MODEL)],
         custom_llm_provider="mistral",
         model_info={"ocr_cost_per_page_batches": 0.001},
     )
@@ -2117,27 +2119,16 @@ def test_ocr_rows_use_deployment_model_info_pricing_over_cost_map(monkeypatch):
 
 
 def test_ocr_rows_keep_the_published_page_rate_when_the_deployment_prices_only_annotations(monkeypatch):
-    monkeypatch.setattr(
-        litellm,
-        "get_model_info",
-        lambda model, custom_llm_provider=None: {
-            "ocr_cost_per_page_batches": 0.002,
-            "annotation_cost_per_page_batches": 0.0025,
-        },
-    )
+    _publish_ocr_prices(monkeypatch, ocr_cost_per_page_batches=0.002, annotation_cost_per_page_batches=0.0025)
     result = bu._aggregate_batch_cost_usage_models(
-        entries=[_ocr_row(4, annotation_pages=4)],
+        entries=[_ocr_row(4, annotation_pages=4, model=OCR_TEST_MODEL)],
         custom_llm_provider="mistral",
         model_info={"annotation_cost_per_page_batches": 0.01},
     )
     assert result.cost == pytest.approx(4 * 0.002 + 4 * 0.01)
 
 
-def test_ocr_rows_keep_the_deployment_page_rate_when_the_unmapped_model_has_no_annotation_price(monkeypatch):
-    def _unmapped(model, custom_llm_provider=None):
-        raise Exception(f"This model isn't mapped yet: {model}")
-
-    monkeypatch.setattr(litellm, "get_model_info", _unmapped)
+def test_ocr_rows_keep_the_deployment_page_rate_when_the_unmapped_model_has_no_annotation_price():
     result = bu._aggregate_batch_cost_usage_models(
         entries=[_ocr_row(4, annotation_pages=4, model="my-private-ocr-model")],
         custom_llm_provider="mistral",
@@ -2147,11 +2138,9 @@ def test_ocr_rows_keep_the_deployment_page_rate_when_the_unmapped_model_has_no_a
 
 
 def test_ocr_rows_bill_the_deployment_sync_page_rate_over_the_published_batch_rate(monkeypatch):
-    monkeypatch.setattr(
-        litellm, "get_model_info", lambda model, custom_llm_provider=None: pytest.fail("cost map must not be consulted")
-    )
+    _publish_ocr_prices(monkeypatch, ocr_cost_per_page_batches=0.002)
     result = bu._aggregate_batch_cost_usage_models(
-        entries=[_ocr_row(3)],
+        entries=[_ocr_row(3, model=OCR_TEST_MODEL)],
         custom_llm_provider="mistral",
         model_info={"ocr_cost_per_page": 0.0912},
     )
@@ -2159,10 +2148,27 @@ def test_ocr_rows_bill_the_deployment_sync_page_rate_over_the_published_batch_ra
 
 
 def test_ocr_rows_without_pricing_bill_zero_but_count_as_successful(monkeypatch):
-    monkeypatch.setattr(litellm, "get_model_info", lambda model, custom_llm_provider=None: {"mode": "ocr"})
-    result = bu._aggregate_batch_cost_usage_models(entries=[_ocr_row(3)], custom_llm_provider="mistral")
+    _publish_ocr_prices(monkeypatch)
+    result = bu._aggregate_batch_cost_usage_models(
+        entries=[_ocr_row(3, model=OCR_TEST_MODEL)], custom_llm_provider="mistral"
+    )
     assert result.cost == 0.0
     assert (result.successful_requests, result.failed_requests) == (1, 0)
+
+
+def test_unpriced_ocr_batch_warning_sanitizes_response_model(caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.WARNING)
+    model = "mistral/unpriced-ocr-model\nInjected"
+
+    result = bu._aggregate_batch_cost_usage_models(
+        entries=[_ocr_row(1, model=model)],
+        custom_llm_provider="mistral",
+    )
+
+    assert result.cost == 0.0
+    assert "model=mistral/unpriced-ocr-modelInjected" in caplog.text
+    assert "custom_llm_provider=mistral" in caplog.text
+    assert "\nInjected" not in caplog.text
 
 
 def test_chat_rows_from_mistral_still_use_token_pricing(monkeypatch):

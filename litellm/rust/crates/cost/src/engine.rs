@@ -2,7 +2,6 @@
 //! one step per module. A case inside a kind that is not ported answers `NotPorted`, so its caller keeps pricing it the
 //! old way until it moves
 
-use crate::price::Channel;
 use crate::query::{CallKind, PriceQuery};
 use crate::receipt::PriceOutcome;
 use crate::row::RowSource;
@@ -25,6 +24,7 @@ pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
             pages,
             annotation_pages,
             credits,
+            channel,
         } => ocr::price(
             source,
             &query.header,
@@ -32,7 +32,7 @@ pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
                 pages: *pages,
                 annotation_pages: *annotation_pages,
                 credits: *credits,
-                channel: Channel::Online,
+                channel: *channel,
             },
         ),
     }

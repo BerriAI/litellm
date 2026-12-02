@@ -14,7 +14,7 @@ The price vocabulary (meter, band, channel, `When`, `Billing`) is explained in [
 - The crate has two reaches
   - Pricing one row the caller already chose (`calculate`, `Prices::quote`). Python's `generic_cost_per_token` calls these through `RustPrices` for every provider's token call
   - Choosing the row as well (`candidates::price_call`, the port of `completion_cost`'s name walk). Only token calls to the Claude providers in `CostProvider` reach it: the gateway's `/v1/messages`, and Python's chat completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai` and `azure_ai` through `rust_priced_cost`, unless a `RustRefusal` hands the call back
-- OCR calls are priced here too (`ocr.rs`): Python's `completion_cost` and `cost_per_token` hand every OCR call to `price_call` as `CallKind::Ocr`. Batch OCR (`ocr_batch_cost`) is not yet. The gateway serves `/v1/ocr` natively and records no cost for it
+- OCR calls are priced here too (`ocr.rs`): Python's `completion_cost` and `cost_per_token` hand every OCR call to `price_call` as `CallKind::Ocr`. So is each OCR line of a batch output file (`ocr_batch_cost`), as `CallKind::Ocr` on `Channel::Batch`. The gateway serves `/v1/ocr` natively and records no cost for it
 - Every other call kind (image, video, audio, rerank, embeddings and the rest) is priced by Python's own walk and calculators
 - The two walks read rates differently, on purpose until a call kind moves
   - The walk here counts a row as priced when it lists a `Charge::Call` price (`Meter::charge`)
