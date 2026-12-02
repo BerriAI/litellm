@@ -148,6 +148,13 @@ impl Harness {
         DeploymentId::new(id)
     }
 
+    async fn global_revision(&self) -> i64 {
+        sqlx::query_scalar!("SELECT revision FROM config_revision WHERE org_id IS NULL")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
     async fn admin_state(&self, id: DeploymentId) -> (String, i64) {
         let row = sqlx::query!(
             "SELECT admin_state, version FROM deployments WHERE id = $1",
@@ -370,6 +377,7 @@ async fn disabling_dependents_changes_only_enabled_deployments_and_audits_each()
         let off = h.deployment("disabled").await;
         let untouched = h.deployment("enabled").await;
         let (_, version) = h.admin_state(on).await;
+        let revision = h.global_revision().await;
 
         let changed = h.repo.disable(&lease, &[on, off]).await.unwrap();
         assert_eq!(changed, [on]);
@@ -381,8 +389,18 @@ async fn disabling_dependents_changes_only_enabled_deployments_and_audits_each()
         assert_eq!(h.admin_state(untouched).await.0, "enabled");
         assert_eq!(h.audit_actions().await, ["deployment.disable"]);
 
+        assert_eq!(
+            h.global_revision().await,
+            revision + 1,
+            "one bump for the scope, however many rows"
+        );
         let again = h.repo.disable(&lease, &[on]).await.unwrap();
         assert!(again.is_empty());
+        assert_eq!(
+            h.global_revision().await,
+            revision + 1,
+            "nothing changed, nothing bumped"
+        );
         assert_eq!(h.audit_actions().await, ["deployment.disable"]);
         h.close().await;
     })

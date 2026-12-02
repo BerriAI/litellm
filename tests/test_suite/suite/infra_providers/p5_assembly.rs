@@ -161,6 +161,7 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
         litellm_infra_providers_native::petals::PROVIDER_ID,
+        litellm_infra_providers_native::reducto::PROVIDER_ID,
         litellm_infra_providers_native::replicate::PROVIDER_ID,
         litellm_infra_providers_native::triton::PROVIDER_ID,
         litellm_infra_providers_native::nlp_cloud::PROVIDER_ID,
@@ -180,6 +181,8 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
         litellm_infra_providers_aws::POLLY_ID,
         litellm_infra_providers_aws::DECIDER_ID,
         litellm_infra_providers_aws::TEXTRACT_ID,
+        litellm_infra_providers_aws::SAGEMAKER_CHAT_ID,
+        litellm_infra_providers_aws::SAGEMAKER_NOVA_ID,
         litellm_infra_providers_azure_ai::PROVIDER_ID,
     ];
     let compat = specs.iter().map(|spec| spec.spec().id.as_str());

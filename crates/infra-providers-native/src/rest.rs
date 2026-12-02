@@ -57,6 +57,15 @@ const GATEWAY_LEVEL: [&str; 5] = [
     "service_tier",
 ];
 
+/// Whether an address the upstream named may be fetched for a call on a deployment at `base`: `http`
+/// or `https` only, never `http` where the deployment is `https` (no downgrade), and no userinfo.
+pub fn vendor_url_allowed(url: &Url, base: &Url) -> bool {
+    let downgrade = url.scheme() != "https" && base.scheme() == "https";
+    matches!(url.scheme(), "http" | "https")
+        && !downgrade
+        && url.username().is_empty()
+        && url.password().is_none()
+}
 /// What every adapter of one gateway shares.
 #[derive(Clone)]
 pub struct RestDeps {
@@ -231,9 +240,7 @@ impl Rest {
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
         let url = &request.url;
-        let downgrade = url.scheme() != "https" && attempt.deployment.base_url.scheme() == "https";
-        let not_http = !matches!(url.scheme(), "http" | "https");
-        if not_http || downgrade || !url.username().is_empty() || url.password().is_some() {
+        if !vendor_url_allowed(url, attempt.deployment.base_url) {
             tracing::error!(deployment = %attempt.deployment.row.id, "native_vendor_url_refused");
             return Err(refused(UpstreamErrorClass::Server));
         }

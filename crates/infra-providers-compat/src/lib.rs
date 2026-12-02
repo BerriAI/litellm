@@ -6,6 +6,7 @@
 
 pub use litellm_infra_providers_core::{adapter, bound, params, spec};
 
+pub mod appended;
 pub mod quirks;
 pub mod services;
 pub mod spec_loader;
