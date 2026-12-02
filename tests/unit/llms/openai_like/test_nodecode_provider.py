@@ -5,11 +5,14 @@ from typing import Final
 
 import pytest
 import respx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm._internal_context import pinned_billing_time
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.proxy.public_endpoints import router as public_router
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
 _DEFAULT_API_BASE: Final = "https://api.nodecode.ai/v1"
@@ -66,11 +69,17 @@ def _expected_cost(rates: dict[str, float]) -> float:
     )
 
 
-def test_nodecode_is_a_registered_provider():
-    assert litellm.LlmProviders.NODECODE.value == "nodecode"
-    assert "nodecode" in litellm.provider_list
-    assert "nodecode" in litellm.constants.openai_compatible_providers
-    assert _DEFAULT_API_BASE in litellm.constants.openai_compatible_endpoints
+def _public_client() -> TestClient:
+    app: Final = FastAPI()
+    app.include_router(public_router)
+    return TestClient(app)
+
+
+def test_nodecode_is_listed_as_a_supported_provider():
+    response: Final = _public_client().get("/public/providers")
+
+    assert response.status_code == 200
+    assert "nodecode" in response.json()
 
 
 def test_nodecode_provider_resolution(monkeypatch: pytest.MonkeyPatch):
@@ -162,6 +171,15 @@ def test_nodecode_model_capabilities(model: str):
 
 
 @pytest.mark.parametrize("model", NODECODE_MODELS)
+def test_nodecode_model_info_keeps_cost_map_flags_when_provider_is_passed_separately(model: str):
+    entry: Final = litellm.model_cost[model]
+    model_info: Final = litellm.get_model_info(model=model.removeprefix("nodecode/"), custom_llm_provider="nodecode")
+
+    assert model_info["supports_function_calling"] is entry["supports_function_calling"]
+    assert model_info["supports_reasoning"] is entry["supports_reasoning"]
+
+
+@pytest.mark.parametrize("model", NODECODE_MODELS)
 @pytest.mark.parametrize("moment", _WEEKDAY_MOMENTS.values(), ids=_WEEKDAY_MOMENTS.keys())
 def test_nodecode_bills_the_listed_rate_on_weekdays(model: str, moment: datetime):
     assert _cost_of_one_million_in_and_out_with_400k_cache_hits(model, moment) == pytest.approx(
@@ -206,9 +224,8 @@ def test_nodecode_backup_registry_mirrors_cost_map():
 
 
 def test_nodecode_is_available_in_add_model_form():
-    fields_path: Final = Path(litellm.__file__).parent / "proxy" / "public_endpoints" / "provider_create_fields.json"
-    providers: Final = json.loads(fields_path.read_text())
-    nodecode: Final = next(provider for provider in providers if provider["litellm_provider"] == "nodecode")
+    response: Final = _public_client().get("/public/providers/fields")
+    nodecode: Final = next(provider for provider in response.json() if provider["litellm_provider"] == "nodecode")
 
     assert nodecode["provider"] == "NODECODE"
     assert nodecode["provider_display_name"] == "Nodecode"
@@ -222,12 +239,17 @@ def test_nodecode_is_available_in_add_model_form():
 def test_nodecode_supported_endpoints():
     backup_path: Final = Path(litellm.__file__).parent / "provider_endpoints_support_backup.json"
     root_path: Final = Path(litellm.__file__).parent.parent / "provider_endpoints_support.json"
-
     backup: Final = json.loads(backup_path.read_text())["providers"]["nodecode"]["endpoints"]
     root: Final = json.loads(root_path.read_text())["providers"]["nodecode"]["endpoints"]
 
+    response: Final = _public_client().get("/public/endpoints")
+    served: Final = {
+        endpoint["key"]: any(provider["slug"] == "nodecode" for provider in endpoint["providers"])
+        for endpoint in response.json()["endpoints"]
+    }
+
     assert backup == root
-    assert {endpoint: root[endpoint] for endpoint in _EXPECTED_ENDPOINTS} == _EXPECTED_ENDPOINTS
+    assert {endpoint: served.get(endpoint, False) for endpoint in _EXPECTED_ENDPOINTS} == _EXPECTED_ENDPOINTS
 
 
 @pytest.mark.parametrize("reasoning_effort", ["none", "max"])
