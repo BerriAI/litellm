@@ -3826,7 +3826,7 @@
         "tpd": "TPD (batch)"
       },
       "examples": {
-        "intro": "How to use a budget id",
+        "intro": "How to assign a budget, using its budget id",
         "tabs": {
           "key": "Keys",
           "customer": "Customers",
@@ -3834,21 +3834,20 @@
           "project": "Projects",
           "tag": "Tags"
         },
-        "assign": {
-          "key": "Create a key with the budget",
-          "customer": "Create a customer with the budget",
-          "organization": "Create an organization with the budget",
-          "project": "Create a project with the budget",
-          "tag": "Create a tag with the budget"
+        "existing": {
+          "key": "Assign the budget to an existing key",
+          "customer": "Assign the budget to an existing customer",
+          "organization": "Assign the budget to an existing organization",
+          "project": "Assign the budget to an existing project",
+          "tag": "Assign the budget to an existing tag"
         },
-        "request": {
-          "key": "Send a request with that key",
-          "customer": "Send a request for that customer",
-          "organization": "Create a key in that organization and send a request with it",
-          "project": "Create a key in that project and its team, then send a request with it",
-          "tag": "Send a request with that tag"
-        },
-        "openaiSdk": "Send a request for that customer with the OpenAI SDK"
+        "create": {
+          "key": "Or assign it when you create a key",
+          "customer": "Or assign it when you create a customer",
+          "organization": "Or assign it when you create an organization",
+          "project": "Or assign it when you create a project",
+          "tag": "Or assign it when you create a tag"
+        }
       }
     },
     "table": {

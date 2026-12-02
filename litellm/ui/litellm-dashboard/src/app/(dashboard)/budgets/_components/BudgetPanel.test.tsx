@@ -98,12 +98,12 @@ describe("Budget Panel", () => {
   });
 
   it.each([
-    ["Keys", "/key/generate"],
-    ["Customers", "/customer/new"],
-    ["Organizations", "/organization/new"],
-    ["Projects", "/project/new"],
-    ["Tags", "/tag/new"],
-  ])("shows on the %s example tab the call that attaches a budget id", async (tab, route) => {
+    ["Keys", "/key/update", "/key/generate"],
+    ["Customers", "/customer/update", "/customer/new"],
+    ["Organizations", "/organization/update", "/organization/new"],
+    ["Projects", "/project/update", "/project/new"],
+    ["Tags", "/tag/update", "/tag/new"],
+  ])("shows on the %s example tab the calls that assign a budget id", async (tab, updateRoute, createRoute) => {
     const user = userEvent.setup();
     renderPanel();
 
@@ -111,7 +111,8 @@ describe("Budget Panel", () => {
     await user.click(screen.getByRole("tab", { name: tab }));
 
     const example = screen.getByRole("tabpanel", { name: tab });
-    expect(example).toHaveTextContent(`<your_proxy_base_url>${route}'`);
+    expect(example).toHaveTextContent(`<your_proxy_base_url>${updateRoute}'`);
+    expect(example).toHaveTextContent(`<your_proxy_base_url>${createRoute}'`);
     expect(example).toHaveTextContent('"budget_id": "<BUDGET_ID>"');
   });
 

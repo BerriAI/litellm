@@ -20,7 +20,7 @@ import { useBudgetList, useDeleteBudget, budgetItem } from "@/app/(dashboard)/ho
 import BudgetModal from "./BudgetModal";
 import BudgetTable from "./BudgetTable";
 import EditBudgetModal from "./EditBudgetModal";
-import { BUDGET_EXAMPLES, BUDGET_EXAMPLE_TARGETS, OPENAI_SDK_PYTHON_CODE } from "./constants";
+import { BUDGET_EXAMPLES, BUDGET_EXAMPLE_TARGETS } from "./constants";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { isProxyAdminRole } from "@/utils/roles";
 
@@ -151,22 +151,14 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
             </TabsList>
             {BUDGET_EXAMPLE_TARGETS.map((target) => (
               <TabsContent key={target} value={target} keepMounted>
-                <h3 className="pt-4 text-sm font-medium">{t(`budgets.panel.examples.assign.${target}`)}</h3>
+                <h3 className="pt-4 text-sm font-medium">{t(`budgets.panel.examples.existing.${target}`)}</h3>
                 <SyntaxHighlighter language="bash" style={syntaxTheme}>
-                  {BUDGET_EXAMPLES[target].assign}
+                  {BUDGET_EXAMPLES[target].existing}
                 </SyntaxHighlighter>
-                <h3 className="pt-2 text-sm font-medium">{t(`budgets.panel.examples.request.${target}`)}</h3>
+                <h3 className="pt-2 text-sm font-medium">{t(`budgets.panel.examples.create.${target}`)}</h3>
                 <SyntaxHighlighter language="bash" style={syntaxTheme}>
-                  {BUDGET_EXAMPLES[target].request}
+                  {BUDGET_EXAMPLES[target].create}
                 </SyntaxHighlighter>
-                {target === "customer" && (
-                  <>
-                    <h3 className="pt-2 text-sm font-medium">{t("budgets.panel.examples.openaiSdk")}</h3>
-                    <SyntaxHighlighter language="python" style={syntaxTheme}>
-                      {OPENAI_SDK_PYTHON_CODE}
-                    </SyntaxHighlighter>
-                  </>
-                )}
               </TabsContent>
             ))}
           </Tabs>

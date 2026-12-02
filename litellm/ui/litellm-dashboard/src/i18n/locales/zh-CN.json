@@ -3826,7 +3826,7 @@
         "tpd": "TPD（批处理）"
       },
       "examples": {
-        "intro": "如何使用预算 ID",
+        "intro": "如何通过预算 ID 分配预算",
         "tabs": {
           "key": "密钥",
           "customer": "客户",
@@ -3834,21 +3834,20 @@
           "project": "项目",
           "tag": "标签"
         },
-        "assign": {
-          "key": "创建使用该预算的密钥",
-          "customer": "创建使用该预算的客户",
-          "organization": "创建使用该预算的组织",
-          "project": "创建使用该预算的项目",
-          "tag": "创建使用该预算的标签"
+        "existing": {
+          "key": "将预算分配给现有密钥",
+          "customer": "将预算分配给现有客户",
+          "organization": "将预算分配给现有组织",
+          "project": "将预算分配给现有项目",
+          "tag": "将预算分配给现有标签"
         },
-        "request": {
-          "key": "使用该密钥发送请求",
-          "customer": "为该客户发送请求",
-          "organization": "在该组织中创建密钥并用它发送请求",
-          "project": "在该项目及其团队中创建密钥，然后用它发送请求",
-          "tag": "使用该标签发送请求"
-        },
-        "openaiSdk": "使用 OpenAI SDK 为该客户发送请求"
+        "create": {
+          "key": "或在创建密钥时分配预算",
+          "customer": "或在创建客户时分配预算",
+          "organization": "或在创建组织时分配预算",
+          "project": "或在创建项目时分配预算",
+          "tag": "或在创建标签时分配预算"
+        }
       }
     },
     "table": {
