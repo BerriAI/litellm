@@ -1005,7 +1005,9 @@ async fn beta_headers_private_networks_are_empty_by_default_and_never_metadata_r
             stderr.contains("catalog.beta_headers.allow_private_cidrs"),
             "{range}: {stderr}"
         );
-    } } 
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn check_config_bounds_the_cli_login_key_lifetime() {
@@ -1072,7 +1074,10 @@ async fn price_catalog_private_networks_never_overlap_metadata_ranges() {
             "{range}: {stderr}"
         );
     }
-}  #[tokio::test(flavor = "multi_thread")] #[serial(pg_heavy)]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
 async fn check_config_accepts_only_supervised_task_names_for_the_fault_hook() {
     let fx = Fixture::new("server_check_config_fault_hook");
     let case = |name: &str, value: &str| {
