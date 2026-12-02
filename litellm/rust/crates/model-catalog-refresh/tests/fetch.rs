@@ -31,7 +31,7 @@ const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnecti
 const SLOW_BODY: &[u8] = b"{      }";
 
 #[derive(Clone, Copy)]
-enum Answer {
+enum Reply {
     Raw(&'static str),
     Stall,
     StallBody,
@@ -46,14 +46,14 @@ struct Upstream {
 }
 
 impl Upstream {
-    fn serve(answers: Vec<Answer>) -> Self {
+    fn serve(replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let heads = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&heads);
         std::thread::spawn(move || {
             for (index, stream) in listener.incoming().enumerate() {
-                let answer = answers[index.min(answers.len() - 1)];
+                let reply = replies[index.min(replies.len() - 1)];
                 let recorded = Arc::clone(&recorded);
                 std::thread::spawn(move || {
                     let mut stream = stream.unwrap();
@@ -67,10 +67,10 @@ impl Upstream {
                         head.push_str(&line);
                     }
                     recorded.lock().unwrap().push(head);
-                    match answer {
-                        Answer::Raw(raw) => stream.write_all(raw.as_bytes()).unwrap(),
-                        Answer::Stall => std::thread::sleep(Duration::from_secs(5)),
-                        Answer::Oversized => {
+                    match reply {
+                        Reply::Raw(raw) => stream.write_all(raw.as_bytes()).unwrap(),
+                        Reply::Stall => std::thread::sleep(Duration::from_secs(5)),
+                        Reply::Oversized => {
                             let chunk = vec![b' '; 1024 * 1024];
                             let written = stream
                                 .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
@@ -79,13 +79,13 @@ impl Upstream {
                                 });
                             drop(written);
                         }
-                        Answer::StallBody => {
+                        Reply::StallBody => {
                             stream
                                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
                                 .unwrap();
                             std::thread::sleep(Duration::from_secs(5));
                         }
-                        Answer::SlowBody => {
+                        Reply::SlowBody => {
                             stream.set_nodelay(true).unwrap();
                             stream
                                 .write_all(
@@ -171,7 +171,7 @@ async fn a_200_returns_the_body_and_its_etags(
     #[case] response: &'static str,
     #[case] etag: Option<&str>,
 ) {
-    let upstream = Upstream::serve(vec![Answer::Raw(response)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(response)]);
     assert_eq!(
         fetched(&upstream.url(), POLICY).await,
         Ok(Fetched {
@@ -185,7 +185,7 @@ async fn a_200_returns_the_body_and_its_etags(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fetch_runs_as_a_task_on_a_multi_thread_runtime() {
-    let upstream = Upstream::serve(vec![Answer::Raw(OK)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(OK)]);
     let url = upstream.url();
     let fetched = tokio::spawn(async move {
         remote(
@@ -208,10 +208,10 @@ async fn a_fetch_runs_as_a_task_on_a_multi_thread_runtime() {
 #[tokio::test]
 async fn a_redirect_is_not_followed_and_its_body_is_the_document() {
     let upstream = Upstream::serve(vec![
-        Answer::Raw(
+        Reply::Raw(
             "HTTP/1.1 301 Moved Permanently\r\nLocation: /elsewhere.json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}",
         ),
-        Answer::Raw(OK),
+        Reply::Raw(OK),
     ]);
     assert_eq!(
         fetched(&upstream.url(), POLICY).await,
@@ -226,7 +226,7 @@ async fn a_redirect_is_not_followed_and_its_body_is_the_document() {
 #[rstest]
 #[tokio::test]
 async fn a_retry_after_shorter_than_the_backoff_is_honored() {
-    let upstream = Upstream::serve(vec![Answer::Raw(UNAVAILABLE), Answer::Raw(OK)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(UNAVAILABLE), Reply::Raw(OK)]);
     let policy = RetryPolicy {
         min_delay: Duration::from_secs(10),
         max_delay: Duration::from_secs(10),
@@ -242,7 +242,7 @@ async fn a_retry_after_shorter_than_the_backoff_is_honored() {
 #[rstest]
 #[tokio::test]
 async fn retryable_failures_stop_at_the_attempt_limit() {
-    let upstream = Upstream::serve(vec![Answer::Raw(UNAVAILABLE)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(UNAVAILABLE)]);
     let url = upstream.url();
     assert_eq!(
         fetched(&url, POLICY).await,
@@ -258,7 +258,7 @@ async fn retryable_failures_stop_at_the_attempt_limit() {
 #[rstest]
 #[tokio::test]
 async fn a_404_fails_on_the_first_attempt() {
-    let upstream = Upstream::serve(vec![Answer::Raw(NOT_FOUND)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(NOT_FOUND)]);
     let url = upstream.url();
     assert_eq!(
         fetched(&url, POLICY).await,
@@ -274,7 +274,7 @@ async fn a_404_fails_on_the_first_attempt() {
 #[rstest]
 #[tokio::test]
 async fn a_stalled_response_times_out_and_is_retried() {
-    let upstream = Upstream::serve(vec![Answer::Stall]);
+    let upstream = Upstream::serve(vec![Reply::Stall]);
     let url = upstream.url();
     let policy = RetryPolicy {
         max_attempts: 2,
@@ -297,7 +297,7 @@ async fn a_stalled_response_times_out_and_is_retried() {
 #[rstest]
 #[tokio::test]
 async fn a_failure_reason_drops_url_credentials() {
-    let upstream = Upstream::serve(vec![Answer::Raw(NOT_FOUND)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(NOT_FOUND)]);
     let address = upstream.base.trim_start_matches("http://");
     let url = format!("http://user:hunter2@{address}/cost.json?X-Amz-Signature=sig-secret#frag");
     let failed = fetched(&url, POLICY).await.unwrap_err();
@@ -357,7 +357,7 @@ async fn fetched_from_s3(
 #[rstest]
 #[tokio::test]
 async fn an_s3_fetch_sends_a_signed_get_object_to_the_endpoint() {
-    let upstream = Upstream::serve(vec![Answer::Raw(OK)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(OK)]);
     assert_eq!(
         fetched_from_s3("s3://prices/maps/cost.json", &upstream, keys()).await,
         Ok(Fetched {
@@ -381,7 +381,7 @@ async fn an_s3_fetch_sends_a_signed_get_object_to_the_endpoint() {
 #[rstest]
 #[tokio::test]
 async fn an_s3_body_that_stalls_after_the_headers_times_out() {
-    let upstream = Upstream::serve(vec![Answer::StallBody]);
+    let upstream = Upstream::serve(vec![Reply::StallBody]);
     let url = "s3://prices/cost.json";
     let policy = RetryPolicy {
         timeout: Duration::from_millis(200),
@@ -420,7 +420,7 @@ async fn an_s3_body_that_stalls_after_the_headers_times_out() {
 async fn a_body_that_keeps_arriving_finishes_after_the_timeout(
     #[case] source: fn(&Upstream) -> (S3Access, String),
 ) {
-    let upstream = Upstream::serve(vec![Answer::SlowBody]);
+    let upstream = Upstream::serve(vec![Reply::SlowBody]);
     let (access, url) = source(&upstream);
     let policy = RetryPolicy {
         timeout: Duration::from_millis(300),
@@ -450,7 +450,7 @@ async fn a_body_that_keeps_arriving_finishes_after_the_timeout(
 #[case::denied("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")]
 #[tokio::test]
 async fn an_s3_error_fails_without_a_retry(#[case] response: &'static str) {
-    let upstream = Upstream::serve(vec![Answer::Raw(response), Answer::Raw(OK)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(response), Reply::Raw(OK)]);
     let url = "s3://prices/cost.json";
     let failed = fetched_from_s3(url, &upstream, keys()).await.unwrap_err();
     assert!(
@@ -467,7 +467,7 @@ async fn an_s3_error_fails_without_a_retry(#[case] response: &'static str) {
 #[rstest]
 #[tokio::test]
 async fn an_s3_fetch_without_credentials_fails_without_a_request() {
-    let upstream = Upstream::serve(vec![Answer::Raw(OK)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(OK)]);
     let url = "s3://prices/cost.json";
     let failed = fetched_from_s3(url, &upstream, NoCredentials)
         .await
@@ -488,11 +488,11 @@ const GCS_TOKEN: &str = "ya29.model-cost-token";
 struct Token(Result<&'static str, &'static str>);
 
 impl GcpTokenSource for Token {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async { Ok("model-cost-project".into()) })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async move {
             self.0.map(SecretValue::new).map_err(|subject| {
                 Error::CredentialAcquisition(ErrorDetail::Unresolved { subject })
@@ -504,11 +504,11 @@ impl GcpTokenSource for Token {
 struct StalledToken;
 
 impl GcpTokenSource for StalledToken {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(std::future::pending())
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(std::future::pending())
     }
 }
@@ -536,7 +536,7 @@ async fn fetched_from_gcs(
 #[rstest]
 #[tokio::test]
 async fn a_gcs_fetch_sends_the_bearer_token_to_the_object_media_url() {
-    let upstream = Upstream::serve(vec![Answer::Raw(OK)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(OK)]);
     assert_eq!(
         fetched_from_gcs(
             "gs://prices/maps/cost.json",
@@ -591,7 +591,7 @@ async fn a_gcs_status_retries_only_when_an_http_status_would(
     #[case] retryable: bool,
     #[case] requests: usize,
 ) {
-    let upstream = Upstream::serve(vec![Answer::Raw(response)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(response)]);
     let url = "gs://prices/cost.json";
     let failed = fetched_from_gcs(url, &upstream, Token(Ok(GCS_TOKEN)))
         .await
@@ -605,7 +605,7 @@ async fn a_gcs_status_retries_only_when_an_http_status_would(
 #[rstest]
 #[tokio::test]
 async fn a_gcs_fetch_without_a_token_retries_without_a_request() {
-    let upstream = Upstream::serve(vec![Answer::Raw(OK)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(OK)]);
     let url = "gs://prices/cost.json";
     let failed = fetched_from_gcs(url, &upstream, Token(Err("Google access token")))
         .await
@@ -624,11 +624,11 @@ async fn a_gcs_fetch_without_a_token_retries_without_a_request() {
 struct TokenAfterOneRefusal(AtomicU32);
 
 impl GcpTokenSource for TokenAfterOneRefusal {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async { Ok("model-cost-project".into()) })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async move {
             match self.0.fetch_add(1, Ordering::Relaxed) {
                 0 => Err(Error::CredentialAcquisition(ErrorDetail::Unresolved {
@@ -643,7 +643,7 @@ impl GcpTokenSource for TokenAfterOneRefusal {
 #[rstest]
 #[tokio::test]
 async fn a_gcs_token_refused_once_is_retried_into_a_fetch() {
-    let upstream = Upstream::serve(vec![Answer::Raw(OK)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(OK)]);
     let fetched = fetched_from_gcs(
         "gs://prices/cost.json",
         &upstream,
@@ -658,7 +658,7 @@ async fn a_gcs_token_refused_once_is_retried_into_a_fetch() {
 #[rstest]
 #[tokio::test]
 async fn a_gcs_token_that_never_arrives_fails_within_the_attempt_timeout() {
-    let upstream = Upstream::serve(vec![Answer::Raw(OK)]);
+    let upstream = Upstream::serve(vec![Reply::Raw(OK)]);
     let url = "gs://prices/cost.json";
     let once = RetryPolicy {
         max_attempts: 1,
@@ -696,11 +696,11 @@ async fn a_gcs_token_that_never_arrives_fails_within_the_attempt_timeout() {
 struct SlowToken(Duration);
 
 impl GcpTokenSource for SlowToken {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async { Ok("model-cost-project".into()) })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async move {
             tokio::time::sleep(self.0).await;
             Ok(SecretValue::new(GCS_TOKEN))
@@ -711,7 +711,7 @@ impl GcpTokenSource for SlowToken {
 #[rstest]
 #[tokio::test]
 async fn a_gcs_attempt_spends_one_timeout_across_the_token_and_the_request() {
-    let upstream = Upstream::serve(vec![Answer::Stall]);
+    let upstream = Upstream::serve(vec![Reply::Stall]);
     let once = RetryPolicy {
         max_attempts: 1,
         timeout: Duration::from_secs(2),
@@ -745,13 +745,13 @@ const DECLARED_OVERSIZED: &str =
     "HTTP/1.1 200 OK\r\nContent-Length: 104857601\r\nConnection: close\r\n\r\n";
 
 #[rstest]
-#[case::http_declared(Answer::Raw(DECLARED_OVERSIZED), false)]
-#[case::http_streamed(Answer::Oversized, false)]
-#[case::s3_declared(Answer::Raw(DECLARED_OVERSIZED), true)]
-#[case::s3_streamed(Answer::Oversized, true)]
+#[case::http_declared(Reply::Raw(DECLARED_OVERSIZED), false)]
+#[case::http_streamed(Reply::Oversized, false)]
+#[case::s3_declared(Reply::Raw(DECLARED_OVERSIZED), true)]
+#[case::s3_streamed(Reply::Oversized, true)]
 #[tokio::test]
-async fn a_body_over_100_mib_fails_without_a_retry(#[case] answer: Answer, #[case] s3: bool) {
-    let upstream = Upstream::serve(vec![answer, Answer::Raw(OK)]);
+async fn a_body_over_100_mib_fails_without_a_retry(#[case] reply: Reply, #[case] s3: bool) {
+    let upstream = Upstream::serve(vec![reply, Reply::Raw(OK)]);
     let failed = match s3 {
         true => fetched_from_s3("s3://prices/cost.json", &upstream, keys()).await,
         false => fetched(&upstream.url(), POLICY).await,
@@ -771,7 +771,7 @@ async fn a_body_over_100_mib_fails_without_a_retry(#[case] answer: Answer, #[cas
 #[rstest]
 #[tokio::test]
 async fn a_body_of_exactly_100_mib_is_fetched() {
-    let upstream = Upstream::serve(vec![Answer::Raw(Box::leak(
+    let upstream = Upstream::serve(vec![Reply::Raw(Box::leak(
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: 104857600\r\nConnection: close\r\n\r\n{}",
             " ".repeat(100 * 1024 * 1024)
