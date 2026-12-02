@@ -25152,6 +25152,7 @@
     },
     "nodecode/nodecode-cyber-v1": {
         "cache_read_input_token_cost": 9e-09,
+        "cache_read_input_token_cost_above_262144_tokens": 3.6e-08,
         "input_cost_per_token": 3.3e-07,
         "litellm_provider": "nodecode",
         "max_input_tokens": 1048576,
@@ -25191,13 +25192,17 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_adaptive_thinking": true,
         "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_output_config": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true
     },
     "nodecode/nodecode-decide-v1": {
         "cache_read_input_token_cost": 4e-08,

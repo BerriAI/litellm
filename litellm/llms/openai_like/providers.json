@@ -314,6 +314,9 @@
       "supports_function_calling": true,
       "supports_reasoning": true
     },
-    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+    "special_handling": {
+      "force_store_false": true
+    }
   }
 }
