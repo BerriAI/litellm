@@ -30,13 +30,16 @@ def wall_seconds() -> float:
 
 
 async def cooldown_seconds_left(ctx: "RoutingContext", deployment_id: str, cooldown_time: float) -> float:
-    """The seconds until the router's stored cooldown of the deployment ends, or ``cooldown_time`` when none is read."""
+    """
+    The seconds until the router's stored cooldown of the deployment ends, 0 once the store no longer holds it, or
+    ``cooldown_time`` when the store cannot be read.
+    """
     try:
         active: Final = await ctx.health().cooldowns.async_get_active_cooldowns([deployment_id], parent_otel_span=None)
     except Exception:  # noqa: BLE001  # an unreadable cooldown keeps the length the event carried
         return cooldown_time
     stored: Final = next((cooldown for active_id, cooldown in active if active_id == deployment_id), None)
-    return cooldown_time if stored is None else stored["timestamp"] + stored["cooldown_time"] - wall_seconds()
+    return 0.0 if stored is None else stored["timestamp"] + stored["cooldown_time"] - wall_seconds()
 
 
 @renamed_router_param("litellm_router_instance")

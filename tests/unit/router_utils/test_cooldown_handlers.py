@@ -1518,6 +1518,40 @@ async def test_a_late_cooldown_event_ends_the_deployment_state_cooldown_when_the
     assert deployment_state_values("dep-1") == [0.0]
 
 
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
+@pytest.mark.asyncio
+async def test_a_cooldown_event_arriving_after_the_router_cooldown_ended_lets_the_next_success_clear_the_state(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_state_samples: Callable[[str], list[Sample]],
+    deployment_state_values: Callable[[str], list[float]],
+) -> None:
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    prometheus_logger: Final = PrometheusLogger()
+    monkeypatch.setattr(litellm, "callbacks", [prometheus_logger])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prod-chat",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake"},
+                "model_info": {"id": "dep-1"},
+            }
+        ]
+    )
+    await router_cooldown_event_callback(
+        ctx=RoutingContext(router), deployment_id="dep-1", exception_status=401, cooldown_time=5.0
+    )
+    (marked,) = deployment_state_samples("dep-1")
+    marked_state: Final = marked.value
+
+    prometheus_logger.set_deployment_healthy(
+        **{label: marked.labels[label] for label in ("litellm_model_name", "model_id", "api_base", "api_provider")}
+    )
+
+    assert marked_state == 2.0
+    assert deployment_state_values("dep-1") == [0.0]
+
+
 @pytest.fixture
 def testing_litellm_router():
     return Router(
