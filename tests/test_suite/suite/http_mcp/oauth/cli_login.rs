@@ -93,7 +93,16 @@ async fn cli_contract_names_the_device_and_token_endpoints() {
 #[tokio::test]
 async fn device_login_over_http_is_polled_pending_approved_then_redeemed_once() {
     let user = UserId::new(Ulid::new());
-    let (app, rig) = app_with(BASE, 100, &[], LoggedIn(user));
+    // An approval binds the key to one of the user's teams; a user with none is refused.
+    let (app, rig) = app_over_teams(
+        rig(),
+        BASE,
+        100,
+        &[],
+        LoggedIn(user),
+        None,
+        vec![team("one")],
+    );
     let client = register_client(&app).await;
     let started = start(&app, &client).await;
     assert_eq!(started.status, StatusCode::OK);

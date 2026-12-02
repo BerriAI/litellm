@@ -742,7 +742,9 @@ async fn the_sync_job_records_each_prompts_result_with_a_fixed_word_and_never_th
         assert_eq!((ok[0].prompt, ok[0].state.failed_refs), (tracked, 0));
         assert!(ok[0].state.last_success_at.is_some());
 
-        peer.set(Mode::Text(SOURCE_TEXT.to_owned()));
+        // Plain text is a valid template; an include is refused by the engine, and the answer
+        // carries the canary that must not reach the status.
+        peer.set(Mode::Text(format!("{{% include 'x' %}} {SOURCE_TEXT}")));
         job.run_once(&lease).await.unwrap();
         let bad = env.repo.standings(&[tracked]).await.unwrap();
         assert_eq!(

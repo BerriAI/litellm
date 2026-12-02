@@ -144,7 +144,11 @@ impl McpFlows for StubFlows {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(headers.clone());
-            Ok(self.principal_of(&token))
+            // The real authorizer keeps the downstream request headers on the principal
+            // (`McpAuthorizer::authorize`): the session id of a stateful request is read from them.
+            let mut principal = self.principal_of(&token);
+            principal.headers = headers.clone();
+            Ok(principal)
         })
     }
 
