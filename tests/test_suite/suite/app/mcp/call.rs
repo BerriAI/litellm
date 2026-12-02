@@ -1834,7 +1834,45 @@ mod tool_policy {
 
     #[tokio::test]
     #[serial_test::serial(pg_heavy)]
-    async fn a_call_inside_a_logged_request_adds_no_record_of_its_own_and_a_caller_without_an_address_none()
+    async fn a_guardrail_refused_tool_call_that_was_never_sent_is_recorded_as_403_tool_refused() {
+        bounded(async {
+            let rig = Rig::open("mcp_log_guardrail_refused", e2e::Setup::default(), priced()).await;
+            let sink = Arc::new(LogSink::default());
+            let (pipeline, principal) = logged(&rig, logging_hook(sink.clone(), BodyMode::None));
+            rig.hooks.pre(PreVerdict::Reject(HookRefusal {
+                reason: "pii in arguments".to_owned(),
+            }));
+            let outcome = pipeline
+                .call(
+                    &principal,
+                    &RouteScope::Aggregate,
+                    Rig::request("echo", json!({"text": "a"})),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(outcome.is_error && outcome.usage.calls == 0);
+            assert!(rig.up.calls().is_empty(), "nothing reached the upstream");
+            let seen = records(&sink, 1).await;
+            let (record, _) = &seen[0];
+            assert_eq!(record.http_status, 403);
+            assert_eq!(record.error_code.as_deref(), Some("tool_refused"));
+            assert_eq!(
+                record.outcome,
+                litellm_domain::request_log::Outcome::RejectedForbidden
+            );
+            assert_eq!(
+                record.cost_display.map(|c| c.to_string()),
+                Some("0".to_owned())
+            );
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_call_inside_a_logged_request_adds_no_record_of_its_own_and_a_caller_without_an_address_is_recorded_with_none()
      {
         bounded(async {
             let rig = Rig::open("mcp_log_nested", e2e::Setup::default(), priced()).await;
@@ -1869,8 +1907,20 @@ mod tool_policy {
                 )
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(sink.0.lock().unwrap().is_empty());
+            let seen = records(&sink, 1).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                sink.0.lock().unwrap().len(),
+                1,
+                "the call inside a logged request wrote none, the addressless one wrote its own"
+            );
+            let (record, _) = &seen[0];
+            assert_eq!(record.client_ip, None, "the address column is empty");
+            assert_eq!(record.tool_name.as_deref(), Some("echo"));
+            assert_eq!(
+                record.outcome,
+                litellm_domain::request_log::Outcome::Success
+            );
             rig.close().await;
         })
         .await;

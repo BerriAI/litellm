@@ -148,7 +148,7 @@ impl RequestLogHook {
     /// Opens the context of a request that arrived now.
     pub fn begin(
         self: &Arc<Self>,
-        client_ip: IpAddr,
+        client_ip: impl Into<Option<IpAddr>>,
         user_agent: Option<&str>,
         surface: Surface,
         route_family: RouteFamily,
@@ -156,7 +156,7 @@ impl RequestLogHook {
         Arc::new(RequestLogContext {
             hook: Arc::clone(self),
             started_at: self.clock.now(),
-            client_ip,
+            client_ip: client_ip.into(),
             user_agent: user_agent.map(|ua| truncate_text(ua, MAX_USER_AGENT_BYTES)),
             surface,
             route_family,
@@ -171,7 +171,8 @@ impl RequestLogHook {
 pub struct RequestLogContext {
     hook: Arc<RequestLogHook>,
     started_at: Timestamp,
-    client_ip: IpAddr,
+    /// `None` when the caller has no address (a tool call that arrived without one).
+    client_ip: Option<IpAddr>,
     user_agent: Option<String>,
     surface: Surface,
     route_family: RouteFamily,
@@ -489,7 +490,10 @@ impl RequestLogContext {
                 policy.success_sample_rate,
                 draw,
                 &mut limiter,
-                self.client_ip,
+                // Only the per-address limit of failed authentications reads it; a call without an
+                // address shares the unspecified one.
+                self.client_ip
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
                 end.ended_at,
             )
         };
@@ -617,7 +621,7 @@ impl RequestLogContext {
             service_account_id: p.and_then(|p| p.service_account),
             end_user_id: facts.end_user.filter(|_| p.is_some()),
             agent_id: facts.agent.filter(|_| p.is_some()),
-            client_ip: Some(self.client_ip),
+            client_ip: self.client_ip,
             user_agent: self.user_agent.clone(),
             session_id: facts.session_id.clone().filter(|_| p.is_some()),
             tags: facts.tags.clone(),
