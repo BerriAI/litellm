@@ -11909,3 +11909,75 @@ def test_text_completion_stream_carries_the_finish_chunks_choice_fields_only_on_
         (choice.finish_reason, getattr(choice, "provider_specific_fields", None))
         for choice in chain.from_iterable(chunk.choices for chunk in emitted)
     ] == [(None, None), *([(None, None)] if final_text else []), ("stop", _UPSTREAM_REASON_FIELDS)]
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+class _PricingThreadRecordingLogging(Logging):
+    pricing_on_event_loop: tuple[bool, ...] = ()
+
+    def response_cost_calculator(
+        self,
+        result: object,
+        cache_hit: bool | None = None,
+        litellm_model_name: str | None = None,
+        router_model_id: str | None = None,
+        ignore_stamped_cost: bool = False,
+    ) -> float | None:
+        self.pricing_on_event_loop = (*self.pricing_on_event_loop, _on_event_loop())
+        return super().response_cost_calculator(
+            result=result,
+            cache_hit=cache_hit,
+            litellm_model_name=litellm_model_name,
+            router_model_id=router_model_id,
+            ignore_stamped_cost=ignore_stamped_cost,
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_stream_end_prices_an_unpriced_model_off_the_event_loop() -> None:
+    model: Final = "self-hosted-unpriced-stream-model"
+    logging_obj: Final = _PricingThreadRecordingLogging(
+        model=model,
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="unpriced-stream-end",
+        function_id="unpriced-stream-end",
+    )
+    logging_obj.update_environment_variables(
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="openai"
+    )
+    stream: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(
+                    id="chatcmpl-unpriced", model=model, choices=[StreamingChoices(delta=Delta(content="hi"))]
+                ),
+                ModelResponseStream(
+                    id="chatcmpl-unpriced",
+                    model=model,
+                    choices=[StreamingChoices(finish_reason="stop", delta=Delta())],
+                    usage=Usage(prompt_tokens=7, completion_tokens=4, total_tokens=11),
+                ),
+            ]
+        ),
+        model=model,
+        custom_llm_provider="openai",
+        logging_obj=logging_obj,
+        stream_options={"include_usage": True},
+    )
+    stream.defer_response_cost_to_stream_end()
+
+    pricing_by_delivered_chunk: Final = [logging_obj.pricing_on_event_loop async for _ in stream]
+
+    assert pricing_by_delivered_chunk[-1], "the stream end never priced the response"
+    assert not any(pricing_by_delivered_chunk[-1])
+    assert stream._hidden_params["response_cost"] is None

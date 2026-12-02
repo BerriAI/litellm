@@ -2713,18 +2713,31 @@ class CustomStreamWrapper:
     def defer_response_cost_to_stream_end(self) -> None:
         self._response_cost_pending = True
 
+    def _final_response_cost_needs_pricing(
+        self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
+    ) -> bool:
+        if not self._response_cost_pending:
+            return False
+        self._response_cost_pending = False
+        built_cost: Final = (get_hidden_params(complete_streaming_response) or {}).get("response_cost")
+        if built_cost is None:
+            return True
+        self._hidden_params["response_cost"] = built_cost
+        return False
+
     def _record_final_response_cost(
         self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
     ) -> None:
-        if not self._response_cost_pending:
-            return
-        self._response_cost_pending = False
-        built_cost: Final = (get_hidden_params(complete_streaming_response) or {}).get("response_cost")
-        if built_cost is not None:
-            self._hidden_params["response_cost"] = built_cost
-            return
-        with self.logging_obj.pricing_left_unrecorded():
+        if self._final_response_cost_needs_pricing(complete_streaming_response):
             self._hidden_params["response_cost"] = self.logging_obj.response_cost_calculator(
+                result=complete_streaming_response
+            )
+
+    async def _async_record_final_response_cost(
+        self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
+    ) -> None:
+        if self._final_response_cost_needs_pricing(complete_streaming_response):
+            self._hidden_params["response_cost"] = await asyncify(self.logging_obj.response_cost_calculator)(
                 result=complete_streaming_response
             )
 
@@ -3076,7 +3089,7 @@ class CustomStreamWrapper:
                 )
                 _stamp_served_service_tier(response, complete_streaming_response)
                 _stamp_usage_cost(response, complete_streaming_response)
-                self._record_final_response_cost(complete_streaming_response)
+                await self._async_record_final_response_cost(complete_streaming_response)
                 try:
                     _copy = complete_streaming_response.model_copy(deep=True)
                 except RuntimeError:
