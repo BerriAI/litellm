@@ -972,18 +972,18 @@ async def test_reader_gives_up_when_storage_does_not_answer_in_time(mock_env_var
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
     monkeypatch.setattr(azure_storage_module, "AZURE_STORAGE_LOG_READ_TIMEOUT_SECONDS", 0.05)
     never_answers: Final = asyncio.Event()
-    started: Final = asyncio.Event()
+    lake: Final = _FakeDataLake()
 
-    async def hang(file_paths: tuple[str, ...]) -> bytes | None:
-        started.set()
+    async def hang() -> None:
+        lake.download_attempts.append("hung")
         await never_answers.wait()
-        return None
 
-    logger = AzureBlobStorageLogger()
-    monkeypatch.setattr(logger, "_first_log_file", hang)
+    monkeypatch.setattr(lake, "file_client_for", lambda _file_path: MagicMock(download_file=hang))
 
-    assert await logger.get_request_response_payload("req-1", _STARTED_AT, None) is None
-    assert started.is_set()
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}):
+        found = await AzureBlobStorageLogger().get_request_response_payload("req-1", _STARTED_AT, None)
+
+    assert (found, lake.download_attempts) == (None, ["hung"])
 
 
 @pytest.mark.asyncio
@@ -1120,7 +1120,7 @@ async def test_service_principal_token_request_does_not_hold_the_event_loop(mock
 async def test_account_key_reader_returns_the_log_without_waiting_for_its_client_to_close(mock_env_vars, monkeypatch):
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
     lake: Final = _FakeDataLake()
-    today: Final = datetime.now(timezone.utc)
+    today: Final = _STARTED_AT
     lake.files[f"{today.astimezone().strftime('%Y-%m-%d')}/req-1.json"] = b'{"id": "req-1"}'
     aio_module: Final = lake.aio_module()
     make_client: Final = aio_module.DataLakeServiceClient.side_effect
