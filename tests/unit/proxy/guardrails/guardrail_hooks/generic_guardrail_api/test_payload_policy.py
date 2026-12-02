@@ -25,13 +25,13 @@ OTHER_IMAGE_URL: Final = "data:image/png;base64,OTHERPIXELS"
 RUN_TOOL: Final = {"type": "function", "function": {"name": "run"}}
 
 
-def _answer(body: dict) -> Callable[[dict], dict]:
+def _answer(body: dict[str, object]) -> Callable[[dict[str, object]], dict[str, object]]:
     return lambda _payload: body
 
 
 class _GuardrailEndpoint:
-    def __init__(self, respond: Callable[[dict], dict] = _answer({"action": "NONE"})):
-        self.payloads: Final[list[dict]] = []
+    def __init__(self, respond: Callable[[dict[str, object]], dict[str, object]] = _answer({"action": "NONE"})):
+        self.payloads: Final[list[dict[str, object]]] = []
         self.handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(self._serve))
         self._respond: Final = respond
 
@@ -57,7 +57,7 @@ def _guardrail(endpoint: _GuardrailEndpoint, **options: object) -> GenericGuardr
     )
 
 
-def _image_message() -> dict:
+def _image_message() -> dict[str, object]:
     return {
         "role": "user",
         "content": [
@@ -68,7 +68,7 @@ def _image_message() -> dict:
     }
 
 
-def _text_message() -> dict:
+def _text_message() -> dict[str, object]:
     return {"role": "user", "content": f"also {SSN}"}
 
 
@@ -80,18 +80,18 @@ def _masked_text(text: str) -> str:
     return text.replace(SSN, "[SSN]")
 
 
-def _masked_part(part: dict) -> dict:
+def _masked_part(part: dict[str, object]) -> dict[str, object]:
     return {**part, "text": _masked_text(part["text"])} if part.get("type") == "text" else part
 
 
-def _masked_row(row: dict) -> dict:
+def _masked_row(row: dict[str, object]) -> dict[str, object]:
     content: Final = row["content"]
     if isinstance(content, str):
         return {**row, "content": _masked_text(content)}
     return {**row, "content": [_masked_part(part) for part in content]}
 
 
-def _masking_guardrail(payload: dict) -> dict:
+def _masking_guardrail(payload: dict[str, object]) -> dict[str, object]:
     return {
         "action": "GUARDRAIL_INTERVENED",
         "texts": [_masked_text(text) for text in payload.get("texts", [])],
@@ -99,8 +99,8 @@ def _masking_guardrail(payload: dict) -> dict:
     }
 
 
-def _rewrite_rows(rewrite: Callable[[int, dict], dict]) -> Callable[[dict], dict]:
-    def respond(payload: dict) -> dict:
+def _rewrite_rows(rewrite: Callable[[int, dict[str, object]], dict[str, object]]) -> Callable[[dict[str, object]], dict[str, object]]:
+    def respond(payload: dict[str, object]) -> dict[str, object]:
         rows: Final = payload["structured_messages"]
         return {
             "action": "GUARDRAIL_INTERVENED",
@@ -110,7 +110,7 @@ def _rewrite_rows(rewrite: Callable[[int, dict], dict]) -> Callable[[dict], dict
     return respond
 
 
-async def _apply(guardrail: GenericGuardrailAPI, inputs: dict, input_type: str = "request") -> dict:
+async def _apply(guardrail: GenericGuardrailAPI, inputs: dict[str, object], input_type: str = "request") -> dict[str, object]:
     return await guardrail.apply_guardrail(
         inputs=inputs,
         request_data={"proxy_server_request": {"headers": {"user-agent": "curl/8"}}},
@@ -360,7 +360,7 @@ _OBJECT_PLACEHOLDER: Final = {
 _BARE_PLACEHOLDER: Final = {"type": "image_url", "image_url": GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER}
 
 
-def _with_content(content: object) -> Callable[[int, dict], dict]:
+def _with_content(content: object) -> Callable[[int, dict[str, object]], dict[str, object]]:
     return lambda i, row: {**row, "content": content} if i == 0 else row
 
 
@@ -421,7 +421,7 @@ async def test_a_placeholder_copied_to_a_row_without_images_blocks_the_request()
         )
 
 
-def _row_with_a_part_the_request_model_cannot_validate() -> dict:
+def _row_with_a_part_the_request_model_cannot_validate() -> dict[str, object]:
     return {
         "role": "user",
         "content": [
@@ -432,14 +432,14 @@ def _row_with_a_part_the_request_model_cannot_validate() -> dict:
     }
 
 
-async def _chat_messages_reaching_the_llm(guardrail: GenericGuardrailAPI, messages: list[dict]) -> list[dict]:
+async def _chat_messages_reaching_the_llm(guardrail: GenericGuardrailAPI, messages: list[dict[str, object]]) -> list[dict[str, object]]:
     data: Final = {"model": "gpt-x", "messages": messages}
     return (await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=guardrail))[
         "messages"
     ]
 
 
-def _masked_row_with_a_part_the_request_model_cannot_validate() -> dict:
+def _masked_row_with_a_part_the_request_model_cannot_validate() -> dict[str, object]:
     return {
         "role": "user",
         "content": [
@@ -772,7 +772,7 @@ async def test_an_embeddings_request_is_rejected_when_masking_unsent_texts_comes
 
 @pytest.mark.asyncio
 async def test_a_chat_request_is_rejected_when_the_only_masking_went_to_texts_that_were_not_sent():
-    def echo_rows_and_tools_and_mask_texts(payload: dict) -> dict:
+    def echo_rows_and_tools_and_mask_texts(payload: dict[str, object]) -> dict[str, object]:
         return {
             "action": "GUARDRAIL_INTERVENED",
             "texts": [_masked_text(row["content"]) for row in payload["structured_messages"]],
@@ -795,7 +795,7 @@ async def test_a_chat_request_is_rejected_when_the_only_masking_went_to_texts_th
 
 @pytest.mark.asyncio
 async def test_a_messages_request_is_rejected_when_unsent_texts_are_masked_and_rows_echoed_without_nulls():
-    def echo_rows_without_nulls_and_mask_texts(payload: dict) -> dict:
+    def echo_rows_without_nulls_and_mask_texts(payload: dict[str, object]) -> dict[str, object]:
         rows_without_nulls: Final = json.loads(
             json.dumps(payload["structured_messages"]),
             object_hook=lambda row: {key: value for key, value in row.items() if value is not None},

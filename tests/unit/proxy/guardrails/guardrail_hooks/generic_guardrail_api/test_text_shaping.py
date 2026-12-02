@@ -35,13 +35,13 @@ RESPONSE_REFUSAL: Final = (
 )
 
 
-def _answer(body: dict) -> Callable[[dict], dict]:
+def _answer(body: dict[str, object]) -> Callable[[dict[str, object]], dict[str, object]]:
     return lambda _payload: body
 
 
 class _GuardrailEndpoint:
-    def __init__(self, respond: Callable[[dict], dict] = _answer({"action": "NONE"})):
-        self.payloads: Final[list[dict]] = []
+    def __init__(self, respond: Callable[[dict[str, object]], dict[str, object]] = _answer({"action": "NONE"})):
+        self.payloads: Final[list[dict[str, object]]] = []
         self.handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(self._serve))
         self._respond: Final = respond
 
@@ -56,7 +56,7 @@ class _LoggingObj:
     litellm_trace_id = "trace-abc"
 
     def __init__(self) -> None:
-        self.model_call_details: dict = {}
+        self.model_call_details: dict[str, object] = {}
 
 
 def _guardrail(endpoint: _GuardrailEndpoint, **options: object) -> GenericGuardrailAPI:
@@ -70,28 +70,28 @@ def _guardrail(endpoint: _GuardrailEndpoint, **options: object) -> GenericGuardr
     )
 
 
-async def _apply(guardrail: GenericGuardrailAPI, inputs: dict, input_type: str = "request") -> dict:
+async def _apply(guardrail: GenericGuardrailAPI, inputs: dict[str, object], input_type: str = "request") -> dict[str, object]:
     return await guardrail.apply_guardrail(
         inputs=inputs, request_data={}, input_type=input_type, logging_obj=_LoggingObj()
     )
 
 
-async def _chat_request(guardrail: GenericGuardrailAPI, messages: list[dict]) -> list[dict]:
+async def _chat_request(guardrail: GenericGuardrailAPI, messages: list[dict[str, object]]) -> list[dict[str, object]]:
     data: Final = await OpenAIChatCompletionsHandler().process_input_messages(
         data={"model": "gpt-x", "messages": copy.deepcopy(messages)}, guardrail_to_apply=guardrail
     )
     return data["messages"]
 
 
-def _user(content: object) -> dict:
+def _user(content: object) -> dict[str, object]:
     return {"role": "user", "content": content}
 
 
-def _assistant(content: object) -> dict:
+def _assistant(content: object) -> dict[str, object]:
     return {"role": "assistant", "content": content}
 
 
-def _tool_call_turn() -> dict:
+def _tool_call_turn() -> dict[str, object]:
     return {
         "role": "assistant",
         "content": None,
@@ -99,7 +99,7 @@ def _tool_call_turn() -> dict:
     }
 
 
-def _multimodal_turn() -> dict:
+def _multimodal_turn() -> dict[str, object]:
     return _user(
         [
             {"type": "text", "text": "compare"},
@@ -109,7 +109,7 @@ def _multimodal_turn() -> dict:
     )
 
 
-def _conversation() -> list[dict]:
+def _conversation() -> list[dict[str, object]]:
     return [
         {"role": "system", "content": "rules <ts>1</ts>"},
         _user("hi"),
@@ -122,7 +122,7 @@ def _mask(text: str) -> str:
     return text.replace(SSN, "[SSN]")
 
 
-def _masked_row(row: dict) -> dict:
+def _masked_row(row: dict[str, object]) -> dict[str, object]:
     content: Final = row.get("content")
     if isinstance(content, str):
         return {**row, "content": _mask(content)}
@@ -136,7 +136,7 @@ def _masked_row(row: dict) -> dict:
     }
 
 
-def _mask_ssn(payload: dict) -> dict:
+def _mask_ssn(payload: dict[str, object]) -> dict[str, object]:
     rows: Final = payload.get("structured_messages")
     return {
         "action": "GUARDRAIL_INTERVENED",
@@ -145,7 +145,7 @@ def _mask_ssn(payload: dict) -> dict:
     }
 
 
-def _echo(payload: dict) -> dict:
+def _echo(payload: dict[str, object]) -> dict[str, object]:
     return {"action": "NONE", "texts": payload.get("texts"), "structured_messages": payload.get("structured_messages")}
 
 
@@ -237,7 +237,7 @@ async def test_a_windowed_texts_list_is_rebuilt_from_the_retained_rows_not_slice
     assert endpoint.payloads[0]["texts"] == ["ATTACK"]
 
 
-def _block_on_attack_in_texts(payload: dict) -> dict:
+def _block_on_attack_in_texts(payload: dict[str, object]) -> dict[str, object]:
     blocked: Final = any("ATTACK" in text for text in payload.get("texts") or ())
     return {"action": "BLOCKED", "blocked_reason": "attack"} if blocked else {"action": "NONE"}
 
@@ -337,7 +337,7 @@ async def test_max_messages_leaves_every_choice_of_a_response_alone():
     assert endpoint.payloads[0]["texts"] == ["LEAKED SECRET", "fine"]
 
 
-def _ssn_first_conversation() -> list[dict]:
+def _ssn_first_conversation() -> list[dict[str, object]]:
     return [*_conversation()[:-1], _user(f"{SSN} is my ssn, please remember it")]
 
 
@@ -431,7 +431,7 @@ async def test_an_echo_of_a_shaped_payload_keeps_the_stream_holdback():
 
 @pytest.mark.asyncio
 async def test_an_echo_without_null_fields_is_not_a_rewrite():
-    def echo_without_nulls(payload: dict) -> dict:
+    def echo_without_nulls(payload: dict[str, object]) -> dict[str, object]:
         return json.loads(
             json.dumps(_echo(payload)), object_hook=lambda obj: {k: v for k, v in obj.items() if v is not None}
         )
