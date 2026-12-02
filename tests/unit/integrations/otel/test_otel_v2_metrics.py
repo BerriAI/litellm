@@ -421,28 +421,6 @@ def test_success_attributes_are_capped_at_the_ceiling():
         for dp in metrics[name]:
             leaked = set(dp.attributes) - set(BOUNDED_KEYS) - {TOKEN_TYPE}
             assert not leaked, f"{name} leaked {leaked}"
-def test_redact_user_api_key_info_keeps_key_identity_off_every_metric(monkeypatch):
-    monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
-    kwargs, response_obj, start, end = _build_call()
-    kwargs["standard_logging_object"]["metadata"].update(
-        {
-            "user_api_key_alias": "key-alias",
-            "user_api_key_team_alias": "team-alias",
-            "user_api_key_org_id": "org-1",
-            "user_api_key_user_id": "user-1",
-        }
-    )
-    reader = InMemoryMetricReader()
-    asyncio.run(_logger(reader, enable_metrics=True).async_log_success_event(kwargs, response_obj, start, end))
-    metrics = _metrics_by_name(reader)
-
-    labels = {name: frozenset().union(*(dp.attributes for dp in metrics[name])) for name in ALL_METRICS}
-    assert {name: {key for key in keys if key.startswith("metadata.")} for name, keys in labels.items()} == {
-        name: set() for name in ALL_METRICS
-    }
-    assert all(MODEL_KEY in keys for keys in labels.values()), labels
-
-
 def test_provider_is_labelled_with_semconv_provider_name():
     """Every recorded point carries gen_ai.provider.name holding the semconv
     provider value (bedrock -> aws.bedrock), the key the GenAI convention and the

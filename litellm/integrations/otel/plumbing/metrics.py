@@ -140,9 +140,6 @@ METRIC_ATTRIBUTE_CEILING: Final[frozenset[str]] = frozenset(
         "hidden_params",
     )
 )
-_REDACTED_METRIC_ATTRIBUTE_CEILING: Final[frozenset[str]] = frozenset(
-    name for name in METRIC_ATTRIBUTE_CEILING if not name.startswith("metadata.user_api_key_")
-)
 
 # The only ``hidden_params`` field that becomes part of the ``hidden_params`` label.
 # The object as a whole is per-request by construction -- ``response_cost``,
@@ -337,17 +334,13 @@ class GenAIMetricRecorder:
         return common_attrs
 
     def _bounded_attributes(self, kwargs: _MetricKwargs) -> MetricAttributes:
-        """The datapoint attributes, capped at :data:`METRIC_ATTRIBUTE_CEILING`, minus the key identity labels
-        while ``litellm.redact_user_api_key_info`` is on.
+        """The datapoint attributes, capped at :data:`METRIC_ATTRIBUTE_CEILING`.
 
         The cap runs BEFORE the operator's include/exclude filter so the filter can
         only narrow it. An operator who names an excluded attribute in an include
         list gets nothing for it rather than reintroducing an unbounded label.
         """
-        ceiling: Final = (
-            _REDACTED_METRIC_ATTRIBUTE_CEILING if litellm.redact_user_api_key_info is True else METRIC_ATTRIBUTE_CEILING
-        )
-        return {k: v for k, v in self._common_attributes(kwargs).items() if k in ceiling}
+        return {k: v for k, v in self._common_attributes(kwargs).items() if k in METRIC_ATTRIBUTE_CEILING}
 
     def _ensure_filter(self) -> None:
         if self._filter_resolved:
