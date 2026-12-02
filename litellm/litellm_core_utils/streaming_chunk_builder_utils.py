@@ -1562,17 +1562,23 @@ def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_o
         and finite_cost(getattr(usage, "cost", None)) is not None
     ):
         return
+    unreliable_usage_cost: Final = provider in PROVIDERS_WITH_UNRELIABLE_USAGE_COST
+    bill: Final = _streaming_bill(
+        response, logging_obj, upstream_cost=None if unreliable_usage_cost else getattr(usage, "cost", None)
+    )
+    if bill is not None:
+        stamp_litellm_bill_on_usage(response, usage, bill)
+    elif unreliable_usage_cost and getattr(usage, "cost", None) is not None:
+        delattr(usage, "cost")
+
+
+def _streaming_bill(response: ModelResponse, logging_obj: "Logging", upstream_cost: object) -> float | None:
     computed_cost: Final = logging_obj.response_cost_calculator(result=response)
     if isinstance(computed_cost, bool) or not isinstance(computed_cost, (int, float)) or computed_cost < 0:
-        if provider in PROVIDERS_WITH_UNRELIABLE_USAGE_COST and getattr(usage, "cost", None) is not None:
-            delattr(usage, "cost")
-        return
-    if (
-        computed_cost > 0
-        or isinstance(getattr(usage, "cost", None), (int, float))
-        or logging_obj.is_usage_explicitly_free(response)
-    ):
-        stamp_litellm_bill_on_usage(response, usage, float(computed_cost))
+        return None
+    if computed_cost > 0 or isinstance(upstream_cost, (int, float)) or logging_obj.is_usage_explicitly_free(response):
+        return float(computed_cost)
+    return None
 
 
 def _field_of(value: object, name: str) -> object:

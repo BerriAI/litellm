@@ -253,6 +253,74 @@ def test_thegrid_stream_for_a_model_litellm_cannot_price_does_not_report_the_gri
     assert "cost" not in response.usage.model_dump()
 
 
+_UNPRICED_MODEL_ID: Final = "model-missing-from-the-cost-map"
+
+
+def _grid_stream_body(model_id: str) -> str:
+    events: Final = (
+        {
+            "id": "chatcmpl_thegrid",
+            "object": "chat.completion.chunk",
+            "created": 1_792_000_000,
+            "model": model_id,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+        },
+        {
+            "id": "chatcmpl_thegrid",
+            "object": "chat.completion.chunk",
+            "created": 1_792_000_000,
+            "model": model_id,
+            "choices": [],
+            "usage": {"prompt_tokens": 13, "completion_tokens": 5, "total_tokens": 18, "cost": _REPORTED_COST},
+        },
+    )
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+
+
+def _unpriced_deployment_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "grid",
+                "litellm_params": {"model": f"thegrid/{_UNPRICED_MODEL_ID}", "api_key": "grid-test-key"},
+            }
+        ]
+    )
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_thegrid_chat_stream_on_an_unpriced_deployment_does_not_report_a_zero_cost():
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_URL).respond(
+            200, text=_grid_stream_body(_UNPRICED_MODEL_ID), headers={"content-type": "text/event-stream"}
+        )
+        chunks: Final = tuple(
+            _unpriced_deployment_router().completion(
+                model="grid",
+                messages=[{"role": "user", "content": "ping"}],
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+        )
+
+    usage: Final = next(chunk.usage for chunk in reversed(chunks) if getattr(chunk, "usage", None))
+    assert usage.prompt_tokens == 13
+    assert "cost" not in usage.model_dump()
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_thegrid_responses_stream_on_an_unpriced_deployment_does_not_report_a_zero_cost():
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_URL).respond(
+            200, text=_grid_stream_body(_UNPRICED_MODEL_ID), headers={"content-type": "text/event-stream"}
+        )
+        events: Final = tuple(_unpriced_deployment_router().responses(model="grid", input="ping", stream=True))
+
+    completed: Final = next(event for event in reversed(events) if event.type == "response.completed")
+    assert completed.response.usage.input_tokens == 13
+    assert completed.response.usage.cost is None
+
+
 def test_thegrid_wildcard_lists_every_catalog_model():
     assert _CATALOG_MODELS
     assert sorted(get_known_models_from_wildcard("thegrid/*")) == sorted(_CATALOG_MODELS)
