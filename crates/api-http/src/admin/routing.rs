@@ -274,6 +274,14 @@ pub struct RoutingPolicyReply {
 pub struct CachePolicyBody {
     pub enabled: bool,
     pub ttl_s: u32,
+    /// Where the gateway puts provider prompt-cache breakpoints on requests of this group: each
+    /// point is `{"location": "message", "role" or "index", "control"}`; absent means none.
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub cache_control_injection_points: Vec<Value>,
+    /// Place the default breakpoints (system prompt, last message) when no points are set.
+    #[serde(default)]
+    pub auto_cache_control: bool,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]

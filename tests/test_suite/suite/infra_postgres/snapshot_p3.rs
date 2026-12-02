@@ -179,6 +179,7 @@ async fn group_and_deployment_policies_roundtrip() {
             cache: CachePolicy {
                 enabled: true,
                 ttl_s: std::num::NonZeroU32::new(120).unwrap(),
+                ..CachePolicy::default()
             },
             wildcard: Some(wildcard_policy()),
         };
