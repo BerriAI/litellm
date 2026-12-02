@@ -45,6 +45,7 @@ from litellm.llms.base_llm.base_model_iterator import UPSTREAM_ABORT_MESSAGE
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError
 from litellm.llms.databricks.chat.transformation import DatabricksChatResponseIterator
 from litellm.llms.databricks.streaming_utils import ModelResponseIterator as OpenAILikeModelResponseIterator
+from litellm.llms.groq.chat.transformation import GroqChatCompletionStreamingHandler
 from litellm.llms.hosted_vllm.chat.transformation import HostedVLLMChatConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 from litellm.llms.openrouter.chat.transformation import OpenRouterChatCompletionStreamingHandler
@@ -1864,6 +1865,7 @@ _ERROR_FRAME_ROUTES: Final = MappingProxyType(
         "databricks": _RAW_SSE_ITERATORS["databricks"],
         "vertex_model_garden": _RAW_SSE_ITERATORS["openai_like"],
         "openai_like": ("maritalk", OpenAILikeModelResponseIterator),
+        "groq": ("groq", GroqChatCompletionStreamingHandler),
     }
 )
 
