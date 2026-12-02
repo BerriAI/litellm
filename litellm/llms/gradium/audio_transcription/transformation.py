@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Discriminator, Tag, TypeAdapter, Val
 import litellm
 from litellm.litellm_core_utils.audio_utils.utils import process_audio_file
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
     BaseAudioTranscriptionConfig,
@@ -104,6 +105,7 @@ _MESSAGE: Final[TypeAdapter[_Message]] = TypeAdapter(
 _JSON_CONFIG: Final = TypeAdapter(dict[str, object])
 _TEMPERATURE: Final = TypeAdapter(float)
 _NO_STOPS: Final[Mapping[int, float]] = MappingProxyType({})
+_JSON_CONFIG_FORM_FIELD_PREFIX: Final = "json_config["
 
 
 class _Segment(BaseModel):
@@ -149,6 +151,20 @@ def _sniffed_format(audio: bytes) -> str | None:
 
 def _extension(filename: str) -> str:
     return filename.rpartition(".")[2].lower() if "." in filename else ""
+
+
+def _form_field_value(value: object) -> object:
+    return safe_json_loads_value(value, default=value) if isinstance(value, str) else value
+
+
+def _json_config_from_form_fields(params: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            key.removeprefix(_JSON_CONFIG_FORM_FIELD_PREFIX).removesuffix("]"): _form_field_value(value)
+            for key, value in params.items()
+            if key.startswith(_JSON_CONFIG_FORM_FIELD_PREFIX)
+        }
+    )
 
 
 class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
@@ -199,7 +215,7 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
     def _caller_json_config(model: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
         raw: Final = caller_json_config(optional_params)
         if raw is None:
-            return {}
+            return _json_config_from_form_fields(optional_params)
         try:
             return (
                 _JSON_CONFIG.validate_json(raw) if isinstance(raw, str | bytes) else _JSON_CONFIG.validate_python(raw)
