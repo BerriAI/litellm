@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::http::{StatusCode, header};
 use litellm_api_http::passthrough::attach;
 use litellm_ports::passthrough::{EndpointAuth, PassthroughRepo};
+use serde_json::json;
 
 use super::inference::{Site, request, with_headers};
 use super::send;
@@ -454,6 +455,279 @@ async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_n
             "the forged fallback flag is not logged"
         );
         site.close().await;
+    })
+    .await;
+}
+
+/// A built-in provider route (design §8.18.9, UD-28): the prefix it is served under, the provider
+/// the deployments that serve it carry, the request it is called with and the path the upstream
+/// must receive (the request path below the prefix).
+struct Builtin {
+    provider: &'static str,
+    method: &'static str,
+    path: &'static str,
+    upstream: &'static str,
+}
+
+/// The routes whose request names a model: the body's `model` (anthropic, openai, cohere and the
+/// three `systemone` decision routes) or the `/models/{model}:` path segment (gemini, vertex).
+const NAMED: [Builtin; 10] = [
+    Builtin {
+        provider: "anthropic",
+        method: "POST",
+        path: "/anthropic/v1/messages",
+        upstream: "/v1/messages",
+    },
+    Builtin {
+        provider: "openai",
+        method: "POST",
+        path: "/openai/v1/chat/completions",
+        upstream: "/v1/chat/completions",
+    },
+    Builtin {
+        provider: "cohere",
+        method: "POST",
+        path: "/cohere/v2/chat",
+        upstream: "/v2/chat",
+    },
+    Builtin {
+        provider: "bespoke",
+        method: "POST",
+        path: "/bespoke/v1/systemone",
+        upstream: "/v1/systemone",
+    },
+    Builtin {
+        provider: "eu_jev",
+        method: "POST",
+        path: "/eu_jev/v1/systemone",
+        upstream: "/v1/systemone",
+    },
+    Builtin {
+        provider: "laya",
+        method: "POST",
+        path: "/laya/v1/systemone",
+        upstream: "/v1/systemone",
+    },
+    Builtin {
+        provider: "gemini",
+        method: "POST",
+        path: "/gemini/v1beta/models/GROUP:generateContent",
+        upstream: "/v1beta/models/GROUP:generateContent",
+    },
+    Builtin {
+        provider: "vertex_ai",
+        method: "POST",
+        path: "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/GROUP:generateContent",
+        upstream: "/v1/projects/p/locations/l/publishers/google/models/GROUP:generateContent",
+    },
+    Builtin {
+        provider: "vertex_ai",
+        method: "POST",
+        path: "/vertex-ai/v1/projects/p/locations/l/publishers/google/models/GROUP:generateContent",
+        upstream: "/v1/projects/p/locations/l/publishers/google/models/GROUP:generateContent",
+    },
+    Builtin {
+        provider: "vertex_ai",
+        method: "GET",
+        path: "/vertex_ai/discovery/v1/projects/p/locations/l/publishers/google/models/GROUP",
+        upstream: "/discovery/v1/projects/p/locations/l/publishers/google/models/GROUP",
+    },
+];
+
+/// The routes whose request carries no model the gateway can read; each is refused with a 400
+/// before anything is sent (UD-28 clause 1).
+const UNNAMED: [(&str, &str); 14] = [
+    ("POST", "/assemblyai/v2/transcript"),
+    ("GET", "/assemblyai/v2/transcript/abc"),
+    ("POST", "/eu.assemblyai/v2/transcript"),
+    ("POST", "/azure_speech/cognitiveservices/v1"),
+    ("POST", "/comprehendmedical/DetectEntitiesV2"),
+    ("POST", "/cursor/chat/completions"),
+    ("GET", "/cursor/models"),
+    ("GET", "/cursor/v1/models"),
+    ("POST", "/fal_ai/fal-ai/flux/dev"),
+    ("GET", "/tinyfish/v1/runs"),
+    ("POST", "/tinyfish/v1/run"),
+    ("POST", "/transcribe/StartTranscriptionJob"),
+    ("PUT", "/cursor/v1/files/abc"),
+    ("DELETE", "/fal_ai/requests/abc"),
+];
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn builtin_provider_routes_serve_the_group_the_request_names_after_authentication() {
+    bounded(async {
+        let mut s = open("http_pt_builtin_named", 100).await;
+        for provider in [
+            "anthropic",
+            "openai",
+            "cohere",
+            "bespoke",
+            "eu_jev",
+            "laya",
+            "gemini",
+            "vertex_ai",
+        ] {
+            let group = s
+                .site
+                .rig
+                .group(
+                    &format!("ptb-{provider}"),
+                    litellm_domain::admission::models::ModelGroupKind::Exact,
+                    litellm_test_suite::tenant::GroupPolicy::default(),
+                )
+                .await;
+            let cred = credential(&s.site.rig, None).await;
+            let dep = s
+                .site
+                .rig
+                .deployment(
+                    group,
+                    provider,
+                    url::Url::parse(&s.capture.url()).unwrap(),
+                    "upstream-model",
+                )
+                .await;
+            equip(&s.site.rig, dep, Some(cred), 1).await;
+        }
+        s.site.rig.publish().await;
+        let key = s.site.key().to_owned();
+        let json = [("content-type", "application/json")];
+
+        let mut expected = 0;
+        for route in &NAMED {
+            let group = format!("ptb-{}", route.provider);
+            let path = route.path.replace("GROUP", &group);
+            let body = json!({"model": group, "messages": [{"role": "user", "content": "hi"}]})
+                .to_string();
+            let call = |key: Option<&str>| {
+                let body = if route.method == "GET" {
+                    Body::empty()
+                } else {
+                    Body::from(body.clone())
+                };
+                with_headers(request(route.method, &path, key, body), &json)
+            };
+            for presented in [None, Some("sk-not-a-key")] {
+                let (status, _, _) = send(&s.app, call(presented)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {presented:?}");
+            }
+            assert_eq!(
+                s.capture.seen().len(),
+                expected,
+                "{path}: refused before the upstream"
+            );
+
+            let (status, _, answer) = send(&s.app, call(Some(&key))).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+            expected += 1;
+            let seen = s.capture.seen();
+            assert_eq!(seen.len(), expected, "{path}");
+            let last = &seen[expected - 1];
+            assert_eq!(
+                last.target,
+                route.upstream.replace("GROUP", &group),
+                "{path}"
+            );
+            assert!(
+                !last.headers.iter().any(|(_, value)| value.contains(&key)),
+                "{path}: the caller's key reached the provider"
+            );
+        }
+
+        for (method, path) in [
+            ("PUT", "/tinyfish/v1/run"),
+            ("DELETE", "/tinyfish/v1/run"),
+            ("GET", "/bespoke/v1/systemone"),
+        ] {
+            let (status, _, _) =
+                send(&s.app, request(method, path, Some(&key), Body::empty())).await;
+            assert!(
+                [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED].contains(&status),
+                "{method} {path}: a method the provider route does not serve answered {status}"
+            );
+        }
+        assert_eq!(s.capture.seen().len(), expected);
+        s.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn builtin_provider_routes_without_a_readable_model_are_refused_before_any_upstream_call() {
+    bounded(async {
+        let mut s = open("http_pt_builtin_unnamed", 100).await;
+        for provider in [
+            "assemblyai",
+            "azure_speech",
+            "comprehendmedical",
+            "cursor",
+            "fal_ai",
+            "tinyfish",
+            "transcribe",
+        ] {
+            let group = s
+                .site
+                .rig
+                .group(
+                    &format!("ptb-{provider}"),
+                    litellm_domain::admission::models::ModelGroupKind::Exact,
+                    litellm_test_suite::tenant::GroupPolicy::default(),
+                )
+                .await;
+            let cred = credential(&s.site.rig, None).await;
+            let dep = s
+                .site
+                .rig
+                .deployment(
+                    group,
+                    provider,
+                    url::Url::parse(&s.capture.url()).unwrap(),
+                    "upstream-model",
+                )
+                .await;
+            equip(&s.site.rig, dep, Some(cred), 1).await;
+        }
+        s.site.rig.publish().await;
+        let key = s.site.key().to_owned();
+        let json = [("content-type", "application/json")];
+        let body = r#"{"model":"ptb-cursor","messages":[]}"#;
+        for (method, path) in UNNAMED {
+            let call = |key: Option<&str>| {
+                with_headers(request(method, path, key, Body::from(body)), &json)
+            };
+            let (status, _, _) = send(&s.app, call(None)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            let (status, _, answer) = send(&s.app, call(Some(&key))).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {path}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+        }
+        for path in ["/transcribe", "/comprehendmedical"] {
+            let (status, _, _) = send(
+                &s.app,
+                with_headers(request("POST", path, Some(&key), Body::from(body)), &json),
+            )
+            .await;
+            assert!(
+                [StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND].contains(&status),
+                "{path}: the bare prefix answered {status}"
+            );
+        }
+        assert!(
+            s.capture.seen().is_empty(),
+            "a route that names no model reached the upstream"
+        );
+        s.site.close().await;
     })
     .await;
 }
