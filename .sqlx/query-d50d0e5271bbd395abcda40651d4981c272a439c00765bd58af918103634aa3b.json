@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.issuer, c.client_id, c.credential_id, c.redirect_uris, c.token_endpoint_auth_method\n                 FROM mcp_servers s\n                 JOIN mcp_oauth_clients c ON c.id = s.oauth_client_id\n                WHERE s.id = $1 AND s.deleted_at IS NULL\n                  AND (c.expires_at IS NULL OR c.expires_at > now())",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "issuer",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "client_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "credential_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "redirect_uris",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 4,
+        "name": "token_endpoint_auth_method",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "d50d0e5271bbd395abcda40651d4981c272a439c00765bd58af918103634aa3b"
+}

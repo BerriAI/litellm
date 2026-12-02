@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT token_endpoint_auth_method AS \"method!\" FROM mcp_oauth_clients",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "method!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "be1ca91a1310211e11a545cf631eed26e1926b337aea14e24c9a075bd022eb1b"
+}

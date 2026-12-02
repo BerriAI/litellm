@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_rollups (day, org_id, team_id, key_id, user_id, served_group_id, deployment_id,\n                                        route_family, http_status, requests, errors)\n           SELECT current_date, $1, $2, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),\n                  'chat', 500, 1, 1\n             FROM generate_series(1, 27)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e340350b4a1065992e9dc81a32570866e4578d46e4be0b2b2bacfcdcc461776f"
+}

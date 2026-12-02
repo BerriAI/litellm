@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(sum(cost), 0) AS \"billed!\", coalesce(sum(metered_only_cost), 0) AS \"metered!\"\n               FROM spend_rollups WHERE scope_type = 'org_team'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "billed!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 1,
+        "name": "metered!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "3d6571c72905876d2986f04c726977986a6e83cba34f56f51ee21bf41f8fcc78"
+}

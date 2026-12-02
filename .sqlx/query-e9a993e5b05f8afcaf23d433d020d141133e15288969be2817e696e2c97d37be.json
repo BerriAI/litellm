@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT interval_hours, last_error,\n                      (extract(epoch from last_run_at) * 1000000)::bigint AS \"last_run_us\",\n                      (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\"\n                 FROM beta_header_schedule WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "interval_hours",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_error",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "last_run_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "e9a993e5b05f8afcaf23d433d020d141133e15288969be2817e696e2c97d37be"
+}

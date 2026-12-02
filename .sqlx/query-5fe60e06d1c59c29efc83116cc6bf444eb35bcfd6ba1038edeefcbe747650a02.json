@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET key_hash = k.hash, key_prefix = k.prefix\n           FROM unnest($1::uuid[], $2::bytea[], $3::text[]) AS k(id, hash, prefix)\n          WHERE api_keys.id = k.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "ByteaArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5fe60e06d1c59c29efc83116cc6bf444eb35bcfd6ba1038edeefcbe747650a02"
+}

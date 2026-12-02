@@ -1,0 +1,96 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, team_id, owner_principal, session_id, workflow_type, status,\n                      input, output, metadata,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\"\n                 FROM workflow_runs\n                WHERE ($1::bool OR org_id = ANY($2::uuid[]) OR team_id = ANY($3::uuid[])\n                       OR (owner_principal = $4 AND team_id = ANY($5::uuid[]))\n                       OR owner_principal = $6)\n                  AND ($7::text IS NULL OR workflow_type = $7)\n                  AND (cardinality($8::text[]) = 0 OR status = ANY($8::text[]))\n                ORDER BY created_at DESC, id DESC\n                LIMIT $9",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_principal",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "session_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "workflow_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "input",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 8,
+        "name": "output",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 9,
+        "name": "metadata",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 10,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 11,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "Text",
+        "UuidArray",
+        "Text",
+        "Text",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "63c946431347cb7f5c0d7d7c650484a659d6230a4651a6eac6ec5dae69177096"
+}

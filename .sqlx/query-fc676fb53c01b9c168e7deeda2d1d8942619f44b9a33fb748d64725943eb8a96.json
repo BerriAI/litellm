@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE model_groups SET deleted_at = now() WHERE name = 'smart'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "fc676fb53c01b9c168e7deeda2d1d8942619f44b9a33fb748d64725943eb8a96"
+}

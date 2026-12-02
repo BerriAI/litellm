@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT deleted_at IS NOT NULL FROM model_groups WHERE id = $1)\n              AND (SELECT deleted_at IS NOT NULL FROM deployments WHERE id = $2)\n              AND (SELECT deleted_at IS NOT NULL FROM deployments WHERE id = $3)\n              AND (SELECT deleted_at IS NOT NULL FROM search_tools WHERE id = $4)\n              AND (SELECT deleted_at IS NOT NULL FROM agents WHERE id = $5) AS \"all_deleted!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "all_deleted!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "54d61353ddb095ee9ae4f44001851b4305d157c4b4952bb84edc58ac1222799f"
+}

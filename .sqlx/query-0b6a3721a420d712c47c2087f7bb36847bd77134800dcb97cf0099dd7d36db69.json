@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM credentials) + (SELECT count(*) FROM mcp_oauth_clients)\n                + (SELECT count(*) FROM mcp_servers WHERE id = $1) AS \"n!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0b6a3721a420d712c47c2087f7bb36847bd77134800dcb97cf0099dd7d36db69"
+}

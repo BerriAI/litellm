@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE provider_budgets SET budget_limit = $2, time_period = $3,\n                    version = version + 1, updated_at = now()\n              WHERE id = $1\n          RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Numeric",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5e4ae17aef0ddc75160bd20ff1605f4bc7d5b380be116d6d00cc7941590abcc6"
+}

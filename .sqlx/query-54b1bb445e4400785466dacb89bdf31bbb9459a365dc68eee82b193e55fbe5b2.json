@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO subscription_accounts\n                 (id, owner_org, name, provider, account_id, label, monthly_fee, currency,\n                  billing_period_start)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::date)\n               RETURNING version AS \"version!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Numeric",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "54b1bb445e4400785466dacb89bdf31bbb9459a365dc68eee82b193e55fbe5b2"
+}

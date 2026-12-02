@@ -1,0 +1,82 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT role, attached_role, state, settlement_basis, charge_policy, origin, slot,\n                    org_id, team_id, key_id, settled_amount\n               FROM billing_operations\n              WHERE resource_kind = 'guardrail' AND resource_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "attached_role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "settlement_basis",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "charge_policy",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "origin",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "slot",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 7,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 9,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "settled_amount",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "540ccaad4119f8ec5d0562a4ad5c716db6e3423f56817ed2befd2e4d5f214ee5"
+}

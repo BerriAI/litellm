@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM oauth_clients c\n              WHERE COALESCE(c.last_used_at, c.created_at)\n                    < to_timestamp($1::bigint::double precision / 1000000.0)\n                AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.client_id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "05bf8975d5ba6f584f55e41ee9a388125ef4939fbf0db0e5d8cf64001210099f"
+}

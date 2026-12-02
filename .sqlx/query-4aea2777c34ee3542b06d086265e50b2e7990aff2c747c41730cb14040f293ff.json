@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, kind, config, default_target,\n                      tags AS \"tags!\", version\n               FROM router_profiles\n               WHERE deleted_at IS NULL\n                 AND ($1::boolean OR owner_org = ANY($2::uuid[]))\n                 AND ($3::uuid IS NULL OR id > $3)\n               ORDER BY id\n               LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "config",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 5,
+        "name": "default_target",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "tags!",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 7,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "4aea2777c34ee3542b06d086265e50b2e7990aff2c747c41730cb14040f293ff"
+}

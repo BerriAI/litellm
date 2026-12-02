@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agent_identities SET active = false, revision = revision + 1,\n                    last_authenticated_at = NULL\n              WHERE agent_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0e64d88a9d1b8258289003b6368da7013dd79ec562d68a5405a52b21e368e573"
+}

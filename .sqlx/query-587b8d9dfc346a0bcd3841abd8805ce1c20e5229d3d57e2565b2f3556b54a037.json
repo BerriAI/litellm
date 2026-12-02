@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM credentials WHERE id = $1 AND credential_kind = 'oauth_client_credentials'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "587b8d9dfc346a0bcd3841abd8805ce1c20e5229d3d57e2565b2f3556b54a037"
+}

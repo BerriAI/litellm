@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                       SELECT 1 FROM model_groups g, mcp_servers s\n                        WHERE s.id = $1 AND s.deleted_at IS NULL AND g.id = $2\n                          AND g.deleted_at IS NULL\n                          AND (g.owner_org = s.owner_org\n                               OR (g.owner_org IS NULL\n                                   AND (s.owner_org IS NULL\n                                        OR EXISTS (SELECT 1 FROM grants gr\n                                                    WHERE gr.model_group_id = g.id\n                                                      AND gr.org_id = s.owner_org))))\n                   ) AS \"usable!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "usable!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7b2abf8c3ceb7b3551e257228639b2807a6cf0f5808413bc7cc69518676f8dfc"
+}

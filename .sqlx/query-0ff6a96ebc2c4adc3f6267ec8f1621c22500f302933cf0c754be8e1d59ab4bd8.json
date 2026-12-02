@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM verified_subjects\n                               WHERE issuer = $1 AND tenant_id = $2 AND oid = $3\n                                 AND user_id IS NOT NULL) AS \"known!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "known!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0ff6a96ebc2c4adc3f6267ec8f1621c22500f302933cf0c754be8e1d59ab4bd8"
+}

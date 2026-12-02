@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tool_call_rollups (day, calls) VALUES (DATE '2099-01-01', 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "455f9d29c57038463aa57e69596858ec0ebe589c96545224b74d9de1ada1198a"
+}

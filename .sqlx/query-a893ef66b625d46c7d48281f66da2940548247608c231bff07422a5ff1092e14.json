@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mg.name, mg.kind\n               FROM model_groups mg\n               WHERE mg.deleted_at IS NULL\n                 AND (mg.owner_org IS NOT DISTINCT FROM $1\n                      OR ($1::uuid IS NOT NULL AND mg.owner_org IS NULL\n                          AND EXISTS (SELECT 1 FROM grants g\n                                      WHERE g.model_group_id = mg.id AND g.org_id = $1)))\n               ORDER BY (mg.owner_org IS NULL), mg.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "a893ef66b625d46c7d48281f66da2940548247608c231bff07422a5ff1092e14"
+}

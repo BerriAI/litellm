@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE kek_state SET active_kek_id = 'kek-lost' WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "ae9f2070351df4b22e2d3448bbc66594e4b79b3e391e5bdcc8c8a1ae18e5d32d"
+}

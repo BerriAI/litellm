@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)\n         VALUES ($1, $2, $3, '{}'::jsonb, '0.3', 'a2a')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fd34eb188fbb6d1157ada35f9dcbff6059b611c456c0608b7dfb100d3f243ece"
+}
