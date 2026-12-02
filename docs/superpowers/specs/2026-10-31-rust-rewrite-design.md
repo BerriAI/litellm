@@ -5490,6 +5490,11 @@ pipeline 执行器：
 - 代码执行：`litellm_code_execution` 工具调用交给 **sandbox-runner**（8.23.6）的 `code_exec` 会话，skill 文件作为只读挂载提供，循环上限与超时对等（10 轮、120s，可配）。
   - 每次执行按 `UsageDetail::Service`（单位 `SandboxSeconds`，资源维度 `(sandbox_profile, id)`）计费：按执行秒数计价，价格来自 `sandbox_profiles.price_per_second`，未配置价格时为 0；
   - 循环中的模型调用是独立 operation。
+  - **[实现期回写，P9 Task 26]** 循环在网关的 `CodeExecLoop`（Messages、Chat、Responses 三种线格式），代码只在 runner 的 `code_exec` 会话运行，网关无子进程。skill 文件挂在 `skills/<skill id>/` 下，只读；网络默认关（`[code_exec] allow_network`）；超过上限的产物按名字拒绝并列在 `litellm_files_refused`，不截断。
+  - 计费：每次执行是请求的 part n、slot 1 的独立操作（`UsageOrigin::Harness`，`SandboxSeconds`，价格取 `[code_exec] profile` 指定 profile，未定价则准入时拒绝，锚点 Root）；模型再调用是 part n+1。硬预算拒绝下一次执行或下一轮模型调用时以 402 结束，已执行的轮次保持已结算；runner 失败按未运行（`NotRun`）结算。
+  - skills 在 post_call 从请求的 skill 工具名重新读取并再次校验归属，两个钩子之间不留状态；跨 team 或不存在的 skill 都是警告并跳过；非 `litellm_skill_` 前缀的 skill 留在 `container`。流式且带 skills 或 `code_interpreter` 的请求以 400 拒绝。
+  - 拦截插件只回答与自己定义完全相同的函数工具，客户端自带的同名函数不执行。沙箱缓存 `sbx:{identity:<sha256>}`（Redis TIME，15 分钟，每身份 10 个，LRU 淘汰）；Redis 失败降级为新沙箱。
+  - 装配：`[code_exec]`（`skills`、`code_interpreter`、`backend`、`profile`、`max_rounds`、`round_timeout`、`allow_network`、`max_files`、`max_file_bytes`）使用 `[sandbox_client]` 的 runner 连接，开启而缺连接或 profile 在启动校验时退出 2。内置插件在 `svc.plugins` 中的顺序固定为 compression、skills、interception，均 fail closed。
 - 公开发现：组织级开关 `public_skills_index`，默认关闭。
   - **[设计方决定]** 只公开 `visibility=public` 的 skill，且只公开全局 skill，或开启该开关的组织的 skill。路径改为 `/.well-known/skills/index.json?org=<slug>`，无参数时只列全局 skill。
   - archive 只能经该索引下载，响应设 `Cache-Control: max-age=3600`。
@@ -5855,6 +5860,14 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - (2) 是智能路由的一个阶段（§8.24.3 的 complexity router）。compaction 子请求在网关内部直接调用 `CallPipeline`，是独立 operation，`origin = compaction`。
   - **[设计方决定]** 不走 ASGI 回环，直接在进程内调用；判定条件与摘要格式逐字对等。
 - (3) 归入 §8.18 的 Responses 端点族，协议类型 `ResponsesCompact`，普通计费。
+
+- **[实现期回写，P9 Task 35，compression_interception]**
+  - 插件只看得到 `CallContextView`，没有 request id 与完整 principal。网关在每次 `pre_call`、`post_call` 钩子外设置任务局部的 `CallScope`（principal、request id、取消、`controls_used` 暂存），插件经它以本次调用的身份行事；上下文里的 principal 与 scope 不一致则拒绝。
+  - 原文 Redis 键为 `cmp:{team:<team>}:<call>`（team 在键内，别队的 call id 读不到任何东西），正文用 team DEK 加密，AAD 为 `lgw:cmp:<team>:<key id>:<call>`。call id 放在检索工具 description 末尾 `(retrieval id: <ulid>)`，post_call 从请求里读回；工具只接受 `key`，call id 不由模型给出。
+  - TTL = `cache_ttl(15 分钟, {组织请求日志保留期, team body 保留期})`；结果为 0 则不存原文也不压缩。seal、存储、tokenizer、保留期任一失败，请求原样通过。流式请求不压缩（重跑需要完整响应）；已带检索工具的请求不再压缩（嵌套循环）。
+  - 领域层没有 tokenizer：调用方给出每条消息的 token 数，被截断的消息按保留字符比例计数（有意偏差）。被丢弃的 tool 交换整体移除、不留存根，与参考一致。
+  - embedding 打分是按调用者计费的子调用（`UsageOrigin::Compaction`，经 `Embedder`，与 skills 搜索同一路径），不走 `embed_unbooked`：插件在准入之后运行，没有附属操作替它结算，未入账的 embedding 等于免费。节省量经 `CallScope` 写入用量事件 `controls_used` 的 `{"control":"compression","saved_tokens"}`。
+  - 再问模型（`RerunModel`）是同一 `request_id` 下 `part_index = n` 的内部调用（`CallPipeline::run_internal`，`guarded = true`）。内部调用不再运行网关内置插件，否则插件会遇到自己。`[compression]` 在启动时校验并只在启动时读取（改动需重启）。
 
 ---
 

@@ -7,6 +7,7 @@ mod attached;
 mod attempt;
 pub mod audio;
 mod bridged;
+mod call_scope;
 mod chat;
 mod compact;
 mod completions;
@@ -83,6 +84,7 @@ pub use attached::{
     AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, expand,
 };
 pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
+pub use call_scope::CallScope;
 pub use chat::ChatEndpoint;
 pub use compact::CompactEndpoint;
 pub use completions::CompletionsEndpoint;

@@ -52,11 +52,20 @@ impl<R: CodeExecRunner> CodeInterpreterInterceptionPlugin<R> {
         let Some(map) = ctx.request.as_object_mut() else {
             return PluginOutcome::CONTINUE;
         };
+        let streamed = map.get("stream").and_then(Value::as_bool) == Some(true);
         let Some(tools) = map.get_mut("tools").and_then(Value::as_array_mut) else {
             return PluginOutcome::CONTINUE;
         };
         if !tools.iter().any(is_native) {
             return PluginOutcome::CONTINUE;
+        }
+        if streamed {
+            return PluginOutcome::reject(
+                400,
+                "code_interpreter_stream_unsupported".to_owned(),
+                "code interpreter calls are answered on the whole response, so the request cannot be streamed".to_owned(),
+                None,
+            );
         }
         let replacement = Wire::Responses.tool();
         let mut placed = false;

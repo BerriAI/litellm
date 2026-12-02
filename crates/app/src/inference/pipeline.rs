@@ -41,6 +41,7 @@ use tracing::Instrument;
 
 use super::attached::AttachedPlan;
 use super::attempt::Produced;
+use super::call_scope::CallScope;
 use super::continuity::unwrap_request;
 use super::controls::{
     CallPolicy, bypass, cache_controls, call_policy, control_context, keyed_controls,
@@ -637,9 +638,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 log.set_guardrails_free();
             }
         });
-        let (chain, view) = self
-            .run_pre_call(&principal, &row, &mut req, &controls, &guardrails)
+        let scope = CallScope::new(Arc::clone(&principal), origin.0, origin.1.clone());
+        let (chain, view) = scope
+            .run(self.run_pre_call(
+                &principal,
+                &row,
+                &mut req,
+                &controls,
+                (&guardrails, origin.4.is_some()),
+            ))
             .await?;
+        let plugin_controls = scope.take_controls();
         let (row, settings, requested, fallbacks, controls_used) = match guardrails
             .route()
             .filter(|decision| decision.group != row.id)
@@ -750,6 +759,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             controls_used: controls_used
                 .into_iter()
                 .chain(expanded.iter().map(ExpandedPrompt::control))
+                .chain(plugin_controls)
                 .collect(),
             event_controls,
             deadline,
@@ -838,15 +848,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         row: &ModelGroupRow,
         req: &mut E::Req,
         controls: &RequestControls,
-        bound: &BoundGuardrails,
+        (bound, internal): (&BoundGuardrails, bool),
     ) -> Result<(PluginChain, CallContextView), AppError> {
-        let bindings: Vec<PluginBinding> = self
-            .svc
-            .plugins
-            .iter()
-            .chain(&bound.bindings)
-            .cloned()
-            .collect();
+        // A call the gateway makes itself (a rerun of a plugin, a guardrail call, a sub call) does
+        // not run the gateway plugins again: a plugin that asks the model again would otherwise
+        // meet itself.
+        let own: &[PluginBinding] = if internal { &[] } else { &self.svc.plugins };
+        let bindings: Vec<PluginBinding> = own.iter().chain(&bound.bindings).cloned().collect();
         if E::stream(req)
             && bindings.iter().any(|binding| {
                 binding.requires_full_response && !bound.buffers_response_for(binding.plugin.id())
@@ -1575,9 +1583,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         f.chain.await_during().await.map_err(plugin_error)?;
         let body =
             serde_json::to_value(&response).map_err(|_| AppError::Internal("response encoding"))?;
-        let out = f
-            .chain
-            .post_call(&f.view, ResponseView { status: 200, body })
+        let scope = CallScope::new(Arc::clone(&f.principal), f.request_id, f.cancel.clone());
+        let out = scope
+            .run(
+                f.chain
+                    .post_call(&f.view, ResponseView { status: 200, body }),
+            )
             .await
             .map_err(plugin_error)?;
         serde_json::from_value(out.body)

@@ -5,7 +5,9 @@
 //! `pre_call` instead of trusting the plugin's self-report, and hands out only values the whole
 //! chain accepted. Neither errors nor logs carry plugin detail or request content.
 
+pub mod assemble;
 pub mod rerun;
+pub mod runtime;
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -1,6 +1,7 @@
 //! `litellm-server` as a child process (plan D26, D29, D30). Every test here is in the
 //! `pg_heavy` serial group: each server holds about eight PostgreSQL connections.
 
+mod code_exec_config;
 mod config;
 mod mcp_assembly;
 mod mcp_wiring;

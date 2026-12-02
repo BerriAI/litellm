@@ -50,7 +50,7 @@ fn reply(stdout: &str) -> CodeExecReply {
     }
 }
 
-struct Handle(Arc<Runner>);
+pub(crate) struct Handle(Arc<Runner>);
 
 impl CodeExecRunner for Handle {
     fn execute(
@@ -496,4 +496,13 @@ async fn a_client_function_with_the_same_name_is_not_executed() {
     assert_eq!(outcome.action, PluginAction::Continue);
     assert_eq!(out.body, before);
     assert!(rig.runner.calls.lock().unwrap().is_empty());
+}
+
+/// A loop over stand-in collaborators, for the chain assembly.
+pub(crate) fn assembly_loop() -> CodeExecLoop<Handle> {
+    rig_with(config()).code
+}
+
+pub(crate) fn assembly_cache() -> Arc<dyn SandboxCache> {
+    Arc::new(Cache { fail: true })
 }
