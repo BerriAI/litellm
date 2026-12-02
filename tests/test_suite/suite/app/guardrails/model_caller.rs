@@ -235,7 +235,10 @@ async fn a_judge_call_made_for_the_request_never_replaces_the_requested_model_of
         let run = through_the_pipeline("mc_log_model", Ask::Embed(vec!["1"]), |_| {}).await;
         {
             let replies = run.replies.lock().unwrap_or_else(PoisonError::into_inner);
-            assert!(matches!(replies.as_slice(), [Reply::Embed(Ok(_))]), "{replies:?}");
+            assert!(
+                matches!(replies.as_slice(), [Reply::Embed(Ok(_))]),
+                "{replies:?}"
+            );
         }
         assert_eq!(
             run.record.requested_model.as_deref(),

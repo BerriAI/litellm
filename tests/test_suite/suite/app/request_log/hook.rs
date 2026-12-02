@@ -749,7 +749,13 @@ fn a_later_route_without_a_serving_side_never_erases_what_served_the_call() {
         litellm_domain::ids::ModelGroupId::new(Ulid::new()),
         litellm_domain::ids::DeploymentId::new(Ulid::new()),
     );
-    ctx.set_route("alpha", Some(group), Some(group), Some(deployment), Some("openai"));
+    ctx.set_route(
+        "alpha",
+        Some(group),
+        Some(group),
+        Some(deployment),
+        Some("openai"),
+    );
     // The next round of the same request names its request only.
     ctx.set_route("alpha", Some(group), None, None, None);
     assert!(ctx.finish(end(200, Some(id()), false)));

@@ -1045,7 +1045,10 @@ async fn websocket_never_echoes_a_presented_key_in_a_response_a_span_or_a_log_li
             }
         }
         let text = traces.text();
-        assert!(!text.is_empty(), "the capture saw nothing, so the check below proves nothing");
+        assert!(
+            !text.is_empty(),
+            "the capture saw nothing, so the check below proves nothing"
+        );
         for secret in [bad, key.as_str()] {
             assert!(
                 !text.contains(secret),
@@ -1095,7 +1098,11 @@ async fn websocket_session_logs_one_record_on_close() {
         until_close(&mut socket).await;
         let seen = records(&sink, 1).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(sink.0.lock().unwrap().len(), 1, "one record for the session");
+        assert_eq!(
+            sink.0.lock().unwrap().len(),
+            1,
+            "one record for the session"
+        );
         let record = &seen[0];
         assert_eq!(record.surface, Surface::Realtime);
         assert_eq!(record.outcome, Outcome::Success);
