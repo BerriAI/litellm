@@ -1,7 +1,8 @@
-from collections.abc import Mapping
+import inspect
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -9,6 +10,7 @@ from litellm import BudgetExceededError
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy.common_utils.timezone_utils import compute_budget_reset_at, get_budget_reset_settings
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import TableActions
 
 if TYPE_CHECKING:
@@ -22,29 +24,36 @@ WILDCARD_AGENT_ID: Final = "*"
 _DURATION_MAP: Final[Mapping[str, AgentBudgetDuration]] = {"1d": "1d", "7d": "7d", "30d": "30d"}
 
 
+def _parse_limit(raw_limit: object) -> float | None:
+    if raw_limit is None:
+        return None
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, (int, float)) or float(raw_limit) < 0:
+        raise ValueError("budget_limit must be a non-negative number.")
+    return float(raw_limit)
+
+
+def _parse_duration(raw_duration: object) -> AgentBudgetDuration | None:
+    if raw_duration is None:
+        return None
+    if not isinstance(raw_duration, str) or raw_duration not in _DURATION_MAP:
+        raise ValueError("time_period must be one of '1d', '7d', or '30d'.")
+    return _DURATION_MAP[raw_duration]
+
+
 def _parse_budget_entry(raw: object) -> tuple[float | None, AgentBudgetDuration | None, bool]:
     """Parse one GenericBudgetConfigType entry into (max_budget, budget_duration, update_duration)."""
     if raw is None:
         return None, None, True
     if not isinstance(raw, Mapping):
         raise TypeError("Agent budget entry must be an object with budget_limit/max_budget and optional time_period.")
-    raw_limit: Final = raw.get("budget_limit") if "budget_limit" in raw else raw.get("max_budget")
-    limit: float | None = None
-    if raw_limit is not None:
-        if isinstance(raw_limit, bool) or not isinstance(raw_limit, (int, float)) or float(raw_limit) < 0:
-            raise ValueError("budget_limit must be a non-negative number.")
-        limit = float(raw_limit)
-    has_duration: Final = "time_period" in raw or "budget_duration" in raw
-    raw_duration: Final = raw.get("time_period") if "time_period" in raw else raw.get("budget_duration")
-    duration: AgentBudgetDuration | None = None
-    if raw_duration is not None:
-        if not isinstance(raw_duration, str) or raw_duration not in _DURATION_MAP:
-            raise ValueError("time_period must be one of '1d', '7d', or '30d'.")
-        duration = _DURATION_MAP[raw_duration]
-    return limit, duration, has_duration
+    entry: Final = cast(Mapping[object, object], raw)  # cast-ok: narrowed by isinstance(raw, Mapping)
+    raw_limit: Final = entry.get("budget_limit") if "budget_limit" in entry else entry.get("max_budget")
+    has_duration: Final = "time_period" in entry or "budget_duration" in entry
+    raw_duration: Final = entry.get("time_period") if "time_period" in entry else entry.get("budget_duration")
+    return _parse_limit(raw_limit), _parse_duration(raw_duration), has_duration
 
 
-def build_agent_budget_usage_map(rows: tuple["AgentBudget", ...]) -> dict[str, dict[str, object]]:
+def build_agent_budget_usage_map(rows: tuple["AgentBudget", ...]) -> Mapping[str, Mapping[str, object]]:
     return {
         row.agent_id: {
             "agent_id": row.agent_id,
@@ -58,6 +67,23 @@ def build_agent_budget_usage_map(rows: tuple["AgentBudget", ...]) -> dict[str, d
         }
         for row in rows
     }
+
+
+def _resolve_wildcard_budget(
+    exact_budget: "AgentBudget | None",
+    wildcard_budget: "AgentBudget | None",
+    canonical_agent_id: str,
+) -> "AgentBudget | None":
+    if exact_budget is not None and exact_budget.max_budget is not None:
+        return exact_budget
+    if wildcard_budget is not None and wildcard_budget.max_budget is not None:
+        return AgentBudget(
+            agent_id=canonical_agent_id,
+            spend=exact_budget.spend if exact_budget is not None else 0.0,
+            max_budget=wildcard_budget.max_budget,
+            budget_duration=wildcard_budget.budget_duration,
+        )
+    return exact_budget
 
 
 class AgentBudget(BaseModel):
@@ -232,6 +258,26 @@ async def _increment_counter(prisma: "PrismaClient", counter_key: str, spend: fl
 class AgentBudgetStore:
     prisma: "PrismaClient"
 
+    @staticmethod
+    def is_available(prisma: "PrismaClient | None") -> bool:
+        if prisma is None:
+            return False
+        db: Final[object] = getattr(prisma, "writer_db", None)
+        if db is None:
+            return False
+        for table_name in (
+            "litellm_agentstable",
+            "litellm_teamagentspend",
+            "litellm_teammemberagentspend",
+            "litellm_useragentspend",
+        ):
+            table: object = getattr(db, table_name, None)
+            if table is None or not inspect.iscoroutinefunction(getattr(table, "find_many", None)):
+                return False
+            if not inspect.iscoroutinefunction(getattr(table, "find_unique", None)):
+                return False
+        return True
+
     @property
     def _db(self) -> _AgentBudgetDatabase:
         return require_attributes(
@@ -247,7 +293,7 @@ class AgentBudgetStore:
     async def _agent_names(self, agent_ids: frozenset[str]) -> Mapping[str, str]:
         if not agent_ids:
             return {}
-        rows: Final = await self._db.litellm_agentstable.find_many(where={"agent_id": {"in": sorted(agent_ids)}})
+        rows: Final = await find_many_in(self._db.litellm_agentstable, "agent_id", sorted(agent_ids))
         return {row.agent_id: row.agent_name for row in rows}
 
     async def _resolve_agent(self, agent_id: str) -> "prisma_models.LiteLLM_AgentsTable | None":
@@ -264,9 +310,15 @@ class AgentBudgetStore:
         offset: int = 0,
     ) -> tuple[DiscoveredAgent, ...]:
         registered_rows: Final = await self._db.litellm_agentstable.find_many(order={"agent_name": "asc"})
-        user_rows: Final = await self._db.litellm_useragentspend.find_many() if include_discovered else []
-        team_rows: Final = await self._db.litellm_teamagentspend.find_many() if include_discovered else []
-        member_rows: Final = await self._db.litellm_teammemberagentspend.find_many() if include_discovered else []
+        user_rows: Final[Sequence[prisma_models.LiteLLM_UserAgentSpend]] = (
+            await self._db.litellm_useragentspend.find_many() if include_discovered else ()
+        )
+        team_rows: Final[Sequence[prisma_models.LiteLLM_TeamAgentSpend]] = (
+            await self._db.litellm_teamagentspend.find_many() if include_discovered else ()
+        )
+        member_rows: Final[Sequence[prisma_models.LiteLLM_TeamMemberAgentSpend]] = (
+            await self._db.litellm_teammemberagentspend.find_many() if include_discovered else ()
+        )
 
         users_by_agent: Final[dict[str, set[str]]] = {}  # mutable-ok: local grouping accumulator
         teams_by_agent: Final[dict[str, set[str]]] = {}  # mutable-ok: local grouping accumulator
@@ -361,13 +413,16 @@ class AgentBudgetStore:
         )
         canonical_id: Final = agent_row.agent_id if agent_row is not None else agent_id
         user_rows: Final = await self._db.litellm_useragentspend.find_many(
-            where={"agent_id": {"in": match_ids}}, order={"spend": "desc"}
+            where={"agent_id": {"in": match_ids}},  # bounded-ok: at most 2 values (agent_id and agent_name)
+            order={"spend": "desc"},
         )
         team_rows: Final = await self._db.litellm_teamagentspend.find_many(
-            where={"agent_id": {"in": match_ids}}, order={"spend": "desc"}
+            where={"agent_id": {"in": match_ids}},  # bounded-ok: at most 2 values (agent_id and agent_name)
+            order={"spend": "desc"},
         )
         member_rows: Final = await self._db.litellm_teammemberagentspend.find_many(
-            where={"agent_id": {"in": match_ids}}, order={"spend": "desc"}
+            where={"agent_id": {"in": match_ids}},  # bounded-ok: at most 2 values (agent_id and agent_name)
+            order={"spend": "desc"},
         )
 
         users: Final = tuple(
@@ -584,25 +639,23 @@ class AgentBudgetStore:
         agent_max_budget: Mapping[str, object] | None = None,
         team_member_agent_max_budget: Mapping[str, object] | None = None,
     ) -> None:
-        agent_ids: Final = frozenset((agent_max_budget or {}).keys()) | frozenset(
-            (team_member_agent_max_budget or {}).keys()
-        )
+        team_caps: Final[Mapping[str, object]] = agent_max_budget or {}
+        member_caps: Final[Mapping[str, object]] = team_member_agent_max_budget or {}
+        agent_ids: Final = frozenset(team_caps.keys()) | frozenset(member_caps.keys())
         for raw_agent_id in sorted(agent_ids):
             agent_id = raw_agent_id.strip()
             if not agent_id:
                 continue
-            has_team_cap = agent_max_budget is not None and raw_agent_id in agent_max_budget
-            has_member_default = (
-                team_member_agent_max_budget is not None and raw_agent_id in team_member_agent_max_budget
-            )
+            has_team_cap = raw_agent_id in team_caps
+            has_member_default = raw_agent_id in member_caps
             team_cap: float | None = None
             member_default: float | None = None
             duration: AgentBudgetDuration | None = None
             update_duration = False
             if has_team_cap:
-                team_cap, duration, update_duration = _parse_budget_entry(agent_max_budget[raw_agent_id])
+                team_cap, duration, update_duration = _parse_budget_entry(team_caps[raw_agent_id])
             if has_member_default:
-                member_default, m_dur, m_has_dur = _parse_budget_entry(team_member_agent_max_budget[raw_agent_id])
+                member_default, m_dur, m_has_dur = _parse_budget_entry(member_caps[raw_agent_id])
                 if m_has_dur and not update_duration:
                     duration, update_duration = m_dur, True
             if has_team_cap:
@@ -705,19 +758,12 @@ class AgentBudgetStore:
                 if wildcard_team_row is not None
                 else None
             )
-            effective_team_budget = team_budget_row.for_period(now) if team_budget_row is not None else None
-            missing_exact_team_cap: Final = effective_team_budget is None or effective_team_budget.max_budget is None
-            has_wildcard_team_cap: Final = (
-                wildcard_team_budget is not None and wildcard_team_budget.max_budget is not None
+            exact_team_budget: Final = team_budget_row.for_period(now) if team_budget_row is not None else None
+            effective_team_budget: Final = _resolve_wildcard_budget(
+                exact_team_budget,
+                wildcard_team_budget,
+                canonical_agent_id,
             )
-            if missing_exact_team_cap and has_wildcard_team_cap and wildcard_team_budget is not None:
-                base_team_spend = effective_team_budget.spend if effective_team_budget is not None else 0.0
-                effective_team_budget = AgentBudget(
-                    agent_id=canonical_agent_id,
-                    spend=base_team_spend,
-                    max_budget=wildcard_team_budget.max_budget,
-                    budget_duration=wildcard_team_budget.budget_duration,
-                )
             if effective_team_budget is not None and effective_team_budget.max_budget is not None:
                 await self._check_limit(
                     scope="team_agent",
@@ -763,25 +809,29 @@ class AgentBudgetStore:
             user_row: Final = await self._db.litellm_useragentspend.find_unique(
                 where={"user_id_agent_id": {"user_id": user_id, "agent_id": canonical_agent_id}}
             )
-            effective_user_budget = (
+            exact_user_budget: Final = (
                 AgentBudgetRow.model_validate(user_row, from_attributes=True).for_period(now)
                 if user_row is not None
                 else None
             )
-            if (effective_user_budget is None or effective_user_budget.max_budget is None) and (
-                canonical_agent_id != WILDCARD_AGENT_ID
-            ):
-                wildcard_user_row = await self._db.litellm_useragentspend.find_unique(
+            wildcard_user_row: Final = (
+                await self._db.litellm_useragentspend.find_unique(
                     where={"user_id_agent_id": {"user_id": user_id, "agent_id": WILDCARD_AGENT_ID}}
                 )
-                if wildcard_user_row is not None and wildcard_user_row.max_budget is not None:
-                    base_user_spend = effective_user_budget.spend if effective_user_budget is not None else 0.0
-                    effective_user_budget = AgentBudget(
-                        agent_id=canonical_agent_id,
-                        spend=base_user_spend,
-                        max_budget=wildcard_user_row.max_budget,
-                        budget_duration=wildcard_user_row.budget_duration,
-                    )
+                if (exact_user_budget is None or exact_user_budget.max_budget is None)
+                and canonical_agent_id != WILDCARD_AGENT_ID
+                else None
+            )
+            wildcard_user_budget: Final = (
+                AgentBudgetRow.model_validate(wildcard_user_row, from_attributes=True)
+                if wildcard_user_row is not None
+                else None
+            )
+            effective_user_budget: Final = _resolve_wildcard_budget(
+                exact_user_budget,
+                wildcard_user_budget,
+                canonical_agent_id,
+            )
             if effective_user_budget is not None and effective_user_budget.max_budget is not None:
                 await self._check_limit(
                     scope="user_agent",

@@ -1042,7 +1042,7 @@ def _build_user_info_response(
     team_list: list[TeamListResponseObject],
     teams_1: list[TeamListResponseObject] | None,
     model_max_budget_usage: dict[str, dict[str, object]] | None = None,
-    agent_max_budget_usage: dict[str, dict[str, object]] | None = None,
+    agent_max_budget_usage: Mapping[str, Mapping[str, object]] | None = None,
     budget_limits_usage: Mapping[str, Mapping[str, object]] | None = None,
 ) -> UserInfoResponse:
     """Create UserInfoResponse while filtering sensitive fields."""
@@ -1175,7 +1175,7 @@ async def user_info(
             ),
             agent_max_budget_usage=(
                 build_agent_budget_usage_map(await AgentBudgetStore(prisma_client).list_user(user_id))
-                if user_id
+                if user_id and AgentBudgetStore.is_available(prisma_client)
                 else None
             ),
             budget_limits_usage=await _user_budget_limits_usage(user_id, getattr(user_info, "budget_limits", None)),
@@ -2068,6 +2068,7 @@ async def user_update(
         - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
         - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
         - model_max_budget: Optional[dict] - Model-specific max budget for user, keyed by model name, `*` pattern, or model access group. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)
+        - agent_max_budget: Optional[dict] - Per-agent or client max budget for user (or `*` for unregistered shadow agents), e.g. {"code-gen-agent": {"budget_limit": 50.0, "time_period": "30d"}}.
         - budget_fallbacks: Optional[Dict[str, List[str]]] - Per-model fallback chain tried in order when that model's own `model_max_budget` is exceeded, e.g. {"gpt-4o": ["gpt-4o-mini"]}.
         - model_rpm_limit: Optional[float] - Model-specific rpm limit for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-limits-to-keys)
         - mcp_rpm_limit: Optional[dict] - Per-MCP-server rpm limit, keyed by MCP server name {"github": 100, "slack": 200}. Enforced for keys and teams only; values set on a user are stored but not enforced per user.

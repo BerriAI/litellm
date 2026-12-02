@@ -2971,7 +2971,7 @@ async def run_centralized_common_checks(
                         user_api_key_auth_obj.invoked_agent_id,
                         tool_headers,
                     )
-                    if resolved_agent_id is not None:
+                    if resolved_agent_id is not None and AgentBudgetStore.is_available(prisma_client):
                         await AgentBudgetStore(prisma_client).check(
                             agent_id=resolved_agent_id,
                             team_id=user_api_key_auth_obj.team_id,

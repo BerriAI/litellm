@@ -1,32 +1,39 @@
-import { useQuery } from "@tanstack/react-query";
 import { Bot, Search, Users } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { backgroundFetchClient } from "@/lib/http/api";
+import type { components } from "@/lib/http/schema";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
+
+type AgentConsumersResponse = components["schemas"]["AgentConsumersResponse"];
+type DiscoveredAgent = components["schemas"]["DiscoveredAgent"];
 
 const belowCent = "<$0.01";
 const money = (value: number) => (value > 0 && value < 0.01 ? belowCent : `$${formatNumberWithCommas(value, 2)}`);
 
 function AgentConsumersPanel({ agentId }: { agentId: string }) {
   const { t } = useTranslation();
-  const consumers = useQuery({
-    queryKey: ["agent-consumers", agentId] as const,
-    staleTime: 15_000,
-    queryFn: async ({ signal }) => {
-      const { data } = await backgroundFetchClient.GET("/v1/agents/{agent_id}/consumers", {
-        params: { path: { agent_id: agentId } },
-        signal,
-      });
-      return data;
-    },
-  });
+  const [data, setData] = useState<AgentConsumersResponse | null>(null);
 
-  const data = consumers.data;
+  useEffect(() => {
+    let active = true;
+    backgroundFetchClient
+      .GET("/v1/agents/{agent_id}/consumers", {
+        params: { path: { agent_id: agentId } },
+      })
+      .then(({ data: payload }) => {
+        if (active && payload) setData(payload);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [agentId]);
+
   if (!data) return null;
   const empty = data.users.length === 0 && data.teams.length === 0 && data.team_members.length === 0;
   if (empty) {
@@ -42,7 +49,8 @@ function AgentConsumersPanel({ agentId }: { agentId: string }) {
             <div key={row.user_id ?? "u"} className="flex justify-between gap-2">
               <span className="truncate font-mono">{row.user_id}</span>
               <span>
-                {money(row.spend)} / {row.max_budget != null ? money(row.max_budget) : t("teams.agentBudgets.unlimited")}
+                {money(row.spend)} /{" "}
+                {row.max_budget != null ? money(row.max_budget) : t("teams.agentBudgets.unlimited")}
               </span>
             </div>
           ))}
@@ -55,7 +63,8 @@ function AgentConsumersPanel({ agentId }: { agentId: string }) {
             <div key={row.team_id ?? "t"} className="flex justify-between gap-2">
               <span className="truncate font-mono">{row.team_id}</span>
               <span>
-                {money(row.spend)} / {row.max_budget != null ? money(row.max_budget) : t("teams.agentBudgets.unlimited")}
+                {money(row.spend)} /{" "}
+                {row.max_budget != null ? money(row.max_budget) : t("teams.agentBudgets.unlimited")}
               </span>
             </div>
           ))}
@@ -70,7 +79,8 @@ function AgentConsumersPanel({ agentId }: { agentId: string }) {
                 {row.user_id} ({row.team_id})
               </span>
               <span>
-                {money(row.spend)} / {row.max_budget != null ? money(row.max_budget) : t("teams.agentBudgets.unlimited")}
+                {money(row.spend)} /{" "}
+                {row.max_budget != null ? money(row.max_budget) : t("teams.agentBudgets.unlimited")}
               </span>
             </div>
           ))}
@@ -85,21 +95,27 @@ export function AgentCatalogConsumers() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | "registered" | "unregistered">("all");
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [catalogData, setCatalogData] = useState<DiscoveredAgent[]>([]);
   const trimmed = search.trim();
 
-  const catalog = useQuery({
-    queryKey: ["agent-cost-catalog", trimmed] as const,
-    staleTime: 15_000,
-    queryFn: async ({ signal }) => {
-      const { data } = await backgroundFetchClient.GET("/v1/agents/search", {
+  useEffect(() => {
+    let active = true;
+    backgroundFetchClient
+      .GET("/v1/agents/search", {
         params: { query: { search: trimmed || undefined, include_discovered: true, limit: 100 } },
-        signal,
+      })
+      .then(({ data }) => {
+        if (active) setCatalogData(data ?? []);
+      })
+      .catch(() => {
+        if (active) setCatalogData([]);
       });
-      return data ?? [];
-    },
-  });
+    return () => {
+      active = false;
+    };
+  }, [trimmed]);
 
-  const rows = (catalog.data ?? []).filter((item) => {
+  const rows = catalogData.filter((item) => {
     if (filter === "registered") return item.registered;
     if (filter === "unregistered") return !item.registered;
     return true;

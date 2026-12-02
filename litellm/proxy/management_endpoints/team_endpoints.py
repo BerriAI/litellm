@@ -2705,6 +2705,8 @@ async def update_team(
     - enforced_file_expires_after: Optional[dict] - Enforced file expiration policy for the team. Keys created under this team will inherit this policy for file uploads. Example - {"anchor": "created_at", "days": 30}.
     - enforced_batch_output_expires_after: Optional[dict] - Enforced batch output file expiration policy for the team. Keys created under this team will inherit this policy for batch output files. Example - {"anchor": "created_at", "days": 30}.
     - budget_limits: Optional[list] - List of concurrent budget windows for the team. Each window specifies a budget_limit, time_period, and optional budget_duration. Example - [{"budget_limit": 10.0, "time_period": "1d"}, {"budget_limit": 50.0, "time_period": "7d"}].
+    - agent_max_budget: Optional[Dict[str, dict]] - Shared team max budget per agent or client ID (or '*' for unregistered shadow agents). Example - {"code-gen-agent": {"budget_limit": 1000.0, "time_period": "30d"}}.
+    - team_member_agent_max_budget: Optional[Dict[str, dict]] - Default per-member max budget per agent or client ID (or '*' for unregistered shadow agents). Example - {"code-gen-agent": {"budget_limit": 25.0, "time_period": "30d"}}.
     - default_team_member_models: Optional[List[str]] - Default models assigned to new team members when they join this team. Must be a subset of the team's models.
 
     ```
@@ -5958,12 +5960,21 @@ async def team_info(
             if include_members
             else ()
         )
-        agent_budget_store: Final = AgentBudgetStore(prisma_client)
-        team_agent_usage: Final = build_agent_budget_usage_map(await agent_budget_store.list_team(team_id))
-        member_agent_usage: Final = {
-            tm.user_id: build_agent_budget_usage_map(await agent_budget_store.list_team_member(team_id, tm.user_id))
-            for tm in returned_tm
-        }
+        agent_budget_available: Final = AgentBudgetStore.is_available(prisma_client)
+        agent_budget_store: Final = AgentBudgetStore(prisma_client) if agent_budget_available else None
+        team_agent_usage: Final = (
+            build_agent_budget_usage_map(await agent_budget_store.list_team(team_id))
+            if agent_budget_store is not None
+            else {}
+        )
+        member_agent_usage: Final = (
+            {
+                tm.user_id: build_agent_budget_usage_map(await agent_budget_store.list_team_member(team_id, tm.user_id))
+                for tm in returned_tm
+            }
+            if agent_budget_store is not None
+            else {}
+        )
         hydrated_team_info: Final = resolved_team_info.model_copy(
             update={
                 "members_with_roles": hydrated_members,

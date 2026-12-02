@@ -421,11 +421,7 @@ export function AgentBudgets({ teamId, userId }: { teamId?: string; userId?: str
       </div>
 
       {pickerOpen && (
-        <AgentPicker
-          existingIds={existingIds}
-          onClose={() => setPickerOpen(false)}
-          onSelect={handleSelectAgent}
-        />
+        <AgentPicker existingIds={existingIds} onClose={() => setPickerOpen(false)} onSelect={handleSelectAgent} />
       )}
 
       {rows.length === 0 ? (
