@@ -1494,6 +1494,7 @@ impl ProgressMap {
 /// The longest resource uri and the most subscriptions one session may hold.
 pub const MAX_SUBSCRIPTION_URI: usize = 2048;
 pub const MAX_SUBSCRIPTIONS: usize = 100;
+pub const PROGRESS_NOTIFICATION: &str = "notifications/progress";
 pub const RESOURCE_UPDATED: &str = "notifications/resources/updated";
 pub const MESSAGE_NOTIFICATION: &str = "notifications/message";
 pub const LOG_LEVELS: [&str; 8] = [
@@ -2036,6 +2037,8 @@ pub struct UpstreamCall {
     pub parent: RequestId,
     pub cancel: CancellationToken,
     pub deadline: std::time::Instant,
+    /// The progress tokens of the call, when the downstream client sent one.
+    pub progress: Option<Arc<ProgressMap>>,
 }
 
 /// Builds the handler of one call of a server that may ask the gateway for something.
@@ -2177,14 +2180,27 @@ where
     fn notice<'a>(&'a self, kind: UpstreamNotice, params: Value) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // Only what is meant for the caller of this call goes to its session: the upstream's
-            // log lines. The rest is a pooled connection's business.
-            if kind != UpstreamNotice::Message {
-                return;
-            }
+            // log lines, and its progress under the token the caller sent. A progress token this call
+            // did not issue is dropped. The rest is a pooled connection's business.
+            let (method, params) = match kind {
+                UpstreamNotice::Message => (MESSAGE_NOTIFICATION, params),
+                UpstreamNotice::Progress => {
+                    match self
+                        .call
+                        .progress
+                        .as_ref()
+                        .and_then(|map| map.remap(&params))
+                    {
+                        Some(remapped) => (PROGRESS_NOTIFICATION, remapped),
+                        None => return,
+                    }
+                }
+                _ => return,
+            };
             if let Some(peer) = self.peer()
-                && peer.notify(MESSAGE_NOTIFICATION, params).await.is_err()
+                && peer.notify(method, params).await.is_err()
             {
-                tracing::debug!("mcp_upstream_log_not_delivered");
+                tracing::debug!("mcp_upstream_notice_not_delivered");
             }
         })
     }

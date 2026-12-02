@@ -697,11 +697,11 @@ async fn call_with_debug_header(token: &str, debug: Option<&str>) -> super::Stub
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .last()
-        .copied()
+        .cloned()
         .flatten();
     super::StubFlowsMeta {
-        debug: meta.is_some_and(|m| m.debug),
-        traced: meta.is_some_and(|m| m.trace.is_some()),
+        debug: meta.as_ref().is_some_and(|m| m.debug),
+        traced: meta.as_ref().is_some_and(|m| m.trace.is_some()),
         body: reply.messages,
     }
 }

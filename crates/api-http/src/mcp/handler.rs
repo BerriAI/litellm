@@ -158,7 +158,16 @@ fn call_meta(
             .principal
             .scopes
             .contains(&KeyScope::AdminRead);
-    (trace.is_some() || debug).then_some(RequestMeta { trace, debug })
+    let progress_token = request
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get_progress_token())
+        .and_then(|token| serde_json::to_value(token).ok());
+    (trace.is_some() || debug || progress_token.is_some()).then_some(RequestMeta {
+        trace,
+        progress_token,
+        debug,
+    })
 }
 
 /// What the session features need of this request: the session it belongs to, the authenticated

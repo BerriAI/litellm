@@ -39,6 +39,7 @@ use litellm_ports::limits::LimitKind;
 use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, ItemPage, OutboundHeaders, ResolvedCredential,
     ServerRequestHandler, ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
+    UpstreamNotice,
 };
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_ports::telemetry::McpMetrics;
@@ -260,6 +261,39 @@ impl UpstreamClient for FakeClient {
                     std::future::pending().await
                 }
             }
+        })
+    }
+
+    fn call_tool_with_meta<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
+        meta: Option<Value>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
+        Box::pin(async move {
+            let token = meta
+                .as_ref()
+                .and_then(|meta| meta.get("progressToken"))
+                .cloned();
+            if let (Some(handler), Some(token)) = (&self.1, token) {
+                // The server reports progress under the token it was given, and once under one it
+                // was never given.
+                handler
+                    .notice(
+                        UpstreamNotice::Progress,
+                        json!({"progressToken": token, "progress": 1.0}),
+                    )
+                    .await;
+                handler
+                    .notice(
+                        UpstreamNotice::Progress,
+                        json!({"progressToken": "gw-999", "progress": 9.0}),
+                    )
+                    .await;
+            }
+            self.call_tool(name, arguments, resume, cancel).await
         })
     }
 
@@ -1498,6 +1532,7 @@ async fn meta_trace_context_becomes_parent_span() {
         request.meta = Some(litellm_app::mcp::call::RequestMeta {
             trace: Some(trace_of(TRACEPARENT)),
             debug: false,
+            ..Default::default()
         });
         rig.pipeline
             .call(
@@ -1655,6 +1690,7 @@ async fn debug_diagnostics_are_redacted_and_only_present_when_asked() {
         request.meta = Some(litellm_app::mcp::call::RequestMeta {
             trace: None,
             debug: true,
+            ..Default::default()
         });
         let outcome = rig
             .pipeline
@@ -2022,6 +2058,126 @@ fn metrics_are_bounded_by_configured_server_count() {
     assert_eq!(labels.len(), global.len() + 1);
     assert!(labels.contains("org_private"));
     assert!(labels.iter().all(|label| !label.starts_with("tenant_")));
+}
+
+#[derive(Default)]
+struct RecordingPeer {
+    notices: Mutex<Vec<(String, Value)>>,
+}
+
+impl litellm_app::mcp::features::DownstreamPeer for RecordingPeer {
+    fn caps(&self) -> litellm_app::mcp::features::ClientCaps {
+        litellm_app::mcp::features::ClientCaps::default()
+    }
+
+    fn request<'a>(
+        &'a self,
+        _method: &'a str,
+        _params: Value,
+        _timeout: Duration,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, litellm_app::mcp::features::PeerError>> {
+        Box::pin(async { Err(litellm_app::mcp::features::PeerError::Unsupported) })
+    }
+
+    fn notify<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<(), litellm_app::mcp::features::PeerError>> {
+        Box::pin(async move {
+            self.notices
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params));
+            Ok(())
+        })
+    }
+}
+
+fn in_session(principal: McpPrincipal, session: &'static str) -> McpPrincipal {
+    McpPrincipal {
+        headers: HeaderMap::from_iter([(
+            HeaderName::from_static("mcp-session-id"),
+            HeaderValue::from_static(session),
+        )]),
+        ..principal
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn concurrent_calls_get_only_their_own_upstream_progress_under_their_own_token() {
+    use litellm_app::mcp::features::{
+        CallServices, ElicitationRelay, PeerRegistry, RootsRelay, SamplingService,
+    };
+    bounded(async {
+        let server = ServerSetup {
+            allow_sampling: true,
+            ..ServerSetup::default()
+        };
+        let rig = Rig::open("mcp_call_progress", e2e::Setup::default(), server).await;
+        let peers = Arc::new(PeerRegistry::default());
+        let (peer_a, peer_b) = (
+            Arc::new(RecordingPeer::default()),
+            Arc::new(RecordingPeer::default()),
+        );
+        let _leases = [
+            peers.register("sess-a", peer_a.clone()),
+            peers.register("sess-b", peer_b.clone()),
+        ];
+        let services = CallServices::new(
+            Arc::new(SamplingService::new(
+                Arc::new(SamplerModels),
+                Arc::new(IdentityChat::default()),
+                Duration::from_secs(10),
+            )),
+            Arc::new(ElicitationRelay::new(Duration::from_secs(5))),
+            Arc::new(RootsRelay::new(Duration::from_secs(5))),
+            Arc::clone(&peers),
+        );
+        let admission = Arc::new(rig.stack.service_with(rig.stack.cfg));
+        let pipeline = Rig::pipeline(&rig.stack, &rig.up, &rig.catalog, admission)
+            .with_server_requests(Arc::new(services));
+        let a = in_session(rig.principal.clone(), "sess-a");
+        let b = in_session(other_caller(&rig), "sess-b");
+        let call = |principal: &McpPrincipal, token: Value| {
+            let mut request = Rig::request("echo", json!({"text": "x"}));
+            request.meta = Some(litellm_app::mcp::call::RequestMeta {
+                progress_token: Some(token),
+                ..Default::default()
+            });
+            pipeline.call(
+                principal,
+                &RouteScope::Aggregate,
+                request,
+                CancellationToken::new(),
+            )
+        };
+        let (first, second) = tokio::join!(call(&a, json!("token-a")), call(&b, json!(7)));
+        first.unwrap();
+        second.unwrap();
+        // Each client heard its own call's progress under the token it sent, once; the notice for a
+        // token the call never issued reached nobody.
+        let heard_a = peer_a.notices.lock().unwrap().clone();
+        let heard_b = peer_b.notices.lock().unwrap().clone();
+        assert_eq!(
+            heard_a,
+            vec![(
+                "notifications/progress".to_owned(),
+                json!({"progressToken": "token-a", "progress": 1.0})
+            )]
+        );
+        assert_eq!(
+            heard_b,
+            vec![(
+                "notifications/progress".to_owned(),
+                json!({"progressToken": 7, "progress": 1.0})
+            )]
+        );
+        rig.close().await;
+    })
+    .await;
 }
 
 mod tool_policy {

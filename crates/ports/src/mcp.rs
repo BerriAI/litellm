@@ -667,6 +667,19 @@ pub trait UpstreamClient: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>>;
 
+    /// The same call with the request `_meta` (a `progressToken`). A transport that cannot carry it
+    /// makes the call without.
+    fn call_tool_with_meta<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
+        _meta: Option<Value>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
+        self.call_tool(name, arguments, resume, cancel)
+    }
+
     fn list_prompts<'a>(
         &'a self,
         cursor: Option<&'a str>,
