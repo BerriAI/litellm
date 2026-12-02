@@ -54,18 +54,21 @@ async fn cached_answers(deployment: &RedisDeployment) -> Vec<String> {
 const ANTHROPIC: &str = "      model: anthropic/test-model\n      api_key: test-key\n";
 /// A deployment whose requests are signed with AWS credentials when they are sent.
 const SIGNED_BEDROCK: &str = "      model: bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0\n      aws_access_key_id: test-access\n      aws_secret_access_key: test-secret\n      aws_region_name: us-west-2\n";
+/// [`SIGNED_BEDROCK`] signed as another AWS identity.
+const SIGNED_BEDROCK_ELSEWHERE: &str = "      model: bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0\n      aws_access_key_id: other-access\n      aws_secret_access_key: other-secret\n      aws_region_name: us-west-2\n";
 
 /// The same Messages call sent twice to a gateway whose `cache_params` connects as `connection`
 /// says and adds `cache_settings`, answering whether the second carried a cache key, and how many
 /// calls reached the provider.
 async fn sent_twice(connection: &str, cache_settings: &str) -> (bool, u64) {
-    sent_twice_to(ANTHROPIC, connection, cache_settings, [None, None]).await
+    sent_twice_to([ANTHROPIC; 2], connection, cache_settings, [None, None]).await
 }
 
-/// [`sent_twice`] to the deployment `litellm_params` describes, each call sending the
-/// `Cache-Control` header `cache_control` names for it.
+/// [`sent_twice`], each call to its own model group served by the deployment whose
+/// `litellm_params` `deployments` names, and sending the `Cache-Control` header `cache_control`
+/// names for it.
 async fn sent_twice_to(
-    litellm_params: &str,
+    deployments: [&str; 2],
     connection: &str,
     cache_settings: &str,
     cache_control: [Option<&str>; 2],
@@ -79,9 +82,18 @@ async fn sent_twice_to(
         })))
         .mount(&upstream)
         .await;
+    let model_list: String = deployments
+        .iter()
+        .enumerate()
+        .map(|(group, litellm_params)| {
+            format!(
+                "  - model_name: public/model-{group}\n    litellm_params:\n{litellm_params}      api_base: \"{}\"\n",
+                upstream.uri()
+            )
+        })
+        .collect();
     let config = Config::from_yaml(&format!(
-        "model_list:\n  - model_name: public/model\n    litellm_params:\n{litellm_params}      api_base: \"{}\"\ngeneral_settings:\n  master_key: sk-master\nlitellm_settings:\n  cache: true\n  cache_params:\n      type: redis\n      namespace: {NAMESPACE}\n      ttl: 600\n{connection}{cache_settings}",
-        upstream.uri(),
+        "model_list:\n{model_list}general_settings:\n  master_key: sk-master\nlitellm_settings:\n  cache: true\n  cache_params:\n      type: redis\n      namespace: {NAMESPACE}\n      ttl: 600\n{connection}{cache_settings}"
     ))
     .unwrap();
     let state = AppState::build(&config, &Environment::default())
@@ -89,10 +101,10 @@ async fn sent_twice_to(
         .unwrap();
     let admit = Arc::new(Admit::new(&config, &state, StoredConfig::Unused));
     let app = litellm_gateway::router(state, &config);
-    let body = json!({"model": "public/model", "max_tokens": 16,
-        "messages": [{"role": "user", "content": "hi"}]});
     let mut answers = Vec::new();
-    for cache_control in cache_control {
+    for (group, cache_control) in cache_control.into_iter().enumerate() {
+        let body = json!({"model": format!("public/model-{group}"), "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]});
         let request = cache_control
             .into_iter()
             .fold(Request::post("/v1/messages"), |request, value| {
@@ -235,17 +247,22 @@ async fn the_cache_control_header_opts_a_call_out_as_python_reads_it(
 ) {
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
 
-    let answered = sent_twice_to(ANTHROPIC, &connection(&deployment), "", cache_control).await;
+    let answered = sent_twice_to([ANTHROPIC; 2], &connection(&deployment), "", cache_control).await;
 
     assert_eq!(answered, expected);
 }
 
 #[rstest]
+#[case::the_same_aws_identity([SIGNED_BEDROCK; 2], (true, 1))]
+#[case::another_aws_identity([SIGNED_BEDROCK, SIGNED_BEDROCK_ELSEWHERE], (false, 2))]
 #[tokio::test]
-async fn a_signed_bedrock_call_is_answered_from_the_cache() {
+async fn a_signed_bedrock_call_is_answered_only_from_its_own_aws_identitys_entries(
+    #[case] deployments: [&str; 2],
+    #[case] expected: (bool, u64),
+) {
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
 
-    let answered = sent_twice_to(SIGNED_BEDROCK, &connection(&deployment), "", [None, None]).await;
+    let answered = sent_twice_to(deployments, &connection(&deployment), "", [None, None]).await;
 
-    assert_eq!(answered, (true, 1));
+    assert_eq!(answered, expected);
 }

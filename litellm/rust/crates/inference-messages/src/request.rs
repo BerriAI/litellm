@@ -21,7 +21,6 @@
 use std::time::Duration;
 
 use litellm_auth::{AuthServices, CredentialPlacement};
-use litellm_cache_response::CacheScope;
 use litellm_core_utils::{
     dot_notation_indexing::{OverlappingPaths, delete_nested_values},
     get_provider_specific_headers::get_provider_specific_headers,
@@ -77,14 +76,6 @@ pub(super) struct ProviderCall {
     pub(super) ascii_request_headers: bool,
     pub(super) connect_retry: bool,
     pub(super) requested_pricing: RequestedPricing,
-}
-
-impl ProviderCall {
-    /// A signed request's wire carries no credential, so its key would not tell two AWS
-    /// identities apart: it is cached only where each caller has a cache of its own.
-    pub(super) fn cacheable_in(&self, scope: &CacheScope) -> bool {
-        self.signer.is_none() || matches!(scope, CacheScope::Isolated(_))
-    }
 }
 
 /// What a provider call may authenticate with beyond its config: the shared token caches, a
