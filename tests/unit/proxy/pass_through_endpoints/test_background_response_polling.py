@@ -678,7 +678,7 @@ VERTEX_OTHER_COLLECTION: Final = (
 VERTEX_COMPLETED: Final = {"status": "completed", "usage": {"total_input_tokens": 8, "total_output_tokens": 32}}
 
 
-def _is_creator(creator: BackgroundResponseCreator) -> bool:
+def _is_vertex_creator(creator: BackgroundResponseCreator) -> bool:
     return is_vertex_interactions_collection(creator.upstream_url)
 
 
