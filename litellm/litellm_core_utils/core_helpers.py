@@ -1381,10 +1381,7 @@ def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None)
 
     OpenCode Go reports the model's list price (peak hours and long-context tiers included) under
     ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan.
-    The Grid AI's ``usage.cost`` is not what it charges, so its requests are priced from the cost map instead.
     """
-    if custom_llm_provider in PROVIDERS_WITH_UNRELIABLE_USAGE_COST:
-        return None
     if custom_llm_provider == "opencode_go":
         return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
     return _reported_cost_value(_usage_field(usage, "cost"))
