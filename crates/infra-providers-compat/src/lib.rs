@@ -165,6 +165,10 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("nvidia_nim", include_str!("../specs/nvidia_nim.toml")),
     ("sail", include_str!("../specs/sail.toml")),
     ("codestral", include_str!("../specs/codestral.toml")),
+    (
+        "text-completion-codestral",
+        include_str!("../specs/text-completion-codestral.toml"),
+    ),
     ("infinity", include_str!("../specs/infinity.toml")),
     ("serper", include_str!("../specs/serper.toml")),
     ("nimble", include_str!("../specs/nimble.toml")),
