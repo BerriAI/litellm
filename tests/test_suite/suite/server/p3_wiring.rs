@@ -480,6 +480,11 @@ impl Gateway {
         &self.pool
     }
 
+    /// The base64 key material of the KEK `k1` of this gateway (test only).
+    pub(crate) fn kek_material(&self) -> &str {
+        self.fx.kek_material()
+    }
+
     /// The per-case database the server runs on.
     pub(crate) fn db(&self) -> &litellm_test_suite::pg::TestDb {
         &self.fx.db

@@ -134,3 +134,82 @@ async fn rolling_restart_drains_ordinary_calls_within_the_grace() {
         rust_decimal::Decimal::ZERO
     );
 }
+
+/// Background Responses (design 13, 8.18.4.1): a background execution that outlasts
+/// `shutdown_grace` is cancelled upstream by the draining instance and settled as `failed`
+/// (`gateway_shutdown`) with `partial_evidence`; there is no hand-over to another instance. The
+/// other instance serves the final state.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
+    let upstream = Upstream::start(Duration::from_secs(60)).await;
+    let mut gateway = Gateway::open_configured(
+        "e2e_drills_rolling_background",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, _| {},
+    )
+    .await;
+    let key = gateway.key().to_owned();
+    let peer = gateway.spawn_peer("e2e_drills_rolling_background_peer", |_| {});
+    peer.wait_ready(STARTUP).await.unwrap();
+    gateway.wait_for_group(&peer).await;
+
+    let client = reqwest::Client::new();
+    let created = client
+        .post(format!("{}/v1/responses", gateway.server().base_url()))
+        .bearer_auth(&key)
+        .header("content-type", "application/json")
+        .body(r#"{"model":"chat-main","input":"hi","background":true,"store":true}"#)
+        .send()
+        .await
+        .unwrap();
+    let status = created.status().as_u16();
+    let body: serde_json::Value = created.json().await.unwrap();
+    assert!(status == 200 || status == 202, "{status} {body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    upstream.wait_for_calls(1).await;
+
+    gateway.server.sigterm().unwrap();
+    let exit = gateway.server.wait_exit(WORST_SHUTDOWN).await.unwrap();
+    assert_eq!(exit.code(), Some(0), "{}", gateway.server.output_text());
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let ended = loop {
+        let read = client
+            .get(format!("{}/v1/responses/{id}", peer.base_url()))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let read: serde_json::Value = read.json().await.unwrap_or_default();
+        if read["status"] == "failed" {
+            break read;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the response never ended: {read}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    assert_eq!(ended["error"]["code"], "gateway_shutdown", "{ended}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let settled = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations
+                WHERE state = 'settled' AND settlement_basis = 'partial_evidence'"#
+        )
+        .fetch_one(gateway.pool())
+        .await
+        .unwrap();
+        if settled == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no partial-evidence settlement, found {settled}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}

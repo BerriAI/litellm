@@ -38,6 +38,16 @@ pub(crate) enum Command {
         #[arg(long)]
         actor: String,
     },
+    /// Re-applies the key revocations and response deletions the original timeline recorded after
+    /// the restore point (JSON lines). Runs only with `billing.maintenance = true`; idempotent.
+    RestoreGate {
+        /// The file: one `{"kind":"key_revoked","key_id":...}` or `{"kind":"response_deleted",...}` per line.
+        #[arg(long)]
+        file: PathBuf,
+        /// Email of an active platform administrator of the database.
+        #[arg(long)]
+        actor: String,
+    },
     /// Prints the hash of the database schema this binary was built for.
     SchemaHash,
     /// Prints an OpenAPI document (`xtask openapi` writes both for the console).
