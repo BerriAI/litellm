@@ -1,6 +1,6 @@
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -152,6 +152,36 @@ def test_missing_prompt_eval_count_is_logged(
 
     assert response.usage.prompt_tokens == prompt_tokens
     assert (level, message) in [(record.levelno, record.getMessage()) for record in caplog.records]
+
+
+class _ThreeTokenEncoder:
+    def encode(self, text: str, /) -> Sequence[int]:
+        return (0, 0, 0)
+
+
+@pytest.mark.parametrize("reported", [None, "5", 5.0, [5]])
+def test_non_integer_prompt_eval_count_is_estimated_with_encoding(reported: object) -> None:
+    response: Final = _process_ollama_embedding_response(
+        response_json={"embeddings": [[0.1, 0.2]], "prompt_eval_count": reported},
+        prompts=["hello"],
+        model="nomic-embed-text",
+        model_response=EmbeddingResponse(),
+        encoding=_ThreeTokenEncoder(),
+    )
+
+    assert response.usage == litellm.Usage(prompt_tokens=3, completion_tokens=0, total_tokens=3)
+
+
+def test_integer_prompt_eval_count_is_reported_instead_of_estimated() -> None:
+    response: Final = _process_ollama_embedding_response(
+        response_json={"embeddings": [[0.1, 0.2]], "prompt_eval_count": 7},
+        prompts=["hello"],
+        model="nomic-embed-text",
+        model_response=EmbeddingResponse(),
+        encoding=_ThreeTokenEncoder(),
+    )
+
+    assert response.usage == litellm.Usage(prompt_tokens=7, completion_tokens=0, total_tokens=7)
 
 
 @pytest.mark.asyncio

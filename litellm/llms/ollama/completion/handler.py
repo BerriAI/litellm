@@ -6,11 +6,11 @@ Ollama /chat/completion calls handled in llm_http_handler.py
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import Final, Protocol, TypedDict
 
 import httpx
 from pydantic import TypeAdapter
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly
 
 import litellm
 from litellm._logging import verbose_logger
@@ -32,10 +32,6 @@ class OllamaEmbeddingResponse(TypedDict):
 
     embeddings: ReadOnly[list[list[float]]]
     prompt_eval_count: ReadOnly[NotRequired[int]]
-
-
-class _UsageFields(TypedDict, total=False, extra_items=object):
-    pass
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -71,7 +67,8 @@ def _process_ollama_embedding_response(
     for idx, emb in enumerate(iter_items(embeddings)):
         output_data.append({"object": "embedding", "index": idx, "embedding": emb})
 
-    input_tokens = require_get(response_json).get("prompt_eval_count", None)
+    reported_tokens: Final = require_get(response_json).get("prompt_eval_count", None)
+    input_tokens = reported_tokens if isinstance(reported_tokens, int) else None
 
     if input_tokens is None:
         if encoding is not None:
@@ -85,13 +82,11 @@ def _process_ollama_embedding_response(
     model_response.data = output_data
     model_response.model = "ollama/" + model
     model_response.usage = litellm.Usage(
-        **_UsageFields(
-            prompt_tokens=input_tokens,
-            completion_tokens=0,
-            total_tokens=input_tokens,
-            prompt_tokens_details=None,
-            completion_tokens_details=None,
-        )
+        prompt_tokens=input_tokens,
+        completion_tokens=0,
+        total_tokens=input_tokens,
+        prompt_tokens_details=None,
+        completion_tokens_details=None,
     )
     return model_response
 
