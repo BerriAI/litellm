@@ -4,8 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use futures_util::future::BoxFuture;
@@ -14,7 +14,7 @@ use litellm_api_http::admin::{cache, health, provider_connections, system};
 use litellm_app::admin::cache::CacheAdminService;
 use litellm_app::admin::health::{HealthAdmin, HealthParts, PodLookup};
 use litellm_app::admin::provider_connections::ProviderConnections;
-use litellm_app::admin::system::SystemService;
+use litellm_app::admin::system::{DropWindow, SystemService};
 use litellm_app::config::SnapshotHandle;
 use litellm_app::inference::CredentialResolver;
 use litellm_app::jobs::{ActiveProbe, ProbeServices};
@@ -51,6 +51,7 @@ use litellm_ports::provider_connections::{
 };
 use litellm_ports::secrets::KekId;
 use litellm_ports::system_admin::{DependencyStatus, SystemProbe};
+use litellm_ports::telemetry::ServiceMetrics;
 use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
 
 use crate::config::BootstrapConfig;
@@ -77,6 +78,8 @@ pub(crate) struct OpsParts<'a> {
     pub(crate) kek_ids: BTreeSet<KekId>,
     pub(crate) credential_service: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
     pub(crate) team_sealer: Arc<PgTeamSealer>,
+    /// The service metrics whose request log drop counter the system warning reads.
+    pub(crate) metrics: Arc<dyn ServiceMetrics>,
 }
 
 /// K8s pod discovery of the outbound clients, asked afresh.
@@ -111,6 +114,8 @@ struct ServerProbe {
     otlp_configured: bool,
     secret_backends: Vec<&'static str>,
     heartbeat_ttl: Duration,
+    metrics: Arc<dyn ServiceMetrics>,
+    drops: Mutex<DropWindow>,
 }
 
 fn millis(elapsed: Duration) -> Option<u64> {
@@ -131,7 +136,9 @@ impl SystemProbe for ServerProbe {
     }
 
     fn dropped_request_logs(&self) -> Option<u64> {
-        None
+        let total = self.metrics.request_log_dropped_total();
+        let mut drops = self.drops.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(drops.observe(Instant::now(), total))
     }
 
     fn loaded_keks(&self) -> Vec<KekId> {
@@ -239,6 +246,7 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
         kek_ids,
         credential_service,
         team_sealer,
+        metrics,
     } = parts;
     let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).map_err(fail(
         OPS_ROUTES,
@@ -293,6 +301,13 @@ pub(crate) fn routes(parts: OpsParts<'_>) -> Result<Router, StartupError> {
                 otlp_configured: cfg.telemetry.otlp.configured(),
                 secret_backends: configured_backends(cfg),
                 heartbeat_ttl: cfg.heartbeat.ttl,
+                drops: Mutex::new(DropWindow::new(
+                    cfg.request_log.drop_warning_window,
+                    cfg.request_log.drop_warning_threshold,
+                    Instant::now(),
+                    metrics.request_log_dropped_total(),
+                )),
+                metrics,
             },
             PgAuditSink::new(pools),
             SystemClock,

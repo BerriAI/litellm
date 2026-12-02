@@ -10,6 +10,7 @@ use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, 
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
+use litellm_api_http::inference::traces::{self, TracesApi};
 use litellm_api_http::search::{self, SearchApi};
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
@@ -23,6 +24,7 @@ use litellm_app::inference::search::{
     SearchToolService,
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
+use litellm_app::platform::traces::TraceService;
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
@@ -36,6 +38,7 @@ use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
+use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
 use litellm_ports::passthrough::PassthroughCredentials;
@@ -148,6 +151,31 @@ where
         max_body_bytes: edge.max_body_bytes,
         tasks: services.tasks.clone(),
         shutdown: edge.shutdown.clone(),
+    })
+}
+
+/// The `/v1/traces*` read routes over the request log (design §8.23.13): inference-key
+/// authentication like every data-plane route, the scope decided per caller by the use case.
+pub(crate) fn trace_routes<A>(
+    pools: &PgPools,
+    services: &PipelineServices<A>,
+    edge: &Edge,
+    cfg: litellm_app::platform::traces::TraceConfig,
+    statement_timeout: std::time::Duration,
+) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    traces::router(TracesApi {
+        auth: Arc::new(services.auth.clone()),
+        service: Arc::new(TraceService::new(
+            PgTraceRepo::new(pools, statement_timeout),
+            SystemClock,
+            cfg,
+        )),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
     })
 }
 

@@ -4071,6 +4071,13 @@ pub(crate) struct RequestLogSection {
     /// Days the rollup tables and the health checks are kept.
     pub(crate) rollup_days: u32,
     pub(crate) health_check_days: u32,
+    /// The system warning "request logs are being dropped" (design §8.26.6) fires when more than
+    /// `drop_warning_threshold` records were dropped within the last `drop_warning_window`.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) drop_warning_window: Duration,
+    pub(crate) drop_warning_threshold: u64,
+    /// Most spans one `GET /v1/traces/{trace_id}` returns.
+    pub(crate) trace_max_spans: u32,
 }
 
 impl Default for RequestLogSection {
@@ -4094,6 +4101,9 @@ impl Default for RequestLogSection {
             query_statement_timeout: Duration::from_secs(10),
             rollup_days: 400,
             health_check_days: 90,
+            drop_warning_window: Duration::from_secs(300),
+            drop_warning_threshold: 0,
+            trace_max_spans: 1_000,
         }
     }
 }
@@ -4126,11 +4136,18 @@ impl RequestLogSection {
                 self.auth_failure_per_ip_per_minute,
             ),
             ("request_log.rollup_days", self.rollup_days),
+            ("request_log.trace_max_spans", self.trace_max_spans),
             ("request_log.health_check_days", self.health_check_days),
         ] {
             if value == 0 {
                 return Err(invalid(key, "must be at least 1"));
             }
+        }
+        if self.drop_warning_window.is_zero() {
+            return Err(invalid(
+                "request_log.drop_warning_window",
+                "must be greater than zero",
+            ));
         }
         if self.batch_interval > self.shutdown_grace {
             return Err(invalid(

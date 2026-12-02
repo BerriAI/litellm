@@ -521,3 +521,40 @@ async fn org_admin_gets_403_on_every_system_route() {
     })
     .await;
 }
+
+#[test]
+fn drops_inside_the_window_above_the_threshold_raise_the_warning_and_zero_drops_none() {
+    use litellm_app::admin::system::DropWindow;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    let warnings = |dropped: u64| {
+        kinds(&OpsSnapshot {
+            dropped_request_logs: Some(dropped),
+            ..snapshot()
+        })
+    };
+    // Window of 60 s, threshold 2; the counter was 100 when the window object was made.
+    let mut window = DropWindow::new(Duration::from_secs(60), 2, start, 100);
+    assert!(
+        warnings(window.observe(at(10), 100)).is_empty(),
+        "zero drops: no warning"
+    );
+    assert!(
+        warnings(window.observe(at(20), 102)).is_empty(),
+        "two drops do not exceed a threshold of two"
+    );
+    assert_eq!(
+        warnings(window.observe(at(30), 103)),
+        ["request_logs_dropping"],
+        "three drops in the window exceed it"
+    );
+    // The drops age out: after the window passes with no new ones, the warning is gone.
+    assert!(window.observe(at(200), 103).eq(&0));
+    assert!(warnings(window.observe(at(260), 103)).is_empty());
+    // Drops that happened before the object existed never count.
+    let mut late = DropWindow::new(Duration::from_secs(60), 0, at(300), 5_000);
+    assert_eq!(late.observe(at(301), 5_000), 0);
+    assert_eq!(late.observe(at(302), 5_001), 1);
+}

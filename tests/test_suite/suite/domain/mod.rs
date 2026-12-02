@@ -38,6 +38,7 @@ mod mcp_semantic;
 mod mcp_session;
 mod mcp_stdio;
 mod models;
+mod traces;
 mod money;
 mod net;
 mod oauth;

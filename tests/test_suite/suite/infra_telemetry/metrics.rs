@@ -545,3 +545,19 @@ fn request_log_stream_bodies_over_the_bound_are_counted() {
         "{text}"
     );
 }
+
+#[test]
+fn request_log_drops_are_read_back_from_the_counter_over_every_reason() {
+    use litellm_ports::telemetry::ServiceMetrics;
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    assert_eq!(registry.request_log_dropped_total(), 0);
+    registry.request_log_dropped("queue_full", 3);
+    registry.request_log_dropped("write_failed", 2);
+    registry.request_log_dropped("shutdown", 1);
+    assert_eq!(registry.request_log_dropped_total(), 6);
+    let text = registry.render();
+    assert!(
+        text.contains("litellm_request_log_dropped_total{reason=\"queue_full\"} 3"),
+        "{text}"
+    );
+}
