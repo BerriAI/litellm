@@ -233,6 +233,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
+    supports_per_turn_effort: ReadOnly[bool | None]
     supports_server_side_fallback: ReadOnly[bool | None]
     supports_mid_conversation_system: bool | None
     supports_url_context: bool | None
@@ -3654,6 +3655,7 @@ class StandardLoggingHiddenParams(TypedDict):
     batch_successful_requests: ReadOnly[int | None]
     batch_failed_requests: ReadOnly[int | None]
     upstream_provider: ReadOnly[NotRequired[str | None]]
+    provider_response_id: ReadOnly[NotRequired[str | None]]
     litellm_model_name: str | None  # the model name sent to the provider by litellm
     usage_object: dict | None
 
@@ -4435,6 +4437,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_bedrock_native_structured_output",
         "supports_bedrock_native_structured_output_by_default",
         "supports_per_turn_control",
+        "supports_per_turn_effort",
         "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",
@@ -4727,7 +4730,11 @@ all_litellm_params = [  # rebind-ok: two star imports in litellm/__init__.py re-
 
 
 def is_litellm_owned_kwarg(name: str) -> bool:
-    return name in all_litellm_params or name.startswith(INTERNAL_KWARG_PREFIX)
+    return (
+        name in all_litellm_params
+        or name.startswith(INTERNAL_KWARG_PREFIX)
+        or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(name) is not None
+    )
 
 
 class KeyGenerationConfig(TypedDict, total=False):

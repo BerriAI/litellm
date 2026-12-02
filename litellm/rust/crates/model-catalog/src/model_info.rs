@@ -163,6 +163,7 @@ pub struct ModelInfoFields {
     pub thinking_always_on: Option<bool>,
     pub supports_tool_search: Option<bool>,
     pub supports_mid_conversation_system: Option<bool>,
+    pub supports_per_turn_effort: Option<bool>,
     pub supports_anthropic_thinking_payload: Option<bool>,
     pub supports_anthropic_compaction: Option<bool>,
     pub supports_anthropic_user_profile_id: Option<bool>,

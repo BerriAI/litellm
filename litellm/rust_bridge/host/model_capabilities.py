@@ -114,6 +114,7 @@ def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str)
         "supports_speed": AnthropicConfig._model_supports_speed_param(resolved_model, provider),  # pyright: ignore[reportPrivateUsage]  # same gate the handler applies
         "supports_mid_conversation_system": supports("supports_mid_conversation_system"),
         "supports_anthropic_user_profile_id": supports("supports_anthropic_user_profile_id"),
+        "supports_per_turn_effort": supports("supports_per_turn_effort"),
         "effort_tiers": {level: tier(level) for level in ("minimal", "low", "medium", "high", "xhigh", "max")},
     }
 

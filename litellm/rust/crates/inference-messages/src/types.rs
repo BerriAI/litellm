@@ -241,6 +241,7 @@ mod tests {
                 supports_speed: true,
                 supports_mid_conversation_system: false,
                 supports_anthropic_user_profile_id: true,
+                supports_per_turn_effort: false,
                 bedrock: Default::default(),
                 effort_tiers: SupportedEffortTiers {
                     minimal: false,

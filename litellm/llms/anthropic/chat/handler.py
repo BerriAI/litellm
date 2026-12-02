@@ -85,6 +85,7 @@ from ..common_utils import (
     process_anthropic_headers,
     refusal_params,
     stop_reason_provider_specific_fields,
+    supports_per_turn_effort,
 )
 from .transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
@@ -610,6 +611,11 @@ class AnthropicChatCompletion(BaseLLM):
                     drop_params=litellm_params.get("drop_params"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm_params is the handler's bare dict
                     model=model,
                     provider=custom_llm_provider,
+                    supports_per_turn_effort=supports_per_turn_effort(
+                        model,
+                        custom_llm_provider,
+                        litellm_params,  # pyright: ignore[reportUnknownArgumentType]  # litellm_params is the handler's bare dict
+                    ),
                 )
             )
             logging_obj.pre_call(
