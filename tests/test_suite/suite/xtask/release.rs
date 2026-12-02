@@ -9,9 +9,9 @@ use ::xtask::parity::results::{Run, SkipRow, TestOutcome};
 use ::xtask::parity::rows::{Row, RowId, RowStatus};
 use ::xtask::release::{
     CARGO_STATIC, Context, OPPORTUNISTIC_REASON, Report, SKIPPED_FILE, Stage, StageResult,
-    TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_skipped, check_test_args, child_command,
-    interpreter_violation, path_has_python, plan, preconditions, remove_stale_skipped,
-    sdk_lock_versions, write_report,
+    TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_cleanup_attestation, check_skipped,
+    check_test_args, child_command, cutover, interpreter_violation, path_has_python, plan,
+    preconditions, remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -299,6 +299,7 @@ fn sample_report() -> Report {
         n_min: Some(10),
         replay_samples: Some(20),
         open_rows: vec!["A1:y".to_owned()],
+        cutover: None,
     }
 }
 
@@ -328,6 +329,7 @@ fn report_carries_every_field_the_design_names() {
         "n_min",
         "replay_samples",
         "open_rows",
+        "cutover",
     ] {
         assert!(json.get(key).is_some(), "{key}");
     }
@@ -368,4 +370,150 @@ fn rc_report_round_trips_into_the_ratchet_rc_report() {
     let loaded = load_rc_report(&dir.join("report.json")).unwrap();
     assert_eq!(loaded.source_tip, "aaaa");
     assert_eq!(loaded.head_at_report, "bbbb");
+}
+
+mod cutover_state {
+    use super::*;
+
+    fn stage(stage: Stage, ok: bool) -> StageResult {
+        StageResult {
+            stage,
+            ok,
+            detail: String::new(),
+        }
+    }
+
+    fn all_stages_ok() -> Vec<StageResult> {
+        plan(Profile::Cutover)
+            .into_iter()
+            .map(|s| stage(s, true))
+            .collect()
+    }
+
+    const ATTESTED: &str = "expected = [\"production\"]\n\n[[environment]]\nname = \"production\"\nchecked_by = \"lead\"\nchecked_at = \"2026-12-20\"\npython_instances = 0\npython_images = 0\npython_deploy_configs = 0\npython_ops_scripts = 0\n";
+
+    #[test]
+    fn cutover_profile_fails_while_any_row_is_open() {
+        let green = cutover(&all_stages_ok(), &[], true, true);
+        assert!(green.all_green(), "{:?}", green.failing());
+        let open = cutover(&all_stages_ok(), &["A1:x".to_owned()], true, true);
+        assert!(!open.no_open_rows);
+        assert_eq!(open.failing(), ["no_open_rows"]);
+        let mut stages = all_stages_ok();
+        for s in &mut stages {
+            if s.stage == Stage::Parity {
+                s.ok = false;
+            }
+        }
+        let parity_failed = cutover(&stages, &[], true, true);
+        assert!(!parity_failed.no_open_rows && !parity_failed.artifacts_valid);
+    }
+
+    #[test]
+    fn every_condition_is_read_from_its_own_stage_and_a_missing_stage_is_not_ok() {
+        for (failing_stage, condition) in [
+            (Stage::StrictRun, "gates_green"),
+            (Stage::Coverage, "gates_green"),
+            (Stage::ReplayGate, "replay_fresh"),
+            (Stage::BenchVerdicts, "bench_conforming"),
+            (Stage::DrillRecords, "drills_recorded"),
+            (Stage::LiveDebts, "live_debts_cleared"),
+            (Stage::ImageScan, "python_free_path"),
+            (Stage::Preconditions, "python_free_path"),
+        ] {
+            let mut stages = all_stages_ok();
+            stages.retain(|s| s.stage != failing_stage);
+            let state = cutover(&stages, &[], true, true);
+            assert_eq!(state.failing(), [condition], "{failing_stage:?}");
+        }
+        assert_eq!(cutover(&[], &[], true, true).failing().len(), 8);
+        assert_eq!(
+            cutover(&all_stages_ok(), &[], false, true).failing(),
+            ["version_ga"]
+        );
+        assert_eq!(
+            cutover(&all_stages_ok(), &[], true, false).failing(),
+            ["cleanup_attested"]
+        );
+    }
+
+    #[test]
+    fn cutover_profile_fails_without_a_cleanup_attestation() {
+        assert!(check_cleanup_attestation(ATTESTED).is_ok());
+        assert!(check_cleanup_attestation("").is_err());
+        assert!(check_cleanup_attestation("expected = []\n").is_err());
+        let shipped =
+            std::fs::read_to_string(workspace_root().join("docs/release/cleanup-attestation.toml"))
+                .unwrap();
+        let err = check_cleanup_attestation(&shipped).unwrap_err().to_string();
+        assert!(err.contains("no environment has been attested"), "{err}");
+    }
+
+    #[test]
+    fn a_cleanup_attestation_with_a_gap_a_leftover_or_a_blank_field_is_refused() {
+        for (needle, replacement, expected) in [
+            (
+                "expected = [\"production\"]",
+                "expected = [\"production\", \"staging\"]",
+                "staging",
+            ),
+            ("python_images = 0", "python_images = 1", "still has Python"),
+            ("checked_by = \"lead\"", "checked_by = \" \"", "blank"),
+            (
+                "checked_at = \"2026-12-20\"",
+                "checked_at = \"soon\"",
+                "unreadable date",
+            ),
+            (
+                "python_ops_scripts = 0",
+                "python_ops_scripts = 0\nextra = 1",
+                "extra",
+            ),
+        ] {
+            let text = ATTESTED.replace(needle, replacement);
+            assert_ne!(text, ATTESTED, "{needle}");
+            let err = check_cleanup_attestation(&text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{needle}: {err}");
+        }
+        let twice = format!(
+            "{ATTESTED}\n{}",
+            &ATTESTED[ATTESTED.find("[[environment]]").unwrap()..]
+        );
+        assert!(
+            check_cleanup_attestation(&twice)
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
+    }
+
+    #[test]
+    fn the_workspace_version_decides_ga_by_its_major() {
+        let manifest = |version: &str| format!("[workspace.package]\nversion = \"{version}\"\n");
+        assert!(workspace_version_is_ga(&manifest("1.0.0")).unwrap());
+        assert!(workspace_version_is_ga(&manifest("2.3.1")).unwrap());
+        assert!(!workspace_version_is_ga(&manifest("0.9.4")).unwrap());
+        assert!(workspace_version_is_ga("[workspace]\n").is_err());
+        assert!(workspace_version_is_ga(&manifest("x.y")).is_err());
+    }
+
+    #[test]
+    fn the_report_lists_every_cutover_condition_only_for_the_cutover_profile() {
+        let dir = dist_dir("release_report_cutover").unwrap();
+        let mut report = sample_report();
+        write_report(&report, &dir).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert!(json["cutover"].is_null());
+        report.cutover = Some(cutover(&all_stages_ok(), &["A1:y".to_owned()], true, false));
+        write_report(&report, &dir).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(json["cutover"].as_object().unwrap().len(), 10);
+        assert_eq!(json["cutover"]["no_open_rows"], false);
+        assert_eq!(json["cutover"]["cleanup_attested"], false);
+        assert_eq!(json["cutover"]["gates_green"], true);
+        let markdown = std::fs::read_to_string(dir.join("report.md")).unwrap();
+        assert!(markdown.contains("- cleanup_attested: FAILED"));
+    }
 }
