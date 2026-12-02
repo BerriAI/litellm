@@ -1,6 +1,6 @@
 import json
 import types
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
@@ -201,7 +201,8 @@ def _stream_decoder(
     json_mode: bool | None,
     sync_stream: bool,
     response_format_schema: ResponseFormatSchema | None = None,
-    original_tool_names: Mapping[str, str] = _NO_TOOL_RENAMES,
+    optional_params: Mapping[str, object] | None = None,
+    messages: Iterable[object] = (),
 ) -> "AWSEventStreamDecoder":
     if bedrock_invoke_provider == "anthropic":
         return AmazonAnthropicClaudeStreamDecoder(
@@ -214,7 +215,11 @@ def _stream_decoder(
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider == "moonshot":
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
-    return AWSEventStreamDecoder(model=model, json_mode=json_mode, original_tool_names=original_tool_names)
+    return AWSEventStreamDecoder(
+        model=model,
+        json_mode=json_mode,
+        original_tool_names=converse_original_tool_names(optional_params or {}, messages),
+    )
 
 
 async def make_call(
@@ -260,9 +265,6 @@ async def make_call(
                 response=response,
             )
 
-        original_tool_names: Final = converse_original_tool_names(
-            optional_params or {}, _MESSAGES.validate_python(messages)
-        )
         if fake_stream:
             model_response: Final[ModelResponse] = litellm.AmazonConverseConfig()._transform_response(
                 model=model,
@@ -275,7 +277,9 @@ async def make_call(
                 data=data,
                 messages=messages,
                 encoding=litellm.encoding,
-                original_tool_names=original_tool_names,
+                original_tool_names=converse_original_tool_names(
+                    optional_params or {}, _MESSAGES.validate_python(messages)
+                ),
             )
             completion_stream: MockResponseIterator | AsyncIterator[GChunk | ModelResponseStream | dict] = (
                 MockResponseIterator(model_response=model_response, json_mode=json_mode)
@@ -287,7 +291,8 @@ async def make_call(
                 json_mode=json_mode,
                 sync_stream=False,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
-                original_tool_names=original_tool_names,
+                optional_params=optional_params,
+                messages=_MESSAGES.validate_python(messages),
             )
             completion_stream = decoder.aiter_bytes(
                 aiter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
@@ -361,9 +366,6 @@ def make_sync_call(
                 response=response,
             )
 
-        original_tool_names: Final = converse_original_tool_names(
-            optional_params or {}, _MESSAGES.validate_python(messages)
-        )
         if fake_stream:
             model_response: Final[ModelResponse] = litellm.AmazonConverseConfig()._transform_response(
                 model=model,
@@ -376,7 +378,9 @@ def make_sync_call(
                 data=data,
                 messages=messages,
                 encoding=litellm.encoding,
-                original_tool_names=original_tool_names,
+                original_tool_names=converse_original_tool_names(
+                    optional_params or {}, _MESSAGES.validate_python(messages)
+                ),
             )
             completion_stream: MockResponseIterator | Iterator[GChunk | ModelResponseStream | dict] = (
                 MockResponseIterator(model_response=model_response, json_mode=json_mode)
@@ -388,7 +392,8 @@ def make_sync_call(
                 json_mode=json_mode,
                 sync_stream=True,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
-                original_tool_names=original_tool_names,
+                optional_params=optional_params,
+                messages=_MESSAGES.validate_python(messages),
             )
             completion_stream = decoder.iter_bytes(
                 response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers

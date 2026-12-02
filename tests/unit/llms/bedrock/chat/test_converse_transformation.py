@@ -12345,8 +12345,8 @@ def test_converse_never_blames_thinking_blocks_for_another_fields_type_error(
 
 
 _TOOL_NAME_ROUTES: Final = (
-    pytest.param("bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0", id="converse"),
-    pytest.param("bedrock/invoke/us.amazon.nova-pro-v1:0", id="nova-invoke"),
+    pytest.param("bedrock/converse/us.anthropic.claude-sonnet-5-5", id="converse"),
+    pytest.param("bedrock/invoke/us.amazon.nova-2-lite-v1:0", id="nova-invoke"),
 )
 _ASK_FOR_WEATHER: Final = ({"role": "user", "content": "Weather in Paris?"},)
 
