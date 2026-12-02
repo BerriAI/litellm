@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     is_unrendered_block_without_text,
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
+    tool_reference_text,
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
@@ -111,6 +112,11 @@ _HIDDEN_RESPONSES_FIELDS: Final = frozenset(
         "top_logprobs",
     )
 )
+
+
+def _tool_reference_as_text(item: object) -> object:
+    reference_text: Final = tool_reference_text(item)
+    return item if reference_text is None else reference_text
 
 
 def _strip_prompt_cache_breakpoint_from_content_block(value: object) -> object:
@@ -1906,7 +1912,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             return result
         elif isinstance(content, list):
             result = []
-            for i, item in enumerate(content):
+            for i, item in enumerate(map(_tool_reference_as_text, content)):
                 verbose_logger.debug("Chat provider: Processing content item %s: %s = %s", i, type(item), item)
                 if isinstance(item, str):
                     converted = self._convert_content_str_to_input_text(item, role)
@@ -1961,9 +1967,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                             result.append(converted)
                             verbose_logger.debug("Chat provider:   file -> %s", converted)
                         elif item_type == "tool_reference":
-                            verbose_logger.debug(
-                                "Chat provider:   tool_reference has no responses API equivalent; skipped"
-                            )
+                            verbose_logger.debug("Chat provider:   tool_reference without a tool_name; skipped")
                         elif item_type in [
                             "input_text",
                             "input_image",
