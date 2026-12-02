@@ -60,7 +60,7 @@ def _parameters(body: Mapping[str, object]) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def test_gcp_costs_are_the_usd_cost_net_of_credits_of_each_day_in_the_export():
+async def test_gcp_costs_are_the_usd_cost_net_of_credits_of_each_day_in_the_export() -> None:
     api = _FakeBigQuery(_rows(("2026-09-20", "USD", "12.5"), ("2026-09-21", "USD", "0.25")))
 
     costs = await _fetch(api)
@@ -83,7 +83,7 @@ async def test_gcp_costs_are_the_usd_cost_net_of_credits_of_each_day_in_the_expo
 
 
 @pytest.mark.asyncio
-async def test_gcp_costs_are_scoped_to_the_configured_services_and_projects():
+async def test_gcp_costs_are_scoped_to_the_configured_services_and_projects() -> None:
     api = _FakeBigQuery(_rows())
 
     costs = await _fetch(
@@ -106,7 +106,7 @@ async def test_gcp_costs_are_scoped_to_the_configured_services_and_projects():
     ["billing_export.gcp_billing_export_v1", "p.d.t` WHERE TRUE; DROP TABLE `p.d.t", "p.d.t.extra", ""],
 )
 @pytest.mark.asyncio
-async def test_a_table_that_is_not_a_plain_name_is_refused_before_any_request(table: str):
+async def test_a_table_that_is_not_a_plain_name_is_refused_before_any_request(table: str) -> None:
     api = _FakeBigQuery(_rows())
 
     result = await _fetch(api, table=table)
@@ -141,7 +141,9 @@ async def test_a_table_that_is_not_a_plain_name_is_refused_before_any_request(ta
     ],
 )
 @pytest.mark.asyncio
-async def test_an_unreadable_gcp_bill_is_a_failure_never_a_zero_bill(answer, detail: str):
+async def test_an_unreadable_gcp_bill_is_a_failure_never_a_zero_bill(
+    answer: dict[str, object] | httpx.Response | Exception, detail: str
+) -> None:
     result = await _fetch(_FakeBigQuery(answer))
 
     assert isinstance(result, GcpBillingExportRequestFailed)
@@ -149,7 +151,7 @@ async def test_an_unreadable_gcp_bill_is_a_failure_never_a_zero_bill(answer, det
 
 
 @pytest.mark.asyncio
-async def test_a_failed_google_token_lookup_is_reported_without_a_request():
+async def test_a_failed_google_token_lookup_is_reported_without_a_request() -> None:
     api = _FakeBigQuery(_rows())
 
     async def no_token(project_id: str) -> str:
