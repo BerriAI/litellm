@@ -879,7 +879,12 @@ fn the_manifest_schema_the_registry_and_the_driver_agree() {
         let batch = entry.batch.as_ref().unwrap();
         let policy = driver.batch_policy();
         assert_eq!(policy.max_events, batch.max_events as usize, "{id}");
-        assert_eq!(entry.secrets, [sink.secret_name()], "{id}");
+        // azure_blob signs with the AD client secret or, alternatively, the storage account key.
+        let secrets: &[&str] = match sink {
+            Sink::Adls => &["client_secret", "account_key"],
+            _ => &[sink.secret_name()],
+        };
+        assert_eq!(entry.secrets, secrets, "{id}");
         let consumes: &[&str] = match sink {
             Sink::Gcs | Sink::Pubsub => &["usage", "usage_failed"],
             Sink::Adls | Sink::Sentinel => &["usage", "usage_failed", "admin_audit"],
