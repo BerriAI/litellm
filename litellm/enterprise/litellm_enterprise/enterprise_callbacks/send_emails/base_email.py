@@ -69,7 +69,7 @@ _BUDGET_ALERT_CLAIMS_TARGET: Final = "budget_alert_claims"
 def _render_email_body(
     template: str, default_message: str, default_instructions: str, params: EmailParams, **event_values: str
 ) -> str:
-    values = dict(
+    values: Final = dict(
         email_logo_url=params.logo_url,
         recipient_email=params.recipient_email,
         base_url=params.base_url,
@@ -81,7 +81,7 @@ def _render_email_body(
     def render_copy(custom: str | None, default: str) -> str:
         if custom is None:
             return default.format(**values)
-        escaped = "<br>".join(html.escape(custom).splitlines())
+        escaped: Final = "<br>".join(html.escape(custom).splitlines())
         return f"<p>{escaped}</p>"
 
     return template.format(
@@ -885,7 +885,7 @@ class BaseEmailLogger(CustomLogger):
                 user_id=user_id, base_url=base_url
             )
 
-        copy_suffix = {
+        copy_suffix: Final = {
             EmailEvent.new_user_invitation: "INVITATION",
             EmailEvent.virtual_key_created: "KEY_CREATED",
             EmailEvent.virtual_key_rotated: "KEY_ROTATED",
@@ -894,14 +894,14 @@ class BaseEmailLogger(CustomLogger):
         def get_body_copy(field: str) -> str | None:
             if copy_suffix is None:
                 return None
-            setting = f"EMAIL_{field}_{copy_suffix}"
-            value = os.getenv(setting)
+            setting: Final = f"EMAIL_{field}_{copy_suffix}"
+            value: Final = os.getenv(setting)
             if value is None or not value.strip():
                 return None
             return get_custom_or_default(value, "", setting) or None
 
-        message = get_body_copy("MESSAGE")
-        instructions = get_body_copy("INSTRUCTIONS")
+        message: Final = get_body_copy("MESSAGE")
+        instructions: Final = get_body_copy("INSTRUCTIONS")
 
         # If any custom fields were not applied, log a warning
         if unused_custom_fields:
