@@ -132,6 +132,10 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- printf "%s-ui" (include "litellm.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "litellm.controlPlane.fullname" -}}
+{{- printf "%s-control-plane" (include "litellm.fullname" . | trunc 49 | trimSuffix "-") -}}
+{{- end -}}
+
 {{- define "litellm.ui.publicOrigin" -}}
 {{- $origin := .Values.ui.publicUrl | trim | trimSuffix "/" -}}
 {{- if not (regexMatch "^https?://[^/\\s]+$" $origin) -}}
@@ -204,6 +208,12 @@ app.kubernetes.io/component: backend
 app.kubernetes.io/name: {{ include "litellm.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: ui
+{{- end -}}
+
+{{- define "litellm.controlPlane.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "litellm.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: control-plane
 {{- end -}}
 
 {{/*

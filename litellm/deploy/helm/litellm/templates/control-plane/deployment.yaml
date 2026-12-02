@@ -1,0 +1,92 @@
+{{- if .Values.controlPlane.enabled }}
+{{- $controlPlane := .Values.controlPlane }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "litellm.controlPlane.fullname" . }}
+  labels:
+    {{- include "litellm.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: control-plane
+spec:
+  replicas: {{ $controlPlane.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "litellm.controlPlane.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "litellm.controlPlane.selectorLabels" . | nindent 8 }}
+      {{- with $controlPlane.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with $controlPlane.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: control-plane
+          image: {{ include "litellm.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with $controlPlane.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args: [proxy, --control-plane, --host, 0.0.0.0, --port, "4000", --num_workers, "1"]
+          ports:
+            - name: http
+              containerPort: 4000
+          env:
+            {{- include "litellm.masterKeyEnv" . | nindent 12 }}
+            {{- if $controlPlane.dataplanesSecretName }}
+            - name: CONTROL_PLANE_DATAPLANES_FILE
+              value: /app/control-plane/dataplanes.yaml
+            {{- end }}
+            {{- with $controlPlane.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "litellm.envFrom" $controlPlane | nindent 10 }}
+          {{- if $controlPlane.dataplanesSecretName }}
+          volumeMounts:
+            - name: dataplanes
+              mountPath: /app/control-plane
+              readOnly: true
+          {{- end }}
+          {{- with $controlPlane.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $controlPlane.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml $controlPlane.resources | nindent 12 }}
+      {{- if $controlPlane.dataplanesSecretName }}
+      volumes:
+        - name: dataplanes
+          secret:
+            secretName: {{ $controlPlane.dataplanesSecretName | quote }}
+            items:
+              - key: dataplanes.yaml
+                path: dataplanes.yaml
+      {{- end }}
+      {{- with $controlPlane.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $controlPlane.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $controlPlane.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

@@ -1,0 +1,82 @@
+suite: Global Control Plane deployment
+templates:
+  - control-plane/deployment.yaml
+  - control-plane/service.yaml
+  - migrations-job.yaml
+tests:
+  - it: does not deploy the control plane by default
+    values:
+      - ./values/required.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: control-plane/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: control-plane/service.yaml
+
+  - it: serves the Secret-backed static registry without data-plane storage or migrations
+    set:
+      controlPlane.enabled: true
+      controlPlane.dataplanesSecretName: existing-dataplanes
+      controlPlane.envSecrets: [existing-license]
+      gateway.enabled: false
+      gateway.config.create: false
+      backend.enabled: false
+      ui.enabled: false
+      monolith.enabled: false
+      migrationJob.enabled: false
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [proxy, --control-plane, --host, 0.0.0.0, --port, "4000", --num_workers, "1"]
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.template.spec.volumes[0].secret
+          value:
+            secretName: existing-dataplanes
+            items:
+              - key: dataplanes.yaml
+                path: dataplanes.yaml
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: dataplanes
+            mountPath: /app/control-plane
+            readOnly: true
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CONTROL_PLANE_DATAPLANES_FILE
+            value: /app/control-plane/dataplanes.yaml
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: LITELLM_MASTER_KEY
+            valueFrom:
+              secretKeyRef:
+                name: litellm-master-key-secret
+                key: master-key
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].envFrom
+          content:
+            secretRef:
+              name: existing-license
+        template: control-plane/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DATABASE_URL
+          any: true
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.selector["app.kubernetes.io/component"]
+          value: control-plane
+        template: control-plane/service.yaml
+      - hasDocuments:
+          count: 0
+        template: migrations-job.yaml
