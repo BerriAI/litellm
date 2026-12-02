@@ -2380,6 +2380,12 @@ class RustBudgetRepository:
     def find_team_member_default_budget(self, budget_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
 
 @final
+class RustCustomerHierarchyRepository:
+    def __new__(cls, database: RustDatabase) -> RustCustomerHierarchyRepository: ...
+    def member(self, customer_member_id: str) -> Future[str | None]: ...
+    def organizations(self, alias: str) -> Future[list[str]]: ...
+
+@final
 class RustEndUserRepository:
     def __new__(cls, database: RustDatabase) -> RustEndUserRepository: ...
     def find_with_budget_and_object_permission(self, end_user_id: str) -> Future[str | None]: ...
@@ -2839,6 +2845,7 @@ __all__ = [
     "RustCallContext",
     "RustClaimIdentity",
     "RustClickHouseSpendStorage",
+    "RustCustomerHierarchyRepository",
     "RustDatabase",
     "RustDatabaseFailure",
     "RustDenial",

@@ -1641,10 +1641,20 @@ async def test_a_non_admin_cannot_create_an_object_permission_that_grants_apps()
 
 
 @pytest.mark.asyncio
-async def test_a_non_admin_cannot_unlink_an_object_permission_that_grants_apps() -> None:
+async def test_a_non_admin_cannot_unlink_an_object_permission_that_grants_apps(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.object_permission.reader["granting"] = LiteLLM_ObjectPermissionTable(
+        object_permission_id="granting"
+    )
+    rust_auth_stores.object_permission.writer["granting"] = LiteLLM_ObjectPermissionTable(
+        object_permission_id="granting", apps=["chat"]
+    )
+    rust_auth_stores.object_permission.seed("plain", LiteLLM_ObjectPermissionTable(object_permission_id="plain"))
+    prisma: Final = MagicMock()
     with pytest.raises(HTTPException) as denied:
-        await reject_clearing_app_grants("perm-id", False, _stored_apps_prisma(("chat",)))
+        await reject_clearing_app_grants("granting", False, prisma)
     assert denied.value.status_code == 403
-    await reject_clearing_app_grants("perm-id", True, _stored_apps_prisma(("chat",)))
-    await reject_clearing_app_grants("perm-id", False, _stored_apps_prisma(()))
-    await reject_clearing_app_grants(None, False, _stored_apps_prisma(("chat",)))
+    await reject_clearing_app_grants("granting", True, prisma)
+    await reject_clearing_app_grants("plain", False, prisma)
+    await reject_clearing_app_grants(None, False, prisma)

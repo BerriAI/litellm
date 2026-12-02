@@ -24,12 +24,14 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.repositories import rust_database
+from litellm.repositories.customer_hierarchy_repository import CustomerMemberRow, CustomerOrgRow
 from litellm.rust_bridge._rust import (
     RustAccessGroupRepository,
     RustAgentIdentityRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
     RustDatabaseFailure,
+    RustCustomerHierarchyRepository,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
     RustKeyOwnersRepository,
@@ -282,6 +284,21 @@ _END_USER_RESTRICTIONS: Sequence[str] = (
     "default_model",
     "object_permission_id",
 )
+
+
+@dataclass
+class FakeCustomerHierarchyStore:
+    """Customer member rows by ``customer_member_id`` and the organization rows aliases are looked up in."""
+
+    members: dict[str, CustomerMemberRow] = field(default_factory=dict)
+    organization_rows: tuple[CustomerOrgRow, ...] = ()
+
+    async def member(self, customer_member_id: str) -> str | None:
+        found: Final = self.members.get(customer_member_id)
+        return None if found is None else found.model_dump_json()
+
+    async def organizations(self, alias: str) -> list[str]:
+        return [row.model_dump_json() for row in self.organization_rows if row.alias == alias][:2]
 
 
 @dataclass
@@ -765,6 +782,7 @@ class RustAuthStores:
     model_access_group: FakeModelAccessGroupStore = field(default_factory=FakeModelAccessGroupStore)
     budget: FakeBudgetStore = field(default_factory=FakeBudgetStore)
     end_user: FakeEndUserStore = field(default_factory=FakeEndUserStore)
+    customer_hierarchy: FakeCustomerHierarchyStore = field(default_factory=FakeCustomerHierarchyStore)
     user: FakeUserStore = field(default_factory=FakeUserStore)
     team: FakeTeamStore = field(default_factory=FakeTeamStore)
     team_membership: FakeTeamMembershipStore = field(default_factory=FakeTeamMembershipStore)
@@ -785,6 +803,7 @@ class RustAuthStores:
             RustModelAccessGroupRepository: self.model_access_group,
             RustBudgetRepository: self.budget,
             RustEndUserRepository: self.end_user,
+            RustCustomerHierarchyRepository: self.customer_hierarchy,
             RustUserRepository: self.user,
             RustTeamRepository: self.team,
             RustTeamMembershipRepository: self.team_membership,

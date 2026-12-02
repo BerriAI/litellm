@@ -6,10 +6,10 @@ import uuid
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Awaitable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Final
+from typing import Final, TypeVar
 
 import psycopg
 from psycopg import sql
@@ -31,9 +31,11 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.hooks.model_budget_shared_windows import DatabaseSharedWindows
 from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
 from litellm.repositories.accounting_delivery_repository import AccountingDeliveryRepository
+from litellm.repositories import rust_database
 from litellm.repositories.database import Database
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.rust_bridge import _rust
 from litellm.types.utils import ModelResponse, Usage
 from tests.integration._support.database import scratch_database
 
@@ -1850,20 +1852,16 @@ async def test_customer_budget_reset_reloads_cached_hierarchy_spend(
     _seed_customer_hierarchy(parity_database)
     with psycopg.connect(parity_database) as connection:
         connection.execute(sql.SQL("UPDATE {} SET spend=5").format(sql.Identifier(table)))
-    client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
-    await client.db.connect()
-    try:
-        before = await get_customer_hierarchy("member", client, proxy_server.user_api_key_cache)
+    async with _customer_database(parity_database) as client:
+        before = await get_customer_hierarchy("member", proxy_server.user_api_key_cache)
         assert before is not None
         assert next(scope.spend for scope in before.scopes if scope.key == f"customer_{entity}") == 5.0
         await ResetBudgetJob(
             proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client
         ).reset_budget_for_litellm_budget_table()
-        after = await get_customer_hierarchy("member", client, proxy_server.user_api_key_cache)
+        after = await get_customer_hierarchy("member", proxy_server.user_api_key_cache)
         assert after is not None
         assert tuple(scope.spend for scope in after.scopes) == (0.0, 0.0, 0.0)
-    finally:
-        await client.db.disconnect()
 
 
 @pytest.mark.asyncio
@@ -1881,39 +1879,69 @@ async def test_customer_budget_reset_reloads_the_cached_organization_alias_spend
     _seed_customer_hierarchy(parity_database)
     with psycopg.connect(parity_database) as connection:
         connection.execute("UPDATE \"LiteLLM_CustomerOrganizationTable\" SET spend=5, alias='customer-org-alias'")
-    client: Final = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
-    await client.db.connect()
-    try:
-        before: Final = await get_customer_organization_hierarchy(
-            "customer-org-alias", client, proxy_server.user_api_key_cache
-        )
+    async with _customer_database(parity_database) as client:
+        before: Final = await get_customer_organization_hierarchy("customer-org-alias", proxy_server.user_api_key_cache)
         assert isinstance(before, CustomerHierarchyAuth)
         assert tuple(scope.spend for scope in before.scopes) == (5.0,)
         await ResetBudgetJob(
             proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client
         ).reset_budget_for_litellm_budget_table()
-        after: Final = await get_customer_organization_hierarchy(
-            "customer-org-alias", client, proxy_server.user_api_key_cache
-        )
+        after: Final = await get_customer_organization_hierarchy("customer-org-alias", proxy_server.user_api_key_cache)
         assert isinstance(after, CustomerHierarchyAuth)
         assert tuple(scope.spend for scope in after.scopes) == (0.0,)
+
+
+@contextlib.asynccontextmanager
+async def _customer_database(parity_database: str) -> AsyncIterator[PrismaClient]:
+    """The Prisma client the reset job writes through, with the Rust database the hierarchy reads open beside it."""
+    client: Final = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
+    await client.db.connect()
+    database: Final = await Database.open(client, parity_database, None, writer_connections=2, reader_connections=0)
+    try:
+        yield client
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
-class _HeldTable:
-    """A table whose ``find_many`` waits for ``release`` after reading, so a reset can land mid-load."""
+T = TypeVar("T")
 
-    def __init__(self, table: object, reading: asyncio.Event, release: asyncio.Event) -> None:
-        self._table = table
+
+class _HeldHierarchy:
+    """The Rust customer hierarchy repository, holding each answer until ``release`` so a reset can land mid-load."""
+
+    def __init__(
+        self,
+        repository: _rust.RustCustomerHierarchyRepository,
+        reading: asyncio.Event,
+        release: asyncio.Event,
+    ):
+        self._repository = repository
         self._reading = reading
         self._release = release
 
-    async def find_many(self, **kwargs: object) -> object:
-        rows: Final = await self._table.find_many(**kwargs)
+    async def _held(self, answer: Awaitable[T]) -> T:
+        found: Final = await answer
         self._reading.set()
         await self._release.wait()
-        return rows
+        return found
+
+    async def member(self, customer_member_id: str) -> str | None:
+        return await self._held(self._repository.member(customer_member_id))
+
+    async def organizations(self, alias: str) -> list[str]:
+        return await self._held(self._repository.organizations(alias))
+
+
+def _hold_hierarchy_reads(monkeypatch: pytest.MonkeyPatch, reading: asyncio.Event, release: asyncio.Event) -> None:
+    held: Final = _HeldHierarchy(
+        rust_database.required_repository(_rust.RustCustomerHierarchyRepository), reading, release
+    )
+    answer: Final = rust_database.repository
+    monkeypatch.setattr(
+        rust_database,
+        "repository",
+        lambda kind: held if kind is _rust.RustCustomerHierarchyRepository else answer(kind),
+    )
 
 
 @pytest.mark.asyncio
@@ -1922,8 +1950,6 @@ async def test_customer_budget_reset_is_not_undone_by_a_hierarchy_load_in_flight
 ) -> None:
     """A request that read the member rows before the reset committed finishes loading after the reset
     dropped the cache entry. The spend it read is the closed window's, so the next request reloads."""
-    from types import SimpleNamespace
-
     from litellm.proxy.auth.customer_hierarchy_auth import get_customer_hierarchy
     from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
 
@@ -1932,19 +1958,10 @@ async def test_customer_budget_reset_is_not_undone_by_a_hierarchy_load_in_flight
     _seed_customer_hierarchy(parity_database)
     with psycopg.connect(parity_database) as connection:
         connection.execute('UPDATE "LiteLLM_CustomerMemberTable" SET spend=5')
-    client: Final = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
-    await client.db.connect()
     reading, release = asyncio.Event(), asyncio.Event()
-    held_client: Final = SimpleNamespace(
-        db=SimpleNamespace(
-            litellm_customermembertable=client.db.litellm_customermembertable,
-            litellm_customerteamtable=_HeldTable(client.db.litellm_customerteamtable, reading, release),
-        )
-    )
-    try:
-        in_flight: Final = asyncio.create_task(
-            get_customer_hierarchy("member", held_client, proxy_server.user_api_key_cache)
-        )
+    async with _customer_database(parity_database) as client:
+        _hold_hierarchy_reads(monkeypatch, reading, release)
+        in_flight: Final = asyncio.create_task(get_customer_hierarchy("member", proxy_server.user_api_key_cache))
         await reading.wait()
         await ResetBudgetJob(
             proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client
@@ -1953,20 +1970,15 @@ async def test_customer_budget_reset_is_not_undone_by_a_hierarchy_load_in_flight
         stale: Final = await in_flight
         assert stale is not None
         assert stale.scopes[-1].spend == 5.0
-        after: Final = await get_customer_hierarchy("member", client, proxy_server.user_api_key_cache)
+        after: Final = await get_customer_hierarchy("member", proxy_server.user_api_key_cache)
         assert after is not None
         assert tuple(scope.spend for scope in after.scopes) == (0.0, 0.0, 0.0)
-    finally:
-        release.set()
-        await client.db.disconnect()
 
 
 @pytest.mark.asyncio
 async def test_customer_budget_reset_is_not_undone_by_an_organization_alias_load_in_flight(
     parity_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from types import SimpleNamespace
-
     from litellm.proxy.auth.customer_hierarchy_auth import (
         CustomerHierarchyAuth,
         get_customer_organization_hierarchy,
@@ -1978,17 +1990,11 @@ async def test_customer_budget_reset_is_not_undone_by_an_organization_alias_load
     _seed_customer_hierarchy(parity_database)
     with psycopg.connect(parity_database) as connection:
         connection.execute("UPDATE \"LiteLLM_CustomerOrganizationTable\" SET spend=5, alias='customer-org-alias'")
-    client: Final = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
-    await client.db.connect()
     reading, release = asyncio.Event(), asyncio.Event()
-    held_client: Final = SimpleNamespace(
-        db=SimpleNamespace(
-            litellm_customerorganizationtable=_HeldTable(client.db.litellm_customerorganizationtable, reading, release)
-        )
-    )
-    try:
+    async with _customer_database(parity_database) as client:
+        _hold_hierarchy_reads(monkeypatch, reading, release)
         in_flight: Final = asyncio.create_task(
-            get_customer_organization_hierarchy("customer-org-alias", held_client, proxy_server.user_api_key_cache)
+            get_customer_organization_hierarchy("customer-org-alias", proxy_server.user_api_key_cache)
         )
         await reading.wait()
         await ResetBudgetJob(
@@ -1998,11 +2004,6 @@ async def test_customer_budget_reset_is_not_undone_by_an_organization_alias_load
         stale: Final = await in_flight
         assert isinstance(stale, CustomerHierarchyAuth)
         assert tuple(scope.spend for scope in stale.scopes) == (5.0,)
-        after: Final = await get_customer_organization_hierarchy(
-            "customer-org-alias", client, proxy_server.user_api_key_cache
-        )
+        after: Final = await get_customer_organization_hierarchy("customer-org-alias", proxy_server.user_api_key_cache)
         assert isinstance(after, CustomerHierarchyAuth)
         assert tuple(scope.spend for scope in after.scopes) == (0.0,)
-    finally:
-        release.set()
-        await client.db.disconnect()

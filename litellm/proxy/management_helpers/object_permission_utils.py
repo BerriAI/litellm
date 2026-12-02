@@ -560,8 +560,8 @@ async def reject_clearing_app_grants(
     """Unlinking an object permission that grants customer management apps is a grant change too."""
     if can_grant_apps or not existing_object_permission_id or prisma_client is None:
         return
-    existing: Final = await ObjectPermissionRepository(prisma_client).table.find_unique(
-        where={"object_permission_id": existing_object_permission_id},
+    existing: Final = await ObjectPermissionRepository(prisma_client).find_by_object_permission_id(
+        existing_object_permission_id, use_writer=True
     )
     if existing is not None and existing.apps:
         raise _app_grant_denied()
