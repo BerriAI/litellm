@@ -132,6 +132,7 @@ pub const RESERVED_CODES: &[&str] = &[
     "queue_full",
     "no_deployments_with_tag_routing",
     "no_deployments_with_provider_budget_routing",
+    "invalid_priority",
 ];
 
 /// The error dialect of the endpoint that was called.
