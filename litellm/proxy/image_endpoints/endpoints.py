@@ -12,6 +12,7 @@ from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import UNSAFE_PROXY_RESPONSE_HEADERS
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
@@ -235,7 +236,10 @@ async def image_generation(
             litellm_call_id, failure_row_response_cost(_REQUEST_FIELDS.validate_python(data))
         )
         if replacement is not None:
-            raise proxy_exception_from_http_exception(replacement, failure_headers)
+            hook_headers: Final = {
+                k: v for k, v in (replacement.headers or {}).items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
+            }
+            raise proxy_exception_from_http_exception(replacement, {**hook_headers, **failure_headers})
         if isinstance(e, HTTPException):
             raise ProxyException(
                 message=getattr(e, "message", str(e)),
