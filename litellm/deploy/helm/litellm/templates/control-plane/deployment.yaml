@@ -58,6 +58,10 @@ spec:
               mountPath: /app/control-plane
               readOnly: true
           {{- end }}
+          {{- with $controlPlane.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- with $controlPlane.livenessProbe }}
           livenessProbe:
             {{- toYaml . | nindent 12 }}

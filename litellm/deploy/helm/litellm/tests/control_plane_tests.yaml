@@ -32,6 +32,13 @@ tests:
           value: [proxy, --control-plane, --host, 0.0.0.0, --port, "4000", --num_workers, "1"]
         template: control-plane/deployment.yaml
       - equal:
+          path: spec.template.spec.containers[0].startupProbe
+          value:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 18
+        template: control-plane/deployment.yaml
+      - equal:
           path: spec.template.spec.volumes[0].secret
           value:
             secretName: existing-dataplanes
