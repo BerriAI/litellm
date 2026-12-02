@@ -115,6 +115,27 @@ def caller_model_gate(router: Router, user_api_key_dict: UserAPIKeyAuth) -> Call
     return gate
 
 
+class _ModelBudgets(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore", from_attributes=True)
+
+    model_max_budget: Mapping[str, object] | None = None
+    team_model_max_budget: Mapping[str, object] | None = None
+    user_model_max_budget: Mapping[str, object] | None = None
+    team_member_model_max_budget: Mapping[str, object] | None = None
+    end_user_model_max_budget: Mapping[str, object] | None = None
+
+
+def _model_budget_metadata(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    budgets: Final = _ModelBudgets.model_validate(user_api_key_dict)
+    return {
+        "user_api_key_model_max_budget": budgets.model_max_budget,
+        "user_api_key_team_model_max_budget": budgets.team_model_max_budget,
+        "user_api_key_user_model_max_budget": budgets.user_model_max_budget,
+        "user_api_key_team_member_model_max_budget": budgets.team_member_model_max_budget,
+        "user_api_key_end_user_model_max_budget": budgets.end_user_model_max_budget,
+    }
+
+
 def router_reranker(
     route: RerankRoute,
     caller_gate: CallerModelGate,
@@ -136,7 +157,7 @@ def router_reranker(
             "model": rerank_model,
             "query": query,
             "documents": list(documents),
-            "metadata": embedding_spend_metadata(user_api_key_dict),
+            "metadata": {**embedding_spend_metadata(user_api_key_dict), **_model_budget_metadata(user_api_key_dict)},
         }
         await move_guardrails_to_metadata(
             data=request, _metadata_variable_name="metadata", user_api_key_dict=user_api_key_dict

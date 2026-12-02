@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,10 +11,12 @@ import respx
 from fastapi import HTTPException
 
 import litellm
+from litellm.caching.caching import DualCache
 from litellm.exceptions import BudgetExceededError
 from litellm.llms.anthropic.messages.caller_model_checks import CallerModelVerdict
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
 from litellm.proxy.common_utils.rerank_shortlist import (
     Reranker,
     RerankFailed,
@@ -246,6 +248,61 @@ async def test_a_guardrail_assigned_to_the_calling_key_runs_on_the_rerank_call()
 
     assert raised.value.detail == "blocked by pii-mask"
     route.assert_not_awaited()
+
+
+RERANK_BUDGET: Final = {"rerank-2.5": {"budget_limit": 0.0001, "time_period": "1d"}}
+
+
+async def _key_within_budget(limiter: PROXY_VirtualKeyModelMaxBudgetLimiter, caller: UserAPIKeyAuth) -> bool:
+    return await limiter.is_key_within_model_budget(user_api_key_dict=caller, model="rerank-2.5")
+
+
+async def _user_within_budget(limiter: PROXY_VirtualKeyModelMaxBudgetLimiter, caller: UserAPIKeyAuth) -> bool:
+    return await limiter.is_user_within_model_budget(
+        user_id="user-1", user_model_max_budget=RERANK_BUDGET, model="rerank-2.5", team_id="team-1"
+    )
+
+
+@pytest.mark.parametrize(
+    ("budget", "within_budget"),
+    (
+        ({"model_max_budget": RERANK_BUDGET}, _key_within_budget),
+        ({"user_model_max_budget": RERANK_BUDGET}, _user_within_budget),
+    ),
+    ids=("key-budget", "user-budget"),
+)
+@pytest.mark.asyncio
+async def test_rerank_spend_counts_toward_the_callers_per_model_budget(
+    budget: Mapping[str, object],
+    within_budget: Callable[[PROXY_VirtualKeyModelMaxBudgetLimiter, UserAPIKeyAuth], Awaitable[bool]],
+) -> None:
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-caller-key", token="hashed-caller-key", team_id="team-1", user_id="user-1", **budget
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    route = _rerank_route()
+    await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(route, caller, _pass_through_key_limits()))
+    sent_metadata: Final = route.await_args.args[0]["metadata"]
+    assert await within_budget(limiter, caller)
+
+    await limiter.async_log_success_event(
+        {
+            "standard_logging_object": {
+                "call_type": "arerank",
+                "response_cost": 0.001,
+                "model": "cohere/rerank-v3.5",
+                "model_group": "rerank-2.5",
+                "metadata": sent_metadata,
+            },
+            "litellm_params": {"metadata": sent_metadata},
+        },
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+
+    with pytest.raises(BudgetExceededError):
+        await within_budget(limiter, caller)
 
 
 @pytest.mark.asyncio
