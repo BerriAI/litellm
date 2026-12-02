@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use litellm_domain::admission::models::ResolvedModel;
-use litellm_domain::billing::{CallEnd, Slot};
+use litellm_domain::billing::{CallEnd, ChargePolicy, Slot};
 use litellm_domain::continuity::Provenance;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::money::Money;
@@ -37,7 +37,7 @@ use super::controls::{byok, injected_fault, unsupported_policy};
 use super::fanout::Routed;
 use super::hedge::Launch;
 use super::pipeline::{
-    CallPipeline, Frozen, Observed, context_capacity, deployment_url, plugin_error,
+    CallPipeline, Frozen, Observed, charge_of, context_capacity, deployment_url, plugin_error,
 };
 use super::settle::{
     Admitted, OwnedPricing, attach_content, completed, extra_tokens, failed_item, llm_detail,
@@ -525,7 +525,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) -> Result<(Ticket, u16), AppError> {
         let svc = &*self.svc;
         match st.pre.take() {
-            Some(ticket) if target.group == f.requested.group => {
+            // A call served by a covered deployment is admitted again under its own charge: the
+            // ticket taken before routing is billable.
+            Some(ticket)
+                if target.group == f.requested.group
+                    && charge_of(Some(&decision.deployment)) == ChargePolicy::Billable =>
+            {
                 st.next_attempt = 1;
                 Ok((ticket, 0))
             }

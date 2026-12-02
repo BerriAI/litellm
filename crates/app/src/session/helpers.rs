@@ -12,7 +12,7 @@ use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::admission::models::{Resolution, ResolvedModel};
 use litellm_domain::billing::{
-    CallEnd, ChargePolicy, OperationRole, SafetyFactor, SettlementContract, Slot, UsageOrigin,
+    CallEnd, OperationRole, SafetyFactor, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
@@ -38,7 +38,8 @@ use crate::billing::{Pricing, settle_item_for_end};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
-    PipelineServices, deployment_url, price_version, settle_with_retries, unique_keys, zero_bound,
+    PipelineServices, charge_of, deployment_url, price_version, settle_with_retries, unique_keys,
+    zero_bound,
 };
 use crate::router::{
     AttemptFailure, AttemptOutcome, DeploymentNeeds, RouteDecision, RouteRequest, RoutingControls,
@@ -506,7 +507,7 @@ fn call_plan(
             origin: UsageOrigin::User,
             resource: ResourceRef::ModelGroup(requested.group),
             contract: SettlementContract::Metered,
-            charge: ChargePolicy::Billable,
+            charge: charge_of(Some(deployment)),
             bound,
             priced_at,
         }],

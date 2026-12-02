@@ -15,7 +15,7 @@ use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 use litellm_infra_postgres::ids::to_uuid;
 
-async fn cover(rig: &Rig, deployment: DeploymentId) {
+pub(crate) async fn cover(rig: &Rig, deployment: DeploymentId) {
     let account = Ulid::new();
     sqlx::query!(
         "INSERT INTO subscription_accounts (id, name, provider, account_id, monthly_fee, billing_period_start)
@@ -54,7 +54,8 @@ async fn served(rig: &mut Rig, name: &str, covered: bool) -> litellm_domain::ids
 async fn charge_policy(rig: &Rig, request: litellm_domain::ids::RequestId) -> (String, Decimal) {
     let row = sqlx::query!(
         r#"SELECT charge_policy AS "charge_policy!", cost AS "cost!" FROM spend_events
-           WHERE request_id = $1 AND role = 'primary'"#,
+           WHERE request_id = $1 AND role = 'primary'
+           ORDER BY attempt_index DESC LIMIT 1"#,
         to_uuid(request.ulid())
     )
     .fetch_one(rig.pg())
