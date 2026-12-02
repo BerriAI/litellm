@@ -74,8 +74,9 @@ runs:
           --entrypoint /bin/bash "$BUILDER_IMAGE" -euo pipefail -c '
             toolchain=$(sed -n "s/^[[:space:]]*channel[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" litellm/rust/rust-toolchain.toml)
             test -n "$toolchain"
-            rustup toolchain install "$toolchain" --profile minimal --no-self-update
-            export RUSTUP_TOOLCHAIN="$toolchain"
+            installed_toolchain=$(rustc --version | awk "{print \$2}")
+            test "$toolchain" = "$installed_toolchain"
+            export RUSTUP_TOOLCHAIN=stable
             python_bin=/opt/python/cp312-cp312/bin/python
             export PATH="$(dirname "$python_bin"):$PATH"
             maturin_wheel=/tmp/maturin-1.15.0-manylinux.whl
