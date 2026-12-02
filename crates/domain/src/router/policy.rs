@@ -56,7 +56,7 @@ const fn nz32(v: u32) -> NonZeroU32 {
 }
 
 /// Router settings of one model group; a missing field takes its default.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoutingPolicy {
     pub strategy: Strategy,
@@ -73,6 +73,30 @@ pub struct RoutingPolicy {
     /// Continue a stream that broke after the client saw plain text on another deployment, with
     /// the text as an assistant prefill (D46). Off unless the group asks; a request cannot.
     pub mid_stream_continuation: bool,
+    /// A request from an agentic CLI (Claude Code, Codex) that sets no `drop_params` drops the
+    /// parameters a deployment cannot take instead of failing (design A.3.13.3, `user-agent` row).
+    /// On unless the group turns it off; the client cannot change it.
+    pub agentic_cli_drop_params: bool,
+}
+
+impl Default for RoutingPolicy {
+    fn default() -> RoutingPolicy {
+        RoutingPolicy {
+            strategy: Strategy::default(),
+            retry: RetryPolicy::default(),
+            fallbacks: FallbackPolicy::default(),
+            cooldown: CooldownPolicy::default(),
+            affinity: None,
+            timeouts: TimeoutPolicy::default(),
+            continuity_unavailable: ContinuityPolicy::default(),
+            allow_lossy_fallback: false,
+            flags: BTreeSet::new(),
+            fastest_response: None,
+            probe_interval_s: None,
+            mid_stream_continuation: false,
+            agentic_cli_drop_params: true,
+        }
+    }
 }
 
 /// `cooldown_ms` is how long a tripped deployment stays cooling down (§8.3). `allowed_fails`

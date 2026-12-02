@@ -12,6 +12,7 @@ use litellm_domain::controls::{
 };
 use litellm_domain::ids::ModelGroupId;
 use litellm_domain::integrations::binding::origin_matches;
+use litellm_domain::request_log::{ClientKind, classify_client};
 use litellm_domain::router::policy::{ClientCredentialsMode, Hedge, UnsupportedPolicy};
 use litellm_domain::router::retry::RetryPolicy;
 use litellm_domain::router::timeouts::request_budget;
@@ -115,6 +116,30 @@ pub fn unsupported_policy(c: &RequestControls, row: &DeploymentRow) -> Unsupport
         Some(false) => UnsupportedPolicy::Reject,
         None => row.params.unsupported_params,
     }
+}
+
+/// A request from an agentic CLI (Claude Code, Codex; classified by `User-Agent`) that sets no
+/// `drop_params` of its own drops the parameters a deployment cannot take, unless the group
+/// turned `agentic_cli_drop_params` off (design A.3.13.3, `user-agent` row). The default is
+/// applied after the controls are judged: it is not a client control and needs no flag.
+pub fn with_agentic_cli_default(
+    mut c: RequestControls,
+    settings: &GroupSettings,
+    headers: &[(String, String)],
+) -> RequestControls {
+    let agentic = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        .is_some_and(|(_, value)| {
+            matches!(
+                classify_client(value),
+                ClientKind::ClaudeCode | ClientKind::Codex
+            )
+        });
+    if agentic && c.drop_params.is_none() && settings.routing.agentic_cli_drop_params {
+        c.drop_params = Some(true);
+    }
+    c
 }
 
 /// The result-affecting controls of the request, with the request's fallback lists resolved to

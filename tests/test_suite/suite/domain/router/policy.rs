@@ -79,6 +79,7 @@ pub(crate) fn full_routing_policy() -> RoutingPolicy {
         }),
         probe_interval_s: Some(nz(30)),
         mid_stream_continuation: true,
+        agentic_cli_drop_params: false,
     }
 }
 
