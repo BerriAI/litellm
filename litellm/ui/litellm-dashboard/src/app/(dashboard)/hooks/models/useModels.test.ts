@@ -1396,10 +1396,13 @@ describe("useAutoRouterModelGroups", () => {
     olderResponse.resolve(deploymentsPage([created]));
     await olderRead;
 
-    vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([]));
+    const otherRouter = { ...created, model_name: "other-router", model_info: { id: "other-1" } };
+    vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([otherRouter]));
     await act(() => queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
 
-    expect(result.current.list.data?.map((deployment) => deployment.model_name)).toEqual(["renamed"]);
+    await waitFor(() =>
+      expect(result.current.list.data?.map((deployment) => deployment.model_name)).toEqual(["other-router", "renamed"]),
+    );
   });
 
   it("keeps a router one user just created out of another user's list", async () => {
@@ -1414,13 +1417,12 @@ describe("useAutoRouterModelGroups", () => {
 
     mockUseAuthorized.mockReturnValue({ ...mockUseAuthorized(), userId: "other-user-id" });
     const other = renderHook(() => useAutoRouters(), { wrapper });
-    await waitFor(() => expect(other.result.current.isSuccess).toBe(true));
-    expect(other.result.current.data).toEqual([]);
+    await waitFor(() => expect(other.result.current.data).toEqual([]));
 
     mockUseAuthorized.mockReturnValue({ ...mockUseAuthorized(), userId: "test-user-id" });
     const own = renderHook(() => useAutoRouters(), { wrapper });
     await waitFor(() => expect(own.result.current.isSuccess).toBe(true));
     await act(() => queryClient.refetchQueries({ queryKey: ["models", "list"], type: "active" }));
-    expect(own.result.current.data).toEqual([created]);
+    await waitFor(() => expect(own.result.current.data).toEqual([created]));
   });
 });

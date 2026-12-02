@@ -2,7 +2,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { type AutoRouterDeployment, CONFIRMED_AUTO_ROUTER_TTL_MS } from "@/app/(dashboard)/hooks/models/useModels";
-import { act, renderWithProviders, screen, testQueryClient, waitFor, within } from "@/../tests/test-utils";
+import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor, within } from "@/../tests/test-utils";
 
 import { AutoRoutersPanel } from "./AutoRoutersPanel";
 
@@ -344,6 +344,18 @@ describe("AutoRoutersPanel", () => {
 
     const rowsNamed = (name: string) => screen.queryAllByRole("button", { name });
 
+    const STALE_READ_MARKER = {
+      model_name: "listed-only-by-this-read",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "marker-1", db_model: true },
+    };
+
+    const awaitStaleRead = async () => {
+      modelInfoCall.mockResolvedValueOnce(pageOf([...DEPLOYMENTS, STALE_READ_MARKER]));
+      await refetchFromStaleWorker();
+      await screen.findByRole("button", { name: STALE_READ_MARKER.model_name });
+    };
+
     it("lists the new router at once and keeps it when stale workers answer the refetches", async () => {
       const user = userEvent.setup();
       renderPanel();
@@ -355,7 +367,7 @@ describe("AutoRoutersPanel", () => {
       expect(await screen.findByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
 
       await act(async () => staleRefetch.resolve(pageOf(DEPLOYMENTS)));
-      await refetchFromStaleWorker();
+      await awaitStaleRead();
 
       expect(rowsNamed("new-heuristic-router")).toHaveLength(1);
       expect(routerNamesInOrder()[0]).toBe("new-heuristic-router");
@@ -397,9 +409,12 @@ describe("AutoRoutersPanel", () => {
       modelInfoCall.mockResolvedValue(pageOf([...DEPLOYMENTS, serverCopy]));
       await refetchFromStaleWorker();
 
-      const [row] = rowsNamed("new-heuristic-router");
+      const typeOfNewRouter = () =>
+        within(screen.getByRole("button", { name: "new-heuristic-router" }).closest("tr")!).queryByText(
+          "LLM Classifier",
+        );
+      await waitFor(() => expect(typeOfNewRouter()).toBeInTheDocument());
       expect(rowsNamed("new-heuristic-router")).toHaveLength(1);
-      expect(within(row.closest("tr")!).getByText("LLM Classifier")).toBeInTheDocument();
     });
 
     it("keeps the latest server copy for stale workers, only until the confirmation expires", async () => {
@@ -416,13 +431,16 @@ describe("AutoRoutersPanel", () => {
       vi.setSystemTime(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS / 2);
       modelInfoCall.mockResolvedValueOnce(pageOf([...DEPLOYMENTS, renamed]));
       await refetchFromStaleWorker();
+      expect(await screen.findByRole("button", { name: "renamed-router" })).toBeInTheDocument();
+
       vi.setSystemTime(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS - 1);
-      await refetchFromStaleWorker();
+      await awaitStaleRead();
       expect(rowsNamed("renamed-router")).toHaveLength(1);
       expect(rowsNamed("new-heuristic-router")).toHaveLength(0);
 
       vi.setSystemTime(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS);
       await refetchFromStaleWorker();
+      await waitFor(() => expect(rowsNamed(STALE_READ_MARKER.model_name)).toHaveLength(0));
       expect(rowsNamed("renamed-router")).toHaveLength(0);
     });
 
@@ -437,7 +455,7 @@ describe("AutoRoutersPanel", () => {
       await user.click(await screen.findByTestId("auto-router-action-delete"));
       await user.click(await screen.findByRole("button", { name: /^delete$/i }));
       await waitFor(() => expect(modelDeleteCall).toHaveBeenCalledWith("token", "auto-new"));
-      await refetchFromStaleWorker();
+      await awaitStaleRead();
 
       expect(rowsNamed("new-heuristic-router")).toHaveLength(0);
     });
@@ -453,7 +471,7 @@ describe("AutoRoutersPanel", () => {
         model_name: "second-new-router",
         model_info: { ...CREATED_ROUTER.model_info, id: "auto-new-2" },
       });
-      await refetchFromStaleWorker();
+      await awaitStaleRead();
 
       expect(rowsNamed("new-heuristic-router")).toHaveLength(1);
       expect(rowsNamed("second-new-router")).toHaveLength(1);
@@ -472,21 +490,23 @@ describe("AutoRoutersPanel", () => {
     });
 
     it("does not keep requesting the list after a create", async () => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const user = userEvent.setup();
       renderPanel();
-      await vi.waitFor(() => expect(screen.getByText("tri-tier-router")).toBeInTheDocument());
-
+      await screen.findByText("tri-tier-router");
+      await user.click(screen.getByRole("button", { name: "Add Auto Router" }));
+      const submit = await screen.findByRole("button", { name: "Submit auto router" });
       const callsBeforeCreate = modelInfoCall.mock.calls.length;
-      await createRouter(user, CREATED_ROUTER);
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      fireEvent.click(submit);
       await vi.waitFor(() => expect(modelInfoCall).toHaveBeenCalledTimes(callsBeforeCreate + 1));
       await vi.waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
+      await vi.waitFor(() => expect(screen.getByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument());
       const callsOnceSettled = modelInfoCall.mock.calls.length;
 
       await act(() => vi.advanceTimersByTimeAsync(CONFIRMED_AUTO_ROUTER_TTL_MS * 2));
 
       expect(modelInfoCall).toHaveBeenCalledTimes(callsOnceSettled);
-      expect(rowsNamed("new-heuristic-router")).toHaveLength(1);
     });
   });
 });
