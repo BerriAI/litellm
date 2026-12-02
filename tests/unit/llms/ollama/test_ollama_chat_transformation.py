@@ -1001,10 +1001,69 @@ class TestOllamaToolCallTransformation:
 
         assert result["messages"][1]["tool_calls"] == [{"function": {"name": "read_file", "arguments": expected}}]
 
+    def test_replayed_glued_tool_call_is_split_into_calls_that_each_have_a_tool_result(self):
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b",
+            messages=self._replayed_history('{"path": "a.rs"}{"path": "b.rs"}'),
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        assert result["messages"][1]["tool_calls"] == [
+            {"function": {"name": "read_file", "arguments": {"path": "a.rs"}}},
+            {"function": {"name": "read_file", "arguments": {"path": "b.rs"}}},
+        ]
+        tool_results: Final = [(message["role"], message["content"]) for message in result["messages"][2:]]
+        result_ids: Final = [message["tool_call_id"] for message in result["messages"][2:]]
+        assert tool_results == [("tool", "fn main() {}"), ("tool", "fn main() {}")]
+        assert result_ids[0] == "call_abc123"
+        assert len(set(result_ids)) == 2
+
+    @pytest.mark.parametrize(
+        ("arguments", "expected"),
+        [('{"path": "a.rs"}{"path": "a.rs"}', {"path": "a.rs"}), ('{"path": "a}{b.rs"}', {"path": "a}{b.rs"})],
+        ids=["repeated_object", "braces_inside_a_string"],
+    )
+    def test_replayed_tool_call_holding_one_distinct_object_stays_one_call(self, arguments: str, expected: object):
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b",
+            messages=self._replayed_history(arguments),
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        assert result["messages"][1]["tool_calls"] == [{"function": {"name": "read_file", "arguments": expected}}]
+        assert [message["tool_call_id"] for message in result["messages"][2:]] == ["call_abc123"]
+
+    def test_replayed_glued_tool_call_outside_an_assistant_turn_answers_400(self):
+        glued_call: Final = {
+            "id": "call_abc123",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.rs"}{"path": "b.rs"}'},
+        }
+        messages: Final = cast(
+            list[AllMessageValues], [{"role": "user", "content": "Read a.rs and b.rs", "tool_calls": [glued_call]}]
+        )
+
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            litellm.completion(model="ollama_chat/qwen3:8b", messages=messages, api_base="http://127.0.0.1:9")
+
+        assert exc_info.value.status_code == 400
+        assert "call_abc123" in str(exc_info.value)
+
     @pytest.mark.parametrize(
         "arguments",
-        ['{"path": "a.rs"}{"path": "b.rs"}', '["a.rs", "b.rs"]', '[["path", "a.rs"]]', "[]"],
-        ids=["glued", "array", "pairs", "empty_array"],
+        [
+            '{"path": "a.rs"}{"path": "b.rs"} trailing',
+            '{"path": "a.rs"}["b.rs"]',
+            "".join(f'{{"path": "{n}.rs"}}' for n in range(9)),
+            '["a.rs", "b.rs"]',
+            '[["path", "a.rs"]]',
+            "[]",
+        ],
+        ids=["glued_then_garbage", "glued_array", "glued_past_the_cap", "array", "pairs", "empty_array"],
     )
     def test_replayed_tool_call_arguments_that_are_not_an_object_answer_400_without_echoing_them(
         self, arguments: str
