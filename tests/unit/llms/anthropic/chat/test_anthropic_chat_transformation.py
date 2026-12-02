@@ -2111,17 +2111,24 @@ def test_input_examples_empty_list_not_added():
 # ============ Effort Parameter Tests ============
 
 
+@pytest.mark.parametrize(
+    ("model", "sent_thinking"),
+    [
+        pytest.param("claude-sonnet-5-5", {"type": "between_tools"}, id="between_tools"),
+        pytest.param("claude-haiku-5-5", {"type": "disabled"}, id="disabled"),
+    ],
+)
 @pytest.mark.parametrize("modify_params", [False, True])
-def test_between_tools_survives_tool_results_without_thinking_blocks(
-    monkeypatch: pytest.MonkeyPatch, modify_params: bool
+def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, modify_params: bool, model: str, sent_thinking: dict[str, str]
 ) -> None:
     monkeypatch.setattr(litellm, "modify_params", modify_params)
     config: Final = AnthropicConfig()
     optional_params: Final = config.map_openai_params(
-        {"reasoning_effort": "none"}, {}, "claude-sonnet-5-5", False
+        {"reasoning_effort": "none"}, {}, model, False
     )
     result: Final = config.transform_request(
-        model="claude-sonnet-5-5",
+        model=model,
         messages=[
             {"role": "user", "content": "Get the weather"},
             {
@@ -2136,7 +2143,7 @@ def test_between_tools_survives_tool_results_without_thinking_blocks(
         litellm_params={},
         headers={},
     )
-    assert result["thinking"] == {"type": "between_tools"}
+    assert result["thinking"] == sent_thinking
     assert "output_config" not in result
 
 

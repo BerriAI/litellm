@@ -35270,6 +35270,7 @@
             "/v1/messages"
         ],
         "supports_adaptive_thinking": true,
+        "supports_between_tools_thinking": false,
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
@@ -66351,6 +66352,7 @@
         "cache_read_input_token_cost": 1.1e-07,
         "input_cost_per_token": 2.2e-06,
         "litellm_provider": "bedrock_mantle",
+        "supports_between_tools_thinking": false,
         "supports_tool_search": true,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -69371,10 +69373,18 @@
             },
             {
                 "name": "claude-always-on-thinking",
-                "pattern": "claude-(?:fable|mythos)-",
-                "description": "Any Claude Fable or Mythos id, under any provider namespace and any version. These families always think and reject thinking.type=disabled with a 400; the Anthropic transformations omit the param instead, so the model falls back to its default adaptive thinking.",
+                "pattern": "claude-(?:fable|mythos)-|claude-(?:opus|sonnet)-(?:5[-._](?:[5-9]|[1-9]\\d)|[6-9])(?!\\d)",
+                "description": "Any Claude Fable or Mythos id, and Claude Opus or Sonnet at 5.5 or higher, under any provider namespace. These always think and reject thinking.type=disabled with a 400, like their mapped rows, so an unmapped id such as a new provider namespace for Sonnet 5.5 never gets disabled. Opus and Sonnet 5 accept disabled and stay out. The minor is capped at two digits so a date suffix such as claude-opus-5-20261001 is never read as a minor.",
                 "model_info": {
                     "thinking_always_on": true
+                }
+            },
+            {
+                "name": "claude-between-tools-thinking",
+                "pattern": "claude-sonnet-(?:5[-._](?:[5-9]|[1-9]\\d)|[6-9])(?!\\d)",
+                "description": "Claude Sonnet at 5.5 or higher, under any provider namespace, like the mapped Sonnet 5.5 rows. These accept thinking.type=between_tools, which reasoning_effort none maps to since they cannot turn thinking off. The minor is capped at two digits so a date suffix is never read as a minor.",
+                "model_info": {
+                    "supports_between_tools_thinking": true
                 }
             },
             {
@@ -75273,6 +75283,7 @@
         "cache_read_input_token_cost": 1.2e-07,
         "input_cost_per_token": 2.4e-06,
         "litellm_provider": "bedrock_mantle",
+        "supports_between_tools_thinking": false,
         "supports_tool_search": true,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,

@@ -2033,7 +2033,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     return AnthropicThinkingParam(type="between_tools")
                 if not (drop_params or litellm.drop_params):
                     raise litellm.exceptions.BadRequestError(
-                        message=f"Model {model} cannot disable thinking. Set drop_params=True to omit reasoning_effort='none'.",
+                        message=(
+                            f"{model} does not support reasoning_effort=none. This model cannot disable thinking. "
+                            "To drop unsupported params, set `litellm.drop_params = True`, "
+                            "or `drop_params: true` under `litellm_settings` in the proxy config."
+                        ),
                         model=model,
                         llm_provider=llm_provider,
                     )
