@@ -11726,6 +11726,180 @@
         }
       }
     },
+    "/v1/traces": {
+      "get": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "GET /v1/traces",
+        "operationId": "get_v1_traces",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/traces/agents": {
+      "get": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "GET /v1/traces/agents",
+        "operationId": "get_v1_traces_agents",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/traces/query": {
+      "post": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "POST /v1/traces/query",
+        "operationId": "post_v1_traces_query",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/traces/query/help": {
+      "get": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "GET /v1/traces/query/help",
+        "operationId": "get_v1_traces_query_help",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/traces/{trace_id}": {
+      "get": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "GET /v1/traces/{trace_id}",
+        "operationId": "get_v1_traces_trace_id",
+        "parameters": [
+          {
+            "name": "trace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/traces/{trace_id}/spans/{span_id}": {
+      "get": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "GET /v1/traces/{trace_id}/spans/{span_id}",
+        "operationId": "get_v1_traces_trace_id_spans_span_id",
+        "parameters": [
+          {
+            "name": "trace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "span_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/traces/{trace_id}/spans/{span_id}/error": {
+      "get": {
+        "tags": [
+          "traces"
+        ],
+        "summary": "GET /v1/traces/{trace_id}/spans/{span_id}/error",
+        "operationId": "get_v1_traces_trace_id_spans_span_id_error",
+        "parameters": [
+          {
+            "name": "trace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "span_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
     "/v1/vector_stores": {
       "get": {
         "tags": [
@@ -15104,6 +15278,9 @@
     },
     {
       "name": "memory"
+    },
+    {
+      "name": "traces"
     },
     {
       "name": "workflows"

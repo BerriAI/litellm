@@ -9500,11 +9500,13 @@ export interface components {
             guardrail_name: string;
             output_text: string;
         };
-        /** @description The request logs of a tool; empty, and `source` says why. */
+        /**
+         * @description The request logs of the calls of a tool: the rows of `GET /admin/v1/request-logs`, filtered to the
+         *     tool, a keyset page.
+         */
         ToolLogsReply: {
             items: Record<string, never>[];
             next_cursor?: string | null;
-            source: string;
         };
         /** @description An override of a tool's policy for exactly one of a key (`key_id`) and a team (`team_id`). */
         ToolOverrideBody: {
