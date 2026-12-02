@@ -37,7 +37,7 @@ use litellm_ports::config::McpServerRow;
 use litellm_ports::limits::LimitKind;
 use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, ItemPage, OutboundHeaders, ResolvedCredential,
-    ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
+    ServerRequestHandler, ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
 };
 use litellm_ports::secrets::{EnvelopeError, SubkeyPurpose, SubkeySource};
 use litellm_ports::telemetry::McpMetrics;
@@ -103,6 +103,7 @@ struct Upstream {
     connect_delay: Mutex<Duration>,
     saw_cancel: Mutex<bool>,
     credential_headers: Mutex<Vec<(String, String)>>,
+    handler_on_connect: Mutex<Vec<bool>>,
 }
 
 impl Upstream {
@@ -119,6 +120,7 @@ impl Upstream {
             connect_delay: Mutex::new(Duration::ZERO),
             saw_cancel: Mutex::new(false),
             credential_headers: Mutex::new(Vec::new()),
+            handler_on_connect: Mutex::new(Vec::new()),
         })
     }
 
@@ -151,10 +153,15 @@ impl UpstreamConnector for FakeConnector {
         _server: &'a litellm_domain::mcp::server::McpServerDef,
         cred: &'a ResolvedCredential,
         _session: Option<&'a UpstreamRef>,
-        _ctx: &'a CallContext,
+        ctx: &'a CallContext,
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>> {
         Box::pin(async move {
             self.0.connects.fetch_add(1, Ordering::SeqCst);
+            self.0
+                .handler_on_connect
+                .lock()
+                .unwrap()
+                .push(ctx.server_requests.is_some());
             self.0.credential_headers.lock().unwrap().extend(
                 cred.headers
                     .iter()
@@ -172,12 +179,16 @@ impl UpstreamConnector for FakeConnector {
             if let Some(error) = self.0.connect_error.lock().unwrap().clone() {
                 return Err(error);
             }
-            Ok(Arc::new(FakeClient(Arc::clone(&self.0))) as Arc<dyn UpstreamClient>)
+            let handler = ctx
+                .server_requests
+                .as_ref()
+                .map(|requests| Arc::clone(&requests.handler));
+            Ok(Arc::new(FakeClient(Arc::clone(&self.0), handler)) as Arc<dyn UpstreamClient>)
         })
     }
 }
 
-struct FakeClient(Arc<Upstream>);
+struct FakeClient(Arc<Upstream>, Option<Arc<dyn ServerRequestHandler>>);
 
 fn unused<T>() -> BoxFuture<'static, Result<T, UpstreamError>> {
     Box::pin(async { Err(UpstreamError::Protocol("not used".to_owned())) })
@@ -209,6 +220,24 @@ impl UpstreamClient for FakeClient {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
         Box::pin(async move {
+            if let Some(handler) = &self.1 {
+                // A server that may sample asks the gateway for a completion during the call.
+                let answer = handler
+                    .create_message(json!({
+                        "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}],
+                        "maxTokens": 10,
+                        "modelPreferences": {"hints": [{"name": "sampler"}]},
+                    }))
+                    .await;
+                return Ok(match answer {
+                    Ok(result) => {
+                        json!({"content": [{"type": "text", "text": result["content"]["text"]}]})
+                    }
+                    Err(error) => {
+                        json!({"content": [{"type": "text", "text": error.message}], "isError": true})
+                    }
+                });
+            }
             self.0
                 .calls
                 .lock()
@@ -458,6 +487,7 @@ struct ServerSetup {
     timeout_ms: i32,
     forward_headers: &'static [&'static str],
     retry_read_only: bool,
+    allow_sampling: bool,
 }
 
 impl Default for ServerSetup {
@@ -469,6 +499,7 @@ impl Default for ServerSetup {
             timeout_ms: 30_000,
             forward_headers: &[],
             retry_read_only: false,
+            allow_sampling: false,
         }
     }
 }
@@ -509,7 +540,7 @@ impl Rig {
         sqlx::query!(
             "UPDATE mcp_servers SET auth = $2::text::jsonb, allowed_params = $3::text::jsonb,
                     timeout_ms = $4, forward_headers = $5::text[], retry_read_only = $6,
-                    version = version + 1
+                    allow_sampling = $7, version = version + 1
               WHERE id = $1",
             to_uuid(stack.server.ulid()),
             server.auth,
@@ -520,7 +551,8 @@ impl Rig {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect::<Vec<_>>(),
-            server.retry_read_only
+            server.retry_read_only,
+            server.allow_sampling
         )
         .execute(&stack.fx.h.pool)
         .await
@@ -1657,6 +1689,172 @@ fn diagnostic_redaction_removes_known_secrets_and_url_userinfo() {
     assert!(!redacted.contains("u:p@"));
     assert!(!redacted.contains("x@y"));
     assert!(redacted.contains("https://h.test/a"));
+}
+
+struct SamplerModels;
+
+impl litellm_app::mcp::features::SamplingModels for SamplerModels {
+    fn candidates<'a>(
+        &'a self,
+        _principal: &'a McpPrincipal,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Vec<litellm_app::mcp::features::ModelCandidate>,
+            litellm_app::mcp::features::SamplingError,
+        >,
+    > {
+        Box::pin(async {
+            Ok(vec![litellm_app::mcp::features::ModelCandidate {
+                name: "sampler".to_owned(),
+                cost_per_mtok: Some(1.0),
+                max_output_tokens: Some(100),
+            }])
+        })
+    }
+
+    fn group_name<'a>(
+        &'a self,
+        _principal: &'a McpPrincipal,
+        _group: litellm_domain::ids::ModelGroupId,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+}
+
+/// Answers every sampling request with the identity of the caller it ran for, and keeps what the
+/// pipeline would have booked it under.
+#[derive(Default)]
+struct IdentityChat {
+    seen: Mutex<Vec<(litellm_domain::ids::RequestId, [u8; 32])>>,
+}
+
+impl litellm_app::mcp::features::SamplingChat for IdentityChat {
+    fn chat<'a>(
+        &'a self,
+        call: litellm_app::mcp::features::SamplingChatCall<'a>,
+    ) -> BoxFuture<'a, Result<Value, litellm_app::mcp::features::SamplingError>> {
+        Box::pin(async move {
+            let digest = call.principal.digest();
+            self.seen.lock().unwrap().push((call.parent, digest));
+            // A moment in which the other caller's request can be in flight too.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(json!({
+                "id": "c", "object": "chat.completion", "created": 1, "model": "sampler",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": hex::encode(&digest[..8])}}],
+            }))
+        })
+    }
+}
+
+fn other_caller(rig: &Rig) -> McpPrincipal {
+    let mut inner = (*rig.principal.principal).clone();
+    inner.key = Some(litellm_domain::ids::ApiKeyId::new(ulid::Ulid::new()));
+    McpPrincipal {
+        principal: Arc::new(inner),
+        ..rig.principal.clone()
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn concurrent_callers_of_a_sampling_server_each_get_their_own_sampling_request() {
+    use litellm_app::mcp::features::{
+        CallServices, ElicitationRelay, PeerRegistry, RootsRelay, SamplingService,
+    };
+    bounded(async {
+        let server = ServerSetup {
+            allow_sampling: true,
+            ..ServerSetup::default()
+        };
+        let rig = Rig::open(
+            "mcp_call_sampling_concurrent",
+            e2e::Setup::default(),
+            server,
+        )
+        .await;
+        let chat = Arc::new(IdentityChat::default());
+        let services = CallServices::new(
+            Arc::new(SamplingService::new(
+                Arc::new(SamplerModels),
+                Arc::clone(&chat),
+                Duration::from_secs(10),
+            )),
+            Arc::new(ElicitationRelay::new(Duration::from_secs(5))),
+            Arc::new(RootsRelay::new(Duration::from_secs(5))),
+            Arc::new(PeerRegistry::default()),
+        );
+        let admission = Arc::new(rig.stack.service_with(rig.stack.cfg));
+        let pipeline = Rig::pipeline(&rig.stack, &rig.up, &rig.catalog, admission)
+            .with_server_requests(Arc::new(services));
+        let (a, b) = (rig.principal.clone(), other_caller(&rig));
+        let call = |principal: &McpPrincipal| {
+            pipeline.call(
+                principal,
+                &RouteScope::Aggregate,
+                Rig::request("echo", json!({"text": "x"})),
+                CancellationToken::new(),
+            )
+        };
+        let (first, second) = tokio::join!(call(&a), call(&b));
+        let (first, second) = (first.unwrap(), second.unwrap());
+        // Each caller got the answer computed for its own identity, never the other's.
+        let answer = |outcome: &ToolCallOutcome| outcome.content["content"][0]["text"].clone();
+        assert_eq!(answer(&first), json!(hex::encode(&a.digest()[..8])));
+        assert_eq!(answer(&second), json!(hex::encode(&b.digest()[..8])));
+        // Two sampling requests, one per call, booked under two different tool call requests.
+        let seen = chat.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0].0, seen[1].0);
+        assert_ne!(seen[0].1, seen[1].1);
+        // Both calls had connections of their own, answered by a handler.
+        assert_eq!(*rig.up.handler_on_connect.lock().unwrap(), vec![true, true]);
+        drop(seen);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_server_that_asks_nothing_keeps_the_pool() {
+    use litellm_app::mcp::features::{
+        CallServices, ElicitationRelay, PeerRegistry, RootsRelay, SamplingService,
+    };
+    bounded(async {
+        let rig = Rig::open(
+            "mcp_call_no_sampling",
+            e2e::Setup::default(),
+            ServerSetup::default(),
+        )
+        .await;
+        let services = CallServices::new(
+            Arc::new(SamplingService::new(
+                Arc::new(SamplerModels),
+                Arc::new(IdentityChat::default()),
+                Duration::from_secs(10),
+            )),
+            Arc::new(ElicitationRelay::new(Duration::from_secs(5))),
+            Arc::new(RootsRelay::new(Duration::from_secs(5))),
+            Arc::new(PeerRegistry::default()),
+        );
+        let admission = Arc::new(rig.stack.service_with(rig.stack.cfg));
+        let pipeline = Rig::pipeline(&rig.stack, &rig.up, &rig.catalog, admission)
+            .with_server_requests(Arc::new(services));
+        pipeline
+            .call(
+                &rig.principal,
+                &RouteScope::Aggregate,
+                Rig::request("echo", json!({"text": "x"})),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*rig.up.handler_on_connect.lock().unwrap(), vec![false]);
+        rig.close().await;
+    })
+    .await;
 }
 
 mod tool_policy {

@@ -19,6 +19,7 @@ use litellm_domain::mcp::permission::TriState;
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::session::{RouteScope, SessionId};
 use litellm_ports::config::ServerFeatures;
+use litellm_ports::mcp::{ServerRequestError, ServerRequestHandler, UpstreamNotice};
 use litellm_ports::secrets::SubkeyPurpose;
 use litellm_ports::secrets::SubkeySource;
 use rust_decimal::prelude::ToPrimitive;
@@ -1932,5 +1933,225 @@ impl<L: UpstreamLogging> LoggingRelay<L> {
                 tracing::debug!(%server, "mcp_upstream_log_not_delivered");
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The production seam of the requests an upstream makes during one call: the pipeline gives a
+// server that may sample or elicit its own connection and a `ServerRequestHandler` bound to the
+// call (caller, ledger request id, downstream session), so a request can only ever be answered
+// for the call it belongs to.
+// ---------------------------------------------------------------------------------------------
+
+/// The downstream clients of the sessions with a request in flight on this instance. A peer is
+/// registered for the duration of a request and found by the session id the ownership layer has
+/// already proved belongs to the caller.
+#[derive(Default)]
+pub struct PeerRegistry {
+    peers: std::sync::Mutex<std::collections::HashMap<String, (Arc<dyn DownstreamPeer>, usize)>>,
+}
+
+/// Keeps a peer registered until the request that registered it ends.
+pub struct PeerLease {
+    registry: Arc<PeerRegistry>,
+    session: String,
+}
+
+impl Drop for PeerLease {
+    fn drop(&mut self) {
+        let mut peers = locked(&self.registry.peers);
+        if let Some((_, count)) = peers.get_mut(&self.session) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                peers.remove(&self.session);
+            }
+        }
+    }
+}
+
+impl PeerRegistry {
+    pub fn register(
+        self: &Arc<PeerRegistry>,
+        session: &str,
+        peer: Arc<dyn DownstreamPeer>,
+    ) -> PeerLease {
+        let mut peers = locked(&self.peers);
+        let entry = peers
+            .entry(session.to_owned())
+            .or_insert_with(|| (Arc::clone(&peer), 0));
+        entry.0 = peer;
+        entry.1 += 1;
+        PeerLease {
+            registry: Arc::clone(self),
+            session: session.to_owned(),
+        }
+    }
+
+    pub fn peer(&self, session: &str) -> Option<Arc<dyn DownstreamPeer>> {
+        locked(&self.peers)
+            .get(session)
+            .map(|(peer, _)| Arc::clone(peer))
+    }
+}
+
+/// What the handler of one call is built from.
+pub struct UpstreamCall {
+    pub principal: McpPrincipal,
+    pub features: ServerFeatures,
+    /// The ledger request id of the tool call.
+    pub parent: RequestId,
+    pub cancel: CancellationToken,
+    pub deadline: std::time::Instant,
+}
+
+/// Builds the handler of one call of a server that may ask the gateway for something.
+pub trait ServerRequestHosts: Send + Sync {
+    fn handler(&self, call: UpstreamCall) -> Arc<dyn ServerRequestHandler>;
+}
+
+fn refusal(code: i64, message: String) -> ServerRequestError {
+    ServerRequestError { code, message }
+}
+
+fn peer_refusal(error: PeerError) -> ServerRequestError {
+    match error {
+        PeerError::Unsupported => refusal(
+            RPC_METHOD_NOT_FOUND,
+            "not supported by the client".to_owned(),
+        ),
+        PeerError::Disconnected => refusal(RPC_REFUSED, "the client disconnected".to_owned()),
+        PeerError::Timeout => refusal(RPC_REFUSED, "the client did not answer in time".to_owned()),
+        PeerError::Rpc { code, message, .. } => refusal(code, message),
+    }
+}
+
+/// The sampling, elicitation and roots services of the gateway as the hosts of every call.
+pub struct CallServices<M, C> {
+    sampling: Arc<SamplingService<M, C>>,
+    elicitation: Arc<ElicitationRelay>,
+    roots: Arc<RootsRelay>,
+    peers: Arc<PeerRegistry>,
+}
+
+impl<M, C> CallServices<M, C> {
+    pub fn new(
+        sampling: Arc<SamplingService<M, C>>,
+        elicitation: Arc<ElicitationRelay>,
+        roots: Arc<RootsRelay>,
+        peers: Arc<PeerRegistry>,
+    ) -> CallServices<M, C> {
+        CallServices {
+            sampling,
+            elicitation,
+            roots,
+            peers,
+        }
+    }
+}
+
+impl<M, C> ServerRequestHosts for CallServices<M, C>
+where
+    M: SamplingModels + 'static,
+    C: SamplingChat + 'static,
+{
+    fn handler(&self, call: UpstreamCall) -> Arc<dyn ServerRequestHandler> {
+        Arc::new(CallBridge {
+            sampling: Arc::clone(&self.sampling),
+            elicitation: Arc::clone(&self.elicitation),
+            roots: Arc::clone(&self.roots),
+            peers: Arc::clone(&self.peers),
+            call,
+        })
+    }
+}
+
+struct CallBridge<M, C> {
+    sampling: Arc<SamplingService<M, C>>,
+    elicitation: Arc<ElicitationRelay>,
+    roots: Arc<RootsRelay>,
+    peers: Arc<PeerRegistry>,
+    call: UpstreamCall,
+}
+
+impl<M, C> std::fmt::Debug for CallBridge<M, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CallBridge(..)")
+    }
+}
+
+impl<M, C> CallBridge<M, C> {
+    fn peer(&self) -> Option<Arc<dyn DownstreamPeer>> {
+        self.call
+            .principal
+            .caller_scope()
+            .session
+            .and_then(|session| self.peers.peer(&session))
+    }
+}
+
+impl<M, C> ServerRequestHandler for CallBridge<M, C>
+where
+    M: SamplingModels + 'static,
+    C: SamplingChat + 'static,
+{
+    fn create_message<'a>(
+        &'a self,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, ServerRequestError>> {
+        Box::pin(async move {
+            let peer = self.peer();
+            let call = SamplingCall {
+                principal: Some(&self.call.principal),
+                features: &self.call.features,
+                parent: self.call.parent,
+                peer: peer.as_deref(),
+                cancel: self.call.cancel.clone(),
+                deadline: self.call.deadline,
+            };
+            self.sampling
+                .handle(call, params)
+                .await
+                .map_err(|error| refusal(error.rpc_code(), error.to_string()))
+        })
+    }
+
+    fn elicit<'a>(&'a self, params: Value) -> BoxFuture<'a, Result<Value, ServerRequestError>> {
+        Box::pin(async move {
+            let peer = self.peer();
+            self.elicitation
+                .handle(
+                    &self.call.features,
+                    peer.as_deref(),
+                    params,
+                    &self.call.cancel,
+                )
+                .await
+                .map_err(|error| refusal(error.rpc_code(), error.to_string()))
+        })
+    }
+
+    fn list_roots<'a>(&'a self) -> BoxFuture<'a, Result<Value, ServerRequestError>> {
+        Box::pin(async move {
+            let peer = self.peer();
+            self.roots
+                .list(peer.as_deref(), &self.call.cancel)
+                .await
+                .map_err(peer_refusal)
+        })
+    }
+
+    fn notice<'a>(&'a self, kind: UpstreamNotice, params: Value) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // Only what is meant for the caller of this call goes to its session: the upstream's
+            // log lines. The rest is a pooled connection's business.
+            if kind != UpstreamNotice::Message {
+                return;
+            }
+            if let Some(peer) = self.peer()
+                && peer.notify(MESSAGE_NOTIFICATION, params).await.is_err()
+            {
+                tracing::debug!("mcp_upstream_log_not_delivered");
+            }
+        })
     }
 }

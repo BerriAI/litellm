@@ -242,6 +242,7 @@ impl<Cr: ProbeCredentials, R: SandboxRunner> ConnectorProbe<Cr, R> {
             deadline: self.limits.timeout,
             cancel: cancel.clone(),
             caller,
+            server_requests: None,
         };
         let client = self
             .connector
