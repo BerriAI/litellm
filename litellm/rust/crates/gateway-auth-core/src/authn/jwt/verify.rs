@@ -10,8 +10,8 @@ use strum::VariantArray;
 
 use super::{JwtSettings, operator::operator_accepts};
 use crate::{
-    AssertionRejection, AuthHost, Error, KeyError, KeyFailure, Searched, Token, TokenError,
-    VerifyDenial,
+    AssertionRejection, AuthHost, Error, KeyError, KeyFailure, OtherJwtCryptoProvider, Searched,
+    Token, TokenError, VerifyDenial,
     identity::jwt::claims::{InternalClaim, nested_value},
     value,
 };
@@ -589,8 +589,6 @@ fn decode(
     jwk: &Map<String, Value>,
     checks: &Checks<'_>,
 ) -> Result<Map<String, Value>, TokenError> {
-    #[cfg(feature = "fips")]
-    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
     let (key, validation) = verifier(jwk)?;
     let payload = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)?.claims;
     validate_claims(&payload, checks)?;
@@ -694,9 +692,7 @@ fn verifier(key: &Map<String, Value>) -> Result<(DecodingKey, Validation), KeyEr
     };
     let verifying = |key: jsonwebtoken::errors::Result<DecodingKey>, validation| {
         key.map(|key| (key, signature_only(validation)))
-            .map_err(|error| KeyError::Malformed {
-                reason: error.to_string(),
-            })
+            .map_err(malformed_key)
     };
     let unverifiable = |algorithm| Err(KeyError::Unverifiable { algorithm });
     let kty = member(JwkField::Kty)
@@ -710,13 +706,10 @@ fn verifier(key: &Map<String, Value>) -> Result<(DecodingKey, Validation), KeyEr
             let (Some(n), Some(e)) = (field(JwkField::N), field(JwkField::E)) else {
                 return Err(malformed("Not a public or private key"));
             };
-            let key = DecodingKey::from_rsa_components(n, e);
-            #[cfg(feature = "fips")]
-            let key = match key {
-                Ok(key) => Ok(fips_rsa_key(key)?),
-                error => error,
-            };
-            verifying(key, Validation::new_for_family(AlgorithmFamily::Rsa))
+            Ok((
+                rsa_decoding_key_from_components(n, e)?,
+                signature_only(Validation::new_for_family(AlgorithmFamily::Rsa)),
+            ))
         }
         Some("EC") => {
             let algorithm = match crv.map(Value::as_str) {
@@ -760,10 +753,45 @@ fn verifier(key: &Map<String, Value>) -> Result<(DecodingKey, Validation), KeyEr
     }
 }
 
-/// The key AWS-LC's FIPS module verifies with: `n` and `e` without leading zero bytes, which it refuses, and `n` of an
-/// even number of bits, the modulus length FIPS 186-5 specifies and the module's service indicator approves.
+/// `PyJWK`'s refusal of a key jsonwebtoken cannot build.
+fn malformed_key(error: jsonwebtoken::errors::Error) -> KeyError {
+    KeyError::Malformed {
+        reason: error.to_string(),
+    }
+}
+
+/// Installs the provider jsonwebtoken verifies with for the whole process: AWS-LC's FIPS module in the fips build,
+/// where jsonwebtoken has two providers and picks neither. Err when another provider was installed first. The first
+/// call decides, and later calls return its result.
 #[cfg(feature = "fips")]
-fn fips_rsa_key(key: DecodingKey) -> Result<DecodingKey, KeyError> {
+pub fn install_crypto_provider() -> Result<(), OtherJwtCryptoProvider> {
+    static INSTALLED: std::sync::OnceLock<Result<(), OtherJwtCryptoProvider>> =
+        std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
+            .install_default()
+            .map_err(|_| OtherJwtCryptoProvider)
+    })
+}
+
+/// Installs nothing: the default build has one provider, which jsonwebtoken picks itself.
+#[cfg(not(feature = "fips"))]
+pub fn install_crypto_provider() -> Result<(), OtherJwtCryptoProvider> {
+    Ok(())
+}
+
+/// The RSA key `n` and `e` name.
+#[cfg(not(feature = "fips"))]
+fn rsa_decoding_key_from_components(n: &str, e: &str) -> Result<DecodingKey, KeyError> {
+    DecodingKey::from_rsa_components(n, e).map_err(malformed_key)
+}
+
+/// The RSA key `n` and `e` name, as AWS-LC's FIPS module verifies with it: `n` and `e` without leading zero bytes,
+/// which it refuses, and `n` of an even number of bits, the modulus length FIPS 186-5 specifies and the module's
+/// service indicator approves.
+#[cfg(feature = "fips")]
+fn rsa_decoding_key_from_components(n: &str, e: &str) -> Result<DecodingKey, KeyError> {
+    let key = DecodingKey::from_rsa_components(n, e).map_err(malformed_key)?;
     let jsonwebtoken::DecodingKeyKind::RsaModulusExponent { n, e } = key.kind() else {
         return Ok(key);
     };
@@ -1048,8 +1076,11 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             .collect()
     }
 
+    /// The settings every verifying test starts from, with the JWT crypto provider installed as the bridge installs it
+    /// when Python imports it.
     #[fixture]
     fn settings() -> JwtSettings {
+        install_crypto_provider().unwrap();
         JwtSettings {
             public_key_urls: vec![JWKS.to_owned()],
             ..JwtSettings::default()

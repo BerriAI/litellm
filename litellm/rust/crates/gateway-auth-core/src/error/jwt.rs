@@ -180,6 +180,12 @@ pub enum KeyError {
     OddRsaKeySize { bits: usize },
 }
 
+/// Why `install_crypto_provider` failed: a JWT crypto provider other than the FIPS module's was installed first, so
+/// JWT signatures would be verified outside the module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("another JWT crypto provider was installed before the FIPS module's")]
+pub struct OtherJwtCryptoProvider;
+
 /// The URLs a kid was looked up in, as `NoMatchingJWTPublicKeyError` names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Searched {
