@@ -159,8 +159,24 @@ _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
-_CLAUDE_CODE_BILLING_KEY_RE: Final = re.compile(r"cch|cc_[a-z_]+")
-_CLAUDE_CODE_BILLING_VALUE_RE: Final = re.compile(r"[A-Za-z0-9._-]+")
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d+")
+_CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
+    {
+        "cc_version": re.compile(r"\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?"),
+        "cc_entrypoint": re.compile(r"[a-z][a-z0-9_-]*"),
+        "cch": re.compile(r"[0-9a-f]{5}"),
+        "cc_workload": re.compile(r"[A-Za-z0-9._-]+"),
+        "cc_is_subagent": re.compile(r"true"),
+        "cc_prev_req": re.compile(r"req_[A-Za-z0-9_-]{1,36}"),
+        "cc_prompt_id": re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+        "cc_turn_origin": re.compile(r"[a-z][a-z_]{0,31}"),
+        "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_gateway": re.compile(r"1|env"),
+        "cc_project": re.compile(r"claude_proj_(?:staging_|local_)?01[1-9A-HJ-NP-Za-km-z]{22}"),
+        "cc_project_src": re.compile(r"harness|user|project|local|flag|managed|admin_default"),
+    }
+)
 OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
 OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _SERVER_TOOL_CALLS_ADAPTER: Final = TypeAdapter(tuple[ChatCompletionAssistantToolCall, ...])
@@ -524,10 +540,8 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
 
 
 def _is_claude_code_billing_field(key: str, value: str) -> bool:
-    return (
-        _CLAUDE_CODE_BILLING_KEY_RE.fullmatch(key) is not None
-        and _CLAUDE_CODE_BILLING_VALUE_RE.fullmatch(value) is not None
-    )
+    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key)
+    return value_pattern is not None and value_pattern.fullmatch(value) is not None
 
 
 def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool = False) -> bool:
