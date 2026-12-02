@@ -1366,6 +1366,26 @@ def _pending_claude_server_tool_call(search: ResponseFunctionWebSearch) -> ChatC
     return claude_web_search_call_tool_call(search) if search.status == "in_progress" else None
 
 
+def _refusal_after_last_run(
+    run_messages: Sequence[tuple[LayoutRun, Message]], message: Message
+) -> tuple[tuple[LayoutRun, Message], ...]:
+    if openai_chat_refusal_text(message) is None:
+        return tuple(run_messages)
+    earlier: Final = tuple(
+        (run, run_message.model_copy(update={"refusal": None})) for run, run_message in run_messages[:-1]
+    )
+    last_run, last_message = run_messages[-1]
+    match last_run:
+        case TextRun():
+            return (*earlier, (last_run, last_message))
+        case ThinkingRun():
+            return (
+                *earlier,
+                (last_run, last_message),
+                (TextRun(chars=0), message.model_copy(update={"content": None})),
+            )
+
+
 class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def get_supported_openai_params(model: str) -> list[str]:
@@ -4226,7 +4246,7 @@ class LiteLLMCompletionResponsesConfig:
                 LiteLLMCompletionResponsesConfig._run_output_items(
                     chat_completion_response, choice.model_copy(update={"message": message}), run
                 )
-                for run, message in run_messages
+                for run, message in _refusal_after_last_run(run_messages, choice.message)
             )
         )
 
@@ -4236,7 +4256,6 @@ class LiteLLMCompletionResponsesConfig:
         return not (
             attribute_or_none(message, "images")
             or attribute_or_none(message, "annotations")
-            or openai_chat_refusal_text(message) is not None
             or anthropic_server_tool_calls(message)
             or LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(chat_completion_response)
             or LiteLLMCompletionResponsesConfig._extract_compaction_output_items((choice,))

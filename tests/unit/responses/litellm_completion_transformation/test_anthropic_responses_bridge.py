@@ -2771,14 +2771,20 @@ _INTERLEAVED_TURNS: Final = pytest.mark.parametrize(
 )
 
 
-def _story_turn(content: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+def _story_stop(content: Sequence[Mapping[str, object]], refused: bool) -> Mapping[str, object]:
+    if refused:
+        return {"stop_reason": "refusal", "stop_details": ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]}
+    return {"stop_reason": "tool_use" if content[-1]["type"] == "tool_use" else "end_turn"}
+
+
+def _story_turn(content: Sequence[Mapping[str, object]], refused: bool = False) -> Mapping[str, object]:
     return {
         "id": "msg_011ChcoZpA7j6qt6E3ewnn8o",
         "type": "message",
         "role": "assistant",
         "model": "claude-sonnet-5-5",
         "content": list(content),
-        "stop_reason": "tool_use" if content[-1]["type"] == "tool_use" else "end_turn",
+        **_story_stop(content, refused),
         "stop_sequence": None,
         "usage": {"input_tokens": 113, "output_tokens": 8688},
     }
@@ -2812,24 +2818,28 @@ def _streamed_block(index: int, block: Mapping[str, object]) -> tuple[Mapping[st
     )
 
 
-def _streamed_story_turn(content: Sequence[Mapping[str, object]]) -> httpx.Response:
-    turn: Final = _story_turn(content)
+def _streamed_story_turn(content: Sequence[Mapping[str, object]], refused: bool) -> httpx.Response:
+    turn: Final = _story_turn(content, refused)
     return httpx.Response(
         200,
         headers={"content-type": "text/event-stream"},
         content=_anthropic_sse(
-            {"type": "message_start", "message": {**turn, "content": [], "stop_reason": None}},
+            {"type": "message_start", "message": {**turn, "content": [], "stop_reason": None, "stop_details": None}},
             *chain.from_iterable(map(_streamed_block, range(len(content)), content)),
-            {"type": "message_delta", "delta": {"stop_reason": turn["stop_reason"]}, "usage": {"output_tokens": 8688}},
+            {"type": "message_delta", "delta": _story_stop(content, refused), "usage": {"output_tokens": 8688}},
             {"type": "message_stop"},
         ),
     )
 
 
-def _story_output(respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool) -> respx.Route:
+def _story_output(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool, refused: bool = False
+) -> respx.Route:
     return respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
         side_effect=[
-            _streamed_story_turn(content) if stream else httpx.Response(200, json=_story_turn(content)),
+            _streamed_story_turn(content, refused)
+            if stream
+            else httpx.Response(200, json=_story_turn(content, refused)),
             _anthropic_message({"type": "text", "text": "The Mark"}),
         ]
     )
@@ -2969,6 +2979,44 @@ def test_streamed_interleaved_thinking_opens_one_item_per_run_and_completes_with
     assert [event.text for _, event in text_done] == [block["text"] for block in content if block["type"] == "text"]
     assert [decode_thinking_blocks(item.encrypted_content) for item in reasoning_items] == [
         (block,) for block in content if block["type"] in ("thinking", "redacted_thinking")
+    ]
+
+
+_REFUSED_TURNS: Final = pytest.mark.parametrize(
+    "content",
+    [(_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING), (_FIRST_THINKING, _FIRST_TEXT, _TWIST_THINKING, _TWIST_TEXT)],
+    ids=["refused_while_thinking", "refused_after_text"],
+)
+
+
+@_REFUSED_TURNS
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_anthropic_send_a_refused_interleaved_turn_back_in_order_with_the_refusal_last(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]], stream: bool
+) -> None:
+    route: Final = _story_output(respx_mock, content, stream, refused=True)
+
+    output, _ = _first_story_turn(stream)
+    litellm.responses(model=_MODEL, input=_replayed_story(output), tools=[_STORY_WEATHER_TOOL], api_key="mock_api_key")
+
+    message_parts: Final = chain.from_iterable(item.content for item in output if item.type == "message")
+    refusal_parts: Final = [part for part in message_parts if part.type == "refusal"]
+    assert [part.refusal for part in refusal_parts] == [_REFUSAL_EXPLANATION]
+    assert refusal_parts[0] is output[-1].content[-1]
+    assert _sent_assistant_content(route) == [*content, {"type": "text", "text": _REFUSAL_EXPLANATION}]
+
+
+@_REFUSED_TURNS
+def test_streamed_refused_interleaved_turn_completes_with_the_items_it_streamed(
+    respx_mock: respx.MockRouter, content: Sequence[Mapping[str, object]]
+) -> None:
+    _story_output(respx_mock, content, stream=True, refused=True)
+
+    output, events = _first_story_turn(stream=True)
+
+    added: Final = _item_events(events, ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED)
+    assert [(index, item.type, item.id) for index, item in enumerate(output)] == [
+        (event.output_index, event.item.type, event.item.id) for _, event in added
     ]
 
 
