@@ -1374,7 +1374,7 @@ describe("useAutoRouterModelGroups", () => {
     const renamed = { ...created, model_name: "renamed" };
     vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([]));
     const { result } = renderHook(() => ({ list: useAutoRouters(), cache: useAutoRouterListCache() }), { wrapper });
-    await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
+    await waitFor(() => expect(result.current.list.data).toEqual([]));
     act(() => result.current.cache.confirmCreated(created));
 
     const [listQuery] = queryClient.getQueryCache().findAll({ queryKey: ["models", "list"] });

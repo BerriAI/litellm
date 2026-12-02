@@ -332,6 +332,7 @@ describe("AutoRoutersPanel", () => {
   describe("after a create on a multi-worker proxy", () => {
     afterEach(() => {
       vi.useRealTimers();
+      vi.restoreAllMocks();
     });
 
     const createRouter = async (user: ReturnType<typeof userEvent.setup>, created: AutoRouterDeployment | null) => {
@@ -418,9 +419,8 @@ describe("AutoRoutersPanel", () => {
     });
 
     it("keeps the latest server copy for stale workers, only until the confirmation expires", async () => {
-      vi.useFakeTimers({ toFake: ["Date"] });
-      vi.setSystemTime(new Date("2026-08-02T00:00:00Z"));
-      const createdAt = Date.now();
+      const createdAt = Date.parse("2026-08-02T00:00:00Z");
+      const now = vi.spyOn(Date, "now").mockReturnValue(createdAt);
       const user = userEvent.setup();
       renderPanel();
       await screen.findByText("tri-tier-router");
@@ -428,17 +428,17 @@ describe("AutoRoutersPanel", () => {
       await screen.findByRole("button", { name: "new-heuristic-router" });
 
       const renamed = { ...CREATED_ROUTER, model_name: "renamed-router" };
-      vi.setSystemTime(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS / 2);
+      now.mockReturnValue(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS / 2);
       modelInfoCall.mockResolvedValueOnce(pageOf([...DEPLOYMENTS, renamed]));
       await refetchFromStaleWorker();
       expect(await screen.findByRole("button", { name: "renamed-router" })).toBeInTheDocument();
 
-      vi.setSystemTime(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS - 1);
+      now.mockReturnValue(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS - 1);
       await awaitStaleRead();
       expect(rowsNamed("renamed-router")).toHaveLength(1);
       expect(rowsNamed("new-heuristic-router")).toHaveLength(0);
 
-      vi.setSystemTime(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS);
+      now.mockReturnValue(createdAt + CONFIRMED_AUTO_ROUTER_TTL_MS);
       await refetchFromStaleWorker();
       await waitFor(() => expect(rowsNamed(STALE_READ_MARKER.model_name)).toHaveLength(0));
       expect(rowsNamed("renamed-router")).toHaveLength(0);
