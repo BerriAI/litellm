@@ -1312,7 +1312,11 @@ fn oauth_routes() -> Vec<RouteDoc<'static>> {
                 .error("OAuthErrorBody"),
         );
     }
-    for path in ["/authorize", "/{server}/authorize"] {
+    for path in [
+        "/authorize",
+        "/authorize/mcp-session",
+        "/{server}/authorize",
+    ] {
         routes.push(
             RouteDoc::new("GET", path, "oauth", "Start an authorization code flow")
                 .success(Success::Redirect)
