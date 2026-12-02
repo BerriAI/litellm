@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT k.id AS \"id!\", k.credential_kind AS \"kind!\", k.owner_org, k.owner_user_id,\n                  k.name AS \"name!\", k.ciphertext AS \"ciphertext!\",\n                  k.wrapped_dek AS \"wrapped_dek!\", k.kek_id AS \"kek_id!\", k.version AS \"version!\",\n                  (s.oauth_client_id = c.id) AS \"linked!\"\n             FROM mcp_oauth_clients c\n             JOIN mcp_servers s ON s.id = c.server_id\n             JOIN credentials k ON k.id = c.credential_id\n            WHERE c.server_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "ciphertext!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 6,
+        "name": "wrapped_dek!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 7,
+        "name": "kek_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "version!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "linked!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "692c025b138cbd2d1446d4f0153b39bd29251322af0aec91b1283baa4e0e2fe5"
+}

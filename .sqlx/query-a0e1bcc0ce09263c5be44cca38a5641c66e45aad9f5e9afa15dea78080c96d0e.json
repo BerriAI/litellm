@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployment_health_checks\n            (check_id, deployment_id, model_group_id, checked_at, source, status, error_message)\n         VALUES ($1, $2, $3, now(), 'probe', $4, $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a0e1bcc0ce09263c5be44cca38a5641c66e45aad9f5e9afa15dea78080c96d0e"
+}

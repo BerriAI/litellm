@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO verified_subjects (id, issuer, tenant_id, oid, kind, user_id, verified_via)\n                 VALUES ($1, $2, $3, $4, 'human', $5, 'sso_interactive')\n                 ON CONFLICT (issuer, tenant_id, oid) DO UPDATE SET verified_at = now()\n                   WHERE verified_subjects.user_id IS NOT DISTINCT FROM EXCLUDED.user_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7f00f18c9c4b1205b1888a012057f5184a1e22f5010073dce905172356d39f15"
+}

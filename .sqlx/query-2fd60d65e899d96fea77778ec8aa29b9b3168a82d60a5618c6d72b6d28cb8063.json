@@ -1,0 +1,39 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET provider = $3, endpoint = $4, credential_id = $5, admin_state = $6, rpm = $7, tpm = $8, ptu_count = $9, cost_per_ptu_per_hour = $10, upstream_model = $11, protocol = $12, weight = $13, region = $14, tags = $15, params = $16, subscription_account_id = $17, lar1_type = $18, version = version + 1, updated_at = now() WHERE id = $1 AND version = $2 AND deleted_at IS NULL RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int4",
+        "Numeric",
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2fd60d65e899d96fea77778ec8aa29b9b3168a82d60a5618c6d72b6d28cb8063"
+}

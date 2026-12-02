@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO beta_header_schedule (id, interval_hours, updated_at)\n             VALUES (1, $1, timestamptz 'epoch' + $2::bigint * interval '1 microsecond')\n             ON CONFLICT (id) DO UPDATE SET interval_hours = EXCLUDED.interval_hours,\n                                            updated_at = EXCLUDED.updated_at,\n                                            last_run_at = NULL, last_error = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "39c1bf69c5d6ddd72ef113f870ab516a71d7bbdedc37af7aac420f5ff5b816e7"
+}

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT charge_policy, settled_amount FROM billing_operations\n               WHERE request_id = $1 AND part_index >= 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "charge_policy",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "settled_amount",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "6f20425be0325856c5d6d57b80e4c8b0a4bbcb7bf4c3a05537a101f195cb9799"
+}

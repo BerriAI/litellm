@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)\n                 VALUES ($1, 'request_end', $2, $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7bd61f63c681f7d007e487d2bb7e020d604bc864e270313fe6ac3c982e8b6b37"
+}

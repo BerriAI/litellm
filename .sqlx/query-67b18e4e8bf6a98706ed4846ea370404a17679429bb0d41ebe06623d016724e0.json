@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT operation_id AS \"operation_id!\", count(*) AS \"events!\"\n             FROM spend_events WHERE kind = 'usage'\n            GROUP BY operation_id HAVING count(*) > 1\n            ORDER BY operation_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "operation_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "events!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "67b18e4e8bf6a98706ed4846ea370404a17679429bb0d41ebe06623d016724e0"
+}

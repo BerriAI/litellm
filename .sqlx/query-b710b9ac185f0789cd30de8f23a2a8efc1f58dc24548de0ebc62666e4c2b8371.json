@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET scopes = ARRAY['inference', 'mcp']::text[] WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b710b9ac185f0789cd30de8f23a2a8efc1f58dc24548de0ebc62666e4c2b8371"
+}

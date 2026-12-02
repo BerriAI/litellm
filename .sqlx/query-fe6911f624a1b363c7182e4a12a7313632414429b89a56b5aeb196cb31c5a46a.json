@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE subscription_accounts\n               SET name = $3, provider = $4, account_id = $5, label = $6, monthly_fee = $7,\n                   currency = $8, billing_period_start = $9::text::date,\n                   version = version + 1, updated_at = now()\n               WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n                 AND owner_org IS NOT DISTINCT FROM $10\n               RETURNING version AS \"version!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Numeric",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fe6911f624a1b363c7182e4a12a7313632414429b89a56b5aeb196cb31c5a46a"
+}

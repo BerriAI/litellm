@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.request_id AS \"request_id!\", o.state AS \"state?\", a.final_state AS \"final_state?\"\n             FROM unnest($1::uuid[]) AS r(request_id)\n             LEFT JOIN billing_operations o ON o.request_id = r.request_id\n             LEFT JOIN billing_operations_archive a ON a.request_id = r.request_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "request_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "state?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "final_state?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "71e91a48c55b9d9e6177c9ce77f9057a03b91aef563fb133e4a131f23731e997"
+}

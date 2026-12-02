@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO guardrail_results\n                   (created_at, request_id, guardrail_id, mode, status, duration_ms, cost, units,\n                    sources, org_id, team_id)\n                 VALUES (timestamptz 'epoch' + $1::bigint * interval '1 microsecond',\n                         $2, $3, $4, $5, $6,\n                         COALESCE((SELECT sum(cost) FROM spend_events\n                                    WHERE request_id = $2 AND resource_kind = 'guardrail'\n                                      AND resource_id = $3 AND attached_role = $7::text\n                                      AND kind = 'usage'), 0),\n                         $8, $9, $10, $11)\n                 ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Jsonb",
+        "TextArray",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e8ecce6ba0bc5bebe57767e030fd0b785cbbac1af624c566d9192e73bfdddce3"
+}

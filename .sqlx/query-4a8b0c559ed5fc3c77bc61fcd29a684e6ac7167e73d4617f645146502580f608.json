@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budget_reservations SET state = 'held', settled_amount = NULL WHERE operation_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4a8b0c559ed5fc3c77bc61fcd29a684e6ac7167e73d4617f645146502580f608"
+}

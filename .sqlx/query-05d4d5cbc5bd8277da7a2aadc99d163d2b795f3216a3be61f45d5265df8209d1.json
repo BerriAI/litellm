@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE TABLE foreign_thing (id integer)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "05d4d5cbc5bd8277da7a2aadc99d163d2b795f3216a3be61f45d5265df8209d1"
+}

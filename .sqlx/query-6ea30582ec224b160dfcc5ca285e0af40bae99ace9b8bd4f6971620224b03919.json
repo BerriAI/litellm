@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT deployment_id AS \"deployment_id!\",\n                          COALESCE(sum(requests), 0)::bigint AS \"requests!\",\n                          COALESCE(sum(errors), 0)::bigint AS \"errors!\",\n                          COALESCE(sum(duration_ms_sum), 0)::bigint AS \"duration_ms_sum!\",\n                          COALESCE(sum(output_tokens), 0)::bigint AS \"output_tokens!\"\n                     FROM request_rollups\n                    WHERE day = $1::text::date AND deployment_id IS NOT NULL\n                    GROUP BY deployment_id\n                   HAVING sum(requests) > 0\n                    ORDER BY deployment_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deployment_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "requests!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "errors!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "duration_ms_sum!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "output_tokens!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "6ea30582ec224b160dfcc5ca285e0af40bae99ace9b8bd4f6971620224b03919"
+}

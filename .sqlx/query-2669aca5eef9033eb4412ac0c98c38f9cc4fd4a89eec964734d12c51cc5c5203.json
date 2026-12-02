@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO request_rollups (day, requests) VALUES (DATE '2099-01-01', 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "2669aca5eef9033eb4412ac0c98c38f9cc4fd4a89eec964734d12c51cc5c5203"
+}

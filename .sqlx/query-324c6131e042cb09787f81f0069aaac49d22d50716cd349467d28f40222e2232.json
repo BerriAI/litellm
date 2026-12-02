@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price)\n             VALUES ($1, 'free', 0.10::numeric)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "324c6131e042cb09787f81f0069aaac49d22d50716cd349467d28f40222e2232"
+}

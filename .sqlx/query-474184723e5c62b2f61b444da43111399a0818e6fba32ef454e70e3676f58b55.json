@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM async_jobs j JOIN teams t ON t.id = j.team_id\n                GROUP BY t.org_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "474184723e5c62b2f61b444da43111399a0818e6fba32ef454e70e3676f58b55"
+}

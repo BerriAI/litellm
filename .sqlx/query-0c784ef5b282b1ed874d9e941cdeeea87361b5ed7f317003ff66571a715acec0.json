@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO projects (id, org_id, team_id, name) VALUES ($1, $2, $3, 'drill-project')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0c784ef5b282b1ed874d9e941cdeeea87361b5ed7f317003ff66571a715acec0"
+}

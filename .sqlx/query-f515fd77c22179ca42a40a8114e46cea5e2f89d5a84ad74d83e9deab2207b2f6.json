@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployments (id, model_group_id, provider, endpoint, upstream_model, admin_state)\n         VALUES ($1, $2, $3, $4, 'upstream-model', $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f515fd77c22179ca42a40a8114e46cea5e2f89d5a84ad74d83e9deab2207b2f6"
+}

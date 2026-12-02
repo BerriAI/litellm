@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT prompt_id,\n                      (extract(epoch from started_at) * 1000000)::bigint AS \"started_us!\",\n                      (extract(epoch from finished_at) * 1000000)::bigint AS \"finished_us!\",\n                      refs, failed_refs, error_summary,\n                      (extract(epoch from last_success_at) * 1000000)::bigint AS \"last_success_us\"\n                 FROM prompt_sync_runs\n                WHERE prompt_id = ANY($1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "prompt_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "started_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "finished_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "refs",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "failed_refs",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "error_summary",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "last_success_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "f160e3b94267d00d1150c7a05b0a3aecc9b5923a8f152f73cd8c82d65a324dcb"
+}

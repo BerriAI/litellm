@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations\n            SET lease_owner = $2, lease_generation = lease_generation + 1,\n                lease_until = clock_timestamp() + $3::bigint * interval '1 microsecond',\n                taken_over_from = COALESCE(taken_over_from, lease_owner),\n                taken_over_at = COALESCE(taken_over_at, clock_timestamp())\n          WHERE id = $1\n         RETURNING lease_generation",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lease_generation",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6084112e17fb34e8099d31c1ee811baaa95db4d1582e9c454a53245611eb7d79"
+}

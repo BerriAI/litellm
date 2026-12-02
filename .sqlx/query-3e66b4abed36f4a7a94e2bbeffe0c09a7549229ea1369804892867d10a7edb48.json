@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM beta_header_schedule WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3e66b4abed36f4a7a94e2bbeffe0c09a7549229ea1369804892867d10a7edb48"
+}

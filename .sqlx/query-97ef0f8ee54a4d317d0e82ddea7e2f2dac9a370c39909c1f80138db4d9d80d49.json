@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO responses (id, team_id, owner_user_id, key_id, model_group_id, protocol, status, expires_at)\n         SELECT $1::text, $2::uuid, $3::uuid, $4::uuid, id, 'responses', 'completed', now() + interval '1 day'\n           FROM model_groups WHERE name = 'chat-main' AND owner_org IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "97ef0f8ee54a4d317d0e82ddea7e2f2dac9a370c39909c1f80138db4d9d80d49"
+}

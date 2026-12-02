@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT ON (org_id)\n                  org_id AS \"org_id!\", team_id AS \"team_id!\", id AS \"key_id!\", owner_user_id\n             FROM api_keys WHERE state = 'active' AND team_id IS NOT NULL\n            ORDER BY org_id, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "team_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "key_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_user_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "95b7a3d2f15b4d650eb72d30816c5aaece0d0d929a113a8fd94174f2049918ef"
+}

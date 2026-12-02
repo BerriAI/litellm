@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO prompt_sync_runs\n               (prompt_id, started_at, finished_at, outcome, refs, failed_refs, error_summary,\n                last_success_at)\n             VALUES ($1, timestamptz 'epoch' + $2::bigint * interval '1 microsecond',\n                     timestamptz 'epoch' + $3::bigint * interval '1 microsecond', $4::text,\n                     $5, $6, $7,\n                     CASE WHEN $4::text = 'success'\n                          THEN timestamptz 'epoch' + $3::bigint * interval '1 microsecond' END)\n             ON CONFLICT (prompt_id) DO UPDATE SET\n               started_at = EXCLUDED.started_at, finished_at = EXCLUDED.finished_at,\n               outcome = EXCLUDED.outcome, refs = EXCLUDED.refs,\n               failed_refs = EXCLUDED.failed_refs, error_summary = EXCLUDED.error_summary,\n               last_success_at = COALESCE(EXCLUDED.last_success_at,\n                                          prompt_sync_runs.last_success_at)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int4",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "32351c1beb93d67dd8930ff5399cf6860ac4ebba8ee3f9f81f87cd6b2d1c6595"
+}
