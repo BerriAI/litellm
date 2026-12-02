@@ -34,7 +34,8 @@ use litellm_domain::mcp::session::{
 use litellm_domain::state::mcp_session::McpSessionState;
 use litellm_ports::mcp::{
     CapOutcome, IdentifiedSession, InstanceMsg, InstanceStream, Lease, LegacySender, McpEventBus,
-    McpSessionStore, McpStoreError, Page, ReplayError, ReplayStream, SessionSummary, StreamClaim,
+    McpSessionStore, McpStoreError, McpSubscriptions, Page, ReplayError, ReplayStream,
+    SessionSummary, StreamClaim,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -104,6 +105,7 @@ struct SlotKeys {
     pending: String,
     bind: String,
     tomb: String,
+    subs: String,
 }
 
 impl McpKeys {
@@ -116,6 +118,7 @@ impl McpKeys {
             pending: key("pending"),
             bind: key("bind"),
             tomb: key("tomb"),
+            subs: key("subs"),
         }
     }
 
@@ -427,6 +430,9 @@ struct SessionScripts {
     index_add: Script,
     index_remove: Script,
     index_page: Script,
+    sub_add: Script,
+    sub_remove: Script,
+    sub_list: Script,
 }
 
 impl SessionScripts {
@@ -445,6 +451,9 @@ impl SessionScripts {
             index_add: Script::new(include_str!("lua/mcp_index_add.lua")),
             index_remove: Script::new(include_str!("lua/mcp_index_remove.lua")),
             index_page: Script::new(include_str!("lua/mcp_index_page.lua")),
+            sub_add: Script::new(include_str!("lua/mcp_sub_add.lua")),
+            sub_remove: Script::new(include_str!("lua/mcp_sub_remove.lua")),
+            sub_list: Script::new(include_str!("lua/mcp_sub_list.lua")),
         }
     }
 }
@@ -1495,5 +1504,75 @@ impl McpEventBus for RedisMcpEvents {
             }
             decoded
         })))
+    }
+}
+
+/// The most a session's subscription set keeps after the last change to it; the set is also gone
+/// with the session, because it is only ever read while the session record exists.
+const SUBSCRIPTION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn subscription_member(server: McpServerId, uri: &str) -> Vec<u8> {
+    format!("{server}|{uri}").into_bytes()
+}
+
+fn subscription_of(raw: &Value) -> Option<(McpServerId, String)> {
+    let text = String::from_utf8(bytes(raw)?).ok()?;
+    let (server, uri) = text.split_once('|')?;
+    Some((McpServerId::from_str(server).ok()?, uri.to_owned()))
+}
+
+impl McpSubscriptions for RedisMcpSessions {
+    async fn add(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> Result<(), McpStoreError> {
+        let slot = self.keys.slot(sid);
+        let reply = self
+            .run(
+                &self.scripts.sub_add,
+                &[slot.rec, slot.subs],
+                &[
+                    subscription_member(server, uri),
+                    millis(SUBSCRIPTION_TTL).to_string().into_bytes(),
+                ],
+            )
+            .await?;
+        match reply {
+            Value::Int(1) => Ok(()),
+            Value::Int(0) => Err(McpStoreError::Fenced),
+            _ => Err(invalid_reply()),
+        }
+    }
+
+    async fn remove(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> Result<(), McpStoreError> {
+        let slot = self.keys.slot(sid);
+        self.run(
+            &self.scripts.sub_remove,
+            &[slot.rec, slot.subs],
+            &[subscription_member(server, uri)],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn list(&self, sid: &SessionId) -> Result<Vec<(McpServerId, String)>, McpStoreError> {
+        let slot = self.keys.slot(sid);
+        match self
+            .run(&self.scripts.sub_list, &[slot.rec, slot.subs], &[])
+            .await?
+        {
+            Value::Array(members) => members
+                .iter()
+                .map(|member| subscription_of(member).ok_or_else(invalid_reply))
+                .collect(),
+            _ => Err(invalid_reply()),
+        }
     }
 }

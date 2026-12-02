@@ -11,7 +11,7 @@ use litellm_infra_http::{Egress, HttpClients, UrlPolicy};
 use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, ItemPage, ResolvedCredential, ServerRequestCaps,
     ServerRequestHandler, ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
-    UpstreamNotice,
+    UpstreamNotice, UpstreamNoticeSink, UpstreamServerRef,
 };
 use rmcp::model::{
     ClientConfig, CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams,
@@ -69,6 +69,7 @@ pub struct McpUpstreamConnector {
     clients: HttpClients,
     cfg: ConnectorConfig,
     pool: moka::sync::Cache<PooledKey, Arc<Pooled>>,
+    notices: Option<Arc<dyn UpstreamNoticeSink>>,
 }
 
 impl McpUpstreamConnector {
@@ -77,7 +78,19 @@ impl McpUpstreamConnector {
             .max_capacity(cfg.max_pooled)
             .time_to_idle(cfg.idle_ttl)
             .build();
-        McpUpstreamConnector { clients, cfg, pool }
+        McpUpstreamConnector {
+            clients,
+            cfg,
+            pool,
+            notices: None,
+        }
+    }
+
+    /// Passes what the servers of pooled connections announce (`list_changed`, resource updates,
+    /// log lines) to `sink`.
+    pub fn with_notices(mut self, sink: Arc<dyn UpstreamNoticeSink>) -> McpUpstreamConnector {
+        self.notices = Some(sink);
+        self
     }
 
     async fn connect_inner(
@@ -147,6 +160,19 @@ impl McpUpstreamConnector {
                 requests.map(|r| r.capabilities).unwrap_or_default(),
             )?,
             requests: requests.map(|r| Arc::clone(&r.handler)),
+            pooled: self
+                .notices
+                .as_ref()
+                .filter(|_| requests.is_none())
+                .map(|sink| {
+                    (
+                        UpstreamServerRef {
+                            owner_org: server.owner_org,
+                            name: server.name.clone(),
+                        },
+                        Arc::clone(sink),
+                    )
+                }),
         };
         let limits = self.cfg.limits;
         match server.transport {
@@ -276,6 +302,8 @@ fn capabilities_of(caps: ServerRequestCaps) -> Value {
 struct GatewayClientHandler {
     info: ClientConfig,
     requests: Option<Arc<dyn ServerRequestHandler>>,
+    /// Where a pooled connection reports what its server announces.
+    pooled: Option<(UpstreamServerRef, Arc<dyn UpstreamNoticeSink>)>,
 }
 
 fn rpc_error(error: litellm_ports::mcp::ServerRequestError) -> ErrorData {
@@ -301,11 +329,14 @@ impl GatewayClientHandler {
     }
 
     async fn notice<T: serde::Serialize>(&self, kind: UpstreamNotice, params: &T) {
-        let (Some(handler), Ok(params)) = (self.requests.as_ref(), serde_json::to_value(params))
-        else {
+        let Ok(params) = serde_json::to_value(params) else {
             return;
         };
-        handler.notice(kind, params).await;
+        match (&self.requests, &self.pooled) {
+            (Some(handler), _) => handler.notice(kind, params).await,
+            (None, Some((server, sink))) => sink.notice(server, kind, params),
+            (None, None) => {}
+        }
     }
 }
 
@@ -711,6 +742,19 @@ impl UpstreamClient for Pooled {
         Box::pin(async move {
             let request = params(json!({ "uri": uri }))?;
             self.run(cancel, self.service.peer().subscribe(request))
+                .await
+        })
+    }
+
+    #[allow(deprecated, reason = "logging is deprecated in the newest protocol")]
+    fn set_level<'a>(
+        &'a self,
+        level: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), UpstreamError>> {
+        Box::pin(async move {
+            let request = params(json!({ "level": level }))?;
+            self.run(cancel, self.service.peer().set_level(request))
                 .await
         })
     }

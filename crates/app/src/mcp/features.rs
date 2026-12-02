@@ -303,6 +303,8 @@ pub enum VirtualCall {
 pub enum FeatureError {
     #[error("the tool catalog is unavailable")]
     Catalog,
+    #[error("the subscription store or the upstream is unavailable")]
+    Store,
 }
 
 impl From<CatalogError> for FeatureError {
@@ -1489,6 +1491,9 @@ impl ProgressMap {
 // so a client never learns of a server it can no longer reach.
 // ---------------------------------------------------------------------------------------------
 
+/// The longest resource uri and the most subscriptions one session may hold.
+pub const MAX_SUBSCRIPTION_URI: usize = 2048;
+pub const MAX_SUBSCRIPTIONS: usize = 100;
 pub const RESOURCE_UPDATED: &str = "notifications/resources/updated";
 pub const MESSAGE_NOTIFICATION: &str = "notifications/message";
 pub const LOG_LEVELS: [&str; 8] = [
@@ -1568,6 +1573,10 @@ pub enum SubscribeError {
     Refused(AdmissionFailure),
     #[error("the subscription could not be set up")]
     Unavailable,
+    #[error("the resource uri is too long")]
+    InvalidUri,
+    #[error("the session holds as many subscriptions as it may")]
+    TooMany,
 }
 
 struct Listener {
@@ -1646,11 +1655,22 @@ impl<S: SubscriptionStore, A: ListenAdmission, U: UpstreamListen> SubscriptionMa
         server: McpServerId,
         uri: &str,
     ) -> Result<(), SubscribeError> {
+        if uri.len() > MAX_SUBSCRIPTION_URI {
+            return Err(SubscribeError::InvalidUri);
+        }
         let principal = session
             .current()
             .await
             .filter(|p| p.access.servers.contains(&server))
             .ok_or(SubscribeError::NotVisible)?;
+        let held = self
+            .store
+            .list(sid)
+            .await
+            .map_err(|_| SubscribeError::Unavailable)?;
+        if held.len() >= MAX_SUBSCRIPTIONS && !held.iter().any(|(s, u)| *s == server && u == uri) {
+            return Err(SubscribeError::TooMany);
+        }
         self.hold(sid, &session, &principal, server).await?;
         let listened = self.upstream.listen(&principal, server, uri).await;
         let stored = match listened {
@@ -1841,17 +1861,31 @@ impl<K: ListChangedSink> ListChangedRouter<K> {
     /// reveal that a server it may not see exists.
     pub async fn list_changed(&self, server: McpServerId, method: &str) {
         self.catalog.list_changed(server);
-        let sessions: Vec<Arc<dyn SessionSubscriber>> =
-            locked(&self.sessions).values().cloned().collect();
-        for session in sessions {
+        let sessions: Vec<(SessionId, Arc<dyn SessionSubscriber>)> = locked(&self.sessions)
+            .iter()
+            .map(|(sid, session)| (sid.clone(), Arc::clone(session)))
+            .collect();
+        for (sid, session) in sessions {
             let visible = session
                 .current()
                 .await
                 .is_some_and(|p| p.access.servers.contains(&server));
-            if visible && session.notify(method, json!({})).await.is_err() {
-                tracing::debug!(%server, "mcp_list_changed_not_delivered");
+            if !visible {
+                continue;
+            }
+            match session.notify(method, json!({})).await {
+                Ok(()) => {}
+                Err(PeerError::Disconnected) => {
+                    locked(&self.sessions).remove(&sid);
+                }
+                Err(_) => tracing::debug!(%server, "mcp_list_changed_not_delivered"),
             }
         }
+    }
+
+    /// The sessions this router knows, for fan-out of what an upstream logs.
+    pub fn sessions(&self) -> Vec<Arc<dyn SessionSubscriber>> {
+        locked(&self.sessions).values().cloned().collect()
     }
 }
 
@@ -2168,5 +2202,623 @@ impl SamplingChat for Arc<dyn SamplingChat> {
 impl std::fmt::Debug for PeerRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PeerRegistry(..)")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The production side of the subscription ports: the Redis session record as the store, the
+// admission service as the listen admission, a catalog connection as the upstream, and a session
+// whose caller is authorized again from the current configuration before anything is pushed.
+// ---------------------------------------------------------------------------------------------
+
+/// The subscription set of `litellm_ports::mcp::McpSubscriptions` as a `SubscriptionStore`.
+pub struct PortSubscriptions<T>(pub Arc<T>);
+
+impl<T: litellm_ports::mcp::McpSubscriptions + 'static> SubscriptionStore for PortSubscriptions<T> {
+    fn add<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        server: McpServerId,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>> {
+        Box::pin(async move {
+            self.0
+                .add(sid, server, uri)
+                .await
+                .map_err(|_| FeatureError::Store)
+        })
+    }
+
+    fn remove<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        server: McpServerId,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>> {
+        Box::pin(async move {
+            self.0
+                .remove(sid, server, uri)
+                .await
+                .map_err(|_| FeatureError::Store)
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        sid: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<(McpServerId, String)>, FeatureError>> {
+        Box::pin(async move { self.0.list(sid).await.map_err(|_| FeatureError::Store) })
+    }
+}
+
+/// A permit of the admission service held for a listen; it goes back, with its rate window left
+/// counted, when the value is dropped.
+struct HeldListen<B, L, E, Ck, G>
+where
+    B: litellm_ports::billing::BillingRepo + Clone + 'static,
+    L: litellm_ports::limits::RateLimiter + litellm_ports::limits::ConcurrencyLimiter + 'static,
+    E: litellm_ports::end_users::EndUserRepo,
+    Ck: litellm_ports::clock::Clock,
+    G: litellm_ports::clock::IdGen,
+{
+    service: Arc<crate::admission::AdmissionService<B, L, E, Ck, G>>,
+    ticket: std::sync::Mutex<Option<crate::admission::Ticket>>,
+}
+
+impl<B, L, E, Ck, G> Drop for HeldListen<B, L, E, Ck, G>
+where
+    B: litellm_ports::billing::BillingRepo + Clone + 'static,
+    L: litellm_ports::limits::RateLimiter + litellm_ports::limits::ConcurrencyLimiter + 'static,
+    E: litellm_ports::end_users::EndUserRepo,
+    Ck: litellm_ports::clock::Clock,
+    G: litellm_ports::clock::IdGen,
+{
+    fn drop(&mut self) {
+        let Some(ticket) = locked(&self.ticket).take() else {
+            return;
+        };
+        let service = Arc::clone(&self.service);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move { service.abandon(ticket).await });
+            }
+            // Without a runtime the ticket's own drop gives the permit back.
+            Err(_) => drop(ticket),
+        }
+    }
+}
+
+/// `ListenAdmission` over the admission service every call shares.
+pub struct GatewayListenAdmission<B, L, E, Ck, G>
+where
+    B: litellm_ports::billing::BillingRepo + Clone + 'static,
+    L: litellm_ports::limits::RateLimiter + litellm_ports::limits::ConcurrencyLimiter + 'static,
+    E: litellm_ports::end_users::EndUserRepo,
+    Ck: litellm_ports::clock::Clock,
+    G: litellm_ports::clock::IdGen,
+{
+    service: Arc<crate::admission::AdmissionService<B, L, E, Ck, G>>,
+}
+
+impl<B, L, E, Ck, G> GatewayListenAdmission<B, L, E, Ck, G>
+where
+    B: litellm_ports::billing::BillingRepo + Clone + 'static,
+    L: litellm_ports::limits::RateLimiter + litellm_ports::limits::ConcurrencyLimiter + 'static,
+    E: litellm_ports::end_users::EndUserRepo,
+    Ck: litellm_ports::clock::Clock,
+    G: litellm_ports::clock::IdGen,
+{
+    pub fn new(
+        service: Arc<crate::admission::AdmissionService<B, L, E, Ck, G>>,
+    ) -> GatewayListenAdmission<B, L, E, Ck, G> {
+        GatewayListenAdmission { service }
+    }
+}
+
+impl<B, L, E, Ck, G> ListenAdmission for GatewayListenAdmission<B, L, E, Ck, G>
+where
+    B: litellm_ports::billing::BillingRepo + Clone + 'static,
+    L: litellm_ports::limits::RateLimiter + litellm_ports::limits::ConcurrencyLimiter + 'static,
+    E: litellm_ports::end_users::EndUserRepo + 'static,
+    Ck: litellm_ports::clock::Clock + 'static,
+    G: litellm_ports::clock::IdGen + 'static,
+{
+    fn admit<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        server: McpServerId,
+    ) -> BoxFuture<'a, Result<ListenPermit, AdmissionFailure>> {
+        Box::pin(async move {
+            let ticket = self
+                .service
+                .admit_listen(&principal.principal, server)
+                .await?;
+            Ok(Box::new(HeldListen {
+                service: Arc::clone(&self.service),
+                ticket: std::sync::Mutex::new(Some(ticket)),
+            }) as ListenPermit)
+        })
+    }
+}
+
+/// Listens and sets log levels at an upstream through a connection of the catalog, for a caller
+/// that reaches the server.
+pub struct UpstreamOps<K, C, H, R> {
+    catalog: Arc<super::catalog::CatalogService<K, C, H, R>>,
+}
+
+impl<K, C, H, R> UpstreamOps<K, C, H, R> {
+    pub fn new(
+        catalog: Arc<super::catalog::CatalogService<K, C, H, R>>,
+    ) -> UpstreamOps<K, C, H, R> {
+        UpstreamOps { catalog }
+    }
+}
+
+impl<K, C, H, R> UpstreamListen for UpstreamOps<K, C, H, R>
+where
+    K: SubkeySource + 'static,
+    C: super::catalog::CatalogCredentials + 'static,
+    H: super::McpCallHooks + 'static,
+    R: litellm_ports::mcp::McpCatalogRepo + 'static,
+{
+    fn listen<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        server: McpServerId,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>> {
+        Box::pin(async move {
+            let client = self
+                .catalog
+                .upstream_client(principal, server)
+                .await
+                .ok_or(FeatureError::Store)?;
+            client
+                .subscribe(uri, &CancellationToken::new())
+                .await
+                .map_err(|_| FeatureError::Store)
+        })
+    }
+}
+
+impl<K, C, H, R> UpstreamLogging for UpstreamOps<K, C, H, R>
+where
+    K: SubkeySource + 'static,
+    C: super::catalog::CatalogCredentials + 'static,
+    H: super::McpCallHooks + 'static,
+    R: litellm_ports::mcp::McpCatalogRepo + 'static,
+{
+    fn set_level<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        server: McpServerId,
+        level: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>> {
+        Box::pin(async move {
+            let client = self
+                .catalog
+                .upstream_client(principal, server)
+                .await
+                .ok_or(FeatureError::Store)?;
+            client
+                .set_level(level, &CancellationToken::new())
+                .await
+                .map_err(|_| FeatureError::Store)
+        })
+    }
+}
+
+/// The session of a subscriber as the manager asks about it: the caller authorized once, asked
+/// again from the current configuration and the address the session was opened from. A caller
+/// whose access has gone is `None`.
+pub struct CapturedSession<R> {
+    authorizer: Arc<super::authz::McpAuthorizer<R>>,
+    captured: McpPrincipal,
+    scope: RouteScope,
+    client_ip: std::net::IpAddr,
+    peer: Arc<dyn DownstreamPeer>,
+}
+
+impl<R: litellm_ports::mcp::McpPermissionRepo + 'static> SessionSubscriber for CapturedSession<R> {
+    fn current<'a>(&'a self) -> BoxFuture<'a, Option<McpPrincipal>> {
+        Box::pin(async move {
+            let ctx = crate::auth::RequestContext {
+                peer: self.client_ip,
+                client_ip: self.client_ip,
+                method: "POST".to_owned(),
+                route: "/mcp".to_owned(),
+                trusted_peer: false,
+                identity_headers: std::collections::BTreeMap::new(),
+                webhook_headers: std::collections::BTreeMap::new(),
+            };
+            let request = super::authz::McpRequest {
+                ctx: &ctx,
+                scope: &self.scope,
+                headers: &self.captured.headers,
+                agent: None,
+                end_user: None,
+                jwt_client_id: None,
+            };
+            let access = self
+                .authorizer
+                .effective(&self.captured.principal, &request)
+                .await
+                .ok()?;
+            Some(McpPrincipal {
+                access,
+                ..self.captured.clone()
+            })
+        })
+    }
+
+    fn notify<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<(), PeerError>> {
+        self.peer.notify(method, params)
+    }
+}
+
+/// What a downstream session says when it subscribes or sets a log level.
+pub struct SessionCtx {
+    pub sid: SessionId,
+    pub principal: McpPrincipal,
+    pub scope: RouteScope,
+    pub client_ip: std::net::IpAddr,
+    pub peer: Arc<dyn DownstreamPeer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionFeatureError {
+    #[error(transparent)]
+    Subscribe(#[from] SubscribeError),
+    #[error(transparent)]
+    Store(#[from] FeatureError),
+    #[error(transparent)]
+    Logging(#[from] LoggingError),
+    /// `resources/subscribe` names a resource of the server its route names; an aggregate route
+    /// has no way to say which server a resource belongs to.
+    #[error("subscriptions need a route that names one server")]
+    NeedsServerRoute,
+}
+
+/// `resources/subscribe`, `resources/unsubscribe` and `logging/setLevel` of a downstream session.
+pub trait SessionFlows: Send + Sync + std::fmt::Debug + 'static {
+    fn subscribe<'a>(
+        &'a self,
+        session: SessionCtx,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), SessionFeatureError>>;
+
+    fn unsubscribe<'a>(
+        &'a self,
+        session: SessionCtx,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), SessionFeatureError>>;
+
+    fn set_level<'a>(
+        &'a self,
+        session: SessionCtx,
+        level: &'a str,
+    ) -> BoxFuture<'a, Result<(), SessionFeatureError>>;
+}
+
+pub struct SessionServices<R, S, A, U, L, K> {
+    authorizer: Arc<super::authz::McpAuthorizer<R>>,
+    subscriptions: Arc<SubscriptionManager<S, A, U>>,
+    logging: Arc<LoggingRelay<L>>,
+    changes: Arc<ListChangedRouter<K>>,
+}
+
+impl<R, S, A, U, L, K> SessionServices<R, S, A, U, L, K> {
+    pub fn new(
+        authorizer: Arc<super::authz::McpAuthorizer<R>>,
+        subscriptions: Arc<SubscriptionManager<S, A, U>>,
+        logging: Arc<LoggingRelay<L>>,
+        changes: Arc<ListChangedRouter<K>>,
+    ) -> SessionServices<R, S, A, U, L, K> {
+        SessionServices {
+            authorizer,
+            subscriptions,
+            logging,
+            changes,
+        }
+    }
+}
+
+impl<R, S, A, U, L, K> SessionServices<R, S, A, U, L, K>
+where
+    R: litellm_ports::mcp::McpPermissionRepo + 'static,
+{
+    fn captured(&self, ctx: SessionCtx) -> (SessionId, Arc<CapturedSession<R>>) {
+        let session = Arc::new(CapturedSession {
+            authorizer: Arc::clone(&self.authorizer),
+            captured: ctx.principal,
+            scope: ctx.scope,
+            client_ip: ctx.client_ip,
+            peer: ctx.peer,
+        });
+        (ctx.sid, session)
+    }
+
+    /// The server a server route names among those the caller reaches.
+    fn route_server(&self, session: &CapturedSession<R>) -> Option<McpServerId> {
+        let ctx = crate::auth::RequestContext {
+            peer: session.client_ip,
+            client_ip: session.client_ip,
+            method: "POST".to_owned(),
+            route: "/mcp".to_owned(),
+            trusted_peer: false,
+            identity_headers: std::collections::BTreeMap::new(),
+            webhook_headers: std::collections::BTreeMap::new(),
+        };
+        let request = super::authz::McpRequest {
+            ctx: &ctx,
+            scope: &session.scope,
+            headers: &session.captured.headers,
+            agent: None,
+            end_user: None,
+            jwt_client_id: None,
+        };
+        self.authorizer.sole_server(
+            &session.captured.principal,
+            &session.captured.access,
+            &request,
+        )
+    }
+}
+
+impl<R, S, A, U, L, K> SessionFlows for SessionServices<R, S, A, U, L, K>
+where
+    R: litellm_ports::mcp::McpPermissionRepo + 'static,
+    S: SubscriptionStore + 'static,
+    A: ListenAdmission + 'static,
+    U: UpstreamListen + 'static,
+    L: UpstreamLogging + 'static,
+    K: ListChangedSink + 'static,
+{
+    fn subscribe<'a>(
+        &'a self,
+        session: SessionCtx,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+        Box::pin(async move {
+            let (sid, session) = self.captured(session);
+            let server = self
+                .route_server(&session)
+                .ok_or(SessionFeatureError::NeedsServerRoute)?;
+            self.changes.register(sid.clone(), session.clone());
+            self.subscriptions
+                .subscribe(&sid, session, server, uri)
+                .await
+                .map_err(SessionFeatureError::from)
+        })
+    }
+
+    fn unsubscribe<'a>(
+        &'a self,
+        session: SessionCtx,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+        Box::pin(async move {
+            let (sid, session) = self.captured(session);
+            let server = self
+                .route_server(&session)
+                .ok_or(SessionFeatureError::NeedsServerRoute)?;
+            self.subscriptions
+                .unsubscribe(&sid, server, uri)
+                .await
+                .map_err(SessionFeatureError::from)
+        })
+    }
+
+    fn set_level<'a>(
+        &'a self,
+        session: SessionCtx,
+        level: &'a str,
+    ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+        Box::pin(async move {
+            let (sid, session) = self.captured(session);
+            let servers: Vec<McpServerId> = match self.route_server(&session) {
+                Some(server) => vec![server],
+                None if matches!(session.scope, RouteScope::Aggregate) => {
+                    session.captured.access.servers.iter().copied().collect()
+                }
+                None => Vec::new(),
+            };
+            self.changes.register(sid, session.clone());
+            self.logging
+                .set_level(&session.captured, &servers, level)
+                .await
+                .map(drop)
+                .map_err(SessionFeatureError::from)
+        })
+    }
+}
+
+impl<R, S, A, U, L, K> std::fmt::Debug for SessionServices<R, S, A, U, L, K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionServices(..)")
+    }
+}
+
+/// What the notifications of upstream servers lead to.
+pub trait NoticeTargets: Send + Sync {
+    fn list_changed<'a>(&'a self, server: McpServerId, method: &'static str) -> BoxFuture<'a, ()>;
+
+    fn resource_updated<'a>(&'a self, server: McpServerId, uri: String) -> BoxFuture<'a, ()>;
+
+    fn log<'a>(&'a self, server: McpServerId, params: Value) -> BoxFuture<'a, ()>;
+}
+
+/// The sink of the notifications of pooled upstream connections. It is made before the services it
+/// leads to exist (the connector comes first) and bound once they do; a notification before that,
+/// or from a server the configuration does not hold, is dropped.
+pub struct NoticeRouter {
+    snapshot: SnapshotHandle,
+    targets: std::sync::OnceLock<Arc<dyn NoticeTargets>>,
+}
+
+impl NoticeRouter {
+    pub fn new(snapshot: SnapshotHandle) -> NoticeRouter {
+        NoticeRouter {
+            snapshot,
+            targets: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn bind(&self, targets: Arc<dyn NoticeTargets>) {
+        if self.targets.set(targets).is_err() {
+            tracing::warn!("mcp_notice_targets_bound_twice");
+        }
+    }
+
+    fn server_id(&self, server: &litellm_ports::mcp::UpstreamServerRef) -> Option<McpServerId> {
+        let snapshot = self.snapshot.load();
+        let scope = match server.owner_org {
+            None => Some(&snapshot.global.mcp.servers),
+            Some(org) => snapshot.orgs.get(&org).map(|config| &config.mcp.servers),
+        }?;
+        scope
+            .iter()
+            .find(|row| row.def.owner_org == server.owner_org && row.def.name == server.name)
+            .map(|row| row.id)
+    }
+}
+
+impl litellm_ports::mcp::UpstreamNoticeSink for NoticeRouter {
+    fn notice(
+        &self,
+        server: &litellm_ports::mcp::UpstreamServerRef,
+        kind: UpstreamNotice,
+        params: Value,
+    ) {
+        let (Some(targets), Some(id)) = (self.targets.get().cloned(), self.server_id(server))
+        else {
+            return;
+        };
+        tokio::spawn(async move {
+            match kind {
+                UpstreamNotice::ToolsListChanged => {
+                    targets
+                        .list_changed(id, "notifications/tools/list_changed")
+                        .await;
+                }
+                UpstreamNotice::PromptsListChanged => {
+                    targets
+                        .list_changed(id, "notifications/prompts/list_changed")
+                        .await;
+                }
+                UpstreamNotice::ResourcesListChanged => {
+                    targets
+                        .list_changed(id, "notifications/resources/list_changed")
+                        .await;
+                }
+                UpstreamNotice::ResourceUpdated => {
+                    if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+                        targets.resource_updated(id, uri.to_owned()).await;
+                    }
+                }
+                UpstreamNotice::Message => targets.log(id, params).await,
+                UpstreamNotice::Progress => {}
+            }
+        });
+    }
+}
+
+/// The subscription manager, the `list_changed` router and the logging relay as the targets of
+/// upstream notifications.
+pub struct SessionNotices<S, A, U, K, L> {
+    subscriptions: Arc<SubscriptionManager<S, A, U>>,
+    changes: Arc<ListChangedRouter<K>>,
+    logging: Arc<LoggingRelay<L>>,
+}
+
+impl<S, A, U, K, L> SessionNotices<S, A, U, K, L> {
+    pub fn new(
+        subscriptions: Arc<SubscriptionManager<S, A, U>>,
+        changes: Arc<ListChangedRouter<K>>,
+        logging: Arc<LoggingRelay<L>>,
+    ) -> SessionNotices<S, A, U, K, L> {
+        SessionNotices {
+            subscriptions,
+            changes,
+            logging,
+        }
+    }
+}
+
+impl<S, A, U, K, L> NoticeTargets for SessionNotices<S, A, U, K, L>
+where
+    S: SubscriptionStore + 'static,
+    A: ListenAdmission + 'static,
+    U: UpstreamListen + 'static,
+    K: ListChangedSink + 'static,
+    L: UpstreamLogging + 'static,
+{
+    fn list_changed<'a>(&'a self, server: McpServerId, method: &'static str) -> BoxFuture<'a, ()> {
+        Box::pin(self.changes.list_changed(server, method))
+    }
+
+    fn resource_updated<'a>(&'a self, server: McpServerId, uri: String) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.subscriptions.resource_updated(server, &uri).await })
+    }
+
+    fn log<'a>(&'a self, server: McpServerId, params: Value) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let sessions = self.changes.sessions();
+            self.logging.forward(server, &params, &sessions).await;
+        })
+    }
+}
+
+/// What ends with a session: its subscriptions close and it stops hearing of `list_changed`.
+pub struct SessionCleanup<S, A, U, K> {
+    subscriptions: Arc<SubscriptionManager<S, A, U>>,
+    changes: Arc<ListChangedRouter<K>>,
+}
+
+impl<S, A, U, K> SessionCleanup<S, A, U, K> {
+    pub fn new(
+        subscriptions: Arc<SubscriptionManager<S, A, U>>,
+        changes: Arc<ListChangedRouter<K>>,
+    ) -> SessionCleanup<S, A, U, K> {
+        SessionCleanup {
+            subscriptions,
+            changes,
+        }
+    }
+}
+
+impl<S, A, U, K> litellm_ports::mcp::SessionEndHook for SessionCleanup<S, A, U, K>
+where
+    S: SubscriptionStore + 'static,
+    A: ListenAdmission + 'static,
+    U: UpstreamListen + 'static,
+    K: ListChangedSink + 'static,
+{
+    fn session_ended<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(sid) = SessionId::new(session_id) else {
+                return;
+            };
+            self.changes.unregister(&sid);
+            self.subscriptions.revoke(&sid).await;
+        })
+    }
+}
+
+/// Several end-of-session hooks as one, run in order.
+pub struct EndHooks(pub Vec<Arc<dyn litellm_ports::mcp::SessionEndHook>>);
+
+impl litellm_ports::mcp::SessionEndHook for EndHooks {
+    fn session_ended<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hook in &self.0 {
+                hook.session_ended(session_id).await;
+            }
+        })
     }
 }
