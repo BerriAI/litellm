@@ -599,3 +599,245 @@ async fn body_retention_cap_is_configurable_and_at_least_one_day() {
         "{stderr}"
     );
 }
+
+fn set_text(config: &mut toml::Value, path: &str, value: &str) {
+    set(config, path, toml::Value::String(value.to_owned()));
+}
+
+/// `check-config` of the base config with `edit` applied: the exit code and stderr.
+fn cache_config(case: &str, edit: impl Fn(&mut toml::Value)) -> (Option<i32>, String) {
+    let fx = Fixture::new(case);
+    let mut config = fx.config();
+    edit(&mut config);
+    check_config(case, &toml::to_string(&config).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn semantic_cache_section_needs_its_backend_settings() {
+    let ok = |case: &str, edit: &dyn Fn(&mut toml::Value)| cache_config(case, edit);
+    let (code, stderr) = ok("server_cache_semantic_redis", &|c| {
+        set_text(c, "cache.semantic.backend", "redis")
+    });
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = ok("server_cache_semantic_qdrant", &|c| {
+        set_text(c, "cache.semantic.backend", "qdrant");
+        set_text(
+            c,
+            "cache.semantic.qdrant.url",
+            "http://qdrant.internal:6333/",
+        );
+        set_text(c, "cache.semantic.qdrant.collection", "litellm_semantic");
+    });
+    assert_eq!(code, Some(0), "{stderr}");
+
+    let (code, stderr) = ok("server_cache_semantic_qdrant_missing", &|c| {
+        set_text(c, "cache.semantic.backend", "qdrant")
+    });
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("cache.semantic.qdrant"), "{stderr}");
+    let (code, stderr) = ok("server_cache_semantic_redis_with_qdrant", &|c| {
+        set_text(c, "cache.semantic.backend", "redis");
+        set_text(
+            c,
+            "cache.semantic.qdrant.url",
+            "http://qdrant.internal:6333/",
+        );
+        set_text(c, "cache.semantic.qdrant.collection", "x");
+    });
+    assert_eq!(code, Some(2), "{stderr}");
+    let (code, stderr) = ok("server_cache_semantic_path", &|c| {
+        set_text(c, "cache.semantic.backend", "qdrant");
+        set_text(
+            c,
+            "cache.semantic.qdrant.url",
+            "http://qdrant.internal:6333/v1",
+        );
+        set_text(c, "cache.semantic.qdrant.collection", "x");
+    });
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("cache.semantic.qdrant.url"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn object_cache_section_validates_bucket_region_and_credentials() {
+    let s3 = |c: &mut toml::Value| {
+        set_text(c, "cache.object.backend", "s3");
+        set_text(
+            c,
+            "cache.object.endpoint",
+            "https://s3.eu-west-1.amazonaws.com/",
+        );
+        set_text(c, "cache.object.bucket", "litellm-cache");
+        set_text(c, "cache.object.region", "eu-west-1");
+    };
+    let (code, stderr) = cache_config("server_cache_object_s3", s3);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    let refused: Vec<(&str, Box<dyn Fn(&mut toml::Value)>, &str)> = vec![
+        (
+            "region_missing",
+            Box::new(|c| {
+                set_text(c, "cache.object.backend", "s3");
+                set_text(c, "cache.object.endpoint", "https://s3.amazonaws.com/");
+                set_text(c, "cache.object.bucket", "litellm-cache");
+            }),
+            "cache.object.region",
+        ),
+        (
+            "one_key_only",
+            Box::new(move |c| {
+                s3(c);
+                set_text(c, "cache.object.access_key_id", "secret://env/AWS_ID");
+            }),
+            "cache.object.access_key_id",
+        ),
+        (
+            "bucket_with_a_slash",
+            Box::new(move |c| {
+                s3(c);
+                set_text(c, "cache.object.bucket", "a/b");
+            }),
+            "cache.object.bucket",
+        ),
+        (
+            "endpoint_with_a_path",
+            Box::new(move |c| {
+                s3(c);
+                set_text(
+                    c,
+                    "cache.object.endpoint",
+                    "https://s3.amazonaws.com/bucket",
+                );
+            }),
+            "cache.object.endpoint",
+        ),
+        (
+            "foreign_gcs_field",
+            Box::new(|c| {
+                set_text(c, "cache.object.backend", "gcs");
+                set_text(
+                    c,
+                    "cache.object.endpoint",
+                    "https://storage.googleapis.com/",
+                );
+                set_text(c, "cache.object.bucket", "litellm-cache");
+                set_text(c, "cache.object.region", "eu");
+            }),
+            "cache.object.region",
+        ),
+        (
+            "partial_azure_identity",
+            Box::new(|c| {
+                set_text(c, "cache.object.backend", "azure_blob");
+                set_text(
+                    c,
+                    "cache.object.endpoint",
+                    "https://acct.blob.core.windows.net/",
+                );
+                set_text(c, "cache.object.bucket", "litellm-cache");
+                set_text(c, "cache.object.tenant_id", "tenant");
+            }),
+            "cache.object.tenant_id",
+        ),
+        (
+            "object_cap_over_the_egress_limit",
+            Box::new(move |c| {
+                s3(c);
+                set(
+                    c,
+                    "cache.object.max_object_bytes",
+                    toml::Value::Integer(2_000_000),
+                );
+            }),
+            "cache.object.max_object_bytes",
+        ),
+    ];
+    for (name, edit, key) in refused {
+        let (code, stderr) = cache_config(&format!("server_cache_object_{name}"), edit);
+        assert_eq!(code, Some(2), "{name}: {stderr}");
+        assert!(stderr.contains(key), "{name}: {stderr}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn semantic_payload_cap_and_flush_bounds_are_validated() {
+    let qdrant = |c: &mut toml::Value| {
+        set_text(c, "cache.semantic.backend", "qdrant");
+        set_text(
+            c,
+            "cache.semantic.qdrant.url",
+            "http://qdrant.internal:6333/",
+        );
+        set_text(c, "cache.semantic.qdrant.collection", "litellm_semantic");
+    };
+    let (code, stderr) = cache_config("server_cache_semantic_cap_default", qdrant);
+    assert_eq!(code, Some(0), "the default cap fits: {stderr}");
+
+    let (code, stderr) = cache_config("server_cache_semantic_cap_over", |c| {
+        qdrant(c);
+        set(
+            c,
+            "cache.semantic.max_payload_bytes",
+            toml::Value::Integer(400_000),
+        );
+    });
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("cache.semantic.max_payload_bytes"),
+        "{stderr}"
+    );
+
+    let (code, stderr) = cache_config("server_cache_semantic_cap_redis", |c| {
+        set_text(c, "cache.semantic.backend", "redis");
+        set(
+            c,
+            "cache.semantic.max_payload_bytes",
+            toml::Value::Integer(400_000),
+        );
+    });
+    assert_eq!(
+        code,
+        Some(0),
+        "a Redis backend is not bound by the egress answer limit: {stderr}"
+    );
+
+    for (name, key, value) in [
+        ("zero_scan", "cache.semantic.flush_scan_count", 0),
+        ("zero_steps", "cache.semantic.flush_scan_steps", 0),
+    ] {
+        let (code, stderr) = cache_config(&format!("server_cache_semantic_{name}"), |c| {
+            set_text(c, "cache.semantic.backend", "redis");
+            set(c, key, toml::Value::Integer(value));
+        });
+        assert_ne!(code, Some(0), "{name}: {stderr}");
+    }
+
+    let s3 = |c: &mut toml::Value| {
+        set_text(c, "cache.object.backend", "s3");
+        set_text(
+            c,
+            "cache.object.endpoint",
+            "https://s3.eu-west-1.amazonaws.com/",
+        );
+        set_text(c, "cache.object.bucket", "litellm-cache");
+        set_text(c, "cache.object.region", "eu-west-1");
+    };
+    let (code, stderr) = cache_config("server_cache_object_page_over", |c| {
+        s3(c);
+        set(
+            c,
+            "cache.object.flush_page_size",
+            toml::Value::Integer(1001),
+        );
+    });
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("cache.object.flush_page_size"), "{stderr}");
+    let (code, stderr) = cache_config("server_cache_object_flush_zero", |c| {
+        s3(c);
+        set(c, "cache.object.flush_max_pages", toml::Value::Integer(0));
+    });
+    assert_ne!(code, Some(0), "{stderr}");
+}

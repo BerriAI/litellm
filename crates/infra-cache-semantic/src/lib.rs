@@ -7,5 +7,5 @@
 pub mod qdrant;
 pub mod redis;
 
-pub use self::redis::RedisSemanticStore;
+pub use self::redis::{FlushScan, RedisSemanticStore};
 pub use qdrant::{QdrantConfig, QdrantSemanticStore};

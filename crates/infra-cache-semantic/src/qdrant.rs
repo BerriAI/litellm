@@ -13,6 +13,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderName, HeaderValue, Method, Request};
+use litellm_domain::ids::TeamId;
 use litellm_ports::clock::Clock;
 use litellm_ports::egress::{Egress, EgressError, EgressResponse};
 use litellm_ports::semantic_cache::{
@@ -138,7 +139,8 @@ impl QdrantSemanticStore {
                 } else {
                     check(&found)?;
                 }
-                for (field, schema) in [("ns", "keyword"), ("exp", "integer")] {
+                for (field, schema) in [("ns", "keyword"), ("team", "keyword"), ("exp", "integer")]
+                {
                     let index = json!({"field_name": field, "field_schema": schema});
                     self.ok_json(Method::PUT, "/index?wait=true", Some(&index))
                         .await?;
@@ -166,7 +168,12 @@ impl QdrantSemanticStore {
         let point = json!({"points": [{
             "id": entry.id.uuid_string(),
             "vector": entry.vector,
-            "payload": {"ns": namespace(ns), "exp": expires, "p": STANDARD.encode(&entry.payload)},
+            "payload": {
+                "ns": namespace(ns),
+                "team": ns.team.to_string(),
+                "exp": expires,
+                "p": STANDARD.encode(&entry.payload),
+            },
         }]});
         self.ok_json(Method::PUT, "/points?wait=true", Some(&point))
             .await
@@ -246,6 +253,34 @@ impl SemanticStore for QdrantSemanticStore {
                 return Ok(());
             }
             check(&answer)
+        })
+    }
+
+    fn flush_team<'a>(&'a self, team: TeamId) -> BoxFuture<'a, Result<u64, SemanticError>> {
+        Box::pin(async move {
+            let team_filter = json!({"filter": {"must": [
+                {"key": "team", "match": {"value": team.to_string()}},
+            ]}});
+            let counted = self
+                .call(
+                    Method::POST,
+                    "/points/count",
+                    Some(&json!({"filter": team_filter["filter"], "exact": true})),
+                )
+                .await?;
+            if counted.status == 404 {
+                return Ok(0);
+            }
+            check(&counted)?;
+            let body: Value = serde_json::from_slice(&counted.body)
+                .map_err(|_| SemanticError::Backend("the answer is not JSON".into()))?;
+            let count = body
+                .pointer("/result/count")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| SemanticError::Backend("the answer has no count".into()))?;
+            self.ok_json(Method::POST, "/points/delete?wait=true", Some(&team_filter))
+                .await?;
+            Ok(count)
         })
     }
 }

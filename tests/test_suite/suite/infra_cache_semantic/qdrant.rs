@@ -228,3 +228,59 @@ async fn qdrant_errors_are_classified_and_the_key_never_leaks() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn qdrant_team_flush_removes_the_points_of_that_team_only() {
+    bounded(async {
+        let server = FakeQdrant::start(false).await.unwrap();
+        let store = store_for(&server, None, FixedClock::at_ms(NOW_MS));
+        let (mine, theirs) = (team(), team());
+        for seed in 1..=3 {
+            store
+                .put(&namespace(mine, seed), entry(1, &[1.0, 0.0], b"m", 60))
+                .await
+                .unwrap();
+        }
+        store
+            .put(&namespace(theirs, 1), entry(1, &[1.0, 0.0], b"t", 60))
+            .await
+            .unwrap();
+        assert_eq!(server.payloads(COLLECTION).len(), 4);
+
+        assert_eq!(store.flush_team(mine).await, Ok(3));
+        let left = server.payloads(COLLECTION);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["team"], theirs.to_string());
+        assert!(
+            store
+                .search(&namespace(mine, 1), &[1.0, 0.0], 10, -1.0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.flush_team(mine).await, Ok(0));
+
+        server.answer_status(Some(503));
+        assert_eq!(
+            store.flush_team(theirs).await,
+            Err(SemanticError::Unavailable)
+        );
+        server.answer_status(None);
+        assert_eq!(
+            server.payloads(COLLECTION).len(),
+            1,
+            "a failed flush removed nothing"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn qdrant_team_flush_of_a_collection_that_does_not_exist_removes_nothing() {
+    bounded(async {
+        let server = FakeQdrant::start(false).await.unwrap();
+        let store = store_for(&server, None, FixedClock::at_ms(NOW_MS));
+        assert_eq!(store.flush_team(team()).await, Ok(0));
+    })
+    .await;
+}

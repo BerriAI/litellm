@@ -117,4 +117,8 @@ pub trait SemanticStore: Send + Sync {
         ns: &'a Namespace,
         id: EntryId,
     ) -> BoxFuture<'a, Result<(), SemanticError>>;
+
+    /// Removes every entry of every namespace of `team` and returns how many went. Other teams
+    /// are untouched. A flush that could not finish is an error, so it can be repeated.
+    fn flush_team<'a>(&'a self, team: TeamId) -> BoxFuture<'a, Result<u64, SemanticError>>;
 }

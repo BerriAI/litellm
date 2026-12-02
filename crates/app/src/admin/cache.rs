@@ -4,14 +4,18 @@
 //! writes, audited, and a retirement is idempotent under the caller's key.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use litellm_domain::authz::{Action, AdminResource, Target};
 use litellm_domain::ids::{EventId, TeamId};
 use litellm_ports::audit::{AuditEntry, AuditSink};
 use litellm_ports::cache::{CacheError, CacheKey};
-use litellm_ports::cache_admin::{CacheAdmin, CacheInfo, CacheNamespace};
+use litellm_ports::cache_admin::{CacheAdmin, CacheInfo, CacheNamespace, TeamFlush};
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey, IdempotencyLedger, RequiredPolicy};
+use litellm_ports::semantic_cache::{SemanticError, SemanticStore};
 use litellm_ports::tenancy::Actor;
 use serde_json::{Value, json};
 
@@ -262,5 +266,71 @@ where
         idem_key: Option<&str>,
     ) -> Result<(FlushReply, bool), AdminFailure> {
         CacheAdminService::flush(self, actor, namespace, idem_key).await
+    }
+}
+
+/// `CacheAdmin` over a base store (the Redis L2) and the layers behind it that hold a team's
+/// entries elsewhere: an object store L2 and the semantic vectors. Retiring a namespace clears
+/// every layer, so a flushed team never keeps serving an old answer from one it forgot. Every
+/// layer is tried even when an earlier one failed; the first failure is the result, and the flush
+/// is repeated as a whole.
+pub struct LayeredCacheAdmin<A> {
+    base: A,
+    layers: Vec<Arc<dyn TeamFlush>>,
+}
+
+impl<A> LayeredCacheAdmin<A> {
+    pub fn new(base: A, layers: Vec<Arc<dyn TeamFlush>>) -> LayeredCacheAdmin<A> {
+        LayeredCacheAdmin { base, layers }
+    }
+}
+
+impl<A: CacheAdmin> CacheAdmin for LayeredCacheAdmin<A> {
+    async fn ping(&self) -> Result<Duration, CacheError> {
+        self.base.ping().await
+    }
+
+    async fn info(&self) -> Result<CacheInfo, CacheError> {
+        self.base.info().await
+    }
+
+    async fn delete_key(&self, k: &CacheKey) -> Result<(), CacheError> {
+        self.base.delete_key(k).await
+    }
+
+    async fn retire_namespace(&self, ns: &CacheNamespace) -> Result<u64, CacheError> {
+        let mut removed = 0_u64;
+        let mut failure = None;
+        let base = self.base.retire_namespace(ns).await;
+        for result in std::iter::once(base).chain(
+            futures_util::future::join_all(self.layers.iter().map(|layer| layer.flush_team(ns.0)))
+                .await,
+        ) {
+            match result {
+                Ok(count) => removed = removed.saturating_add(count),
+                Err(error) => {
+                    tracing::error!(team = %ns.0, %error, "a cache layer could not be flushed");
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(removed),
+        }
+    }
+}
+
+/// The semantic store as a flush layer.
+pub struct SemanticFlush(pub Arc<dyn SemanticStore>);
+
+impl TeamFlush for SemanticFlush {
+    fn flush_team<'a>(&'a self, team: TeamId) -> BoxFuture<'a, Result<u64, CacheError>> {
+        Box::pin(async move {
+            self.0.flush_team(team).await.map_err(|error| match error {
+                SemanticError::Unavailable => CacheError::Unavailable,
+                SemanticError::Backend(reason) => CacheError::Backend(reason),
+            })
+        })
     }
 }

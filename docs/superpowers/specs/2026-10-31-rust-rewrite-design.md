@@ -1919,6 +1919,8 @@ Responses 查缓存之前先验证 `previous_response_id` 的存在、有效期�
 **实现期回写（P9 Task 36、37，计划 OD-1、OD-2、D16，未编译）** **[设计方决定]**：
 - **语义缓存**在精确缓存未命中后查找（步骤 5b），流式、mock、BYOK、内部子调用不读不写。只有以纯文本用户轮结尾的请求有语义形态；命名空间 = team 与"最后一问被置空后的请求"的精确缓存键摘要（含 group、路由与插件版本、控制项、采样参数、其余历史），匹配只在同一命名空间内；阈值 `cache_policy.semantic.threshold_milli`（1 至 1000，必填，无默认）与 embedding model group 同在该子结构，缺省则该 group 不启用。条目值（含写入时刻）用 team DEK 加密并以命名空间与条目 id 作 AAD，向量明文不含正文。命中与精确缓存共用同一个逐次授权函数 `cache::authorize_entry` 与同一个保留期函数 `cache::entry_ttl`；任何失败（embedding、后端、解密、解码、授权）都是 miss。查询 embedding 作为已准入请求的子调用（`SubCallRunner::embed`，origin `system`）单独准入与结算，命中本身走精确缓存的零费用结算。后端：redis 与 valkey（每命名空间五个同 hash tag 的键，进程内排序，默认 1000 条，超限淘汰最旧，过期按服务器时间）、qdrant（REST，单 collection，payload 过滤命名空间与过期）。
 - **对象存储缓存**为 L2 `CacheStore` 的另一种实现，由 `[cache.object]` 选择并替代 Redis：对象键 `cache/<team>/<digest_hex>`，元数据携带 `stored_at_ms` 与 `ttl_s`，读取时的剩余 TTL 为权威，过期即 miss 并尽力删除，单对象不超过出口 1 MiB 上限，bucket、主机与凭证只来自引导配置。
+- **清空 team 命名空间（P10 Task 23）必须清空所有层**：`LayeredCacheAdmin` 在 Redis 的 `retire_namespace` 之外，对对象存储 L2（按 `cache/<team>/` 分页列出并限并发删除，页数有上界，到界未完成则报错、整体重试）与语义向量（redis：该 team 的全部命名空间键共用 team hash tag，qdrant：按 `team` payload 过滤删除）逐层调用 `flush_team`，返回的条数为各层之和；任一层失败则整体失败并释放幂等记录。L1 为进程内存，不在跨实例清空范围内。
+- **语义缓存容量规则**：设计未给出语义条目大小上限，也未规定 Qdrant 向量维度；二者按实现裁定：条目上限与候选数是 `[cache.semantic]` 的校验配置（qdrant 后端要求候选数乘 base64 后的上限不超过出口 1 MiB 应答上限），Qdrant collection 的维度取首个写入向量的维度，维度不符的写入或检索是后端错误，对请求表现为 miss。
 
 ### 8.6 插件扩展点（ports::plugin）**[设计方决定]**
 

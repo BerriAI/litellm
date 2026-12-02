@@ -16,5 +16,5 @@ pub mod s3;
 
 pub use azure_blob::{AzureBlobCacheStore, AzureBlobConfig};
 pub use gcs::{GcsCacheStore, GcsConfig};
-pub use object::{AccessToken, ObjectCache};
+pub use object::{AccessToken, ListPage, ObjectCache, ObjectLimits};
 pub use s3::{S3CacheStore, S3Config};

@@ -228,6 +228,9 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request<Body>) -> Re
             objects.insert(path, (received.body, meta));
             status(200)
         }
+        Method::GET if path.trim_matches('/').split('/').count() == 1 => {
+            listing(&objects, &path, &received.uri)
+        }
         Method::GET => match objects.get(&path) {
             Some((body, meta)) => {
                 let mut response = Response::new(Body::from(body.clone()));
@@ -262,4 +265,94 @@ pub fn egress_to(endpoint: &Url) -> Result<Arc<dyn Egress>, SupportError> {
     factory
         .egress_for(&IntegrationScope::Global, endpoint, None)
         .map_err(|error| SupportError::Fixture(format!("egress refused: {error}")))
+}
+
+/// The query of `uri` as decoded name and value pairs.
+fn query_pairs(uri: &str) -> HashMap<String, String> {
+    let Some((_, query)) = uri.split_once('?') else {
+        return HashMap::new();
+    };
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (name.to_owned(), percent_decode(value)))
+        .collect()
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        let decoded = (byte == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match decoded {
+            Some(value) => {
+                out.push(value);
+                index += 3;
+            }
+            None => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The listing of the bucket at `path`: S3 (`list-type=2`), Azure (`comp=list`) or the GCS XML
+/// API, by the query it carries. A page ends after `max` names and its token is the last name
+/// listed; the next request resumes after the name it is given.
+fn listing(objects: &HashMap<String, (Bytes, HeaderMap)>, path: &str, uri: &str) -> Response {
+    let query = query_pairs(uri);
+    let bucket = format!("{}/", path.trim_end_matches('/'));
+    let prefix = query.get("prefix").cloned().unwrap_or_default();
+    let max: usize = ["max-keys", "maxresults"]
+        .iter()
+        .find_map(|name| query.get(*name)?.parse().ok())
+        .unwrap_or(1000);
+    let after = ["continuation-token", "marker"]
+        .iter()
+        .find_map(|name| query.get(*name).cloned());
+    let mut names: Vec<String> = objects
+        .keys()
+        .filter_map(|key| key.strip_prefix(&bucket))
+        .filter(|name| name.starts_with(&prefix))
+        .filter(|name| after.as_deref().is_none_or(|after| *name > after))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    let truncated = names.len() > max;
+    names.truncate(max);
+    let next = names.last().cloned().filter(|_| truncated);
+    let body = if query.contains_key("comp") {
+        let blobs: String = names
+            .iter()
+            .map(|name| format!("<Blob><Name>{name}</Name></Blob>"))
+            .collect();
+        format!(
+            "<EnumerationResults><Blobs>{blobs}</Blobs><NextMarker>{}</NextMarker></EnumerationResults>",
+            next.unwrap_or_default()
+        )
+    } else {
+        let contents: String = names
+            .iter()
+            .map(|name| format!("<Contents><Key>{name}</Key></Contents>"))
+            .collect();
+        let token = if query.contains_key("list-type") {
+            "NextContinuationToken"
+        } else {
+            "NextMarker"
+        };
+        let next = next
+            .map(|next| format!("<{token}>{next}</{token}>"))
+            .unwrap_or_default();
+        format!(
+            "<ListBucketResult><IsTruncated>{truncated}</IsTruncated>{next}{contents}</ListBucketResult>"
+        )
+    };
+    Response::new(Body::from(body))
 }

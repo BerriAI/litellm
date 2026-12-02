@@ -9,8 +9,10 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderName, Method, Request};
+use litellm_domain::ids::TeamId;
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_ports::cache::{CacheEntry, CacheError, CacheKey, CacheStore};
+use litellm_ports::cache_admin::TeamFlush;
 use litellm_ports::clock::Clock;
 use litellm_ports::egress::{Egress, EgressError, EgressResponse};
 use litellm_util::secret::SecretValue;
@@ -30,10 +32,42 @@ pub struct MetaNames {
     pub ttl_s: HeaderName,
 }
 
+/// One page of a listing: the object names and the token of the next page, `None` at the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage {
+    pub names: Vec<String>,
+    pub next: Option<String>,
+}
+
+/// What bounds a team flush and the size of an object; all of it comes from the bootstrap
+/// configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectLimits {
+    /// The largest payload stored.
+    pub max_object_bytes: usize,
+    /// Names asked of one listing request.
+    pub flush_page_size: usize,
+    /// Listing pages one flush walks before it stops with an error to be repeated.
+    pub flush_max_pages: usize,
+    /// Deletes in flight at once.
+    pub flush_concurrency: usize,
+}
+
 /// Builds and signs the request of one operation on the object `name`. `headers` carries the
 /// metadata and content type of a put; the body is empty for a get and a delete.
 pub trait Backend: Send + Sync {
     fn meta(&self) -> MetaNames;
+
+    /// The request that lists the objects whose name starts with `prefix`, from `marker` on.
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        marker: Option<&'a str>,
+        page_size: usize,
+    ) -> BoxFuture<'a, Result<Request<Bytes>, CacheError>>;
+
+    /// The names and the next token of a listing answer.
+    fn parse_page(&self, body: &[u8]) -> Result<ListPage, CacheError>;
 
     fn request<'a>(
         &'a self,
@@ -49,13 +83,13 @@ pub struct ObjectCache<B> {
     backend: B,
     egress: Arc<dyn Egress>,
     clock: Arc<dyn Clock>,
-    max_object_bytes: usize,
+    limits: ObjectLimits,
 }
 
 impl<B> std::fmt::Debug for ObjectCache<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectCache")
-            .field("max_object_bytes", &self.max_object_bytes)
+            .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
 }
@@ -65,13 +99,13 @@ impl<B: Backend> ObjectCache<B> {
         backend: B,
         egress: Arc<dyn Egress>,
         clock: Arc<dyn Clock>,
-        max_object_bytes: usize,
+        limits: ObjectLimits,
     ) -> ObjectCache<B> {
         ObjectCache {
             backend,
             egress,
             clock,
-            max_object_bytes,
+            limits,
         }
     }
 
@@ -124,11 +158,11 @@ impl<B: Backend> ObjectCache<B> {
     }
 
     async fn write(&self, k: &CacheKey, e: CacheEntry) -> Result<(), CacheError> {
-        if e.payload.len() > self.max_object_bytes {
+        if e.payload.len() > self.limits.max_object_bytes {
             return Err(CacheError::Backend(format!(
                 "payload of {} bytes exceeds the object cap of {} bytes",
                 e.payload.len(),
-                self.max_object_bytes
+                self.limits.max_object_bytes
             )));
         }
         let meta = self.backend.meta();
@@ -217,4 +251,97 @@ pub(crate) fn credential_error(error: &CloudAuthError) -> CacheError {
 pub(crate) fn sha256_hex(body: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(body))
+}
+
+impl<B: Backend> ObjectCache<B> {
+    /// Deletes `names` with at most `flush_concurrency` requests in flight; the first failure is
+    /// returned after the batch has finished.
+    async fn delete_all(&self, names: &[String]) -> Result<(), CacheError> {
+        for batch in names.chunks(self.limits.flush_concurrency.max(1)) {
+            let results =
+                futures_util::future::join_all(batch.iter().map(|name| self.delete_named(name)))
+                    .await;
+            if let Some(error) = results.into_iter().find_map(Result::err) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn flush(&self, team: TeamId) -> Result<u64, CacheError> {
+        let prefix = format!("cache/{team}/");
+        let mut marker: Option<String> = None;
+        let mut removed = 0_u64;
+        for _ in 0..self.limits.flush_max_pages {
+            let request = self
+                .backend
+                .list(&prefix, marker.as_deref(), self.limits.flush_page_size)
+                .await?;
+            let answer = self.egress.send(request).await.map_err(egress_error)?;
+            status_result(&answer)?;
+            let page = self.backend.parse_page(&answer.body)?;
+            if page.names.iter().any(|name| !name.starts_with(&prefix)) {
+                tracing::error!(%team, "an object listing answered a name outside the team prefix");
+                return Err(CacheError::Corrupt);
+            }
+            self.delete_all(&page.names).await?;
+            removed += u64::try_from(page.names.len()).unwrap_or(u64::MAX);
+            match page.next {
+                Some(next) => marker = Some(next),
+                None => return Ok(removed),
+            }
+        }
+        Err(CacheError::Backend(
+            "the team flush stopped at its page bound, repeat it".to_owned(),
+        ))
+    }
+}
+
+impl<B: Backend> TeamFlush for ObjectCache<B> {
+    fn flush_team<'a>(&'a self, team: TeamId) -> BoxFuture<'a, Result<u64, CacheError>> {
+        Box::pin(self.flush(team))
+    }
+}
+
+/// The text between the first `<tag>` and its `</tag>` at or after `from`, and where it ended.
+fn element(text: &str, tag: &str, from: usize) -> Option<(String, usize)> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.get(from..)?.find(&open)? + from + open.len();
+    let end = text.get(start..)?.find(&close)? + start;
+    Some((text.get(start..end)?.to_owned(), end + close.len()))
+}
+
+/// Every `<tag>` text of `text`, in order.
+pub(crate) fn elements(text: &str, tag: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some((value, end)) = element(text, tag, at) {
+        found.push(value);
+        at = end;
+    }
+    found
+}
+
+/// The first `<tag>` text of `text`.
+pub(crate) fn first_element(text: &str, tag: &str) -> Option<String> {
+    element(text, tag, 0).map(|(value, _)| value)
+}
+
+/// `value` percent-encoded for a query string: only unreserved characters stay.
+pub(crate) fn query_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(byte).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
+/// The listing answer as text; a body that is not UTF-8 is not a listing.
+pub(crate) fn listing_text(body: &[u8]) -> Result<&str, CacheError> {
+    std::str::from_utf8(body).map_err(|_| CacheError::Corrupt)
 }

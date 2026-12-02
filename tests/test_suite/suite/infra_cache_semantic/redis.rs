@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use litellm_infra_cache_semantic::RedisSemanticStore;
+use litellm_infra_cache_semantic::{FlushScan, RedisSemanticStore};
 use litellm_infra_redis::KeySpace;
 use litellm_ports::semantic_cache::{EntryId, SemanticEntry, SemanticStore};
 use litellm_test_suite::redis::TestRedis;
@@ -12,7 +12,15 @@ use crate::support::bounded;
 
 async fn store(case: &str, cap: usize) -> (RedisSemanticStore, TestRedis) {
     let redis = TestRedis::new(case).unwrap();
-    let store = RedisSemanticStore::new(connect(&redis).await, KeySpace::new(redis.prefix()), cap);
+    let store = RedisSemanticStore::new(
+        connect(&redis).await,
+        KeySpace::new(redis.prefix()),
+        cap,
+        FlushScan {
+            count: 2,
+            steps_per_call: 1,
+        },
+    );
     (store, redis)
 }
 
@@ -189,6 +197,61 @@ async fn redis_refuses_an_unusable_vector() {
                 .await
                 .is_err()
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn redis_team_flush_removes_every_namespace_of_that_team_only() {
+    bounded(async {
+        let (store, redis) = store("semantic_redis_flush", 1000).await;
+        let (mine, theirs) = (team(), team());
+        for seed in 1..=3 {
+            let ns = namespace(mine, seed);
+            store
+                .put(&ns, entry(1, &[1.0, 0.0], b"a", 60))
+                .await
+                .unwrap();
+            store
+                .put(&ns, entry(2, &[0.0, 1.0], b"b", 60))
+                .await
+                .unwrap();
+        }
+        store
+            .put(&namespace(theirs, 1), entry(1, &[1.0, 0.0], b"t", 60))
+            .await
+            .unwrap();
+
+        assert_eq!(store.flush_team(mine).await, Ok(6), "entries, not keys");
+        for seed in 1..=3 {
+            assert!(
+                store
+                    .search(&namespace(mine, seed), &[1.0, 0.0], 10, -1.0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            store
+                .search(&namespace(theirs, 1), &[1.0, 0.0], 10, -1.0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.flush_team(mine).await, Ok(0));
+        let mut connection = redis.connection().await.unwrap();
+        let left: Vec<String> = ::redis::cmd("KEYS")
+            .arg(format!("{}*", redis.prefix()))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert!(
+            left.iter().all(|key| key.contains(&theirs.to_string())),
+            "only the other team's keys remain: {left:?}"
+        );
+        assert_eq!(store.flush_team(theirs).await, Ok(1));
     })
     .await;
 }

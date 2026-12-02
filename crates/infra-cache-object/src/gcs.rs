@@ -1,5 +1,6 @@
 //! The Google Cloud Storage backend over the XML API (`PUT`, `GET`, `DELETE` of
-//! `<endpoint>/<bucket>/<object>`), authorized with a bearer token from the GCP credential chain.
+//! `<endpoint>/<bucket>/<object>`, `GET <endpoint>/<bucket>?prefix=` to list), authorized with a
+//! bearer token from the GCP credential chain.
 
 use std::sync::Arc;
 
@@ -15,7 +16,10 @@ use litellm_ports::egress::Egress;
 use litellm_util::secret::SecretValue;
 use url::Url;
 
-use crate::object::{AccessToken, Backend, MetaNames, ObjectCache, credential_error};
+use crate::object::{
+    AccessToken, Backend, ListPage, MetaNames, ObjectCache, ObjectLimits, credential_error,
+    elements, first_element, listing_text, query_encode,
+};
 
 const STORED_AT_MS: HeaderName = HeaderName::from_static("x-goog-meta-stored-at-ms");
 const TTL_S: HeaderName = HeaderName::from_static("x-goog-meta-ttl-s");
@@ -51,9 +55,46 @@ impl GcsCacheStore {
         tokens: Arc<dyn AccessToken>,
         egress: Arc<dyn Egress>,
         clock: Arc<dyn Clock>,
-        max_object_bytes: usize,
+        limits: ObjectLimits,
     ) -> GcsCacheStore {
-        ObjectCache::with_backend(GcsBackend { cfg, tokens }, egress, clock, max_object_bytes)
+        ObjectCache::with_backend(GcsBackend { cfg, tokens }, egress, clock, limits)
+    }
+}
+
+impl GcsBackend {
+    fn base(&self) -> String {
+        format!(
+            "{}/{}",
+            self.cfg.endpoint.origin().ascii_serialization(),
+            self.cfg.bucket
+        )
+    }
+
+    async fn authorized(
+        &self,
+        method: Method,
+        uri: String,
+        headers: Vec<(HeaderName, String)>,
+        body: Bytes,
+    ) -> Result<Request<Bytes>, CacheError> {
+        let token = self
+            .tokens
+            .token()
+            .await
+            .map_err(|error| credential_error(&error))?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+            .map_err(|_| CacheError::Backend("the token is not a header value".to_owned()))?;
+        bearer.set_sensitive(true);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(AUTHORIZATION, bearer);
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        builder
+            .body(body)
+            .map_err(|_| CacheError::Backend("the request is not valid".to_owned()))
     }
 }
 
@@ -65,6 +106,34 @@ impl Backend for GcsBackend {
         }
     }
 
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        marker: Option<&'a str>,
+        page_size: usize,
+    ) -> BoxFuture<'a, Result<Request<Bytes>, CacheError>> {
+        let mut query = format!("max-keys={page_size}&prefix={}", query_encode(prefix));
+        if let Some(marker) = marker {
+            query.push_str(&format!("&marker={}", query_encode(marker)));
+        }
+        let uri = format!("{}?{query}", self.base());
+        Box::pin(self.authorized(Method::GET, uri, Vec::new(), Bytes::new()))
+    }
+
+    fn parse_page(&self, body: &[u8]) -> Result<ListPage, CacheError> {
+        let text = listing_text(body)?;
+        let truncated = first_element(text, "IsTruncated").as_deref() == Some("true");
+        let next =
+            first_element(text, "NextMarker").filter(|marker| truncated && !marker.is_empty());
+        if truncated && next.is_none() {
+            return Err(CacheError::Corrupt);
+        }
+        Ok(ListPage {
+            names: elements(text, "Key"),
+            next,
+        })
+    }
+
     fn request<'a>(
         &'a self,
         method: Method,
@@ -72,30 +141,7 @@ impl Backend for GcsBackend {
         headers: Vec<(HeaderName, String)>,
         body: Bytes,
     ) -> BoxFuture<'a, Result<Request<Bytes>, CacheError>> {
-        Box::pin(async move {
-            let token = self
-                .tokens
-                .token()
-                .await
-                .map_err(|error| credential_error(&error))?;
-            let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-                .map_err(|_| CacheError::Backend("the token is not a header value".to_owned()))?;
-            bearer.set_sensitive(true);
-            let uri = format!(
-                "{}/{}/{name}",
-                self.cfg.endpoint.origin().ascii_serialization(),
-                self.cfg.bucket
-            );
-            let mut builder = Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(AUTHORIZATION, bearer);
-            for (name, value) in headers {
-                builder = builder.header(name, value);
-            }
-            builder
-                .body(body)
-                .map_err(|_| CacheError::Backend("the request is not valid".to_owned()))
-        })
+        let uri = format!("{}/{name}", self.base());
+        Box::pin(self.authorized(method, uri, headers, body))
     }
 }

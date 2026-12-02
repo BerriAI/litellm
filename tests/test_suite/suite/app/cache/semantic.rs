@@ -3,8 +3,7 @@
 //! the rule that nothing but a hit is ever visible to the caller (design §8.5, plan Task 36).
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,14 +20,12 @@ use litellm_domain::admission::scopes::AllowedModels;
 use litellm_domain::billing::UsageOrigin;
 use litellm_domain::cache::{SemanticPolicy, ThresholdMilli};
 use litellm_domain::ids::ModelGroupId;
-use litellm_domain::platform::similarity::cosine;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::cache::RetentionSource;
 use litellm_ports::provider::Protocol;
-use litellm_ports::semantic_cache::{
-    EntryId, Hit, Namespace, SemanticEntry, SemanticError, SemanticStore,
-};
+use litellm_ports::semantic_cache::{EntryId, SemanticStore};
+use litellm_test_suite::semantic_store::MemStore;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -48,91 +45,6 @@ const CONFIG: SemanticConfig = SemanticConfig {
     candidates: 3,
     embed_timeout: Duration::from_secs(5),
 };
-
-/// An in-memory store that ranks with the production cosine. `forced_score` makes it answer every
-/// entry of the namespace with that score whatever `min_score` says, as a lax backend would.
-#[derive(Default)]
-struct MemStore {
-    entries: Mutex<Vec<(Namespace, SemanticEntry)>>,
-    unavailable: AtomicBool,
-    forced_score: Mutex<Option<f32>>,
-    searched: Mutex<Vec<Namespace>>,
-}
-
-impl MemStore {
-    fn count(&self) -> usize {
-        self.entries.lock().unwrap().len()
-    }
-
-    fn only(&self) -> (Namespace, SemanticEntry) {
-        let entries = self.entries.lock().unwrap();
-        assert_eq!(entries.len(), 1);
-        entries[0].clone()
-    }
-}
-
-impl SemanticStore for MemStore {
-    fn search<'a>(
-        &'a self,
-        ns: &'a Namespace,
-        query: &'a [f32],
-        k: usize,
-        min_score: f32,
-    ) -> BoxFuture<'a, Result<Vec<Hit>, SemanticError>> {
-        Box::pin(async move {
-            self.searched.lock().unwrap().push(*ns);
-            if self.unavailable.load(Ordering::SeqCst) {
-                return Err(SemanticError::Unavailable);
-            }
-            let forced = *self.forced_score.lock().unwrap();
-            let mut hits: Vec<Hit> = self
-                .entries
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(entry_ns, _)| entry_ns == ns)
-                .filter_map(|(_, entry)| {
-                    let score = forced.or_else(|| cosine(query, &entry.vector))?;
-                    (forced.is_some() || score >= min_score).then(|| Hit {
-                        id: entry.id,
-                        score,
-                        payload: entry.payload.clone(),
-                    })
-                })
-                .collect();
-            hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-            hits.truncate(k);
-            Ok(hits)
-        })
-    }
-
-    fn put<'a>(
-        &'a self,
-        ns: &'a Namespace,
-        entry: SemanticEntry,
-    ) -> BoxFuture<'a, Result<(), SemanticError>> {
-        Box::pin(async move {
-            let mut entries = self.entries.lock().unwrap();
-            entries.retain(|(entry_ns, old)| !(entry_ns == ns && old.id == entry.id));
-            entries.push((*ns, entry));
-            Ok(())
-        })
-    }
-
-    fn delete<'a>(
-        &'a self,
-        ns: &'a Namespace,
-        id: EntryId,
-    ) -> BoxFuture<'a, Result<(), SemanticError>> {
-        Box::pin(async move {
-            self.entries
-                .lock()
-                .unwrap()
-                .retain(|(entry_ns, old)| !(entry_ns == ns && old.id == id));
-            Ok(())
-        })
-    }
-}
 
 /// Embeds a text as the vector scripted for it; a text it does not know is orthogonal to all.
 #[derive(Default)]
@@ -656,7 +568,7 @@ async fn ttl_is_the_minimum_of_cache_ttl_log_retention_and_body_retention() {
             let cache = layer(&rig, &world, &store, Retention::of(Ok(limit))).await;
             let body = chat(&format!("question {index}"));
             ask_and_store(&cache, &embedder, &p, request(group, &body), &stored).await;
-            assert_eq!(store.only().1.ttl.get(), expected, "row {index}");
+            assert_eq!(store.only().unwrap().1.ttl.get(), expected, "row {index}");
         }
     })
     .await;
@@ -677,7 +589,7 @@ async fn payload_is_sealed_with_the_team_dek_and_never_plaintext_in_the_store() 
         let stored = answer(group, group, deployment, &[group]);
         let body = chat("how do I reset my password");
         ask_and_store(&cache, &embedder, &p, request(group, &body), &stored).await;
-        let (_, entry) = store.only();
+        let (_, entry) = store.only().unwrap();
         let contains = |needle: &str| {
             entry
                 .payload
@@ -750,7 +662,7 @@ async fn poisoned_entry_with_a_foreign_provenance_is_a_miss() {
         store.entries.lock().unwrap().clear();
         let honest = answer(group, group, deployment, &[group]);
         ask_and_store(&cache, &embedder, &p, request(group, &body), &honest).await;
-        let (ns, mut moved) = store.only();
+        let (ns, mut moved) = store.only().unwrap();
         moved.id = EntryId([9; 16]);
         store.entries.lock().unwrap().push((ns, moved));
         let still = lookup(&cache, &embedder, &p, request(group, &similar), &controls).await;

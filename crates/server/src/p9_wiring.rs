@@ -654,7 +654,7 @@ pub(crate) type SemanticBackend = (
 
 /// What `[cache]` selects beyond L1: the L2 store and, when configured, the semantic backend.
 pub(crate) struct CacheBackends {
-    pub(crate) l2: L2Store,
+    pub(crate) l2: Arc<L2Store>,
     pub(crate) semantic: Option<SemanticBackend>,
 }
 
@@ -698,7 +698,10 @@ pub(crate) async fn cache_backends(parts: CacheParts<'_>) -> Result<CacheBackend
             Some((store, cfg))
         }
     };
-    Ok(CacheBackends { l2, semantic })
+    Ok(CacheBackends {
+        l2: Arc::new(l2),
+        semantic,
+    })
 }
 
 async fn reference(
@@ -735,7 +738,12 @@ async fn object_store(
     use crate::config::ObjectBackendKind;
     use litellm_infra_cache_object as store;
     let sink = egress_to(egress, &object.endpoint)?;
-    let max = object.max_object_bytes.get();
+    let limits = store::ObjectLimits {
+        max_object_bytes: object.max_object_bytes.get(),
+        flush_page_size: object.flush_page_size.get(),
+        flush_max_pages: object.flush_max_pages.get(),
+        flush_concurrency: object.flush_concurrency.get(),
+    };
     let auth_failed = fail(CACHE_STEP, Exit::Dependency, "cache_credentials_invalid");
     Ok(match object.backend {
         ObjectBackendKind::S3 => {
@@ -772,7 +780,7 @@ async fn object_store(
                 Arc::new(auth),
                 sink,
                 Arc::clone(clock),
-                max,
+                limits,
             ))
         }
         ObjectBackendKind::Gcs => {
@@ -793,7 +801,7 @@ async fn object_store(
                 Arc::new(auth),
                 sink,
                 Arc::clone(clock),
-                max,
+                limits,
             ))
         }
         ObjectBackendKind::AzureBlob => {
@@ -816,7 +824,7 @@ async fn object_store(
                 Arc::new(store::azure_blob::AzureStorageToken(Arc::new(auth))),
                 sink,
                 Arc::clone(clock),
-                max,
+                limits,
             ))
         }
     })
@@ -835,6 +843,10 @@ async fn semantic_store(
             parts.redis.clone(),
             parts.keys.clone(),
             semantic.max_entries_per_namespace.get(),
+            store::FlushScan {
+                count: semantic.flush_scan_count.get(),
+                steps_per_call: semantic.flush_scan_steps.get(),
+            },
         ))),
         (SemanticBackendKind::Qdrant, Some(qdrant)) => {
             let api_key = match &qdrant.api_key {
@@ -856,5 +868,37 @@ async fn semantic_store(
             Exit::Config,
             "cache_semantic_qdrant_missing",
         )("the qdrant section is missing")),
+    }
+}
+
+impl litellm_ports::cache_admin::TeamFlush for L2Store {
+    /// The object stores are flushed here; Redis keys are retired by the base cache admin, so a
+    /// Redis L2 has nothing left to remove in this layer.
+    fn flush_team<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+    ) -> BoxFuture<'a, Result<u64, litellm_ports::cache::CacheError>> {
+        use litellm_ports::cache_admin::TeamFlush;
+        match self {
+            L2Store::Redis(_) => Box::pin(std::future::ready(Ok(0))),
+            L2Store::S3(store) => store.flush_team(team),
+            L2Store::Gcs(store) => store.flush_team(team),
+            L2Store::AzureBlob(store) => store.flush_team(team),
+        }
+    }
+}
+
+impl CacheBackends {
+    /// The layers a team flush must clear besides the Redis keys: the object store L2 and the
+    /// semantic vectors.
+    pub(crate) fn flush_layers(&self) -> Vec<Arc<dyn litellm_ports::cache_admin::TeamFlush>> {
+        let mut layers: Vec<Arc<dyn litellm_ports::cache_admin::TeamFlush>> =
+            vec![Arc::clone(&self.l2) as Arc<dyn litellm_ports::cache_admin::TeamFlush>];
+        if let Some((store, _)) = &self.semantic {
+            layers.push(Arc::new(litellm_app::admin::cache::SemanticFlush(
+                Arc::clone(store),
+            )));
+        }
+        layers
     }
 }
