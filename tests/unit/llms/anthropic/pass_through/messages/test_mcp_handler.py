@@ -35,7 +35,7 @@ from litellm.llms.anthropic.pass_through.messages.mcp_handler import (
     _extract_tool_use_blocks,
 )
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, cost_headers
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
@@ -1650,7 +1650,7 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
             stream=stream,
             **pricing,
         )
-        await _served(result)
+        served: Final = await _served(result)
     await recorder.settled(logged=3)
     rows: Final = recorder.logged
     spend_rows: Final = recorder.spend_rows
@@ -1670,6 +1670,7 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
     )
     if model != _ROUNDS_MODEL:
         assert len({row["request_id"] for row in spend_rows if row["call_type"] != "asearch"}) == len(model_rows)
+    assert (served.body is None) is stream
 
 
 @pytest.mark.parametrize("fixed_margin", [0.0, 0.25])
@@ -1692,6 +1693,7 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
         ),
     )
     recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, f"mcp-messages-retried-{stream}", stream)
     router: Final = litellm.Router(
         model_list=[
             {
@@ -1713,11 +1715,12 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
             messages=[dict(_ASK)],
             tools=[dict(_ADD_REFERENCE)],
             stream=stream,
-            litellm_logging_obj=_rounds_logging_obj(recorder, f"mcp-messages-retried-{stream}", stream),
+            litellm_logging_obj=logging_obj,
         )
         await _served(result)
     await recorder.settled(logged=1)
     plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, served_rounds)
+    headers: Final = cost_headers(recorder.logged[0]["response_cost"], logging_obj)
 
     assert len(recorder.logged) == 1
     assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (
@@ -1727,3 +1730,6 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
     assert recorder.logged[0]["response_cost"] == pytest.approx(
         sum(plain["response_cost"] for plain in plain_rows) - fixed_margin * (len(plain_rows) - 1)
     )
+    assert float(headers["x-litellm-response-cost-original"] or 0) + float(
+        headers["x-litellm-response-cost-margin-amount"] or 0
+    ) == pytest.approx(recorder.logged[0]["response_cost"])

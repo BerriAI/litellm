@@ -603,7 +603,36 @@ def _fixed_margin(cost_breakdown: CostBreakdown | None) -> float:
 class _OwedAttempt(NamedTuple):
     usage: Usage
     cost: float
-    fixed_margin: float
+    cost_breakdown: CostBreakdown | None
+
+
+@dataclass(frozen=True, slots=True)
+class FailedAttemptsCost:
+    total: float = 0.0
+    original: float = 0.0
+    discount: float = 0.0
+    margin: float = 0.0
+
+    @staticmethod
+    def of(attempt: _OwedAttempt, served_fixed_margin: float) -> "FailedAttemptsCost":
+        breakdown: Final = attempt.cost_breakdown
+        if breakdown is None:
+            return FailedAttemptsCost(total=attempt.cost, original=attempt.cost)
+        margin_owed_twice: Final = min(served_fixed_margin, _fixed_margin(breakdown))
+        return FailedAttemptsCost(
+            total=attempt.cost - margin_owed_twice,
+            original=breakdown.get("original_cost", attempt.cost),
+            discount=breakdown.get("discount_amount") or 0.0,
+            margin=(breakdown.get("margin_total_amount") or 0.0) - margin_owed_twice,
+        )
+
+    def __add__(self, other: "FailedAttemptsCost") -> "FailedAttemptsCost":
+        return FailedAttemptsCost(
+            total=self.total + other.total,
+            original=self.original + other.original,
+            discount=self.discount + other.discount,
+            margin=self.margin + other.margin,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -862,7 +891,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.billed_token_rates: BilledTokenRates | None = None
         self._provider_reported_cost: float | None = None
         self._failed_attempts_owed_on_success: tuple[_OwedAttempt, ...] = ()
-        self._failed_rounds_fixed_margin: float = 0.0
+        self._failed_rounds_cost_breakdown: CostBreakdown | None = None
         self._image_answers_billed_on_failure: float = 0.0
         self._image_answer_tokens_counted_on_failure: int = 0
         self._last_failure_counted_for_image_answers: object = None
@@ -2575,31 +2604,30 @@ class Logging(LiteLLMLoggingBaseClass):
             spend.usage if spend.usage is not None else Usage(), spend.cost if spend.cost is not None else 0.0
         )
         self.cost_breakdown = spend.cost_breakdown
-        self._failed_rounds_fixed_margin = _fixed_margin(spend.cost_breakdown)
+        self._failed_rounds_cost_breakdown = spend.cost_breakdown
 
     def owe_failed_attempt_on_success(self, usage: Usage, response_cost: float) -> None:
         """A failed attempt the router falls back from stays owed by the attempt that serves the request."""
         self._failed_attempts_owed_on_success = (
             *self._failed_attempts_owed_on_success,
-            _OwedAttempt(usage, response_cost, self._failed_rounds_fixed_margin),
+            _OwedAttempt(usage, response_cost, self._failed_rounds_cost_breakdown),
         )
-        self._failed_rounds_fixed_margin = 0.0
+        self._failed_rounds_cost_breakdown = None
 
     def withdraw_failed_attempt_owed_on_success(self) -> None:
         self._failed_attempts_owed_on_success = self._failed_attempts_owed_on_success[:-1]
 
     def with_failed_attempts_owed(self, own_cost: float) -> float:
-        return (
-            own_cost
-            + sum(attempt.cost for attempt in self._failed_attempts_owed_on_success)
-            - self._fixed_margin_owed_twice()
-        )
+        return own_cost + self._failed_attempts_cost().total
 
-    def _fixed_margin_owed_twice(self) -> float:
+    def _failed_attempts_cost(self) -> FailedAttemptsCost:
         """The fixed margin is a per-request fee, so a failed attempt's margin is dropped when the attempt that served
         the request already charged one."""
         served_fixed_margin: Final = _fixed_margin(self.cost_breakdown)
-        return sum(min(served_fixed_margin, attempt.fixed_margin) for attempt in self._failed_attempts_owed_on_success)
+        return sum(
+            (FailedAttemptsCost.of(attempt, served_fixed_margin) for attempt in self._failed_attempts_owed_on_success),
+            FailedAttemptsCost(),
+        )
 
     def bill_failed_attempts_owed_on_failure(self) -> None:
         """A request cancelled before any attempt served it still owes the attempts it set aside."""
@@ -2636,20 +2664,24 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         stored_cost: Final = self.model_call_details.get("response_cost")
         own_cost: Final = stored_cost if isinstance(stored_cost, (int, float)) else 0.0
-        failed_attempts_cost: Final = sum(attempt.cost for attempt in failed_attempts) - self._fixed_margin_owed_twice()
+        failed_attempts_cost: Final = self._failed_attempts_cost()
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
         self.model_call_details[IMAGE_ANSWERS_BILLED_ON_FAILURE] = self._image_answers_billed_on_failure
         self.model_call_details[IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE] = self._image_answer_tokens_counted_on_failure
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
             usage_objects=[own_usage, *(attempt.usage for attempt in failed_attempts)]
         )
-        self.model_call_details["response_cost"] = own_cost + failed_attempts_cost
+        self.model_call_details["response_cost"] = own_cost + failed_attempts_cost.total
         if self.cost_breakdown is not None:
             self.cost_breakdown = self.cost_breakdown | CostBreakdown(
-                total_cost=own_cost + failed_attempts_cost,
+                total_cost=own_cost + failed_attempts_cost.total,
+                original_cost=self.cost_breakdown.get("original_cost", own_cost) + failed_attempts_cost.original,
+                discount_amount=(self.cost_breakdown.get("discount_amount") or 0.0) + failed_attempts_cost.discount,
+                margin_total_amount=(self.cost_breakdown.get("margin_total_amount") or 0.0)
+                + failed_attempts_cost.margin,
                 additional_costs={
                     **self.cost_breakdown.get("additional_costs", {}),
-                    "failed_attempts_cost": failed_attempts_cost,
+                    "failed_attempts_cost": failed_attempts_cost.total,
                 },
             )
 
