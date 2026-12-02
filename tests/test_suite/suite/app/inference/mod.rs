@@ -17,6 +17,7 @@ mod moderations;
 mod pipeline;
 mod prompt;
 mod rerank_ocr;
+mod request_control_rows;
 mod search;
 mod search_allowances;
 mod search_call;
