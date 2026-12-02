@@ -19,7 +19,7 @@ import anyio
 import anyio.lowlevel
 import httpx
 import tiktoken
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter
 from tiktoken.model import MODEL_TO_ENCODING
 from typing_extensions import ParamSpec, TypeVar
 
@@ -1950,21 +1950,6 @@ def _count_anthropic_content(
 _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
     {"text": "text", "thinking": "thinking", "redacted_thinking": "thinking", "compaction": "content"}
 )
-_OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
-
-
-def _object_mapping(value: object) -> Mapping[str, object] | None:
-    try:
-        return _OBJECT_MAPPING.validate_python(value)
-    except ValidationError:
-        return None
-
-
-def _object_list(value: object) -> Sequence[object] | None:
-    try:
-        return _OBJECT_LIST.validate_python(value)
-    except ValidationError:
-        return None
 
 
 def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCounterFunction) -> int:
@@ -1991,7 +1976,7 @@ def _count_input_audio_content_block(c: Mapping[str, object]) -> int:
     per-block floor -- the same numbers ``parallel_request_limiter_v3``
     already uses for its audio reservations (issue #38459).
     """
-    input_audio: Final = _object_mapping(c.get("input_audio"))
+    input_audio: Final = as_str_mapping(c.get("input_audio"))
     b64_data: Final = input_audio.get("data") if input_audio is not None else None
     if isinstance(b64_data, str) and b64_data:
         decoded_bytes: Final = len(b64_data) * 3 // 4
@@ -2009,11 +1994,11 @@ def messages_contain_input_audio_content_blocks(messages: object) -> bool:
     ``_count_input_audio_content_block``), not a measurement, so the count
     for such a message must not be trusted as an upper bound.
     """
-    for message in _object_list(messages) or ():
-        message_mapping = _object_mapping(message)
-        content = _object_list(message_mapping.get("content")) if message_mapping is not None else None
+    for message in as_object_list(messages) or ():
+        message_mapping = as_str_mapping(message)
+        content = as_object_list(message_mapping.get("content")) if message_mapping is not None else None
         for content_item in content or ():
-            item_mapping = _object_mapping(content_item)
+            item_mapping = as_str_mapping(content_item)
             if item_mapping is not None and item_mapping.get("type") == "input_audio":
                 return True
     return False
@@ -2021,7 +2006,7 @@ def messages_contain_input_audio_content_blocks(messages: object) -> bool:
 
 def batch_entry_contains_input_audio_content_blocks(entry: Mapping[str, object]) -> bool:
     """True when a batch input row's ``body.messages`` carries an ``input_audio`` block."""
-    body: Final = _object_mapping(entry.get("body"))
+    body: Final = as_str_mapping(entry.get("body"))
     return body is not None and messages_contain_input_audio_content_blocks(body.get("messages"))
 
 
