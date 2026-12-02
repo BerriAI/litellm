@@ -147,7 +147,9 @@ function FormGroup({ title, children }: { title: string; children: ReactNode }) 
         <b>{title}</b>
         <ChevronDown className={SECTION_CHEVRON_CLASS} />
       </CollapsibleTrigger>
-      <CollapsibleContent className="px-4 pb-3">{children}</CollapsibleContent>
+      <CollapsibleContent keepMounted className="px-4 pb-3">
+        {children}
+      </CollapsibleContent>
     </Collapsible>
   );
 }

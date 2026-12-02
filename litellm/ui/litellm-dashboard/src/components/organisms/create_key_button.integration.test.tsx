@@ -392,23 +392,36 @@ describe("CreateKey", () => {
       await userEvent.click(await screen.findByRole("button", { name: /Optional Settings/i }));
 
       const budgetTrigger = await screen.findByRole("button", { name: "Budget Settings" });
-      expect(screen.queryByLabelText(/Max Budget \(USD\)/)).not.toBeInTheDocument();
-      expect(screen.queryByLabelText(/Tokens per minute Limit/)).not.toBeInTheDocument();
+      expect(screen.getByLabelText(/Max Budget \(USD\)/)).not.toBeVisible();
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).not.toBeVisible();
 
       await userEvent.click(budgetTrigger);
-      expect(await screen.findByLabelText(/Max Budget \(USD\)/)).toBeInTheDocument();
-      expect(screen.getByLabelText(/Reset Budget/)).toBeInTheDocument();
-      expect(screen.queryByText("Budget Fallbacks")).not.toBeInTheDocument();
-      expect(screen.queryByLabelText(/Tokens per minute Limit/)).not.toBeInTheDocument();
+      expect(screen.getByLabelText(/Max Budget \(USD\)/)).toBeVisible();
+      expect(screen.getByLabelText(/Reset Budget/)).toBeVisible();
+      expect(screen.getByText("Budget Fallbacks")).not.toBeVisible();
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).not.toBeVisible();
 
       await userEvent.click(screen.getByRole("button", { name: "Advanced Budget Settings" }));
-      expect(await screen.findByText("Budget Fallbacks")).toBeInTheDocument();
+      expect(screen.getByText("Budget Fallbacks")).toBeVisible();
 
       await userEvent.click(budgetTrigger);
       await userEvent.click(screen.getByRole("button", { name: "Rate Limit Settings" }));
-      expect(await screen.findByLabelText(/Tokens per minute Limit/)).toBeInTheDocument();
-      expect(screen.getByLabelText(/Requests per minute Limit/)).toBeInTheDocument();
-      expect(screen.queryByLabelText(/Max Budget \(USD\)/)).not.toBeInTheDocument();
+      expect(screen.getByLabelText(/Tokens per minute Limit/)).toBeVisible();
+      expect(screen.getByLabelText(/Requests per minute Limit/)).toBeVisible();
+      expect(screen.getByLabelText(/Max Budget \(USD\)/)).not.toBeVisible();
+    });
+
+    it("still sends a budget and a rate limit typed into sections the user minimized again", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      fireEvent.change(screen.getByLabelText(/Max Budget \(USD\)/), { target: { value: "150.75" } });
+      fireEvent.change(screen.getByLabelText(/Tokens per minute Limit/), { target: { value: "1000" } });
+      await userEvent.click(screen.getByRole("button", { name: "Budget Settings" }));
+      await userEvent.click(screen.getByRole("button", { name: "Rate Limit Settings" }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ max_budget: "150.75", tpm_limit: "1000" });
     });
 
     it("sends the full mounted field set when every section is open", async () => {
