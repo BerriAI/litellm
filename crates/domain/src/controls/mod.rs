@@ -357,7 +357,8 @@ pub fn parse_controls(
         headers: header_only_controls(&header_only),
         ..decode(&Value::Object(merged))?
     };
-    controls.cache.max_age = merge_max_age(controls.cache.max_age, cache_control_max_age(headers)?)?;
+    controls.cache.max_age =
+        merge_max_age(controls.cache.max_age, cache_control_max_age(headers)?)?;
     validate(&controls)?;
     Ok(controls)
 }
@@ -405,6 +406,22 @@ fn merge_max_age(
         }),
         (body, header) => Ok(body.or(header)),
     }
+}
+
+/// Refuses a legacy control name at the root of a request body (§8.4.1.2 item 2, A.3.13): the
+/// gateway no longer reads these fields, and a refusal names the successor (`Unknown`) or says
+/// the name has none (`Rejected`) instead of letting the field travel to the provider. Wire
+/// parameters are not in the migration table and pass.
+pub fn check_root_fields(body: &Map<String, Value>) -> Result<(), ControlError> {
+    body.keys()
+        .try_for_each(|name| match legacy::replacement_of(name) {
+            None => Ok(()),
+            Some(legacy::REJECTED) => Err(ControlError::Rejected { name: name.clone() }),
+            Some(successor) => Err(ControlError::Unknown {
+                name: name.clone(),
+                replacement: Some(successor),
+            }),
+        })
 }
 
 /// Checks every set control against its rule; returns them in `ControlField::ALL` order.

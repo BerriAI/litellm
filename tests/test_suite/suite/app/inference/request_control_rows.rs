@@ -624,3 +624,55 @@ async fn open_controls_are_accepted_and_the_litellm_object_never_reaches_the_pro
     })
     .await;
 }
+
+fn at_root(name: &str) -> Value {
+    let mut body = chat(MODEL);
+    body[name] = json!("x");
+    body
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn legacy_root_body_field_is_refused_naming_its_successor_or_as_rejected() {
+    bounded(async {
+        let (rig, _) = world("rows_root_fields").await;
+        for (row, old, new) in SUCCESSORS {
+            let error = refusal(rig.call(at_root(old), &[]).await, row);
+            assert_eq!(
+                error,
+                ControlError::Unknown {
+                    name: (*old).to_owned(),
+                    replacement: Some(new),
+                },
+                "{row}: root {old}"
+            );
+        }
+        for (row, old) in REJECTED {
+            let error = refusal(rig.call(at_root(old), &[]).await, row);
+            assert_eq!(
+                error,
+                ControlError::Rejected {
+                    name: (*old).to_owned(),
+                },
+                "{row}: root {old}"
+            );
+        }
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            0,
+            "nothing reached the provider"
+        );
+        let mut wire = chat(MODEL);
+        wire["user"] = json!("u");
+        wire["metadata"] = json!({"k": "v"});
+        wire["temperature"] = json!(0.5);
+        let served = rig.call(wire, &[]).await;
+        assert!(
+            served.is_ok(),
+            "wire parameters are not legacy controls: {:?}",
+            served.err()
+        );
+        rig.close().await;
+    })
+    .await;
+}
