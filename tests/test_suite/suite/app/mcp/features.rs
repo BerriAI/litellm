@@ -140,6 +140,7 @@ impl ToolInvoker for FakeInvoker {
                     calls: 1,
                     cost: Money::ZERO,
                 },
+                diagnostics: None,
             })
         })
     }

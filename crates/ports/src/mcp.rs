@@ -445,6 +445,19 @@ pub enum CredentialSource {
     Passthrough,
 }
 
+impl CredentialSource {
+    /// The source without any identifier, for diagnostics.
+    pub fn name(&self) -> &'static str {
+        match self {
+            CredentialSource::None => "none",
+            CredentialSource::Platform => "platform",
+            CredentialSource::Org(_) => "org",
+            CredentialSource::User(_) => "user",
+            CredentialSource::Passthrough => "passthrough",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("request signing failed")]
 pub struct SignError;

@@ -55,6 +55,7 @@ fn tool(name: &str, description: &str) -> ToolDef {
         name: name.to_owned(),
         description: Some(description.to_owned()),
         input_schema: json!({"type": "object", "properties": {}}),
+        read_only: false,
     }
 }
 
@@ -598,6 +599,7 @@ impl Rig {
                 timeout: spec.timeout,
                 rpm: None,
                 max_concurrent_requests: None,
+                features: Default::default(),
                 version: 1,
             });
         }

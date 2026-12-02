@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use litellm_domain::ids::{
     AgentId, ApiKeyId, CredentialId, EndUserId, GrantId, McpOpenapiSpecId, McpServerId,
-    McpStdioSpecId, McpToolId, McpToolsetId, OrgId, ProjectId, TeamId, UserId,
+    McpStdioSpecId, McpToolId, McpToolsetId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
 };
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::filter::ServerFilter;
@@ -27,7 +27,7 @@ use litellm_domain::secret_ref::SecretRef;
 use litellm_domain::usage::event::UsageEvent;
 use litellm_ports::config::{
     ConfigScope, Grantee, McpConfig, McpGrantRow, McpGrantTarget, McpPermissionRow, McpServerRow,
-    McpToolOverrides, McpToolsetRow, SnapshotError,
+    McpToolOverrides, McpToolsetRow, ServerFeatures, SnapshotError,
 };
 use litellm_ports::mcp::{
     CatalogAlert, CatalogRepoError, McpCatalogRepo, McpPermissionRepo, PermissionRepoError,
@@ -101,6 +101,10 @@ struct ServerRecord {
     timeout_ms: i32,
     rpm: Option<i32>,
     max_concurrent_requests: Option<i32>,
+    allow_sampling: bool,
+    allow_elicitation: bool,
+    sampling_default_model_group_id: Option<Uuid>,
+    retry_read_only: bool,
     version: i64,
 }
 
@@ -237,6 +241,14 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
         timeout: Duration::from_millis(timeout_ms),
         rpm,
         max_concurrent_requests,
+        features: ServerFeatures {
+            allow_sampling: r.allow_sampling,
+            allow_elicitation: r.allow_elicitation,
+            sampling_default_model_group: r
+                .sampling_default_model_group_id
+                .map(|id| ModelGroupId::new(from_uuid(id))),
+            retry_read_only: r.retry_read_only,
+        },
         version: unsigned("mcp_servers", r.id, r.version)?,
     })
 }
@@ -261,7 +273,8 @@ async fn fetch_servers(
                 allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
-                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, version
+                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version
            FROM mcp_servers
           WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2))
           ORDER BY id",
@@ -850,6 +863,7 @@ impl McpCatalogRepo for McpRepo {
                     name: row.tool_name.clone(),
                     description: row.description,
                     input_schema: row.input_schema,
+                    read_only: false,
                 };
                 (row.tool_name, def)
             })
@@ -1026,7 +1040,8 @@ pub(crate) async fn fetch_server(
                 allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
-                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, version
+                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version
            FROM mcp_servers
           WHERE deleted_at IS NULL AND id = $1",
         to_uuid(id.ulid())
@@ -1050,7 +1065,8 @@ pub(crate) async fn fetch_scope_servers(
                 allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
-                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, version
+                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version
            FROM mcp_servers
           WHERE deleted_at IS NULL AND owner_org IS NOT DISTINCT FROM $1
           ORDER BY name, id",

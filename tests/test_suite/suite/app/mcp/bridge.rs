@@ -92,6 +92,7 @@ impl ToolInvoker for Invoker {
                     calls: 1,
                     cost: Money::ZERO,
                 },
+                diagnostics: None,
             })
         })
     }

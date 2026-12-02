@@ -28,6 +28,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{ErrorClass, TraceRef, UsageEvent, UsageEventStatus};
 use litellm_ports::billing::{BillingRepo, EventMeta, OperationKey, SettleItem};
+use litellm_ports::config::McpServerRow;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::end_users::EndUserRepo;
 use litellm_ports::limits::{ConcurrencyLimiter, RateLimiter};
@@ -37,6 +38,7 @@ use litellm_ports::mcp::{
     UpstreamError,
 };
 use litellm_ports::mcp_catalog::ToolPolicy;
+use litellm_ports::telemetry::{MCP_ORG_PRIVATE, McpMetrics, NoopMcpMetrics};
 use litellm_ports::secrets::SubkeySource;
 use moka::future::Cache;
 use serde_json::{Map, Value, json};
@@ -85,6 +87,9 @@ impl CallSource {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestMeta {
     pub trace: Option<TraceRef>,
+    /// The caller asked for diagnostics (`x-litellm-mcp-debug`) and holds `admin:read`; the
+    /// transport decides that, the pipeline only honours it.
+    pub debug: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +121,8 @@ pub struct ToolCallOutcome {
     pub content: Value,
     pub is_error: bool,
     pub usage: ToolUsage,
+    /// The redacted diagnostics of a call that asked for them (design 8.10.18).
+    pub diagnostics: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -352,8 +359,156 @@ fn needs_authorization(auth: &UpstreamAuth) -> bool {
     )
 }
 
+/// A failed connect is tried once more only when the administrator turned `retry_read_only` on
+/// for the server, the upstream declared the tool read only, and the failure left no request in
+/// flight (the server was unreachable). A timeout has used the call's budget; a refused
+/// credential or a blocked destination would fail again.
+fn retries_connect(
+    row: &McpServerRow,
+    tool: &litellm_domain::mcp::filter::ListedTool,
+    connected: &Connected,
+) -> bool {
+    row.features.retry_read_only
+        && tool.read_only
+        && matches!(
+            connected,
+            Connected::Failed(ConnectError::Unavailable | ConnectError::RunnerUnavailable)
+        )
+}
+
 fn is_error_result(result: &Value) -> bool {
     result.get("isError").and_then(Value::as_bool) == Some(true)
+}
+
+/// The `server` metric label of a server: a global server's name, and one constant for every
+/// organization-private server, whose name is tenant text.
+pub fn metric_server_label(def: &litellm_domain::mcp::server::McpServerDef) -> &str {
+    match def.owner_org {
+        Some(_) => MCP_ORG_PRIVATE,
+        None => def.name.as_str(),
+    }
+}
+
+fn outcome_label(fate: Fate, error: Option<ErrorClass>) -> &'static str {
+    match (error, fate) {
+        (Some(ErrorClass::Cancelled), _) => "cancelled",
+        (Some(ErrorClass::Upstream(UpstreamErrorClass::Timeout)), _) => "timeout",
+        (Some(ErrorClass::Upstream(_)), _) => "error",
+        (None, Fate::NotSent) => "refused",
+        (None, Fate::Sent | Fate::SentUnknown) => "ok",
+    }
+}
+
+/// `00-<trace id>-<span id>-01` of the trace context a downstream request carried in `_meta`.
+fn traceparent_of(trace: &TraceRef) -> String {
+    format!(
+        "00-{}-{}-01",
+        hex::encode(trace.trace_id),
+        hex::encode(trace.span_id)
+    )
+}
+
+const MASK: &str = "[redacted]";
+const DEBUG_BODY_PREFIX: usize = 256;
+
+/// `text` without any known secret value and without URL userinfo.
+pub fn redact_diagnostic(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        out = out.replace(secret.as_str(), MASK);
+    }
+    strip_userinfo(&out)
+}
+
+fn strip_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(tail.len());
+        let (authority, remainder) = tail.split_at(end);
+        out.push_str(authority.rsplit_once('@').map_or(authority, |(_, host)| host));
+        rest = remainder;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What a call that asked for diagnostics learned on its way (design 8.10.18): where the
+/// credential came from and how the upstream answered. It holds no secret, and the one text it
+/// takes from upstream is cut to a prefix and redacted.
+struct DebugTrace {
+    enabled: bool,
+    secrets: Vec<String>,
+    server: String,
+    credential: &'static str,
+    upstream: String,
+    connects: u32,
+}
+
+impl DebugTrace {
+    fn new(req: &ToolCallRequest, row: &McpServerRow, access: &super::catalog::ServerAccess) -> DebugTrace {
+        let enabled = req.meta.is_some_and(|meta| meta.debug);
+        let mut secrets = Vec::new();
+        if enabled {
+            for (_, value) in access.credential.headers.iter() {
+                let value = value.expose();
+                secrets.push(value.to_owned());
+                if let Some((_, token)) = value.split_once(' ') {
+                    secrets.push(token.to_owned());
+                }
+            }
+        }
+        DebugTrace {
+            enabled,
+            secrets,
+            server: metric_server_label(&row.def).to_owned(),
+            credential: access.credential.kind.name(),
+            upstream: "not_reached".to_owned(),
+            connects: 0,
+        }
+    }
+
+    fn upstream_said(&mut self, state: &str, detail: Option<String>) {
+        if !self.enabled {
+            return;
+        }
+        let mut text = state.to_owned();
+        if let Some(detail) = detail {
+            let prefix: String = detail.chars().take(DEBUG_BODY_PREFIX).collect();
+            text.push_str(": ");
+            text.push_str(&redact_diagnostic(&prefix, &self.secrets));
+        }
+        self.upstream = text;
+    }
+
+    fn finish(&self) -> Option<Value> {
+        self.enabled.then(|| {
+            json!({
+                "server": self.server,
+                "credential_source": self.credential,
+                "upstream": self.upstream,
+                "connect_attempts": self.connects,
+            })
+        })
+    }
+}
+
+/// Reports the time a call spent with its upstream when the call ends, however it ends.
+struct UpstreamTimer {
+    metrics: Arc<dyn McpMetrics>,
+    server: String,
+    started: Instant,
+}
+
+impl Drop for UpstreamTimer {
+    fn drop(&mut self) {
+        self.metrics
+            .upstream_latency(&self.server, self.started.elapsed());
+    }
 }
 
 pub struct ToolCallPipeline<K, C, H, R, B, L, E, Ck, G, U>
@@ -372,6 +527,7 @@ where
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
     tool_ids: Cache<(McpServerId, String), McpToolId>,
+    metrics: Arc<dyn McpMetrics>,
 }
 
 impl<K, C, H, R, B, L, E, Ck, G, U> std::fmt::Debug
@@ -423,7 +579,15 @@ where
             clock,
             ids,
             tool_ids: Cache::new(TOOL_ID_CAPACITY),
+            metrics: Arc::new(NoopMcpMetrics),
         }
+    }
+
+    /// Reports tool calls and upstream latency to `metrics` (the assembly without it discards
+    /// them).
+    pub fn with_metrics(mut self, metrics: Arc<dyn McpMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     pub async fn call(
@@ -438,7 +602,11 @@ where
             method = "tools/call",
             scope = scope.kind(),
             source = req.source.name(),
+            traceparent = tracing::field::Empty,
         );
+        if let Some(trace) = req.meta.and_then(|meta| meta.trace) {
+            span.record("traceparent", traceparent_of(&trace));
+        }
         self.call_in_scope(p, scope, req, cancel)
             .instrument(span)
             .await
@@ -684,6 +852,32 @@ where
         }
     }
 
+    /// One attempt to open the upstream connection, bounded by the call's deadline and its
+    /// cancellation.
+    async fn connect(
+        &self,
+        row: &McpServerRow,
+        access: &super::catalog::ServerAccess,
+        ctx: &CallContext,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        trace: &mut DebugTrace,
+    ) -> Connected {
+        trace.connects += 1;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Connected::Cancelled,
+            result = tokio::time::timeout_at(
+                deadline,
+                self.connector.connect(&row.def, &access.credential, None, ctx),
+            ) => match result {
+                Ok(Ok(client)) => Connected::Client(client),
+                Ok(Err(error)) => Connected::Failed(error),
+                Err(_) => Connected::TimedOut,
+            },
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "the dispatch phase needs everything the earlier steps produced"
@@ -697,7 +891,40 @@ where
         arguments: Map<String, Value>,
         access: super::catalog::ServerAccess,
         cancel: CancellationToken,
+        ticket: Ticket,
+    ) -> Result<ToolCallOutcome, McpCallError> {
+        let _timer = UpstreamTimer {
+            metrics: Arc::clone(&self.metrics),
+            server: metric_server_label(&target.resolved.row.def).to_owned(),
+            started: Instant::now(),
+        };
+        let mut trace = DebugTrace::new(&req, &target.resolved.row, &access);
+        let mut result = self
+            .dispatch_upstream(
+                p, target, hooks, req, arguments, access, cancel, ticket, &mut trace,
+            )
+            .await;
+        if let Ok(outcome) = &mut result {
+            outcome.diagnostics = trace.finish();
+        }
+        result
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the dispatch phase needs everything the earlier steps produced"
+    )]
+    async fn dispatch_upstream(
+        &self,
+        p: &McpPrincipal,
+        target: &Target,
+        hooks: &dyn FrozenMcpHooks,
+        req: ToolCallRequest,
+        arguments: Map<String, Value>,
+        access: super::catalog::ServerAccess,
+        cancel: CancellationToken,
         mut ticket: Ticket,
+        trace: &mut DebugTrace,
     ) -> Result<ToolCallOutcome, McpCallError> {
         let row = &target.resolved.row;
         let original = target.resolved.tool.original_name.as_str();
@@ -718,22 +945,20 @@ where
             cancel: upstream_cancel.clone(),
             caller: p.caller_scope(),
         };
-        let connected = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Connected::Cancelled,
-            result = tokio::time::timeout_at(
-                deadline,
-                self.connector.connect(&row.def, &access.credential, None, &ctx),
-            ) => match result {
-                Ok(Ok(client)) => Connected::Client(client),
-                Ok(Err(error)) => Connected::Failed(error),
-                Err(_) => Connected::TimedOut,
-            },
-        };
+        let mut connected = self
+            .connect(row, &access, &ctx, deadline, &cancel, trace)
+            .await;
+        if retries_connect(row, &target.resolved.tool, &connected) {
+            tracing::info!(server = %target.resolved.server, "mcp_read_only_connect_retried");
+            connected = self
+                .connect(row, &access, &ctx, deadline, &cancel, trace)
+                .await;
+        }
         let client = match connected {
             Connected::Client(client) => client,
             Connected::Failed(error) => {
                 span.record("outcome", "connect_failed");
+                trace.upstream_said("connect_failed", Some(error.to_string()));
                 let refused = connect_refusal(&error);
                 return Ok(self
                     .refuse(p, target, &req, ticket, Fate::NotSent, refused)
@@ -741,6 +966,7 @@ where
             }
             Connected::TimedOut => {
                 span.record("outcome", "connect_timeout");
+                trace.upstream_said("connect_timeout", None);
                 return Ok(self
                     .refuse(p, target, &req, ticket, Fate::NotSent, timeout_refusal())
                     .await);
@@ -797,11 +1023,13 @@ where
         match race {
             Race::Upstream(Ok(result)) => {
                 span.record("outcome", "ok");
+                trace.upstream_said("ok", None);
                 self.finish_result(p, target, hooks, &req, &call, ticket, result)
                     .await
             }
             Race::Upstream(Err(error)) => {
                 span.record("outcome", "upstream_error");
+                trace.upstream_said("upstream_error", Some(error.to_string()));
                 let refused = upstream_refusal(&error);
                 Ok(self
                     .refuse(p, target, &req, ticket, Fate::Sent, refused)
@@ -816,6 +1044,7 @@ where
             }
             Race::TimedOut => {
                 span.record("outcome", "timeout");
+                trace.upstream_said("timeout", None);
                 Ok(self
                     .refuse(
                         p,
@@ -876,6 +1105,7 @@ where
             is_error: is_error_result(&content),
             content,
             usage,
+            diagnostics: None,
         })
     }
 
@@ -895,6 +1125,7 @@ where
             content: error_result(&refused.text),
             is_error: true,
             usage,
+            diagnostics: None,
         }
     }
 
@@ -917,6 +1148,10 @@ where
             calls: u32::from(fate != Fate::NotSent),
             cost,
         };
+        self.metrics.tool_call(
+            metric_server_label(&target.resolved.row.def),
+            outcome_label(fate, error),
+        );
         let meta = EventMeta {
             trace: req.meta.and_then(|meta| meta.trace),
             error,

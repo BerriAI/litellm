@@ -70,15 +70,17 @@ const REMOTE_REF_SCHEMA: &str = r#"{"$ref":"http://127.0.0.1:9/never.json"}"#;
 
 fn tool_defs() -> Vec<ToolDef> {
     [
-        ("echo", ECHO_SCHEMA),
-        ("free", ECHO_SCHEMA),
-        ("remote_ref", REMOTE_REF_SCHEMA),
+        ("echo", ECHO_SCHEMA, false),
+        ("free", ECHO_SCHEMA, false),
+        ("peek", ECHO_SCHEMA, true),
+        ("remote_ref", REMOTE_REF_SCHEMA, false),
     ]
     .iter()
-    .map(|(name, schema)| ToolDef {
+    .map(|(name, schema, read_only)| ToolDef {
         name: (*name).to_owned(),
         description: Some(format!("the {name} tool")),
         input_schema: serde_json::from_str(schema).unwrap(),
+        read_only: *read_only,
     })
     .collect()
 }

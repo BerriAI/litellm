@@ -9,6 +9,8 @@ use litellm_app::mcp::call::{CallSource, McpCallError, RequestMeta, ToolCallRequ
 use litellm_app::mcp::catalog::CatalogError;
 use litellm_app::mcp::session::{McpFlowError, McpFlows, ToolReply};
 use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::authz::KeyScope;
+use litellm_domain::usage::event::TraceRef;
 use rmcp::ErrorData;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -21,6 +23,9 @@ use serde_json::{Map, Value, json};
 
 use super::Authenticated;
 use super::policy::{Capability, ProtocolPolicy};
+
+/// The request header that asks for the redacted diagnostics of a tool call.
+const DEBUG_HEADER: &str = "x-litellm-mcp-debug";
 
 pub struct GatewayHandler<F> {
     flows: Arc<F>,
@@ -94,6 +99,34 @@ fn resume_of(request: &CallToolRequestParams) -> Result<Option<ToolResume>, Erro
         request_state: request.request_state.clone(),
         input_responses,
     }))
+}
+
+/// The `_meta` of a `tools/call` the pipeline acts on: the W3C trace context the client sent, and
+/// the diagnostics request, which only a caller holding `admin:read` can make. Without that scope
+/// the header is ignored, so the answer reveals nothing about it.
+fn call_meta(
+    request: &CallToolRequestParams,
+    context: &RequestContext<RoleServer>,
+    caller: &Authenticated,
+) -> Option<RequestMeta> {
+    let trace = request
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get_traceparent())
+        .and_then(TraceRef::from_traceparent);
+    let asked = context
+        .extensions
+        .get::<http::request::Parts>()
+        .and_then(|parts| parts.headers.get(DEBUG_HEADER))
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let debug = asked
+        && caller
+            .principal
+            .principal
+            .scopes
+            .contains(&KeyScope::AdminRead);
+    (trace.is_some() || debug).then_some(RequestMeta { trace, debug })
 }
 
 fn call_error(error: &McpCallError) -> ErrorData {
@@ -191,10 +224,11 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         self.require(Capability::Tools)?;
         let caller = caller(&context)?;
         let resume = resume_of(&request)?;
+        let meta = call_meta(&request, &context, &caller);
         let call = ToolCallRequest {
             name: request.name.into_owned(),
             arguments: request.arguments.unwrap_or_default(),
-            meta: None::<RequestMeta>,
+            meta,
             source: CallSource::JsonRpc,
             tags: Vec::new(),
             resume,

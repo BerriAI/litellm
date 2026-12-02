@@ -235,13 +235,14 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         }
     }
 
-    /// A non-streamed chat completion as a child of `parent`.
-    pub async fn chat(
+    /// A non-streamed chat completion as a child of `parent`, with the model's whole answer
+    /// (tool calls included).
+    pub async fn chat_completion(
         &self,
         parent: &SubCallParent,
         request: chat::Request,
         opts: SubCallOpts,
-    ) -> Result<SubCallReply, SubCallError> {
+    ) -> Result<chat::Response, SubCallError> {
         if request.stream == Some(true) {
             return Err(SubCallError::Internal("streaming_not_supported"));
         }
@@ -249,6 +250,17 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         let ResponseBody::Complete(response) = body else {
             return Err(SubCallError::Internal("not_complete"));
         };
+        Ok(response)
+    }
+
+    /// A non-streamed chat completion as a child of `parent`, reduced to its text and usage.
+    pub async fn chat(
+        &self,
+        parent: &SubCallParent,
+        request: chat::Request,
+        opts: SubCallOpts,
+    ) -> Result<SubCallReply, SubCallError> {
+        let response = self.chat_completion(parent, request, opts).await?;
         let value = serde_json::to_value(response)
             .map_err(|_| SubCallError::Internal("unreadable_reply"))?;
         reply_of(&value).ok_or(SubCallError::Internal("unreadable_reply"))
