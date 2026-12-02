@@ -567,6 +567,7 @@ async fn policy_previews_and_templates_are_served_by_all_and_admin_and_absent_on
             ("POST", "/admin/v1/policy-templates/suggest"),
             ("POST", "/admin/v1/policies/resolve"),
             ("POST", "/admin/v1/policies/test-pipeline"),
+            ("GET", "/admin/v1/teams/01ARZ3NDEKTSV4RRFFQ69G5FAV/policies"),
         ] {
             let (status, body) = http(server, method, path, &[], "{}").await;
             assert_eq!(status, 401, "{method} {path} asks for credentials: {body}");
