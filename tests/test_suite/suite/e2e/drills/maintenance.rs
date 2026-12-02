@@ -260,7 +260,8 @@ async fn restore_never_resurrects_revoked_keys_or_deleted_resources() {
         String::from_utf8_lossy(&out.stderr)
     );
     let pool = restored.pool().await.unwrap();
-    let fx = Fixture::with_db("e2e_drills_gate_restored", restored);
+    let fx =
+        Fixture::with_db("e2e_drills_gate_restored", restored).with_kek(gateway.kek_material());
 
     // What the original timeline recorded after the backup: the key was revoked and the response
     // deleted. The restore alone brings both back, and the key works again.
