@@ -100,6 +100,58 @@ describe('tenancy', () => {
     }
   });
 
+  /** An organization with one team, made by the platform administrator; returns both ids. */
+  async function foreignOrganization(): Promise<{ org: string; team: string }> {
+    await openAs('admin', 'organizations');
+    const org = await request<{ id: string }>('POST', '/admin/v1/organizations', {
+      body: { name: `foreign-${crypto.randomUUID()}` },
+    });
+    const team = await request<{ id: string }>('POST', '/admin/v1/teams', {
+      body: { org_id: org.data.id, name: 'foreign-team' },
+    });
+    cleanup();
+    return { org: org.data.id, team: team.data.id };
+  }
+
+  async function loadFor(section: HTMLElement, field: string, value: string): Promise<void> {
+    const user = userEvent.setup();
+    await user.type(within(section).getByLabelText(say(`fields.${field}`)), value);
+    await user.click(within(section).getByRole('button', { name: say('actions.load') }));
+  }
+
+  it('pages_tenancy::teams_under_org_lists_the_typed_organizations_teams_and_nothing_of_a_foreign_one', async () => {
+    const foreign = await foreignOrganization();
+    const { gateway } = await openAs('org_admin', 'organizations');
+    const section = await sectionOf('organizations', 'teams_under_org');
+    await loadFor(section, 'org_id', gateway.org_admin.org_id);
+    const table = await within(section).findByRole('table');
+    expect(within(table).getAllByText(gateway.org_admin.org_id).length).toBeGreaterThan(0);
+    expect(within(table).queryByText(foreign.org)).toBeNull();
+    cleanup();
+    await openAs('org_admin', 'organizations');
+    const again = await sectionOf('organizations', 'teams_under_org');
+    await loadFor(again, 'org_id', foreign.org);
+    await within(again).findByText(say('table.empty'));
+    expect(within(again).queryByText('foreign-team')).toBeNull();
+  });
+
+  it('pages_tenancy::team_keys_lists_the_typed_teams_keys_and_nothing_of_a_foreign_team', async () => {
+    const foreign = await foreignOrganization();
+    const { gateway } = await openAs('org_admin', 'teams');
+    await createKey(gateway.org_admin.team_id, 'console-team-key');
+    cleanup();
+    await openAs('org_admin', 'teams');
+    const section = await sectionOf('teams', 'team_keys');
+    await loadFor(section, 'team_id', gateway.org_admin.team_id);
+    await within(section).findByText('console-team-key');
+    cleanup();
+    await openAs('org_admin', 'teams');
+    const again = await sectionOf('teams', 'team_keys');
+    await loadFor(again, 'team_id', foreign.team);
+    await within(again).findByText(say('table.empty'));
+    expect(within(again).queryByText('console-team-key')).toBeNull();
+  });
+
   it('pages_tenancy::stale_version_conflict_prompts_reload_on_every_edit_form', async () => {
     // Every edit form of this batch: a write under If-Match (read from the resource's ETag or from
     // the version the reader saw in a list), whose server answer is 409.

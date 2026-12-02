@@ -356,7 +356,8 @@
         "/admin/v1/organizations/{id}/limit-policy",
         "/admin/v1/organizations/{org_id}/members",
         "/admin/v1/organizations/{org_id}/members/{id}",
-        "/admin/v1/organizations/{org_id}/members/{membership_id}"
+        "/admin/v1/organizations/{org_id}/members/{membership_id}",
+        "/admin/v1/teams"
       ],
       "depends": []
     },
@@ -436,6 +437,7 @@
         "/admin/v1/teams/{team_id}/member-permissions",
         "/admin/v1/teams/{team_id}/logging-policy",
         "/admin/v1/tenant-defaults/team",
+        "/admin/v1/keys",
         "/admin/v1/spend"
       ],
       "depends": []
