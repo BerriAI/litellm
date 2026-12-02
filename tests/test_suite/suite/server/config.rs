@@ -627,3 +627,50 @@ async fn claude_code_telemetry_cap_is_configurable_and_never_zero() {
         "{stderr}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn beta_headers_private_networks_are_empty_by_default_and_never_metadata_ranges() {
+    let fx = Fixture::new("server_beta_headers_cidrs");
+    let cidrs = |ranges: &[&str]| {
+        toml::Value::Array(
+            ranges
+                .iter()
+                .map(|range| toml::Value::String((*range).to_owned()))
+                .collect(),
+        )
+    };
+    let (code, stderr) = check_config(
+        "server_beta_headers_cidrs_default",
+        &with(
+            &fx,
+            "catalog.beta_headers.refresh_url",
+            toml::Value::String("https://example.com/beta.json".to_owned()),
+        ),
+    );
+    assert_eq!(code, Some(0), "an empty list is the default: {stderr}");
+    let (code, stderr) = check_config(
+        "server_beta_headers_cidrs_internal",
+        &with(
+            &fx,
+            "catalog.beta_headers.allow_private_cidrs",
+            cidrs(&["10.0.0.0/8"]),
+        ),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    for range in ["169.254.0.0/16", "100.100.100.200/32", "224.0.0.0/4"] {
+        let (code, stderr) = check_config(
+            "server_beta_headers_cidrs_forbidden",
+            &with(
+                &fx,
+                "catalog.beta_headers.allow_private_cidrs",
+                cidrs(&[range]),
+            ),
+        );
+        assert_eq!(code, Some(2), "{range}: {stderr}");
+        assert!(
+            stderr.contains("catalog.beta_headers.allow_private_cidrs"),
+            "{range}: {stderr}"
+        );
+    }
+}
