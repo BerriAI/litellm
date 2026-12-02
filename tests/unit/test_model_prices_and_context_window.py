@@ -44,6 +44,8 @@ def prices() -> dict:
         ("databricks/databricks-gemini-nano-banana-2-1", "databricks", "chat"),
         ("azure_ai/MAI-Image-2.7", "azure_ai", "image_generation"),
         ("azure_ai/MAI-Image-2.7-Flash", "azure_ai", "image_generation"),
+        ("mistral/zai-glm-5-4", "mistral", "chat"),
+        ("nebius/zai-org/GLM-5.4", "nebius", "chat"),
     ),
 )
 def test_provider_model_info_resolves_in_its_published_mode(
@@ -58,6 +60,8 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
+        ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
     ),
 )
 def test_registry_models_resolve_on_their_published_endpoints(

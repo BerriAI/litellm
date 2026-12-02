@@ -45622,6 +45622,22 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
+    "mistral/zai-glm-5-4": {
+        "cache_read_input_token_cost": 1.4e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://docs.mistral.ai/models/zai-glm-5-4",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
     "mistral/zai-glm-5-3": {
         "cache_read_input_token_cost": 1.4e-07,
         "input_cost_per_token": 1.4e-06,
@@ -47455,6 +47471,19 @@
         "supports_reasoning": true,
         "source": "https://tokenfactory.nebius.com/api/public/models_info",
         "cache_read_input_token_cost": 1.4e-07
+    },
+    "nebius/zai-org/GLM-5.4": {
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "nebius",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://tokenfactory.nebius.com/api/public/models_info",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true
     },
     "nebius/zai-org/GLM-5.3": {
         "input_cost_per_token": 1.4e-06,
@@ -69546,6 +69575,27 @@
             }
         ]
     },
+    "gemini/gemini-4-live-translate": {
+        "input_cost_per_audio_token": 3.5e-06,
+        "input_cost_per_token": 3.5e-06,
+        "litellm_provider": "gemini",
+        "max_input_tokens": 16384,
+        "max_output_tokens": 32768,
+        "mode": "realtime",
+        "output_cost_per_audio_token": 2.1e-05,
+        "output_cost_per_token": 2.1e-05,
+        "source": "https://aistudio.google.com/docs/models/gemini-4-live-translate",
+        "supported_endpoints": ["/v1/realtime"],
+        "supported_modalities": ["audio"],
+        "supported_output_modalities": ["audio", "text"],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": false,
+        "supports_prompt_caching": false,
+        "supports_reasoning": false,
+        "supports_response_schema": false,
+        "supports_web_search": false
+    },
     "gemini/gemini-3.5-live-translate-preview": {
         "input_cost_per_audio_token": 3.5e-06,
         "input_cost_per_token": 3.5e-06,
@@ -78348,6 +78398,42 @@
         "litellm_provider": "azure",
         "mode": "embedding",
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+    },
+    "gemini/gemini-4-live": {
+        "input_cost_per_audio_token": 3e-06,
+        "input_cost_per_image_token": 1e-06,
+        "input_cost_per_token": 7.5e-07,
+        "input_cost_per_video_token": 1e-06,
+        "litellm_provider": "gemini",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 65536,
+        "mode": "realtime",
+        "output_cost_per_audio_token": 1.2e-05,
+        "output_cost_per_token": 4.5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014,
+            "search_context_size_high": 0.014
+        },
+        "search_free_requests": {
+            "count": 5000,
+            "period": "month",
+            "shared_group": "gemini-3"
+        },
+        "source": "https://aistudio.google.com/docs/models/gemini-4-live",
+        "supported_endpoints": ["/v1/realtime"],
+        "supported_modalities": ["text", "image", "audio", "video"],
+        "supported_output_modalities": ["text", "audio"],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_reasoning": true,
+        "supports_response_schema": false,
+        "supports_video_input": true,
+        "supports_vision": true,
+        "supports_web_search": true,
+        "web_search_billing_unit": "per_query"
     },
     "gemini/gemini-3.8-live": {
         "input_cost_per_audio_token": 3e-06,
@@ -90767,19 +90853,19 @@
         "supports_vision": false
     },
     "fireworks_ai/accounts/fireworks/routers/kimi-k3-spot": {
-        "cache_read_input_token_cost": 2.1e-07,
-        "input_cost_per_token": 2.1e-06,
+        "cache_read_input_token_cost": 1.5e-07,
+        "input_cost_per_token": 1.5e-06,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 1.05e-05,
+        "output_cost_per_token": 7.5e-06,
         "reasoning_effort_levels": [
             "low",
             "high",
             "max"
         ],
-        "source": "https://api.fireworks.ai/v1/serverless/models",
+        "source": "https://docs.fireworks.ai/serverless/pricing",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
         "supports_prompt_caching": true,
@@ -95853,11 +95939,13 @@
         "max_output_tokens": 262144,
         "mode": "chat",
         "output_cost_per_token": 3e-06,
-        "source": "https://api.together.ai/v1/models",
+        "source": "https://www.together.ai/models/elorian-glimpse",
+        "supported_modalities": ["text", "image", "video"],
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
+        "supports_video_input": true,
         "supports_vision": true
     },
     "gemini/gemini-4-carbon": {
@@ -127397,13 +127485,13 @@
     },
     "together_ai/tencent/Hy4": {
         "cache_read_input_token_cost": 4.2e-08,
-        "input_cost_per_token": 8.34e-07,
+        "input_cost_per_token": 8.3e-07,
         "litellm_provider": "together_ai",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.501e-06,
-        "source": "https://api.together.ai/v1/models",
+        "output_cost_per_token": 2.5e-06,
+        "source": "https://www.together.ai/pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
