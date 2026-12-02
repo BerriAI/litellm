@@ -157,7 +157,7 @@ Rules for these cases:
 - Multi-instance session cases (`infra_mcp::sessions`, `http_mcp::sessions`) run several
   `GatewaySessionManager` instances in one process on separate loopback ports over the real Redis,
   each case under its own `lgwtest:<wstag>:...` key prefix. They cannot show process death or a
-  real SIGTERM; `fault_injection` cases (plan Task 42, on the unmerged branch `feature/mcp-interop-tests`, commit `22fde9a734`) start `litellm-server`
+  real SIGTERM; `fault_injection` cases (plan Task 42, in `tests/test_suite/suite/infra_mcp/fault_injection.rs`, merged in the tree at 989c3bd317, not yet run there) start `litellm-server`
   processes through `ServerProcess` and kill only processes the case started.
 - Redis Cluster cases (`infra_redis::mcp::cluster_*`, `infra_mcp::sessions::s1_to_s8_on_redis_cluster`)
   need `LITELLM_TEST_REDIS_CLUSTER_URLS`; without it they skip in `local` mode and fail in
