@@ -319,6 +319,56 @@ describe("GuardrailTestPanel", () => {
     expect(screen.getByRole("button", { name: /Test 2 guardrails/ })).toBeDisabled();
   });
 
+  it("should refuse a file that is not a PNG or JPEG", async () => {
+    const user = userEvent.setup({ applyAccept: false });
+
+    render(
+      <GuardrailTestPanel
+        guardrailNames={mockGuardrailNames}
+        onSubmit={mockOnSubmit}
+        isLoading={false}
+        results={null}
+        errors={null}
+        onClose={mockOnClose}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File(["GIF89a"], "dot.gif", { type: "image/gif" }),
+    );
+
+    expect(await screen.findByText("Image must be a PNG or JPEG")).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "dot.gif" })).not.toBeInTheDocument();
+    expect(convertImageToBase64).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /Test 2 guardrails/ })).toBeDisabled();
+  });
+
+  it("should show an error and attach nothing when the browser cannot read the image", async () => {
+    const user = userEvent.setup();
+    convertImageToBase64.mockRejectedValueOnce(new Error("read failed"));
+
+    render(
+      <GuardrailTestPanel
+        guardrailNames={mockGuardrailNames}
+        onSubmit={mockOnSubmit}
+        isLoading={false}
+        results={null}
+        errors={null}
+        onClose={mockOnClose}
+      />,
+    );
+
+    await user.upload(
+      screen.getByLabelText("Image (optional)"),
+      new File(["png-bytes"], "broken.png", { type: "image/png" }),
+    );
+
+    expect(await screen.findByText("Could not read the image")).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "broken.png" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Test 2 guardrails/ })).toBeDisabled();
+  });
+
   it("should drop the attached image when a refused file is picked in its place", async () => {
     const user = userEvent.setup();
 
