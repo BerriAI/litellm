@@ -440,7 +440,6 @@ async def _a2a_sse_event_source(
     body: Mapping[str, object],
     request_id: str | int | None = None,
     extra_headers: Mapping[str, str] | None = None,
-    served_version: A2AVersion = "0.3",
 ) -> AsyncGenerator[object, None]:
     """Stream an upstream A2A SSE response as parsed JSON-RPC event dicts.
 
@@ -492,7 +491,10 @@ async def _a2a_sse_event_source(
                 continue
             event_fields = as_str_mapping(event)
             if isinstance(event_fields, dict):
-                yield normalize_stream_event(event_fields, served_version, request_id=request_id)
+                # Keep streamed events in canonical 0.3 while proxy hooks and output
+                # guardrails inspect them; _wrap_jsonrpc_sse_stream converts to
+                # served_version when serializing each SSE frame.
+                yield normalize_stream_event(event_fields, "0.3", request_id=request_id)
             else:
                 yield event
     finally:
@@ -534,9 +536,17 @@ def _wrap_jsonrpc_sse_stream(
     proxy_logging_obj: ProxyLogging | None = None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
     request_data: dict[str, object] | None = None,  # mutable-ok: matches ProxyBaseLLMRequestProcessing hook contract
+    served_version: A2AVersion = "0.3",
 ) -> StreamingResponse:
     def _serialize_chunk(chunk: object) -> str:
-        return f"data: {json.dumps(chunk)}\n\n"
+        obj: Final = _to_jsonrpc_object(chunk)
+        obj_fields: Final = as_str_mapping(obj)
+        payload: object = (
+            normalize_stream_event(dict(obj_fields), served_version, request_id=request_id)
+            if obj_fields is not None
+            else obj
+        )
+        return _sse_event(payload)
 
     def _serialize_error(proxy_exc: object) -> str:
         return (
@@ -607,7 +617,6 @@ def _http_status_error_event(
 
 def _normalize_provider_stream_event(
     event: Mapping[str, object],
-    served_version: A2AVersion,
     request_id: str | int | None,
 ) -> Mapping[str, object]:
     from litellm.types.agents import normalize_a2a_jsonrpc_response
@@ -617,7 +626,10 @@ def _normalize_provider_stream_event(
         return event
     if "error" in event_fields:
         return normalize_a2a_jsonrpc_response(dict(event_fields), request_id=request_id)
-    return normalize_stream_event(dict(event_fields), served_version, request_id=request_id)
+    # Keep streamed events in canonical 0.3 while proxy hooks and output
+    # guardrails inspect them; _wrap_jsonrpc_sse_stream converts to
+    # served_version when serializing each SSE frame.
+    return normalize_stream_event(dict(event_fields), "0.3", request_id=request_id)
 
 
 async def _provider_a2a_sse_event_source(
@@ -627,7 +639,6 @@ async def _provider_a2a_sse_event_source(
     params: Mapping[str, object],
     litellm_params: Mapping[str, object],
     agent_extra_headers: Mapping[str, str] | None = None,
-    served_version: A2AVersion = "0.3",
 ) -> AsyncGenerator[object, None]:
     """Stream an upstream A2A SSE response from a native JSON-RPC provider."""
     try:
@@ -638,7 +649,7 @@ async def _provider_a2a_sse_event_source(
             litellm_params=litellm_params,
             agent_extra_headers=agent_extra_headers,
         ):
-            yield _normalize_provider_stream_event(event, served_version, request_id)
+            yield _normalize_provider_stream_event(event, request_id)
     except litellm.BadRequestError as e:
         yield {
             "jsonrpc": "2.0",
@@ -664,7 +675,6 @@ async def _forward_jsonrpc_sse(
         body,
         request_id=request_id,
         extra_headers=extra_headers,
-        served_version=served_version,
     )
     return _wrap_jsonrpc_sse_stream(
         event_source,
@@ -672,6 +682,7 @@ async def _forward_jsonrpc_sse(
         proxy_logging_obj=proxy_logging_obj,
         user_api_key_dict=user_api_key_dict,
         request_data=request_data,
+        served_version=served_version,
     )
 
 
@@ -1164,7 +1175,6 @@ async def _handle_resubscribe_method(
             params=provider_params,
             litellm_params=provider_litellm_params,
             agent_extra_headers=agent_extra_headers,
-            served_version=served_version,
         )
         return _wrap_jsonrpc_sse_stream(
             event_source,
@@ -1172,6 +1182,7 @@ async def _handle_resubscribe_method(
             proxy_logging_obj=proxy_logging_obj,
             user_api_key_dict=user_api_key_auth_for_call,
             request_data=data,
+            served_version=served_version,
         )
 
     forward_body: Final[Mapping[str, object]] = {
@@ -1505,7 +1516,7 @@ async def invoke_agent_a2a(
                 model=f"a2a_agent/{agent_name}",
                 request=a2a_request,
                 api_base=agent_url,
-                litellm_params=provider_litellm_params,
+                litellm_params=dict(provider_litellm_params),
                 agent_id=agent.agent_id,
                 metadata=data.get("metadata", {}),
                 proxy_server_request=data.get("proxy_server_request"),

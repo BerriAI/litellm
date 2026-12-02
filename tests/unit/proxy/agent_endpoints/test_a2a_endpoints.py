@@ -3938,6 +3938,134 @@ async def test_agentcore_tasks_list_applies_unified_output_guardrail(
 
 
 @pytest.mark.asyncio
+async def test_agentcore_tasks_resubscribe_v1_applies_unified_output_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.utils import GenericGuardrailAPIInputs
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    guardrail_calls: list[list[str]] = []
+
+    class _BlockingGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict,
+            input_type: Literal["request", "response"],
+            logging_obj=None,
+        ) -> GenericGuardrailAPIInputs:
+            texts: Final = list(inputs.get("texts", []))
+            guardrail_calls.append(texts)
+            if any("123-45-6789" in text for text in texts):
+                raise HTTPException(status_code=400, detail="blocked SSN")
+            return {"texts": texts}
+
+    # A2A 1.0 wire stream (artifactUpdate + statusUpdate without `kind` on parts)
+    def _v1_stream(artifact_text: str) -> str:
+        return (
+            "data: "
+            + json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "req-1",
+                    "result": {
+                        "artifactUpdate": {
+                            "taskId": "task-1",
+                            "contextId": "ctx-1",
+                            "artifact": {
+                                "artifactId": "art-1",
+                                "parts": [{"text": artifact_text}],
+                            },
+                        }
+                    },
+                }
+            )
+            + "\n\n"
+            + "data: "
+            + json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "req-1",
+                    "result": {
+                        "statusUpdate": {
+                            "taskId": "task-1",
+                            "contextId": "ctx-1",
+                            "status": {"state": "TASK_STATE_COMPLETED"},
+                        }
+                    },
+                }
+            )
+            + "\n\n"
+        )
+
+    guardrail: Final = _BlockingGuardrail(
+        guardrail_name="block-a2a-resubscribe-v1",
+        default_on=True,
+        event_hook="post_call",
+    )
+    guardrail.streaming_buffer_until_moderated = True
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=MagicMock())
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    agent: Final = _make_agentcore_agent(card_url=None, protocol_version="1.0")
+    user_auth: Final = UserAPIKeyAuth(
+        api_key="sk-agentcore-1",
+        user_id="u1",
+        team_id="t1",
+        request_route="/a2a/agentcore-demo",
+    )
+
+    with ExitStack() as stack:
+        for base_patch in _base_patches(agent):
+            stack.enter_context(base_patch)
+        stack.enter_context(patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging))
+        router = stack.enter_context(respx.mock(assert_all_called=True))
+        route = router.post(url__regex=r"https://bedrock-agentcore\.us-west-2\.amazonaws\.com/.*/invocations").mock(
+            side_effect=[
+                httpx.Response(200, headers={"content-type": "text/event-stream"}, text=_v1_stream("leak SSN 123-45-6789")),
+                httpx.Response(200, headers={"content-type": "text/event-stream"}, text=_v1_stream("safe report")),
+            ]
+        )
+
+        blocked_response: Final = await invoke_agent_a2a(
+            agent_id="agentcore-demo",
+            request=_make_request_mock("tasks/resubscribe", {"name": "tasks/task-1"}),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=user_auth,
+        )
+        blocked_chunks: Final = [chunk async for chunk in blocked_response.body_iterator]
+
+        allowed_response: Final = await invoke_agent_a2a(
+            agent_id="agentcore-demo",
+            request=_make_request_mock("tasks/resubscribe", {"name": "tasks/task-1"}),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=user_auth,
+        )
+        allowed_chunks: Final = [chunk async for chunk in allowed_response.body_iterator]
+
+    assert route.call_count == 2
+    assert guardrail_calls == [["leak SSN 123-45-6789"], ["safe report"]]
+
+    blocked_full: Final = "".join(blocked_chunks)
+    assert "123-45-6789" not in blocked_full
+    assert "blocked SSN" in blocked_full
+
+    allowed_events: Final = [
+        json.loads(frame.removeprefix("data: ").strip())
+        for frame in "".join(allowed_chunks).split("\n\n")
+        if frame.strip().startswith("data:")
+    ]
+    assert len(allowed_events) == 2
+    assert allowed_events[0]["result"]["artifactUpdate"]["artifact"]["parts"][0]["text"] == "safe report"
+    assert "statusUpdate" in allowed_events[1]["result"]
+
+
+@pytest.mark.asyncio
 async def test_agentcore_jwt_callers_scope_session_ids_distinctly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
