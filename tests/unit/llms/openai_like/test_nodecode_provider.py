@@ -5,11 +5,14 @@ from typing import Final
 
 import pytest
 import respx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm._internal_context import pinned_billing_time
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.proxy.public_endpoints import router as public_router
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 
 _DEFAULT_API_BASE: Final = "https://api.nodecode.ai/v1"
@@ -41,16 +44,24 @@ _WEEKEND_MOMENTS: Final = {
 }
 
 
-def _cost_of_one_million_in_and_out_with_400k_cache_hits(model: str, moment: datetime) -> float:
+# Nodecode bills cached input at four times the cached price on a request with more than 262,144 input tokens.
+# Read on 2026-12-02 from https://nodecode.ai/docs/pricing
+_LONG_PROMPT_FLOOR: Final = 262_144
+_SHORT_PROMPT: Final = 200_000
+_CACHED: Final = 80_000
+_COMPLETION: Final = 100_000
+
+
+def _cost(model: str, moment: datetime, prompt_tokens: int) -> float:
     with pinned_billing_time(moment):
         return litellm.completion_cost(
             completion_response=ModelResponse(
                 model=model,
                 usage=Usage(
-                    prompt_tokens=1_000_000,
-                    completion_tokens=1_000_000,
-                    total_tokens=2_000_000,
-                    prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400_000),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=_COMPLETION,
+                    total_tokens=prompt_tokens + _COMPLETION,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=_CACHED),
                 ),
             ),
             model=model,
@@ -58,19 +69,27 @@ def _cost_of_one_million_in_and_out_with_400k_cache_hits(model: str, moment: dat
         )
 
 
-def _expected_cost(rates: dict[str, float]) -> float:
+def _expected_cost(
+    rates: dict[str, float], prompt_tokens: int, cache_read_key: str = "cache_read_input_token_cost"
+) -> float:
     return (
-        600_000 * rates["input_cost_per_token"]
-        + 400_000 * rates["cache_read_input_token_cost"]
-        + 1_000_000 * rates["output_cost_per_token"]
+        (prompt_tokens - _CACHED) * rates["input_cost_per_token"]
+        + _CACHED * rates[cache_read_key]
+        + _COMPLETION * rates["output_cost_per_token"]
     )
 
 
-def test_nodecode_is_a_registered_provider():
-    assert litellm.LlmProviders.NODECODE.value == "nodecode"
-    assert "nodecode" in litellm.provider_list
-    assert "nodecode" in litellm.constants.openai_compatible_providers
-    assert _DEFAULT_API_BASE in litellm.constants.openai_compatible_endpoints
+def _public_client() -> TestClient:
+    app: Final = FastAPI()
+    app.include_router(public_router)
+    return TestClient(app)
+
+
+def test_nodecode_is_listed_as_a_supported_provider():
+    response: Final = _public_client().get("/public/providers")
+
+    assert response.status_code == 200
+    assert "nodecode" in response.json()
 
 
 def test_nodecode_provider_resolution(monkeypatch: pytest.MonkeyPatch):
@@ -162,10 +181,19 @@ def test_nodecode_model_capabilities(model: str):
 
 
 @pytest.mark.parametrize("model", NODECODE_MODELS)
+def test_nodecode_model_info_keeps_cost_map_flags_when_provider_is_passed_separately(model: str):
+    entry: Final = litellm.model_cost[model]
+    model_info: Final = litellm.get_model_info(model=model.removeprefix("nodecode/"), custom_llm_provider="nodecode")
+
+    assert model_info["supports_function_calling"] is entry["supports_function_calling"]
+    assert model_info["supports_reasoning"] is entry["supports_reasoning"]
+
+
+@pytest.mark.parametrize("model", NODECODE_MODELS)
 @pytest.mark.parametrize("moment", _WEEKDAY_MOMENTS.values(), ids=_WEEKDAY_MOMENTS.keys())
 def test_nodecode_bills_the_listed_rate_on_weekdays(model: str, moment: datetime):
-    assert _cost_of_one_million_in_and_out_with_400k_cache_hits(model, moment) == pytest.approx(
-        _expected_cost(litellm.model_cost[model])
+    assert _cost(model, moment, _SHORT_PROMPT) == pytest.approx(
+        _expected_cost(litellm.model_cost[model], _SHORT_PROMPT)
     )
 
 
@@ -174,10 +202,26 @@ def test_nodecode_bills_the_listed_rate_on_weekdays(model: str, moment: datetime
 def test_nodecode_bills_the_off_peak_rate_on_amsterdam_weekends(model: str, moment: datetime):
     off_peak: Final = litellm.model_cost[model]["off_peak_pricing"]
 
-    assert _expected_cost(off_peak) < _expected_cost(litellm.model_cost[model])
-    assert _cost_of_one_million_in_and_out_with_400k_cache_hits(model, moment) == pytest.approx(
-        _expected_cost(off_peak)
-    )
+    assert _expected_cost(off_peak, _SHORT_PROMPT) < _expected_cost(litellm.model_cost[model], _SHORT_PROMPT)
+    assert _cost(model, moment, _SHORT_PROMPT) == pytest.approx(_expected_cost(off_peak, _SHORT_PROMPT))
+
+
+@pytest.mark.parametrize("moment", _WEEKDAY_MOMENTS.values(), ids=_WEEKDAY_MOMENTS.keys())
+@pytest.mark.parametrize(
+    ("prompt_tokens", "cache_read_key"),
+    (
+        (_LONG_PROMPT_FLOOR, "cache_read_input_token_cost"),
+        (_LONG_PROMPT_FLOOR + 1, f"cache_read_input_token_cost_above_{_LONG_PROMPT_FLOOR}_tokens"),
+    ),
+    ids=("at the floor", "over the floor"),
+)
+def test_nodecode_cyber_bills_cached_input_over_262144_prompt_tokens_at_the_long_prompt_rate(
+    moment: datetime, prompt_tokens: int, cache_read_key: str
+):
+    row: Final = litellm.model_cost[_MODEL]
+
+    assert row[f"cache_read_input_token_cost_above_{_LONG_PROMPT_FLOOR}_tokens"] > row["cache_read_input_token_cost"]
+    assert _cost(_MODEL, moment, prompt_tokens) == pytest.approx(_expected_cost(row, prompt_tokens, cache_read_key))
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -206,9 +250,8 @@ def test_nodecode_backup_registry_mirrors_cost_map():
 
 
 def test_nodecode_is_available_in_add_model_form():
-    fields_path: Final = Path(litellm.__file__).parent / "proxy" / "public_endpoints" / "provider_create_fields.json"
-    providers: Final = json.loads(fields_path.read_text())
-    nodecode: Final = next(provider for provider in providers if provider["litellm_provider"] == "nodecode")
+    response: Final = _public_client().get("/public/providers/fields")
+    nodecode: Final = next(provider for provider in response.json() if provider["litellm_provider"] == "nodecode")
 
     assert nodecode["provider"] == "NODECODE"
     assert nodecode["provider_display_name"] == "Nodecode"
@@ -222,12 +265,17 @@ def test_nodecode_is_available_in_add_model_form():
 def test_nodecode_supported_endpoints():
     backup_path: Final = Path(litellm.__file__).parent / "provider_endpoints_support_backup.json"
     root_path: Final = Path(litellm.__file__).parent.parent / "provider_endpoints_support.json"
-
     backup: Final = json.loads(backup_path.read_text())["providers"]["nodecode"]["endpoints"]
     root: Final = json.loads(root_path.read_text())["providers"]["nodecode"]["endpoints"]
 
+    response: Final = _public_client().get("/public/endpoints")
+    served: Final = {
+        endpoint["key"]: any(provider["slug"] == "nodecode" for provider in endpoint["providers"])
+        for endpoint in response.json()["endpoints"]
+    }
+
     assert backup == root
-    assert {endpoint: root[endpoint] for endpoint in _EXPECTED_ENDPOINTS} == _EXPECTED_ENDPOINTS
+    assert {endpoint: served.get(endpoint, False) for endpoint in _EXPECTED_ENDPOINTS} == _EXPECTED_ENDPOINTS
 
 
 @pytest.mark.parametrize("reasoning_effort", ["none", "max"])
@@ -275,7 +323,7 @@ def test_nodecode_chat_completion_request(reasoning_effort: str):
     assert response.choices[0].message.reasoning_content == "Say hi"
 
 
-def test_nodecode_responses_request_goes_to_native_responses():
+def test_nodecode_responses_request_goes_to_native_responses_without_storing():
     with respx.mock() as upstream:
         route: Final = upstream.post(f"{_DEFAULT_API_BASE}/responses").respond(
             200,
@@ -300,6 +348,7 @@ def test_nodecode_responses_request_goes_to_native_responses():
         response: Final = litellm.responses(
             model=_MODEL,
             input="Say hello",
+            store=True,
             api_key="sk-nc-test-key",
         )
 
@@ -310,7 +359,20 @@ def test_nodecode_responses_request_goes_to_native_responses():
     assert request.headers["authorization"] == "Bearer sk-nc-test-key"
     assert body["model"] == "nodecode-cyber-v1"
     assert body["input"] == "Say hello"
+    assert body["store"] is False
     assert response.output[0].content[0].text == "Hello from Nodecode"
+
+
+_MESSAGES_REPLY: Final = {
+    "id": "msg_nodecode",
+    "type": "message",
+    "role": "assistant",
+    "model": "nodecode-cyber-v1",
+    "content": [{"type": "text", "text": "Hello from Nodecode"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 4, "output_tokens": 3},
+}
 
 
 @pytest.mark.asyncio
@@ -318,19 +380,7 @@ async def test_nodecode_anthropic_messages_request_goes_to_native_messages(monke
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
     with respx.mock() as upstream:
-        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/messages").respond(
-            200,
-            json={
-                "id": "msg_nodecode",
-                "type": "message",
-                "role": "assistant",
-                "model": "nodecode-cyber-v1",
-                "content": [{"type": "text", "text": "Hello from Nodecode"}],
-                "stop_reason": "end_turn",
-                "stop_sequence": None,
-                "usage": {"input_tokens": 4, "output_tokens": 3},
-            },
-        )
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/messages").respond(200, json=_MESSAGES_REPLY)
         response: Final = await litellm.anthropic.messages.acreate(
             model=_MODEL,
             messages=[{"role": "user", "content": "Say hello"}],
@@ -347,3 +397,24 @@ async def test_nodecode_anthropic_messages_request_goes_to_native_messages(monke
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_tokens"] == 32
     assert response["content"][0]["text"] == "Hello from Nodecode"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", ("low", "xhigh", "max"))
+async def test_nodecode_cyber_messages_keep_adaptive_thinking_and_effort(monkeypatch: pytest.MonkeyPatch, effort: str):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/messages").respond(200, json=_MESSAGES_REPLY)
+        await litellm.anthropic.messages.acreate(
+            model=_MODEL,
+            messages=[{"role": "user", "content": "Say hello"}],
+            max_tokens=32,
+            thinking={"type": "adaptive"},
+            output_config={"effort": effort},
+            api_key="sk-nc-test-key",
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["output_config"] == {"effort": effort}
