@@ -17,7 +17,9 @@ use litellm_domain::alerting::outbox_dedup_window;
 use litellm_domain::ids::{ApiKeyId, EventId, IntegrationId, OrgId, TeamId};
 use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent, IntegrationScope};
 use litellm_ports::clock::Clock;
-use litellm_ports::event_payloads::{PayloadRef, PayloadRepo, PayloadRepoError, StoredPayload};
+use litellm_ports::event_payloads::{
+    PayloadRef, PayloadRefs, PayloadRepo, PayloadRepoError, StoredPayload,
+};
 use litellm_ports::integration::{
     DEFAULT_EVENT_LOG_RETENTION, EVENT_NOTIFY_CHANNEL, EventLogError, EventLogRepo,
     EventLogRetentionRepo, RangeQuery, RetentionOutcome, SequenceOutcome, StalledDestination,
@@ -784,6 +786,28 @@ impl PayloadRepo for PgEventPayloads {
                 })
             })
             .transpose()
+        })
+    }
+}
+
+impl PayloadRefs for PgEventPayloads {
+    fn payload_ref<'a>(
+        &'a self,
+        seq: u64,
+    ) -> Boxed<'a, Result<Option<PayloadRef>, PayloadRepoError>> {
+        Box::pin(async move {
+            let seq = i64::try_from(seq).map_err(|_| PayloadRepoError("seq"))?;
+            let row = sqlx::query_scalar!(
+                "SELECT payload_ref FROM event_log WHERE seq = $1 AND payload_ref IS NOT NULL",
+                seq
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                tracing::error!(event = "event_payload_ref_read_failed", error = %e);
+                PayloadRepoError("read_ref")
+            })?;
+            Ok(row.flatten().map(|id| PayloadRef::new(from_uuid(id))))
         })
     }
 }

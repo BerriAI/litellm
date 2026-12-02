@@ -61,7 +61,8 @@ async fn instances_land_in_their_owners_scope_with_every_column_decoded() {
         sqlx::query!(
             "UPDATE guardrail_configs SET params = $2, stream_policy = 'holdback', \
              on_unreachable = 'fail_open', on_error = 'fail_closed', timeout_ms = 250, \
-             num_retries = 3, run_in_parallel = true, scan_raw_request = true, version = 7 \
+             num_retries = 3, run_in_parallel = true, scan_raw_request = true, in_spend = true, \
+             logging_only = true, version = 7 \
              WHERE id = $1",
             to_uuid(wide.ulid()),
             json!({"languages": ["sh"]})
@@ -94,6 +95,8 @@ async fn instances_land_in_their_owners_scope_with_every_column_decoded() {
                 on_error: Some(OnFail::Closed),
                 timeout_ms: Some(250),
                 num_retries: Some(3),
+                in_spend: Some(true),
+                logging_only: true,
                 owner_org: None,
                 status: InstanceStatus::Active,
                 version: 7,

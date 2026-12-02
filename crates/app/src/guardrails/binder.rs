@@ -653,7 +653,9 @@ impl SnapshotGuardrailBinder {
             .get(&id)
             .ok_or(GuardrailBindError::InvalidInstance { guardrail: id })?;
         let modes: BTreeSet<Mode> = row.modes.iter().copied().collect();
-        if !REQUEST_PATH_MODES.iter().any(|mode| modes.contains(mode)) {
+        if row.logging_only
+            || !REQUEST_PATH_MODES.iter().any(|mode| modes.contains(mode))
+        {
             return Ok(None);
         }
         let member = resolved
@@ -665,7 +667,9 @@ impl SnapshotGuardrailBinder {
             .ok_or(GuardrailBindError::InvalidInstance { guardrail: id })?;
         let params = params_of(row, resolved.overrides.get(&id));
         let sticky = sticky_of(&params);
-        let in_spend = params.get("in_spend").and_then(Value::as_bool);
+        let in_spend = row
+            .in_spend
+            .or_else(|| params.get("in_spend").and_then(Value::as_bool));
         let open = resolved.disclosure.get(&id).copied().unwrap_or_default();
         let facts = facts_of(ctx.principal, (ctx.caller, &ctx.controls.tags), open);
         let instance = instance_of(

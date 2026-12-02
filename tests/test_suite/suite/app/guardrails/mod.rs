@@ -2,6 +2,7 @@ pub(in crate::app) mod plugin;
 mod apply;
 mod billing;
 mod binder;
+mod logging_only;
 mod mcp_hooks;
 mod model_caller;
 mod resolver;
