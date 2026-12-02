@@ -66,6 +66,15 @@ impl AgentIdentityRepo for Arc<Repo> {
         Ok(Some(row))
     }
 
+    async fn agent_of_application(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<AgentId>, AgentIdentityError> {
+        Ok(self.reads.lock().unwrap().first().map(|row| row.id))
+    }
+
     async fn verified_subject(
         &self,
         _: &str,

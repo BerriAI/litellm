@@ -31,6 +31,15 @@ pub trait AgentIdentityRepo: Send + Sync {
         id: AgentId,
     ) -> impl Future<Output = Result<Option<ManagedAgentRow>, AgentIdentityError>> + Send;
 
+    /// The agent whose binding names the application `(issuer, tenant_id, client_id)`: the one a
+    /// token of that application can act as. Only a candidate: the token is verified afterwards.
+    fn agent_of_application(
+        &self,
+        issuer: &str,
+        tenant_id: &str,
+        client_id: &str,
+    ) -> impl Future<Output = Result<Option<AgentId>, AgentIdentityError>> + Send;
+
     /// Whether a person is a verified subject of (issuer, tenant): registered at an interactive
     /// login of that identity provider.
     fn verified_subject(
