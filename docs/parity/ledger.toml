@@ -1,5 +1,5 @@
 # docs/parity/ledger.toml: the evidence map of the parity gate (xtask parity). The status of a row lives only in the design appendix A; this file binds rows to tests.
-# Rows are listed one by one for appendix A.1 and A.2 (a selector is refused there at cutover). A test that exists only on an unmerged lane branch is named in the entry's note and resolves after that branch merges.
+# Rows are listed one by one for appendix A.1 and A.2 (a selector is refused there at cutover). A test that exists only on a lane branch not yet merged is named in the entry's note and resolves after that branch merges (2026-12-02: the lane branches are merged into the tree, so such notes are stale and are removed as the entries are re-checked).
 # Evidence rule of the backfill: an A.2 row is bound to a test only when the test requests the row's route (the legacy path, the new path of the design cell or the path of the parity fixture) with the row's method; smoke, assembly, documentation and throttle tests are not bound.
 
 [meta]
