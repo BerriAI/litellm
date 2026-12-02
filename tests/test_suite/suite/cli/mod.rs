@@ -1,5 +1,6 @@
 mod agents;
 mod autoroute;
+mod chat;
 mod configure;
 mod credentials;
 mod debug;

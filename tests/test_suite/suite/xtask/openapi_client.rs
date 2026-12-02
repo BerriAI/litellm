@@ -87,3 +87,48 @@ fn every_operation_id_has_a_client_operation() {
         .collect();
     assert_eq!(in_client, in_document);
 }
+
+fn schema_spec() -> serde_json::Value {
+    json!({
+        "openapi": "3.1.0",
+        "paths": {},
+        "components": {"schemas": {
+            "Thing": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "string", "format": "uuid", "pattern": "^[a-z]+$"},
+                    "when": {"type": ["string", "null"], "format": "date-time"},
+                    "count": {"type": "integer", "format": "int64"},
+                    "child": {"$ref": "#/components/schemas/Child"}
+                }
+            },
+            "Child": {"type": "object", "properties": {"name": {"type": "string"}}}
+        }}
+    })
+}
+
+// Typify is told to drop what a client must not enforce, so the generated code needs no crate
+// beyond serde and serde_json, and a field the gateway adds later does not fail a decode.
+#[test]
+fn generated_types_need_only_serde_and_ignore_unknown_fields() {
+    let text = ::xtask::openapi_client::render_types(&schema_spec()).unwrap();
+    assert!(text.contains("pub struct Thing") && text.contains("pub struct Child"), "{text}");
+    for forbidden in ["regress", "chrono", "uuid::", "deny_unknown_fields"] {
+        assert!(!text.contains(forbidden), "generated types mention `{forbidden}`");
+    }
+    assert_eq!(text, ::xtask::openapi_client::render_types(&schema_spec()).unwrap());
+}
+
+#[test]
+fn check_covers_the_types_file_too() {
+    let root = scratch_root("openapi_client_types_check", &schema_spec());
+    run(&root, None, false).unwrap();
+    run(&root, None, true).unwrap();
+    let types = root.join(::xtask::openapi_client::TYPES_FILE);
+    std::fs::write(&types, "// edited by hand\n").unwrap();
+    let error = run(&root, None, true).unwrap_err().to_string();
+    assert!(error.contains(::xtask::openapi_client::TYPES_FILE), "{error}");
+    assert!(!error.contains(OPS_FILE), "{error}");
+}

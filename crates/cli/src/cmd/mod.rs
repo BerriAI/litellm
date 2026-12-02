@@ -4,6 +4,8 @@ pub mod admin;
 pub mod agents;
 pub mod auth;
 pub mod autoroute;
+pub mod chat;
+pub mod completion;
 pub mod config;
 pub mod configure;
 pub mod debug;
@@ -91,6 +93,8 @@ pub enum Command {
     Credentials(tenancy::CredentialsCommand),
     /// Call a management API path with the current login.
     Http(http::HttpArgs),
+    /// Chat with a model through the gateway.
+    Chat(chat::ChatArgs),
     /// Start Claude Code through the gateway.
     Claude(agents::AgentArgs),
     /// Start Codex through the gateway.
@@ -113,6 +117,8 @@ pub enum Command {
     /// Administration of the gateway itself.
     #[command(subcommand)]
     Admin(admin::AdminCommand),
+    /// Print a shell completion script to standard output.
+    Completion(completion::CompletionArgs),
     /// Router profile helpers. `start` and `stop` do not exist: the gateway runs the router.
     #[command(subcommand)]
     Autoroute(autoroute::AutorouteCommand),
@@ -121,7 +127,7 @@ pub enum Command {
 /// What a command knows about the run: where config lives, which profile, which gateway.
 pub struct Ctx {
     pub config: ConfigStore,
-    pub store: FileStore,
+    pub store: Box<dyn CredentialStore>,
     pub profile_name: String,
     pub profile: Profile,
     pub base_url: Option<Url>,
@@ -152,7 +158,7 @@ impl Ctx {
             None
         };
         Ok(Ctx {
-            store: FileStore::new(&dir),
+            store: open_store(&dir),
             base_url: cli.base_url.clone().or_else(|| profile.base_url.clone()),
             ca_bundle: cli.ca_bundle.clone().or_else(|| profile.ca_bundle.clone()),
             format: OutputFormat::for_stdout(cli.output),
@@ -214,7 +220,7 @@ impl Ctx {
                 &anonymous,
                 base,
                 &discovery,
-                &self.store,
+                self.store.as_ref(),
                 &self.profile_name,
                 &creds,
             )
@@ -265,6 +271,10 @@ pub fn write_opts_with_key() -> WriteOptions {
 
 /// Runs the parsed command.
 pub async fn run(cli: Cli, env: Box<dyn EnvSource>) -> Result<(), CliError> {
+    if let Command::Completion(args) = &cli.command {
+        completion::write(args.shell, &mut std::io::stdout().lock());
+        return Ok(());
+    }
     let ctx = Ctx::new(&cli, env)?;
     match cli.command {
         Command::Login(args) => auth::login(&ctx, &args).await,
@@ -291,5 +301,7 @@ pub async fn run(cli: Cli, env: Box<dyn EnvSource>) -> Result<(), CliError> {
         Command::Debug(command) => debug::run(&ctx, command).await,
         Command::Admin(command) => admin::run(&ctx, command).await,
         Command::Autoroute(command) => autoroute::run(&ctx, command).await,
+        Command::Completion(_) => Ok(()),
+        Command::Chat(args) => chat::run(&ctx, args).await,
     }
 }

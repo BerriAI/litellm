@@ -1,3 +1,4 @@
+pub mod generated;
 pub mod ops;
 
 use futures_util::Stream;

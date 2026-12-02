@@ -101,6 +101,7 @@ jiff.workspace = true
 sha2.workspace = true
 flate2.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 rand.workspace = true
 litellm-util.workspace = true
 litellm-protocol.workspace = true

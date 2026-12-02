@@ -18,17 +18,10 @@ pub enum AuthCommand {
     PrintToken,
 }
 
-/// Opens `url` with the platform's opener. A failure only means the user has to open the URL
-/// printed on standard error themselves.
+/// Opens `url` in the default browser. A failure only means the user has to open the URL printed
+/// on standard error themselves.
 fn open_browser(url: &str) -> bool {
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    std::process::Command::new(opener)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    webbrowser::open(url).is_ok()
 }
 
 fn show_authorize_url(url: &str) {

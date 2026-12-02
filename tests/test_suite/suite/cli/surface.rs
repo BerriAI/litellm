@@ -66,7 +66,7 @@ const DESIGN_COMMANDS: [&str; 27] = [
     "configure", "reconfigure", "unconfigure", "up", "down", "statusline", "debug", "admin",
     "autoroute",
 ];
-const NOT_YET: [&str; 4] = ["chat", "opencode", "pi", "completion"];
+const NOT_YET: [&str; 2] = ["opencode", "pi"];
 
 #[test]
 fn command_tree_matches_design_8_27_1() {
@@ -98,4 +98,17 @@ fn cli_dependency_graph_has_no_aws_lc() {
         "litellm-cli pulls in aws-lc-sys:\n{}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+#[test]
+fn scripts_are_generated_for_every_supported_shell_and_contain_registered_commands() {
+    use clap_complete::Shell;
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell, Shell::Elvish] {
+        let mut out = Vec::new();
+        litellm_cli::cmd::completion::write(shell, &mut out);
+        let script = String::from_utf8(out).unwrap();
+        for command in ["login", "keys", "model-groups", "statusline", "autoroute", "completion", "chat"] {
+            assert!(script.contains(command), "{shell} script lacks `{command}`");
+        }
+    }
 }

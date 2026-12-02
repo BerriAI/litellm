@@ -14,6 +14,7 @@ mod request;
 mod write;
 
 pub use admin::AdminClient;
+pub use litellm_protocol as protocol;
 pub use auth::Auth;
 pub use builder::{Client, ClientBuilder, check_base_url, is_loopback};
 pub use error::{ApiError, ClientError};
