@@ -187,6 +187,9 @@ pub struct AuthorizeRequest {
     pub scope: Option<String>,
     pub resource: Option<String>,
     pub route: RouteScope,
+    /// The team a bridged authorization is made for (the bridge flow has no connect page to pick
+    /// one on); ignored by the aggregate flow, which picks the team when it completes.
+    pub team: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -712,6 +715,30 @@ where
             servers,
             teams,
         })
+    }
+
+    /// The team a bridged authorization is made for: the one the request named, which has to be
+    /// one of the user's teams, or none when it named none (the envelope then serves the user's
+    /// only team, as an identity without a team claim does).
+    pub async fn named_team(
+        &self,
+        user: UserId,
+        named: Option<&str>,
+    ) -> Result<Option<TeamId>, OAuthError> {
+        let Some(named) = named else {
+            return Ok(None);
+        };
+        let team: TeamId = named
+            .parse()
+            .map_err(|_| OAuthError::invalid_request("`team` is not a team id"))?;
+        let teams = self.teams.teams(user).await?;
+        if teams.iter().any(|choice| choice.id == team) {
+            Ok(Some(team))
+        } else {
+            Err(OAuthError::access_denied(
+                "the team is not one of the user's",
+            ))
+        }
     }
 
     /// Starts the upstream authorization of one server of the flow. Only a server the user needs

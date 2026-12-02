@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use litellm_domain::ids::McpServerId;
+use litellm_domain::ids::{McpServerId, TeamId};
 use litellm_ports::clock::Clock;
 use litellm_ports::oauth::EnvelopeJws;
 use litellm_ports::secrets::SubkeyPurpose;
@@ -70,6 +70,9 @@ pub struct UpstreamTokens<'a> {
     /// The gateway principal the authorization was made for: the user id, or the key id of a
     /// key holder.
     pub subject: &'a str,
+    /// The team the authorization was made for, when the user named one. The envelope binds it,
+    /// and admission serves that team only while the user is still a member.
+    pub team: Option<TeamId>,
     pub access: &'a SecretValue,
     pub refresh: Option<&'a SecretValue>,
     pub expires_in: Duration,
@@ -79,6 +82,7 @@ pub struct UpstreamTokens<'a> {
 pub struct Opened {
     pub server: McpServerId,
     pub subject: String,
+    pub team: Option<TeamId>,
     pub token: SecretValue,
 }
 
@@ -87,6 +91,7 @@ impl std::fmt::Debug for Opened {
         f.debug_struct("Opened")
             .field("server", &self.server)
             .field("subject", &self.subject)
+            .field("team", &self.team)
             .finish_non_exhaustive()
     }
 }
@@ -103,8 +108,13 @@ pub struct BridgeEnvelopes {
     cfg: Arc<OAuthConfig>,
 }
 
-fn aad(kind: EnvelopeKind, server: &str, subject: &str, exp: i64) -> Vec<u8> {
-    format!("lgw-bridge-v1|{}|{server}|{subject}|{exp}", kind.name()).into_bytes()
+fn aad(kind: EnvelopeKind, server: &str, subject: &str, team: Option<&str>, exp: i64) -> Vec<u8> {
+    format!(
+        "lgw-bridge-v1|{}|{server}|{subject}|{}|{exp}",
+        kind.name(),
+        team.unwrap_or_default()
+    )
+    .into_bytes()
 }
 
 impl BridgeEnvelopes {
@@ -131,6 +141,7 @@ impl BridgeEnvelopes {
         kind: EnvelopeKind,
         server: McpServerId,
         subject: &str,
+        team: Option<TeamId>,
         token: &SecretValue,
         lifetime: Duration,
     ) -> Result<SecretValue, OAuthError> {
@@ -143,14 +154,24 @@ impl BridgeEnvelopes {
             token: token.expose().to_owned(),
         })
         .map_err(|_| OAuthError::server_error())?;
-        let sealed = self
-            .sealer
-            .seal(&aad(kind, &server.to_string(), subject, exp), &inner)?;
+        let sealed = self.sealer.seal(
+            &aad(
+                kind,
+                &server.to_string(),
+                subject,
+                team.map(|team| team.to_string()).as_deref(),
+                exp,
+            ),
+            &inner,
+        )?;
         let mut claims = Map::new();
         claims.insert("iss".to_owned(), json!(self.issuer()));
         claims.insert("typ".to_owned(), json!(kind.name()));
         claims.insert("server_id".to_owned(), json!(server.to_string()));
         claims.insert("sub".to_owned(), json!(subject));
+        if let Some(team) = team {
+            claims.insert("team_id".to_owned(), json!(team.to_string()));
+        }
         claims.insert("exp".to_owned(), json!(exp));
         claims.insert("env".to_owned(), json!(URL_SAFE_NO_PAD.encode(sealed)));
         self.jws
@@ -167,6 +188,7 @@ impl BridgeEnvelopes {
             EnvelopeKind::Access,
             tokens.server,
             tokens.subject,
+            tokens.team,
             tokens.access,
             expires_in,
         )?;
@@ -177,6 +199,7 @@ impl BridgeEnvelopes {
                     EnvelopeKind::Refresh,
                     tokens.server,
                     tokens.subject,
+                    tokens.team,
                     refresh,
                     MAX_REFRESH_ENVELOPE,
                 )
@@ -237,12 +260,13 @@ impl BridgeEnvelopes {
         else {
             return Err(EnvelopeRefusal::NotAnEnvelope);
         };
+        let team = text("team_id");
         let sealed = URL_SAFE_NO_PAD
             .decode(env)
             .map_err(|_| EnvelopeRefusal::NotAnEnvelope)?;
         let plain = self
             .sealer
-            .open(&aad(kind, server, subject, exp), &sealed)
+            .open(&aad(kind, server, subject, team, exp), &sealed)
             .map_err(|_| EnvelopeRefusal::Unreadable)?
             .ok_or(EnvelopeRefusal::Unreadable)?;
         let inner: Inner =
@@ -250,6 +274,9 @@ impl BridgeEnvelopes {
         Ok(Opened {
             server: server.parse().map_err(|_| EnvelopeRefusal::NotAnEnvelope)?,
             subject: subject.to_owned(),
+            team: team
+                .map(|team| team.parse().map_err(|_| EnvelopeRefusal::NotAnEnvelope))
+                .transpose()?,
             token: SecretValue::new(inner.token),
         })
     }

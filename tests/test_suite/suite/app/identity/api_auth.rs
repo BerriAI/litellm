@@ -3978,3 +3978,69 @@ async fn refused_gateway_credentials_count_against_the_source_ip_like_refused_ke
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_bridge_envelope_made_for_a_team_serves_that_team_until_the_membership_ends() {
+    bounded(async {
+        let fx = fixture("api_auth_envelope_chosen_team").await;
+        let run = start(&fx, "api_auth_envelope_chosen_team", AuthConfig::default()).await;
+        let api = ApiAuthenticator::new(run.authenticator());
+        let here = mcp_ctx();
+        let for_team = |user: UserId, team: TeamId| GrantedMcp {
+            selection: Selection {
+                method: AuthMethod::BridgeEnvelope {
+                    server: McpServerId::new(Ulid::new()),
+                },
+                entity: Selected::User {
+                    user,
+                    team: Some(team),
+                    email: None,
+                },
+                scopes: BTreeSet::from([KeyScope::Mcp]),
+                scope_org: None,
+            },
+            client_id: None,
+            upstream_credential: None,
+            consumed: HashSet::new(),
+        };
+        let second = fx.h.team(fx.org, "second").await;
+        let dave = fx.h.user("dave@example.test", None).await;
+        fx.h.member(dave, fx.org, Some(fx.team), Role::Member).await;
+        fx.h.member(dave, fx.org, Some(second), Role::Member).await;
+
+        // The team the envelope was made for serves, though the user has two.
+        let served = api
+            .authenticate_granted_mcp(for_team(dave, second), &here)
+            .await
+            .unwrap();
+        assert_eq!(
+            (served.principal.user, served.principal.team),
+            (Some(dave), second)
+        );
+        // A team the user never belonged to is refused.
+        assert_eq!(
+            api.authenticate_granted_mcp(for_team(dave, TeamId::new(Ulid::new())), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        // Once the membership ends the same envelope is refused on the next request.
+        sqlx::query!(
+            "DELETE FROM memberships WHERE user_id = $1 AND team_id = $2",
+            to_uuid(dave.ulid()),
+            to_uuid(second.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            api.authenticate_granted_mcp(for_team(dave, second), &here)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}

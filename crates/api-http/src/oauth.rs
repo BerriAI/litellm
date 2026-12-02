@@ -830,6 +830,7 @@ async fn authorize<S: OAuthFlows, A: SessionFlows>(
         scope: get("scope"),
         resource: get("resource"),
         route: route_of_path(parts.uri.path()),
+        team: get("team"),
     };
     let user = session_user(&st, &parts, &ctx, false, None).await;
     match st.service.authorize_start(request, user).await {
