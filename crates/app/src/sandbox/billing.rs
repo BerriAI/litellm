@@ -664,3 +664,138 @@ impl<B: BillingRepo, C: Clock> SessionBilling for SandboxBilling<B, C> {
         renewed
     }
 }
+
+/// Where one code execution is billed: the request it belongs to, the principal's budgets and the
+/// sandbox profile that carries its price.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionScope {
+    pub request: RequestId,
+    pub scope: BillingScope,
+    pub profile: SandboxProfileId,
+}
+
+/// What an execution cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionCharge {
+    /// The runner ran the code for this many seconds.
+    Seconds(u64),
+    /// The runner never ran it.
+    NotRun,
+}
+
+/// The operation slot of an execution next to the model call of the same part.
+const EXECUTION_SLOT: Slot = Slot(1);
+
+fn execution_lease(request: RequestId) -> Lease {
+    Lease {
+        owner: InstanceId::new(request.ulid()),
+        generation: LEASE_GENERATION,
+    }
+}
+
+impl<B: BillingRepo, C: Clock> SandboxBilling<B, C> {
+    /// Reserves the upper bound of one execution of at most `max_seconds` as part `part` of the
+    /// request, next to the model call of that part. A profile without a price is refused here,
+    /// before anything runs.
+    pub async fn reserve_execution(
+        &self,
+        target: &ExecutionScope,
+        part: u32,
+        max_seconds: u32,
+    ) -> Result<SessionBillingState, SandboxBillingError> {
+        let version = self
+            .versions
+            .current()
+            .ok_or(SandboxBillingError::NotReady)?;
+        let priced_at = self.clock.now();
+        let bound = self.bound(
+            target.profile,
+            version,
+            priced_at,
+            u64::from(max_seconds),
+            0,
+        )?;
+        let key = OperationKey {
+            request_id: target.request,
+            attempt_index: 0,
+            part_index: part,
+            slot: EXECUTION_SLOT,
+        };
+        let batch = AdmissionBatch {
+            request_id: target.request,
+            anchor: PeriodAnchor::Root,
+            attribution: target.scope.attribution.clone(),
+            budgets: target.scope.budgets.clone(),
+            ops: vec![OperationSpec {
+                key,
+                role: OperationRole::Primary,
+                parent: None,
+                origin: UsageOrigin::Harness,
+                resource: ResourceRef::SandboxProfile(target.profile),
+                deployment: None,
+                provider: None,
+                captured_model: None,
+                server: None,
+                contract: SettlementContract::Metered,
+                charge: ChargePolicy::Billable,
+                bound,
+                priced_at,
+            }],
+            effects: Vec::new(),
+        };
+        let admitted = self.ledger.admit(batch).await.map_err(admit_failure)?;
+        let op = admitted
+            .ops
+            .first()
+            .ok_or(SandboxBillingError::Unavailable)?;
+        let state = SessionBillingState {
+            op: op.id,
+            event_at: op.event_at,
+            priced_at: op.priced_at,
+            price_version: version,
+        };
+        let lease_owner = execution_lease(target.request).owner;
+        if let Err(error) = self.ledger.dispatch(&[op.id], lease_owner).await {
+            if let Err(abort) = self.ledger.abort_before_dispatch(&[op.id]).await {
+                tracing::error!(event = "sandbox_execution_abort_failed", error = %abort);
+            }
+            return Err(ledger_failure(&error));
+        }
+        Ok(state)
+    }
+
+    /// Settles the reservation of [`Self::reserve_execution`] on what the execution cost, clamped
+    /// to what was reserved.
+    pub async fn settle_execution(
+        &self,
+        target: &ExecutionScope,
+        reserved_seconds: u32,
+        state: &SessionBillingState,
+        charge: ExecutionCharge,
+    ) -> Result<(), SandboxBillingError> {
+        let terms = SandboxTerms {
+            profile: target.profile,
+            max_session_seconds: reserved_seconds,
+        };
+        let (event, usage) = match charge {
+            ExecutionCharge::Seconds(seconds) => (
+                BillingEvent::Settle {
+                    basis: SettlementBasis::Authoritative,
+                },
+                units(seconds.min(u64::from(reserved_seconds)), 0),
+            ),
+            ExecutionCharge::NotRun => (BillingEvent::SettleNotInvoked, Usage::default()),
+        };
+        let item = self.item(&terms, state, event, usage, None)?;
+        self.ledger
+            .settle(SettlementBatch {
+                lease: Some(execution_lease(target.request)),
+                items: vec![item],
+                release: Vec::new(),
+                effects: Vec::new(),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|error| ledger_failure(&error))
+    }
+}
