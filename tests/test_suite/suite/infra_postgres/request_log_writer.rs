@@ -610,7 +610,9 @@ async fn a_list_that_runs_past_the_statement_timeout_is_a_timeout_error_and_a_fr
     .unwrap();
     let query = PgRequestLogQuery::new(&pools, Duration::from_millis(300));
     let now = jiff::Timestamp::now();
-    let from = now.checked_sub(jiff::SignedDuration::from_hours(1)).unwrap();
+    let from = now
+        .checked_sub(jiff::SignedDuration::from_hours(1))
+        .unwrap();
     let (scope, filter) = (VisibleScope::Platform, LogFilter::default());
     let list = || query.list(&scope, from, now, &filter, None, 10);
     assert!(

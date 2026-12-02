@@ -729,7 +729,10 @@ fn a_request_that_never_authenticated_keeps_no_session_and_no_end_user() {
     let hook = hook(sink.clone(), 20);
     let ctx = begin(&hook);
     ctx.set_session(Some("sess-1"), None);
-    ctx.set_attribution(Some(litellm_domain::ids::EndUserId::new(Ulid::new())), Vec::new());
+    ctx.set_attribution(
+        Some(litellm_domain::ids::EndUserId::new(Ulid::new())),
+        Vec::new(),
+    );
     assert!(ctx.finish(end(401, Some(id()), false)));
     let records = sink.0.lock().expect("records");
     let (r, _) = &records[0];

@@ -1081,7 +1081,10 @@ fn with_tags(
 /// tags `with_tags` accepted. Both are checked values; the request's raw ones never reach the log.
 fn note_attribution(end_user: Option<EndUserId>, tags: &[(TagId, String)]) {
     crate::request_log::RequestLogContext::with_current(|log| {
-        log.set_attribution(end_user, tags.iter().map(|(_, name)| name.clone()).collect());
+        log.set_attribution(
+            end_user,
+            tags.iter().map(|(_, name)| name.clone()).collect(),
+        );
     });
 }
 
