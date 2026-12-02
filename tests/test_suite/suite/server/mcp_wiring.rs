@@ -228,7 +228,11 @@ async fn public_catalog_limits_are_checked_offline() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("burst"), "{stderr}");
     let mut config = fx.config();
-    set(&mut config, "public_catalog.rate_limit_per_window", 1.into());
+    set(
+        &mut config,
+        "public_catalog.rate_limit_per_window",
+        1.into(),
+    );
     set(&mut config, "public_catalog.rate_limit_window", "1s".into());
     set(&mut config, "public_catalog.tracked_addresses", 1.into());
     let (code, stderr) = check_config(
@@ -243,12 +247,23 @@ async fn public_catalog_limits_are_checked_offline() {
 async fn startup_logs_the_effective_public_catalog_limit() {
     let fx = Fixture::new("server_public_catalog_log");
     let mut config = fx.config();
-    set(&mut config, "public_catalog.rate_limit_per_window", 2.into());
-    set(&mut config, "public_catalog.rate_limit_window", "90s".into());
+    set(
+        &mut config,
+        "public_catalog.rate_limit_per_window",
+        2.into(),
+    );
+    set(
+        &mut config,
+        "public_catalog.rate_limit_window",
+        "90s".into(),
+    );
     set(&mut config, "public_catalog.tracked_addresses", 5.into());
     let server = fx.spawn("server_public_catalog_log", &config, &[]);
     let line = server
-        .wait_for_log(|line| line["message"] == "public_catalog_configured", STARTUP)
+        .wait_for_log(
+            |line| line["message"] == "public_catalog_configured",
+            STARTUP,
+        )
         .await
         .unwrap();
     let fields = &line["fields"];

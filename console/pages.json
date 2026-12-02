@@ -315,6 +315,7 @@
         "/admin/v1/access-groups",
         "/admin/v1/access-groups/{id}",
         "/admin/v1/access-groups/{id}/members",
+        "/admin/v1/budget-balances",
         "/admin/v1/grants",
         "/admin/v1/grants/{id}"
       ],

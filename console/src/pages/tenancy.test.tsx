@@ -152,6 +152,23 @@ describe('tenancy', () => {
     expect(within(again).queryByText('console-team-key')).toBeNull();
   });
 
+  it('pages_tenancy::group_budget_is_a_read_only_report_of_the_scopes_access_group_balances', async () => {
+    const { gateway } = await openAs('org_admin', 'access-groups');
+    const section = await sectionOf('access-groups', 'group_budget');
+    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
+    const user = userEvent.setup();
+    await user.type(within(section).getByLabelText(say('fields.scope_type')), 'team');
+    await user.type(within(section).getByLabelText(say('fields.scope_id')), gateway.org_admin.team_id);
+    await user.click(within(section).getByRole('button', { name: say('actions.load') }));
+    await waitFor(() => expect(within(section).queryAllByText(say('shell.loading'))).toEqual([]));
+    expect(within(section).queryByRole('form', { name: say('actions.create') })).toBeNull();
+    const reply = await request<{ items: { resource_kind: string }[] }>(
+      'GET',
+      `/admin/v1/budget-balances?scope_type=team&scope_id=${gateway.org_admin.team_id}&resource_kind=access_group`,
+    );
+    for (const row of reply.data.items) expect(row.resource_kind).toBe('access_group');
+  });
+
   it('pages_tenancy::template_referrers_report_reads_the_templates_referrer_route', async () => {
     await openAs('admin', 'budgets');
     const made = await request<{ id: string }>('POST', '/admin/v1/limit-policy-templates', {

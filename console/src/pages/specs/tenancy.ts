@@ -130,7 +130,9 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
         rowActions: [remove(`${GRANTS}/{id}`, 'grants:write')],
       }),
     ],
-    group_budget: unavailable('/admin/v1/access-groups/{id}/budget'),
+    // Read only: an access group holds no limit of its own. The budgets set on a scope for access
+    // groups are its balance rows of resource kind access_group (the group is the resource_id).
+    group_budget: report('/admin/v1/budget-balances?scope_type={scope_type}&scope_id={scope_id}&resource_kind=access_group'),
   },
   budgets: {
     template_crud: [

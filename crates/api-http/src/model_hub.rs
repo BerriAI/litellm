@@ -14,13 +14,16 @@ use axum::routing::get;
 use http::header::CACHE_CONTROL;
 use http::request::Parts;
 use http::{HeaderValue, StatusCode};
-use litellm_app::admin::model_hub::{HubError, PublicModelHubFlows};
+use litellm_app::admin::model_hub::{
+    HubError, HubPage, HubQuery, PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, PublicModelHubFlows, SortField,
+    SortKey,
+};
 use litellm_ports::admin::PublicModelGroup;
 use serde::Serialize;
 
 use crate::admin::shape;
 use crate::mcp::public::{IpLimiter, admit_public};
-use crate::session::{PublicEdge, error_reply, json_reply};
+use crate::session::{PublicEdge, error_reply, form_pairs, json_reply, only};
 
 /// How long a shared cache may keep a catalog answer: short, so that taking a group off the
 /// catalog reaches readers soon.
@@ -79,6 +82,9 @@ pub fn router<S: PublicModelHubFlows>(
     Router::new()
         .route("/public/model_hub", get(catalog::<S>))
         .route("/public/model_hub/info", get(info::<S>))
+        .route("/public/v1/model_hub", get(v1_list::<S>))
+        .route("/public/v1/model_hub/{facet}", get(v1_facet::<S>))
+        .route("/public/agent_hub", get(agent_hub::<S>))
         .with_state(HubState {
             service,
             limiter,
@@ -142,6 +148,314 @@ async fn info<S: PublicModelHubFlows>(State(st): State<HubState<S>>, parts: Part
                 useful_links: info.useful_links,
             }),
         )),
+        Err(error) => failure(error),
+    }
+}
+
+// ---- `/public/v1/model_hub`, its facets and `/public/agent_hub`.
+
+/// The query names the list accepts; a name outside it is refused, since a silently ignored
+/// filter would return more than the caller asked to see.
+const LIST_PARAMS: [&str; 6] = [
+    "page",
+    "page_size",
+    "sort",
+    "search",
+    "filter[providers]",
+    "filter[providers][in]",
+];
+const FACET_PARAMS: [&str; 5] = [
+    "page",
+    "page_size",
+    "search",
+    "filter[providers]",
+    "filter[providers][in]",
+];
+const SORT_FIELDS: [&str; 2] = ["model_group", "providers"];
+/// The most values one `[in]` filter carries and the longest search text.
+const MAX_FILTER_VALUES: usize = 20;
+const MAX_SEARCH_CHARS: usize = 200;
+
+/// An RFC 9457 problem, the error shape of `/public/v1`.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ProblemReply {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub status: u16,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<Vec<String>>,
+}
+
+fn problem(
+    status: StatusCode,
+    slug: &str,
+    title: &str,
+    detail: String,
+    allowed: Option<&[&str]>,
+) -> Response {
+    let body = ProblemReply {
+        kind: format!("urn:litellm:error:{slug}"),
+        title: title.to_owned(),
+        status: status.as_u16(),
+        detail,
+        allowed: allowed.map(|names| names.iter().map(|n| (*n).to_owned()).collect()),
+    };
+    let mut reply = json_reply(status, &shape(&body));
+    reply.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    reply
+}
+
+fn invalid(detail: String) -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "invalid-query-parameter",
+        "Invalid query parameter",
+        detail,
+        None,
+    )
+}
+
+/// A whole number of at least 1.
+fn positive(name: &str, raw: &str) -> Result<u64, Response> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| invalid(format!("'{name}' must be a whole number of at least 1.")))
+}
+
+fn sort_keys(raw: &str) -> Result<Vec<SortKey>, Response> {
+    let mut keys: Vec<SortKey> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for segment in raw.split(',').map(str::trim) {
+        let (name, descending) = segment
+            .strip_prefix('-')
+            .map_or((segment, false), |rest| (rest, true));
+        let field = match name {
+            "model_group" => SortField::ModelGroup,
+            "providers" => SortField::Providers,
+            _ => {
+                return Err(problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-sort-field",
+                    "Invalid sort field",
+                    "Cannot sort model groups by that field.".to_owned(),
+                    Some(&SORT_FIELDS),
+                ));
+            }
+        };
+        if seen.contains(&name) {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                "duplicate-sort-field",
+                "Duplicate sort field",
+                "A sort field may be named once.".to_owned(),
+                Some(&SORT_FIELDS),
+            ));
+        }
+        seen.push(name);
+        keys.push(SortKey { field, descending });
+    }
+    Ok(keys)
+}
+
+/// The request in `raw` as a [`HubQuery`], or the problem that says why it is none.
+fn hub_query(raw: Option<&str>, allowed: &[&str]) -> Result<HubQuery, Response> {
+    let pairs = form_pairs(raw.unwrap_or("").as_bytes());
+    let unknown: Vec<&str> = pairs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !allowed.contains(name))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "unknown-query-parameter",
+            "Unknown query parameter",
+            format!("Unrecognized query parameter(s): {}.", unknown.join(", ")),
+            Some(allowed),
+        ));
+    }
+    if let Some((name, _)) = pairs
+        .iter()
+        .find(|(name, _)| pairs.iter().filter(|(other, _)| other == name).count() > 1)
+    {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "duplicate-query-parameter",
+            "Duplicate query parameter",
+            format!("'{name}' may appear once."),
+            None,
+        ));
+    }
+    let value = |name: &str| only(&pairs, name);
+    let page = value("page").map_or(Ok(1), |raw| positive("page", raw))?;
+    let page_size = value("page_size")
+        .map_or(Ok(PAGE_SIZE_DEFAULT), |raw| positive("page_size", raw))?
+        .min(PAGE_SIZE_MAX);
+    let sort = match value("sort") {
+        Some(raw) => sort_keys(raw)?,
+        None => vec![SortKey {
+            field: SortField::ModelGroup,
+            descending: false,
+        }],
+    };
+    let search = value("search").map(str::to_owned);
+    if search
+        .as_ref()
+        .is_some_and(|s| s.chars().count() > MAX_SEARCH_CHARS)
+    {
+        return Err(invalid(format!(
+            "'search' is at most {MAX_SEARCH_CHARS} characters."
+        )));
+    }
+    let mut providers: Vec<String> = value("filter[providers]")
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    if let Some(list) = value("filter[providers][in]") {
+        providers.extend(list.split(',').map(|p| p.trim().to_owned()));
+    }
+    if providers.len() > MAX_FILTER_VALUES || providers.iter().any(String::is_empty) {
+        return Err(invalid(format!(
+            "'filter[providers]' takes 1 to {MAX_FILTER_VALUES} non-empty values."
+        )));
+    }
+    Ok(HubQuery {
+        search,
+        providers,
+        sort,
+        page,
+        page_size,
+    })
+}
+
+/// The paging block of a `/public/v1` reply.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct HubPageMeta {
+    pub page: u64,
+    pub page_size: u64,
+    pub has_more: bool,
+}
+
+/// One page of the public model groups.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ModelHubListReply {
+    pub data: Vec<ModelHubGroupView>,
+    pub meta: HubPageMeta,
+}
+
+/// One page of the distinct values of a facet.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ModelHubFacetReply {
+    pub data: Vec<String>,
+    pub meta: HubPageMeta,
+}
+
+/// The public agents, each as the card its own card route serves.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct AgentHubReply {
+    #[schema(value_type = Vec<Object>)]
+    pub items: Vec<serde_json::Value>,
+}
+
+fn meta<T>(page: &HubPage<T>) -> HubPageMeta {
+    HubPageMeta {
+        page: page.page,
+        page_size: page.page_size,
+        has_more: page.has_more,
+    }
+}
+
+/// `application/problem+json` for a catalog that is off, a source that fails.
+fn problem_failure(error: HubError) -> Response {
+    match error {
+        HubError::Disabled => problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Not found",
+            "The resource does not exist.".to_owned(),
+            None,
+        ),
+        HubError::Unavailable => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service-unavailable",
+            "Service unavailable",
+            "The catalog is temporarily unavailable.".to_owned(),
+            None,
+        ),
+    }
+}
+
+fn admitted<S>(st: &HubState<S>, parts: &Parts) -> Result<(), Response> {
+    admit_public(parts, &st.edge, &st.limiter)
+}
+
+#[utoipa::path(get, path = "/public/v1/model_hub", tag = "console", operation_id = "public_v1_model_hub", params(("page" = Option<u64>, Query), ("page_size" = Option<u64>, Query, description = "default 50, at most 100"), ("sort" = Option<String>, Query, description = "model_group or providers, comma separated, `-` for descending"), ("search" = Option<String>, Query), ("filter[providers]" = Option<String>, Query), ("filter[providers][in]" = Option<String>, Query)), responses((status = 200, body = ModelHubListReply), (status = 400, body = ProblemReply), (status = 404, body = ProblemReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = ProblemReply)))]
+async fn v1_list<S: PublicModelHubFlows>(State(st): State<HubState<S>>, parts: Parts) -> Response {
+    if let Err(refused) = admitted(&st, &parts) {
+        return refused;
+    }
+    let query = match hub_query(parts.uri.query(), &LIST_PARAMS) {
+        Ok(query) => query,
+        Err(refused) => return refused,
+    };
+    match st.service.group_page(&query).await {
+        Ok(page) => cacheable(json_reply(
+            StatusCode::OK,
+            &shape(&ModelHubListReply {
+                meta: meta(&page),
+                data: page.data.into_iter().map(group_view).collect(),
+            }),
+        )),
+        Err(error) => problem_failure(error),
+    }
+}
+
+#[utoipa::path(get, path = "/public/v1/model_hub/{facet}", tag = "console", operation_id = "public_v1_model_hub_facet", params(("facet" = String, Path, description = "providers"), ("page" = Option<u64>, Query), ("page_size" = Option<u64>, Query), ("search" = Option<String>, Query), ("filter[providers]" = Option<String>, Query), ("filter[providers][in]" = Option<String>, Query)), responses((status = 200, body = ModelHubFacetReply), (status = 400, body = ProblemReply), (status = 404, body = ProblemReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = ProblemReply)))]
+async fn v1_facet<S: PublicModelHubFlows>(
+    State(st): State<HubState<S>>,
+    axum::extract::Path(facet): axum::extract::Path<String>,
+    parts: Parts,
+) -> Response {
+    if let Err(refused) = admitted(&st, &parts) {
+        return refused;
+    }
+    // `modes` and `features` need the catalog entry of a group's model, which a group does not
+    // name, so only the providers facet exists.
+    if facet != "providers" {
+        return problem_failure(HubError::Disabled);
+    }
+    let query = match hub_query(parts.uri.query(), &FACET_PARAMS) {
+        Ok(query) => query,
+        Err(refused) => return refused,
+    };
+    match st.service.provider_facet(&query).await {
+        Ok(page) => cacheable(json_reply(
+            StatusCode::OK,
+            &shape(&ModelHubFacetReply {
+                meta: meta(&page),
+                data: page.data,
+            }),
+        )),
+        Err(error) => problem_failure(error),
+    }
+}
+
+#[utoipa::path(get, path = "/public/agent_hub", tag = "console", operation_id = "public_agent_hub", responses((status = 200, body = AgentHubReply), (status = 404, body = crate::session::CodeReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = crate::session::CodeReply)))]
+async fn agent_hub<S: PublicModelHubFlows>(
+    State(st): State<HubState<S>>,
+    parts: Parts,
+) -> Response {
+    if let Err(refused) = admitted(&st, &parts) {
+        return refused;
+    }
+    match st.service.agents().await {
+        Ok(items) => cacheable(json_reply(StatusCode::OK, &shape(&AgentHubReply { items }))),
         Err(error) => failure(error),
     }
 }
