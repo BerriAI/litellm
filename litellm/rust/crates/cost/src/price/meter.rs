@@ -104,6 +104,15 @@ pub struct ImageSize(Box<str>);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Resolution(Box<str>);
 
+/// What a meter's price charges for. Only a `Call` price prices a call on its own. A `Cache` or `Tool` price is
+/// billed beside one, so a row listing nothing else still prices nothing
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Charge {
+    Call,
+    Cache,
+    Tool,
+}
+
 impl Meter {
     pub(crate) const TEXT_INPUT: Self = Self::Input(InputUnit::Token(TokenKind::Text));
     pub(crate) const TEXT_OUTPUT: Self = Self::Output(OutputUnit::Token(TokenKind::Text));
@@ -120,6 +129,27 @@ impl Meter {
         kind: TokenKind::Text,
         ttl: CacheTtl::Default,
     };
+
+    pub fn charge(&self) -> Charge {
+        match self {
+            Self::Input(_)
+            | Self::Output(_)
+            | Self::WallClockSecond
+            | Self::Guardrail(_)
+            | Self::Feature(Feature::OcrPage | Feature::OcrCredit | Feature::AnnotationPage) => {
+                Charge::Call
+            }
+            Self::CacheRead { .. } | Self::CacheWrite { .. } => Charge::Cache,
+            Self::WebSearch(_)
+            | Self::Feature(
+                Feature::CitationToken
+                | Feature::CodeInterpreterSession
+                | Feature::GoogleMapsGroundingQuery
+                | Feature::BrowserOpen
+                | Feature::AdditionalResult,
+            ) => Charge::Tool,
+        }
+    }
 }
 
 impl GuardrailUnit {

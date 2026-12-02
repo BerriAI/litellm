@@ -429,3 +429,45 @@ fn a_bedrock_register_model_price_is_billed_like_main(
     );
     assert_eq!(found.then, then);
 }
+
+#[rstest]
+fn a_custom_priced_deployment_priced_per_character_comes_first() {
+    let row = |fields: Value| {
+        let Value::Object(fields) = fields else {
+            panic!("a row is an object")
+        };
+        TestRow::new(fields, BTreeSet::new())
+    };
+    let table = Store::new(TestRows(
+        [
+            (
+                "dep-per-character".to_owned(),
+                row(json!({"litellm_provider": "anthropic", "input_cost_per_character": 1e-7})),
+            ),
+            (
+                "claude-test-9".to_owned(),
+                row(json!({"litellm_provider": "anthropic", "input_cost_per_token": 1e-6})),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    let context = context(names(&["anthropic"]));
+
+    let found = candidates(
+        &CostLookup::new(&table, &context),
+        &CallIdentity {
+            custom_pricing: true,
+            deployment_id: Some("dep-per-character".to_owned()),
+            ..call("anthropic", "claude-test-9", "claude-test-9")
+        },
+    );
+
+    assert_eq!(
+        found
+            .rows
+            .first()
+            .map(|tried| (tried.row.key.as_str(), tried.row.provenance)),
+        Some(("dep-per-character", RowProvenance::Registered))
+    );
+}

@@ -62,6 +62,18 @@ pub struct SearchContextCostPerQuery {
     pub search_context_size_high: Option<UnitPrice>,
 }
 
+impl SearchContextCostPerQuery {
+    pub fn lists_a_price(&self) -> bool {
+        [
+            self.search_context_size_low,
+            self.search_context_size_medium,
+            self.search_context_size_high,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+}
+
 impl UtcHours {
     pub fn windows(&self) -> &[UtcWindow] {
         match self {

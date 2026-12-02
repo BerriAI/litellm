@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use litellm_cost::money::{Multiplier, UnitPrice};
+use litellm_cost::price::{Charge, GuardrailUnit, Meter};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Repr, pointer_for_key};
@@ -88,6 +89,54 @@ impl EntryWire {
             return;
         }
         self.unknown.insert(key.to_owned(), value.clone());
+    }
+
+    /// Each top-level field that lists a price, with what that price charges for. Off-peak prices only stand in for
+    /// a price the row lists for part of the day, so they charge for nothing on their own
+    pub fn charges(&self) -> impl Iterator<Item = (&str, Charge)> + '_ {
+        let Self {
+            attributes: _,
+            prices,
+            capabilities: _,
+            tier_rows,
+            off_peak: _,
+            search_context,
+            guardrail,
+            output_cost_per_video_clip,
+            regional_endpoint_uplift: _,
+            residency_uplift_eu: _,
+            residency_uplift_us: _,
+            fedramp_uplift: _,
+            unknown: _,
+            problems: _,
+        } = self;
+        let flat = prices
+            .iter()
+            .map(|price| (price.key.as_str(), price.flat.meter.charge()));
+        let tiers = tier_rows
+            .iter()
+            .flatten()
+            .flat_map(|row| &row.prices)
+            .map(|price| ("tiered_pricing", price.flat.meter.charge()));
+        let search = search_context
+            .iter()
+            .filter(|costs| costs.lists_a_price())
+            .map(|_| ("search_context_cost_per_query", Charge::Tool));
+        let guardrail = guardrail.iter().flatten().map(|(unit, _)| {
+            (
+                "guardrail_cost_per_unit",
+                Meter::Guardrail(GuardrailUnit::new(unit)).charge(),
+            )
+        });
+        let clips = output_cost_per_video_clip
+            .iter()
+            .flatten()
+            .flat_map(|(_, by_resolution)| by_resolution)
+            .map(|_| ("output_cost_per_video_clip", Charge::Call));
+        flat.chain(tiers)
+            .chain(search)
+            .chain(guardrail)
+            .chain(clips)
     }
 }
 
