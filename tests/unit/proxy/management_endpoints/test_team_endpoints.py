@@ -16624,7 +16624,9 @@ async def test_update_team_refuses_an_allocation_that_would_overcommit_the_model
             await _update_team_allocation({"gpt-5.5": 1000})
 
     assert str(exc.value.code) == "400"
-    assert "for model gpt-5.5 would add up to 2500 enqueued tokens" in str(exc.value.message)
+    assert str(exc.value.message).startswith(
+        "Team allocations in model_batch_enqueued_token_limit for model gpt-5.5 would add up to 2500 enqueued tokens"
+    )
     assert "pool of 2000" in str(exc.value.message)
     assert prisma.writer_db.query_raw.await_args.args[1:] == (_TEAM_ALLOCATION, "test_team_id")
     assert not prisma.db.litellm_teamtable.update.called

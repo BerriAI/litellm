@@ -81,9 +81,7 @@ async def reject_batch_allocations_over_pools(
     if not model_batch_enqueued_token_limits_are_valid(requested_metadata):
         raise HTTPException(
             status_code=400,
-            detail={
-                "error": f"{MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY} must map each model name to a positive integer"
-            },
+            detail=f"{MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY} must map each model name to a positive integer",
         )
     if not pools:
         return
@@ -97,12 +95,12 @@ async def reject_batch_allocations_over_pools(
     first: Final = overcommits[0]
     raise HTTPException(
         status_code=400,
-        detail={
-            "error": f"{owner.capitalize()} allocations in {MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY} for model "
+        detail=(
+            f"{owner.capitalize()} allocations in {MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY} for model "
             f"{first.group} would add up to {first.allocated} enqueued tokens, over the model's "
             f"model_info.{BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY} pool of {first.pool}. "
             f"Lower this {owner}'s allocation or another {owner}'s first."
-        },
+        ),
     )
 
 

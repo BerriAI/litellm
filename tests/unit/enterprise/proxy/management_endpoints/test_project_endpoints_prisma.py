@@ -2213,8 +2213,9 @@ async def test_project_update_refuses_an_allocation_that_would_overcommit_the_mo
         await _run_project_update("project-pooled", metadata={"model_batch_enqueued_token_limit": {"gpt-5.5": 1000}})
 
     assert exc.value.code == "400"
-    assert "Project allocations" in exc.value.message
-    assert "for model gpt-5.5 would add up to 2500 enqueued tokens" in exc.value.message
+    assert exc.value.message.startswith(
+        "Project allocations in model_batch_enqueued_token_limit for model gpt-5.5 would add up to 2500 enqueued tokens"
+    )
     assert "pool of 2000" in exc.value.message
     assert mock_prisma.writer_db.query_raw.await_args.args[1:] == ("model_batch_enqueued_token_limit", "project-pooled")
     mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
