@@ -51,6 +51,41 @@ describe('top', () => {
     describe(id, () => definePageCases(id, 'public'));
   }
 
+  it('pages_top::public_catalog_answers_without_a_session_only_while_the_hub_setting_is_on', async () => {
+    const setCatalog = async (on: boolean) => {
+      await openAs('admin', 'model_hub');
+      const held = await request('GET', '/admin/v1/hub-settings').catch(() => undefined);
+      await request('PUT', '/admin/v1/hub-settings', {
+        body: { public_catalog: on, introduction: 'console catalog intro', useful_links: [] },
+        ...(held?.etag === undefined ? {} : { ifMatch: held.etag }),
+      });
+      cleanup();
+    };
+    const refusal = async (path: string): Promise<number | undefined> => {
+      const error: unknown = await request('GET', path).then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+      return error instanceof ApiError ? error.status : undefined;
+    };
+    await setCatalog(true);
+    // Nobody is signed in: the catalog and its info answer anyway, with the lists the route names.
+    await openAs('anonymous', 'model_hub');
+    const catalog = await request<{ items: unknown[] }>('GET', '/public/model_hub');
+    expect(Array.isArray(catalog.data.items)).toBe(true);
+    const info = await request<{ introduction: string | null; useful_links: string[] }>('GET', '/public/model_hub/info');
+    expect(info.data.introduction).toBe('console catalog intro');
+    const section = await sectionOf('model_hub', 'works_without_login_when_enabled');
+    await waitFor(() => expect(within(section).queryAllByText(say('shell.loading'))).toEqual([]));
+    expect(within(section).queryByText(say('kit.unavailable'))).toBeNull();
+    cleanup();
+    // Off, the same routes answer as if they did not exist, and nothing of the catalog leaks.
+    await setCatalog(false);
+    await openAs('anonymous', 'model_hub');
+    expect(await refusal('/public/model_hub')).toBe(404);
+    expect(await refusal('/public/model_hub/info')).toBe(404);
+  });
+
   it('login::allowed', async () => {
     wire();
     renderApp('/login');

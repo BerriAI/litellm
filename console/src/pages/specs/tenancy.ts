@@ -1,5 +1,5 @@
 import type { PageSpec } from '../kit/types';
-import { body, form, id, json, list, names, num, remove, report, row, setting, text, unavailable } from './helpers';
+import { body, form, id, json, list, names, note, num, remove, report, row, setting, text, unavailable } from './helpers';
 import { DAYS, spend } from './usage';
 
 const KEYS = '/admin/v1/keys';
@@ -130,7 +130,9 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
         rowActions: [remove(`${GRANTS}/{id}`, 'grants:write')],
       }),
     ],
-    group_budget: unavailable('/admin/v1/access-groups/{id}/budget'),
+    // Read only: an access group holds no limit of its own. The budgets set on a scope for access
+    // groups are its balance rows of resource kind access_group (the group is the resource_id).
+    group_budget: report('/admin/v1/budget-balances?scope_type={scope_type}&scope_id={scope_id}&resource_kind=access_group'),
   },
   budgets: {
     template_crud: [
@@ -152,7 +154,9 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
         fields: [id, text('name'), json('policy')],
       }),
     ],
-    referrers_update_together: unavailable('/admin/v1/budgets/{id}/referrers'),
+    // A template edit reaches every referrer; the report names them (teams, keys, end users) as far
+    // as the reader's scope sees them.
+    referrers_update_together: report(`${TEMPLATES}/{id}/referrers`),
   },
   organizations: {
     crud: list(ORGS, {
@@ -195,7 +199,9 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
         fields: [id, json('policy', true)],
       }),
     ],
-    teams_under_org: unavailable('/admin/v1/organizations/{id}/teams'),
+    teams_under_org: list(`${TEAMS}?org_id={org_id}`, {
+      columns: ['id', 'name', 'org_id', 'blocked', 'version'],
+    }),
   },
   projects: {
     crud: [
@@ -237,7 +243,7 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
     project_keys: list(`${KEYS}?project_id={project_id}`, {
       columns: ['id', 'name', 'state', 'project_id'],
     }),
-    model_quota: unavailable('/admin/v1/projects/{id}/model-quota'),
+    model_quota: note('projects.model_quota_note'),
   },
   'tag-management': {
     crud: [
@@ -358,7 +364,9 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
       columns: ['id', 'name', 'org_id'],
       rowActions: [row('join', 'POST', '/admin/v1/teams/{id}/join')],
     }),
-    team_keys: unavailable('/admin/v1/keys?team_id='),
+    team_keys: list(`${KEYS}?team_id={team_id}`, {
+      columns: ['id', 'name', 'state', 'team_id'],
+    }),
     spend_by_member: spend(`/admin/v1/spend?scope_type=team&scope_id={team_id}&group_by=user`),
     deleted_teams_view: list('/admin/v1/teams?state=deleted', {
       columns: ['id', 'name', 'org_id', 'deleted'],

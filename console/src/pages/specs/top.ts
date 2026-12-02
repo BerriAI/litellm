@@ -1,10 +1,21 @@
 import type { PageSpec } from '../kit/types';
-import { form, list, note, row, secretJson, text, unavailable, widget } from './helpers';
+import { form, list, note, report, row, secretJson, text, unavailable, widget } from './helpers';
 import { logs, spend } from './usage';
 
 const KEYS = '/admin/v1/keys';
 const REQUEST_LOGS = '/admin/v1/request-logs';
 const ME_SERVERS = '/admin/v1/me/mcp-servers';
+
+const PUBLIC_HUB = '/public/model_hub';
+
+/** The public catalog, read without a session while the hub settings switch it on (a catalog that is
+ * off answers 404, which the page shows as the failure it is). The cards and the table read the
+ * same route: the gateway has one catalog, not one per view. */
+const modelHub: PageSpec = {
+  public_catalog_cards: list(PUBLIC_HUB, { items: 'items', idField: 'model_group', columns: ['model_group', 'providers', 'health'] }),
+  table_view: list(PUBLIC_HUB, { items: 'items', idField: 'model_group', columns: ['model_group', 'providers', 'health'] }),
+  works_without_login_when_enabled: report(`${PUBLIC_HUB}/info`),
+};
 
 /** The top-level pages whose functions are lists and forms over management routes. The pages with
  * an interface of their own (login, onboarding, chat, models, change-password, moyai) are
@@ -96,14 +107,6 @@ export const topSpecs: Readonly<Record<string, PageSpec>> = {
   'mcp-oauth-callback': {
     exchange_and_close: unavailable('/admin/v1/mcp-oauth/callback'),
   },
-  model_hub: {
-    public_catalog_cards: unavailable('/public/model_hub'),
-    table_view: unavailable('/public/model_hub_table'),
-    works_without_login_when_enabled: unavailable('/public/model_hub'),
-  },
-  model_hub_table: {
-    public_catalog_cards: unavailable('/public/model_hub'),
-    table_view: unavailable('/public/model_hub_table'),
-    works_without_login_when_enabled: unavailable('/public/model_hub'),
-  },
+  model_hub: modelHub,
+  model_hub_table: modelHub,
 };

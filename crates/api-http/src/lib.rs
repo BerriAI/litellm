@@ -26,6 +26,8 @@ pub mod mcp;
 pub mod media;
 pub mod memory;
 pub mod metrics;
+pub mod model_hub;
+pub mod public_catalog;
 pub mod oauth;
 pub mod onboarding;
 pub mod ops;

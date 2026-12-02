@@ -212,10 +212,11 @@
         "table_view",
         "works_without_login_when_enabled"
       ],
-      "api": [],
-      "depends": [
-        "P9"
-      ]
+      "api": [
+        "/public/model_hub",
+        "/public/model_hub/info"
+      ],
+      "depends": []
     },
     {
       "id": "model_hub_table",
@@ -228,10 +229,11 @@
         "table_view",
         "works_without_login_when_enabled"
       ],
-      "api": [],
-      "depends": [
-        "P9"
-      ]
+      "api": [
+        "/public/model_hub",
+        "/public/model_hub/info"
+      ],
+      "depends": []
     },
     {
       "id": "moyai",
@@ -313,6 +315,7 @@
         "/admin/v1/access-groups",
         "/admin/v1/access-groups/{id}",
         "/admin/v1/access-groups/{id}/members",
+        "/admin/v1/budget-balances",
         "/admin/v1/grants",
         "/admin/v1/grants/{id}"
       ],
@@ -332,7 +335,8 @@
       ],
       "api": [
         "/admin/v1/limit-policy-templates",
-        "/admin/v1/limit-policy-templates/{id}"
+        "/admin/v1/limit-policy-templates/{id}",
+        "/admin/v1/limit-policy-templates/{id}/referrers"
       ],
       "depends": []
     },
@@ -356,7 +360,8 @@
         "/admin/v1/organizations/{id}/limit-policy",
         "/admin/v1/organizations/{org_id}/members",
         "/admin/v1/organizations/{org_id}/members/{id}",
-        "/admin/v1/organizations/{org_id}/members/{membership_id}"
+        "/admin/v1/organizations/{org_id}/members/{membership_id}",
+        "/admin/v1/teams"
       ],
       "depends": []
     },
@@ -436,6 +441,7 @@
         "/admin/v1/teams/{team_id}/member-permissions",
         "/admin/v1/teams/{team_id}/logging-policy",
         "/admin/v1/tenant-defaults/team",
+        "/admin/v1/keys",
         "/admin/v1/spend"
       ],
       "depends": []

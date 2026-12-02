@@ -528,6 +528,7 @@
   "logs.sampled_notice": "Some rows stand for several requests: the gateway keeps a sample of them. Counts are scaled by the sample weight; treat sampled rows as an estimate.",
   "logs.cost_display_note": "cost_display on a request is a display value for that request. Money is read from the spend views only and never summed from request logs.",
   "usage.agent_spend_note": "Spend by agent is not part of the rollups: the gateway reports spend by team, organization, project, key, end user and tag.",
+  "projects.model_quota_note": "A project's model quota is the resource_budgets part of its limit policy (a budget per model). Set it with Set limit policy above; there is no separate quota route.",
   "fields.alias": "Alias",
   "fields.allowed_harnesses": "Allowed harnesses",
   "fields.allowed_plugins": "Allowed plugins",
