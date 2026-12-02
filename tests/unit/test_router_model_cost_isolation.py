@@ -16,6 +16,7 @@ import queue
 import re
 import sys
 import threading
+from collections import OrderedDict
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock, patch
@@ -4858,3 +4859,38 @@ model_list:
     assert isinstance(response, dict)
     usage: Final = response["usage"]
     assert recorder.costs == (pytest.approx(usage["input_tokens"] * 0.000004 + usage["output_tokens"] * 0.000020),)
+
+
+@pytest.mark.parametrize("load", ("constructor", "set_model_list"))
+def test_a_deployment_id_is_the_hash_of_the_litellm_params_as_passed(load: str) -> None:
+    litellm_params: Final = {
+        "model": "openai/gpt-x",
+        "api_key": "sk-fake",
+        "tools": [OrderedDict([("type", "function"), ("function", {"name": "f"})])],
+    }
+    model_list: Final = [{"model_name": "gpt-x", "litellm_params": litellm_params}]
+    router: Final = Router(model_list=model_list if load == "constructor" else [])
+    if load == "set_model_list":
+        router.set_model_list(model_list)
+
+    assert [d["model_info"]["id"] for d in router.get_model_list() or []] == [
+        Router.generate_model_id("gpt-x", litellm_params)
+    ]
+
+
+def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices() -> None:
+    shared_info: Final = ModelInfo(mode="chat")
+    opus: Final = Deployment(
+        model_name="claude-opus-5-5",
+        litellm_params=LiteLLM_Params(model="anthropic/claude-opus-5-5", api_key="sk-fake", input_cost_per_token=0.000004),
+        model_info=shared_info,
+    )
+    haiku: Final = Deployment(
+        model_name="claude-haiku-5-5",
+        litellm_params=LiteLLM_Params(
+            model="anthropic/claude-haiku-5-5", api_key="sk-fake", input_cost_per_token=0.0000001
+        ),
+        model_info=shared_info,
+    )
+
+    assert (opus.model_info.input_cost_per_token, haiku.model_info.input_cost_per_token) == (0.000004, 0.0000001)

@@ -29,7 +29,6 @@ _V = TypeVar("_V")
 
 ROUTER_ONLY_CALL_KWARGS: Final = frozenset({"silent_model", "include_fallback_errors"})
 _OBJECT_MAPPING_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
-_OBJECT_ITEMS_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
 def without_router_only_kwargs(kwargs: Mapping[str, _V]) -> dict[str, _V]:
@@ -37,21 +36,13 @@ def without_router_only_kwargs(kwargs: Mapping[str, _V]) -> dict[str, _V]:
 
 
 def detached(value: object, ancestors: frozenset[int] = frozenset()) -> object:
-    """``value`` with its plain containers (dict, list, tuple, set) copied, all the way down, so the
-    caller's own objects can't change the router afterwards. Other objects (clients, caches,
-    callbacks, pydantic models) are kept as they are."""
-    if not isinstance(value, (dict, list, tuple, set)) or id(value) in ancestors:
+    """``value`` with every plain dict reachable through plain dicts rebuilt as a new dict, so models that
+    share one YAML anchor each get their own copy. Everything else is left to the caller's deep copy."""
+    identity: Final = id(value)
+    if identity in ancestors or type(value) is not dict:
         return value
-    path: Final = ancestors | {id(value)}
-    if isinstance(value, dict):
-        return {key: detached(item, path) for key, item in _OBJECT_MAPPING_ADAPTER.validate_python(value).items()}
-    if isinstance(value, list):
-        return [detached(item, path) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value)]
-    if type(value) is tuple:
-        return tuple(detached(item, path) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value))
-    if isinstance(value, set):
-        return {detached(item, path) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value)}
-    return value
+    path: Final = ancestors | {identity}
+    return {key: detached(item, path) for key, item in _OBJECT_MAPPING_ADAPTER.validate_python(value).items()}
 
 
 def request_user_api_key_auth(request_kwargs: Mapping[str, object]) -> object:
