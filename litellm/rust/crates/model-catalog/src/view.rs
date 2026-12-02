@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use litellm_cost::adjust::CostConfig;
 use litellm_cost::candidates::{self, CandidateTable, NameForms, Registration, RowRef};
-use litellm_cost::price::Adjustments;
+use litellm_cost::price::{Adjustments, Charge};
 use litellm_cost::row::RowFacts;
 use litellm_llms_types::providers::bedrock::is_bedrock_cross_region_profile_of;
 use serde_json::Value;
@@ -17,16 +17,6 @@ use crate::lower::{BilledPrices, billed_prices};
 use crate::pricing::row_facts;
 use crate::resolve::{Candidates, ModelInfoLookup, lookup};
 use crate::wire::{EntryWire, Fields};
-
-/// The fields that price a call without being a `*cost_per*token*` field, from Python's `_NON_TOKEN_RATE_FIELDS`
-const NON_TOKEN_RATE_FIELDS: [&str; 6] = [
-    "cost_per_second",
-    "input_cost_per_second",
-    "output_cost_per_second",
-    "input_cost_per_query",
-    "input_cost_per_text_message",
-    "tiered_pricing",
-];
 
 /// A host's cost table: exact keys as `key in litellm.model_cost`, names folded as `get_model_cost_key`, and the
 /// fields of the row under a key
@@ -75,15 +65,18 @@ pub struct CatalogRow {
     pub lowered: Arc<LoweredRow>,
 }
 
-/// Port of Python's `_cost_map_entry_prices_anything`
-pub fn prices_anything(fields: &Fields) -> bool {
-    fields
-        .iter()
-        .any(|(field, value)| !value.is_null() && is_rate_field(field))
+/// What the prices `fields` list charge for, read as the catalog reads them, so a price it cannot read charges for
+/// nothing
+fn charges(fields: &Fields) -> BTreeSet<Charge> {
+    EntryWire::read(fields)
+        .charges()
+        .map(|(_, charge)| charge)
+        .collect()
 }
 
-fn is_rate_field(field: &str) -> bool {
-    NON_TOKEN_RATE_FIELDS.contains(&field) || field.contains("cost_per") && field.contains("token")
+/// Whether `fields` price a call on their own (`_cost_map_entry_prices_anything`)
+fn prices_a_call(fields: &Fields) -> bool {
+    charges(fields).contains(&Charge::Call)
 }
 
 impl LoweredRow {
@@ -134,7 +127,7 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
         match lookup(self.table, &self.context.rules, model, provider) {
             ModelInfoLookup::Row(key) => candidates::ModelInfoLookup::Row(key),
             ModelInfoLookup::Rule(rule) => candidates::ModelInfoLookup::Rule {
-                prices_anything: prices_anything(&rule),
+                prices_anything: prices_a_call(&rule),
             },
             ModelInfoLookup::Missing => candidates::ModelInfoLookup::Missing,
         }
@@ -143,7 +136,7 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
     fn prices_anything(&self, key: &str) -> bool {
         self.table
             .fields(key)
-            .is_some_and(|row| prices_anything(&row))
+            .is_some_and(|row| prices_a_call(&row))
     }
 
     fn registration(&self, key: &str) -> Registration {
@@ -156,11 +149,10 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
             .filter(|(field, value)| registered.contains(*field) && !value.is_null())
             .map(|(field, value)| (field.clone(), value.clone()))
             .collect();
+        let charges = charges(&written);
         match (
-            prices_anything(&written),
-            written
-                .keys()
-                .any(|field| field.starts_with("cache_") && field.contains("cost")),
+            charges.contains(&Charge::Call),
+            charges.contains(&Charge::Cache),
         ) {
             (true, _) => Registration::Priced,
             (false, true) => Registration::CacheRatesOnly,
@@ -257,17 +249,71 @@ mod tests {
         assert_eq!(found.map(|row| row.key), expected.map(|_| id.to_owned()));
     }
 
+    fn fields(row: Value) -> Fields {
+        let Value::Object(fields) = row else {
+            panic!("a row is an object")
+        };
+        fields
+    }
+
     #[rstest]
     #[case::token_rate(json!({"input_cost_per_token": 1e-6}), true)]
     #[case::unset_rate(json!({"input_cost_per_token": null}), false)]
     #[case::per_second(json!({"output_cost_per_second": 0.1}), true)]
-    #[case::tiered(json!({"tiered_pricing": []}), true)]
-    #[case::cache_rate_alone(json!({"cache_read_input_token_cost": 1e-7}), false)]
+    #[case::per_wall_clock_second(json!({"cost_per_second": 0.1}), true)]
+    #[case::per_character(json!({"input_cost_per_character": 1e-7}), true)]
+    #[case::per_image(json!({"output_cost_per_image": 0.04}), true)]
+    #[case::per_second_at_a_resolution(json!({"output_cost_per_second_720p": 0.1}), true)]
+    #[case::per_ocr_page(json!({"ocr_cost_per_page": 1e-3}), true)]
+    #[case::per_ocr_credit(json!({"ocr_cost_per_credit": 1e-3}), true)]
+    #[case::per_annotation_page(json!({"annotation_cost_per_page": 1e-3}), true)]
+    #[case::per_guardrail_unit(json!({"guardrail_cost_per_unit": {"contentPolicyUnits": 1.5e-4}}), true)]
+    #[case::per_video_clip(json!({"output_cost_per_video_clip": {"5s": {"720p": 0.15}}}), true)]
+    #[case::no_video_clips(json!({"output_cost_per_video_clip": {"5s": {}}}), false)]
+    #[case::token_tiers(json!({"tiered_pricing": [{"range": [0, 256000], "input_cost_per_token": 5e-8}]}), true)]
+    #[case::no_tiers(json!({"tiered_pricing": []}), false)]
+    #[case::cache_read_alone(json!({"cache_read_input_token_cost": 1e-7}), false)]
+    #[case::cache_write_alone(json!({"cache_creation_input_token_cost": 1e-7}), false)]
+    #[case::code_interpreter_alone(json!({"code_interpreter_cost_per_session": 0.03}), false)]
+    #[case::citations_alone(json!({"citation_cost_per_token": 2e-6}), false)]
+    #[case::maps_grounding_alone(json!({"google_maps_grounding_cost_per_query": 0.025}), false)]
+    #[case::browser_open_alone(json!({"browser_open_cost_per_request": 0.01}), false)]
+    #[case::additional_results_alone(json!({"cost_per_additional_result": 1e-3}), false)]
+    #[case::search_fee_alone(json!({"search_context_cost_per_query": {"search_context_size_low": 0.005}}), false)]
+    #[case::unreadable_rate(json!({"input_cost_per_token": "free"}), false)]
+    #[case::unknown_token_key(json!({"input_dbu_cost_per_token": 1e-6}), false)]
     #[case::no_rates(json!({"mode": "chat", "litellm_provider": "anthropic"}), false)]
-    fn prices_anything_matches_main(#[case] row: Value, #[case] expected: bool) {
-        let Value::Object(row) = row else {
-            panic!("a row is an object")
-        };
-        assert_eq!(prices_anything(&row), expected);
+    fn a_row_prices_a_call_when_a_price_it_lists_charges_for_the_call(
+        #[case] row: Value,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(prices_a_call(&fields(row)), expected);
+    }
+
+    #[rstest]
+    #[case::call_rate(json!({"input_cost_per_token": 1e-6, "cache_read_input_token_cost": 1e-7}), Registration::Priced)]
+    #[case::cache_rate(json!({"cache_read_input_token_cost": 1e-7}), Registration::CacheRatesOnly)]
+    #[case::explicit_cache_rate(json!({"explicit_cache_read_input_token_cost": 1e-7}), Registration::CacheRatesOnly)]
+    #[case::tool_fee(json!({"code_interpreter_cost_per_session": 0.03}), Registration::Unpriced)]
+    fn a_registration_is_read_by_what_its_written_prices_charge_for(
+        #[case] written: Value,
+        #[case] expected: Registration,
+    ) {
+        let written = fields(written);
+        let registered = written.keys().cloned().collect();
+        let table = Store::new(TestRows(
+            [(
+                "bedrock/test-model".to_owned(),
+                TestRow::new(written, registered),
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        let context = context(names(&[]));
+
+        assert_eq!(
+            CostLookup::new(&table, &context).registration("bedrock/test-model"),
+            expected
+        );
     }
 }
