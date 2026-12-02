@@ -5005,6 +5005,39 @@ def test_anthropic_oauth_credential_does_not_persist_into_next_provider_hop():
     assert "anthropic-version" not in shared_headers
 
 
+def test_embedding_keeps_one_calls_extra_headers_off_a_router_deployments_later_calls(
+    respx_mock: respx.MockRouter,
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "lyceum-embedding",
+                "litellm_params": {
+                    "model": "lyceum/qwen/qwen3-embedding-8b",
+                    "api_key": "lyceum-test-key",
+                    "headers": {"X-Org-Id": "org-1"},
+                },
+            }
+        ]
+    )
+    route: Final = respx_mock.post("https://api.lyceum.technology/openai/v1/embeddings").respond(
+        json={
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+            "model": "qwen/qwen3-embedding-8b",
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        }
+    )
+
+    router.embedding(model="lyceum-embedding", input=["first"], extra_headers={"X-Req": "a"})
+    router.embedding(model="lyceum-embedding", input=["second"])
+
+    first, second = (call.request.headers for call in route.calls)
+    assert first.get_list("x-req") == ["a"]
+    assert second.get_list("x-org-id") == ["org-1"]
+    assert "x-req" not in second
+
+
 STREAM_COST_MODEL = "gpt-4o"
 STREAMED_USAGE = {"prompt_tokens": 137, "completion_tokens": 42, "total_tokens": 179}
 
