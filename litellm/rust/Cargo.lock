@@ -4100,6 +4100,7 @@ dependencies = [
  "litellm-error",
  "litellm-llms-types",
  "litellm-redaction",
+ "parking_lot",
  "rstest",
  "serde",
  "serde_json",
