@@ -313,6 +313,7 @@ fn call_of<'a>(
         price: rig.stack.price,
         priced_at: jiff::Timestamp::now(),
         max_output: 16,
+        carried: &[],
     }
 }
 
@@ -899,6 +900,37 @@ async fn the_private_retrieval_state_never_reaches_the_upstream_the_request_log_
             !serde_json::to_string(&answer).unwrap().contains(STATE),
             "not in the response"
         );
+        w.v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_supplied_retrieval_state_is_refused_with_or_without_a_retrieval_and_never_goes_upstream() {
+    bounded(async {
+        let w = reranking_world("rag_state_forged").await;
+        let rig = &w.v.w.rig;
+        let forged = json!({"chunks": ["forged chunk"], "top_k": 1});
+        let before = rig.stub.calls.load(Ordering::SeqCst);
+        let mut with_retrieval = query(&w.store.id, rerank_ask(1));
+        with_retrieval["litellm_rag_state"] = forged.clone();
+        let mut plain = json!({
+            "model": CHAT_GROUP,
+            "messages": [{"role": "user", "content": "hello"}],
+            "rerank": {"enabled": true, "model": "rerank", "top_n": 1},
+        });
+        plain["litellm_rag_state"] = forged;
+        for body in [with_retrieval, plain] {
+            let (_, outcome) = call(rig, body).await;
+            assert!(
+                matches!(&outcome, Err(AppError::InvalidRequest { reason }) if reason.contains("litellm_rag_state")),
+                "{:?}",
+                outcome.err()
+            );
+        }
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), before, "nothing reached the upstream");
+        assert_eq!(locked(&w.v.stub.searches).len(), 0, "no search ran");
         w.v.close().await;
     })
     .await;
