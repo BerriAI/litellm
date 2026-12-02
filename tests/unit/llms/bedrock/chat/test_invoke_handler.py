@@ -2388,8 +2388,8 @@ async def test_aws_event_stream_decoder_aiter_bytes_closes_its_source_on_aclose(
 
 
 _TOOL_NAME_ROUTES: Final = (
-    pytest.param("bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0", id="converse"),
-    pytest.param("bedrock/invoke/us.amazon.nova-pro-v1:0", id="nova-invoke"),
+    pytest.param("bedrock/converse/us.anthropic.claude-sonnet-5-5", id="converse"),
+    pytest.param("bedrock/invoke/us.amazon.nova-2-lite-v1:0", id="nova-invoke"),
 )
 _GET_WEATHER_CALL_EVENTS: Final = (
     ("messageStart", {"role": "assistant"}),
@@ -2479,7 +2479,7 @@ async def test_streams_read_out_of_order_each_get_back_their_own_tool_names(
 async def test_a_stream_gets_back_its_tool_name_however_many_requests_run_before_it_is_read(
     _aws_test_credentials: None,
 ) -> None:
-    model: Final = "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    model: Final = "bedrock/converse/us.anthropic.claude-sonnet-5-5"
     held: Final = await _opened_weather_stream(model, "get.weather", async_mode=False)
     for index in range(100):
         await _streamed_tool_names(await _opened_weather_stream(model, f"tool.{index}", async_mode=False), False)
