@@ -67,6 +67,7 @@ mod search_tool;
 mod session;
 mod settings;
 mod smart_adaptive;
+mod smart_classifiers;
 mod smart_complexity;
 mod smart_quality;
 mod smart_routing_profile;
