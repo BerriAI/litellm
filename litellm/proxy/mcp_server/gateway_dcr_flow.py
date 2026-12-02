@@ -1597,9 +1597,7 @@ def assertion_credential_response(minted: MintedProxyCredential, scope: str | No
     with_agent: Final[_ProxyCredentialTokenResponse] = (
         unscoped if minted.agent_id is None else {**unscoped, "agent_id": minted.agent_id}
     )
-    credential: Final[_ProxyCredentialTokenResponse] = (
-        with_agent if scope is None else {**with_agent, "scope": scope}
-    )
+    credential: Final[_ProxyCredentialTokenResponse] = with_agent if scope is None else {**with_agent, "scope": scope}
     return JSONResponse(status_code=200, content=credential, headers=TOKEN_NO_CACHE_HEADERS)
 
 

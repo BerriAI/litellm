@@ -464,7 +464,9 @@ class AgentBudgetStore:
         budget: Final = row.for_period(now)
         await _increment_counter(
             self.prisma,
-            agent_budget_counter("agent", None, None, agent_row.agent_id, budget.budget_duration, budget.budget_reset_at),
+            agent_budget_counter(
+                "agent", None, None, agent_row.agent_id, budget.budget_duration, budget.budget_reset_at
+            ),
             spend,
         )
         if budget.budget_duration is not None and budget.budget_reset_at is not None:
@@ -477,9 +479,7 @@ class AgentBudgetStore:
                 },
             )
 
-    async def _record_team_agent_spend(
-        self, team_id: str, agent_id: str, spend: float, now: datetime
-    ) -> None:
+    async def _record_team_agent_spend(self, team_id: str, agent_id: str, spend: float, now: datetime) -> None:
         try:
             existing: Final = await self._db.litellm_teamagentspend.find_unique(
                 where={"team_id_agent_id": {"team_id": team_id, "agent_id": agent_id}}
@@ -565,9 +565,7 @@ class AgentBudgetStore:
                 exc_info=True,
             )
 
-    async def _record_user_agent_spend(
-        self, user_id: str, agent_id: str, spend: float, now: datetime
-    ) -> None:
+    async def _record_user_agent_spend(self, user_id: str, agent_id: str, spend: float, now: datetime) -> None:
         try:
             existing: Final = await self._db.litellm_useragentspend.find_unique(
                 where={"user_id_agent_id": {"user_id": user_id, "agent_id": agent_id}}

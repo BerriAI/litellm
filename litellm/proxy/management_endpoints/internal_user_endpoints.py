@@ -3388,9 +3388,7 @@ async def get_user_daily_activity(
         )
 
 
-async def _user_agent_budget_store(
-    user_id: str, auth: UserAPIKeyAuth, *, write: bool
-) -> AgentBudgetStore:
+async def _user_agent_budget_store(user_id: str, auth: UserAPIKeyAuth, *, write: bool) -> AgentBudgetStore:
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
     if prisma_client is None:
