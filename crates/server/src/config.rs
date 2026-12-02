@@ -537,6 +537,11 @@ pub(crate) struct ServerSection {
     /// Longest `/health/drain` waits for the work in flight.
     #[serde(deserialize_with = "de_duration")]
     pub(crate) drain_timeout: Duration,
+    /// Test hook: the named supervised loop is replaced by one that ends at once, so the
+    /// supervisor's reaction (ERROR line, not ready) can be exercised against a real process.
+    /// Unset in production; an unknown name is a configuration error.
+    #[serde(deserialize_with = "de_fault_end_task")]
+    pub(crate) fault_end_task: Option<String>,
     /// Requests per minute and client address that `event_logging` admits.
     #[serde(deserialize_with = "de_event_logging_limit")]
     pub(crate) event_logging_per_minute: NonZeroU32,
@@ -555,6 +560,7 @@ impl Default for ServerSection {
             header_read_timeout: Duration::from_secs(10),
             drain_token: None,
             drain_timeout: Duration::from_secs(30),
+            fault_end_task: None,
             event_logging_per_minute: NonZeroU32::new(DEFAULT_EVENT_LOGGING_PER_MINUTE)
                 .unwrap_or(NonZeroU32::MIN),
             inbound: InboundSection::default(),
@@ -610,6 +616,32 @@ fn de_event_logging_limit<'de, D: Deserializer<'de>>(d: D) -> Result<NonZeroU32,
         )));
     }
     Ok(limit)
+}
+
+/// The long-running loops the supervisor watches; the names are the `task` field of its ERROR
+/// line and the values `server.fault_end_task` accepts.
+pub(crate) const TASK_SCHEDULER: &str = "scheduler";
+pub(crate) const TASK_HEARTBEAT: &str = "heartbeat";
+pub(crate) const TASK_READINESS_PROBE: &str = "readiness_probe";
+pub(crate) const TASK_READINESS_PUBLISHER: &str = "readiness_publisher";
+pub(crate) const TASK_CONFIG_WATCHER: &str = "config_watcher";
+pub(crate) const TASK_CONFIG_RELOADER: &str = "config_reloader";
+pub(crate) const SUPERVISED_TASKS: [&str; 6] = [
+    TASK_SCHEDULER,
+    TASK_HEARTBEAT,
+    TASK_READINESS_PROBE,
+    TASK_READINESS_PUBLISHER,
+    TASK_CONFIG_WATCHER,
+    TASK_CONFIG_RELOADER,
+];
+
+fn de_fault_end_task<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        Some(name) if !SUPERVISED_TASKS.contains(&name.as_str()) => Err(de::Error::custom(
+            format!("must be one of: {}", SUPERVISED_TASKS.join(", ")),
+        )),
+        other => Ok(other),
+    }
 }
 
 /// Shortest accepted `server.drain_token`.
