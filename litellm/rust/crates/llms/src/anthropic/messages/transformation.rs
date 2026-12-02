@@ -202,6 +202,7 @@ impl MessagesDialect for AnthropicMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::Anthropic,
         );
         Ok((stripped, headers))

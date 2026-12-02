@@ -47,6 +47,11 @@ impl SigV4Signer {
         Self { clock, ..self }
     }
 
+    /// The AWS identity the requests are signed as.
+    pub fn access_key_id(&self) -> &str {
+        self.credentials.access_key_id()
+    }
+
     pub fn with_caller_headers(self, caller_headers: CallerSigningHeaders) -> Self {
         Self {
             caller_headers,
