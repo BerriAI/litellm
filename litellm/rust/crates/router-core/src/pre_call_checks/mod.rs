@@ -6,6 +6,7 @@
 //! the pick, `admit` runs on the picked deployment and may refuse it, and `settle` runs once the
 //! attempt's outcome is known. A check lacking a stage has no arm for it.
 
+mod encrypted_content_affinity;
 mod enforce_model_rate_limits;
 
 pub use enforce_model_rate_limits::{IoReservation, Taken};
@@ -102,6 +103,7 @@ pub fn core_runs(check: &OptionalPreCallCheck) -> bool {
 
 #[derive(Debug)]
 enum PreCallCheck {
+    EncryptedContentAffinity,
     EnforceModelRateLimits(enforce_model_rate_limits::EnforceModelRateLimits),
 }
 
@@ -110,13 +112,13 @@ impl PreCallCheck {
         use OptionalPreCallCheck::*;
         match check {
             EnforceModelRateLimits => Some(Self::EnforceModelRateLimits(Default::default())),
+            EncryptedContentAffinity => Some(Self::EncryptedContentAffinity),
             PromptCaching
             | RouterBudgetLimiting
             | ResponsesApiDeploymentCheck
             | DeploymentAffinity
             | SessionAffinity
             | ForwardClientHeadersByModelGroup
-            | EncryptedContentAffinity
             | Other(_) => None,
         }
     }
@@ -138,7 +140,9 @@ impl PreCallChecks {
     /// Whether any check has a `filter` stage, and so needs the host's [`FilterFacts`].
     pub(crate) fn filters(&self) -> bool {
         self.listed.iter().any(|check| match check {
-            PreCallCheck::EnforceModelRateLimits(_) => true,
+            PreCallCheck::EnforceModelRateLimits(_) | PreCallCheck::EncryptedContentAffinity => {
+                true
+            }
         })
     }
 
@@ -156,6 +160,9 @@ impl PreCallChecks {
                 PreCallCheck::EnforceModelRateLimits(check) => {
                     kept = check.filter(cache, kept, facts, now).await;
                 }
+                PreCallCheck::EncryptedContentAffinity => {
+                    kept = encrypted_content_affinity::filter(kept);
+                }
             }
         }
         Filtered { kept }
@@ -165,6 +172,7 @@ impl PreCallChecks {
     /// needs the host's [`IoTokenFacts`].
     pub(crate) fn reserves_io_tokens(&self, op: &Op, deployment: &Deployment) -> bool {
         self.listed.iter().any(|check| match check {
+            PreCallCheck::EncryptedContentAffinity => false,
             PreCallCheck::EnforceModelRateLimits(check) => check.reserves_io_tokens(op, deployment),
         })
     }
@@ -181,6 +189,7 @@ impl PreCallChecks {
         let mut admitted = Admitted::default();
         for check in self.listed.iter() {
             match check {
+                PreCallCheck::EncryptedContentAffinity => {}
                 PreCallCheck::EnforceModelRateLimits(check) => {
                     match check.admit(cache, deployment, &admission, now).await {
                         Ok(rate_limited) => admitted.rate_limited = rate_limited,
@@ -205,6 +214,7 @@ impl PreCallChecks {
     ) {
         for check in self.listed.iter() {
             match check {
+                PreCallCheck::EncryptedContentAffinity => {}
                 PreCallCheck::EnforceModelRateLimits(check) => {
                     check.settle(cache, &settled, now).await;
                 }

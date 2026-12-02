@@ -348,6 +348,8 @@ impl Sent {
 #[case::model_aliases("model_aliases")]
 #[case::router_setting_for_every_request("router_setting_for_every_request")]
 #[case::router_host_steps("router_host_steps")]
+#[case::encrypted_content_affinity("encrypted_content_affinity")]
+#[case::encrypted_content_affinity_disabled("encrypted_content_affinity_disabled")]
 #[case::callers("callers")]
 #[case::virtual_key_models("virtual_key_models")]
 #[case::user_api_key_cache_settings("user_api_key_cache_settings")]
