@@ -16,6 +16,7 @@ use crate::{
     error::Error,
     health_routing::WhenAllUnhealthy,
     host::{RouterHost, RouterRequest, RoutingContext, SelectStage},
+    pre_call_checks::FilterFacts,
     precall::PreCallFacts,
     registry::{Deployment, Registry, ResolveKind},
     resolve::{Caller, resolve_request},
@@ -532,6 +533,27 @@ impl<H: RouterHost> Call<'_, H> {
             healthy.retain(|d| !excluded.iter().any(|id| id.as_str() == Some(d.id.as_str())));
         }
         let request_order = request.target_order.filter(|_| !inputs.fallback_hop);
+        // The pre-call checks' `filter` stages run before the host's `callback_filters`, which then
+        // serve user `CustomLogger`s alone. Python ran each check's `async_filter_deployments` among
+        // those callbacks, in the order they were registered.
+        let checks = &self.core.config.pre_call_checks;
+        if checks.filters() && !inputs.count_only && !resolution.kind.is_single() {
+            let ctx = self.context(
+                snapshot,
+                op,
+                request,
+                &resolution.group,
+                name,
+                StrategyScope::Default,
+            );
+            let facts = FilterFacts {
+                turn_tokens: self.host.io_turn_tokens(&ctx, &healthy).await?,
+            };
+            healthy = checks
+                .filter(self.host.cache(), healthy, &facts, self.core.clock.now())
+                .await
+                .kept;
+        }
         // `async_callback_filter_deployments` runs after the cooldown and blocked filters on every
         // async candidate list but a deployment named by id and a listed pass-through pick.
         let preferred = if settings.callback_filters

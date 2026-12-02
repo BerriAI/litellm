@@ -140,6 +140,25 @@ async def test_a_served_request_counts_in_the_routers_usage_store_under_the_depl
 
 
 @pytest.mark.asyncio
+async def test_a_hand_registered_model_rate_limiting_check_warns_and_counts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
+
+    with pytest.warns(DeprecationWarning, match="ModelRateLimitingCheck is deprecated"):
+        legacy: Final = ModelRateLimitingCheck(usage=None)
+    monkeypatch.setattr(litellm, "callbacks", [legacy])
+    handle: Final = FakeUsageHandle(redis={})
+    router: Final = _router(_deployment("counted", "served", rpm=10, rpd=10, tpm=10_000, tpd=10_000), handle=handle)
+    try:
+        served: Final = await router.acompletion(model="limited", messages=_MESSAGES)
+    finally:
+        router.discard()
+
+    tokens: Final = served.usage.total_tokens  # pyright: ignore[reportAttributeAccessIssue]
+    assert [_count(handle, kind, "counted") for kind in ("rpm", "rpd", "tpm", "tpd")] == [1, 1, tokens, tokens]
+
+@pytest.mark.asyncio
 async def test_requests_another_worker_counted_in_redis_refuse_the_deployment() -> None:
     handle: Final = FakeUsageHandle(redis=dict.fromkeys(_windows("rpd", "shared"), 3))
     router: Final = _router(_deployment("shared", "served", rpd=3), handle=handle)
@@ -196,7 +215,6 @@ async def test_turning_model_rate_limits_off_and_on_at_runtime_stops_and_resumes
             await router.acompletion(model="limited", messages=_MESSAGES)
     finally:
         router.discard()
-
 
 @pytest.mark.asyncio
 async def test_turning_io_token_rate_limits_off_and_on_at_runtime_stops_and_resumes_enforcing() -> None:

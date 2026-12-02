@@ -49,8 +49,10 @@ ITPM_COUNTER_KEY: Final = "_litellm_itpm_counter"
 OTPM_COUNTER_KEY: Final = "_litellm_otpm_counter"
 IO_TOKEN_ATTEMPT_KEY: Final = "_litellm_io_token_attempt"
 IO_TOKEN_RESERVATION_ID_KEY: Final = "_litellm_io_token_reservation_id"
+ROUTER_IO_RESERVATION_KEY: Final = "_litellm_router_io_reservation"
 IO_TOKEN_RESERVATION_KEYS: Final = frozenset(
     {
+        ROUTER_IO_RESERVATION_KEY,
         ITPM_RESERVED_KEY,
         OTPM_RESERVED_KEY,
         ITPM_COUNTER_KEY,

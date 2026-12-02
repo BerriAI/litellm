@@ -159,6 +159,13 @@ pub trait RouterCache: Send + Sync {
         limit: f64,
     ) -> impl Future<Output = Result<Option<f64>, Error>> + Send;
 
+    /// The io token check's current count (`RouterUsage.shared_or_local`): every worker's, else
+    /// this worker's when that has none or cannot be read.
+    fn shared_limit_usage(
+        &self,
+        counter: &LimitCounter,
+    ) -> impl Future<Output = Result<Option<f64>, Error>> + Send;
+
     /// Add `amount` to `counter`, which lives for `ttl` from its first write, and answer its
     /// total, `None` when it could not be counted.
     fn add_limit_usage(
@@ -326,6 +333,10 @@ impl RouterCache for InMemoryRouterCache {
     }
 
     async fn limit_usage(&self, counter: &LimitCounter, _limit: f64) -> Result<Option<f64>, Error> {
+        Ok(self.count(&Counter::Limit(counter.clone())))
+    }
+
+    async fn shared_limit_usage(&self, counter: &LimitCounter) -> Result<Option<f64>, Error> {
         Ok(self.count(&Counter::Limit(counter.clone())))
     }
 

@@ -2560,6 +2560,59 @@ class TestManagedResponsesWSFirstMessage:
         assert processed == [subsequent]
 
 
+class TestManagedResponsesWSUsageSettlement:
+    @pytest.mark.asyncio
+    async def test_terminal_usage_settlement_finishes_before_cancelled_forwarding(self, monkeypatch: pytest.MonkeyPatch):
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        events: list[str] = []
+        recorded: Final[asyncio.Future[Mapping[str, object]]] = asyncio.get_running_loop().create_future()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        terminal = {"type": "response.completed", "response": {"usage": {"total_tokens": 7}}}
+
+        class Recorder:
+            async def settle_io(self, call_kwargs: Mapping[str, object], usage: object) -> None:
+                recorded.set_result(call_kwargs)
+                events.append("settle_started")
+                started.set()
+                await release.wait()
+                events.append("settled")
+
+        async def stream_response() -> AsyncIterator[object]:
+            yield terminal
+
+        async def stream(*, model: str, **kwargs: object) -> AsyncIterator[object]:
+            return stream_response()
+
+        async def send_text(message: str) -> None:
+            events.append("send_started")
+            started.set()
+            await release.wait()
+
+        monkeypatch.setattr(litellm, "aresponses", stream)
+        websocket = MagicMock()
+        websocket.send_text = send_text
+        handler = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="gpt-4o-mini",
+            logging_obj=MagicMock(),
+            turn_usage_recorder=Recorder(),
+        )
+
+        routing_metadata: Final = {"turn": "admitted"}
+        kwargs: Final[dict[str, object]] = {"metadata": {"turn": "caller"}, "litellm_metadata": routing_metadata}
+        task = asyncio.create_task(handler._stream_and_forward("gpt-4o-mini", kwargs))
+        await started.wait()
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert events == ["settle_started", "settled"]
+        assert recorded.result() == {"litellm_metadata": routing_metadata}
+
+
 class TestResponsesWSStreamingFirstMessage:
     @pytest.mark.asyncio
     async def test_client_to_backend_replays_first_message(self):

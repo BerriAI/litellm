@@ -145,6 +145,11 @@ class LimitUsageStep(_Step):
     limit: float
 
 
+class SharedLimitUsageStep(_Step):
+    op: Literal["shared_limit_usage"]
+    counter: LimitCounter
+
+
 class AddLimitUsageStep(_Step):
     op: Literal["add_limit_usage"]
     counter: LimitCounter
@@ -157,6 +162,7 @@ class AddLimitUsagesStep(_Step):
     increments: tuple[LimitIncrement, ...]
 
 
+LimitStep: TypeAlias = LimitUsageStep | SharedLimitUsageStep | AddLimitUsageStep | AddLimitUsagesStep
 StoreStep: TypeAlias = (
     CooldownsStep
     | PutCooldownStep
@@ -166,6 +172,7 @@ StoreStep: TypeAlias = (
     | UsageStep
     | HealthStatesStep
     | LimitUsageStep
+    | SharedLimitUsageStep
     | AddLimitUsageStep
     | AddLimitUsagesStep
 )
@@ -189,6 +196,7 @@ def service_target_of(step: StoreStep | LocalStep) -> str:
             | CountSuccessStep()
             | CountFailureStep()
             | LimitUsageStep()
+            | SharedLimitUsageStep()
             | AddLimitUsageStep()
             | AddLimitUsagesStep()
         ):
@@ -250,8 +258,18 @@ class RoutingStores:
                 return tuple(await self.usage.get_many(_usage_counters(window)))
             case HealthStatesStep():
                 return health_states_of(await self.health.async_get_states())
+            case LimitUsageStep() | SharedLimitUsageStep() | AddLimitUsageStep() | AddLimitUsagesStep():
+                return await self._answer_limit(step)
+            case _:
+                assert_never(step)
+
+    async def _answer_limit(self, step: LimitStep) -> object:
+        """A step of router-core's ``enforce_model_rate_limits`` counters."""
+        match step:
             case LimitUsageStep(counter=counter, limit=limit):
                 return await self.usage.current(counter.counter(), limit)
+            case SharedLimitUsageStep(counter=counter):
+                return await self.usage.shared_or_local(counter.counter())
             case AddLimitUsageStep(counter=counter, amount=amount, ttl=ttl):
                 return await self.usage.increment(counter.counter(), amount, int(ttl))
             case AddLimitUsagesStep(increments=increments):
@@ -282,8 +300,18 @@ class RoutingStores:
                 return tuple(self.usage.get_many_sync(_usage_counters(window)))
             case HealthStatesStep():
                 return health_states_of(self.health.get_states())
+            case LimitUsageStep() | SharedLimitUsageStep() | AddLimitUsageStep() | AddLimitUsagesStep():
+                return self._answer_limit_sync(step)
+            case _:
+                assert_never(step)
+
+    def _answer_limit_sync(self, step: LimitStep) -> object:
+        """``_answer_limit`` on a sync call."""
+        match step:
             case LimitUsageStep(counter=counter, limit=limit):
                 return self.usage.current_sync(counter.counter(), limit)
+            case SharedLimitUsageStep(counter=counter):
+                return self.usage.get_local(counter.counter())
             case AddLimitUsageStep(counter=counter, amount=amount, ttl=ttl):
                 return self.usage.increment_sync(counter.counter(), amount, int(ttl))
             case AddLimitUsagesStep(increments=increments):

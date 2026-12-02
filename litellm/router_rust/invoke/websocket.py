@@ -11,7 +11,6 @@ selectors, limiters and checks are the live Python objects the host keeps.
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from litellm._internal_context import request_parent_otel_span
@@ -19,6 +18,8 @@ from litellm._logging import verbose_router_logger
 from litellm.constants import USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import get_parent_otel_span_from_kwargs, without
 from litellm.router_rust.invoke.shaping import as_dict
+from litellm.router_rust.tokens_used import usage_tokens
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import claim_router_reservation
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     count_before_callbacks,
     find_deployment_metadata,
@@ -44,11 +45,23 @@ class TurnUsageRecorder:
     request_kwargs: Mapping[str, object]
     counted_a_turn: bool = field(default=False, init=False)
 
-    async def __call__(self, turn_litellm_params: Mapping[str, object], total_tokens: int) -> None:
+    async def __call__(self, turn_litellm_params: Mapping[str, object], usage: object) -> None:
+        await self.settle_io({"litellm_params": turn_litellm_params}, usage)
+        total_tokens: Final[object] = getattr(usage, "total_tokens", None)
         if await record_deployment_turn_usage(
-            self.core, self.model_group, self.request_kwargs, turn_litellm_params, total_tokens
+            self.core,
+            self.model_group,
+            self.request_kwargs,
+            turn_litellm_params,
+            total_tokens if isinstance(total_tokens, int) else 0,
         ):
             self.counted_a_turn = True
+
+    async def settle_io(self, turn_kwargs: Mapping[str, object], usage: object) -> None:
+        """Settle the io token reservation a finished turn's request carries on the tokens it used."""
+        reservation: Final = claim_router_reservation(turn_kwargs)
+        if reservation is not None:
+            await self.core.router.settle_io(reservation, usage_tokens(usage))
 
 
 def turn_usage_recorder(core: "EndpointCore", model_group: str, kwargs: Mapping[str, object]) -> TurnUsageRecorder:
@@ -161,23 +174,9 @@ async def admit_deployment_turn(
 ) -> Mapping[str, object]:
     """`async_admit_deployment_turn`."""
     from litellm import exceptions as litellm_exceptions
-    from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
-        async_admit_io_token_turn,
-        without_io_token_limits,
-    )
-    from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
-    from litellm.utils import get_utc_datetime
 
     deployment: Final = _deployment_as_configured_now(core, opened_on)
-    rate_limit_check: Final = next(
-        (callback for callback in core.routing_callbacks() if isinstance(callback, ModelRateLimitingCheck)),
-        None,
-    )
-    io_token_admission: Final[Mapping[str, object]] = (
-        MappingProxyType({})
-        if rate_limit_check is None
-        else await async_admit_io_token_turn(rate_limit_check.usage, deployment, get_utc_datetime(), turn_params)  # pyright: ignore[reportArgumentType]  # the configured deployment dict
-    )
+    io_token_admission: Final = await core.router.admit_io_turn(deployment, turn_params)
     budget_limiter: Final[object] = _budget_limiter(core)
     if budget_limiter is not None:
         try:
@@ -195,10 +194,7 @@ async def admit_deployment_turn(
                 category=litellm_exceptions.RateLimitErrorCategory.LITELLM_RATE_LIMIT,
             ) from e
     await _admit_turn_through_routing_strategy(core, model_group, deployment, request_kwargs)
-    await core.router.admit_turn(deployment)
-    await core.router.async_routing_strategy_pre_call_checks(
-        deployment=dict(without_io_token_limits(deployment)), parent_otel_span=None
-    )
+    await core.router.async_routing_strategy_pre_call_checks(deployment=dict(deployment), parent_otel_span=None)
     return io_token_admission
 
 

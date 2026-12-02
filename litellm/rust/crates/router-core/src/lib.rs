@@ -576,6 +576,35 @@ impl Router {
         }
     }
 
+    /// `async_admit_deployment_turn`'s checks: a later turn of a Responses websocket open on
+    /// `deployment_id` is admitted on `input_tokens`, as an attempt on it is. The reservation (of nothing) names the
+    /// windows its usage is charged to when the turn finishes; `None` without io token limits.
+    pub async fn admit_io_turn<C: RouterCache>(
+        &self,
+        cache: &C,
+        deployment_id: &str,
+        input_tokens: u64,
+    ) -> Result<Option<pre_call_checks::IoReservation>, Error> {
+        let snapshot = self.core.snapshot.load_full();
+        let Some(deployment) = snapshot.registry.deployment(deployment_id) else {
+            return Err(Error::UnknownModel {
+                model: deployment_id.to_owned(),
+            });
+        };
+        let admitted = self
+            .core
+            .config
+            .pre_call_checks
+            .admit(
+                cache,
+                &deployment,
+                pre_call_checks::Admission::Turn { input_tokens },
+                self.core.clock.now(),
+            )
+            .await?;
+        Ok(admitted.io_reservation().cloned())
+    }
+
     /// Settles an io token reservation a deferred stream's host held until the stream ended: on the
     /// split of the tokens it `used`, kept when they have none, and handed back when the stream
     /// `failed` having used none. The stream's tokens are logged apart from it (`report_success`).
@@ -679,24 +708,6 @@ impl Router {
                 self.health(cache).count_success(id).await.map(|()| true)
             })
             .await
-    }
-
-    /// `async_admit_deployment_turn`: a later turn of a Responses websocket open on `deployment_id`
-    /// passes the checks' `admit` stage, as an attempt on it does.
-    pub async fn admit_turn<C: RouterCache>(
-        &self,
-        cache: &C,
-        deployment_id: &str,
-    ) -> Result<(), Error> {
-        let Some(deployment) = self.core.snapshot.load().registry.deployment(deployment_id) else {
-            return Ok(());
-        };
-        self.core
-            .config
-            .pre_call_checks
-            .admit(cache, &deployment, None, self.core.clock.now())
-            .await
-            .map(|_| ())
     }
 
     /// Settle total tokens from a finished Responses websocket turn on its opened deployment.

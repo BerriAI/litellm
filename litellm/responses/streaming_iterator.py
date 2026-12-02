@@ -2683,7 +2683,16 @@ class GuardedResponsesWsFrame:
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
-ResponsesWsTurnUsageRecorder: TypeAlias = Callable[[Mapping[str, object], int], Awaitable[None]]
+
+
+class ResponsesWsTurnUsageRecorder(Protocol):
+    """Counts a finished Responses websocket turn against its deployment."""
+
+    async def __call__(self, turn_litellm_params: Mapping[str, object], usage: object) -> None: ...
+
+    async def settle_io(self, turn_kwargs: Mapping[str, object], usage: object) -> None:
+        """Settle only the io token reservation a finished turn's request carries."""
+        ...
 
 
 class ResponsesWsFrameRejection(ValueError):
@@ -3030,7 +3039,7 @@ class ResponsesWebSocketStreaming:
             usage: Final = ResponsesWebSocketTokenUsageProcessor.collect_and_combine_usage_from_responses_ws_results(
                 turn.events
             )
-            await _finish_even_if_cancelled(self.turn_usage_recorder(turn_litellm_params, usage.total_tokens))
+            await _finish_even_if_cancelled(self.turn_usage_recorder(turn_litellm_params, usage))
         except Exception as e:  # noqa: BLE001  # a turn not counted early is still counted by its logging
             verbose_logger.debug("Responses WS turn usage not counted before its terminal event: %s", e)
 
@@ -3534,12 +3543,14 @@ class ManagedResponsesWebSocketHandler:
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         managed_turn_accounting: ManagedTurnAccounting | None = None,
+        turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = None,
         **kwargs: object,
     ) -> None:
         self.managed_turn_accounting: Final = managed_turn_accounting
         self.websocket = websocket
         self.model = model
         self.frame_guard = frame_guard
+        self.turn_usage_recorder: Final = turn_usage_recorder
         self.on_unfinished_turn: Callable[[], None] | None = on_unfinished_turn
         self.guardrail_callbacks: tuple[PresidioGuardrailCallback, ...] = tuple(guardrail_callbacks or ())
         self._pii_tokens: Mapping[str, str] = {}
@@ -3926,8 +3937,8 @@ class ManagedResponsesWebSocketHandler:
                         terminal_event = _load_json_value(serialized)
                     except Exception:
                         pass
-                    if settle is not None and terminal_event is not None:
-                        await self._settle_finished_turn(terminal_event, settle)
+                    if terminal_event is not None:
+                        await _finish_even_if_cancelled(self._settle_turn_usage(call_kwargs, terminal_event, settle))
                 try:
                     await self.websocket.send_text(self._unmask_for_client(serialized))
                 except Exception as send_exc:
@@ -3948,7 +3959,7 @@ class ManagedResponsesWebSocketHandler:
         try:
             usage: Final = reply_usage(terminal_event.get("response"))
             if usage is not None:
-                await _finish_even_if_cancelled(settle(usage.total_tokens))
+                await settle(usage.total_tokens)
         except Exception as exc:  # noqa: BLE001  # a counter write must not prevent delivery of a finished response
             verbose_logger.debug("ManagedResponsesWS: could not count deployment tokens: %s", exc)
 
@@ -4095,6 +4106,20 @@ class ManagedResponsesWebSocketHandler:
             return
 
         self._save_turn_history(terminal_event, prior_history, current_messages)
+
+    async def _settle_turn_usage(
+        self, call_kwargs: Mapping[str, object], terminal_event: object, settle: SettleManagedTurn | None
+    ) -> None:
+        if settle is not None:
+            await self._settle_finished_turn(terminal_event, settle)
+        if self.turn_usage_recorder is None or not _is_json_object(terminal_event):
+            return
+        response: Final = terminal_event.get("response")
+        usage: Final = response.get("usage") if _is_json_object(response) else None
+        try:
+            await self.turn_usage_recorder.settle_io({"litellm_metadata": call_kwargs.get("litellm_metadata")}, usage)
+        except Exception as e:  # noqa: BLE001  # a turn's io tokens not settled never fail the turn
+            verbose_logger.debug("ManagedResponsesWS: turn io tokens not settled: %s", e)
 
     # ------------------------------------------------------------------
     # Main entry point

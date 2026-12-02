@@ -5,4 +5,4 @@
 - The host runs every check `core_runs` leaves out, and the gateway sends a config naming any of them to Python (`gateway/src/admit/checks/router.rs`, `checked_by_the_host`)
 - Checks run in config order and the first refusal ends the attempt. A refusal is an `Error::Attempt` raised by `RaisedBy::PreCallCheck`, so retries and fallbacks treat it like any attempt failure
 - A check’s state lives on its `Check` value. Shared counters go through `RouterCache` on the same keys Python writes. A cache error lets the request through
-- Porting a check takes a new file, a `PreCallCheck::of` arm and its stage arms, with an end-to-end test in `gateway-inference/tests/<check>.rs`, all in one PR
+- Porting a check takes a new file, a `PreCallCheck::of` arm and its stage arms, with an end-to-end test in `gateway-inference/tests/<check>.rs`, all in one PR. Once the core runs a check for the Python host too, its Python class becomes a deprecated shell (`litellm/router_utils/pre_call_checks/AGENTS.md`)

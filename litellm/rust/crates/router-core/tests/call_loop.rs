@@ -219,6 +219,13 @@ impl RouterCache for RecordingCache {
         self.inner.limit_usage(counter, limit).await
     }
 
+    async fn shared_limit_usage(
+        &self,
+        counter: &LimitCounter,
+    ) -> Result<Option<f64>, litellm_cache::Error> {
+        self.inner.shared_limit_usage(counter).await
+    }
+
     async fn add_limit_usage(
         &self,
         counter: &LimitCounter,

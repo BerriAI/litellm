@@ -1,0 +1,3 @@
+- A check router-core runs for the Python proxy (`core_runs` in `litellm/rust/crates/router-core/src/pre_call_checks/mod.rs`) keeps its class here at the same import path, as a deprecated shell. The shell holds none of the check's logic. Its constructor accepts the old arguments and raises a `DeprecationWarning` naming the config entry that replaces it, and it overrides no hook, so a copy a user registers by hand enforces nothing a second time. `model_rate_limit_check.py` is the example
+- The router never registers a shell. `router_rust/steps/callbacks.py` hands the check's name to router-core instead
+- Module-level helpers other modules still import stay in their module until nothing imports them

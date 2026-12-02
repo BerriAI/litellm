@@ -214,7 +214,7 @@ fn limit(kind: LimitKind, window: &str) -> LimitCounter {
     }
 }
 
-/// The io token windows are the router's own counters, as `ModelRateLimitingCheck` keys them.
+/// The io token windows are the router's own `global_router` counters.
 #[rstest]
 #[case::input(
     LimitKind::Itpm,

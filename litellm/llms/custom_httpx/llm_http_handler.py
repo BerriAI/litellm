@@ -7514,6 +7514,7 @@ class BaseLLMHTTPHandler:
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
                 managed_turn_accounting=managed_turn_accounting,
+                turn_usage_recorder=turn_usage_recorder,
                 **kwargs,
             )
             return await handler.run()

@@ -34,6 +34,7 @@ from litellm.router_config import build_router_config
 from litellm.router_python_host import PythonHost
 from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
 from litellm.types.litellm_params import RoutingStrategyName
+from litellm.types.llms.openai import ResponseAPIUsage
 from litellm.types.router import AlertingConfig, Deployment, DeploymentTypedDict, LiteLLM_Params, ModelInfo
 from litellm.types.utils import (
     CallTypes,
@@ -422,6 +423,9 @@ def _websocket_connection(model_name: str) -> Logging:
     )
 
 
+_TURN_USAGE_35: Final = ResponseAPIUsage(input_tokens=30, output_tokens=5, total_tokens=35)
+
+
 async def _websocket_turn_hooks(
     monkeypatch: pytest.MonkeyPatch, router: Router, model_name: str
 ) -> tuple[dict[str, object], ResponsesWsTurnAdmission, ResponsesWsTurnUsageRecorder]:
@@ -464,10 +468,10 @@ async def test_finished_websocket_turn_settles_deployment_tpm_before_the_next_tu
 
     try:
         await admit_turn({})
-        await record_turn(_open_websocket_turn(routed, "first").litellm_params, 35)
+        await record_turn(_open_websocket_turn(routed, "first").litellm_params, _TURN_USAGE_35)
         assert _deployment_tpm_total(router, deployment_id, model) == 35
         await admit_turn({})
-        await record_turn(_open_websocket_turn(routed, "second").litellm_params, 35)
+        await record_turn(_open_websocket_turn(routed, "second").litellm_params, _TURN_USAGE_35)
         assert _deployment_tpm_total(router, deployment_id, model) == 70
         with pytest.raises(litellm.RateLimitError):
             await admit_turn({})
@@ -484,7 +488,7 @@ async def test_usage_based_routing_refuses_the_next_websocket_turn_before_the_fi
     routed, admit_turn, record_turn = await _websocket_turn_hooks(monkeypatch, router, "ws-tpm-v2-early")
     await admit_turn({})
 
-    await record_turn(_open_websocket_turn(routed, "ws-tpm-v2-early-turn").litellm_params, 35)
+    await record_turn(_open_websocket_turn(routed, "ws-tpm-v2-early-turn").litellm_params, _TURN_USAGE_35)
 
     with pytest.raises(litellm.RateLimitError, match="ws-tpm-v2-early"):
         await admit_turn({})
@@ -501,13 +505,13 @@ async def test_websocket_turn_counted_before_its_logging_is_not_counted_again_wh
     await admit_turn({})
     first_turn: Final = _open_websocket_turn(routed, "ws-tpm-v2-once-first")
 
-    await record_turn(first_turn.litellm_params, 35)
+    await record_turn(first_turn.litellm_params, _TURN_USAGE_35)
     assert await _usage_after(router, "ws-tpm-v2-once", opened) == (35, 1)
     await _complete_35_token_turn(first_turn)
 
     assert await _usage_after(router, "ws-tpm-v2-once", opened) == (35, 1)
     await admit_turn({})
-    await record_turn(_open_websocket_turn(routed, "ws-tpm-v2-once-second").litellm_params, 35)
+    await record_turn(_open_websocket_turn(routed, "ws-tpm-v2-once-second").litellm_params, _TURN_USAGE_35)
     with pytest.raises(litellm.RateLimitError, match="ws-tpm-v2-once"):
         await admit_turn({})
 
@@ -566,7 +570,7 @@ async def test_usage_based_routing_counts_a_websocket_turn_whose_early_count_fai
     await admit_turn({})
     turn: Final = _open_websocket_turn(routed, "ws-tpm-v2-count-fails-turn")
 
-    await record_turn(turn.litellm_params, 35)
+    await record_turn(turn.litellm_params, _TURN_USAGE_35)
     await admit_turn({})
     await _complete_35_token_turn(turn)
 
@@ -584,7 +588,7 @@ async def test_websocket_turn_counts_its_tokens_against_its_deployment_once(
     opened: Final = await _usage_now(router, "gpt-5-mini")
     turn: Final = _open_websocket_turn(routed, "ws-default-routing-turn")
 
-    await record_turn(turn.litellm_params, 35)
+    await record_turn(turn.litellm_params, _TURN_USAGE_35)
     assert await _usage_after(router, "gpt-5-mini", opened) == (35, 1)
     await _complete_35_token_turn(turn)
 
@@ -614,7 +618,7 @@ async def test_websocket_counts_one_router_request_per_counted_turn_or_one_for_t
     async def _aresponses_websocket(*, turn_usage_recorder: ResponsesWsTurnUsageRecorder, **kwargs: object) -> None:
         for index, turn in enumerate(turns):
             await turn_usage_recorder(
-                _open_websocket_turn({**kwargs, **turn}, f"ws-requests-turn-{index}").litellm_params, 35
+                _open_websocket_turn({**kwargs, **turn}, f"ws-requests-turn-{index}").litellm_params, _TURN_USAGE_35
             )
 
     monkeypatch.setattr(litellm, "_aresponses_websocket", _aresponses_websocket)
@@ -642,7 +646,7 @@ async def test_websocket_turn_not_attributed_to_a_deployment_does_not_throttle_t
         "ws-tpm-v2-unrouted-turn",
     )
 
-    await record_turn(turn.litellm_params, 35)
+    await record_turn(turn.litellm_params, _TURN_USAGE_35)
 
     await admit_turn({})
     assert (await _usage_after(router, "ws-tpm-v2-unrouted", opened))[0] == 0
@@ -2080,8 +2084,8 @@ async def test_discard_purges_optional_pre_call_checks_from_event_lists_after_se
 
 
 def test_discard_registers_same_config_survivor_optional_pre_call_checks():
-    retired: Final = Router(model_list=_GROUPED_MODEL_LIST, optional_pre_call_checks=["enforce_model_rate_limits"])
-    survivor: Final = Router(model_list=_GROUPED_MODEL_LIST, optional_pre_call_checks=["enforce_model_rate_limits"])
+    retired: Final = Router(model_list=_GROUPED_MODEL_LIST, optional_pre_call_checks=["prompt_caching"])
+    survivor: Final = Router(model_list=_GROUPED_MODEL_LIST, optional_pre_call_checks=["prompt_caching"])
 
     retired.discard()
 
