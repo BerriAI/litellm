@@ -140,7 +140,7 @@ tier = "T1"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "the anthropic adapter serves no text completion route"
+reason = "the wire is documented in the reference gateway (litellm/llms/anthropic/completion, anthropic_pt Human and Assistant rendering, completion and stop_reason fields) but the catalog prices no claude-2 or claude-instant-1 text model, so every call would be refused at admission and the route would be unreachable code; not implemented until a price source exists"
 
 [[row]]
 id = "anyscale"
@@ -1984,7 +1984,7 @@ tier = "T2"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "the sagemaker adapter serves the TGI payload only and this variant is not implemented"
+reason = "the wire is documented in the reference gateway (litellm/llms/sagemaker/chat and nova: OpenAI-shaped messages body, SigV4, inference component header, AWS event stream for streaming) but the sagemaker adapter serves the TGI payload only and this variant needs its own backend with event-stream decoding; recorded as a code gap with evidence, not implemented in this change"
 
 [[row]]
 id = "sagemaker_nova"
@@ -1996,7 +1996,7 @@ tier = "T2"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "the sagemaker adapter serves the TGI payload only and this variant is not implemented"
+reason = "the wire is documented in the reference gateway (litellm/llms/sagemaker/chat and nova: OpenAI-shaped messages body, SigV4, inference component header, AWS event stream for streaming) but the sagemaker adapter serves the TGI payload only and this variant needs its own backend with event-stream decoding; recorded as a code gap with evidence, not implemented in this change"
 
 [[row]]
 id = "sail"
@@ -2424,10 +2424,10 @@ crate = "infra-providers-google"
 mode = "cloud"
 task = "Task 37（F2）"
 tier = "T2"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "the vertex adapter has no v1beta1 route selection"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "vllm"
