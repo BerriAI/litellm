@@ -114,3 +114,8 @@ fn legacy_callback_route_parity() {
 fn legacy_external_connector_route_parity() {
     assert_parity("g40-connectors.toml", 2);
 }
+
+#[test]
+fn legacy_alerting_and_email_route_parity() {
+    assert_parity("g41-alerting.toml", 4);
+}
