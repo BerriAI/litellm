@@ -547,6 +547,7 @@ impl Rig {
             upstream_credential: None,
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
+            client_ip: None,
         };
         let admission = Arc::new(stack.service_with(stack.cfg));
         let pipeline = Self::pipeline(&stack, &up, &catalog, admission);
@@ -1324,6 +1325,10 @@ async fn every_tool_call_runs_inside_an_mcp_request_span() {
 
 mod tool_policy {
     use super::*;
+    use litellm_app::request_log::{PolicyCache, RequestLogHook};
+    use litellm_domain::admin::settings::BodyMode;
+    use litellm_domain::request_log::{RequestLogRecord, RetentionPolicy};
+    use litellm_ports::request_log::{BodyPayload, PolicyRows, RequestLogSink};
     use litellm_infra_postgres::revision::bump;
     use litellm_ports::config::ConfigScope;
 
@@ -1601,6 +1606,262 @@ mod tool_policy {
                 error,
                 litellm_app::mcp::catalog::CatalogError::PolicyUnavailable
             );
+            rig.close().await;
+        })
+        .await;
+    }
+
+    type Logged = Mutex<Vec<(RequestLogRecord, Option<BodyPayload>)>>;
+
+    #[derive(Default)]
+    struct LogSink(Logged);
+
+    impl RequestLogSink for LogSink {
+        fn try_record(&self, record: RequestLogRecord, body: Option<BodyPayload>) {
+            self.0.lock().unwrap().push((record, body));
+        }
+    }
+
+    struct Fixed(u64);
+
+    impl litellm_ports::clock::RandomDraw for Fixed {
+        fn draw(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn logging_hook(sink: Arc<LogSink>, mode: BodyMode) -> Arc<RequestLogHook> {
+        let policies = PolicyCache::new();
+        policies.apply(PolicyRows {
+            platform: Some(RetentionPolicy {
+                body_mode: mode,
+                ..Default::default()
+            }),
+            orgs: Vec::new(),
+            teams: Vec::new(),
+        });
+        RequestLogHook::new(
+            sink,
+            Arc::new(policies),
+            litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+            litellm_domain::request_log::AuthFailureDetailLimiter::new(50, 20),
+            Arc::new(Fixed(0)),
+            Arc::new(SystemClock),
+            uuid::Uuid::nil(),
+        )
+    }
+
+    /// The rig's pipeline with the request log hook added, and a caller that has a client address.
+    fn logged(rig: &Rig, hook: Arc<RequestLogHook>) -> (Pipeline, McpPrincipal) {
+        let admission = Arc::new(rig.stack.service_with(rig.stack.cfg));
+        let pipeline = Rig::pipeline(&rig.stack, &rig.up, &rig.catalog, admission)
+            .with_request_log(hook);
+        let principal = McpPrincipal {
+            client_ip: Some(std::net::IpAddr::from([10, 1, 1, 1])),
+            ..rig.principal.clone()
+        };
+        (pipeline, principal)
+    }
+
+    async fn records(sink: &LogSink, n: usize) -> Vec<(RequestLogRecord, Option<BodyPayload>)> {
+        for _ in 0..100 {
+            {
+                let seen = sink.0.lock().unwrap();
+                if seen.len() >= n {
+                    return seen.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("fewer than {n} records arrived");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_tool_call_is_recorded_with_its_tool_server_principal_cost_and_the_billing_request_id()
+    {
+        bounded(async {
+            let rig = Rig::open("mcp_log_one", e2e::Setup::default(), priced()).await;
+            let sink = Arc::new(LogSink::default());
+            let (pipeline, principal) = logged(&rig, logging_hook(sink.clone(), BodyMode::All));
+            // A `tools/list` is not a tool call and writes nothing.
+            rig.catalog
+                .list_tools(&principal, &RouteScope::Aggregate, None)
+                .await
+                .unwrap();
+            pipeline
+                .call(
+                    &principal,
+                    &RouteScope::Aggregate,
+                    Rig::request("echo", json!({"text": "hi"})),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let seen = records(&sink, 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(sink.0.lock().unwrap().len(), 1, "one record for one call");
+            let (record, body) = &seen[0];
+            assert_eq!(record.surface, litellm_domain::request_log::Surface::Mcp);
+            assert_eq!(record.route_family.as_str(), "mcp");
+            assert_eq!(record.outcome, litellm_domain::request_log::Outcome::Success);
+            // The columns `GET /admin/v1/tools/{id}/logs` filters on.
+            assert_eq!(record.mcp_server_id, Some(rig.stack.server));
+            assert_eq!(record.tool_name.as_deref(), Some("echo"));
+            assert_eq!(record.key_id, rig.principal.principal.key);
+            assert_eq!(record.org_id, Some(rig.principal.principal.org));
+            assert_eq!(record.team_id, Some(rig.principal.principal.team));
+            assert_eq!(
+                record.cost_display.map(|c| c.to_string()),
+                Some("0.25".to_owned())
+            );
+            assert_eq!(record.client_ip, Some(std::net::IpAddr::from([10, 1, 1, 1])));
+            // The record carries the id the ledger booked the call under.
+            let booked = sqlx::query_scalar!(
+                r#"SELECT request_id AS "request_id!" FROM billing_operations"#
+            )
+            .fetch_all(&rig.stack.fx.h.pool)
+            .await
+            .unwrap();
+            assert_eq!(booked, vec![to_uuid(record.request_id.ulid())]);
+            // No guardrail layer is known to apply, so the body is not stored under this fixture's
+            // hooks either: they say nothing about their guardrails.
+            assert!(body.is_none() && !record.body_stored);
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_batch_of_two_calls_gives_two_records_with_two_request_ids() {
+        bounded(async {
+            let rig = Rig::open("mcp_log_batch", e2e::Setup::default(), priced()).await;
+            let sink = Arc::new(LogSink::default());
+            let (pipeline, principal) = logged(&rig, logging_hook(sink.clone(), BodyMode::None));
+            let one = pipeline.call(
+                &principal,
+                &RouteScope::Aggregate,
+                Rig::request("echo", json!({"text": "one"})),
+                CancellationToken::new(),
+            );
+            let two = pipeline.call(
+                &principal,
+                &RouteScope::Aggregate,
+                Rig::request("echo", json!({"text": "two"})),
+                CancellationToken::new(),
+            );
+            let (one, two) = tokio::join!(one, two);
+            one.unwrap();
+            two.unwrap();
+            let seen = records(&sink, 2).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(sink.0.lock().unwrap().len(), 2);
+            assert_ne!(seen[0].0.request_id, seen[1].0.request_id);
+            assert!(seen.iter().all(|(r, _)| r.tool_name.as_deref() == Some("echo")));
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_refused_tool_call_is_recorded_under_errors_only_with_its_refusal() {
+        bounded(async {
+            let mut rig = Rig::open("mcp_log_refused", e2e::Setup::default(), priced()).await;
+            rig.call(json!({"text": "warm"})).await.unwrap();
+            rig.set_policy("echo", "deny").await;
+            let sink = Arc::new(LogSink::default());
+            let (pipeline, principal) =
+                logged(&rig, logging_hook(sink.clone(), BodyMode::ErrorsOnly));
+            let refused = pipeline
+                .call(
+                    &principal,
+                    &RouteScope::Aggregate,
+                    Rig::request("echo", json!({"text": "no"})),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refused, McpCallError::PolicyDenied);
+            // A call to a tool the caller cannot see is refused too, before any tool is known.
+            let unknown = pipeline
+                .call(
+                    &principal,
+                    &RouteScope::Aggregate,
+                    Rig::request("no_such_tool", json!({})),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(unknown, McpCallError::UnknownTool);
+            let seen = records(&sink, 2).await;
+            let denied = seen
+                .iter()
+                .map(|(r, _)| r)
+                .find(|r| r.error_code.as_deref() == Some("tool_denied"))
+                .expect("the policy refusal is recorded");
+            assert_eq!(
+                denied.outcome,
+                litellm_domain::request_log::Outcome::RejectedForbidden
+            );
+            assert_eq!(denied.http_status, 403);
+            assert_eq!(denied.tool_name.as_deref(), Some("echo"));
+            let missing = seen
+                .iter()
+                .map(|(r, _)| r)
+                .find(|r| r.error_code.as_deref() == Some("unknown_tool"))
+                .expect("the unknown tool is recorded");
+            assert_eq!(missing.tool_name, None, "no tool was resolved");
+            assert_eq!(missing.http_status, 404);
+            assert!(
+                seen.iter().all(|(_, body)| body.is_none()),
+                "the guardrails of these hooks are unknown, so no body is kept"
+            );
+            rig.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn a_call_inside_a_logged_request_adds_no_record_of_its_own_and_a_caller_without_an_address_none()
+     {
+        bounded(async {
+            let rig = Rig::open("mcp_log_nested", e2e::Setup::default(), priced()).await;
+            let sink = Arc::new(LogSink::default());
+            let hook = logging_hook(sink.clone(), BodyMode::None);
+            let (pipeline, principal) = logged(&rig, Arc::clone(&hook));
+            let outer = hook.begin(
+                std::net::IpAddr::from([10, 2, 2, 2]),
+                None,
+                litellm_domain::request_log::Surface::Inference,
+                litellm_domain::request_log::RouteFamily::new("chat").unwrap(),
+            );
+            outer
+                .scope(pipeline.call(
+                    &principal,
+                    &RouteScope::Aggregate,
+                    Rig::request("echo", json!({"text": "inside"})),
+                    CancellationToken::new(),
+                ))
+                .await
+                .unwrap();
+            let anonymous = McpPrincipal {
+                client_ip: None,
+                ..principal.clone()
+            };
+            pipeline
+                .call(
+                    &anonymous,
+                    &RouteScope::Aggregate,
+                    Rig::request("echo", json!({"text": "no address"})),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(sink.0.lock().unwrap().is_empty());
             rig.close().await;
         })
         .await;

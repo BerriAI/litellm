@@ -33,7 +33,7 @@ use super::resolver::Disclosure;
 use super::runner::{GuardrailInstance, RequestModels, RunCtx, RunOutcome};
 use crate::config::SnapshotHandle;
 use crate::mcp::{
-    DuringVerdict, FrozenMcpHooks, HookCall, HookRefusal, McpCallHooks, McpPrincipal, PostVerdict,
+    DuringVerdict, FrozenMcpHooks, HookCall, HookGuardrails, HookRefusal, McpCallHooks, McpPrincipal, PostVerdict,
     PreVerdict, ScanUnavailable,
 };
 
@@ -616,5 +616,15 @@ impl FrozenMcpHooks for FrozenGuardrails {
                 }
             }
         })
+    }
+
+    fn guardrails(&self) -> HookGuardrails {
+        match self.mounted.get() {
+            Some(Some(mounted)) if MCP_MODES.iter().all(|mode| mounted.set(*mode).is_none()) => {
+                HookGuardrails::None
+            }
+            Some(Some(_)) => HookGuardrails::Bound,
+            _ => HookGuardrails::Unknown,
+        }
     }
 }

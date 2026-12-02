@@ -901,6 +901,7 @@ async fn start(
                         snapshot.clone(),
                     ),
                     auth_headers: identity.auth_headers(),
+                    request_log: request_log.clone(),
                 },
                 life.tasks(),
             )
