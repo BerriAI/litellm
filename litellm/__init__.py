@@ -703,6 +703,7 @@ moonshot_models: Set = set()
 publicai_models: Set = set()
 darkbloom_models: Set = set()
 resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+nodecode_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 v0_models: Set = set()
 morph_models: Set = set()
 lambda_ai_models: Set = set()
@@ -994,6 +995,8 @@ def _populate_provider_model_sets(model_cost_map: Mapping[str, Mapping[str, obje
             darkbloom_models.add(key)
         elif value.get("litellm_provider") == "resetdata":
             resetdata_models.add(key)
+        elif value.get("litellm_provider") == "nodecode":
+            nodecode_models.add(key)
         elif value.get("litellm_provider") == "v0":
             v0_models.add(key)
         elif value.get("litellm_provider") == "morph":
@@ -1167,6 +1170,7 @@ model_list = list(
     | publicai_models
     | darkbloom_models
     | resetdata_models
+    | nodecode_models
     | v0_models
     | morph_models
     | lambda_ai_models
@@ -1285,6 +1289,7 @@ def _build_models_by_provider() -> dict:
         "publicai": publicai_models,
         "darkbloom": darkbloom_models,
         "resetdata": resetdata_models,
+        "nodecode": nodecode_models,
         "v0": v0_models,
         "morph": morph_models,
         "lambda_ai": lambda_ai_models,
