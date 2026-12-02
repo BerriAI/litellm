@@ -1916,6 +1916,10 @@ Responses 查缓存之前先验证 `previous_response_id` 的存在、有效期�
 - **续写拼接的响应不写缓存**（§8.3 的提交点后续写，D46）：续写结果来自两个 deployment，不满足上文"来源记录"要求的单一来源授权；写缓存只在输出检查与账本提交成功之后，对 `SettleOutcome::Existing` 不写。流式请求在 P3 不读不写缓存，因为还没有把 chunk 聚合为完整响应的聚合器（聚合器与流式缓存命中回放归 Task 42），聚合器出现后必须继续排除续写拼接的响应。
 - **数据保留检查的已定规则 [用户决定，2026-11-05]**：上文"存储前经过组织的数据保留策略检查"定义为对缓存条目 TTL 的上限：写入时取 `min(缓存 TTL, 该组织的请求日志保留期, 该 team 的 body_retention_days)`（保留期概念沿用 §8.19.8 与 §8.26.4，不新增字段）。任一保留期为 0 等价于不缓存，不调用 `put`。TTL 在写入时计算，读取时不再检查。该规则由实现任务 P3 Task 45b 接入 `app::cache`，在其完成前 P3 的缓存写入不受组织保留设置约束，本项不得标记为已验收（E-T21-1 原登记的设计缺口由此关闭）。
 
+**实现期回写（P9 Task 36、37，计划 OD-1、OD-2、D16，未编译）** **[设计方决定]**：
+- **语义缓存**在精确缓存未命中后查找（步骤 5b），流式、mock、BYOK、内部子调用不读不写。只有以纯文本用户轮结尾的请求有语义形态；命名空间 = team 与"最后一问被置空后的请求"的精确缓存键摘要（含 group、路由与插件版本、控制项、采样参数、其余历史），匹配只在同一命名空间内；阈值 `cache_policy.semantic.threshold_milli`（1 至 1000，必填，无默认）与 embedding model group 同在该子结构，缺省则该 group 不启用。条目值（含写入时刻）用 team DEK 加密并以命名空间与条目 id 作 AAD，向量明文不含正文。命中与精确缓存共用同一个逐次授权函数 `cache::authorize_entry` 与同一个保留期函数 `cache::entry_ttl`；任何失败（embedding、后端、解密、解码、授权）都是 miss。查询 embedding 作为已准入请求的子调用（`SubCallRunner::embed`，origin `system`）单独准入与结算，命中本身走精确缓存的零费用结算。后端：redis 与 valkey（每命名空间五个同 hash tag 的键，进程内排序，默认 1000 条，超限淘汰最旧，过期按服务器时间）、qdrant（REST，单 collection，payload 过滤命名空间与过期）。
+- **对象存储缓存**为 L2 `CacheStore` 的另一种实现，由 `[cache.object]` 选择并替代 Redis：对象键 `cache/<team>/<digest_hex>`，元数据携带 `stored_at_ms` 与 `ttl_s`，读取时的剩余 TTL 为权威，过期即 miss 并尽力删除，单对象不超过出口 1 MiB 上限，bucket、主机与凭证只来自引导配置。
+
 ### 8.6 插件扩展点（ports::plugin）**[设计方决定]**
 
 ```rust
@@ -9411,12 +9415,12 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 |---|---|
 | local | 已验收（P3 验收，`infra-cache-memory` L1，用例 `infra_cache::*`） |
 | redis（含 cluster、节点隔离、batch） | 实现中（P3 验收基础 redis L2 后端；cluster、节点隔离与 batch 变体不在 P3） |
-| redis-semantic | 未开始 |
-| valkey-semantic | 未开始 |
-| qdrant-semantic | 未开始 |
-| s3 | 未开始 |
-| gcs | 未开始 |
-| azure-blob | 未开始 |
+| redis-semantic | 实现中（P9 Task 36，未编译；live 登记） |
+| valkey-semantic | 实现中（同 redis-semantic，同一实现） |
+| qdrant-semantic | 实现中（P9 Task 36，未编译；live 登记） |
+| s3 | 实现中（P9 Task 37，未编译；live 登记） |
+| gcs | 实现中（P9 Task 37，未编译；live 登记） |
+| azure-blob | 实现中（P9 Task 37，未编译；live 登记） |
 | DualCache | 实现中（P3 以 L1 加 L2 的组合实现） |
 | affinity cache | 实现中（由 `HealthStore` 的亲和映射承担，A.3.6） |
 | prompt caching cache | 实现中（由 `prompt_prefix` 亲和承担） |
