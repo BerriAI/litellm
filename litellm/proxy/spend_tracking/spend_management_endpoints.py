@@ -3463,10 +3463,11 @@ async def ui_view_request_response_for_request_id(
             end_time_utc=window.end,
         )
         if payload is not None:
-            row_vouches_for_payload: Final = (
-                custom_logger.reads_only_rows_without_stored_bodies and _payload_records_no_owner(payload)
-            )
-            if not caller_is_admin and prisma_client is not None and not row_vouches_for_payload:
+            if (
+                not caller_is_admin
+                and prisma_client is not None
+                and not _row_vouches_for_payload(custom_logger.reads_only_rows_without_stored_bodies, payload)
+            ):
                 await _assert_user_owns_cold_storage_payload(
                     prisma_client=prisma_client,
                     user_api_key_dict=user_api_key_dict,
@@ -5308,8 +5309,9 @@ def _cold_storage_payload_owner(payload: Mapping[str, object]) -> tuple[str | No
     )
 
 
-def _payload_records_no_owner(payload: Mapping[str, object]) -> bool:
-    return _cold_storage_payload_owner(payload) == (None, None)
+def _row_vouches_for_payload(reader_is_row_scoped: bool, payload: Mapping[str, object]) -> bool:
+    """A row-scoped reader's file that records no owner belongs to the row the caller was already authorized for"""
+    return reader_is_row_scoped and _cold_storage_payload_owner(payload) == (None, None)
 
 
 async def _assert_user_owns_cold_storage_payload(
