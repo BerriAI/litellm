@@ -2250,6 +2250,139 @@ mod draft_oauth {
         body
     }
 
+    /// The administration authority of the route tests: the master-key authority, plus a platform
+    /// viewer (`x-actor: viewer`) and a caller that is not authenticated (`x-actor: anonymous`).
+    #[derive(Clone)]
+    struct Gate(MasterOnly);
+
+    impl litellm_api_http::admin::extract::AdminAuthority for Gate {
+        async fn authenticate(
+            &self,
+            parts: &http::request::Parts,
+        ) -> Result<
+            litellm_api_http::admin::extract::AdminCaller,
+            litellm_api_http::admin::error::AdminError,
+        > {
+            let actor = parts.headers.get("x-actor").and_then(|v| v.to_str().ok());
+            if actor == Some("anonymous") {
+                return Err(litellm_app::auth::AuthError::Unauthenticated.into());
+            }
+            let mut caller = self.0.authenticate(parts).await?;
+            if actor == Some("viewer") {
+                caller.actor.subject = Subject {
+                    caller: Caller::Session {
+                        user: UserId::new(Ulid::new()),
+                    },
+                    grants: vec![RoleGrant {
+                        role: Role::PlatformViewer,
+                        scope: RoleScope::Platform,
+                    }],
+                };
+            }
+            Ok(caller)
+        }
+    }
+
+    async fn send(app: &Router, path: &str, actor: &str, body: Value) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "gateway.test")
+            .header("x-actor", actor)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 50_000))));
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_saved_server_registration_route_answers_201_404_409_403_and_401() {
+        let mut w = world("http_mcp_ops_saved_client_route").await;
+        let (relay, upstream) = with_relay(&mut w);
+        let proxies = TrustedProxies {
+            cidrs: Vec::new(),
+            xff_hops: 1,
+        };
+        let gated = litellm_api_http::admin::mcp_server_ops::draft_oauth_router(
+            Gate(MasterOnly(proxies.clone())),
+            w.ops.clone(),
+            relay,
+            PublicEdge {
+                trusted_proxies: proxies,
+                cookies: CookieConfig {
+                    secure: false,
+                    domain: None,
+                },
+            },
+        );
+        let org = w.org_a;
+        let admin = w.org_admin(org);
+        let mut ids = Vec::new();
+        for name in ["route_first", "route_second"] {
+            let mut body = relayed(org);
+            body["name"] = json!(name);
+            let (status, reply) = w
+                .call("POST", "/admin/v1/mcp-servers", &admin, Some(body))
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{reply}");
+            ids.push(reply["id"].as_str().unwrap().to_owned());
+        }
+        let path = |id: &str| format!("/admin/v1/mcp-servers/{id}/oauth-client/register");
+
+        // 401: no authenticated caller; 403: a caller who sees the server but may not write it;
+        // 404: another organization's administrator, and ids that name nothing. Nothing of these
+        // reaches the upstream.
+        let (status, _) = send(&gated, &path(&ids[0]), "anonymous", json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, refused) = send(&gated, &path(&ids[0]), "viewer", json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        let stranger = w.org_admin(w.org_b);
+        let (status, _) = send(&gated, &path(&ids[0]), &stranger, json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        for id in [Ulid::new().to_string(), "not-a-server".to_owned()] {
+            let (status, _) = send(&gated, &path(&id), &admin, json!({})).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        }
+        assert!(lock(&upstream.0.registrations).is_empty());
+
+        // 201: the owner's administrator registers; the reply never carries a secret and the
+        // client row is linked to the server.
+        let (status, client) = send(&gated, &path(&ids[0]), &admin, json!({})).await;
+        assert_eq!(status, StatusCode::CREATED, "{client}");
+        assert_eq!(client["client_id"], "minted-1");
+        assert_eq!(client["has_client_secret"], false);
+        assert!(client.get("client_secret").is_none());
+        let linked = sqlx::query_scalar!(
+            r#"SELECT (s.oauth_client_id = c.id) AS "linked!"
+                 FROM mcp_oauth_clients c JOIN mcp_servers s ON s.id = c.server_id
+                WHERE c.server_id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(ids[0].parse::<McpServerId>().unwrap().ulid())
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert!(linked);
+
+        // 409: a server has one client; the second asks nothing of the upstream, and the other
+        // server is unaffected.
+        let (status, again) = send(&gated, &path(&ids[0]), &admin, json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{again}");
+        assert_eq!(again["error"]["code"], "oauth_client_exists");
+        assert_eq!(lock(&upstream.0.registrations).len(), 1);
+        let (status, _) = send(&gated, &path(&ids[1]), &admin, json!({})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        w.close().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_drafts_oauth_relay_serves_its_creator_and_creates_nothing_until_the_draft_is_saved()
     {
