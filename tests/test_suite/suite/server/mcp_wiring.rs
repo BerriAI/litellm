@@ -199,3 +199,60 @@ async fn oauth_authorization_server_keys_are_checked_offline() {
     let (code, stderr) = check_config("server_oauth_ok", &toml::to_string(&config).unwrap());
     assert_eq!(code, Some(0), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn public_catalog_limits_are_checked_offline() {
+    let fx = Fixture::new("server_public_catalog_check");
+    for (n, (key, value)) in [
+        ("public_catalog.rate_limit_per_window", toml::Value::from(0)),
+        ("public_catalog.tracked_addresses", 0.into()),
+        ("public_catalog.rate_limit_window", "0s".into()),
+        ("public_catalog.rate_limit_window", "500ms".into()),
+        ("public_catalog.rate_limit_window", "soon".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (code, stderr) = check_config(
+            &format!("server_public_catalog_range_{n}"),
+            &mcp_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains("public_catalog"), "{key}: {stderr}");
+    }
+    let (code, stderr) = check_config(
+        "server_public_catalog_unknown",
+        &mcp_config(&fx, "public_catalog.burst", 2.into()),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("burst"), "{stderr}");
+    let mut config = fx.config();
+    set(&mut config, "public_catalog.rate_limit_per_window", 1.into());
+    set(&mut config, "public_catalog.rate_limit_window", "1s".into());
+    set(&mut config, "public_catalog.tracked_addresses", 1.into());
+    let (code, stderr) = check_config(
+        "server_public_catalog_edges",
+        &toml::to_string(&config).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn startup_logs_the_effective_public_catalog_limit() {
+    let fx = Fixture::new("server_public_catalog_log");
+    let mut config = fx.config();
+    set(&mut config, "public_catalog.rate_limit_per_window", 2.into());
+    set(&mut config, "public_catalog.rate_limit_window", "90s".into());
+    set(&mut config, "public_catalog.tracked_addresses", 5.into());
+    let server = fx.spawn("server_public_catalog_log", &config, &[]);
+    let line = server
+        .wait_for_log(|line| line["message"] == "public_catalog_configured", STARTUP)
+        .await
+        .unwrap();
+    let fields = &line["fields"];
+    assert_eq!(fields["rate_limit_per_window"], 2, "{line}");
+    assert_eq!(fields["rate_limit_window_secs"], 90, "{line}");
+    assert_eq!(fields["tracked_addresses"], 5, "{line}");
+}

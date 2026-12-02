@@ -620,6 +620,12 @@ async fn start(
         bridge_max_rounds = cfg.mcp.bridge_max_rounds,
         "mcp_configured"
     );
+    tracing::info!(
+        rate_limit_per_window = cfg.public_catalog.rate_limit_per_window,
+        rate_limit_window_secs = cfg.public_catalog.rate_limit_window.as_secs(),
+        tracked_addresses = cfg.public_catalog.tracked_addresses,
+        "public_catalog_configured"
+    );
     report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;

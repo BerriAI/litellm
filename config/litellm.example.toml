@@ -353,6 +353,14 @@ bulk_max_items = 100
 # The most rollup rows one spend export may hold; more ends the export as failed (row_cap_exceeded).
 export_max_rows = 5000000
 
+[public_catalog]
+# The limit per client address of the unauthenticated catalog routes (/public/model_hub*,
+# /public/agent_hub, /registry.json and /public/mcp_hub): at most this many requests per window.
+rate_limit_per_window = 60
+rate_limit_window = "60s"
+# How many addresses one limiter tracks; a new address is refused while the table is full.
+tracked_addresses = 10000
+
 [console]
 # false serves no console routes (/ui, /, /swagger, /redoc, /robots.txt); the management API stays.
 enabled = true
