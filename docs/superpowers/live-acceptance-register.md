@@ -1247,7 +1247,6 @@ The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` a
 
 ## (number at merge) router controls: tag routing, provider budgets, priority queue
 
-- Tag routing by User-Agent regex needs the request's `User-Agent` plumbed into `RouteRequest`; until then the regex path never matches (domain rules are tested).
-- `x-litellm-request-prioritization-used` is set on `RouteDecision.prioritized` but not yet written onto the HTTP response.
-- Tag budgets (`tags.limit_policy` routing part) have no contract in the design; not implemented.
+- The User-Agent for the tag regex fallback comes from the request-log context of the request; a request served outside it (a background execution) has none and never matches a regex.
 - Redis cluster-mode behaviour of the queue scripts (single slot per group) is untested against a real cluster.
+- The pipeline-level test that class admission runs before the priority queue needs the inference rig to attach a queue; not written.

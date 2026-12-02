@@ -328,3 +328,49 @@ async fn counters_are_added_after_settlement_success_only() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_deployment_serving_a_tag_over_its_routing_budget_is_filtered() {
+    bounded(async {
+        let mut w = World::new();
+        let org = w.org;
+        let group = w.private_group(Some(org), "private");
+        let gold = w.deployment_with(group, "openai", |row| row.tags = vec!["gold".to_owned()]);
+        let plain = w.deployment(group, "openai");
+        let tag_id = litellm_domain::ids::TagId::new(Ulid::new());
+        w.org_tags.push(litellm_ports::config::TagRow {
+            id: tag_id,
+            name: "gold".to_owned(),
+            limit_policy: Some(litellm_domain::limits::LimitPolicy {
+                routing_budget: Some(RoutingBudget {
+                    max_budget: Decimal::new(3, 0),
+                    period: day(),
+                }),
+                ..Default::default()
+            }),
+            version: 1,
+        });
+        let r = rig(w, "router_budget_window_tag").await;
+        let tag_key = CounterKey {
+            kind: BudgetKind::Tag,
+            id: tag_id.to_string(),
+            window_start: window_of(&day()),
+        };
+        r.windows.refresh(&Budgets(Vec::new())).await;
+        r.windows.settled(vec![DeploymentSpend {
+            deployment: gold,
+            amount: Decimal::new(3, 0),
+        }]);
+        for _ in 0..50 {
+            if r.counters.values.lock().unwrap().contains_key(&tag_key) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        r.windows.refresh(&Budgets(Vec::new())).await;
+        for _ in 0..6 {
+            assert_eq!(r.fx.chosen(group).await, plain);
+        }
+    })
+    .await;
+}

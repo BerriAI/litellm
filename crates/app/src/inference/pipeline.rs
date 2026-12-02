@@ -136,6 +136,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) view: Arc<CallContextView>,
     /// What a failed call had already been billed for, for the request metrics.
     pub(super) spent: Arc<Mutex<Spent>>,
+    /// Set when a routing of this call waited in the group's priority queue (§8.24.8).
+    pub(super) prioritized: Arc<std::sync::atomic::AtomicBool>,
     /// The stored-resource state of an endpoint that keeps one (§8.15).
     pub(super) meta: Option<PreparedMeta>,
 }
@@ -707,6 +709,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             guardrails: Arc::new(guardrails),
             internal: origin.4,
             spent: Arc::default(),
+            prioritized: Arc::default(),
             meta,
             client_headers: origin.2,
             request_id: origin.0,
@@ -1620,6 +1623,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             deployment,
             fallback,
             dropped_params: f.dropped.clone(),
+            prioritized: f.prioritized.load(std::sync::atomic::Ordering::Relaxed),
             policies: f.guardrails.policies.clone(),
             response_cost: Some(Money::ZERO),
             ratelimit: ticket.headers().clone(),

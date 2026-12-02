@@ -89,3 +89,82 @@ async fn a_deployment_the_caller_may_not_use_never_widens_the_tag_pool() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_regex_fallback_matches_the_user_agent_of_the_request() {
+    use std::net::IpAddr;
+    use std::sync::Arc;
+
+    use litellm_app::request_log::{PolicyCache, RequestLogHook};
+    use litellm_domain::request_log::{AuthFailureDetailLimiter, RouteFamily, Surface};
+    use litellm_ports::request_log::{BodyPayload, RequestLogSink};
+    use litellm_util::redaction::SecretRedactor;
+
+    struct Sink;
+    impl RequestLogSink for Sink {
+        fn try_record(
+            &self,
+            _: litellm_domain::request_log::RequestLogRecord,
+            _: Option<BodyPayload>,
+        ) {
+        }
+    }
+    struct Clock;
+    impl litellm_ports::clock::Clock for Clock {
+        fn now(&self) -> jiff::Timestamp {
+            jiff::Timestamp::now()
+        }
+    }
+    struct Zero;
+    impl litellm_ports::clock::RandomDraw for Zero {
+        fn draw(&self) -> u64 {
+            0
+        }
+    }
+
+    bounded(async {
+        let mut w = World::new();
+        let g = w.group("gpt", Default::default());
+        w.deployment_with(g, "openai", |row| row.tags = vec!["gold".to_owned()]);
+        let by_agent = w.deployment_with(g, "openai", |row| {
+            row.tags = Vec::new();
+            row.params.tag_routing.tag_regex = vec!["curl/.*".to_owned()];
+        });
+        let fx = w.start("router_tag_routing_user_agent").await;
+        let hook = RequestLogHook::new(
+            Arc::new(Sink),
+            Arc::new(PolicyCache::new()),
+            SecretRedactor::new(16).unwrap(),
+            AuthFailureDetailLimiter::new(50, 50),
+            Arc::new(Zero),
+            Arc::new(Clock),
+            uuid::Uuid::nil(),
+        );
+        let context = |agent: &str| {
+            hook.begin(
+                IpAddr::from([10, 0, 0, 1]),
+                Some(agent),
+                Surface::Inference,
+                RouteFamily::new("chat").unwrap(),
+            )
+        };
+        let mut request = ask(g);
+        request.tags = vec!["platinum".to_owned()];
+
+        let matched = context("curl/8.1")
+            .scope(async { fx.route(&request).await })
+            .await;
+        assert_eq!(matched.unwrap().deployment.id, by_agent);
+
+        let other = context("firefox")
+            .scope(async { fx.route(&request).await })
+            .await;
+        assert!(matches!(other, Err(RouterError::NoDeploymentsWithTagRouting)));
+        // Outside a logged request there is no User-Agent to match.
+        assert!(matches!(
+            fx.route(&request).await,
+            Err(RouterError::NoDeploymentsWithTagRouting)
+        ));
+    })
+    .await;
+}
