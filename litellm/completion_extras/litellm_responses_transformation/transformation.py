@@ -688,7 +688,19 @@ def _complete_tool_arguments(chunk: _StreamEvent) -> str | None:
     return None
 
 
-def _tool_arguments_stream_chunk(arguments: str, tool_call_index: int) -> "ModelResponseStream":
+def _completes_custom_tool_call(chunk: _StreamEvent) -> bool:
+    event_type: Final = _responses_event_type(chunk)
+    if event_type == ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DONE.value:
+        return True
+    if event_type != ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE.value:
+        return False
+    try:
+        return _STREAM_ITEM.validate_python(chunk.get("item")).get("type") == "custom_tool_call"
+    except ValidationError:
+        return False
+
+
+def _tool_arguments_stream_chunk(arguments: str, tool_call_index: int, *, custom: bool) -> "ModelResponseStream":
     from litellm.types.utils import ChatCompletionToolCallChunk, Delta, ModelResponseStream, StreamingChoices
 
     return ModelResponseStream(
@@ -697,7 +709,14 @@ def _tool_arguments_stream_chunk(arguments: str, tool_call_index: int) -> "Model
                 index=0,
                 delta=Delta(
                     tool_calls=[
-                        ChatCompletionToolCallChunk(
+                        ChatCompletionDeltaCustomToolCall(
+                            id=None,
+                            index=tool_call_index,
+                            type="custom",
+                            custom=ChatCompletionDeltaCustomToolCallPayload(input=arguments),
+                        )
+                        if custom
+                        else ChatCompletionToolCallChunk(
                             id=None,
                             index=tool_call_index,
                             type="function",
@@ -2866,7 +2885,11 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             if self._is_text_delta_after_structured_answer(event)
             else reasoning_chunk
             if reasoning_chunk is not None
-            else _tool_arguments_stream_chunk(unstreamed_tool_arguments, self._tool_call_index_map[output_index])
+            else _tool_arguments_stream_chunk(
+                unstreamed_tool_arguments,
+                self._tool_call_index_map[output_index],
+                custom=_completes_custom_tool_call(event),
+            )
             if unstreamed_tool_arguments
             else OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
                 event,
