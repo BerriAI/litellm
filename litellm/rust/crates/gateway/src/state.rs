@@ -5,7 +5,8 @@ use futures_util::StreamExt;
 use litellm_config::{Config, Environment, GeneralSettings};
 use litellm_db::Pools;
 use litellm_env::{Lookup, ProcessEnvironment};
-use litellm_gateway_auth::Auth;
+use litellm_gateway_auth::{Auth, BearerTokenOrBareKey};
+use litellm_gateway_realtime::Realtime;
 use litellm_license::Entitlements;
 use litellm_redis_client::RedisClient;
 use litellm_redis_store::{
@@ -233,6 +234,22 @@ impl AppState {
             &*self.environment,
             Some(self.inference.router.clone()),
         )
+    }
+
+    /// [`Self::auth`] reading the key as a provider's own realtime client sends it.
+    pub(crate) fn realtime_auth(&self, config: &Config) -> Auth<RustRows> {
+        self.auth(config)
+            .with_extractor(Arc::new(BearerTokenOrBareKey))
+    }
+
+    /// What a realtime session is opened with: this config's environment, which holds the
+    /// providers' keys, and the clients the inference routes reach providers with.
+    pub(crate) fn realtime(&self) -> Arc<Realtime> {
+        Arc::new(Realtime {
+            environment: self.environment.clone(),
+            pool: self.inference.resources.pool.clone(),
+            http: self.inference.http.clone(),
+        })
     }
 
     /// Waits for the calls still logging and drains the batching callbacks, of this config and of

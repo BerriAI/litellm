@@ -17,11 +17,13 @@ use std::sync::Arc;
 use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
-use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
+use litellm_gateway_auth::{Auth, Authenticated, BearerTokenOrBareKey, Preauthenticated};
 use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
+use litellm_gateway_realtime::Provider;
 use litellm_router_core::{Router, registry::DeploymentFilter};
 use serde_json::Value;
+use strum::VariantArray;
 
 use crate::{
     AppState, Gateway, McpServers, StoredConfig,
@@ -88,6 +90,10 @@ pub struct Admit {
     /// The proxy's address and route allowlists, read by the rule the Python proxy reads them with.
     allowlists: Allowlists,
     auth: Auth<RustRows>,
+    /// `auth` reading the key as a provider's own realtime client sends it.
+    realtime_auth: Auth<RustRows>,
+    /// The providers the Rust app holds a key for, so it can open their realtime sessions.
+    realtime_keys: Vec<Provider>,
     end_users: EndUsers,
     /// How much of a body is read before its caller is authenticated: the proxy's
     /// `max_request_size_mb` when it applies, and never more than the Rust route reads.
@@ -166,6 +172,12 @@ impl Admit {
             environment: state.variables.clone(),
             stored,
             auth: state.auth(config),
+            realtime_auth: state.realtime_auth(config),
+            realtime_keys: Provider::VARIANTS
+                .iter()
+                .copied()
+                .filter(|provider| provider.key(&*state.environment).is_some())
+                .collect(),
             end_users: match (&state.auth_store, state.database_unread) {
                 (Some(store), _) => EndUsers::Store(store.clone()),
                 (None, false) => EndUsers::NoDatabase,
@@ -195,6 +207,9 @@ impl Admit {
             router,
             allowlists: Allowlists::new(&config.general_settings),
             auth: host::auth::auth(config, None, false),
+            realtime_auth: host::auth::auth(config, None, false)
+                .with_extractor(Arc::new(BearerTokenOrBareKey)),
+            realtime_keys: Vec::new(),
             end_users: EndUsers::NoDatabase,
             unauthenticated_body_limit: MAX_BODY_BYTES,
             config: config.clone(),
@@ -217,6 +232,69 @@ impl Admit {
                 root_path::Settings::from_environment(&self.environment).route(request.uri.path()),
                 "/metrics" | "/metrics/"
             )
+    }
+
+    /// The provider `request` asks a realtime session of, matched on the path without its root
+    /// path, as the app routes it.
+    fn realtime(&self, request: &Parts) -> Option<Provider> {
+        let path =
+            root_path::Settings::from_environment(&self.environment).route(request.uri.path());
+        (request.method == axum::http::Method::GET)
+            .then(|| Provider::of_path(path))
+            .flatten()
+    }
+
+    /// A realtime session is admitted when the config holds nothing only Python honors, the Rust
+    /// app holds the provider's key and serves the caller. A provider whose key is unset goes to
+    /// Python, which may hold one the gateway does not read. No body is read, since a handshake
+    /// has none. No spend is logged for a session yet, so a caller with a budget is not held to
+    /// it here beyond what the caller checks send to Python.
+    async fn admit_realtime(
+        &self,
+        provider: Provider,
+        mut parts: Parts,
+        body: Body,
+    ) -> Result<Request, (Box<Request>, Reason)> {
+        let unserved = checks::REALTIME
+            .iter()
+            .find_map(|check| check(self, &parts))
+            .or_else(|| {
+                (!self.realtime_keys.contains(&provider))
+                    .then(|| Reason::new(Refused::Settings, provider.key_variable()))
+            });
+        if let Some(reason) = unserved {
+            return Err(refuse(parts, body, reason));
+        }
+        if request_allowlist::check_allowlists(
+            &self.allowlists,
+            parts.uri.path(),
+            &parts.headers,
+            &parts.extensions,
+        )
+        .is_err()
+        {
+            return Ok(Request::from_parts(parts, body));
+        }
+        let authenticated = self
+            .realtime_auth
+            .authenticate_parts(&parts, Model::Unread)
+            .await;
+        if let Some(reason) = checks::CALLER
+            .iter()
+            .find_map(|check| check(self, &parts, &authenticated))
+        {
+            return Err(refuse(parts, body, reason));
+        }
+        if let Ok(caller) = authenticated {
+            if let Some(owed) = host::auth::caller_owed_sign_in(&caller)
+                && !Box::pin(owed.settle()).await
+            {
+                let reason = Reason::new(Refused::Credential, "sign_in");
+                return Err(refuse(parts, body, reason));
+            }
+            parts.extensions.insert(Preauthenticated(caller));
+        }
+        Ok(Request::from_parts(parts, body))
     }
 
     /// A caller whose model lists do not reach the model it asks for goes to Python, which
@@ -339,12 +417,16 @@ impl Admit {
     /// it reads either, and `middleware::request_allowlist` refuses it in the Rust app. A sign-in the
     /// caller's user owes is made last, so a request any check sends to Python has written nothing here.
     /// A scrape of `/metrics` is put to the `SCRAPE` checks alone and admitted as sent, since the
-    /// metrics app checks its allowlists and credential itself and reads no body.
+    /// metrics app checks its allowlists and credential itself and reads no body. A realtime
+    /// session is put to [`Self::admit_realtime`].
     pub async fn admit(
         self: Arc<Self>,
         request: Request,
     ) -> Result<Request, (Box<Request>, Reason)> {
         let (mut parts, body) = request.into_parts();
+        if let Some(provider) = self.realtime(&parts) {
+            return self.admit_realtime(provider, parts, body).await;
+        }
         if self.is_scrape(&parts) {
             return match checks::SCRAPE.iter().find_map(|check| check(&self, &parts)) {
                 Some(reason) => Err(refuse(parts, body, reason)),
@@ -551,6 +633,102 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(refusal(scraping(yaml, "", None), request).await, expected);
+    }
+
+    const LISTEN: &str = "/deepgram/v1/listen";
+
+    /// An `Admit` over `yaml` that holds a key for Deepgram and AssemblyAI, and none for Mistral.
+    fn holding_realtime_keys(yaml: &str, server_root_path: &str) -> Admit {
+        Admit {
+            realtime_keys: vec![Provider::Deepgram, Provider::AssemblyAi],
+            ..scraping(yaml, server_root_path, None)
+        }
+    }
+
+    #[rstest]
+    #[case::deepgram_token(UNLOGGED, "", LISTEN, ("authorization", "Token gateway-key"), None)]
+    #[case::deepgram_alias(UNLOGGED, "", "/deepgram/listen", ("authorization", "Token gateway-key"), None)]
+    #[case::assemblyai_bare_key(UNLOGGED, "", "/assemblyai/v3/ws", ("authorization", "gateway-key"), None)]
+    #[case::bearer(UNLOGGED, "", LISTEN, MASTER_KEY, None)]
+    #[case::api_key(UNLOGGED, "", LISTEN, ("api-key", "gateway-key"), None)]
+    #[case::under_the_root_path(UNLOGGED, "/api", "/api/deepgram/v1/listen", MASTER_KEY, None)]
+    #[case::another_key(
+        UNLOGGED,
+        "",
+        LISTEN,
+        ("authorization", "Token sk-virtual"),
+        Some(Reason::new(Refused::Credential, "invalid_token"))
+    )]
+    #[case::provider_key_unset(
+        UNLOGGED,
+        "",
+        "/mistral/v1/audio/transcriptions/realtime",
+        MASTER_KEY,
+        Some(Reason::new(Refused::Settings, "MISTRAL_API_KEY"))
+    )]
+    #[case::region_whose_key_is_unset(
+        UNLOGGED,
+        "",
+        "/eu.assemblyai/v3/ws",
+        MASTER_KEY,
+        Some(Reason::new(Refused::Settings, "ASSEMBLYAI_API_KEY"))
+    )]
+    #[case::with_a_setting_the_gateway_does_not_honor(
+        UNHONORED,
+        "",
+        LISTEN,
+        MASTER_KEY,
+        Some(Reason::new(Refused::Settings, "litellm_settings.success_callback"))
+    )]
+    #[case::deepgram_speak(
+        UNLOGGED,
+        "",
+        "/deepgram/v1/speak",
+        MASTER_KEY,
+        Some(Reason::new(Refused::Route, "unserved_route"))
+    )]
+    #[tokio::test]
+    async fn a_realtime_session_is_admitted_for_a_served_caller_and_a_held_provider_key(
+        #[case] yaml: &str,
+        #[case] server_root_path: &str,
+        #[case] path: &str,
+        #[case] credential: (&str, &str),
+        #[case] expected: Option<Reason>,
+    ) {
+        let request = Request::get(path)
+            .header(credential.0, credential.1)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            refusal(holding_realtime_keys(yaml, server_root_path), request).await,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn a_realtime_path_is_no_session_under_another_method() {
+        let request = Request::post(LISTEN)
+            .header(MASTER_KEY.0, MASTER_KEY.1)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            refusal(holding_realtime_keys(UNLOGGED, ""), request).await,
+            Some(Reason::new(Refused::Route, "unserved_route"))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admitted_realtime_session_carries_its_caller() {
+        let request = Request::get(LISTEN)
+            .header("authorization", "Token gateway-key")
+            .body(Body::empty())
+            .unwrap();
+        let admitted = Arc::new(holding_realtime_keys(UNLOGGED, ""))
+            .admit(request)
+            .await
+            .unwrap();
+        let caller = admitted.extensions().get::<Preauthenticated<RustRows>>();
+        assert!(caller.is_some_and(|caller| matches!(caller.0.credential, Credential::MasterKey)));
     }
 
     const VIRTUAL_KEY: (&str, &str) = ("authorization", "Bearer sk-virtual");

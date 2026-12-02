@@ -51,6 +51,33 @@ impl CredentialExtractor for BearerOrXApiKey {
     }
 }
 
+/// The key as a provider's own realtime client sends it: `Authorization` holding `Bearer <key>`,
+/// Deepgram's `Token <key>` or, as AssemblyAI's SDK sends it, the key alone. Without a non-empty
+/// `Authorization` the key headers are read as [`BearerOrXApiKey`] reads them.
+pub struct BearerTokenOrBareKey;
+
+impl CredentialExtractor for BearerTokenOrBareKey {
+    fn extract(&self, parts: &Parts) -> Result<Credential, Error> {
+        if blank(parts, AUTHORIZATION) {
+            return BearerOrXApiKey.extract(parts);
+        }
+        single(parts, AUTHORIZATION)
+            .map(|value| {
+                value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("Token "))
+                    .unwrap_or(value)
+            })
+            .and_then(token)
+            .map(Credential::Token)
+            .ok_or(Error::InvalidToken)
+    }
+
+    fn reject(&self, parts: &Parts, error: Error) -> Error {
+        BearerOrXApiKey.reject(parts, error)
+    }
+}
+
 const API_KEY: &str = "api-key";
 const X_API_KEY: &str = "x-api-key";
 
@@ -227,6 +254,30 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         let token = match BearerOrXApiKey.extract(&parts(headers)) {
+            Ok(Credential::Token(token)) => Some(token.expose().to_owned()),
+            _ => None,
+        };
+        assert_eq!(token.as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case::bearer(&[("authorization", "Bearer key")], Some("key"))]
+    #[case::deepgram_token(&[("authorization", "Token key")], Some("key"))]
+    #[case::assemblyai_bare_key(&[("authorization", "key")], Some("key"))]
+    #[case::api_key(&[("api-key", "key")], Some("key"))]
+    #[case::x_api_key(&[("x-api-key", "key")], Some("key"))]
+    #[case::authorization_wins(&[("authorization", "Token token"), ("api-key", "api")], Some("token"))]
+    #[case::empty_authorization_falls_back(&[("authorization", ""), ("api-key", "key")], Some("key"))]
+    #[case::scheme_without_key(&[("authorization", "Token ")], None)]
+    #[case::unknown_scheme(&[("authorization", "Basic key")], None)]
+    #[case::unknown_scheme_does_not_fall_back(&[("authorization", "Basic key"), ("api-key", "api")], None)]
+    #[case::duplicate(&[("authorization", "key"), ("authorization", "key")], None)]
+    #[case::missing(&[], None)]
+    fn bearer_token_or_bare_key_reads_each_realtime_client_s_spelling(
+        #[case] headers: &[(&str, &str)],
+        #[case] expected: Option<&str>,
+    ) {
+        let token = match BearerTokenOrBareKey.extract(&parts(headers)) {
             Ok(Credential::Token(token)) => Some(token.expose().to_owned()),
             _ => None,
         };

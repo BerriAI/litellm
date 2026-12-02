@@ -7,7 +7,7 @@ metadata:
 
 # Rust gateway
 
-`crates/gateway` mounts endpoint routers and serves the listener. `crates/gateway-inference` owns the inference endpoints and `gateway-auth` is the inbound authentication middleware. `gateway-forward` is the reverse proxy that relays every request to the Python proxy and has no routes of its own. A crate's `AGENTS.md`, where it has one, says what belongs in it. Read the reference for the part you are touching
+`crates/gateway` mounts endpoint routers and serves the listener. `crates/gateway-inference` owns the inference endpoints, `crates/gateway-realtime` the WebSocket pass-through to providers' realtime APIs, and `gateway-auth` is the inbound authentication middleware. `gateway-forward` is the reverse proxy that relays every request to the Python proxy and has no routes of its own. A crate's `AGENTS.md`, where it has one, says what belongs in it. Read the reference for the part you are touching
 
 - [surfaces](references/surfaces.md)
   - Each API surface mirrors the envelope the Python proxy returns there, so the shapes differ on purpose

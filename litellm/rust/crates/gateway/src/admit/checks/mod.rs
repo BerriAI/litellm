@@ -58,6 +58,10 @@ pub(super) const HEAD: &[fn(&Admit, &Parts) -> Option<Reason>] = &[
 /// put to the config and to the address its allowlist reads.
 pub(super) const SCRAPE: &[fn(&Admit, &Parts) -> Option<Reason>] =
     &[head::scrape, config::settings, head::scrape_forwarded_for];
+/// A realtime session has no body and its route reads no proxy header, so it is put to the config
+/// and to the address an allowlist reads, then to its caller.
+pub(super) const REALTIME: &[fn(&Admit, &Parts) -> Option<Reason>] =
+    &[config::settings, head::forwarded_for];
 pub(super) const CALLER: &[CallerCheck] = &[caller::caller, |admit, _, authentication| {
     caller::budgets(admit, authentication)
 }];
