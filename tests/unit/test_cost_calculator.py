@@ -7104,20 +7104,21 @@ def _ocr_logging_obj(litellm_params: dict[str, object]) -> Logging:
 
 @pytest.mark.parametrize("pages_processed", [1, 3, 10])
 def test_ocr_cost_uses_deployment_per_page_pricing_for_unmapped_model(pages_processed: int):
-    from litellm.cost_calculator import ocr_cost
+    from litellm.cost_calculator import cost_per_token
 
     assert UNMAPPED_OCR_MODEL not in litellm.model_cost
-    cost, _ = ocr_cost(
+    cost, _ = cost_per_token(
         model=UNMAPPED_OCR_MODEL,
         custom_llm_provider="azure_ai",
+        call_type="ocr",
         response=_ocr_response(UNMAPPED_OCR_MODEL, pages_processed=pages_processed),
-        model_info={"ocr_cost_per_page": 0.004},
+        custom_model_info={"ocr_cost_per_page": 0.004},
     )
     assert cost == pytest.approx(0.004 * pages_processed)
 
 
 def test_ocr_cost_uses_deployment_annotation_only_pricing_for_unmapped_model():
-    from litellm.cost_calculator import ocr_cost
+    from litellm.cost_calculator import cost_per_token
 
     assert UNMAPPED_OCR_MODEL not in litellm.model_cost
     response: Final = OCRResponse(
@@ -7125,17 +7126,18 @@ def test_ocr_cost_uses_deployment_annotation_only_pricing_for_unmapped_model():
         model=UNMAPPED_OCR_MODEL,
         usage_info=OCRUsageInfo(pages_processed=3, pages_processed_annotation=2),
     )
-    cost, _ = ocr_cost(
+    cost, _ = cost_per_token(
         model=UNMAPPED_OCR_MODEL,
         custom_llm_provider="azure_ai",
+        call_type="ocr",
         response=response,
-        model_info={"annotation_cost_per_page": 0.01},
+        custom_model_info={"annotation_cost_per_page": 0.01},
     )
     assert cost == pytest.approx(0.01 * 2)
 
 
 def test_ocr_cost_annotation_only_override_keeps_mapped_per_page_rate():
-    from litellm.cost_calculator import ocr_cost
+    from litellm.cost_calculator import cost_per_token
 
     map_price: Final = litellm.model_cost[MAPPED_OCR_MODEL]["ocr_cost_per_page"]
     response: Final = OCRResponse(
@@ -7143,84 +7145,90 @@ def test_ocr_cost_annotation_only_override_keeps_mapped_per_page_rate():
         model=MAPPED_OCR_MODEL,
         usage_info=OCRUsageInfo(pages_processed=3, pages_processed_annotation=2),
     )
-    cost, _ = ocr_cost(
+    cost, _ = cost_per_token(
         model=MAPPED_OCR_MODEL,
         custom_llm_provider="mistral",
+        call_type="ocr",
         response=response,
-        model_info={"annotation_cost_per_page": 0.01},
+        custom_model_info={"annotation_cost_per_page": 0.01},
     )
     assert cost == pytest.approx(map_price * 3 + 0.01 * 2)
 
 
 def test_ocr_cost_uses_deployment_per_credit_pricing_for_unmapped_model():
-    from litellm.cost_calculator import ocr_cost
+    from litellm.cost_calculator import cost_per_token
 
-    cost, _ = ocr_cost(
+    cost, _ = cost_per_token(
         model=UNMAPPED_OCR_MODEL,
         custom_llm_provider="azure_ai",
+        call_type="ocr",
         response=_ocr_response(UNMAPPED_OCR_MODEL, pages_processed=2, credits=4),
-        model_info={"ocr_cost_per_credit": 0.25},
+        custom_model_info={"ocr_cost_per_credit": 0.25},
     )
     assert cost == pytest.approx(0.25 * 4)
 
 
 def test_ocr_cost_unmapped_model_without_deployment_pricing_bills_zero():
-    from litellm.cost_calculator import ocr_cost
+    from litellm.cost_calculator import cost_per_token
 
-    cost, _ = ocr_cost(
+    cost, _ = cost_per_token(
         model=UNMAPPED_OCR_MODEL,
         custom_llm_provider="azure_ai",
+        call_type="ocr",
         response=_ocr_response(UNMAPPED_OCR_MODEL, pages_processed=5),
-        model_info={"id": "some-deployment-id"},
+        custom_model_info={"id": "some-deployment-id"},
     )
     assert cost == 0.0
 
 
 @pytest.mark.usefixtures("_local_model_cost_map")
 def test_ocr_cost_deployment_pricing_overrides_cost_map_for_mapped_model():
-    from litellm.cost_calculator import ocr_cost
+    from litellm.cost_calculator import cost_per_token
 
     map_price: Final = litellm.get_model_info(MAPPED_OCR_MODEL)["ocr_cost_per_page"]
     assert map_price is not None
     override_price: Final = map_price * 10
 
-    cost, _ = ocr_cost(
+    cost, _ = cost_per_token(
         model=MAPPED_OCR_MODEL,
         custom_llm_provider="mistral",
+        call_type="ocr",
         response=_ocr_response(MAPPED_OCR_MODEL, pages_processed=2),
-        model_info={"ocr_cost_per_page": override_price},
+        custom_model_info={"ocr_cost_per_page": override_price},
     )
     assert cost == pytest.approx(override_price * 2)
 
 
 @pytest.mark.usefixtures("_local_model_cost_map")
 def test_ocr_cost_falls_through_to_cost_map_when_deployment_has_no_ocr_pricing():
-    from litellm.cost_calculator import ocr_cost
+    from litellm.cost_calculator import cost_per_token
 
     map_price: Final = litellm.get_model_info(MAPPED_OCR_MODEL)["ocr_cost_per_page"]
     assert map_price is not None
 
-    cost, _ = ocr_cost(
+    cost, _ = cost_per_token(
         model=MAPPED_OCR_MODEL,
         custom_llm_provider="mistral",
+        call_type="ocr",
         response=_ocr_response(MAPPED_OCR_MODEL, pages_processed=2),
-        model_info={"id": "some-deployment-id"},
+        custom_model_info={"id": "some-deployment-id"},
     )
     assert cost == pytest.approx(map_price * 2)
 
 
 @pytest.mark.usefixtures("_local_model_cost_map")
 def test_ocr_cost_ignores_deployment_credit_pricing_when_response_reports_no_credits():
-    from litellm.cost_calculator import ocr_cost
+    from litellm.cost_calculator import cost_per_token
 
     map_price: Final = litellm.get_model_info(MAPPED_OCR_MODEL)["ocr_cost_per_page"]
     assert map_price is not None
 
-    cost, _ = ocr_cost(
+    cost, _ = cost_per_token(
         model=MAPPED_OCR_MODEL,
         custom_llm_provider="mistral",
+        call_type="ocr",
         response=_ocr_response(MAPPED_OCR_MODEL, pages_processed=2),
-        model_info={"ocr_cost_per_credit": 0.5},
+        custom_model_info={"ocr_cost_per_credit": 0.5},
     )
     assert cost == pytest.approx(map_price * 2)
 
@@ -7299,6 +7307,82 @@ def test_completion_cost_ocr_ignores_deployment_pricing_without_custom_pricing_f
         litellm_logging_obj=logging_obj,
     )
     assert cost == 0.0
+
+
+def test_completion_cost_ocr_uses_custom_cost_per_second():
+    cost = completion_cost(
+        completion_response=_ocr_response(UNMAPPED_OCR_MODEL, pages_processed=3),
+        model=UNMAPPED_OCR_MODEL,
+        custom_llm_provider="azure_ai",
+        call_type="ocr",
+        custom_cost_per_second=0.1,
+        total_time=2000,
+    )
+
+    assert cost == pytest.approx(0.2)
+
+
+def test_completion_cost_ocr_uses_custom_cost_per_token():
+    cost = completion_cost(
+        completion_response=_ocr_response(MAPPED_OCR_MODEL, pages_processed=3),
+        model=MAPPED_OCR_MODEL,
+        custom_llm_provider="mistral",
+        call_type="ocr",
+        custom_cost_per_token=CostPerToken(input_cost_per_token=0.1, output_cost_per_token=0.2),
+    )
+
+    assert cost == 0.0
+
+
+@pytest.mark.parametrize(
+    ("discount_config", "margin_config", "expected"),
+    [
+        pytest.param({}, {}, 0.008, id="response-model-base-rate"),
+        pytest.param({"mistral": 0.5}, {}, 0.004, id="response-model-discount"),
+        pytest.param({}, {"mistral": 0.5}, 0.012, id="response-model-margin"),
+    ],
+)
+def test_completion_cost_ocr_uses_response_model_provider_for_adjustments(
+    monkeypatch: pytest.MonkeyPatch,
+    discount_config: dict[str, float],
+    margin_config: dict[str, float],
+    expected: float,
+):
+    monkeypatch.setattr(litellm, "cost_discount_config", discount_config)
+    monkeypatch.setattr(litellm, "cost_margin_config", margin_config)
+
+    cost = completion_cost(
+        completion_response=_ocr_response(MAPPED_OCR_MODEL, pages_processed=2),
+        model=None,
+        call_type="ocr",
+    )
+
+    assert cost == pytest.approx(expected)
+
+
+def test_ocr_usage_info_rejects_a_non_ocr_response_with_type_error():
+    from litellm.cost_calculator import _ocr_usage_info
+
+    with pytest.raises(TypeError, match="response must be of type OCRResponse"):
+        _ocr_usage_info(object())
+
+
+def test_ocr_unpriced_warning_sanitizes_model_and_provider(caplog: pytest.LogCaptureFixture):
+    from litellm.cost_calculator import _ocr_call_facts, rust_priced_ocr_cost
+
+    caplog.set_level("WARNING")
+    cost = rust_priced_ocr_cost(
+        usage_info=OCRUsageInfo(pages_processed=2),
+        named=_ocr_call_facts("azure_ai\nInjected", "unknown/model\nInjected"),
+        adjust=None,
+        row={},
+        litellm_logging_obj=None,
+    )
+
+    assert cost == 0.0
+    assert "model=unknown/modelInjected" in caplog.text
+    assert "custom_llm_provider=azure_aiInjected" in caplog.text
+    assert "\nInjected" not in caplog.text
 
 
 def test_completion_cost_prices_responses_websocket_turns_per_service_tier():

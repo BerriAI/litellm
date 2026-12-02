@@ -100,8 +100,8 @@ pub enum ModelInfoLookup {
     /// The first name whose row's provider matches: its key, and what the row declares once capability rules fill
     /// in its provider's missing fields (`declared_cost_map_pricing`)
     Row { key: String, rates: Rates },
-    /// No name is a key and a capability rule matches
-    Rule(Rates),
+    /// No name is a key and a capability rule matches `key`, one of the names
+    Rule { key: String, rates: Rates },
     /// No name is a key and no capability rule matches
     Missing,
 }
@@ -143,8 +143,8 @@ pub struct KnownNames {
 pub trait CandidateTable {
     /// What the row under exactly `key` declares, `None` when the table has no such key (`key in litellm.model_cost`)
     fn row_rates(&self, key: &str) -> Option<Rates>;
-    /// `get_model_info(model, provider)`'s lookup
-    fn lookup(&self, model: &str, provider: CostProvider) -> ModelInfoLookup;
+    /// `get_model_info(model, provider)`'s lookup, for any provider. `None` looks the model up under its own provider
+    fn lookup(&self, model: &str, provider: Option<&str>) -> ModelInfoLookup;
     /// Each key `runtime_model_cost_registrations(model, "bedrock")` reads, in its order, with what `register_model`
     /// wrote onto it
     fn bedrock_registrations(&self, model: &str) -> Vec<Registered>;
@@ -227,7 +227,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         }
         if let Some(base_model) = &call.base_model
             && !call.custom_pricing
-            && !self.declares_rates(&self.table.lookup(base_model, provider))
+            && !self.declares_rates(&self.lookup(base_model, provider))
         {
             return Err(RustRefusal::BaseModelProvider);
         }
@@ -475,17 +475,17 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
             CostProvider::VertexAi if !without_prefix.contains("claude") => {
                 return Step::Defer(RustRefusal::ModelName);
             }
-            CostProvider::VertexAi => self.table.lookup(without_prefix, provider),
+            CostProvider::VertexAi => self.lookup(without_prefix, provider),
             CostProvider::Bedrock => match self.bedrock_registration(chosen) {
                 Ok(Some(key)) => return Step::Row(key, RowProvenance::Registered),
-                Ok(None) => self.table.lookup(chosen, provider),
+                Ok(None) => self.lookup(chosen, provider),
                 Err(deferral) => return Step::Defer(deferral),
             },
-            _ => self.table.lookup(chosen, provider),
+            _ => self.lookup(chosen, provider),
         };
         match lookup {
             ModelInfoLookup::Row { key, .. } => Step::Row(key, RowProvenance::Catalog),
-            ModelInfoLookup::Rule(_) => Step::Defer(RustRefusal::Generalization),
+            ModelInfoLookup::Rule { .. } => Step::Defer(RustRefusal::Generalization),
             ModelInfoLookup::Missing => Step::Skip,
         }
     }
@@ -500,13 +500,19 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
 
     /// Port of `_is_unpriced_generalized_candidate`
     fn is_unpriced_rule(&self, model: &str, provider: CostProvider) -> bool {
-        self.table.lookup(model, provider) == ModelInfoLookup::Rule(Rates::Undeclared)
+        matches!(
+            self.lookup(model, provider),
+            ModelInfoLookup::Rule {
+                rates: Rates::Undeclared,
+                ..
+            }
+        )
     }
 
     /// Port of `_resolves_to_rates`
     fn resolves_to_rates(&self, model: &str, provider: CostProvider) -> bool {
-        match self.table.lookup(model, provider) {
-            ModelInfoLookup::Row { rates, .. } | ModelInfoLookup::Rule(rates) => {
+        match self.lookup(model, provider) {
+            ModelInfoLookup::Row { rates, .. } | ModelInfoLookup::Rule { rates, .. } => {
                 rates == Rates::Declared
             }
             ModelInfoLookup::Missing => false,
@@ -528,11 +534,16 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
             .transpose()
     }
 
+    /// The lookup under one of the walk's providers
+    fn lookup(&self, model: &str, provider: CostProvider) -> ModelInfoLookup {
+        self.table.lookup(model, Some(provider.into()))
+    }
+
     /// Port of `_declares_rates` over a lookup: a key whose own row, without what rules fill in, prices anything
     fn declares_rates(&self, lookup: &ModelInfoLookup) -> bool {
         match lookup {
             ModelInfoLookup::Row { key, .. } => self.table.row_rates(key) == Some(Rates::Declared),
-            ModelInfoLookup::Rule(_) | ModelInfoLookup::Missing => false,
+            ModelInfoLookup::Rule { .. } | ModelInfoLookup::Missing => false,
         }
     }
 

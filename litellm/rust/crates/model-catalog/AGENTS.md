@@ -13,7 +13,7 @@ Every price in a row lowers to one `Price { meter, channel, when }` and its `Uni
   - `_above_200k_tokens` sets band `OverPromptTokens(200000)`
   - channel `Online`, tier `Standard`
 - `ocr_cost_per_page_batches`
-  - meter `Feature(OcrPage)`, tier `Standard`, band `Base`
+  - meter `Input(OcrPage)`, tier `Standard`, band `Base`
   - `_batches` sets channel `Batch`
 
 - Meter is what gets counted, such as text input tokens, reasoning tokens, an image of a given size or a web search

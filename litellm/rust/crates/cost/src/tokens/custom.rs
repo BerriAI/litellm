@@ -107,7 +107,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::query::{CacheReads, CacheWrites, CallKind, PriceSource, Provider, TokenUsage};
+    use crate::query::{CacheReads, CacheWrites, PriceSource, Provider, TokenUsage};
     use crate::testing::{TestSource, tokens_query, usage};
 
     fn flat(cache_read: Option<f64>, cache_write: Option<f64>) -> FlatRates {
@@ -139,18 +139,13 @@ mod tests {
     #[case::own_cache_rates(flat(Some(0.1), Some(2.0)), (75.0, 45.0))]
     #[case::cache_rates_default_to_input(flat(None, None), (100.0, 45.0))]
     fn custom_pricing_bills_flat_rates(#[case] rates: FlatRates, #[case] expected: (f64, f64)) {
-        let query = tokens_query(Provider::Anthropic, "custom", cached());
-        let query = crate::query::PriceQuery {
-            header: crate::query::Header {
-                source: PriceSource::FlatPerToken(rates),
-                ..query.header
-            },
-            ..query
+        let header = crate::query::Header {
+            source: PriceSource::FlatPerToken(rates),
+            ..tokens_query(Provider::Anthropic, "custom", TokenUsage::default()).header
         };
-        let CallKind::Tokens { usage, .. } = &query.kind;
         let tokens = TokensQuery {
-            header: &query.header,
-            usage,
+            header: &header,
+            usage: &cached(),
             requested_model: None,
         };
         let PriceOutcome::Priced(receipt) = price(&TestSource::default(), &tokens, &rates) else {
