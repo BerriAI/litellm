@@ -195,7 +195,9 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
         fields: [id, json('policy', true)],
       }),
     ],
-    teams_under_org: unavailable('/admin/v1/organizations/{id}/teams'),
+    teams_under_org: list(`${TEAMS}?org_id={org_id}`, {
+      columns: ['id', 'name', 'org_id', 'blocked', 'version'],
+    }),
   },
   projects: {
     crud: [
@@ -358,7 +360,9 @@ export const tenancySpecs: Readonly<Record<string, PageSpec>> = {
       columns: ['id', 'name', 'org_id'],
       rowActions: [row('join', 'POST', '/admin/v1/teams/{id}/join')],
     }),
-    team_keys: unavailable('/admin/v1/keys?team_id='),
+    team_keys: list(`${KEYS}?team_id={team_id}`, {
+      columns: ['id', 'name', 'state', 'team_id'],
+    }),
     spend_by_member: spend(`/admin/v1/spend?scope_type=team&scope_id={team_id}&group_by=user`),
     deleted_teams_view: list('/admin/v1/teams?state=deleted', {
       columns: ['id', 'name', 'org_id', 'deleted'],

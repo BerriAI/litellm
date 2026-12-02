@@ -756,3 +756,60 @@ async fn project_delete_is_for_platform_and_org_admins_and_refused_while_active_
     );
     assert!(project_deleted(&rig, other).await);
 }
+
+fn team_names(listed: &Value) -> Vec<String> {
+    listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|team| team["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn teams_list_filters_by_organization_inside_the_callers_visible_scope() {
+    let rig = AdminRig::new("tenancy_http_teams_by_org").await;
+    let base = &rig.base;
+    let other = base
+        .tenancy
+        .create_org(
+            &base.root,
+            NewOrg {
+                name: "other-org".into(),
+            },
+        )
+        .await
+        .unwrap();
+    base.tenancy
+        .create_team(
+            &base.root,
+            NewTeam {
+                org: other,
+                name: "foreign-team".into(),
+                limit_policy: None,
+                allowed_models: None,
+            },
+        )
+        .await
+        .unwrap();
+    let boss = rig.browser_with("oa@example.test", None, true).await;
+    let own = base.org.to_string();
+    // The organization administrator sees its own organization's teams under its id, and nothing
+    // for another organization's id: the filter never widens the visible scope.
+    let (status, mine) = fetch(&rig, &boss, &format!("/admin/v1/teams?org_id={own}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!team_names(&mine).is_empty());
+    assert!(!team_names(&mine).contains(&"foreign-team".to_owned()));
+    let (status, foreign) = fetch(&rig, &boss, &format!("/admin/v1/teams?org_id={other}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(team_names(&foreign).is_empty(), "{foreign}");
+    // The platform administrator narrows to either organization.
+    let root = platform(&rig).await;
+    let (_, narrowed) = fetch(&rig, &root, &format!("/admin/v1/teams?org_id={other}")).await;
+    assert_eq!(team_names(&narrowed), ["foreign-team"]);
+    let (_, own_only) = fetch(&rig, &root, &format!("/admin/v1/teams?org_id={own}")).await;
+    assert!(!team_names(&own_only).contains(&"foreign-team".to_owned()));
+    // An organization id that is not one is a request error, not an empty page.
+    let (status, bad) = fetch(&rig, &root, "/admin/v1/teams?org_id=nope").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+}
