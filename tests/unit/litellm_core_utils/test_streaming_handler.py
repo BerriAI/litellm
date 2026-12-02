@@ -1906,15 +1906,16 @@ def _error_frame_stream_wrapper(
 @pytest.mark.parametrize("async_stream", [False, True])
 @pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
 @pytest.mark.parametrize("prefix", ["", "Partial answer"])
+@pytest.mark.parametrize(("code", "status_code"), [(503, 503), ("408", 408)])
 async def test_in_body_server_error_frame_raises_a_fallback_error_with_the_frame_status_and_message(
-    async_stream: bool, route: str, prefix: str, logging_obj: Logging
+    async_stream: bool, route: str, prefix: str, code: int | str, status_code: int, logging_obj: Logging
 ) -> None:
     error: Final = {
         "object": "error",
         "message": "Request running timeout reached.",
         "type": "SERVICE_UNAVAILABLE",
         "param": None,
-        "code": 503,
+        "code": code,
     }
     response: Final = _error_frame_stream_wrapper(route, prefix, error, async_stream, logging_obj)
 
@@ -1923,7 +1924,7 @@ async def test_in_body_server_error_frame_raises_a_fallback_error_with_the_frame
 
     assert excinfo.value.is_pre_first_chunk is (not prefix)
     assert excinfo.value.generated_content == prefix
-    assert getattr(excinfo.value.original_exception, "status_code", None) == 503
+    assert getattr(excinfo.value.original_exception, "status_code", None) == status_code
 
 
 @pytest.mark.parametrize("async_stream", [False, True])
@@ -1976,11 +1977,58 @@ async def test_in_body_error_frame_keeps_its_param_and_text_code_in_the_client_e
     }
     response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
 
-    with pytest.raises(MidStreamFallbackError) as excinfo:
+    with pytest.raises(litellm.BadRequestError) as excinfo:
         _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
 
-    assert openai_error_param(excinfo.value.original_exception) == "tools"
-    assert relayed_provider_specific_fields(excinfo.value.original_exception) == {"code": "invalid_function_parameters"}
+    assert not isinstance(excinfo.value, MidStreamFallbackError)
+    assert excinfo.value.status_code == 400
+    assert openai_error_param(excinfo.value) == "tools"
+    assert relayed_provider_specific_fields(excinfo.value) == {"code": "invalid_function_parameters"}
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize(
+    ("error_type", "error_class", "status_code"),
+    [
+        ("authentication_error", litellm.AuthenticationError, 401),
+        ("permission_error", litellm.PermissionDeniedError, 403),
+        ("not_found_error", litellm.NotFoundError, 404),
+    ],
+)
+async def test_in_body_error_frame_with_a_text_code_takes_its_client_status_from_the_error_type(
+    async_stream: bool,
+    route: str,
+    error_type: str,
+    error_class: type[litellm.APIError],
+    status_code: int,
+    logging_obj: Logging,
+) -> None:
+    error: Final = {"message": "Rejected by the backend.", "type": error_type, "code": "backend_rejected"}
+    response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
+
+    with pytest.raises(error_class, match=r" - Rejected by the backend\.$") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert excinfo.value.status_code == status_code
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize(
+    ("error_type", "status_code"),
+    [("rate_limit_error", 429), ("server_error", 500), (None, 500)],
+)
+async def test_in_body_error_frame_with_a_text_code_and_no_client_error_type_falls_back(
+    async_stream: bool, route: str, error_type: str | None, status_code: int, logging_obj: Logging
+) -> None:
+    error: Final = {"message": "Backend failed.", "type": error_type, "code": "backend_failed"}
+    response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
+
+    with pytest.raises(MidStreamFallbackError, match="Backend failed") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert getattr(excinfo.value.original_exception, "status_code", None) == status_code
 
 
 @pytest.mark.parametrize("async_stream", [False, True])

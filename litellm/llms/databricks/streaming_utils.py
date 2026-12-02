@@ -6,7 +6,7 @@ from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm import verbose_logger
-from litellm.llms.base_llm.base_model_iterator import raise_on_upstream_abort, stream_error_frame
+from litellm.llms.base_llm.base_model_iterator import InBodyStreamError, raise_on_upstream_abort, stream_error_frame
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 from litellm.llms.openai_like.common_utils import OpenAILikeError
 from litellm.types.llms.openai import (
@@ -35,7 +35,9 @@ _JSON_CHUNK: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=Tru
 def _raise_on_error_frame(chunk: Mapping[str, object]) -> None:
     error_frame: Final = stream_error_frame(chunk)
     if error_frame is not None:
-        raise OpenAILikeError(status_code=error_frame.status_code, message=error_frame.message, body=error_frame.body)
+        raise OpenAILikeError(
+            status_code=error_frame.status_code, message=error_frame.message, body=error_frame.body
+        ) from InBodyStreamError(error_frame)
 
 
 class ModelResponseIterator:

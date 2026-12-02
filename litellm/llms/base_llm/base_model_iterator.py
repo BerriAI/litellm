@@ -2,6 +2,7 @@ import json
 from abc import abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -149,9 +150,33 @@ class StreamErrorFrame:
     body: Mapping[str, object] | None
 
 
-def _error_status_code(code: object) -> int:
-    status: Final = code if isinstance(code, int) else int(code) if isinstance(code, str) and code.isdecimal() else 500
-    return status if 400 <= status < 600 else 500
+class InBodyStreamError(Exception):
+    def __init__(self, frame: StreamErrorFrame) -> None:
+        super().__init__(frame.message)
+        self.frame: Final = frame
+
+
+_CLIENT_ERROR_TYPE_STATUS: Final = MappingProxyType(
+    {
+        "invalid_request_error": 400,
+        "authentication_error": 401,
+        "permission_error": 403,
+        "not_found_error": 404,
+        "rate_limit_error": 429,
+    }
+)
+
+
+def _code_status(code: object) -> int | None:
+    status: Final = code if isinstance(code, int) else int(code) if isinstance(code, str) and code.isdecimal() else None
+    return status if status is not None and 400 <= status < 600 else None
+
+
+def _error_status_code(error_object: Mapping[str, object]) -> int:
+    error_type: Final = error_object.get("type")
+    return _code_status(error_object.get("code")) or (
+        _CLIENT_ERROR_TYPE_STATUS.get(error_type, 500) if isinstance(error_type, str) else 500
+    )
 
 
 def stream_error_frame(chunk: Mapping[str, object]) -> StreamErrorFrame | None:
@@ -163,7 +188,7 @@ def stream_error_frame(chunk: Mapping[str, object]) -> StreamErrorFrame | None:
         return StreamErrorFrame(status_code=500, message=str(error), body=None)
     message: Final = error_object.get("message")
     return StreamErrorFrame(
-        status_code=_error_status_code(error_object.get("code")),
+        status_code=_error_status_code(error_object),
         message=message if isinstance(message, str) else json.dumps(error),
         body=error_object,
     )

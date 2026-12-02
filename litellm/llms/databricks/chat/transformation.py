@@ -30,7 +30,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, stream_error_frame
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, InBodyStreamError, stream_error_frame
 from litellm.llms.base_llm.base_utils import (
     type_to_response_format_param,  # pyright: ignore[reportUnknownVariableType]  # base_utils helper returns an untyped dict
 )
@@ -1101,7 +1101,7 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                 status_code=error_frame.status_code,
                 message=error_frame.message,
                 body=None if error_frame.body is None else dict(error_frame.body),
-            )
+            ) from InBodyStreamError(error_frame)
         try:
             translated_choices: Final = []
             for choice in chunk["choices"]:

@@ -71,7 +71,7 @@ from litellm.litellm_core_utils.model_response_utils import (
 )
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
 from litellm.litellm_core_utils.thread_pool_executor import executor
-from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
+from litellm.llms.base_llm.base_model_iterator import InBodyStreamError, UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -376,6 +376,11 @@ def _is_transport_timeout(error: BaseException) -> bool:
     return isinstance(error, httpx.TimeoutException) or (
         isinstance(error, Timeout) and isinstance(error.__cause__, httpx.TimeoutException)
     )
+
+
+def _is_stream_timeout(error: BaseException) -> bool:
+    cause: Final = error.__cause__
+    return _is_transport_timeout(error) or (isinstance(cause, InBodyStreamError) and cause.frame.status_code == 408)
 
 
 def _skips_stream_fallback(status_code: int | None) -> bool:
@@ -3345,7 +3350,7 @@ class CustomStreamWrapper:
         # Raise non-retriable client errors directly (skip fallback).
         # Exception: 429 (rate-limit) IS retriable/transient — allow it
         # through so the Router can switch to a different model group.
-        if not _is_transport_timeout(e) and (
+        if not _is_stream_timeout(e) and (
             _skips_stream_fallback(mapped_status_code) or _skips_stream_fallback(original_status_code)
         ):
             raise mapped_exception
