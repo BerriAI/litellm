@@ -4200,13 +4200,21 @@ def test_an_error_mapped_to_another_status_reports_that_status_on_the_provider_r
     assert caught.value.response.json() == _PROVIDER_WIRE_BODY
 
 
-def test_a_streamed_groq_error_with_a_text_code_still_maps_to_an_api_error(quiet_exception_mapping: None) -> None:
+def test_a_streamed_groq_error_with_a_text_code_takes_its_status_from_the_error_type(
+    quiet_exception_mapping: None,
+) -> None:
     with pytest.raises(OpenAIError) as streamed_failure:
         GroqChatCompletionStreamingHandler(streaming_response=iter(()), sync_stream=True).chunk_parser(
-            {"error": {"code": "tool_use_failed", "message": "Failed to call a function"}}
+            {
+                "error": {
+                    "code": "tool_use_failed",
+                    "type": "invalid_request_error",
+                    "message": "Failed to call a function",
+                }
+            }
         )
 
-    with pytest.raises(litellm.APIError) as caught:
+    with pytest.raises(litellm.BadRequestError) as caught:
         exception_type(
             model="llama-3.3-70b-versatile",
             original_exception=streamed_failure.value,
@@ -4215,7 +4223,7 @@ def test_a_streamed_groq_error_with_a_text_code_still_maps_to_an_api_error(quiet
             extra_kwargs={},
         )
 
-    assert type(caught.value) is litellm.APIError
+    assert caught.value.status_code == 400
     assert "Failed to call a function" in str(caught.value)
 
 
