@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import refuse_a_cal
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_utils import speech_request_body, track_llm_api_timing
-from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, stream_error_frame
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, InBodyStreamError, stream_error_frame
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import MockResponseIterator
 from litellm.types.utils import (
@@ -366,7 +366,7 @@ class OpenAIChatCompletionResponseIterator(BaseModelResponseIterator):
         if error_frame is not None:
             raise RelayOnlyBodyOpenAIError(
                 status_code=error_frame.status_code, message=error_frame.message, body=error_frame.body
-            )
+            ) from InBodyStreamError(error_frame)
         return ModelResponseStream(**chunk)
 
 

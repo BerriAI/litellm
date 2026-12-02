@@ -38,7 +38,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     file_id_urls_before_an_unreadable_part,
     has_file_id_urls,
 )
-from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, stream_error_frame
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, InBodyStreamError, stream_error_frame
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.secret_managers.main import get_secret_str
@@ -957,7 +957,7 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
             if error_frame is not None:
                 raise RelayOnlyBodyOpenAIError(
                     status_code=error_frame.status_code, message=error_frame.message, body=error_frame.body
-                )
+                ) from InBodyStreamError(error_frame)
             raw_choices: Final = chunk.get("choices") or []
             if any(choice.get("finish_reason") == "abort" for choice in _CHOICE_MAPPINGS.validate_python(raw_choices)):
                 raise OpenAIError(

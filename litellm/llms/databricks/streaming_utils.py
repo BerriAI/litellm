@@ -6,7 +6,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.llms.base_llm.base_model_iterator import raise_on_upstream_abort, stream_error_frame
+from litellm.llms.base_llm.base_model_iterator import InBodyStreamError, raise_on_upstream_abort, stream_error_frame
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 from litellm.llms.openai_like.common_utils import OpenAILikeError
 from litellm.types.llms.openai import (
@@ -36,7 +36,9 @@ def _raise_on_error_frame(chunk: object) -> None:
     chunk_mapping: Final = as_str_mapping(chunk)
     error_frame: Final = None if chunk_mapping is None else stream_error_frame(chunk_mapping)
     if error_frame is not None:
-        raise OpenAILikeError(status_code=error_frame.status_code, message=error_frame.message, body=error_frame.body)
+        raise OpenAILikeError(
+            status_code=error_frame.status_code, message=error_frame.message, body=error_frame.body
+        ) from InBodyStreamError(error_frame)
 
 
 class ModelResponseIterator:
