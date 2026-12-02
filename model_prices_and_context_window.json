@@ -14557,8 +14557,8 @@
         "input_cost_per_image_token": 4.7e-07
     },
     "azure_ai/grok-4": {
-        "deprecation_date": "2027-01-31",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "deprecation_date": "2027-02-03",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
         "successor_model": "azure_ai/grok-4.3",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "azure_ai",
@@ -14706,8 +14706,8 @@
     },
     "azure_ai/grok-code-fast-1": {
         "successor_model": "azure_ai/grok-4.7",
-        "deprecation_date": "2027-01-31",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
+        "deprecation_date": "2027-02-03",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
         "input_cost_per_token": 2e-07,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 256000,
@@ -18476,6 +18476,8 @@
         "supports_tool_choice": true
     },
     "codestral/codestral-latest": {
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "input_cost_per_token": 0.0,
         "litellm_provider": "codestral",
         "max_input_tokens": 32000,
@@ -35197,7 +35199,8 @@
         "cache_creation_input_token_cost": 1.25e-05,
         "cache_read_input_token_cost": 1e-06,
         "successor_model": "github_copilot/claude-opus-5.5",
-        "deprecation_date": "2026-11-16",
+        "deprecation_date": "2026-11-30",
+        "deprecation_source": "https://github.blog/changelog/2026-11-30-claude-opus-4-8-fast-deprecated-on-november-30-2026",
         "input_cost_per_token": 1e-05,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 200000,
@@ -41930,13 +41933,13 @@
         "source": "https://console.groq.com/docs/model/meta-llama/llama-prompt-guard-2-86m"
     },
     "groq/openai/gpt-oss-120b": {
-        "cache_read_input_token_cost": 7.5e-08,
-        "input_cost_per_token": 1.5e-07,
+        "cache_read_input_token_cost": 1.65e-07,
+        "input_cost_per_token": 3.3e-07,
         "litellm_provider": "groq",
         "max_input_tokens": 131072,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 6e-07,
+        "output_cost_per_token": 7.1e-07,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.005,
             "search_context_size_low": 0.005,
@@ -45150,6 +45153,8 @@
     },
     "mistral/codestral-2508": {
         "cache_read_input_token_cost": 3e-08,
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "input_cost_per_token": 3e-07,
         "litellm_provider": "mistral",
         "max_input_tokens": 128000,
@@ -45164,6 +45169,8 @@
     },
     "mistral/codestral-latest": {
         "cache_read_input_token_cost": 3e-08,
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "input_cost_per_token": 3e-07,
         "litellm_provider": "mistral",
         "max_input_tokens": 128000,
@@ -52374,6 +52381,8 @@
         "source": "https://docs.mistral.ai/capabilities/code_generation/"
     },
     "text-completion-codestral/codestral-latest": {
+        "deprecation_date": "2026-12-31",
+        "deprecation_source": "https://docs.mistral.ai/getting-started/models/",
         "input_cost_per_token": 0.0,
         "litellm_provider": "text-completion-codestral",
         "max_input_tokens": 32000,
@@ -73560,8 +73569,8 @@
     "fireworks_ai/accounts/fireworks/models/inkling": {
         "cache_read_input_token_cost": 1.7e-07,
         "cache_read_input_token_cost_priority": 1.7e-07,
-        "deprecation_date": "2026-11-20",
-        "deprecation_source": "https://docs.fireworks.ai/api-reference/list-models.md",
+        "deprecation_date": "2026-11-07",
+        "deprecation_source": "https://docs.fireworks.ai/changelog",
         "input_cost_per_token": 1e-06,
         "input_cost_per_token_priority": 1e-06,
         "litellm_provider": "fireworks_ai",
@@ -77154,7 +77163,7 @@
         "supports_vision": true
     },
     "baseten/glm-latest": {
-        "alias_of": "baseten/zai-org/GLM-5.3"
+        "alias_of": "baseten/zai-org/GLM-5.4"
     },
     "baseten/zai-org/GLM-5.3-Fast": {
         "cache_read_input_token_cost": 2.1e-07,
@@ -110186,8 +110195,8 @@
         "supports_tool_schema_defs": true
     },
     "databricks/system.ai.gemini-4-hydrogen": {
-        "cache_creation_input_token_cost": 2.34374e-06,
-        "cache_creation_input_token_cost_priority": 4.21876e-06,
+        "cache_creation_input_token_cost": 1.87502e-06,
+        "cache_creation_input_token_cost_priority": 3.37498e-06,
         "cache_read_input_token_cost": 9.373e-08,
         "cache_read_input_token_cost_priority": 1.6877e-07,
         "input_cost_per_token": 1.87502e-06,
@@ -110196,7 +110205,7 @@
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. Gemini 4 Hydrogen on Databricks is available only through Unity Gateway with the model service name system.ai.gemini-4-hydrogen on a global endpoint, and Databricks supports text input only."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The Databricks pricing page says cache write pricing for Gemini 4 Hydrogen (33.482 DBU per 1M tokens, 60.268 Priority) is effective as of January 12, 2027, so until then cache writes bill at the input rate. Gemini 4 Hydrogen on Databricks is available only through Unity Gateway with the model service name system.ai.gemini-4-hydrogen on a global endpoint, and Databricks supports text input only."},
         "mode": "chat",
         "output_cost_per_token": 9.37503e-06,
         "output_cost_per_token_priority": 1.687497e-05,
@@ -128391,5 +128400,30 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "use_openai_responses_path": true
+    },
+    "baseten/zai-org/GLM-5.4": {
+        "cache_read_input_token_cost": 1.4e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "baseten",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 262144,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://inference.baseten.co/v1/models",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_video_input": true
     }
 }
