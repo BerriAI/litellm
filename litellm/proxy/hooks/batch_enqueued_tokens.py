@@ -427,6 +427,7 @@ def plan_batch_enqueued_tokens(
     user_api_key_dict: UserAPIKeyAuth,
     limits: BatchEnqueuedTokenLimits,
     row_tokens_by_model: Mapping[str, int],
+    row_tokens_by_serving_model: Mapping[str, int],
     routing_model: str | None,
     batch_tokens: int,
     model_group_of: Callable[[str], str],
@@ -436,8 +437,10 @@ def plan_batch_enqueued_tokens(
 
     A key or team limit, or a team allocation on every model the batch runs, replaces every per-minute
     counter. A project allocation on every model replaces the per-minute ones but keeps the daily ones,
-    and a model group's pool replaces nothing, since it is shared by every caller of the group. A model
-    only a wildcard route serves draws from that route's pool.
+    and a model group's pool replaces nothing, since it is shared by every caller of the group. Rows draw
+    from the pool of the model that serves them, which differs from the model a row names once a model-routed
+    upload rewrote it to the deployment's model, and a model only a wildcard route serves draws from that
+    route's pool.
     """
     team_limits: Final = _read_team_model_limits(user_api_key_dict)
     models: Final = () if routing_model is None else (routing_model, *row_tokens_by_model)
@@ -467,7 +470,7 @@ def plan_batch_enqueued_tokens(
                 "model",
                 None,
                 limits.pools,
-                row_tokens_by_model=row_tokens_by_model,
+                row_tokens_by_model=row_tokens_by_serving_model,
                 routing_model=routing_model,
                 batch_tokens=batch_tokens,
                 model_group_of=pool_group_of,

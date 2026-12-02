@@ -217,6 +217,13 @@ def batch_model_group_via_proxy_router(model: str) -> str:
     )
 
 
+def _row_tokens_by_serving_model(
+    row_usage: Iterable[tuple[tuple[str, ...], Mapping[str, int]]],
+) -> Mapping[str, int]:
+    charged: Final = tuple((serving_model, usage.get("total_tokens", 0)) for (serving_model, *_), usage in row_usage)
+    return MappingProxyType({model: sum(tokens for m, tokens in charged if m == model) for model, _ in charged})
+
+
 def wildcard_route_of(router: "Router", model: str) -> str | None:
     if router.registry().deployments(model, source="all"):
         return None
@@ -810,17 +817,14 @@ class _PROXY_BatchRateLimiter(CustomLogger):
     ) -> BatchEnqueuedTokenPlan:
         input_file_id: Final = data.get("input_file_id")
         rows_were_rewritten: Final = isinstance(input_file_id, str) and _rows_were_rewritten_on_upload(input_file_id)
+        row_usage: Final = () if rows_were_rewritten else tuple(batch_usage.per_model_usage.items())
         return plan_batch_enqueued_tokens(
             user_api_key_dict,
             limits=limits,
             row_tokens_by_model=MappingProxyType(
-                {}
-                if rows_were_rewritten
-                else {
-                    row_model: usage.get("total_tokens", 0)
-                    for (*_, row_model), usage in batch_usage.per_model_usage.items()
-                }
+                {row_model: usage.get("total_tokens", 0) for (*_, row_model), usage in row_usage}
             ),
+            row_tokens_by_serving_model=_row_tokens_by_serving_model(row_usage),
             routing_model=self._get_batch_routing_model(data),
             batch_tokens=batch_usage.total_tokens,
             model_group_of=self._model_group_of,

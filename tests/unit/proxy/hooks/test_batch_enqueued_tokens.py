@@ -315,6 +315,7 @@ def test_teams_share_one_pool_scope_while_each_team_allocation_is_its_own():
             user,
             limits,
             row_tokens_by_model={"gpt-latest": 30},
+            row_tokens_by_serving_model={"gpt-latest": 30},
             routing_model="gpt-5.5",
             batch_tokens=30,
             model_group_of=_gpt_latest_alias,
@@ -329,6 +330,20 @@ def test_teams_share_one_pool_scope_while_each_team_allocation_is_its_own():
     assert scopes_for(_team_user("team-2")) == (pool,)
 
 
+def test_rows_rewritten_to_the_deployments_model_draw_from_the_pool_of_the_model_serving_them():
+    plan: Final = plan_batch_enqueued_tokens(
+        UserAPIKeyAuth(api_key="k"),
+        BatchEnqueuedTokenLimits((), MappingProxyType({"batch-gpt": 2000, "openai/*": 2000})),
+        row_tokens_by_model={"openai/gpt-5.4-mini": 30},
+        row_tokens_by_serving_model={"batch-gpt": 30},
+        routing_model="batch-gpt",
+        batch_tokens=30,
+        model_group_of=str,
+        pool_group_of=_openai_wildcard,
+    )
+    assert plan.scopes == (BatchEnqueuedTokenScope(key="model", value="batch-gpt", limit=2000, tokens=30),)
+
+
 @pytest.mark.parametrize(
     ("team_limits", "lifts_all"),
     [({"gpt-5.5": 1000, "gpt-5.4-nano": 1000}, True), ({"gpt-5.5": 1000}, False)],
@@ -339,6 +354,7 @@ def test_only_a_team_allocation_on_every_model_lifts_the_per_minute_counters(tea
         _team_user("team-1", team_limits),
         BatchEnqueuedTokenLimits((), MappingProxyType({"gpt-5.5": 2000})),
         row_tokens_by_model={"gpt-5.4-nano": 20},
+        row_tokens_by_serving_model={"gpt-5.4-nano": 20},
         routing_model="gpt-5.5",
         batch_tokens=30,
         model_group_of=str,
@@ -353,6 +369,7 @@ def test_a_model_pool_alone_never_lifts_the_per_minute_counters():
         UserAPIKeyAuth(api_key="k"),
         BatchEnqueuedTokenLimits((), MappingProxyType({"gpt-5.5": 2000})),
         row_tokens_by_model={"gpt-5.5": 30},
+        row_tokens_by_serving_model={"gpt-5.5": 30},
         routing_model="gpt-5.5",
         batch_tokens=30,
         model_group_of=str,
@@ -368,6 +385,7 @@ def test_models_only_a_wildcard_route_serves_share_that_routes_pool_but_keep_the
         _team_user("team-1", {"openai/gpt-5.5": 500}),
         BatchEnqueuedTokenLimits((), MappingProxyType({"openai/*": 2000})),
         row_tokens_by_model={"openai/gpt-5.5": 30, "openai/gpt-5.4-nano": 20},
+        row_tokens_by_serving_model={"openai/gpt-5.5": 30, "openai/gpt-5.4-nano": 20},
         routing_model="openai/gpt-5.5",
         batch_tokens=50,
         model_group_of=str,

@@ -240,15 +240,22 @@ class _OpenBreakerRedis:
         return refused
 
 
-def _counted_batch(monkeypatch: pytest.MonkeyPatch, row_model: str = "gpt-4o", total_tokens: int = 600) -> None:
+def _counted_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    row_model: str = "gpt-4o",
+    total_tokens: int = 600,
+    serving_model: str | None = None,
+) -> None:
     from litellm.proxy.hooks.batch_rate_limiter import BatchFileUsage, PROXY_BatchRateLimiter
+
+    row_models: Final = (row_model,) if serving_model is None else (serving_model, row_model)
 
     async def counted(*_: object, **__: object) -> BatchFileUsage:
         return BatchFileUsage(
             total_tokens=total_tokens,
             request_count=6,
             output_tokens=100,
-            per_model_usage={(row_model,): {"total_tokens": total_tokens, "output_tokens": 100}},
+            per_model_usage={row_models: {"total_tokens": total_tokens, "output_tokens": 100}},
         )
 
     monkeypatch.setattr(PROXY_BatchRateLimiter, "count_input_file_usage", counted)
@@ -440,6 +447,30 @@ async def test_models_only_a_wildcard_route_serves_share_that_routes_pool(monkey
     assert exc.value.status_code == 429
     assert "Batch requires 600 tokens but only 400 enqueued tokens remaining out of 1000" in str(exc.value.detail)
     assert await _enqueued_on(handler, BatchEnqueuedTokenScope(key="model", value="openai/*", limit=1)) == 600
+
+
+@pytest.mark.asyncio
+async def test_rows_a_model_routed_upload_rewrote_draw_only_from_the_pool_of_the_model_serving_them(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm import Router
+    from litellm.proxy.hooks.batch_rate_limiter import wildcard_route_of
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "batch-gpt", "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "sk-alias"}},
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "sk-wildcard"}},
+        ]
+    )
+    _counted_batch(monkeypatch, row_model="gpt-5.4-mini", serving_model="batch-gpt")
+    handler: Final = _pooled_native_handler(
+        MappingProxyType({"batch-gpt": 1000, "openai/*": 1000}), wildcard_route=partial(wildcard_route_of, router)
+    )
+
+    await _submit_batch(handler, _team_batch_auth("team-a"), model="batch-gpt")
+
+    assert await _enqueued_on(handler, BatchEnqueuedTokenScope(key="model", value="batch-gpt", limit=1)) == 600
+    assert await _enqueued_on(handler, BatchEnqueuedTokenScope(key="model", value="openai/*", limit=1)) == 0
 
 
 @pytest.mark.asyncio
