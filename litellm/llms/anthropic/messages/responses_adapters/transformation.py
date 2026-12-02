@@ -1086,6 +1086,28 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return result if result else None
 
     @staticmethod
+    def _takes_deployment_effort(
+        thinking: Mapping[str, object], configured_effort: object, *, between_tool_calls: bool
+    ) -> bool:
+        thinking_type: Final = thinking.get("type")
+        return not configured_effort and (
+            thinking_type == "adaptive" or (thinking_type == "between_tools" and between_tool_calls)
+        )
+
+    @classmethod
+    def withholds_deployment_effort(cls, anthropic_request: Mapping[str, object], default_effort: str | None) -> bool:
+        output_params: Final = as_str_mapping(anthropic_request.get("output_config"))
+        return (
+            default_effort is not None
+            and _default_request_effort(default_effort) is None
+            and cls._takes_deployment_effort(
+                as_str_mapping(anthropic_request.get("thinking")) or {},
+                output_params.get("effort") if output_params is not None else None,
+                between_tool_calls=is_between_tool_calls(anthropic_request),
+            )
+        )
+
+    @staticmethod
     def _requested_effort(
         thinking: Mapping[str, object],
         configured_effort: object,
@@ -1142,20 +1164,30 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         """
         thinking_params: Final[Mapping[str, object]] = as_str_mapping(thinking) or {}
         output_params: Final = as_str_mapping(output_config)
+        configured_effort: Final = output_params.get("effort") if output_params is not None else None
         effort: Final = cls._requested_effort(
             thinking_params,
-            output_params.get("effort") if output_params is not None else None,
+            configured_effort,
             model=model,
             drop_params=drop_params,
             between_tool_calls=between_tool_calls,
             default_effort=default_effort,
         )
-        if effort is None:
-            return None
         if effort == REASONING_EFFORT_OFF:
             return {"effort": effort}
-        summary: Final = cls._reasoning_summary(thinking_params, auto_summary_level)
-        return {"effort": effort} if summary is None else {"effort": effort, "summary": summary}
+        if effort is None and not cls._takes_deployment_effort(
+            thinking_params, configured_effort, between_tool_calls=between_tool_calls
+        ):
+            return None
+        fields: Final = {
+            key: value
+            for key, value in (
+                ("effort", effort),
+                ("summary", cls._reasoning_summary(thinking_params, auto_summary_level)),
+            )
+            if value is not None
+        }
+        return fields or None
 
     @classmethod
     def system_blocks_to_instructions(cls, system: object) -> str:

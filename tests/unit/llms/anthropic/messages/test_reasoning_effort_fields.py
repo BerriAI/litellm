@@ -157,7 +157,7 @@ class TestAdapterAdaptiveThinking:
     """Test that adaptive thinking type maps correctly through the adapters."""
 
     def test_messages_adapter_adaptive_returns_anthropics_high_default(self):
-        """Adaptive thinking without an effort takes Anthropic's documented default, high.
+        """Adaptive thinking without an effort takes Anthropic's documented default for most models, high.
 
         High is Anthropic's default for most models per
         https://platform.claude.com/docs/en/build-with-claude/effort, checked 2026-12-01
@@ -211,7 +211,7 @@ class TestAdapterAdaptiveThinking:
         assert result["effort"] == "xhigh"
 
     def test_responses_adapter_adaptive_defaults_to_anthropics_high(self):
-        """Responses adapter: adaptive thinking without output_config takes Anthropic's default, high.
+        """Responses adapter: adaptive thinking without output_config takes Anthropic's default for most models, high.
 
         High is Anthropic's default for most models per
         https://platform.claude.com/docs/en/build-with-claude/effort, checked 2026-12-01
