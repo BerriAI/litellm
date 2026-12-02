@@ -96,13 +96,15 @@ _LETTER_STRING: Final = {"type": "string", "pattern": _LETTER_PATTERN}
         {"if": _LETTER_STRING, "then": False, "else": True},
         {"if": True, "then": _LETTER_STRING, "else": _LETTER_STRING},
         {"patternProperties": {_LETTER_PATTERN: {"type": "string"}}, "additionalProperties": {"type": "integer"}},
+        {"$defs": {"letters": _LETTER_STRING}, "anyOf": [{"$ref": "#/properties/protected/$defs/letters"}]},
     ),
-    ids=("one-of", "not", "condition", "conditional-branches", "typed-fallback"),
+    ids=("one-of", "not", "condition", "conditional-branches", "typed-fallback", "reference"),
 )
-def test_copilot_chat_keeps_protected_regexes_and_sanitizes_siblings(protected: Mapping[str, object]) -> None:
+def test_copilot_chat_preserves_the_whole_protected_tool(protected: Mapping[str, object]) -> None:
     function: Final = {"name": "Artifact", "description": "Create an artifact"}
     parameters: Final = {"type": "object", "properties": {"protected": protected, "name": _LETTER_STRING}}
     tool: Final = {"type": "function", "function": {**function, "parameters": parameters}}
+    original: Final = json.dumps(tool)
     result: Final = GithubCopilotConfig().transform_request(
         model="gpt-4.1",
         messages=[{"role": "user", "content": "Say hello"}],
@@ -110,15 +112,7 @@ def test_copilot_chat_keeps_protected_regexes_and_sanitizes_siblings(protected: 
         litellm_params={"custom_llm_provider": "github_copilot"},
         headers={},
     )
-    assert result["tools"] == [
-        {
-            "type": "function",
-            "function": {
-                **function,
-                "parameters": {**parameters, "properties": {"protected": protected, "name": {"type": "string"}}},
-            },
-        }
-    ]
+    assert result["tools"] == [json.loads(original)]
     assert parameters["properties"]["name"] == {"type": "string", "pattern": _LETTER_PATTERN}
 
 

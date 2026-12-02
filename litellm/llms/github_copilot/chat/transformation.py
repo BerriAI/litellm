@@ -1,7 +1,6 @@
 import json
 import os
 from collections.abc import Mapping, Sequence
-from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # spread dict loses the role literal without a cast
 
@@ -13,6 +12,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.litellm_core_utils.prompt_templates.common_utils import handle_messages_with_text_only_content_lists_as_str
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     drop_non_python_regex_patterns,
+    schema_has_node_matching,
     tool_with_sanitized_parameters,
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -35,7 +35,19 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding
 
 _DECODED_JSON: Final = TypeAdapter(object)
-_DROP_INCOMPATIBLE_SCHEMA_REGEXES: Final = partial(drop_non_python_regex_patterns, preserve_sensitive_constraints=True)
+_UNSAFE_SCHEMA_KEYWORDS: Final = frozenset({"$ref", "oneOf", "not", "if", "then", "else"})
+
+
+def _skip_schema_sanitization(node: Mapping[str, object]) -> bool:
+    return not _UNSAFE_SCHEMA_KEYWORDS.isdisjoint(node) or (
+        isinstance(node.get("additionalProperties"), dict) and bool(as_str_mapping(node.get("patternProperties")))
+    )
+
+
+def _sanitize_tool_schema(schema: Mapping[str, object]) -> Mapping[str, object]:
+    if schema_has_node_matching(schema, _skip_schema_sanitization):
+        return schema
+    return drop_non_python_regex_patterns(schema)
 
 
 def _block_cache_control(message: Mapping[str, object]) -> object:
@@ -128,7 +140,7 @@ class GithubCopilotConfig(OpenAIConfig):
         if litellm_params.get("custom_llm_provider") != "github_copilot" or tools is None:
             return optional_params
         sanitized: Final = [
-            tool_with_sanitized_parameters(tool_map, _DROP_INCOMPATIBLE_SCHEMA_REGEXES)
+            tool_with_sanitized_parameters(tool_map, _sanitize_tool_schema)
             if (tool_map := as_str_mapping(tool)) is not None
             else tool
             for tool in tools

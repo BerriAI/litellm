@@ -334,12 +334,9 @@ _SUBSCHEMA_MAP_KEYWORDS: Final = frozenset(
 )
 
 _MAX_SCHEMA_NESTING: Final = 1024
-_REGEX_REWRITE_EXCLUDED_SUBTREES: Final = frozenset({"oneOf", "not", "if", "then", "else"})
 
 
-def drop_non_python_regex_patterns(
-    schema: Mapping[str, object], *, preserve_sensitive_constraints: bool = False
-) -> Mapping[str, object]:
+def drop_non_python_regex_patterns(schema: Mapping[str, object]) -> Mapping[str, object]:
     """Drop every regex in a schema position that Python's ``re`` cannot compile.
 
     OpenAI validates tool ``parameters`` against the 2020-12 metaschema with
@@ -357,13 +354,8 @@ def drop_non_python_regex_patterns(
     is level-order rather than recursive, rebuilt deepest level first, and stops
     at more schema levels than a JSON parser admits, so a cyclic schema built in
     code cannot spin it.
-
-    In preserve-sensitive-constraints mode, leave exclusive, negated and
-    conditional branches alone and retain regex keys with a typed fallback.
     """
-    return _schema_without_rejected_regex(
-        schema, _is_not_python_regex, preserve_sensitive_constraints=preserve_sensitive_constraints
-    )
+    return _schema_without_rejected_regex(schema, _is_not_python_regex)
 
 
 def drop_lookaround_regex_patterns(schema: Mapping[str, object]) -> Mapping[str, object]:
@@ -438,16 +430,9 @@ def with_sanitized_schema_at(
 
 
 def _schema_without_rejected_regex(
-    schema: Mapping[str, object], rejected: Callable[[str], bool], *, preserve_sensitive_constraints: bool = False
+    schema: Mapping[str, object], rejected: Callable[[str], bool]
 ) -> Mapping[str, object]:
-    skipped: Final[frozenset[str]] = _REGEX_REWRITE_EXCLUDED_SUBTREES if preserve_sensitive_constraints else frozenset()
-    rewrite: Final = partial(
-        _node_without_rejected_regex,
-        rejected=rejected,
-        skipped=skipped,
-        preserve_sensitive_constraints=preserve_sensitive_constraints,
-    )
-    return _schema_rebuilt(schema, rewrite, partial(_subschemas, skipped=skipped))
+    return _schema_rebuilt(schema, partial(_node_without_rejected_regex, rejected=rejected), _subschemas)
 
 
 def _schema_rebuilt(
@@ -536,6 +521,10 @@ def _schema_nodes(schema: Mapping[str, object]) -> Iterator[Mapping[str, object]
     return chain.from_iterable(islice(_schema_levels(schema), _MAX_SCHEMA_NESTING))
 
 
+def schema_has_node_matching(schema: Mapping[str, object], predicate: Callable[[Mapping[str, object]], bool]) -> bool:
+    return any(predicate(node) for node in _schema_nodes(schema))
+
+
 _SCHEMA_LIST: Final = TypeAdapter(tuple[object, ...])
 _JSON_OBJECT: Final = TypeAdapter(dict[object, object])
 
@@ -592,10 +581,8 @@ def _is_open_object(node: Mapping[str, object]) -> bool:
     return is_object_schema(node) and "properties" not in node and additional_properties is not False
 
 
-def _subschemas(node: Mapping[str, object], *, skipped: frozenset[str] = frozenset()) -> Iterator[Mapping[str, object]]:
+def _subschemas(node: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
     for key, value in node.items():
-        if key in skipped:
-            continue
         if key in _SUBSCHEMA_MAP_KEYWORDS and isinstance(value, dict):
             yield from (sub for sub in value.values() if isinstance(sub, dict))
         elif key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(value, list):
@@ -612,17 +599,9 @@ def _node_without_rejected_regex(
     node: Mapping[str, object],
     rebuilt: Mapping[int, Mapping[str, object]],
     rejected: Callable[[str], bool],
-    *,
-    skipped: frozenset[str],
-    preserve_sensitive_constraints: bool,
 ) -> Mapping[str, object]:
-    key_rejected: Final = (
-        _rejects_no_regex
-        if preserve_sensitive_constraints and _schema_at(node, "additionalProperties") is not None
-        else rejected
-    )
     kept: Final = {
-        key: value if key in skipped else _keyword_value_rebuilt(key, value, rebuilt, key_rejected)
+        key: _keyword_value_rebuilt(key, value, rebuilt, rejected)
         for key, value in node.items()
         if key != "pattern" or not isinstance(value, str) or not rejected(value)
     }

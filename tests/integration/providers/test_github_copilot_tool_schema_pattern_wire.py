@@ -27,6 +27,10 @@ _PROTECTED_NAME_SCHEMAS: Final = {
     "Exclusive string alternatives": {
         "oneOf": [{"type": "string", "pattern": _LETTER_PATTERN}, {"type": "string"}],
     },
+    "Referenced string alternative": {
+        "$defs": {"letters": {"type": "string", "pattern": _LETTER_PATTERN}},
+        "oneOf": [{"$ref": "#/properties/name/$defs/letters"}, {"type": "string"}],
+    },
     "Typed fallback": {
         "type": "object",
         "patternProperties": {_LETTER_PATTERN: _MATCHED_VALUE},
