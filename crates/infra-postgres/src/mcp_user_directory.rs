@@ -4,6 +4,7 @@
 use std::fmt;
 
 use litellm_domain::ids::{CredentialId, McpServerId, OrgId, UserId};
+use litellm_domain::mcp::auth::ClientAuthMethod;
 use litellm_ports::mcp::{
     CredentialUser, CredentialUsers, UpstreamOAuthClient, UpstreamOAuthClients, UserCredentialError,
 };
@@ -86,7 +87,7 @@ impl UpstreamOAuthClients for PgUpstreamOAuthClients {
         server: McpServerId,
     ) -> Result<Option<UpstreamOAuthClient>, UserCredentialError> {
         let row = sqlx::query!(
-            r#"SELECT c.issuer, c.client_id, c.credential_id, c.redirect_uris
+            r#"SELECT c.issuer, c.client_id, c.credential_id, c.redirect_uris, c.token_endpoint_auth_method
                  FROM mcp_servers s
                  JOIN mcp_oauth_clients c ON c.id = s.oauth_client_id
                 WHERE s.id = $1 AND s.deleted_at IS NULL
@@ -105,6 +106,8 @@ impl UpstreamOAuthClients for PgUpstreamOAuthClients {
             client_id: row.client_id,
             credential_id: row.credential_id.map(|id| CredentialId::new(from_uuid(id))),
             redirect_uris: row.redirect_uris,
+            auth_method: ClientAuthMethod::registered(&row.token_endpoint_auth_method)
+                .ok_or(UserCredentialError::Unreadable)?,
         }))
     }
 }

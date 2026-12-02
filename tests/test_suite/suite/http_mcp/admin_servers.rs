@@ -3,6 +3,7 @@
 //! cases behind the real routes. The upstream is a recording probe (and, for the credential test,
 //! the real connector probe over a recording connector).
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
+use base64::Engine;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::{Request, StatusCode};
@@ -18,35 +20,56 @@ use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::session::{CookieConfig, PublicEdge};
 use litellm_app::UlidGen;
 use litellm_app::admin::Actor;
+use litellm_app::integrations::CredentialRows;
 use litellm_app::mcp::openapi_specs::OpenApiSpecService;
+use litellm_app::mcp::server_credentials::{
+    CredentialServerSecrets, SecretFailure, ServerSecret, ServerSecrets,
+};
 use litellm_app::mcp::server_ops::{
-    ConnectorProbe, CredentialIssue, DraftOAuthToken, DraftTokens, ProbeCredentials, ProbeFailure,
-    ProbeLimits, ProbeTarget, ServerOps, ServerOpsConfig, ServerOpsFlows, ServerProbe,
+    ConnectorProbe, CredentialDraftTokens, CredentialIssue, DraftOAuthToken, ProbeCredentials,
+    ProbeFailure, ProbeLimits, ProbeTarget, ServerOps, ServerOpsConfig, ServerOpsFlows,
+    ServerProbe,
 };
 use litellm_app::mcp::servers::{ServerAdminError, ServerService};
+use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{McpServerId, OrgId, TeamId, UserId};
+use litellm_domain::credential::CredentialKind;
+use litellm_domain::ids::{CredentialId, McpServerId, OrgId, TeamId, UserId};
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::session::UpstreamRef;
+use litellm_domain::secret_ref::SecretRef;
+use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::mcp_openapi_specs::PgOpenApiSpecRepo;
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
+use litellm_infra_postgres::mcp_user_directory::PgUpstreamOAuthClients;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_redis::{KeySpace, RedisMcpDrafts};
+use litellm_infra_secrets::KeyRing;
+use litellm_ports::config::CredentialRow;
 use litellm_ports::mcp::{
-    CallContext, ConnectError, CredentialSource, ItemPage, OutboundHeaders, ResolvedCredential,
-    ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
+    CallContext, ConnectError, CredentialSource, ItemPage, McpServerRepo, NewUserCredential,
+    OutboundHeaders, PutOutcome, ResolvedCredential, StoredUserCredential, ToolPage, ToolResume,
+    UpstreamClient, UpstreamConnector, UpstreamCredentialStore, UpstreamError,
+    UpstreamOAuthClients, UserCredentialError, UserCredentialKind, UserCredentialMeta,
 };
-use litellm_ports::mcp_server_ops::{DraftOAuthClient, DraftStore, DraftStoreError};
+use litellm_ports::mcp_server_ops::{
+    DraftClientSecret, DraftOAuthClient, DraftStore, DraftStoreError,
+};
 use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope, FetchedDocument};
 use litellm_ports::sandbox::{
     BridgeEndpoint, EnsureRequest, EnsureResponse, InstanceInfo, RunnerError, SandboxRunner,
 };
 use litellm_ports::secrets::EnvelopeError;
-use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
+use litellm_ports::secrets::{
+    KekId, KekStore, SealedRecord, SecretError, SecretResolver, SubkeyPurpose, SubkeySource,
+};
 use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_test_suite::redis::TestRedis;
 use litellm_util::secret::SecretValue;
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -137,23 +160,79 @@ impl DraftStore for RecordingDrafts {
 
 type MigratedToken = (UserId, OrgId, McpServerId, String);
 
+/// The per-user credential store as the draft promotion sees it: it records the token it is
+/// handed and has nothing else to answer.
 #[derive(Clone, Default)]
-struct FakeTokens(Arc<Mutex<Vec<MigratedToken>>>);
+struct RecordedTokens(Arc<Mutex<Vec<MigratedToken>>>);
 
-impl DraftTokens for FakeTokens {
-    fn migrate<'a>(
-        &'a self,
-        user: UserId,
-        org: OrgId,
-        server: McpServerId,
-        token: &'a DraftOAuthToken,
-        _audit: &'a AuditEntry,
-    ) -> BoxFuture<'a, Result<(), ServerAdminError>> {
-        Box::pin(async move {
-            lock(&self.0).push((user, org, server, token.secret.expose().to_owned()));
-            Ok(())
-        })
+impl UpstreamCredentialStore for RecordedTokens {
+    async fn get(
+        &self,
+        _: UserId,
+        _: McpServerId,
+        _: UserCredentialKind,
+    ) -> Result<Option<StoredUserCredential>, UserCredentialError> {
+        Ok(None)
     }
+
+    async fn put(
+        &self,
+        credential: &NewUserCredential,
+        _: &AuditEntry,
+    ) -> Result<u64, UserCredentialError> {
+        lock(&self.0).push((
+            credential.user,
+            credential.org,
+            credential.server,
+            credential.secret.expose().to_owned(),
+        ));
+        Ok(1)
+    }
+
+    async fn put_if_version(
+        &self,
+        _: &NewUserCredential,
+        _: u64,
+    ) -> Result<PutOutcome, UserCredentialError> {
+        Ok(PutOutcome::Stale)
+    }
+
+    async fn delete(
+        &self,
+        _: UserId,
+        _: McpServerId,
+        _: UserCredentialKind,
+        _: &AuditEntry,
+    ) -> Result<bool, UserCredentialError> {
+        Ok(false)
+    }
+
+    async fn list_for_server(
+        &self,
+        _: McpServerId,
+    ) -> Result<Vec<UserCredentialMeta>, UserCredentialError> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_for_org(&self, _: OrgId) -> Result<u64, UserCredentialError> {
+        Ok(0)
+    }
+}
+
+const KEK: &str = "kek-1";
+
+type Sealing = CredentialService<PgCredentialRepo, KeyRing>;
+type Tokens = CredentialDraftTokens<RecordedTokens, PgCredentialRepo, KeyRing, PgKekStore>;
+
+fn kek() -> KekId {
+    KekId(KEK.to_owned())
+}
+
+fn key_ring() -> KeyRing {
+    let mut material = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *material);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(*material);
+    KeyRing::from_material(kek(), SecretValue::new(encoded)).unwrap()
 }
 
 /// A document fetcher that records the scope it was asked under and refuses internal addresses
@@ -184,7 +263,7 @@ impl DocumentFetcher for FakeFetcher {
     }
 }
 
-type Ops = ServerOps<PgMcpServerRepo, UlidGen, FakeProbe, RecordingDrafts, Ring, FakeTokens>;
+type Ops = ServerOps<PgMcpServerRepo, UlidGen, FakeProbe, RecordingDrafts, Ring, Tokens>;
 
 struct World {
     app: Router,
@@ -201,7 +280,8 @@ struct World {
     probe: Arc<ProbeLog>,
     ttls: Arc<Mutex<Vec<Duration>>>,
     blobs: Arc<Mutex<Vec<Vec<u8>>>>,
-    tokens: FakeTokens,
+    tokens: RecordedTokens,
+    sealing: Arc<Sealing>,
     fetcher: FakeFetcher,
     drafts: RecordingDrafts,
 }
@@ -292,14 +372,24 @@ async fn world(case: &str) -> World {
         calls: Mutex::new(Vec::new()),
         answer: Mutex::new(Ok(vec![echo_tool()])),
     });
-    let tokens = FakeTokens::default();
+    PgKekStore::new(&pools).initialize(&kek()).await.unwrap();
+    let sealing = Arc::new(CredentialService::new(
+        PgCredentialRepo::new(&pools),
+        key_ring(),
+        Arc::new(PlaintextCache::new(Duration::from_secs(60), 16)),
+    ));
+    let tokens = RecordedTokens::default();
     let ops = Arc::new(ServerOps::new(
         PgMcpServerRepo::new(&pools),
         UlidGen,
         FakeProbe(probe.clone()),
         drafts.clone(),
         Ring,
-        tokens.clone(),
+        CredentialDraftTokens::new(
+            tokens.clone(),
+            Arc::clone(&sealing),
+            PgKekStore::new(&pools),
+        ),
         ServerOpsConfig {
             instance: INSTANCE.to_owned(),
             health_min_interval: Duration::from_secs(60),
@@ -362,6 +452,7 @@ async fn world(case: &str) -> World {
         ttls,
         blobs,
         tokens,
+        sealing,
         fetcher,
         drafts,
     }
@@ -626,6 +717,8 @@ async fn draft_promotion_migrates_oauth_state() {
                 client_id: "client-1".to_owned(),
                 redirect_uris: vec!["https://gw.example.com/cb".to_owned()],
                 expires_at: None,
+                client_secret: None,
+                token_endpoint_auth_method: None,
             }),
             Some(DraftOAuthToken {
                 secret: SecretValue::new("access-token-xyz"),
@@ -665,6 +758,18 @@ async fn draft_promotion_migrates_oauth_state() {
     .unwrap();
     assert_eq!(linked.client_id, "client-1");
     assert!(linked.linked, "the server points at the migrated client");
+    let credentials = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM credentials"#)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(credentials, 0, "a public client has no secret to store");
+    let method = sqlx::query_scalar!(
+        r#"SELECT token_endpoint_auth_method AS "method!" FROM mcp_oauth_clients"#
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(method, "none", "a client without a secret is public");
     let migrated = lock(&w.tokens.0).clone();
     assert_eq!(migrated.len(), 1);
     assert_eq!(
@@ -676,6 +781,493 @@ async fn draft_promotion_migrates_oauth_state() {
     assert_eq!(migrated[0].3, "access-token-xyz");
     let (status, _) = w.call("GET", &path, &admin, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "a saved draft is gone");
+    w.close().await;
+}
+
+const CLIENT_SECRET: &str = "s3cret-client-value-4d1e";
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+/// Resolves nothing: a client secret that reached storage as a reference would be a bug here.
+struct NoReferences;
+
+impl SecretResolver for NoReferences {
+    fn resolve(
+        &self,
+        _: &SecretRef,
+    ) -> impl Future<Output = Result<SecretValue, SecretError>> + Send {
+        std::future::ready(Err(SecretError::NotFound))
+    }
+}
+
+struct StoredRows(Vec<CredentialRow>);
+
+impl CredentialRows for StoredRows {
+    fn row(&self, id: CredentialId) -> Option<CredentialRow> {
+        self.0.iter().find(|row| row.id == id).cloned()
+    }
+}
+
+fn confidential_client(secret: &str, method: Option<&str>) -> DraftOAuthClient {
+    DraftOAuthClient {
+        issuer: "https://issuer.example.org".to_owned(),
+        client_id: "client-2".to_owned(),
+        redirect_uris: vec!["https://gw.example.com/cb".to_owned()],
+        expires_at: None,
+        token_endpoint_auth_method: method.map(str::to_owned),
+        client_secret: Some(DraftClientSecret {
+            secret: SecretValue::new(secret),
+            token_endpoint: Url::parse("https://issuer.example.org/token").unwrap(),
+        }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confidential_clients_secret_is_saved_as_a_credential_of_the_server_owner() {
+    let w = world("http_mcp_ops_promote_secret").await;
+    let org = w.org_a;
+    let admin = w.org_admin(org);
+    let body = server("confidential", Some(org), "https://mcp.example.org/mcp");
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-drafts",
+            &admin,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let id = reply["id"].as_str().unwrap().to_owned();
+    let actor = w.actor(Role::OrgAdmin, RoleScope::Org(org), w.admin);
+    w.ops
+        .attach_draft_oauth(
+            &actor,
+            &id,
+            Some(confidential_client(
+                CLIENT_SECRET,
+                Some("client_secret_post"),
+            )),
+            None,
+        )
+        .await
+        .unwrap();
+    // The secret is not shown and the sealed draft record does not hold it in the clear.
+    let path = format!("/admin/v1/mcp-server-drafts/{id}");
+    let (_, shown) = w.call("GET", &path, &admin, None).await;
+    assert_eq!(shown["oauth_client"]["client_id"], "client-2");
+    assert!(!shown.to_string().contains(CLIENT_SECRET));
+    assert!(
+        lock(&w.blobs)
+            .iter()
+            .all(|blob| !contains(blob, CLIENT_SECRET)),
+        "the draft record is sealed"
+    );
+
+    let (status, reply) = w
+        .call("POST", &format!("{path}/save"), &admin, Some(body))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let server_id: McpServerId = reply["id"].as_str().unwrap().parse().unwrap();
+
+    // The client row points at a credential row of the server's owner, and only the credential
+    // store can read the secret out of it.
+    let stored = sqlx::query!(
+        r#"SELECT k.id AS "id!", k.credential_kind AS "kind!", k.owner_org, k.owner_user_id,
+                  k.name AS "name!", k.ciphertext AS "ciphertext!",
+                  k.wrapped_dek AS "wrapped_dek!", k.kek_id AS "kek_id!", k.version AS "version!",
+                  (s.oauth_client_id = c.id) AS "linked!"
+             FROM mcp_oauth_clients c
+             JOIN mcp_servers s ON s.id = c.server_id
+             JOIN credentials k ON k.id = c.credential_id
+            WHERE c.server_id = $1"#,
+        litellm_infra_postgres::ids::to_uuid(server_id.ulid())
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(stored.linked, "the server points at the migrated client");
+    assert_eq!(stored.kind, "oauth_client_credentials");
+    assert_eq!(
+        stored.owner_org,
+        Some(litellm_infra_postgres::ids::to_uuid(org.ulid()))
+    );
+    assert!(stored.owner_user_id.is_none());
+    assert_eq!(stored.name, format!("mcp-oauth-client-{server_id}"));
+    assert!(!contains(&stored.ciphertext, CLIENT_SECRET));
+    let leaked = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM (
+               SELECT c::text AS t FROM mcp_oauth_clients c
+               UNION ALL SELECT s::text FROM mcp_servers s
+               UNION ALL SELECT a::text FROM audit_log a
+           ) held WHERE t LIKE '%' || $1 || '%'"#,
+        CLIENT_SECRET
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leaked, 0,
+        "no row but the sealed credential carries the secret"
+    );
+    let audited = sqlx::query_scalar!(
+        "SELECT action FROM audit_log WHERE target_kind = 'credential' ORDER BY id"
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, ["credential.create"]);
+
+    let row = CredentialRow {
+        id: CredentialId::new(litellm_infra_postgres::ids::from_uuid(stored.id)),
+        owner_org: Some(org),
+        owner_user_id: None,
+        name: stored.name,
+        kind: CredentialKind::OauthClientCredentials,
+        allowed_provider: None,
+        allowed_origins: Vec::new(),
+        sealed: SealedRecord {
+            kek_id: KekId(stored.kek_id),
+            wrapped_dek: stored.wrapped_dek,
+            ciphertext: stored.ciphertext,
+        },
+        version: u64::try_from(stored.version).unwrap(),
+    };
+    let registered = PgUpstreamOAuthClients::new(&w.pools)
+        .for_server(server_id)
+        .await
+        .unwrap()
+        .expect("the saved server has a client");
+    assert_eq!(registered.client_id, "client-2");
+    assert_eq!(
+        registered.auth_method,
+        litellm_domain::mcp::auth::ClientAuthMethod::ClientSecretPost,
+        "the registered authentication method is kept"
+    );
+    assert_eq!(registered.credential_id, Some(row.id));
+    let mut saved = PgMcpServerRepo::new(&w.pools)
+        .get(server_id)
+        .await
+        .unwrap()
+        .unwrap();
+    saved.credential_id = registered.credential_id;
+    let opener = CredentialServerSecrets::new(
+        Arc::clone(&w.sealing),
+        NoReferences,
+        StoredRows(vec![row.clone()]),
+    );
+    let ServerSecret::Client { client_id, secret } = opener.open(&saved).await.unwrap() else {
+        panic!("the saved server's client is not confidential");
+    };
+    assert_eq!(client_id, "client-2");
+    assert_eq!(secret.expose(), CLIENT_SECRET);
+    // Another organization's server never opens it.
+    let mut foreign = saved.clone();
+    foreign.def.owner_org = Some(w.org_b);
+    let opener =
+        CredentialServerSecrets::new(Arc::clone(&w.sealing), NoReferences, StoredRows(vec![row]));
+    assert_eq!(
+        opener.open(&foreign).await.err(),
+        Some(SecretFailure::NotFound)
+    );
+    let (status, _) = w.call("GET", &path, &admin, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a saved draft is gone");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_platform_drafts_client_secret_becomes_a_platform_credential() {
+    let w = world("http_mcp_ops_promote_platform_secret").await;
+    let body = server("platform_confidential", None, "https://mcp.example.org/mcp");
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-drafts",
+            "platform",
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let id = reply["id"].as_str().unwrap().to_owned();
+    let actor = w.actor(Role::PlatformAdmin, RoleScope::Platform, w.admin);
+    w.ops
+        .attach_draft_oauth(
+            &actor,
+            &id,
+            Some(confidential_client(
+                CLIENT_SECRET,
+                Some("client_secret_post"),
+            )),
+            None,
+        )
+        .await
+        .unwrap();
+    let (status, reply) = w
+        .call(
+            "POST",
+            &format!("/admin/v1/mcp-server-drafts/{id}/save"),
+            "platform",
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let owners = sqlx::query_scalar!(
+        r#"SELECT k.owner_org IS NULL AS "platform!"
+             FROM credentials k JOIN mcp_oauth_clients c ON c.credential_id = k.id"#
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(owners, [true]);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_secret_that_is_a_secret_reference_is_refused_and_the_draft_is_kept() {
+    let w = world("http_mcp_ops_promote_reference_secret").await;
+    let body = server("reference_secret", None, "https://mcp.example.org/mcp");
+    let (_, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-drafts",
+            "platform",
+            Some(body.clone()),
+        )
+        .await;
+    let id = reply["id"].as_str().unwrap().to_owned();
+    let actor = w.actor(Role::PlatformAdmin, RoleScope::Platform, w.admin);
+    w.ops
+        .attach_draft_oauth(
+            &actor,
+            &id,
+            Some(confidential_client(
+                "secret://env/PLATFORM_SIGNING_KEY",
+                None,
+            )),
+            None,
+        )
+        .await
+        .unwrap();
+    let path = format!("/admin/v1/mcp-server-drafts/{id}");
+    let (status, reply) = w
+        .call("POST", &format!("{path}/save"), "platform", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["code"], "draft_client_unusable");
+    let (status, _) = w.call("GET", &path, "platform", None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the draft is kept for a new registration"
+    );
+    let written = sqlx::query_scalar!(
+        r#"SELECT (SELECT count(*) FROM mcp_servers WHERE name = 'reference_secret')
+                + (SELECT count(*) FROM credentials)
+                + (SELECT count(*) FROM mcp_oauth_clients) AS "n!""#
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(written, 0, "a refused secret writes nothing");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_servers_client_needs_write_on_the_owner_and_is_stored_once_with_its_secret() {
+    let w = world("http_mcp_ops_saved_client").await;
+    let org = w.org_a;
+    let admin = w.org_admin(org);
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &admin,
+            Some(server(
+                "saved_oauth",
+                Some(org),
+                "https://mcp.example.org/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let id: McpServerId = reply["id"].as_str().unwrap().parse().unwrap();
+    let owner = w.actor(Role::OrgAdmin, RoleScope::Org(org), w.admin);
+    let stranger = w.actor(Role::OrgAdmin, RoleScope::Org(w.org_b), w.other);
+    let member = w.actor(Role::Member, RoleScope::Org(org), w.other);
+    let platform_only = w.actor(Role::OrgAdmin, RoleScope::Org(org), w.other);
+    let platform = w
+        .add_server("platform_oauth", json!({"kind": "none"}))
+        .await
+        .parse::<McpServerId>()
+        .unwrap();
+
+    // Another organization's administrator does not see the server, a member may not write it,
+    // and an organization administrator may not write a platform server.
+    assert_eq!(
+        w.ops.oauth_client_target(&stranger, id).await.err(),
+        Some(ServerAdminError::NotFound)
+    );
+    assert!(matches!(
+        w.ops.oauth_client_target(&member, id).await.err(),
+        Some(ServerAdminError::Forbidden | ServerAdminError::NotFound)
+    ));
+    assert!(matches!(
+        w.ops
+            .oauth_client_target(&platform_only, platform)
+            .await
+            .err(),
+        Some(ServerAdminError::Forbidden | ServerAdminError::NotFound)
+    ));
+    assert!(
+        w.ops
+            .register_oauth_client(&member, id, confidential_client(CLIENT_SECRET, None))
+            .await
+            .is_err()
+    );
+    let nothing = sqlx::query_scalar!(
+        r#"SELECT (SELECT count(*) FROM credentials) + (SELECT count(*) FROM mcp_oauth_clients) AS "n!""#
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(nothing, 0, "a refused caller stores nothing");
+
+    // The owner's administrator registers; the secret lands in a credential of the owner.
+    let def = w.ops.oauth_client_target(&owner, id).await.unwrap();
+    assert_eq!(def.name, "saved_oauth");
+    w.ops
+        .register_oauth_client(&owner, id, confidential_client(CLIENT_SECRET, None))
+        .await
+        .unwrap();
+    let stored = sqlx::query!(
+        r#"SELECT c.token_endpoint_auth_method AS "method!", k.owner_org,
+                  (s.oauth_client_id = c.id) AS "linked!"
+             FROM mcp_oauth_clients c
+             JOIN mcp_servers s ON s.id = c.server_id
+             JOIN credentials k ON k.id = c.credential_id
+            WHERE c.server_id = $1"#,
+        litellm_infra_postgres::ids::to_uuid(id.ulid())
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(stored.linked);
+    assert_eq!(stored.method, "client_secret_basic");
+    assert_eq!(
+        stored.owner_org,
+        Some(litellm_infra_postgres::ids::to_uuid(org.ulid()))
+    );
+    let audited = sqlx::query_scalar!(
+        "SELECT action FROM audit_log WHERE action IN ('mcp_server.oauth_client_register', 'credential.create') ORDER BY id"
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        ["credential.create", "mcp_server.oauth_client_register"]
+    );
+    let leaked = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM (
+               SELECT c::text AS t FROM mcp_oauth_clients c
+               UNION ALL SELECT a::text FROM audit_log a
+           ) held WHERE t LIKE '%' || $1 || '%'"#,
+        CLIENT_SECRET
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0);
+
+    // A server has one client: asking again changes nothing.
+    assert_eq!(
+        w.ops.oauth_client_target(&owner, id).await.err(),
+        Some(ServerAdminError::OauthClientExists)
+    );
+    assert_eq!(
+        w.ops
+            .register_oauth_client(&owner, id, confidential_client("another-secret-9", None))
+            .await
+            .err(),
+        Some(ServerAdminError::OauthClientExists)
+    );
+    let credentials = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM credentials"#)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(credentials, 1);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_credential_is_refused_when_the_key_that_sealed_it_is_no_longer_active() {
+    let w = world("http_mcp_ops_stale_kek").await;
+    let org = w.org_a;
+    let body = server("stale_kek", Some(org), "https://mcp.example.org/mcp");
+    // A rotation that activates another key after a credential was sealed must refuse the write of
+    // that record: the repository is handed a record sealed under the key that is now retired.
+    let sealed_under_old = w
+        .sealing
+        .prepare_new(
+            litellm_ports::config::ConfigScope::Org(org),
+            None,
+            "stale-client",
+            CredentialKind::OauthClientCredentials,
+            br#"{"token_endpoint":"https://issuer.example.org/token","client_id":"c","client_secret":"s"}"#,
+            None,
+            Vec::new(),
+            &kek(),
+        )
+        .unwrap();
+    sqlx::query!("UPDATE kek_state SET active_kek_id = 'kek-2' WHERE id = 1")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let server_id = McpServerId::new(Ulid::new());
+    let created = litellm_ports::mcp::McpServerRepo::create(
+        &PgMcpServerRepo::new(&w.pools),
+        &litellm_ports::tenancy::AuditEntry {
+            id: litellm_domain::ids::EventId::new(Ulid::new()),
+            actor_kind: litellm_ports::tenancy::AuditActorKind::System,
+            actor_id: "suite".to_owned(),
+        },
+        server_id,
+        &parse_def(&body),
+        w.admin,
+        Some(&litellm_ports::mcp_server_ops::PromotedOAuthClient {
+            issuer: "https://issuer.example.org".to_owned(),
+            client_id: "c".to_owned(),
+            redirect_uris: Vec::new(),
+            expires_at: None,
+            credential: Some(litellm_ports::mcp_server_ops::PromotedCredential {
+                credential: sealed_under_old,
+                audit: litellm_ports::tenancy::AuditEntry {
+                    id: litellm_domain::ids::EventId::new(Ulid::new()),
+                    actor_kind: litellm_ports::tenancy::AuditActorKind::System,
+                    actor_id: "suite".to_owned(),
+                },
+            }),
+            auth_method: litellm_domain::mcp::auth::ClientAuthMethod::ClientSecretBasic,
+        }),
+        None,
+    )
+    .await;
+    assert!(
+        created.is_err(),
+        "a record sealed under a retired key is refused"
+    );
+    let written = sqlx::query_scalar!(
+        r#"SELECT (SELECT count(*) FROM credentials) + (SELECT count(*) FROM mcp_oauth_clients)
+                + (SELECT count(*) FROM mcp_servers WHERE id = $1) AS "n!""#,
+        litellm_infra_postgres::ids::to_uuid(server_id.ulid())
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(written, 0, "the server row rolls back with the credential");
     w.close().await;
 }
 
@@ -1005,7 +1597,11 @@ async fn test_connection_sends_no_gateway_credential_to_a_client_supplied_url() 
         probe,
         w.drafts.clone(),
         Ring,
-        FakeTokens::default(),
+        CredentialDraftTokens::new(
+            RecordedTokens::default(),
+            Arc::clone(&w.sealing),
+            PgKekStore::new(&w.pools),
+        ),
         ServerOpsConfig {
             instance: INSTANCE.to_owned(),
             health_min_interval: Duration::from_secs(60),
@@ -1652,6 +2248,139 @@ mod draft_oauth {
         let mut body = server("relayed", Some(org), "https://mcp.example.org/mcp");
         body["auth"] = json!({"kind": "oauth_delegate", "dcr_bridge": false});
         body
+    }
+
+    /// The administration authority of the route tests: the master-key authority, plus a platform
+    /// viewer (`x-actor: viewer`) and a caller that is not authenticated (`x-actor: anonymous`).
+    #[derive(Clone)]
+    struct Gate(MasterOnly);
+
+    impl litellm_api_http::admin::extract::AdminAuthority for Gate {
+        async fn authenticate(
+            &self,
+            parts: &http::request::Parts,
+        ) -> Result<
+            litellm_api_http::admin::extract::AdminCaller,
+            litellm_api_http::admin::error::AdminError,
+        > {
+            let actor = parts.headers.get("x-actor").and_then(|v| v.to_str().ok());
+            if actor == Some("anonymous") {
+                return Err(litellm_app::auth::AuthError::Unauthenticated.into());
+            }
+            let mut caller = self.0.authenticate(parts).await?;
+            if actor == Some("viewer") {
+                caller.actor.subject = Subject {
+                    caller: Caller::Session {
+                        user: UserId::new(Ulid::new()),
+                    },
+                    grants: vec![RoleGrant {
+                        role: Role::PlatformViewer,
+                        scope: RoleScope::Platform,
+                    }],
+                };
+            }
+            Ok(caller)
+        }
+    }
+
+    async fn send(app: &Router, path: &str, actor: &str, body: Value) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "gateway.test")
+            .header("x-actor", actor)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 50_000))));
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_saved_server_registration_route_answers_201_404_409_403_and_401() {
+        let mut w = world("http_mcp_ops_saved_client_route").await;
+        let (relay, upstream) = with_relay(&mut w);
+        let proxies = TrustedProxies {
+            cidrs: Vec::new(),
+            xff_hops: 1,
+        };
+        let gated = litellm_api_http::admin::mcp_server_ops::draft_oauth_router(
+            Gate(MasterOnly(proxies.clone())),
+            w.ops.clone(),
+            relay,
+            PublicEdge {
+                trusted_proxies: proxies,
+                cookies: CookieConfig {
+                    secure: false,
+                    domain: None,
+                },
+            },
+        );
+        let org = w.org_a;
+        let admin = w.org_admin(org);
+        let mut ids = Vec::new();
+        for name in ["route_first", "route_second"] {
+            let mut body = relayed(org);
+            body["name"] = json!(name);
+            let (status, reply) = w
+                .call("POST", "/admin/v1/mcp-servers", &admin, Some(body))
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{reply}");
+            ids.push(reply["id"].as_str().unwrap().to_owned());
+        }
+        let path = |id: &str| format!("/admin/v1/mcp-servers/{id}/oauth-client/register");
+
+        // 401: no authenticated caller; 403: a caller who sees the server but may not write it;
+        // 404: another organization's administrator, and ids that name nothing. Nothing of these
+        // reaches the upstream.
+        let (status, _) = send(&gated, &path(&ids[0]), "anonymous", json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, refused) = send(&gated, &path(&ids[0]), "viewer", json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        let stranger = w.org_admin(w.org_b);
+        let (status, _) = send(&gated, &path(&ids[0]), &stranger, json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        for id in [Ulid::new().to_string(), "not-a-server".to_owned()] {
+            let (status, _) = send(&gated, &path(&id), &admin, json!({})).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        }
+        assert!(lock(&upstream.0.registrations).is_empty());
+
+        // 201: the owner's administrator registers; the reply never carries a secret and the
+        // client row is linked to the server.
+        let (status, client) = send(&gated, &path(&ids[0]), &admin, json!({})).await;
+        assert_eq!(status, StatusCode::CREATED, "{client}");
+        assert_eq!(client["client_id"], "minted-1");
+        assert_eq!(client["has_client_secret"], false);
+        assert!(client.get("client_secret").is_none());
+        let linked = sqlx::query_scalar!(
+            r#"SELECT (s.oauth_client_id = c.id) AS "linked!"
+                 FROM mcp_oauth_clients c JOIN mcp_servers s ON s.id = c.server_id
+                WHERE c.server_id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(ids[0].parse::<McpServerId>().unwrap().ulid())
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert!(linked);
+
+        // 409: a server has one client; the second asks nothing of the upstream, and the other
+        // server is unaffected.
+        let (status, again) = send(&gated, &path(&ids[0]), &admin, json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{again}");
+        assert_eq!(again["error"]["code"], "oauth_client_exists");
+        assert_eq!(lock(&upstream.0.registrations).len(), 1);
+        let (status, _) = send(&gated, &path(&ids[1]), &admin, json!({})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        w.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

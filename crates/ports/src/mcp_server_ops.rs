@@ -7,12 +7,14 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, OrgId, UserId};
+use litellm_domain::mcp::auth::ClientAuthMethod;
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::McpServerDef;
 use litellm_util::secret::SecretValue;
 use url::Url;
 
 use crate::config::McpServerRow;
+use crate::credentials::NewCredential;
 use crate::mcp::ServerRepoError;
 use crate::tenancy::AuditEntry;
 
@@ -101,13 +103,46 @@ pub struct ImportFailure {
     pub error: ServerRepoError,
 }
 
+/// The secret of a confidential client a draft registered, with the endpoint it authenticates at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftClientSecret {
+    pub secret: SecretValue,
+    pub token_endpoint: Url,
+}
+
 /// The OAuth client a draft obtained from its upstream, carried to the saved server.
+/// `client_secret` is set only on what the relay attaches to the draft; reading a draft back
+/// never returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftOAuthClient {
     pub issuer: String,
     pub client_id: String,
     pub redirect_uris: Vec<String>,
     pub expires_at: Option<Timestamp>,
+    pub client_secret: Option<DraftClientSecret>,
+    /// The method the registration returned; a client without one is public when it has no
+    /// secret and `client_secret_basic` (the RFC 7591 default) when it has one.
+    pub token_endpoint_auth_method: Option<String>,
+}
+
+/// A credential row of a promoted client's secret, already sealed, with the audit entry written
+/// in the transaction that stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedCredential {
+    pub credential: NewCredential,
+    pub audit: AuditEntry,
+}
+
+/// The OAuth client of a draft as the repository links it to the saved server. A confidential
+/// client's secret reaches the repository only as `credential`, sealed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedOAuthClient {
+    pub issuer: String,
+    pub client_id: String,
+    pub redirect_uris: Vec<String>,
+    pub expires_at: Option<Timestamp>,
+    pub credential: Option<PromotedCredential>,
+    pub auth_method: ClientAuthMethod,
 }
 
 pub trait ServerOpsRepo: Send + Sync {
@@ -139,6 +174,23 @@ pub trait ServerOpsRepo: Send + Sync {
         server: McpServerId,
         tools: &[ToolDef],
         pinned_by: UserId,
+    ) -> impl Future<Output = Result<(), ServerRepoError>> + Send;
+
+    /// Whether the live server already has an upstream OAuth client.
+    fn has_oauth_client(
+        &self,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<bool, ServerRepoError>> + Send;
+
+    /// Records the OAuth client a registration obtained for a saved server and makes it the
+    /// server's client, the way a promoted draft's client is: the client row, the credential row
+    /// of a confidential client's secret and their audit rows in one transaction.
+    /// `OauthClientExists` when the server has a client already; `NotFound` when it is gone.
+    fn set_oauth_client(
+        &self,
+        audit: &AuditEntry,
+        server: McpServerId,
+        client: &PromotedOAuthClient,
     ) -> impl Future<Output = Result<(), ServerRepoError>> + Send;
 
     /// Sets `public_listing` when the stored version is `expected_version`.
@@ -249,6 +301,8 @@ pub struct UpstreamRegistration {
 #[derive(Debug, Clone)]
 pub struct UpstreamClient {
     pub issuer: Url,
+    /// The token endpoint of the authorization server that registered the client.
+    pub token_endpoint: Url,
     pub client_id: String,
     pub client_secret: Option<SecretValue>,
     pub token_endpoint_auth_method: Option<String>,

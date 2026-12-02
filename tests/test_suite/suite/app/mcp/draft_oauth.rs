@@ -17,7 +17,7 @@ use litellm_app::mcp::servers::ServerAdminError;
 use litellm_app::oauth::OAuthConfig;
 use litellm_app::oauth::authorize::UpstreamResult;
 use litellm_domain::authz::{Caller, Subject};
-use litellm_domain::ids::{OrgId, UserId};
+use litellm_domain::ids::{McpServerId, OrgId, UserId};
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, UpstreamTransport, Visibility,
@@ -60,8 +60,17 @@ struct StoredDraft {
     token: Option<DraftOAuthToken>,
 }
 
+struct SavedServer {
+    writer: UserId,
+    owner_org: Option<OrgId>,
+    client: Option<DraftOAuthClient>,
+}
+
 #[derive(Clone, Default)]
-struct Drafts(Arc<Mutex<HashMap<String, StoredDraft>>>);
+struct Drafts(
+    Arc<Mutex<HashMap<String, StoredDraft>>>,
+    Arc<Mutex<HashMap<McpServerId, SavedServer>>>,
+);
 
 impl Drafts {
     fn insert(&self, creator: UserId, owner_org: Option<OrgId>) -> String {
@@ -134,6 +143,34 @@ impl DraftSource for Drafts {
         }
         Ok(())
     }
+
+    async fn server_target(
+        &self,
+        actor: &Actor,
+        id: McpServerId,
+    ) -> Result<McpServerDef, ServerAdminError> {
+        let guard = self.1.lock().unwrap();
+        let server = guard.get(&id).ok_or(ServerAdminError::NotFound)?;
+        if Some(server.writer) != creator_of(actor) {
+            return Err(ServerAdminError::Forbidden);
+        }
+        if server.client.is_some() {
+            return Err(ServerAdminError::OauthClientExists);
+        }
+        Ok(definition(server.owner_org))
+    }
+
+    async fn store_server_client(
+        &self,
+        _: &Actor,
+        id: McpServerId,
+        client: DraftOAuthClient,
+    ) -> Result<(), ServerAdminError> {
+        let mut guard = self.1.lock().unwrap();
+        let server = guard.get_mut(&id).ok_or(ServerAdminError::NotFound)?;
+        server.client = Some(client);
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -193,6 +230,7 @@ impl DraftUpstream for Upstream {
         let secret = (*self.0.with_secret.lock().unwrap()).then(|| SecretValue::new(MINTED_SECRET));
         Ok(UpstreamClient {
             issuer: issuer(),
+            token_endpoint: Url::parse("https://idp.example/token").unwrap(),
             client_id: format!("minted-{n}"),
             token_endpoint_auth_method: Some(
                 if secret.is_some() {
@@ -503,6 +541,11 @@ async fn a_registered_client_is_attached_to_the_draft_and_its_secret_never_shown
     let attached = w.drafts.client(&id).unwrap();
     assert_eq!(attached.client_id, "minted-1");
     assert_eq!(attached.issuer, "https://idp.example/");
+    let held = attached
+        .client_secret
+        .expect("a confidential client's secret travels with the draft to its promotion");
+    assert_eq!(held.secret.expose(), MINTED_SECRET);
+    assert_eq!(held.token_endpoint.as_str(), "https://idp.example/token");
     assert!(
         w.flows
             .dump()
@@ -883,4 +926,117 @@ async fn a_draft_that_does_not_exist_is_not_found_and_a_foreign_state_is_not_a_d
         .await
         .unwrap();
     assert!(foreign.is_none());
+}
+
+#[test]
+fn a_promoted_client_keeps_its_registered_method_and_never_one_that_contradicts_its_secret() {
+    use litellm_app::mcp::server_ops::promoted_method;
+    use litellm_domain::mcp::auth::ClientAuthMethod as Method;
+    assert_eq!(promoted_method(None, false), Ok(Method::None));
+    assert_eq!(promoted_method(None, true), Ok(Method::ClientSecretBasic));
+    assert_eq!(
+        promoted_method(Some("client_secret_post"), true),
+        Ok(Method::ClientSecretPost)
+    );
+    assert_eq!(promoted_method(Some("none"), false), Ok(Method::None));
+    for (name, has_secret) in [
+        ("none", true),
+        ("client_secret_basic", false),
+        ("client_secret_post", false),
+        ("private_key_jwt", true),
+        ("tls_client_auth", false),
+    ] {
+        assert_eq!(
+            promoted_method(Some(name), has_secret),
+            Err(ServerAdminError::DraftClientUnusable),
+            "{name} with secret {has_secret}"
+        );
+    }
+}
+
+impl Drafts {
+    fn save_server(&self, writer: UserId, owner_org: Option<OrgId>) -> McpServerId {
+        let id = McpServerId::new(Ulid::new());
+        self.1.lock().unwrap().insert(
+            id,
+            SavedServer {
+                writer,
+                owner_org,
+                client: None,
+            },
+        );
+        id
+    }
+
+    fn server_client(&self, id: McpServerId) -> Option<DraftOAuthClient> {
+        self.1
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|s| s.client.clone())
+    }
+}
+
+#[tokio::test]
+async fn a_saved_servers_client_is_registered_and_stored_like_a_promoted_drafts() {
+    let w = world();
+    *w.upstream.0.with_secret.lock().unwrap() = true;
+    let server = w.drafts.save_server(w.creator, Some(w.org));
+    let view = w
+        .service
+        .register_saved(&actor_of(w.creator), server, ClientRequest::default())
+        .await
+        .unwrap();
+    assert!(view.has_secret);
+    assert!(!format!("{view:?}").contains(MINTED_SECRET));
+    let stored = w.drafts.server_client(server).unwrap();
+    assert_eq!(stored.client_id, view.client_id);
+    let held = stored.client_secret.expect("the secret goes to the store");
+    assert_eq!(held.secret.expose(), MINTED_SECRET);
+    assert_eq!(
+        w.upstream.0.registrations.lock().unwrap()[0].redirect_uris,
+        [format!("{BASE}/callback")],
+        "the redirect is the gateway's own callback"
+    );
+    assert!(
+        w.flows.dump().iter().all(|s| !contains(s, MINTED_SECRET)),
+        "nothing of the flow store holds the secret"
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_registered_upstream_for_a_server_the_caller_cannot_write_or_that_has_a_client()
+{
+    let w = world();
+    let server = w.drafts.save_server(w.creator, None);
+    let refused = w
+        .service
+        .register_saved(&actor_of(w.other), server, ClientRequest::default())
+        .await;
+    assert_eq!(refused.unwrap_err(), DraftOAuthError::Forbidden);
+    let missing = w
+        .service
+        .register_saved(
+            &actor_of(w.creator),
+            McpServerId::new(Ulid::new()),
+            ClientRequest::default(),
+        )
+        .await;
+    assert_eq!(missing.unwrap_err(), DraftOAuthError::NotFound);
+    assert!(w.upstream.0.registrations.lock().unwrap().is_empty());
+
+    w.service
+        .register_saved(&actor_of(w.creator), server, ClientRequest::default())
+        .await
+        .unwrap();
+    let again = w
+        .service
+        .register_saved(&actor_of(w.creator), server, ClientRequest::default())
+        .await;
+    assert_eq!(again.unwrap_err(), DraftOAuthError::AlreadyRegistered);
+    assert_eq!(
+        w.upstream.0.registrations.lock().unwrap().len(),
+        1,
+        "a second registration never reaches the upstream"
+    );
 }

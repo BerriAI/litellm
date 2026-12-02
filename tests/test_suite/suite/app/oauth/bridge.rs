@@ -10,7 +10,7 @@ use litellm_app::oauth::authorize::{
 use litellm_app::oauth::bridge::{BRIDGE_CODE_PREFIX, is_bridge_code, is_bridge_refresh};
 use litellm_app::oauth::envelope::EnvelopeKind;
 use litellm_app::oauth::token::CodeExchange;
-use litellm_domain::ids::{McpServerId, UserId};
+use litellm_domain::ids::{McpServerId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::client::RegistrationRequest;
 use litellm_domain::oauth::pkce::challenge_s256;
@@ -48,6 +48,7 @@ fn request(client: &str) -> AuthorizeRequest {
         scope: None,
         resource: None,
         route: RouteScope::Server(SERVER.to_owned()),
+        team: None,
     }
 }
 
@@ -68,7 +69,7 @@ fn pair(url: &Url, name: &str) -> Option<String> {
 async fn authorized(rig: &Rig, client: &str, user: UserId) -> (Url, String) {
     let to = rig
         .bridge
-        .start(request(client), user, bridged_server(rig))
+        .start(request(client), user, bridged_server(rig), None)
         .await
         .unwrap();
     let state = pair(&to, "state").unwrap();
@@ -248,7 +249,7 @@ async fn upstream_callback_state_is_single_use_and_bound_to_the_user() {
     let user = UserId::new(Ulid::new());
     let to = rig
         .bridge
-        .start(request(&client), user, bridged_server(&rig))
+        .start(request(&client), user, bridged_server(&rig), None)
         .await
         .unwrap();
     let state = pair(&to, "state").unwrap();
@@ -275,7 +276,7 @@ async fn upstream_callback_state_is_single_use_and_bound_to_the_user() {
 
     let to = rig
         .bridge
-        .start(request(&client), user, bridged_server(&rig))
+        .start(request(&client), user, bridged_server(&rig), None)
         .await
         .unwrap();
     let state = pair(&to, "state").unwrap();
@@ -301,7 +302,7 @@ async fn upstream_denial_goes_back_to_the_client_as_access_denied() {
     let user = UserId::new(Ulid::new());
     let to = rig
         .bridge
-        .start(request(&client), user, bridged_server(&rig))
+        .start(request(&client), user, bridged_server(&rig), None)
         .await
         .unwrap();
     let state = pair(&to, "state").unwrap();
@@ -326,30 +327,30 @@ async fn bridge_start_requires_s256_a_registered_redirect_and_a_matching_resourc
     let mut plain = request(&client);
     plain.code_challenge_method = Some("plain".to_owned());
     assert!(matches!(
-        rig.bridge.start(plain, user, server).await,
+        rig.bridge.start(plain, user, server, None).await,
         Err(AuthorizeFailure::Redirect(to)) if to.contains("error=invalid_request")
     ));
     let mut missing = request(&client);
     missing.code_challenge = None;
     assert!(matches!(
-        rig.bridge.start(missing, user, server).await,
+        rig.bridge.start(missing, user, server, None).await,
         Err(AuthorizeFailure::Redirect(_))
     ));
     let mut near = request(&client);
     near.redirect_uri = Some("http://127.0.0.1:7777/callback/".to_owned());
     assert!(matches!(
-        rig.bridge.start(near, user, server).await,
+        rig.bridge.start(near, user, server, None).await,
         Err(AuthorizeFailure::Page(_))
     ));
     let mut foreign = request(&client);
     foreign.resource = Some(format!("{}/other/mcp", rig.cfg.issuer()));
     assert!(matches!(
-        rig.bridge.start(foreign, user, server).await,
+        rig.bridge.start(foreign, user, server, None).await,
         Err(AuthorizeFailure::Redirect(to)) if to.contains("error=invalid_target")
     ));
     let mut own = request(&client);
     own.resource = Some(format!("{}/{SERVER}/mcp", rig.cfg.issuer()));
-    assert!(rig.bridge.start(own, user, server).await.is_ok());
+    assert!(rig.bridge.start(own, user, server, None).await.is_ok());
     assert_eq!(
         rig.upstream.started.lock().unwrap().len(),
         1,
@@ -455,4 +456,68 @@ async fn only_a_bridged_server_is_bridged() {
     ] {
         assert_eq!(rig.bridge.bridged(&other, user).await.unwrap(), None);
     }
+}
+
+#[tokio::test]
+async fn a_team_named_at_the_start_travels_into_the_access_and_the_renewed_envelopes() {
+    let rig = rig();
+    let client = register(&rig).await;
+    let user = UserId::new(Ulid::new());
+    let team = TeamId::new(Ulid::new());
+    let to = rig
+        .bridge
+        .start(request(&client), user, bridged_server(&rig), Some(team))
+        .await
+        .unwrap();
+    let state = pair(&to, "state").unwrap();
+    let back = rig
+        .bridge
+        .callback(
+            user,
+            UpstreamResult::Code {
+                code: "upstream-code",
+                state: &state,
+                issuer: Some("https://idp.example.test"),
+            },
+        )
+        .await
+        .unwrap();
+    let code = SecretValue::new(pair(&Url::parse(&back).unwrap(), "code").unwrap());
+    let verifier = SecretValue::new(VERIFIER);
+    let tokens = rig
+        .bridge
+        .authorization_code(exchange(&client, &code, Some(&verifier)))
+        .await
+        .unwrap();
+    let access = rig
+        .envelopes
+        .open(&tokens.access_token, EnvelopeKind::Access)
+        .unwrap();
+    assert_eq!(access.team, Some(team));
+    let refresh = tokens.refresh_token.unwrap();
+    let renewed = rig.bridge.refresh_token(&client, &refresh).await.unwrap();
+    assert_eq!(
+        rig.envelopes
+            .open(&renewed.access_token, EnvelopeKind::Access)
+            .unwrap()
+            .team,
+        Some(team),
+        "renewing keeps the team the user chose"
+    );
+
+    // Without a team the envelope names none and the user's only team applies at admission.
+    let (back, _) = authorized(&rig, &client, user).await;
+    let code = SecretValue::new(pair(&back, "code").unwrap());
+    let plain = rig
+        .bridge
+        .authorization_code(exchange(&client, &code, Some(&verifier)))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.envelopes
+            .open(&plain.access_token, EnvelopeKind::Access)
+            .unwrap()
+            .team,
+        None
+    );
 }

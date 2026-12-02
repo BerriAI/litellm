@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use litellm_domain::ids::{McpServerId, UserId};
+use litellm_domain::ids::{McpServerId, TeamId, UserId};
 use litellm_domain::mcp::session::RouteScope;
 use litellm_domain::oauth::pkce::{valid_challenge_method, verify_s256};
 use litellm_ports::clock::{Clock, SecretRng};
@@ -68,6 +68,8 @@ struct BridgeFlow {
     user: String,
     server: String,
     server_name: String,
+    #[serde(default)]
+    team: Option<String>,
     client_wire: String,
     redirect_uri: String,
     client_state: Option<String>,
@@ -86,6 +88,8 @@ struct BridgeCode {
     upstream_code: String,
     upstream_state: String,
     upstream_issuer: Option<String>,
+    #[serde(default)]
+    team: Option<String>,
     expires_at: i64,
 }
 
@@ -144,6 +148,20 @@ where
             .map_err(|_| OAuthError::unavailable())
     }
 
+    /// Whether the relay of `route` sits on a server whose shared upstream client is confidential.
+    /// A downstream client registered there would be handed a client of the gateway's that the
+    /// gateway cannot let others use, so the registration is refused; an upstream that cannot be
+    /// asked refuses it too.
+    pub async fn shares_confidential_client(&self, route: &RouteScope) -> Result<bool, OAuthError> {
+        let RouteScope::Server(name) = route else {
+            return Ok(false);
+        };
+        self.upstream
+            .confidential_client(name)
+            .await
+            .map_err(|_| OAuthError::unavailable())
+    }
+
     fn flow_key(state: &str) -> String {
         format!("bridge-{}", sha256_hex(state))
     }
@@ -163,6 +181,7 @@ where
         req: AuthorizeRequest,
         user: UserId,
         server: McpServerId,
+        team: Option<TeamId>,
     ) -> Result<Url, AuthorizeFailure> {
         let RouteScope::Server(name) = req.route.clone() else {
             return Err(AuthorizeFailure::Page(OAuthError::server_error()));
@@ -226,6 +245,7 @@ where
             user: user.to_string(),
             server: server.to_string(),
             server_name: name,
+            team: team.map(|team| team.to_string()),
             client_wire: client.wire_id.clone(),
             redirect_uri: redirect.clone(),
             client_state: req.state.clone(),
@@ -302,6 +322,7 @@ where
             upstream_code: code.to_owned(),
             upstream_state: state.to_owned(),
             upstream_issuer: upstream_issuer.map(str::to_owned),
+            team: flow.team,
             expires_at: now.saturating_add(self.seconds(ttl)),
         };
         let code_key = sha256_hex(&bridge_code);
@@ -359,6 +380,11 @@ where
         }
         let user: UserId = record.user.parse().map_err(|_| invalid())?;
         let server: McpServerId = record.server.parse().map_err(|_| invalid())?;
+        let team: Option<TeamId> = record
+            .team
+            .as_deref()
+            .map(|team| team.parse().map_err(|_| invalid()))
+            .transpose()?;
         let grant = self
             .upstream
             .redeem(
@@ -370,7 +396,7 @@ where
             )
             .await
             .map_err(upstream_refusal)?;
-        self.envelope_of(user, server, &grant)
+        self.envelope_of(user, server, team, &grant)
     }
 
     /// `POST /token` with a refresh envelope: opened, bound to the server and user it was sealed
@@ -392,13 +418,14 @@ where
             .renew(user, opened.server, &opened.token)
             .await
             .map_err(upstream_refusal)?;
-        self.envelope_of(user, opened.server, &grant)
+        self.envelope_of(user, opened.server, opened.team, &grant)
     }
 
     fn envelope_of(
         &self,
         user: UserId,
         server: McpServerId,
+        team: Option<TeamId>,
         grant: &BridgedGrant,
     ) -> Result<BridgedTokens, OAuthError> {
         let left = grant
@@ -410,6 +437,7 @@ where
         let sealed = self.envelopes.seal(UpstreamTokens {
             server,
             subject: &subject,
+            team,
             access: &grant.access,
             refresh: grant.refresh.as_ref(),
             expires_in,

@@ -4446,6 +4446,15 @@ const TABLE_ROUTES: &[TableRoute] = &[
         NO_HEADERS,
     ),
     (
+        "POST",
+        "/admin/v1/mcp-servers/{id}/oauth-client/register",
+        "mcp-servers",
+        "register_server_client",
+        Request::Schema("McpDraftClientBody"),
+        Reply::Created("McpDraftClientView"),
+        NO_HEADERS,
+    ),
+    (
         "GET",
         "/admin/v1/mcp-openapi-specs",
         "mcp-openapi-specs",

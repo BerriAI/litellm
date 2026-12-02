@@ -39,6 +39,7 @@ fn opened(server: McpServerId, user: UserId) -> Opened {
     Opened {
         server,
         subject: user.to_string(),
+        team: None,
         token: SecretValue::new(INNER),
     }
 }
