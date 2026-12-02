@@ -8,12 +8,16 @@ use std::sync::{Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
 use litellm_app::policy::templates::{
-    AssistFailure, AssistModel, AssistReply, AssistRequest, DefinitionTester, EnrichRequest,
-    PolicyTemplates, SuggestRequest, TemplateError, TestEntry,
+    AssistFailure, AssistModel, AssistReply, AssistRequest, DefinitionTester, EnrichEvent,
+    EnrichRequest, OutboundTemplateSource, PolicyTemplates, RefreshOutcome, RemoteMode,
+    SourceError, SuggestRequest, TemplateError, TemplateSource, TestEntry,
+};
+use litellm_ports::platform::{
+    AgentOutbound, NetworkScope, OutboundCall, OutboundFailure, OutboundReply,
 };
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, UserId};
-use litellm_domain::platform::policy::templates::{TestAction, builtin};
+use litellm_domain::platform::policy::templates::{Template, TestAction, builtin};
 use litellm_ports::tenancy::Actor;
 use serde_json::{Map, Value, json};
 use ulid::Ulid;
@@ -456,4 +460,164 @@ async fn test_runs_only_content_filters_and_folds_to_the_worst_action() {
         .await
         .unwrap();
     assert_eq!(only_vendor.overall, TestAction::Unsupported);
+}
+
+struct Remote(Mutex<Vec<Result<Vec<Template>, SourceError>>>, Mutex<u32>);
+
+impl Remote {
+    fn answering(answer: Result<Vec<Template>, SourceError>) -> std::sync::Arc<Remote> {
+        std::sync::Arc::new(Remote(Mutex::new(vec![answer]), Mutex::new(0)))
+    }
+
+    fn fetches(&self) -> u32 {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl TemplateSource for Remote {
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<Template>, SourceError>> {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        let answer = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or(Err(SourceError::Unreadable));
+        Box::pin(std::future::ready(answer))
+    }
+}
+
+fn one_template(id: &str) -> Template {
+    Template {
+        id: id.to_owned(),
+        ..builtin()[0].clone()
+    }
+}
+
+#[tokio::test]
+async fn remote_refresh_failure_falls_back_to_builtin_and_offline_never_fetches() {
+    let model = Scripted::of(Vec::new());
+    for failure in [
+        SourceError::Unreadable,
+        SourceError::Malformed,
+        SourceError::Refused,
+    ] {
+        let remote = Remote::answering(Err(failure));
+        let service = PolicyTemplates::new(&model, Fixed(Vec::new()))
+            .with_remote(remote.clone(), RemoteMode::Refresh);
+        assert_eq!(service.refresh().await, RefreshOutcome::Kept);
+        assert_eq!(service.list(&org_admin()).unwrap().len(), builtin().len());
+    }
+    let empty = Remote::answering(Ok(Vec::new()));
+    let service =
+        PolicyTemplates::new(&model, Fixed(Vec::new())).with_remote(empty, RemoteMode::Refresh);
+    assert_eq!(service.refresh().await, RefreshOutcome::Kept);
+    let repeated = Remote::answering(Ok(vec![one_template("x"), one_template("x")]));
+    let service = PolicyTemplates::new(&model, Fixed(Vec::new()))
+        .with_remote(repeated, RemoteMode::Refresh);
+    assert_eq!(service.refresh().await, RefreshOutcome::Kept);
+    assert_eq!(service.list(&org_admin()).unwrap().len(), builtin().len());
+
+    let offline = Remote::answering(Ok(vec![one_template("remote-only")]));
+    let service = PolicyTemplates::new(&model, Fixed(Vec::new()))
+        .with_remote(offline.clone(), RemoteMode::Offline);
+    assert_eq!(service.refresh().await, RefreshOutcome::Offline);
+    assert_eq!(offline.fetches(), 0);
+    assert_eq!(
+        service.get(&org_admin(), "remote-only").unwrap_err(),
+        TemplateError::NotFound
+    );
+    let none = PolicyTemplates::new(&model, Fixed(Vec::new()));
+    assert_eq!(none.refresh().await, RefreshOutcome::Offline);
+}
+
+#[tokio::test]
+async fn remote_refresh_replaces_the_list_and_lookups_read_the_same_list() {
+    let model = Scripted::of(Vec::new());
+    let remote = Remote::answering(Ok(vec![one_template("remote-only")]));
+    let service =
+        PolicyTemplates::new(&model, Fixed(Vec::new())).with_remote(remote, RemoteMode::Refresh);
+    assert_eq!(
+        service.refresh().await,
+        RefreshOutcome::Updated { templates: 1 }
+    );
+    let admin = org_admin();
+    assert_eq!(service.list(&admin).unwrap().len(), 1);
+    assert_eq!(
+        service.get(&admin, "remote-only").unwrap().id,
+        "remote-only"
+    );
+    assert_eq!(
+        service.get(&admin, &builtin()[0].id).unwrap_err(),
+        TemplateError::NotFound
+    );
+}
+
+struct PublicOnlyRefusing;
+
+impl AgentOutbound for PublicOnlyRefusing {
+    fn send<'a>(
+        &'a self,
+        call: &'a OutboundCall,
+    ) -> BoxFuture<'a, Result<OutboundReply, OutboundFailure>> {
+        let public_only = call.network == NetworkScope::PublicOnly;
+        Box::pin(std::future::ready(if public_only {
+            Err(OutboundFailure::Refused)
+        } else {
+            Ok(OutboundReply {
+                status: 200,
+                body: bytes::Bytes::from_static(b"[]"),
+            })
+        }))
+    }
+}
+
+#[tokio::test]
+async fn remote_refresh_to_private_range_is_refused() {
+    let source = OutboundTemplateSource::new(
+        PublicOnlyRefusing,
+        "http://10.0.0.5/templates.json".parse().unwrap(),
+        std::time::Duration::from_secs(1),
+    );
+    assert_eq!(source.fetch().await.unwrap_err(), SourceError::Refused);
+}
+
+#[tokio::test]
+async fn enrich_stream_reports_status_competitors_and_the_outcome_last() {
+    let model = Scripted::of(vec![Scripted::text("Rival A\nRival B"), Scripted::text("")]);
+    let service = PolicyTemplates::new(&model, Fixed(Vec::new()));
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    service
+        .enrich_streamed(&org_admin(), request(None, None), events)
+        .await;
+    let mut seen = Vec::new();
+    while let Some(event) = received.recv().await {
+        seen.push(event);
+    }
+    assert_eq!(
+        seen.first(),
+        Some(&EnrichEvent::Status("discovering_competitors"))
+    );
+    let names: Vec<&str> = seen
+        .iter()
+        .filter_map(|event| match event {
+            EnrichEvent::Competitor(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["Rival A", "Rival B"]);
+    assert!(matches!(seen.last(), Some(EnrichEvent::Done(_))));
+
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    service
+        .enrich_streamed(
+            &actor(Role::Member, RoleScope::Org(OrgId::new(Ulid::new()))),
+            request(None, None),
+            events,
+        )
+        .await;
+    assert_eq!(
+        received.recv().await,
+        Some(EnrichEvent::Failed(TemplateError::Forbidden))
+    );
 }

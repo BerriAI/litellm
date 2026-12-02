@@ -1552,7 +1552,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
         guardrails: p8.guardrails(),
-        prompts: p9_wiring::prompt_expander(pools, gate, cfg.prompts.engine_limits()),
+        prompts: p9_wiring::prompt_expander(pools, Arc::clone(&gate), cfg.prompts.engine_limits()),
         attached: Arc::new(GuardrailAttached::new(
             cfg.guardrails.output_chars_per_token,
         )),
@@ -1640,6 +1640,19 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         },
         Arc::clone(&services),
     );
+    let agents_admin = agents_admin.merge(p9_wiring::policy_assist_routes(
+        p9_wiring::PolicyAssistParts {
+            pools,
+            http: &boot.http,
+            cfg,
+            identity,
+            snapshot: &services.snapshot,
+            gate,
+            runner: p8.runner(),
+            guardrail_timeout: p8.default_timeout(),
+        },
+        Arc::clone(&services),
+    ));
     let surface = p4_wiring::surface(
         &services,
         SurfaceParts {

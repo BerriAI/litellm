@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
-use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::admin::{
+    agents, mcp_settings, policies, policy_templates, prompts, sandbox, search_tools,
+};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
@@ -52,7 +54,12 @@ use futures_util::future::BoxFuture;
 use litellm_app::inference::PromptExpander;
 use litellm_app::license::RuntimeGate;
 use litellm_app::mcp::settings::SettingsService;
+use litellm_app::guardrails::runner::GuardrailRunner;
 use litellm_app::policy::admin::PolicyAdmin;
+use litellm_app::policy::preview::{self as policy_preview, SnapshotPipelineDryRun};
+use litellm_app::policy::templates::{
+    ContentFilterTester, OutboundTemplateSource, PolicyTemplates, SubCallAssist,
+};
 use litellm_app::prompts::sources::PromptSourceError;
 use litellm_app::prompts::{ExternalVersions, PromptService, RepoPromptExpander};
 use litellm_app::sandbox::profiles::SandboxProfileService;
@@ -595,4 +602,74 @@ pub(crate) fn agents_admin_without_pipeline<S: ChunkSealer + 'static>(
     parts: AgentsAdminParts<'_, S>,
 ) -> Router {
     agents_admin_routes(parts, NoPipelineEmbedder)
+}
+
+/// What the policy helper routes (previews and templates) are assembled from.
+pub(crate) struct PolicyAssistParts<'a> {
+    pub(crate) pools: &'a PgPools,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) identity: &'a Identity,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) gate: Arc<dyn RuntimeGate>,
+    pub(crate) runner: Arc<GuardrailRunner>,
+    pub(crate) guardrail_timeout: std::time::Duration,
+}
+
+/// The policy previews (`/admin/v1/policies/resolve` and `test-pipeline`) and the policy template
+/// helpers (`/admin/v1/policy-templates`) of an instance that serves the data plane: the template
+/// helpers call a model through the inference pipeline of the instance, as the system team of the
+/// caller's organization. The dry run and the template tests run guardrails with the runner of the
+/// request path. A configured remote template list is read once, in the background, through the
+/// public-only outbound client; a failure keeps the built-in templates.
+pub(crate) fn policy_assist_routes<A>(
+    parts: PolicyAssistParts<'_>,
+    services: Arc<PipelineServices<A>>,
+) -> Router
+where
+    A: ApiAuthentication + 'static,
+{
+    let PolicyAssistParts {
+        pools,
+        http,
+        cfg,
+        identity,
+        snapshot,
+        gate,
+        runner,
+        guardrail_timeout,
+    } = parts;
+    let preview = policy_preview::PolicyPreview::new(
+        snapshot.clone(),
+        crate::p8_wiring::policy_resolver(cfg, pools, gate),
+        SnapshotPipelineDryRun::new(snapshot.clone(), Arc::clone(&runner), guardrail_timeout),
+    );
+    let preview_routes = policies::preview_router(
+        identity.admin_auth(),
+        Arc::new(preview),
+        identity.edge(),
+    );
+    let mut templates = PolicyTemplates::new(
+        SubCallAssist::new(services, snapshot.clone(), cfg.policy.assist_timeout),
+        ContentFilterTester::new(runner, guardrail_timeout),
+    );
+    if let Some((url, timeout, mode)) = cfg.policy.templates_source() {
+        let outbound = HttpAgentOutbound::new(Arc::new(http.clone()), Vec::new());
+        templates = templates.with_remote(
+            Arc::new(OutboundTemplateSource::new(outbound, url.clone(), timeout)),
+            mode,
+        );
+    }
+    let templates = Arc::new(templates);
+    let refreshed = Arc::clone(&templates);
+    tokio::spawn(async move {
+        refreshed.refresh().await;
+    });
+    let template_routes = policy_templates::router(
+        identity.admin_auth(),
+        templates,
+        identity.edge(),
+        cfg.policy.enrich_keepalive,
+    );
+    preview_routes.merge(template_routes)
 }
