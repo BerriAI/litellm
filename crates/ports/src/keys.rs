@@ -72,6 +72,9 @@ pub struct NewKey {
     pub allowed_routes: Option<Vec<String>>,
     /// The agent the key acts as (§8.23.7); `None` for every other key. A rotation keeps it.
     pub agent: Option<AgentId>,
+    /// The cache controls the key may set on a request (`cache_control_check`); `None` allows
+    /// every cache control, an empty list none.
+    pub allowed_cache_controls: Option<Vec<String>>,
     pub kind: KeyKind,
     pub origin: KeyOrigin,
 }

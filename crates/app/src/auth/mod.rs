@@ -34,7 +34,7 @@ use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{
     ModelCandidate, ModelGroupKind, Resolution, WildcardCandidate, WildcardPolicy,
-    resolve_model_group,
+    resolve_model_group, strip_agent_model_prefix,
 };
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
 use litellm_domain::authz::{
@@ -216,6 +216,9 @@ pub struct KeyAdmission {
     pub logging_policy: Option<LoggingPolicy>,
     /// The key opts out of every `default_on` global guardrail (license `guardrail_opt_out`).
     pub disable_global_guardrails: bool,
+    /// The cache controls a request through the key may set (`cache_control_check`); `None`: no
+    /// list, every cache control is allowed. An empty set allows none.
+    pub cache_controls: Option<BTreeSet<String>>,
 }
 
 /// `[auth]` of the bootstrap configuration (plan Task 23).
@@ -1114,6 +1117,10 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
             priority_class: key.priority_class.clone(),
             logging_policy: key.logging_policy.clone(),
             disable_global_guardrails: key.disable_global_guardrails,
+            cache_controls: key
+                .allowed_cache_controls
+                .as_ref()
+                .map(|names| names.iter().cloned().collect()),
         },
         network: key_network(key),
         facts,
@@ -1606,5 +1613,6 @@ pub fn resolve_requested_model(snap: &Snapshot, p: &Principal, requested: &str) 
         .find(|t| t.id == p.team)
         .map(|t| t.model_aliases.clone())
         .unwrap_or_default();
-    ModelNames::new(snap, org, p.team, p.project).resolve_request(&aliases, requested)
+    ModelNames::new(snap, org, p.team, p.project)
+        .resolve_request(&aliases, strip_agent_model_prefix(requested))
 }

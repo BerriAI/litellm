@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use litellm_domain::admission::models::{ModelGroupKind, ResolvedModel};
+use litellm_domain::cache::CachePolicy;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
 use litellm_domain::router::ContinuityDomain;
 use litellm_domain::router::UpstreamErrorClass;
@@ -594,6 +595,18 @@ impl Router {
     }
 }
 
+/// The cache settings of `group` for `p`; `None` when `p` may not use the group or its settings
+/// are unavailable.
+pub fn group_cache_policy<'a>(
+    snapshot: &'a Snapshot,
+    p: &Principal,
+    group: ModelGroupId,
+) -> Option<&'a CachePolicy> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .and_then(|view| Some(&view.row.settings.as_ref()?.cache))
+}
+
 /// The response-cache lifetime of `group` for `p`; `None` when `p` may not use the group, its
 /// settings are unavailable, or the group does not cache (§8.5).
 pub fn group_cache_ttl(
@@ -601,9 +614,7 @@ pub fn group_cache_ttl(
     p: &Principal,
     group: ModelGroupId,
 ) -> Option<NonZeroU32> {
-    find_group(snapshot, p.org, group)
-        .filter(|view| authorized(snapshot, p, view.row))
-        .and_then(|view| view.row.settings.as_ref()?.cache.ttl())
+    group_cache_policy(snapshot, p, group)?.ttl()
 }
 
 /// The semantic cache policy of `group` for `p`; `None` when `p` may not use the group, its

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::billing::{CallEnd, ChargePolicy, Slot};
+use litellm_domain::cache::{BreakpointDialect, openai_takes_breakpoint};
 use litellm_domain::continuity::Provenance;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::money::Money;
@@ -53,10 +54,10 @@ use crate::cache::{CacheProvenance, CachedResponse};
 use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
-use crate::router::group_deployments;
 use crate::router::{
     AttemptFailure, AttemptOutcome, InFlight, RouteDecision, RouteRequest, RouterError, group_row,
 };
+use crate::router::{group_cache_policy, group_deployments};
 use litellm_ports::billing::EventMeta;
 
 /// The span of one attempt (design §8.9: `request` -> `router.attempt[n]` -> `provider.call`).
@@ -928,6 +929,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             resume.map_or_else(|| f.req.clone(), |resume| resume.req.clone())
         };
         let mut request = E::bind_resources(&request, &f.resources, deployment.id)?;
+        let model = upstream_model_of(&row, target.captured.as_deref());
+        if let Some(dialect) = breakpoint_dialect(&row, &base, &model)
+            && let Some(policy) = group_cache_policy(&f.snapshot, &f.principal, target.group)
+        {
+            let added = E::inject_cache_control(&mut request, policy, dialect)?;
+            if added > 0 {
+                tracing::debug!(group = ?target.group, added, "cache control breakpoints injected");
+            }
+        }
         if f.streaming && !f.client_usage && self.takes_stream_options(&row, &base, target) {
             E::inject_usage(&mut request);
         }
@@ -1535,6 +1545,33 @@ pub(super) struct Prepared<E: CallEndpoint> {
     pub(super) family: String,
     /// The chat request this attempt sends, when the adapter serves chat only (§7.5).
     pub(super) bridge: Option<ChatBridge>,
+}
+
+/// The provider that serves the Anthropic wire dialect of `cache_control` breakpoints.
+const ANTHROPIC_PROVIDER: &str = "anthropic";
+const OPENAI_PROVIDER: &str = "openai";
+const OPENAI_API_HOST: &str = "api.openai.com";
+
+/// How the deployment takes prompt-cache breakpoints, `None` when the gateway places none on its
+/// requests: Anthropic's own API; OpenAI's own API for a model that takes the breakpoint (an
+/// OpenAI-compatible third-party host is not assumed to speak the dialect).
+fn breakpoint_dialect(
+    row: &DeploymentRow,
+    base: &url::Url,
+    model: &str,
+) -> Option<BreakpointDialect> {
+    match row.provider.as_str() {
+        ANTHROPIC_PROVIDER => Some(BreakpointDialect::Anthropic),
+        OPENAI_PROVIDER
+            if openai_takes_breakpoint(model)
+                && base.host_str().is_some_and(|host| {
+                    host == OPENAI_API_HOST || host.ends_with(&format!(".{OPENAI_API_HOST}"))
+                }) =>
+        {
+            Some(BreakpointDialect::OpenAi)
+        }
+        _ => None,
+    }
 }
 
 fn family_of(row: &DeploymentRow, base: &url::Url, captured: Option<&str>) -> String {

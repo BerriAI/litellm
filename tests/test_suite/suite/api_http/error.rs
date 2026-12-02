@@ -332,7 +332,7 @@ fn admission_rows() -> Vec<Row> {
 }
 
 fn control_rows() -> Vec<Row> {
-    control_errors()
+    let mut rows: Vec<Row> = control_errors()
         .into_iter()
         .map(|e| {
             row(
@@ -343,7 +343,17 @@ fn control_rows() -> Vec<Row> {
                 "invalid_request_error",
             )
         })
-        .collect()
+        .collect();
+    rows.push(row(
+        ControlError::CacheControlForbidden {
+            name: "cache.ttl".to_owned(),
+        },
+        403,
+        "cache_control_forbidden",
+        "permission_error",
+        "permission_error",
+    ));
+    rows
 }
 
 fn upstream_rows() -> Vec<Row> {
@@ -699,6 +709,7 @@ fn variants_are_enumerated(e: &AppError) {
             | ControlError::Widening { .. }
             | ControlError::NotPermitted { .. }
             | ControlError::Rejected { .. }
+            | ControlError::CacheControlForbidden { .. }
             | ControlError::TooLarge { .. }
             | ControlError::Invalid { .. } => {}
         },

@@ -57,7 +57,7 @@ async fn insert_model_group(
         .ok_or_else(|| db(format!("seed model group `{}` has no settings", row.name)))?;
     let admission = serde_json::to_value(&settings.admission).map_err(db)?;
     let routing = serde_json::to_value(&settings.routing).map_err(db)?;
-    let cache = serde_json::to_value(settings.cache).map_err(db)?;
+    let cache = serde_json::to_value(&settings.cache).map_err(db)?;
     let wildcard = settings
         .wildcard
         .as_ref()

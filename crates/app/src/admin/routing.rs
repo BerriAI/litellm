@@ -346,7 +346,7 @@ impl<R: ModelAdminRepo, G: IdGen, S: SettingsFlows> RoutingAdmin<R, G, S> {
         let policy: CachePolicy = serde_json::from_value(value.clone())
             .map_err(|e| field("cache_policy", &e.to_string()))?;
         let mut next = current;
-        next.cache = policy;
+        next.cache = policy.clone();
         let version = self
             .repo
             .update_group(

@@ -22,6 +22,7 @@ use litellm_domain::authz::{
     Action, AdminResource, AuthMethod, Caller, Decision, KeyScope, Role, Subject, Target,
     authorize, may_manage_member, role_ceiling_allows,
 };
+use litellm_domain::controls::is_cache_control_name;
 use litellm_domain::identity::network::{
     allowlist_entry_valid, cidrs_within, route_pattern_valid, route_pattern_within,
 };
@@ -103,6 +104,9 @@ pub struct KeyRequest {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
+    /// The cache controls the key may set on a request (`cache_control_check`); `None` allows
+    /// every cache control, an empty list none.
+    pub allowed_cache_controls: Option<Vec<String>>,
 }
 
 /// A freshly minted playground key: the one response that carries its plaintext.
@@ -347,6 +351,7 @@ where
             allowed_cidrs,
             allowed_routes,
             agent,
+            allowed_cache_controls: req.allowed_cache_controls,
             kind: KeyKind::Standard,
             origin: KeyOrigin::Manual,
         };
@@ -935,6 +940,7 @@ fn user_key(
         allowed_cidrs: None,
         allowed_routes: None,
         agent: None,
+        allowed_cache_controls: None,
         kind: KeyKind::Standard,
         origin,
     }
@@ -1071,6 +1077,14 @@ fn validate_request(req: &KeyRequest, now: Timestamp) -> Result<(), KeyError> {
         .find(|route| !route_pattern_valid(route))
     {
         return invalid(format!("route pattern `{bad}` matches no route"));
+    }
+    if let Some(bad) = req
+        .allowed_cache_controls
+        .iter()
+        .flatten()
+        .find(|name| !is_cache_control_name(name))
+    {
+        return invalid(format!("`{bad}` is not a cache control"));
     }
     for tag in req.allowed_tags.iter().chain(&req.default_tags) {
         validate_tag_name(tag).map_err(|e| KeyError::Validation(e.to_string()))?;

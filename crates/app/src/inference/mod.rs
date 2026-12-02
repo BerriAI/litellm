@@ -48,6 +48,7 @@ use futures_util::stream::BoxStream;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::billing::PartialEvidence;
+use litellm_domain::cache::{BreakpointDialect, CachePolicy};
 use litellm_domain::controls::MockControls;
 use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::cost::bound::UpperBound;
@@ -220,6 +221,16 @@ pub trait CallEndpoint: Send + Sync + 'static {
         _deployment: DeploymentId,
     ) -> Result<Self::Req, AppError> {
         Ok(req.clone())
+    }
+
+    /// The group's prompt-cache breakpoints placed on the request of an attempt whose provider
+    /// takes them; how many were added. An endpoint with no messages leaves the request as it is.
+    fn inject_cache_control(
+        _req: &mut Self::Req,
+        _policy: &CachePolicy,
+        _dialect: BreakpointDialect,
+    ) -> Result<usize, AppError> {
+        Ok(0)
     }
 
     /// The upper bound of one call to `row` for an endpoint whose bound is not an adapter's: the
@@ -618,4 +629,20 @@ impl<E: CallEndpoint> std::fmt::Debug for CallResponse<E> {
             .field("headers", &self.headers)
             .finish_non_exhaustive()
     }
+}
+
+/// The JSON values of `items`, for code that places provider markers on the wire shape.
+fn encode_values<T: Serialize>(items: &[T]) -> Result<Vec<serde_json::Value>, AppError> {
+    items
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|_| AppError::Internal("request encoding"))
+}
+
+/// Typed items from JSON values; through text, because a raw-value field is read from text only.
+fn decode_values<T: DeserializeOwned>(values: &[serde_json::Value]) -> Result<Vec<T>, AppError> {
+    serde_json::to_string(values)
+        .and_then(|text| serde_json::from_str(&text))
+        .map_err(|_| AppError::Internal("request encoding"))
 }

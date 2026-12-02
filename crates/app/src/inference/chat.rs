@@ -1,6 +1,7 @@
 //! `/v1/chat/completions` (design §8.18.3).
 
 use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::cache::{BreakpointDialect, CachePolicy, Marking, tool_marks};
 use litellm_domain::controls::MockControls;
 use litellm_domain::router::continuation::{DeltaFacts, LastTurn, PrefillPlan, prefill_plan};
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
@@ -13,7 +14,8 @@ use litellm_domain::usage::Usage;
 
 use super::mock_stream::pieces;
 use super::stream::{inject_include_usage, strip_usage_chunk};
-use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput};
+use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput, decode_values, encode_values};
+use crate::error::AppError;
 
 pub struct ChatEndpoint;
 
@@ -146,6 +148,33 @@ impl CallEndpoint for ChatEndpoint {
 
     fn inject_usage(req: &mut chat::Request) {
         inject_include_usage(req);
+    }
+
+    fn inject_cache_control(
+        req: &mut chat::Request,
+        policy: &CachePolicy,
+        dialect: BreakpointDialect,
+    ) -> Result<usize, AppError> {
+        let mut messages = encode_values(&req.messages)?;
+        let external = req.tools.as_deref().map_or(Ok(0), |tools| {
+            encode_values(tools).map(|tools| tool_marks(&tools))
+        })?;
+        let added = policy.inject_cache_control(Marking {
+            messages: &mut messages,
+            system: None,
+            external,
+            dialect,
+        });
+        if added == 0 {
+            return Ok(0);
+        }
+        req.messages = decode_values(&messages)?;
+        if dialect == BreakpointDialect::OpenAi {
+            req.extra
+                .entry("prompt_cache_options".to_owned())
+                .or_insert_with(|| json!({ "mode": "implicit" }));
+        }
+        Ok(added)
     }
 
     fn strip_usage(chunk: chat::Chunk) -> Option<chat::Chunk> {

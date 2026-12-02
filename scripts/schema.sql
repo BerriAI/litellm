@@ -150,6 +150,7 @@ CREATE TABLE api_keys (
   limit_version bigint NOT NULL DEFAULT 1 CHECK (limit_version >= 1),
   rotation_interval_s bigint CHECK (rotation_interval_s > 0), next_rotation_at timestamptz, deleted_at timestamptz,
   allowed_cidrs cidr[], allowed_routes text[],   -- P6 D44
+  allowed_cache_controls text[],   -- cache_control_check（A.3.3）：key 可在请求里设置的缓存控制项（no-cache、no-store、ttl、s-maxage）；NULL = 不限，空数组 = 一个都不许（fail closed）
   allowed_passthrough_routes text[], denied_passthrough_routes text[],   -- P4 passthrough_route_acl（Task 24）
   logging_policy jsonb,   -- P8（§8.19.8）
   disable_global_guardrails boolean NOT NULL DEFAULT false,   -- P8 H-T39-2

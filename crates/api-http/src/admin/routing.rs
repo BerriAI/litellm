@@ -277,6 +277,14 @@ pub struct CachePolicyBody {
     pub ttl_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<SemanticPolicyBody>,
+    /// Where the gateway puts provider prompt-cache breakpoints on requests of this group: each
+    /// point is `{"location": "message", "role" or "index", "control"}`; absent means none.
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub cache_control_injection_points: Vec<Value>,
+    /// Place the default breakpoints (system prompt, last message) when no points are set.
+    #[serde(default)]
+    pub auto_cache_control: bool,
 }
 
 /// The semantic cache layer of a model group: the similarity a question must reach, in
