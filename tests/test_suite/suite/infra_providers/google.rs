@@ -163,6 +163,8 @@ fn row(provider: &str, base: &str, model: &str, params: &[(&str, &str)]) -> Depl
         ptu_count: None,
         cost_per_ptu_per_hour: None,
         subscription_account: None,
+
+        lar1_type: None,
     }
 }
 

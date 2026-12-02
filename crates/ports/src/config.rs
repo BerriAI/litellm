@@ -276,6 +276,9 @@ pub struct DeploymentRow {
     /// The subscription account whose flat fee covers the calls this deployment serves
     /// (§8.23.20): they settle as `MeteredOnly`.
     pub subscription_account: Option<SubscriptionAccountId>,
+
+    /// The deployment type the `lar1` strategy matches (§8.24.6).
+    pub lar1_type: Option<String>,
 }
 
 impl DeploymentRow {

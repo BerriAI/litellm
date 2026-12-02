@@ -29,6 +29,7 @@ uuid.workspace = true
 base64.workspace = true
 zeroize.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 aho-corasick.workspace = true
 unicode-normalization.workspace = true
 cel-parser.workspace = true

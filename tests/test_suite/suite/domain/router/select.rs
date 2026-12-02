@@ -32,6 +32,7 @@ pub(super) fn cand(n: u128) -> CandidateFacts {
         remaining_rpm: None,
         remaining_tpm: None,
         unit_cost: None,
+        lar1_type: None,
     }
 }
 
@@ -44,6 +45,7 @@ pub(super) fn input(candidates: Vec<CandidateFacts>, strategy: Strategy) -> Sele
         estimated_tokens: 0,
         affinity_target: None,
         strategy,
+        lar1_target: None,
     }
 }
 
