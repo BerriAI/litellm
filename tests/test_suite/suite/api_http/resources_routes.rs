@@ -224,3 +224,88 @@ async fn every_vector_store_route_authenticates_first_and_answers_a_foreign_id_w
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn collection_routes_authenticate_first_list_what_the_caller_owns_and_refuse_a_malformed_body()
+ {
+    bounded(async {
+        let site = Site::open("http_resource_collections", Setup::default(), 100).await;
+        let (thread, message, eval) = (id("thread"), id("msg"), id("eval"));
+        let collections = ["/assistants", "/containers", "/evals"];
+        for prefix in PREFIXES {
+            for tail in collections {
+                let path = format!("{prefix}{tail}");
+                let anonymous = request("GET", &path, None, Body::empty());
+                assert_eq!(
+                    send(&site.app, anonymous).await.0,
+                    StatusCode::UNAUTHORIZED,
+                    "GET {path}"
+                );
+                let (status, _, body) = send(
+                    &site.app,
+                    request("GET", &path, Some(site.key()), Body::empty()),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "GET {path}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                assert!(json_of(&body)["data"].is_array(), "GET {path}");
+            }
+            for tail in ["/assistants", "/containers", "/evals", "/threads"] {
+                let path = format!("{prefix}{tail}");
+                let anonymous = request("POST", &path, None, Body::from("{}"));
+                assert_eq!(
+                    send(&site.app, anonymous).await.0,
+                    StatusCode::UNAUTHORIZED,
+                    "POST {path}"
+                );
+                let mut malformed =
+                    request("POST", &path, Some(site.key()), Body::from("not json"));
+                malformed.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("application/json"),
+                );
+                let (status, _, body) = send(&site.app, malformed).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "POST {path}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                assert!(json_of(&body).get("error").is_some(), "POST {path}");
+            }
+            let nested = [
+                (
+                    format!("{prefix}/threads/{thread}/messages"),
+                    json!({"role": "user", "content": "hi"}),
+                ),
+                (
+                    format!("{prefix}/evals/{eval}/runs"),
+                    json!({"name": "run"}),
+                ),
+                (format!("{prefix}/evals/{eval}"), json!({"name": "renamed"})),
+                (
+                    format!("{prefix}/threads/{thread}/messages/{message}"),
+                    json!({"metadata": {}}),
+                ),
+            ];
+            for (path, body) in &nested {
+                let (status, _, _) = send(&site.app, post(path, "sk-not-a-key", body)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "POST {path}");
+                let (status, _, answer) = send(&site.app, post(path, site.key(), body)).await;
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "POST {path}: {}",
+                    String::from_utf8_lossy(&answer)
+                );
+            }
+        }
+        site.close().await;
+    })
+    .await;
+}

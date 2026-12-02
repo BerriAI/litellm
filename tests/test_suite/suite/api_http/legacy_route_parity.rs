@@ -167,3 +167,14 @@ fn legacy_route_mappings_of_the_ledger_groups_name_served_operations() {
         }
     }
 }
+
+#[test]
+fn legacy_search_tool_and_agent_route_parity() {
+    assert_parity("g07-g15-search-tools-agents.toml", 15);
+}
+
+/// DEPENDENCY: the identity operations come with feature/routing-subscriptions.
+#[test]
+fn legacy_agent_identity_route_parity() {
+    assert_parity("g15-agent-identity.toml", 3);
+}

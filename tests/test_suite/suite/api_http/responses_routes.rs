@@ -322,3 +322,46 @@ async fn background_controls_exist_under_every_prefix_with_the_read_visibility_r
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn create_is_served_under_every_prefix_and_authenticates_first() {
+    bounded(async {
+        let site = site("http_resp_create").await;
+        for prefix in ["/v1", "", "/openai/v1"] {
+            let path = format!("{prefix}/responses");
+            let body = json!({"model": MODEL, "input": "hi"});
+            let anonymous = request("POST", &path, None, Body::from(body.to_string()));
+            assert_eq!(
+                send(&site.app, anonymous).await.0,
+                StatusCode::UNAUTHORIZED,
+                "{path}"
+            );
+
+            let (status, headers, answer) = send(&site.app, post(&path, site.key(), &body)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&answer)
+            );
+            assert!(headers.contains_key("x-request-id"), "{path}");
+            let created = json_of(&answer);
+            assert_eq!(created["object"], "response", "{path}");
+            let id = created["id"].as_str().unwrap();
+            let (status, _, read) = get(&site, &format!("/v1/responses/{id}"), site.key()).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: the created response is stored"
+            );
+            assert_eq!(json_of(&read)["id"], id);
+
+            let unknown = json!({"model": "no-such-model", "input": "hi"});
+            let (status, _, _) = send(&site.app, post(&path, site.key(), &unknown)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: an unknown model");
+        }
+        site.close().await;
+    })
+    .await;
+}

@@ -495,3 +495,46 @@ async fn create_passes_the_idempotency_key_and_a_digest_that_ignores_secret_valu
     })
     .await;
 }
+
+#[tokio::test]
+async fn make_public_needs_if_match_delete_answers_no_content_and_refusals_keep_their_codes() {
+    bounded(async {
+        let stub = Stub::new();
+        let app = app(&stub);
+
+        let uri = path(&stub, "/make-public");
+        let missing = Req::post(&uri).send(&app).await;
+        assert_eq!(missing.status(), StatusCode::PRECONDITION_REQUIRED);
+        let published = Req::post(&uri).header("if-match", "\"3\"").send(&app).await;
+        assert_eq!(published.status(), StatusCode::OK);
+        *stub.forced.lock().unwrap_or_else(PoisonError::into_inner) = Some(AgentError::NotGlobal);
+        let refused = Req::post(&uri).header("if-match", "\"3\"").send(&app).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(refused).await["error"]["code"], "not_global");
+
+        let one = path(&stub, "");
+        *stub.forced.lock().unwrap_or_else(PoisonError::into_inner) = Some(AgentError::Forbidden);
+        let forbidden = Req::new(Method::DELETE, &one).send(&app).await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        *stub.forced.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let removed = Req::new(Method::DELETE, &one).send(&app).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let bad = Req::new(Method::DELETE, "/admin/v1/agents/not-an-id")
+            .send(&app)
+            .await;
+        assert_eq!(bad.status(), StatusCode::NOT_FOUND);
+
+        let discovered = Req::post("/admin/v1/agents/discover")
+            .json(&json!({"url": "https://agent.example.com/"}))
+            .send(&app)
+            .await;
+        assert_eq!(discovered.status(), StatusCode::OK);
+        assert_eq!(body_json(discovered).await["name"], "remote");
+        let unknown = Req::post("/admin/v1/agents/discover")
+            .json(&json!({"url": "https://agent.example.com/", "surprise": 1}))
+            .send(&app)
+            .await;
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    })
+    .await;
+}
