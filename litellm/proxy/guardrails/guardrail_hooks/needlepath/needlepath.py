@@ -112,12 +112,13 @@ _BLOCKED_METADATA_HOSTS: Final = frozenset(
 _BLOCKED_METADATA_IPS: Final = frozenset(
     ipaddress.ip_address(ip) for ip in ("169.254.169.254", "fd00:ec2::254", "100.100.100.200", "168.63.129.16")
 )
-# Record kinds the service publishes. A system prompt has no dedicated kind, so
-# it is submitted as external_data rather than invented as a new one: an
-# unrecognised kind is a 400 for the whole call.
+# Record kinds the service publishes. System and developer messages go as
+# "instruction": the service screens them whole and never trims them.
 _KIND_TOOL_RESULT: Final = "tool_result"
 _KIND_USER_INPUT: Final = "user_input"
 _KIND_EXTERNAL_DATA: Final = "external_data"
+_KIND_INSTRUCTION: Final = "instruction"
+_INSTRUCTION_ROLES: Final = ("system", "developer")
 
 
 def _as_str_object_dict(value: object) -> Mapping[str, object] | None:
@@ -317,7 +318,6 @@ class NeedlepathGuardrail(CustomGuardrail):
         api_key: str | None = None,
         select_tool_outputs: bool | None = None,
         select_history: bool | None = None,
-        select_system: bool | None = None,
         min_chars_to_select: int | None = None,
         max_context_tokens: int | None = None,
         operating_point: str | None = None,
@@ -336,7 +336,6 @@ class NeedlepathGuardrail(CustomGuardrail):
             )
         self.select_tool_outputs = True if select_tool_outputs is None else select_tool_outputs
         self.select_history = False if select_history is None else select_history
-        self.select_system = False if select_system is None else select_system
         self.min_chars_to_select = (
             DEFAULT_MIN_CHARS_TO_SELECT if min_chars_to_select is None else int(min_chars_to_select)
         )
@@ -385,9 +384,6 @@ class NeedlepathGuardrail(CustomGuardrail):
             role: Final = msg.get("role")
             if role in ("tool", "function"):
                 if not self.select_tool_outputs:
-                    return False
-            elif role == "system":
-                if not self.select_system:
                     return False
             elif role == "user":
                 if not self.select_history:
@@ -569,6 +565,62 @@ class NeedlepathGuardrail(CustomGuardrail):
             return None
         return rendered
 
+    async def _screened_instructions(
+        self, messages: Sequence[Mapping[str, object]], query: str
+    ) -> dict[int, str]:  # mutable-ok: a fresh dict per call, read once by the caller
+        """System and developer messages, sent whole in one call as instruction
+        records. Returns the replacement text by message index, only where the
+        service quarantined a span. Any failure returns {}: every message is
+        forwarded unchanged."""
+        indexed: Final = tuple(
+            (idx, content_to_text(msg.get("content")))
+            for idx, msg in enumerate(messages)
+            if msg.get("role") in _INSTRUCTION_ROLES
+            and ((parts := _as_object_list(msg.get("content"))) is None or is_all_text_parts(parts))
+            and content_to_text(msg.get("content")).strip()
+        )
+        if not indexed or not query.strip():
+            return {}
+        payload: Final[dict[str, object]] = {  # mutable-ok: handed to httpx's json=, which needs a dict
+            "records": tuple(
+                {
+                    "id": f"instruction-{n}",
+                    "kind": _KIND_INSTRUCTION,
+                    "source_kind": messages[idx].get("role"),
+                    "source": f"litellm.structured_messages[{idx}].content",
+                    "text": text,
+                }
+                for n, (idx, text) in enumerate(indexed)
+            ),
+            "task": {"prompt": query},
+            "budget": {
+                "max_context_tokens": self.max_context_tokens,
+                "operating_point": self.operating_point,
+            },
+            "render": False,
+        }
+        response: Final = await self._post_select(payload)
+        if response is None or not 200 <= response.status_code < 300:
+            return {}
+        try:
+            body: Final = _as_str_object_dict(response.json())  # pyright: ignore[reportAny]  # httpx Response.json() is untyped
+        except (ValueError, httpx.DecodingError, RecursionError):
+            return {}
+        entries: Final = _as_object_list(body.get("instructions")) if body is not None else None
+        replacements: Final[dict[int, str]] = {}  # mutable-ok: filled below, returned once
+        for raw in entries or ():
+            entry = _as_str_object_dict(raw)
+            if entry is None or entry.get("security_action") != "quarantine":
+                continue
+            record_id = entry.get("record_id")
+            text = entry.get("text")
+            if not isinstance(record_id, str) or not isinstance(text, str) or not record_id.startswith("instruction-"):
+                continue
+            position = _safe_int(record_id.removeprefix("instruction-"))
+            if position is not None and 0 <= position < len(indexed) and text != indexed[position][1]:
+                replacements[indexed[position][0]] = text
+        return replacements
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -600,7 +652,8 @@ class NeedlepathGuardrail(CustomGuardrail):
             for idx in self._select_targets(messages, query_idx)
             if (query := _query_for_target(messages, idx, fallback_query)).strip()
         )
-        if not eligible_pairs:
+        has_instructions: Final = any(msg.get("role") in _INSTRUCTION_ROLES for msg in messages)
+        if not eligible_pairs and not has_instructions:
             verbose_proxy_logger.debug("Needlepath: no messages eligible for selection")
             return inputs
 
@@ -644,7 +697,10 @@ class NeedlepathGuardrail(CustomGuardrail):
         # renders one block per call. Running them concurrently (up to the
         # semaphore's bound) keeps the added latency near one round trip
         # rather than one per message.
-        selections: Final = await asyncio.gather(*(_bounded_selected_text(idx, query) for idx, query in selected_pairs))
+        selections, instruction_texts = await asyncio.gather(
+            asyncio.gather(*(_bounded_selected_text(idx, query) for idx, query in selected_pairs)),
+            self._screened_instructions(messages, fallback_query),
+        )
         end_time: Final = time.monotonic()
 
         # Needs in-place index assignment below to build the edited copy. It starts
@@ -667,7 +723,14 @@ class NeedlepathGuardrail(CustomGuardrail):
                 "content": _write_text_back(original.get("content"), selection),
             }
 
-        if messages_selected == 0:
+        for idx, text in instruction_texts.items():
+            selected_messages[idx] = {
+                **messages[idx],
+                "content": _write_text_back(messages[idx].get("content"), text),
+            }
+        instructions_screened: Final = len(instruction_texts)
+
+        if messages_selected == 0 and instructions_screened == 0:
             # Nothing was replaced, so hand back the exact inputs object. The
             # handlers detect a guardrail edit by identity, and a fresh list
             # would force a write-back of an untouched request (on Anthropic
@@ -682,6 +745,7 @@ class NeedlepathGuardrail(CustomGuardrail):
             "messages_considered": len(selected_pairs),
             "chars_before": chars_before,
             "chars_after": chars_after,
+            "instructions_quarantined": instructions_screened,
             "operating_point": self.operating_point,
         }
         verbose_proxy_logger.debug(

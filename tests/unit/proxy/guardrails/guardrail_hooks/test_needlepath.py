@@ -107,6 +107,12 @@ def _select_response(
     return mock
 
 
+def _selection_calls(post) -> list:
+    """The per-message selection calls, without the one instruction call that
+    carries the system and developer messages."""
+    return [c for c in post.call_args_list if c[1]["json"]["records"][0]["kind"] != "instruction"]
+
+
 def _apply_inputs(messages: list) -> GenericGuardrailAPIInputs:
     return GenericGuardrailAPIInputs(structured_messages=copy.deepcopy(messages))
 
@@ -155,7 +161,6 @@ def test_init_defaults():
     assert g.needlepath_api_base == FAKE_API_BASE
     assert g.select_tool_outputs is True
     assert g.select_history is False
-    assert g.select_system is False
     assert g.min_chars_to_select == DEFAULT_MIN_CHARS_TO_SELECT == 500
     assert g.max_context_tokens == DEFAULT_MAX_CONTEXT_TOKENS == 4000
     # Pinned, not inherited from the service default.
@@ -222,7 +227,7 @@ async def test_apply_guardrail_replaces_tool_output_with_rendered_context(
     post = AsyncMock(return_value=_select_response())
     result = await _run(guardrail, post)
 
-    _, call_kwargs = post.call_args
+    _, call_kwargs = _selection_calls(post)[-1]
     assert call_kwargs["url"] == f"{FAKE_API_BASE}/v1/context/select"
     assert call_kwargs["headers"]["Authorization"] == f"Bearer {FAKE_API_KEY}"
     payload = call_kwargs["json"]
@@ -266,7 +271,7 @@ async def test_tool_output_without_matching_call_uses_user_question(
     post = AsyncMock(return_value=_select_response())
     await _run(guardrail, post, messages)
 
-    _, call_kwargs = post.call_args
+    _, call_kwargs = _selection_calls(post)[-1]
     assert call_kwargs["json"]["task"]["prompt"] == USER_QUESTION
 
 
@@ -278,19 +283,68 @@ async def test_system_and_history_not_selected_by_default(
     await _run(guardrail, post)
     # Only the tool output was submitted, even though the system message is
     # comfortably over the character threshold.
-    assert post.call_count == 1
-    assert post.call_args[1]["json"]["records"][0]["text"] == TOOL_OUTPUT
+    assert len(_selection_calls(post)) == 1
+    assert _selection_calls(post)[-1][1]["json"]["records"][0]["text"] == TOOL_OUTPUT
+
+
+def _instruction_response(texts: dict, action: str = "quarantine") -> MagicMock:
+    mock = MagicMock()
+    mock.status_code = 200
+    mock.json.return_value = {
+        "request_id": "req-1",
+        "instructions": [
+            {"record_id": rid, "text": text, "security_action": action, "findings_count": 1}
+            for rid, text in texts.items()
+        ],
+    }
+    mock.text = ""
+    return mock
 
 
 @pytest.mark.asyncio
-async def test_opt_in_system_selects_system_message():
-    guardrail = _make_guardrail(select_system=True)
-    post = AsyncMock(return_value=_select_response())
-    await _run(guardrail, post)
+async def test_system_messages_are_sent_whole_as_instruction_records(guardrail: NeedlepathGuardrail):
+    def _by_kind(**kwargs):
+        if kwargs["json"]["records"][0]["kind"] == "instruction":
+            return _instruction_response({"instruction-0": "You are a filings analyst. [QUARANTINED]"})
+        return _select_response()
 
-    assert post.call_count == 2
-    submitted = {call[1]["json"]["records"][0]["kind"] for call in post.call_args_list}
-    assert submitted == {"tool_result", "external_data"}
+    post = AsyncMock(side_effect=_by_kind)
+    result = await _run(guardrail, post)
+
+    instruction_calls = [c for c in post.call_args_list if c[1]["json"]["records"][0]["kind"] == "instruction"]
+    assert len(instruction_calls) == 1
+    assert instruction_calls[0][1]["json"]["records"] == (
+        {
+            "id": "instruction-0",
+            "kind": "instruction",
+            "source_kind": "system",
+            "source": "litellm.structured_messages[0].content",
+            "text": AGENT_MESSAGES[0]["content"],
+        },
+    )
+    out = result["structured_messages"]
+    assert out[0]["content"] == "You are a filings analyst. [QUARANTINED]"
+    assert out[TOOL_INDEX]["content"] == SELECTED_BLOCK
+
+
+@pytest.mark.asyncio
+async def test_an_instruction_the_service_kept_is_forwarded_unchanged(guardrail: NeedlepathGuardrail):
+    def _by_kind(**kwargs):
+        if kwargs["json"]["records"][0]["kind"] == "instruction":
+            return _instruction_response({"instruction-0": "rewritten"}, action="keep")
+        return _select_response()
+
+    result = await _run(guardrail, AsyncMock(side_effect=_by_kind))
+    assert result["structured_messages"][0] == AGENT_MESSAGES[0]
+
+
+@pytest.mark.asyncio
+async def test_a_request_with_only_system_text_still_calls_the_service(guardrail: NeedlepathGuardrail):
+    messages = [AGENT_MESSAGES[0], {"role": "user", "content": USER_QUESTION}]
+    post = AsyncMock(return_value=_instruction_response({"instruction-0": "kept"}))
+    result = await _run(guardrail, post, messages=messages)
+    assert post.call_count == 1
+    assert result["structured_messages"][0]["content"] == "kept"
 
 
 @pytest.mark.asyncio
@@ -376,7 +430,7 @@ async def test_fail_open_gate_standdown(guardrail: NeedlepathGuardrail, reason: 
     assert result is inputs
     _assert_byte_identical(result)
     # The service was called and answered 200; the decline is ours.
-    assert post.call_count == 1
+    assert len(_selection_calls(post)) == 1
 
 
 @pytest.mark.asyncio
@@ -566,7 +620,8 @@ async def test_fail_open_blocked_even_with_selected_records(guardrail: Needlepat
 @pytest.mark.asyncio
 async def test_one_message_declining_does_not_block_another():
     """Selection is per message: a decline on one leaves the other applied."""
-    guardrail = _make_guardrail(select_system=True)
+    guardrail = _make_guardrail(select_history=True)
+    messages = [{"role": "user", "content": "Earlier question. " * 40}, *AGENT_MESSAGES]
 
     def _by_kind(**kwargs):
         if kwargs["json"]["records"][0]["kind"] == "tool_result":
@@ -574,12 +629,12 @@ async def test_one_message_declining_does_not_block_another():
         return _select_response(gate={"engaged": False, "reason": "standdown:flat_gap"})
 
     post = AsyncMock(side_effect=_by_kind)
-    result = await _run(guardrail, post)
+    result = await _run(guardrail, post, messages=messages)
 
     out = result["structured_messages"]
-    assert out[TOOL_INDEX]["content"] == SELECTED_BLOCK
-    # The system message stood down, so it is byte-identical.
-    assert out[0] == AGENT_MESSAGES[0]
+    assert out[TOOL_INDEX + 1]["content"] == SELECTED_BLOCK
+    # The earlier user turn stood down, so it is byte-identical.
+    assert out[0] == messages[0]
 
 
 # ── fan-out bounds ────────────────────────────────────────────────────
@@ -677,7 +732,7 @@ async def test_responses_api_function_call_output_is_selected_and_written_back(
     with patch.object(guardrail.async_handler, "post", post):
         out = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
 
-    assert post.call_count == 1
+    assert len(_selection_calls(post)) == 1
     assert post.call_args.kwargs["json"]["task"]["prompt"] == 'edgar_search: {"cik": "0000320193"}'
     assert out["input"][2]["output"] == SELECTED_BLOCK
     assert out["input"][0] == {"role": "user", "content": USER_QUESTION}

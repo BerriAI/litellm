@@ -16,10 +16,6 @@ class NeedlepathGuardrailOptionalParams(BaseModel):
         default=None,
         description="Also select over prior (non-last) user messages. Defaults to False.",
     )
-    select_system: bool | None = Field(
-        default=None,
-        description="Also select over system messages. Defaults to False.",
-    )
     min_chars_to_select: int | None = Field(
         default=None,
         description="Skip messages whose text is shorter than this many characters. Defaults to 500.",

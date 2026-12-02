@@ -78,7 +78,6 @@ def initialize_guardrail(litellm_params: LitellmParams, guardrail: Guardrail) ->
         api_key=litellm_params.api_key,
         select_tool_outputs=_bool_knob(litellm_params, optional_params, "select_tool_outputs"),
         select_history=_bool_knob(litellm_params, optional_params, "select_history"),
-        select_system=_bool_knob(litellm_params, optional_params, "select_system"),
         min_chars_to_select=_int_knob(litellm_params, optional_params, "min_chars_to_select"),
         max_context_tokens=_int_knob(litellm_params, optional_params, "max_context_tokens"),
         operating_point=_str_knob(litellm_params, optional_params, "operating_point"),
