@@ -36316,10 +36316,9 @@
       },
       "ToolLogsReply": {
         "type": "object",
-        "description": "The request logs of a tool; empty, and `source` says why.",
+        "description": "The request logs of the calls of a tool: the rows of `GET /admin/v1/request-logs`, filtered to the\ntool, a keyset page.",
         "required": [
-          "items",
-          "source"
+          "items"
         ],
         "properties": {
           "items": {
@@ -36333,9 +36332,6 @@
               "string",
               "null"
             ]
-          },
-          "source": {
-            "type": "string"
           }
         }
       },
