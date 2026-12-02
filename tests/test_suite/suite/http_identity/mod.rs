@@ -36,6 +36,7 @@ mod admin_spend_exports;
 mod admin_teams;
 mod admin_tenancy;
 mod admin_tenancy_objects;
+mod admin_system_dependencies;
 mod admin_throttle;
 mod auth_v1;
 mod extract;
