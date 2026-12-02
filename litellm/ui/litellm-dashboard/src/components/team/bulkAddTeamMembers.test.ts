@@ -22,6 +22,18 @@ describe("parseMemberList", () => {
     expect(parsed).toEqual({ emails: ["ada@uni.edu", "bob@uni.edu"], skipped: [] });
   });
 
+  it("keeps the email column aligned when a quoted name holds a comma", () => {
+    const parsed = parseMemberList('name,email\n"Smith, Ada",ada@uni.edu\n"O""Neil, Bob",bob@uni.edu\n', []);
+
+    expect(parsed).toEqual({ emails: ["ada@uni.edu", "bob@uni.edu"], skipped: [] });
+  });
+
+  it("reads the email column of a semicolon separated CSV", () => {
+    const parsed = parseMemberList('name;email\n"Smith; Ada";ada@uni.edu\nBob;bob@uni.edu\n', []);
+
+    expect(parsed).toEqual({ emails: ["ada@uni.edu", "bob@uni.edu"], skipped: [] });
+  });
+
   it("skips invalid entries, repeats and current members, ignoring letter case", () => {
     const parsed = parseMemberList("new@uni.edu\nnot-an-email\nNEW@uni.edu\nMember@uni.edu\ntwo@@uni.edu", [
       "member@uni.edu",

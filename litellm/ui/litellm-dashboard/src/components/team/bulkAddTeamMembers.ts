@@ -1,3 +1,5 @@
+import Papa from "papaparse";
+
 import type { TeamAddMemberResponse, TeamMemberAddRequest } from "@/app/(dashboard)/hooks/teams/useBulkAddTeamMembers";
 
 export const BULK_ADD_MEMBERS_LIMIT = 500;
@@ -11,15 +13,16 @@ export type AddedOutcome = Readonly<{ email: string; status: "added" | "existing
 const EMAIL_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
 const EMAIL_HEADERS: readonly string[] = ["email", "user_email", "e-mail", "email address"];
 
-const cellsOf = (line: string): string[] => line.split(/[,;\t]/).map((cell) => cell.trim().replace(/^"(.*)"$/, "$1"));
+const rowsOf = (text: string): string[][] =>
+  Papa.parse<string[]>(text, { skipEmptyLines: "greedy" }).data.map((cells) => cells.map((cell) => cell.trim()));
 
 const candidateValues = (text: string): string[] => {
-  const rows = text
-    .split(/\r?\n/)
-    .map(cellsOf)
-    .filter((cells) => cells.some((cell) => cell !== ""));
+  const rows = rowsOf(text);
   const emailColumn = rows.length > 0 ? rows[0].findIndex((cell) => EMAIL_HEADERS.includes(cell.toLowerCase())) : -1;
-  const values = emailColumn >= 0 ? rows.slice(1).map((cells) => cells[emailColumn] ?? "") : rows.flat();
+  const values =
+    emailColumn >= 0
+      ? rows.slice(1).map((cells) => cells[emailColumn] ?? "")
+      : rows.flat().flatMap((cell) => cell.split(/[,;\t]/).map((value) => value.trim()));
   return values.filter((value) => value !== "");
 };
 
