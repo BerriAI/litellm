@@ -107,9 +107,12 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
         return cls.gemini_3_successor_serving(model) is not None
 
     def _drops_logprobs(self, model: str, drop_params: bool, allowed_openai_params: Sequence[str]) -> bool:
-        return super()._drops_logprobs(
-            self.gemini_3_successor_serving(model) or model, drop_params, allowed_openai_params
-        )
+        successor: Final = self.gemini_3_successor_serving(model)
+        if successor is None or not drops_unsupported_params(drop_params):
+            return False
+        if {"logprobs", "top_logprobs"} & set(allowed_openai_params):
+            return False
+        return _cost_map_rows().get(f"{self._route}/{successor.split('/')[-1]}", {}).get("supports_logprobs") is False
 
     def _forwards_penalty(
         self, param: str, *, nonzero: bool, model: str, drop_params: bool, allowed_openai_params: Sequence[str]

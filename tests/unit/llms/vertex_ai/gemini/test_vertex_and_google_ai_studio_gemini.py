@@ -5409,6 +5409,26 @@ def test_drop_params_drops_logprobs_for_a_retired_ai_studio_model_only_when_its_
     assert _mapped_retired_logprobs(drop_params=False) == dict(_LOGPROBS_FIELDS)
 
 
+@pytest.mark.parametrize(
+    ("config", "route"),
+    [(VertexGeminiConfig(), "vertex_ai"), (GoogleAIStudioGeminiConfig(), "gemini")],
+    ids=["vertex", "ai-studio"],
+)
+def test_drop_params_keeps_logprobs_on_a_gemini_3_model_no_successor_serves(
+    config: VertexGeminiConfig, route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"{route}/gemini-3.9-zeta", {"supports_logprobs": False})
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"logprobs": True, "top_logprobs": 3},
+        optional_params={},
+        model="gemini-3.9-zeta",
+        drop_params=True,
+    )
+
+    assert mapped == dict(_LOGPROBS_FIELDS)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drop_params", [False, True])
 async def test_google_ai_studio_forwards_seed_to_generation_config(drop_params: bool):
