@@ -12,7 +12,7 @@ use litellm_domain::billing::{Slot, UsageOrigin};
 use litellm_domain::ids::{OrgId, RequestId};
 use litellm_ports::billing::OperationKey;
 use litellm_ports::provider::UpstreamError;
-use litellm_protocol::{chat, embeddings, rerank};
+use litellm_protocol::{chat, embeddings, ocr, rerank};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +25,7 @@ use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
     CallPipeline, CallResponse, ChatEndpoint, EmbeddingsEndpoint, Inbound, InternalCall,
-    PipelineServices, RerankEndpoint, ResponseBody,
+    OcrEndpoint, PipelineServices, RerankEndpoint, ResponseBody,
 };
 
 /// The request a subcall belongs to: whose principal it runs as, which request it is a child of,
@@ -133,6 +133,13 @@ pub struct EmbedReply {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RerankReply {
     pub ranked: Vec<(usize, f64)>,
+}
+
+/// The text of a document the OCR read, its pages joined in order, and how many pages that was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrReply {
+    pub text: String,
+    pub pages: usize,
 }
 
 /// The inbound of a call the gateway makes itself: it names no credentials and no client, and
@@ -290,6 +297,30 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         Ok(EmbedReply {
             vectors,
             tokens_in: response.usage.prompt_tokens.unwrap_or_default(),
+        })
+    }
+
+    /// The text of `request.document` read by OCR, as a child of `parent` (or as another part of
+    /// its request with [`SubCallShape::SamePart`]).
+    pub async fn ocr(
+        &self,
+        parent: &SubCallParent,
+        request: ocr::Request,
+        opts: SubCallOpts,
+    ) -> Result<OcrReply, SubCallError> {
+        let CallResponse { body, .. } = self.run::<OcrEndpoint>(parent, request, opts).await?;
+        let ResponseBody::Complete(response) = body else {
+            return Err(SubCallError::Internal("not_complete"));
+        };
+        let mut pages = response.pages;
+        pages.sort_by_key(|page| page.index);
+        Ok(OcrReply {
+            pages: pages.len(),
+            text: pages
+                .into_iter()
+                .map(|page| page.markdown)
+                .collect::<Vec<_>>()
+                .join("\n\n"),
         })
     }
 

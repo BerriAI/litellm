@@ -3000,6 +3000,10 @@ pub(crate) struct RagSection {
     pub(crate) query_context_max_bytes: usize,
     pub(crate) query_context_max_chunks: usize,
     pub(crate) query_rerank_timeout_seconds: u64,
+    pub(crate) pdf_max_pages: usize,
+    pub(crate) pdf_max_chars: usize,
+    pub(crate) pdf_timeout_seconds: u64,
+    pub(crate) ocr_timeout_seconds: u64,
 }
 
 impl Default for RagSection {
@@ -3017,6 +3021,10 @@ impl Default for RagSection {
             query_context_max_bytes: 32 * 1024,
             query_context_max_chunks: 20,
             query_rerank_timeout_seconds: 30,
+            pdf_max_pages: 5000,
+            pdf_max_chars: 50_000_000,
+            pdf_timeout_seconds: 60,
+            ocr_timeout_seconds: 300,
         }
     }
 }
@@ -3089,6 +3097,30 @@ impl RagSection {
             1,
             MAX_RAG_RERANK_TIMEOUT_SECONDS,
         )?;
+        within(
+            "rag.pdf_max_pages",
+            self.pdf_max_pages,
+            1,
+            MAX_RAG_PDF_PAGES,
+        )?;
+        within(
+            "rag.pdf_max_chars",
+            self.pdf_max_chars,
+            1,
+            MAX_RAG_PDF_CHARS,
+        )?;
+        within(
+            "rag.pdf_timeout_seconds",
+            self.pdf_timeout_seconds,
+            1,
+            MAX_RAG_RERANK_TIMEOUT_SECONDS,
+        )?;
+        within(
+            "rag.ocr_timeout_seconds",
+            self.ocr_timeout_seconds,
+            1,
+            MAX_RAG_RERANK_TIMEOUT_SECONDS,
+        )?;
         match &self.pdf_worker_path {
             Some(path) if !path.is_file() => Err(invalid(
                 "rag.pdf_worker_path",
@@ -3110,6 +3142,18 @@ impl RagSection {
         }
     }
 
+    /// The bounds of an ingest as the service checks them.
+    pub(crate) fn ingest_limits(&self) -> litellm_app::inference::rag::IngestLimits {
+        litellm_app::inference::rag::IngestLimits::new(
+            self.pdf_buffer_limit,
+            (self.pdf_max_pages, self.pdf_max_chars),
+            (
+                Duration::from_secs(self.pdf_timeout_seconds),
+                Duration::from_secs(self.ocr_timeout_seconds),
+            ),
+        )
+    }
+
     pub(crate) fn isolation(&self) -> &'static str {
         match self.pdf_worker_path {
             Some(_) => "worker_process",
@@ -3126,6 +3170,8 @@ const MAX_PDF_WORKER_MEMORY_MIB: u64 = 16 * 1024;
 const MAX_PDF_WORKER_CPU_SECONDS: u64 = 600;
 const MAX_RAG_TOP_K: u32 = 1000;
 const MAX_RAG_CHUNKS: usize = 1000;
+const MAX_RAG_PDF_PAGES: usize = 100_000;
+const MAX_RAG_PDF_CHARS: usize = 1_000_000_000;
 const MAX_RAG_CONTEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RAG_RERANK_TIMEOUT_SECONDS: u64 = 300;
 

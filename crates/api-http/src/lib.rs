@@ -30,7 +30,7 @@ pub mod oauth;
 pub mod onboarding;
 pub mod ops;
 pub mod passthrough;
-mod rag;
+pub mod rag;
 pub mod realtime;
 pub mod request_log_mw;
 pub mod resources;
