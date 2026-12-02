@@ -10080,7 +10080,6 @@
         "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06
     },
     "azure/gpt-6.1-terra": {
-        "successor_model": "azure/gpt-5.6-terra",
         "deprecation_date": "2027-10-26",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
         "cache_creation_input_token_cost": 1.25e-06,
