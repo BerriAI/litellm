@@ -8,7 +8,6 @@ use super::{Home, run_cli, stderr, stdout};
 use crate::client::fixture::{Reply, Script};
 
 const KEY: &str = "sk-integration-key-999";
-const API_KEY: &[(&str, &str)] = &[("LITELLM_API_KEY", "admin-key")];
 
 /// A real executable that prints what it was started with, standing in for the agent binary.
 fn fake_agent(home: &Home, name: &str, exit_code: i32) -> String {
@@ -77,7 +76,6 @@ async fn reuses_the_integration_key_instead_of_creating_a_new_one_each_run() {
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(body["name"].as_str().unwrap().starts_with("integration:claude:"));
     assert_eq!(body["scopes"], serde_json::json!(["inference"]));
-    let _ = API_KEY;
 }
 
 #[tokio::test]
