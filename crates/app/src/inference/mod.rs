@@ -30,6 +30,7 @@ pub mod moderations;
 pub mod ocr;
 mod pipeline;
 pub mod prompt;
+mod prompt_cache;
 pub mod rag;
 pub mod rerank;
 mod responses;
@@ -106,6 +107,7 @@ pub use moderations::ModerationsEndpoint;
 pub use ocr::{OcrDocuments, OcrEndpoint};
 pub use pipeline::{CallPipeline, InternalCall};
 pub use prompt::{ExpandedPrompt, NoPrompts, PromptExpander};
+pub use prompt_cache::PromptCacheObservations;
 pub use rerank::RerankEndpoint;
 pub use responses::{
     ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,
@@ -231,6 +233,12 @@ pub trait CallEndpoint: Send + Sync + 'static {
         _dialect: BreakpointDialect,
     ) -> Result<usize, AppError> {
         Ok(0)
+    }
+
+    /// The request as the upstream receives it, as JSON, for an endpoint whose upstream keeps a
+    /// prompt cache whose use is observed (§8.23); `None` for every other endpoint.
+    fn prompt_cache_body(_req: &Self::Req) -> Option<serde_json::Value> {
+        None
     }
 
     /// The upper bound of one call to `row` for an endpoint whose bound is not an adapter's: the

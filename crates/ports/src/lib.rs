@@ -51,6 +51,7 @@ pub mod passthrough;
 pub mod platform;
 pub mod plugin;
 pub mod pricing_admin;
+pub mod prompt_cache;
 pub mod priority_queue;
 pub mod provider;
 pub mod provider_connections;
