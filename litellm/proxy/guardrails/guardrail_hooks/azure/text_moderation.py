@@ -273,7 +273,7 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
 
     async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> str | None:
         try:
-            if response:
+            if response.strip():
                 await self.async_make_request(
                     text=response,
                 )

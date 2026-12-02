@@ -397,7 +397,7 @@ async def test_azure_text_moderation_guardrail_post_call_checks_all_choices():
         ]
 
 
-async def _stream_chunk_through_proxy_hooks(severity: int) -> tuple[object, Mock]:
+async def _stream_chunk_through_proxy_hooks(severity: int, content: str = "One, two,") -> tuple[object, Mock]:
     guardrail: Final = AzureContentSafetyTextModerationGuardrail(
         guardrail_name="azure_text_moderation",
         api_key="azure_text_moderation_api_key",
@@ -408,7 +408,7 @@ async def _stream_chunk_through_proxy_hooks(severity: int) -> tuple[object, Mock
     chunk: Final = ModelResponseStream(
         id="chatcmpl-stream",
         model="claude-haiku-5-5",
-        choices=[StreamingChoices(index=0, delta=Delta(content="One, two,", role="assistant"))],
+        choices=[StreamingChoices(index=0, delta=Delta(content=content, role="assistant"))],
     )
     with (
         patch("litellm.callbacks", [guardrail]),
@@ -431,6 +431,15 @@ async def test_streamed_chat_chunks_stay_json_after_passing_text_moderation() ->
     parsed: Final = ModelResponseStream.model_validate_json(wire)
     assert parsed.object == "chat.completion.chunk"
     assert parsed.choices[0].delta.content == "One, two,"
+
+
+@pytest.mark.asyncio
+async def test_whitespace_only_streamed_chunk_stays_json_without_calling_azure() -> None:
+    sent, mock_post = await _stream_chunk_through_proxy_hooks(severity=0, content=" \n")
+
+    mock_post.assert_not_called()
+    wire: Final = sent.model_dump_json() if isinstance(sent, BaseModel) else str(sent)
+    assert ModelResponseStream.model_validate_json(wire).choices[0].delta.content == " \n"
 
 
 @pytest.mark.asyncio
