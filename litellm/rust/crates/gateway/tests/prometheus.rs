@@ -861,12 +861,10 @@ async fn a_served_call_is_counted_by_its_stream_when_the_config_asks_for_the_lab
 
 #[rstest]
 #[case::off("false")]
-#[case::on_as_text("\"true\"")]
-#[case::on_as_a_number("1")]
+#[case::off_as_text("\"false\"")]
+#[case::a_word_that_is_no_flag("maybe")]
 #[tokio::test]
-async fn a_served_call_is_not_counted_by_its_stream_unless_the_label_is_exactly_true(
-    #[case] emit: &str,
-) {
+async fn a_served_call_is_not_counted_by_its_stream_when_the_label_is_off(#[case] emit: &str) {
     let upstream = answering_streams().await;
     let app = app(&stream_labelled(&upstream, emit)).await;
 
@@ -911,4 +909,30 @@ async fn a_refused_call_is_counted_by_the_stream_it_sent_when_the_config_asks_fo
     assert!(total[0].contains(expected), "{expected} in {text}");
     let failed = samples(&text, "litellm_proxy_failed_requests_metric_total");
     assert!(!failed[0].contains("stream="), "{text}");
+}
+
+#[rstest]
+#[case::streamed(Some(true), "stream=\"True\"")]
+#[case::sent_false(Some(false), "stream=\"False\"")]
+#[case::not_sent(None, "stream=\"None\"")]
+#[tokio::test]
+async fn a_call_its_provider_fails_is_counted_by_the_stream_it_sent_when_the_config_asks_for_the_label(
+    #[case] stream: Option<bool>,
+    #[case] expected: &str,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "type": "error", "error": {"type": "api_error", "message": "down"}
+        })))
+        .mount(&upstream)
+        .await;
+    let app = app(&stream_labelled(&upstream, "true")).await;
+
+    assert_eq!(answered(&app, sent("claude", stream)).await, 500);
+    let text = once_logged(&app, "litellm_proxy_total_requests_metric_total").await;
+
+    let total = samples(&text, "litellm_proxy_total_requests_metric_total");
+    assert_eq!(total.len(), 1, "{text}");
+    assert!(total[0].contains(expected), "{expected} in {text}");
 }

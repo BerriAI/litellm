@@ -18,7 +18,7 @@
 //! that asks for OpenMetrics still reads it.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -46,7 +46,7 @@ use litellm_callbacks_prometheus::{
     ops::{self, DeploymentFailure, DeploymentState, OpFacts, ProxyFailure},
     store::OVERFLOW_LABEL_VALUE,
 };
-use litellm_config::{Config, Environment, LitellmRole};
+use litellm_config::{Config, Environment, IsTrueFlag, LitellmRole};
 use litellm_env::Lookup;
 use litellm_gateway_auth::Auth;
 use litellm_gateway_auth_core::{Allowlists, Model};
@@ -120,19 +120,23 @@ impl Metrics {
             .prometheus_multiproc_dir
             .as_ref()
             .map(|directory| Files::new(directory, std::process::id()));
+        let emit_stream_label = settings(config).emit_stream_label;
         let store = default_store(
             SeriesLimits::default(),
             Box::new(SystemClock::default()),
             files,
-            settings(config).emit_stream_label,
+            emit_stream_label,
         )?;
         Ok(Arc::new(Self::over(
             store,
             exposition::is_created_written(environment.get(DISABLE_CREATED).as_deref()),
+            emit_stream_label,
         )))
     }
 
-    fn over(store: Store, is_created_written: bool) -> Self {
+    /// With `emit_stream_label` the logger also reads the body at the pre-call hook, for the
+    /// `stream` it sent, which only the body tells apart from a `stream` left out.
+    fn over(store: Store, is_created_written: bool, emit_stream_label: bool) -> Self {
         let reads: Vec<Field> = READS
             .into_iter()
             .chain([Field::StandardLoggingPayload])
@@ -157,8 +161,14 @@ impl Metrics {
                         ]),
                         ..Subscription::on(Hook::PostCallFailure)
                     },
-                ],
-                has_request_state: false,
+                ]
+                .into_iter()
+                .chain(emit_stream_label.then(|| Subscription {
+                    reads: FieldSet::of(&[Field::RequestBody]),
+                    ..Subscription::on(Hook::PreCall)
+                }))
+                .collect(),
+                has_request_state: emit_stream_label,
             },
             is_created_written,
         }
@@ -317,8 +327,14 @@ impl Metrics {
     /// failed and as a request, labelled with the status it was answered with and the client's
     /// address and user agent the proxy stamped on the request's metadata. With
     /// `prometheus_emit_stream_label` on it is also labelled with the `stream` the request sent,
-    /// which the payload's `model_parameters` keep.
-    fn post_call_failure(&self, input: &HookInput, configured: &Configured) -> HookOutput {
+    /// as `str(request_data.get("stream"))` reads it: what the pre-call hook saw in the body, or
+    /// for a call refused before that hook, what the payload's `model_parameters` keep of it.
+    fn post_call_failure(
+        &self,
+        input: &HookInput,
+        configured: &Configured,
+        sent: Option<&SentStream>,
+    ) -> HookOutput {
         let Some(payload) = input.fields.raw(Field::StandardLoggingPayload)? else {
             return Ok(None);
         };
@@ -365,7 +381,10 @@ impl Metrics {
             "model_id": payload["model_id"],
             "api_provider": payload["custom_llm_provider"],
             "stream": match configured.settings.emit_stream_label {
-                true => Value::from(loaded_str(&payload["model_parameters"]["stream"])),
+                true => Value::from(
+                    sent.and_then(|sent| sent.0.get().cloned())
+                        .unwrap_or_else(|| loaded_str(&payload["model_parameters"]["stream"])),
+                ),
                 false => Value::Null,
             },
         });
@@ -499,17 +518,21 @@ fn now() -> Moment {
     }
 }
 
-/// The logger's settings `config` sets: `prometheus_emit_stream_label`, on only when it is exactly
-/// `true`, as `get_labels` reads it.
+/// The logger's settings `config` sets: `prometheus_emit_stream_label`, which `admit` refuses where
+/// it reads on here and off in the proxy.
 fn settings(config: &Config) -> Settings {
     Settings {
-        emit_stream_label: matches!(
-            config.litellm_settings.prometheus_emit_stream_label,
-            Some(litellm_config::Value::Bool(true))
-        ),
+        emit_stream_label: config
+            .litellm_settings
+            .prometheus_emit_stream_label
+            .is_some_and(IsTrueFlag::is_on),
         ..Settings::default()
     }
 }
+
+/// The `stream` one request's body sent, as `str()` writes it, once its pre-call hook ran.
+#[derive(Default)]
+struct SentStream(OnceLock<String>);
 
 /// What one config decides of how the logger labels a call: its settings, and whether its router
 /// recognizes a model the client named, which is then labelled with its own name.
@@ -525,25 +548,45 @@ struct Recording {
 }
 
 impl Callback for Recording {
-    type State = ();
+    type State = SentStream;
 
     fn manifest(&self) -> &Manifest {
         &self.metrics.manifest
     }
 
+    fn request_state(&self) -> Option<SentStream> {
+        self.configured
+            .settings
+            .emit_stream_label
+            .then(SentStream::default)
+    }
+
     fn handle<'a>(
         &'a self,
         input: &'a HookInput,
-        _state: Option<&'a Self::State>,
+        state: Option<&'a SentStream>,
     ) -> BoxFuture<'a, HookOutput> {
         Box::pin(async move {
             match input.hook {
+                Hook::PreCall => pre_call(input, state),
                 Hook::AttemptEnded => self.metrics.attempt_ended(input, &self.configured),
-                Hook::PostCallFailure => self.metrics.post_call_failure(input, &self.configured),
+                Hook::PostCallFailure => {
+                    self.metrics
+                        .post_call_failure(input, &self.configured, state)
+                }
                 _ => Ok(None),
             }
         })
     }
+}
+
+/// Keeps the `stream` the body sends for the proxy failure hook.
+fn pre_call(input: &HookInput, sent: Option<&SentStream>) -> HookOutput {
+    let (Some(sent), Some(body)) = (sent, input.fields.raw(Field::RequestBody)?) else {
+        return Ok(None);
+    };
+    let _ = sent.0.set(loaded_str(&body["stream"]));
+    Ok(None)
 }
 
 /// `/metrics` as the proxy mounts it, behind `PrometheusAuthMiddleware`, which authenticates every
@@ -676,7 +719,7 @@ mod tests {
             emit_stream_label,
         )
         .unwrap_or_else(|error| panic!("{error}"));
-        Metrics::over(store, false)
+        Metrics::over(store, false, emit_stream_label)
     }
 
     /// The payload document of a call the master key made, as the gateway builds it.
@@ -944,7 +987,7 @@ mod tests {
             fields,
             call: Some(CallFacts::default()),
         };
-        let ran = metrics.post_call_failure(&input, &every_model());
+        let ran = metrics.post_call_failure(&input, &every_model(), None);
         assert!(matches!(ran, Ok(None)), "{ran:?}");
         let text = metrics.scrape(Vec::new());
         let failed = sample(&text, "litellm_proxy_failed_requests_metric_total");
