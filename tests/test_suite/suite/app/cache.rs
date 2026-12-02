@@ -205,6 +205,7 @@ fn set_cache(world: &mut World, group: ModelGroupId, enabled: bool) {
     row.settings.as_mut().unwrap().cache = CachePolicy {
         enabled,
         ttl_s: NonZeroU32::new(600).unwrap(),
+        semantic: None,
     };
 }
 
@@ -318,6 +319,8 @@ fn miss(decision: &CacheDecision) -> Option<MissReason> {
         CacheDecision::Hit { .. } => None,
     }
 }
+
+mod semantic;
 
 #[test]
 fn key_ignores_stream_options_and_litellm() {

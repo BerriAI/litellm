@@ -5,6 +5,7 @@
 
 pub mod key;
 pub mod retention;
+pub mod semantic;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -295,38 +296,7 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         req: &CacheRequest<'_>,
         entry: CachedResponse,
     ) -> CacheDecision {
-        let origin = &entry.provenance;
-        let complete = origin.requested_group == req.group
-            && origin.authorized_groups.contains(&origin.requested_group)
-            && origin.authorized_groups.contains(&origin.served_group);
-        if !complete {
-            return CacheDecision::Miss(MissReason::NoProvenance);
-        }
-        let pins = OriginPins {
-            deployment: req.controls.deployment_id,
-            region: req.controls.region.as_deref(),
-            tags: &req.controls.tags,
-        };
-        let provider = origin_provider(
-            &self.snapshot.load(),
-            p,
-            &Origin {
-                groups: &origin.authorized_groups,
-                served: origin.served_group,
-                deployment: origin.deployment,
-            },
-            &pins,
-        );
-        let Some(provider) = provider else {
-            tracing::info!(team = %p.team, group = %req.group, served = %origin.served_group, "cache entry is not authorized for the caller");
-            return CacheDecision::Miss(MissReason::Unauthorized);
-        };
-        CacheDecision::Hit {
-            served_group: origin.served_group,
-            deployment: origin.deployment,
-            provider,
-            entry: Box::new(entry),
-        }
+        authorize_entry(&self.snapshot.load(), p, req, entry)
     }
 
     fn older_than(&self, stored: &CacheEntry, max_age: Option<NonZeroU32>) -> bool {
@@ -377,18 +347,15 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         if req.bypass.any() || controls.no_store || !response.complete {
             return;
         }
-        let Some(group_ttl) = group_cache_ttl(&self.snapshot.load(), p, req.group) else {
-            return;
-        };
-        let requested = controls.ttl.map_or(group_ttl, |ttl| ttl.min(group_ttl));
-        let limits = match self.retention.limits(p.org, p.team).await {
-            Ok(limits) => limits,
-            Err(error) => {
-                tracing::warn!(team = %p.team, %error, "retention limits unavailable, cache entry not written");
-                return;
-            }
-        };
-        let Some(ttl_s) = retained_ttl(requested, &limits) else {
+        let Some(ttl_s) = entry_ttl(
+            &self.snapshot.load(),
+            &*self.retention,
+            p,
+            req.group,
+            controls,
+        )
+        .await
+        else {
             return;
         };
         let payload = match serde_json::to_vec(response) {
@@ -432,4 +399,70 @@ fn store_miss(error: &CacheError) -> MissReason {
         CacheError::Corrupt => MissReason::Corrupt,
         CacheError::Unavailable | CacheError::Backend(_) => MissReason::StoreUnavailable,
     }
+}
+
+/// Whether `p` may be served `entry` for `req` under `snapshot`: the entry names the requested
+/// group and a complete authorized path, and every group on it and its deployment are still
+/// authorized for `p` and satisfy the request's pins. Anything else is a miss that returns no
+/// content. Shared by the exact and the semantic layer, so both apply one rule (§8.5).
+pub(crate) fn authorize_entry(
+    snapshot: &crate::config::Snapshot,
+    p: &Principal,
+    req: &CacheRequest<'_>,
+    entry: CachedResponse,
+) -> CacheDecision {
+    let origin = &entry.provenance;
+    let complete = origin.requested_group == req.group
+        && origin.authorized_groups.contains(&origin.requested_group)
+        && origin.authorized_groups.contains(&origin.served_group);
+    if !complete {
+        return CacheDecision::Miss(MissReason::NoProvenance);
+    }
+    let pins = OriginPins {
+        deployment: req.controls.deployment_id,
+        region: req.controls.region.as_deref(),
+        tags: &req.controls.tags,
+    };
+    let provider = origin_provider(
+        snapshot,
+        p,
+        &Origin {
+            groups: &origin.authorized_groups,
+            served: origin.served_group,
+            deployment: origin.deployment,
+        },
+        &pins,
+    );
+    let Some(provider) = provider else {
+        tracing::info!(team = %p.team, group = %req.group, served = %origin.served_group, "cache entry is not authorized for the caller");
+        return CacheDecision::Miss(MissReason::Unauthorized);
+    };
+    CacheDecision::Hit {
+        served_group: origin.served_group,
+        deployment: origin.deployment,
+        provider,
+        entry: Box::new(entry),
+    }
+}
+
+/// The lifetime of an entry written for `p` in `group`: the request's TTL capped by the group's,
+/// then the shortest of that and the retention limits (§8.5). `None` means nothing is written:
+/// the group does not cache, a retention is zero, or the limits cannot be read.
+pub(crate) async fn entry_ttl(
+    snapshot: &crate::config::Snapshot,
+    retention: &dyn RetentionSource,
+    p: &Principal,
+    group: ModelGroupId,
+    controls: &CacheControls,
+) -> Option<NonZeroU32> {
+    let group_ttl = group_cache_ttl(snapshot, p, group)?;
+    let requested = controls.ttl.map_or(group_ttl, |ttl| ttl.min(group_ttl));
+    let limits = match retention.limits(p.org, p.team).await {
+        Ok(limits) => limits,
+        Err(error) => {
+            tracing::warn!(team = %p.team, %error, "retention limits unavailable, cache entry not written");
+            return None;
+        }
+    };
+    retained_ttl(requested, &limits)
 }

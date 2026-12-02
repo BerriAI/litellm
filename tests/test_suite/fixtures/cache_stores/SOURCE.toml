@@ -1,0 +1,23 @@
+# Provenance of the wire shapes the cache store fakes implement (src/fake_s3.rs, fake_gcs.rs,
+# fake_azure_blob.rs, fake_qdrant.rs). The fakes check this repository's request construction,
+# signing and error classification only; they do not simulate vendor behavior.
+
+[[source]]
+name = "s3"
+what = "PutObject, GetObject, DeleteObject on a path-style URL, user metadata as x-amz-meta-* headers, SigV4 Authorization"
+reference = "https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html"
+
+[[source]]
+name = "gcs"
+what = "XML API object PUT, GET, DELETE on <endpoint>/<bucket>/<object>, custom metadata as x-goog-meta-* headers, OAuth bearer token"
+reference = "https://cloud.google.com/storage/docs/xml-api/reference-headers"
+
+[[source]]
+name = "azure_blob"
+what = "Put Blob (x-ms-blob-type: BlockBlob), Get Blob, Delete Blob, metadata as x-ms-meta-* headers, x-ms-version, OAuth bearer token"
+reference = "https://learn.microsoft.com/rest/api/storageservices/blob-service-rest-api"
+
+[[source]]
+name = "qdrant"
+what = "Collections create and get, payload index, points upsert, points search with filter and score_threshold, points delete by filter (match, range, has_id)"
+reference = "https://api.qdrant.tech/api-reference"
