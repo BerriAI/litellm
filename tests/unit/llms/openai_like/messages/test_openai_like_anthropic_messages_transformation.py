@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 from litellm.llms.anthropic.common_utils import AnthropicError

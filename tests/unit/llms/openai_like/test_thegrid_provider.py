@@ -191,6 +191,7 @@ def test_thegrid_responses_are_billed_at_their_catalog_row_not_their_reported_us
         response: Final = litellm.responses(model=_MODEL, input="ping", api_key="grid-test-key")
 
     assert response._hidden_params["response_cost"] == pytest.approx(_catalog_price(_MODEL, 13, 5))
+    assert response.usage.cost is None
 
 
 def _stream_chunk(model_id: str, content: str, finish_reason: str | None = None) -> ModelResponseStream:
