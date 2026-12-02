@@ -1564,3 +1564,52 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
         "an org admin reads its organization's tools"
     );
 }
+
+#[tokio::test]
+async fn leaky_keys_are_weighted_by_the_sample_weight_like_prompt_caching() {
+    let rig = AdminRig::new("rl_http_leaky_weight").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let (sampled_leaker, reader) = (Ulid::new(), Ulid::new());
+    for (key, weight, usage) in [
+        // A sampled success stands for four requests: 4 x 10 written, 4 requests, no read.
+        (sampled_leaker, 4, json!({"cache_write_5m": 10})),
+        (sampled_leaker, 1, json!({"cache_write_1h": 5})),
+        // A sampled row that read the cache clears the key whatever its weight.
+        (reader, 1, json!({"cache_write_5m": 10})),
+        (reader, 8, json!({"cache_read": 1})),
+    ] {
+        sqlx::query!(
+            r#"INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, org_id, team_id, key_id,
+                                         usage_summary, sample_weight)
+               VALUES ($1, now(), 'inference', 'chat', 'success', $2, $3, $4, $5, $6)"#,
+            format!("req_{}", Ulid::new()),
+            to_uuid(base.org.ulid()),
+            to_uuid(base.team.ulid()),
+            to_uuid(key),
+            usage,
+            weight
+        )
+        .execute(&base.pool)
+        .await
+        .unwrap();
+    }
+    let admin = rig.admin_browser().await;
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
+    let report = body_json(
+        admin
+            .get(&format!(
+                "/admin/v1/analytics/prompt-caching/leaky-keys?from={today}&to={today}"
+            ))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    let keys = report["items"].as_array().unwrap();
+    assert_eq!(keys.len(), 1, "{report}");
+    assert_eq!(keys[0]["key_id"], sampled_leaker.to_string());
+    assert_eq!(keys[0]["cache_write_tokens"], 45, "4 x 10 + 1 x 5");
+    assert_eq!(keys[0]["requests"], 5, "the weights, not the row count");
+}

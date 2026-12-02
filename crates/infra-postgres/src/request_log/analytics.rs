@@ -507,21 +507,21 @@ impl AnalyticsQuery for PgAnalytics {
         };
         let mut tx = self.begin().await?;
         let rows = sqlx::query!(
-            r#"SELECT key_id AS "key_id!", count(*)::bigint AS "requests!",
-                      sum(COALESCE((usage_summary->>'cache_write_5m')::bigint, 0)
+            r#"SELECT key_id AS "key_id!", sum(sample_weight)::bigint AS "requests!",
+                      sum(sample_weight * (COALESCE((usage_summary->>'cache_write_5m')::bigint, 0)
                           + COALESCE((usage_summary->>'cache_write_1h')::bigint, 0)
-                          + COALESCE((usage_summary->>'cache_write_12h')::bigint, 0))::bigint AS "writes!"
+                          + COALESCE((usage_summary->>'cache_write_12h')::bigint, 0)))::bigint AS "writes!"
                  FROM request_logs
                 WHERE started_at >= ($1::text || ' 00:00:00+00')::timestamptz
                   AND started_at < ($2::text || ' 00:00:00+00')::timestamptz
-                  AND key_id IS NOT NULL AND usage_summary IS NOT NULL
+                  AND key_id IS NOT NULL AND usage_summary IS NOT NULL AND sample_weight > 0
                   AND ($3 OR org_id = ANY($4) OR team_id = ANY($5) OR project_id = ANY($6)
                        OR (user_id = $7 AND team_id = ANY($8)))
                 GROUP BY key_id
-               HAVING sum(COALESCE((usage_summary->>'cache_write_5m')::bigint, 0)
+               HAVING sum(sample_weight * (COALESCE((usage_summary->>'cache_write_5m')::bigint, 0)
                           + COALESCE((usage_summary->>'cache_write_1h')::bigint, 0)
-                          + COALESCE((usage_summary->>'cache_write_12h')::bigint, 0)) > 0
-                  AND sum(COALESCE((usage_summary->>'cache_read')::bigint, 0)) = 0
+                          + COALESCE((usage_summary->>'cache_write_12h')::bigint, 0))) > 0
+                  AND sum(sample_weight * COALESCE((usage_summary->>'cache_read')::bigint, 0)) = 0
                 ORDER BY 3 DESC, 1 LIMIT 200"#,
             day(w.from),
             day(w.to),
