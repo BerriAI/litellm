@@ -11,7 +11,6 @@ from itertools import chain
 from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.served_output_texts import keeps_original_output
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
@@ -233,12 +232,10 @@ class OpenAITextCompletionHandler(BaseTranslation):
         if not deliver_ended_stream_rewrites:
             return responses_so_far
         rewrites: Final = tuple(
-            (before, after) for before, after in zip(pre_guardrail_texts, _choice_texts(assembled)) if after != before
+            after for before, after in zip(pre_guardrail_texts, _choice_texts(assembled)) if after != before
         )
-        for (_, original), (choice_index, text) in rewrites:
-            self._write_choice_text(
-                chunks, choice_index, text, hides_original=not keeps_original_output(original, text)
-            )
+        for choice_index, text in rewrites:
+            self._write_choice_text(chunks, choice_index, text)
         return responses_so_far
 
     def get_streaming_scan_key(self, responses_so_far: Sequence[object]) -> StreamingScanKey | None:
@@ -343,18 +340,13 @@ class OpenAITextCompletionHandler(BaseTranslation):
         )
 
     @staticmethod
-    def _write_choice_text(
-        responses_so_far: Sequence[TextCompletionResponse], choice_index: int, text: str, hides_original: bool
-    ) -> None:
+    def _write_choice_text(responses_so_far: Sequence[TextCompletionResponse], choice_index: int, text: str) -> None:
         streamed_choices: Final = chain.from_iterable(item.choices for item in responses_so_far)
         head, *tail = (choice for choice in streamed_choices if _choice_index(choice) == choice_index)
         head.text = text
         for choice in tail:
             if isinstance(stream_item_field(choice, "text"), str):
                 choice.text = ""
-        if hides_original:
-            for choice in (head, *tail):
-                choice.logprobs = None
 
 
 def _blocked_stream_usage(original_response: object) -> Usage | None:

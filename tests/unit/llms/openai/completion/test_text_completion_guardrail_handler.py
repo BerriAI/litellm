@@ -3,8 +3,7 @@ Unit tests for OpenAI Text Completion Guardrail Translation Handler
 """
 
 import json
-from itertools import chain
-from typing import Final, List, Literal, Optional, Tuple
+from typing import List, Literal, Optional, Tuple
 from unittest.mock import MagicMock
 
 import pytest
@@ -21,14 +20,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
-from litellm.types.utils import (
-    CallTypes,
-    GenericGuardrailAPIInputs,
-    Logprobs,
-    TextChoices,
-    TextCompletionResponse,
-    Usage,
-)
+from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, TextChoices, TextCompletionResponse, Usage
 
 
 class MockGuardrail(CustomGuardrail):
@@ -568,64 +560,3 @@ class TestStreamingOutputProcessing:
         frames = [json.loads(item.decode().removeprefix("data: ")) for item in delivered if isinstance(item, bytes)]
         assert frames[-1]["choices"][0]["finish_reason"] == "content_filter"
         assert [frame for frame in frames if "usage" in frame] == []
-
-
-class _DisclaimerAppendingGuardrail(CustomGuardrail):
-    async def apply_guardrail(
-        self,
-        inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
-        input_type: Literal["request", "response"],
-        logging_obj: Optional[LiteLLMLoggingObj] = None,
-    ) -> GenericGuardrailAPIInputs:
-        return {**inputs, "texts": [f"{text} [checked]" for text in inputs.get("texts", [])]}
-
-
-def _logprob_chunk(index: int, text: str, finish_reason: str | None = None) -> TextCompletionResponse:
-    chunk: Final = _text_chunk(index, text, finish_reason)
-    chunk.choices[0].logprobs = Logprobs(text_offset=[0], token_logprobs=[-0.1], tokens=[text], top_logprobs=[None])
-    return chunk
-
-
-def _logprob_tokens(chunks: list[TextCompletionResponse], index: int) -> str:
-    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
-    logprobs: Final = tuple(
-        choice.logprobs for choice in choices if choice.index == index and choice.logprobs is not None
-    )
-    return "".join(chain.from_iterable(entries.tokens or () for entries in logprobs))
-
-
-class TestStreamedLogprobsAfterRewrite:
-    @pytest.mark.asyncio
-    async def test_a_masked_choice_loses_its_logprobs_while_an_untouched_choice_keeps_them(self):
-        chunks: Final = [
-            _logprob_chunk(0, "A pers"),
-            _logprob_chunk(1, "kiwi "),
-            _logprob_chunk(0, "immon tart", "stop"),
-            _logprob_chunk(1, "pie", "stop"),
-        ]
-
-        await OpenAITextCompletionHandler().process_output_streaming_response(
-            responses_so_far=chunks,
-            guardrail_to_apply=_RecordingKeywordFilter(),
-            request_data={},
-            deliver_ended_stream_rewrites=True,
-        )
-
-        assert [text for _, text, _ in _delivered(chunks)] == ["A [KEYWORD_REDACTED] tart", "kiwi ", "", "pie"]
-        assert "persimmon" not in _logprob_tokens(chunks, 0)
-        assert _logprob_tokens(chunks, 1) == "kiwi pie"
-
-    @pytest.mark.asyncio
-    async def test_appended_text_keeps_the_logprobs_of_the_original_answer(self):
-        chunks: Final = [_logprob_chunk(0, "Hello "), _logprob_chunk(0, "there", "stop")]
-
-        await OpenAITextCompletionHandler().process_output_streaming_response(
-            responses_so_far=chunks,
-            guardrail_to_apply=_DisclaimerAppendingGuardrail(guardrail_name="disclaimer"),
-            request_data={},
-            deliver_ended_stream_rewrites=True,
-        )
-
-        assert [text for _, text, _ in _delivered(chunks)] == ["Hello there [checked]", ""]
-        assert _logprob_tokens(chunks, 0) == "Hello there"
