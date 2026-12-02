@@ -3,25 +3,17 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, TypeAdapter
 
-from litellm.proxy.control_plane.auth.jwt import master_key_principal
 from litellm.proxy.control_plane.common.fanout import Failure, parse_reply
 from litellm.proxy.control_plane.dataplanes.client import (
-    CallResult,
     DataplaneClient,
     DataplaneReply,
-    DataplaneUnreachable,
 )
-from litellm.proxy.control_plane.dataplanes.credentials import Caller
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
+from litellm.proxy.control_plane.fleet.access import SERVICE_CALLER, regional_failure
 from litellm.proxy.control_plane.store.fleet_models import ModelTarget
 from litellm.types.proxy.control_plane.fleet_models import FleetModelConfig, ModelComparison
 
-_SERVICE: Final = Caller(master_key_principal(), "")
 _COMPARISON: Final = TypeAdapter(ModelComparison)
-
-
-class ModelUnreachable(Failure):
-    pass
 
 
 class _Info(BaseModel, frozen=True):
@@ -40,18 +32,10 @@ class _Page(BaseModel, frozen=True):
 _PAGE: Final = TypeAdapter(_Page)
 
 
-def _failure(result: CallResult) -> Failure:
-    if isinstance(result, DataplaneUnreachable):
-        return ModelUnreachable("Dataplane could not be reached.")
-    if isinstance(result, DataplaneReply):
-        return Failure(f"Dataplane returned HTTP {result.status}.")
-    return Failure("Dataplane credential or response was unavailable.")
-
-
 async def lookup_model(client: DataplaneClient, dataplane: Dataplane, name: str) -> ModelTarget | Failure:
-    result: Final = await client.get(dataplane, "/model/info", _SERVICE)
+    result: Final = await client.get(dataplane, "/model/info", SERVICE_CALLER)
     if not isinstance(result, DataplaneReply) or not 200 <= result.status < 300:
-        return _failure(result)
+        return regional_failure(result)
     page: Final = parse_reply(result, _PAGE)
     if isinstance(page, Failure):
         return page
@@ -73,11 +57,11 @@ async def compare(
     result: Final = await client.post(
         dataplane,
         f"/model/{quote(model_id, safe='')}/fleet/compare",
-        _SERVICE,
+        SERVICE_CALLER,
         {"desired": desired.model_dump(mode="json", exclude_unset=True) if desired is not None else None},
     )
     if not isinstance(result, DataplaneReply) or not 200 <= result.status < 300:
-        return _failure(result)
+        return regional_failure(result)
     return parse_reply(result, _COMPARISON)
 
 
@@ -95,20 +79,22 @@ async def apply_model(
         created: Final = await client.post(
             dataplane,
             "/model/new",
-            _SERVICE,
+            SERVICE_CALLER,
             {
                 "model_name": desired.model_name,
                 "litellm_params": {key: value for key, value in params.items() if value is not None},
                 "model_info": {"id": target.model_id},
             },
         )
-        return None if isinstance(created, DataplaneReply) and 200 <= created.status < 300 else _failure(created)
+        return (
+            None if isinstance(created, DataplaneReply) and 200 <= created.status < 300 else regional_failure(created)
+        )
     changes: Final = {key: params[key] for key in actual.differing_params if key in params}
     updated: Final = await client.request(
         "PATCH",
         dataplane,
         f"/model/{quote(target.model_id, safe='')}/update",
-        _SERVICE,
+        SERVICE_CALLER,
         json={
             **({"model_name": desired.model_name} if actual.name_differs else {}),
             **(
@@ -119,4 +105,4 @@ async def apply_model(
             "litellm_params_to_remove": tuple(key for key, value in changes.items() if value is None),
         },
     )
-    return None if isinstance(updated, DataplaneReply) and 200 <= updated.status < 300 else _failure(updated)
+    return None if isinstance(updated, DataplaneReply) and 200 <= updated.status < 300 else regional_failure(updated)
