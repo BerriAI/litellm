@@ -10,7 +10,7 @@ use litellm_framer::sse;
 use litellm_host::call::CallOutput;
 use litellm_host_http::Sse;
 use litellm_inference_messages::{
-    MessagesBody, MessagesCall, MessagesRoute, MessagesSettings, MessagesShaping, VertexShaping,
+    MessagesBody, MessagesCall, MessagesCallConfig, MessagesRoute, MessagesSettings, VertexShaping,
     messages_body, route::Messages,
 };
 use litellm_llms::anthropic::model_capabilities::messages_route_capabilities;
@@ -182,12 +182,12 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
     async fn run(&self, attempt: &Attempt) -> Result<Self::Output, Error> {
         let deployment = &attempt.deployment;
         let cost_map = self.gateway.cost_map();
-        let mut shaping = shaping(
+        let mut call_config = call_config(
             deployment,
             cost_map.catalog(),
             &self.gateway.messages_settings,
         );
-        shaping.settings.pricing = pricing::priced_as(
+        call_config.settings.pricing = pricing::priced_as(
             deployment,
             cost_map.catalog(),
             self.gateway.secrets.as_ref(),
@@ -198,11 +198,11 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
                 deployment,
                 attempt.timeout,
                 <Self as Endpoint>::is_streaming(&self.body),
-                shaping.settings.request_timeout(),
+                call_config.settings.request_timeout(),
             ),
             ..project(
                 deployment,
-                shaping,
+                call_config,
                 routing::attempt_body(&self.body, attempt),
                 self.headers,
                 self.gateway.max_base64_length_for_logging,
@@ -257,15 +257,15 @@ fn is_set(flag: Option<&Spelled<bool>>) -> bool {
 /// `drop_params` and `additional_drop_params`, the capabilities `catalog` and its `model_info`
 /// declare, and for Claude on Vertex AI the model's `supported_regions`, which route the call as
 /// they route it in Python.
-fn shaping(
+fn call_config(
     deployment: &Deployment,
     catalog: &Catalog,
     configured: &MessagesSettings,
-) -> MessagesShaping {
+) -> MessagesCallConfig {
     let params = &deployment.params;
     let drop_params = configured.global_drop_params || is_set(params.drop_params.as_ref());
     let base_model = params.extra.get("base_model").and_then(Value::as_str);
-    MessagesShaping {
+    MessagesCallConfig {
         settings: MessagesSettings {
             drop_params,
             drops_unsupported_params: drop_params,
@@ -301,13 +301,15 @@ fn shaping(
 
 fn project(
     deployment: &Deployment,
-    deployment_shaping: MessagesShaping,
+    deployment_call_config: MessagesCallConfig,
     body: Map<String, Value>,
     headers: &HeaderMap,
     max_base64_length: usize,
 ) -> Result<MessagesCall, Error> {
-    let shaping =
-        with_header_stream_cost(with_request_settings(deployment_shaping, &body), headers);
+    let call_config = with_header_stream_cost(
+        with_request_settings(deployment_call_config, &body),
+        headers,
+    );
     let tools = merged_tools(deployment, body.get(TOOLS)).map(|tools| (TOOLS.to_owned(), tools));
     let params = &deployment.params;
     let client_params = body
@@ -324,8 +326,8 @@ fn project(
     record::write(|entries| {
         entries.logged_request.record_attempt_body(
             &body,
-            &shaping.settings.additional_drop_params,
-            shaping.settings.reasoning_auto_summary,
+            &call_config.settings.additional_drop_params,
+            call_config.settings.reasoning_auto_summary,
             max_base64_length,
         );
     });
@@ -338,7 +340,7 @@ fn project(
         extra_headers: None,
         provider_specific_header: anthropic_api_headers(headers),
         timeout: None,
-        shaping,
+        call_config,
     })
 }
 
@@ -346,13 +348,16 @@ fn project(
 /// kwargs over the deployment's (`{**deployment, **request}`). The request's `drop_params` turns
 /// dropping on or off for its call, and `litellm_settings.drop_params` keeps it on whatever the
 /// request says (`litellm.drop_params or drop_params`).
-fn with_request_settings(shaping: MessagesShaping, body: &Map<String, Value>) -> MessagesShaping {
-    let settings = shaping.settings;
+fn with_request_settings(
+    call_config: MessagesCallConfig,
+    body: &Map<String, Value>,
+) -> MessagesCallConfig {
+    let settings = call_config.settings;
     let drops = body
         .get("drop_params")
         .map(|requested| settings.global_drop_params || is_on(requested));
     let additional_drop_params = body.get("additional_drop_params").map(drop_paths);
-    MessagesShaping {
+    MessagesCallConfig {
         settings: MessagesSettings {
             drop_params: drops.unwrap_or(settings.drop_params),
             drops_unsupported_params: drops.unwrap_or(settings.drops_unsupported_params),
@@ -360,27 +365,30 @@ fn with_request_settings(shaping: MessagesShaping, body: &Map<String, Value>) ->
                 .unwrap_or(settings.additional_drop_params),
             ..settings
         },
-        ..shaping
+        ..call_config
     }
 }
 
 /// `include_cost_in_streaming_usage` turned on for the call by its own header, as Python's
 /// `stream_cost_injection_requested` reads it, except that the header is read by the one flag rule
 /// where Python takes only `true`.
-fn with_header_stream_cost(shaping: MessagesShaping, headers: &HeaderMap) -> MessagesShaping {
+fn with_header_stream_cost(
+    call_config: MessagesCallConfig,
+    headers: &HeaderMap,
+) -> MessagesCallConfig {
     let requested = headers
         .get(INCLUDE_COST_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(|text| lax_bool(&text.into()))
         == Some(true);
-    let settings = shaping.settings;
-    MessagesShaping {
+    let settings = call_config.settings;
+    MessagesCallConfig {
         settings: MessagesSettings {
             whole_sse_frames: settings.whole_sse_frames || requested,
             inject_stream_cost: settings.inject_stream_cost || requested,
             ..settings
         },
-        ..shaping
+        ..call_config
     }
 }
 
@@ -517,8 +525,8 @@ mod tests {
     use super::*;
     use crate::test_support::deployment;
 
-    fn deployment_shaping(global: bool, drop_params: bool) -> MessagesShaping {
-        MessagesShaping {
+    fn deployment_call_config(global: bool, drop_params: bool) -> MessagesCallConfig {
+        MessagesCallConfig {
             settings: MessagesSettings {
                 global_drop_params: global,
                 drop_params,
@@ -526,7 +534,7 @@ mod tests {
                 additional_drop_params: vec!["deployment".to_owned()],
                 ..MessagesSettings::default()
             },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         }
     }
 
@@ -550,7 +558,7 @@ mod tests {
         #[case] expected: bool,
     ) {
         let settings = with_request_settings(
-            deployment_shaping(global, deployment),
+            deployment_call_config(global, deployment),
             body.as_object().unwrap(),
         )
         .settings;
@@ -573,9 +581,11 @@ mod tests {
         #[case] body: Value,
         #[case] expected: &[&str],
     ) {
-        let settings =
-            with_request_settings(deployment_shaping(false, false), body.as_object().unwrap())
-                .settings;
+        let settings = with_request_settings(
+            deployment_call_config(false, false),
+            body.as_object().unwrap(),
+        )
+        .settings;
 
         assert_eq!(settings.additional_drop_params, expected);
     }
@@ -631,7 +641,7 @@ mod tests {
             ..MessagesSettings::default()
         };
 
-        let settings = shaping(&deployment, &catalog(), &configured).settings;
+        let settings = call_config(&deployment, &catalog(), &configured).settings;
 
         assert_eq!(
             (settings.drop_params, settings.drops_unsupported_params),
@@ -647,7 +657,7 @@ mod tests {
         let deployment = deployment(json!({"model": "anthropic/claude-unlisted-9"}), model_info);
 
         let capabilities =
-            shaping(&deployment, &catalog(), &MessagesSettings::default()).capabilities;
+            call_config(&deployment, &catalog(), &MessagesSettings::default()).capabilities;
 
         assert_eq!(capabilities.supports_reasoning, expected);
     }
@@ -665,7 +675,7 @@ mod tests {
             ..MessagesSettings::default()
         };
 
-        let settings = shaping(&deployment, &catalog(), &configured).settings;
+        let settings = call_config(&deployment, &catalog(), &configured).settings;
 
         assert_eq!(
             (
@@ -690,7 +700,7 @@ mod tests {
             json!({}),
         );
 
-        let settings = shaping(&deployment, &catalog(), &MessagesSettings::default()).settings;
+        let settings = call_config(&deployment, &catalog(), &MessagesSettings::default()).settings;
 
         assert_eq!(settings.additional_drop_params, expected);
     }

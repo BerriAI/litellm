@@ -20,12 +20,12 @@ fn gateway_call(call: MessagesCall, api_base: String, mcp_gateway: bool) -> Mess
     MessagesCall {
         api_key: Some("sk-ant-test".into()),
         api_base: Some(api_base),
-        shaping: MessagesShaping {
+        call_config: MessagesCallConfig {
             settings: MessagesSettings {
                 mcp_gateway,
                 ..MessagesSettings::default()
             },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         },
         ..call
     }
@@ -84,7 +84,7 @@ async fn a_mock_answers_before_the_gateway(call: MessagesCall) {
     let route =
         messages_route(Arc::new(RecordingSecrets::empty())).with_host_responder(gateway.clone());
     let mut mocked = gateway_call(call, UNREACHABLE_BASE.into(), true);
-    mocked.shaping.settings.mock_response = Some(object(json!({"mocked": true})));
+    mocked.call_config.settings.mock_response = Some(object(json!({"mocked": true})));
 
     let output = run_through(route, mocked).await.unwrap();
 
