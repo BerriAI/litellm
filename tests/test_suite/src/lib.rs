@@ -159,6 +159,8 @@ pub fn dist_dir(case: &str) -> Result<PathBuf, SupportError> {
         std::fs::remove_dir_all(&dir)?;
     }
     std::fs::create_dir_all(&dir)?;
+    // Owner-only whatever the umask: the CLI refuses a config or data directory wider than 0700.
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     Ok(dir)
 }
 

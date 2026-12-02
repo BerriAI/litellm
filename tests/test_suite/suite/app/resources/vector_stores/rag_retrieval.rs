@@ -114,6 +114,9 @@ async fn rag_world_with(
         .deployment(group, STUB, closed_base(), "gpt-4o")
         .await;
     v.w.rig.publish().await;
+    v.w.rig
+        .publish_price_override("gpt-4o", "input_cost_per_query", json!(0.01))
+        .await;
     let owner = v.w.owner().await;
     let file = v.file(&owner, "a").await;
     let store = v.store(&owner, &[&file]).await;
