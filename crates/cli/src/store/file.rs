@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Serialize};
 
-use super::{CredentialStore, StoreError, StoredCredentials};
+use super::{CredentialStore, SavedKey, StoreError, StoredCredentials};
 
 const CREDENTIALS_FILE: &str = "credentials.toml";
 
@@ -122,6 +122,8 @@ struct ProfileData {
     oauth: Option<OAuthData>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     keys: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    key_expiry: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -216,18 +218,23 @@ impl CredentialStore for FileStore {
         self.change(profile, |p| p.oauth = None)
     }
 
-    fn load_key(&self, profile: &str, name: &str) -> Result<Option<SecretValue>, StoreError> {
-        Ok(self
-            .read()?
-            .profiles
-            .remove(profile)
-            .and_then(|mut p| p.keys.remove(name))
-            .map(SecretValue::new))
+    fn load_key(&self, profile: &str, name: &str) -> Result<Option<SavedKey>, StoreError> {
+        Ok(self.read()?.profiles.remove(profile).and_then(|mut p| {
+            let secret = p.keys.remove(name)?;
+            Some(SavedKey {
+                secret: SecretValue::new(secret),
+                expires_at: p.key_expiry.remove(name),
+            })
+        }))
     }
 
-    fn save_key(&self, profile: &str, name: &str, key: &SecretValue) -> Result<(), StoreError> {
+    fn save_key(&self, profile: &str, name: &str, key: &SavedKey) -> Result<(), StoreError> {
         self.change(profile, |p| {
-            p.keys.insert(name.to_owned(), key.expose().to_owned());
+            p.keys.insert(name.to_owned(), key.secret.expose().to_owned());
+            match key.expires_at {
+                Some(at) => p.key_expiry.insert(name.to_owned(), at),
+                None => p.key_expiry.remove(name),
+            };
         })
     }
 }

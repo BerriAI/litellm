@@ -66,7 +66,7 @@ const DESIGN_COMMANDS: [&str; 27] = [
     "configure", "reconfigure", "unconfigure", "up", "down", "statusline", "debug", "admin",
     "autoroute",
 ];
-const NOT_YET: [&str; 5] = ["chat", "opencode", "pi", "autoroute", "completion"];
+const NOT_YET: [&str; 4] = ["chat", "opencode", "pi", "completion"];
 
 #[test]
 fn command_tree_matches_design_8_27_1() {

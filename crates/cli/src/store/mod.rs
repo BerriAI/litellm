@@ -188,11 +188,18 @@ pub struct StoredCredentials {
     pub subject: String,
 }
 
+/// A virtual key saved for a tool, with its expiry (unix seconds) when the gateway gave one.
+#[derive(Debug, Clone)]
+pub struct SavedKey {
+    pub secret: SecretValue,
+    pub expires_at: Option<u64>,
+}
+
 /// Credentials and the per-agent virtual keys, per profile.
 pub trait CredentialStore {
     fn load(&self, profile: &str) -> Result<Option<StoredCredentials>, StoreError>;
     fn save(&self, profile: &str, creds: &StoredCredentials) -> Result<(), StoreError>;
     fn delete(&self, profile: &str) -> Result<(), StoreError>;
-    fn load_key(&self, profile: &str, name: &str) -> Result<Option<SecretValue>, StoreError>;
-    fn save_key(&self, profile: &str, name: &str, key: &SecretValue) -> Result<(), StoreError>;
+    fn load_key(&self, profile: &str, name: &str) -> Result<Option<SavedKey>, StoreError>;
+    fn save_key(&self, profile: &str, name: &str, key: &SavedKey) -> Result<(), StoreError>;
 }

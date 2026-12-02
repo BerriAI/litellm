@@ -120,9 +120,8 @@ async fn every_a41_replacement_endpoint_is_reachable_through_the_client() {
 }
 
 // The management endpoints of the table go through `AdminClient::send`, which accepts exactly the
-// /admin/v1/ prefix. The paths in the design table that the gateway does not serve yet (the
-// credential and deployment `test` and `health-check` routes are `test-connection` upstream) are a
-// gap recorded in the live acceptance register, not papered over here.
+// /admin/v1/ prefix. The design rows name the served routes (`test-connection`; the earlier `/test`
+// and `health-check` names were corrected in the design, 2026-12-02).
 #[tokio::test]
 async fn management_endpoints_of_the_table_are_callable_through_the_admin_client() {
     let script = Script::start(|_| Reply::json(200, "{}")).await;

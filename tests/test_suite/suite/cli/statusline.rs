@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use litellm_cli::cmd::agents::integration_key_name;
 use litellm_cli::cmd::statusline::safe_session_id;
-use litellm_cli::store::{CredentialStore, FileStore};
+use litellm_cli::store::{CredentialStore, FileStore, SavedKey};
 use litellm_util::secret::SecretValue;
 
 use super::{Home, run_cli, stderr, stdout};
@@ -16,7 +16,11 @@ const SUMMARY: &str =
 fn home_with_key(case: &str) -> Home {
     let home = Home::new(case);
     FileStore::new(&home.config_dir())
-        .save_key("default", &integration_key_name("claude"), &SecretValue::new(KEY))
+        .save_key(
+            "default",
+            &integration_key_name("claude"),
+            &SavedKey { secret: SecretValue::new(KEY), expires_at: None },
+        )
         .unwrap();
     home
 }
