@@ -12455,9 +12455,16 @@ async def test_requests_answered_out_of_order_each_get_back_their_own_tool_names
             client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock_answering_after_the_second_request)),
         )
     )
-    await first_sent.wait()
-    second: Final = await _tool_name_bedrock_called_back(_tool_name_request(model, "get:weather"), async_mode=True)
-    second_answered.set()
+    sent: Final = asyncio.create_task(first_sent.wait())
+    await asyncio.wait((first, sent), return_when=asyncio.FIRST_COMPLETED)
+    sent.cancel()
+    assert not first.done(), first.exception()
+    try:
+        second: Final = await _tool_name_bedrock_called_back(
+            _tool_name_request(model, "get:weather"), async_mode=True
+        )
+    finally:
+        second_answered.set()
 
     assert (_called_tool_name(await first), second) == ("get.weather", "get:weather")
 

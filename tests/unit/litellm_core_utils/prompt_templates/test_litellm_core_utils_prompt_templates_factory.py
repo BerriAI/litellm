@@ -42,7 +42,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     sanitize_messages_for_tool_calling,
     THOUGHT_SIGNATURE_SEPARATOR,
 )
-from litellm.types.llms.openai import ChatCompletionAssistantMessage, ChatCompletionToolMessage
+from litellm.types.llms.openai import ChatCompletionAssistantMessage, ChatCompletionToolMessage, ChatCompletionToolParam
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from litellm.utils import (
     _invalidate_model_cost_lowercase_map,
@@ -4868,11 +4868,11 @@ def test_make_valid_bedrock_tool_name_preserves_hyphens():
     )
 
 
-def _weather_function(name: str) -> dict:
+def _weather_function(name: str) -> ChatCompletionToolParam:
     return {"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}
 
 
-def _assistant_calling(name: str) -> dict:
+def _assistant_calling(name: str) -> ChatCompletionAssistantMessage:
     return {
         "role": "assistant",
         "content": None,
@@ -4936,7 +4936,7 @@ def _assistant_calling(name: str) -> dict:
     ],
 )
 def test_original_bedrock_tool_names_maps_back_only_the_names_this_request_renamed(
-    tools: list, messages: list, expected: dict
+    tools: Sequence[object], messages: Sequence[object], expected: Mapping[str, str]
 ):
     assert dict(original_bedrock_tool_names(tools, messages)) == expected
 
