@@ -459,6 +459,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
+        return_response_headers: _,
         blog_posts_url: _,
         autorouter_presets_url: _,
         priority_reservation: _,
@@ -789,6 +790,12 @@ mod tests {
     )]
     #[case::client_headers_left_unforwarded(
         "general_settings:\n  forward_client_headers_to_llm_api: false\n"
+    )]
+    #[case::response_headers_on("litellm_settings:\n  return_response_headers: true\n")]
+    #[case::response_headers_off("litellm_settings:\n  return_response_headers: false\n")]
+    #[case::response_headers_on_as_text("litellm_settings:\n  return_response_headers: \"True\"\n")]
+    #[case::response_headers_off_as_text(
+        "litellm_settings:\n  return_response_headers: \"false\"\n"
     )]
     #[case::s3_v2_alone("litellm_settings:\n  callbacks: [s3_v2]\n")]
     #[case::s3_v2_beside_the_dynamic_rate_limiter(
