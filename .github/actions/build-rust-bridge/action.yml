@@ -78,7 +78,13 @@ runs:
             export RUSTUP_TOOLCHAIN="$toolchain"
             python_bin=/opt/python/cp312-cp312/bin/python
             export PATH="$(dirname "$python_bin"):$PATH"
-            "$python_bin" -m pip install --no-cache-dir "maturin==1.15.0"
+            maturin_wheel=/tmp/maturin-1.15.0-manylinux.whl
+            maturin_url=https://files.pythonhosted.org/packages/fe/91/b495e19e2f5c503b540452b2039115e7b2363867e8c5ad4179eb752fa92c/maturin-1.15.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl
+            maturin_sha256=653020a63525bb224e5ab0adf02e17a2e08bc86dbea7fc1399c9a56d7529b99e
+            "$python_bin" -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+              "$maturin_url" "$maturin_wheel"
+            printf '%s  %s\n' "$maturin_sha256" "$maturin_wheel" | sha256sum --check -
+            "$python_bin" -m pip install --no-cache-dir --no-deps --no-index "$maturin_wheel"
             mkdir -p rust-bridge-dist
             "$python_bin" .github/packaging/build_backend.py rust-bridge-dist
             strip --strip-debug litellm/rust_bridge/_rust.abi3.so
