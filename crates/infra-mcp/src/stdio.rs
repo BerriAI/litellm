@@ -244,17 +244,29 @@ where
 pub struct RoutedConnector<H> {
     remote: H,
     stdio: Option<Arc<dyn UpstreamConnector>>,
+    openapi: Option<Arc<dyn UpstreamConnector>>,
 }
 
 impl<H: UpstreamConnector> RoutedConnector<H> {
     pub fn new(remote: H, stdio: Option<Arc<dyn UpstreamConnector>>) -> RoutedConnector<H> {
-        RoutedConnector { remote, stdio }
+        RoutedConnector {
+            remote,
+            stdio,
+            openapi: None,
+        }
+    }
+
+    /// Serves spec-backed servers with `openapi`; without it they are unavailable.
+    pub fn with_openapi(mut self, openapi: Arc<dyn UpstreamConnector>) -> RoutedConnector<H> {
+        self.openapi = Some(openapi);
+        self
     }
 
     pub fn transport_available(&self, server: &McpServerDef) -> bool {
         match server.transport {
             UpstreamTransport::Stdio => self.stdio.is_some(),
-            UpstreamTransport::Http | UpstreamTransport::Sse | UpstreamTransport::Openapi => true,
+            UpstreamTransport::Openapi => self.openapi.is_some(),
+            UpstreamTransport::Http | UpstreamTransport::Sse => true,
         }
     }
 }
@@ -267,10 +279,16 @@ impl<H: UpstreamConnector> UpstreamConnector for RoutedConnector<H> {
         session: Option<&'a UpstreamRef>,
         ctx: &'a CallContext,
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>> {
-        match (server.transport, &self.stdio) {
-            (UpstreamTransport::Stdio, Some(stdio)) => stdio.connect(server, cred, session, ctx),
-            (UpstreamTransport::Stdio, None) => {
+        match (server.transport, &self.stdio, &self.openapi) {
+            (UpstreamTransport::Stdio, Some(stdio), _) => stdio.connect(server, cred, session, ctx),
+            (UpstreamTransport::Stdio, None, _) => {
                 Box::pin(async { Err(ConnectError::RunnerUnavailable) })
+            }
+            (UpstreamTransport::Openapi, _, Some(openapi)) => {
+                openapi.connect(server, cred, session, ctx)
+            }
+            (UpstreamTransport::Openapi, _, None) => {
+                Box::pin(async { Err(ConnectError::Unavailable) })
             }
             _ => self.remote.connect(server, cred, session, ctx),
         }

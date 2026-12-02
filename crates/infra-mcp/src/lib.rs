@@ -9,6 +9,7 @@ pub mod handoff;
 pub mod http;
 pub mod manager;
 pub mod oauth;
+pub mod openapi;
 pub mod ownership;
 pub mod relay;
 pub mod sse;
@@ -28,6 +29,9 @@ pub use failure::FailureClass;
 pub use handoff::{ClientResponseSink, InstanceChannel, spawn_listener};
 pub use http::{BackendCredential, BackendError, BackendLimits, GatewayHttpBackend};
 pub use manager::{GatewaySessionConfig, GatewaySessionManager, ManagerError, ResponseRoute};
+pub use openapi::{
+    OpenApiConfig, OpenApiConnector, OpenApiSpecSource, RepoSpecSource, SpecLoadError,
+};
 pub use ownership::{OwnershipConfig, OwnershipLayer, OwnershipService, SessionOrigin};
 pub use relay::{InstanceRevoker, RedisLegacyRelay};
 pub use sse::{LegacySseTransport, SseContext, SseError};

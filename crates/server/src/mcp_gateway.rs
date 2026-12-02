@@ -62,6 +62,7 @@ use litellm_domain::ids::{InstanceId, UserId};
 use litellm_domain::mcp::cursor::PageCap;
 use litellm_domain::mcp::exposure::{AllowedClient, ClientAllowlist};
 use litellm_domain::mcp::name::PrefixSep;
+use litellm_domain::mcp::openapi::SpecLimits;
 use litellm_domain::mcp::session::SessionCaps;
 use litellm_infra_http::{Egress, HttpClients, HttpDocumentFetcher, UrlPolicy};
 use litellm_infra_identity::{OidcSettings, OpenIdClient};
@@ -72,9 +73,9 @@ use litellm_infra_mcp::oauth::{
 };
 use litellm_infra_mcp::{
     ConnectorConfig, GatewaySessionConfig, GatewaySessionManager, GatewaySessionStore,
-    InstanceChannel, McpUpstreamConnector, McpUpstreamHeaders, McpUpstreamTokens, OwnershipConfig,
-    OwnershipLayer, RedisLegacyRelay, RoutedConnector, StdioConnectorConfig,
-    StdioUpstreamConnector, spawn_listener,
+    InstanceChannel, McpUpstreamConnector, McpUpstreamHeaders, McpUpstreamTokens, OpenApiConfig,
+    OpenApiConnector, OwnershipConfig, OwnershipLayer, RedisLegacyRelay, RepoSpecSource,
+    RoutedConnector, StdioConnectorConfig, StdioUpstreamConnector, spawn_listener,
 };
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
@@ -539,8 +540,26 @@ macro_rules! user_stack {
                 idle_ttl: UPSTREAM_IDLE_TTL,
             },
         );
+        let openapi: Arc<dyn UpstreamConnector> = Arc::new(OpenApiConnector::new(
+            $http.clone(),
+            Arc::new(RepoSpecSource(PgOpenApiSpecRepo::new($pools))),
+            OpenApiConfig {
+                global_policy: $cfg.http.global_url_policy(),
+                org_policy: UrlPolicy::public_only(),
+                spec_limits: SpecLimits {
+                    max_bytes: usize::try_from(OPENAPI_MAX_BYTES).unwrap_or(usize::MAX),
+                    ..SpecLimits::default()
+                },
+                max_response_bytes: UPSTREAM_MAX_RESPONSE_BYTES,
+                request_timeout: UPSTREAM_REQUEST_TIMEOUT,
+                connect_timeout: $cfg.http.connect_timeout(),
+                max_redirects: 0,
+                spec_ttl: OPENAPI_SPEC_TTL,
+                max_cached_specs: OPENAPI_MAX_CACHED,
+            },
+        ));
         let $connector: Arc<dyn UpstreamConnector> =
-            Arc::new(RoutedConnector::new(remote, $stdio.clone()));
+            Arc::new(RoutedConnector::new(remote, $stdio.clone()).with_openapi(openapi));
     };
 }
 
@@ -898,6 +917,9 @@ const IMPORT_MAX: usize = 100;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The largest OpenAPI document a specification download accepts.
 const OPENAPI_MAX_BYTES: u64 = 8 << 20;
+/// How long a parsed OpenAPI document is served before the store is read again, and how many are kept.
+const OPENAPI_SPEC_TTL: Duration = Duration::from_secs(30);
+const OPENAPI_MAX_CACHED: u64 = 256;
 /// The public registry: requests per window and per address, and how many addresses are tracked.
 const PUBLIC_RATE: PublicRateLimit = PublicRateLimit {
     requests: 60,
