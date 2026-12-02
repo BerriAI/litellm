@@ -2,13 +2,13 @@
 
 import os
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from opentelemetry import baggage
-from opentelemetry.context import Context, get_current
+from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.trace import (
     INVALID_SPAN,
     Link,
@@ -412,6 +412,40 @@ def extract_traceparent(headers: Mapping[str, str]) -> Context | None:
         return None
     carrier: Final = {str(key).lower(): value for key, value in headers.items()}
     return _PROPAGATOR.extract(carrier)
+
+
+@contextmanager
+def _attached_context(context: Context) -> Generator[None]:
+    token: Final = attach(context)
+    try:
+        yield
+    finally:
+        detach(token)
+
+
+def mcp_operation_trace_scope(*, queued: bool) -> AbstractContextManager[None]:
+    """Capture the submitting message's parent before a persistent worker takes ownership."""
+    current: Final = get_current_span()
+    message: Final = mcp_message_transport_span()
+    root: Final = request_root_span() if message is None and not current.get_span_context().is_valid else None
+    anchor: Final = root if root is not None and root.is_recording() else message
+    parent: Final = getattr(current, "parent", None)
+    span: Final = (
+        anchor
+        if anchor is not None and anchor.get_span_context() not in (current.get_span_context(), parent)
+        else current
+    )
+    if not queued and span is current:
+        return nullcontext()
+    return _attached_context(set_span_in_context(span, Context() if queued else get_current()))
+
+
+def mcp_trace_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    span: Final = get_current_span()
+    if not span.get_span_context().is_valid:
+        return {}
+    propagated: Final = inject_trace_context(headers, parent_span=span)
+    return {key: propagated[key] for key in _W3C_TRACE_HEADERS if key in propagated}
 
 
 def _outgoing_trace_context(parent_span: object) -> Context | None:

@@ -20,7 +20,7 @@ pub(super) fn failure_value(
     context: &ErrorContext,
 ) -> PyResult<Py<PyAny>> {
     let message = match (&*failure.kind, failure.stage) {
-        (FailureKind::Native(error), stage) if let Some(response) = error.http_failure() => {
+        (FailureKind::Rust(error), stage) if let Some(response) = error.http_failure() => {
             match stage {
                 FailureStage::Current(name) if response.status == 404 => {
                     format!("Current secret {name} not found")
@@ -67,7 +67,7 @@ pub(super) fn failure_value(
 
 fn cause_message(py: Python<'_>, kind: &FailureKind, context: &ErrorContext) -> PyResult<String> {
     Ok(match kind {
-        FailureKind::Native(error) => native_message(py, error, context)?,
+        FailureKind::Rust(error) => rust_message(py, error, context)?,
         FailureKind::UnsafeName(name) => {
             format!("Invalid secret_name {}", name.into_pyobject(py)?.repr()?)
         }
@@ -86,7 +86,7 @@ fn cause_message(py: Python<'_>, kind: &FailureKind, context: &ErrorContext) -> 
     })
 }
 
-fn native_message(
+fn rust_message(
     py: Python<'_>,
     error: &RawOperationError,
     context: &ErrorContext,

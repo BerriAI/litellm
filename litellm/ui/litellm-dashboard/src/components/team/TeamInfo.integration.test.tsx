@@ -904,6 +904,35 @@ describe("TeamInfoView - team settings", () => {
     seedDefaultMocks();
   });
 
+  it("shows shared tool limits on Overview and member tool limits inside Edit Member", async () => {
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(createMockTeamData({ models: [] }));
+    vi.stubGlobal("fetch", async (request: Request) =>
+      Response.json([
+        {
+          tool_id: "claude-code",
+          spend: new URL(request.url).pathname.includes("/member/") ? 0.008 : 0.16,
+          max_budget: 0.01,
+        },
+      ]),
+    );
+
+    try {
+      const overview = renderWithProviders(<TeamInfoView {...props} userModels={[]} />);
+      const teamLimits = await screen.findByRole("region", { name: "Per AI tool limits" });
+      expect(await within(teamLimits).findByText("$0.16 of $0.01")).toBeInTheDocument();
+
+      overview.unmount();
+      renderWithProviders(<TeamInfoView {...props} userModels={[]} />, { searchParams: { detail_tab: "members" } });
+      fireEvent.click(await screen.findByRole("button", { name: "Edit dev@example.com" }));
+      const dialog = await screen.findByRole("dialog", { name: "Edit Member" });
+      expect(within(dialog).getByLabelText(/Team Member Budget/)).toBeInTheDocument();
+      const memberLimits = within(dialog).getByRole("region", { name: "Per AI tool limits" });
+      expect(await within(memberLimits).findByText("<$0.01 of $0.01")).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows custom team metadata without opening the settings editor", async () => {
     const user = userEvent.setup({ delay: null });
     vi.mocked(networking.teamInfoCall).mockResolvedValue(

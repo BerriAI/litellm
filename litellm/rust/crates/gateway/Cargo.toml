@@ -27,7 +27,7 @@ litellm-gateway-auth.workspace = true
 litellm-gateway-auth-core.workspace = true
 jiff.workspace = true
 litellm-callbacks.workspace = true
-litellm-callbacks-spend-logger.workspace = true
+litellm-callbacks-spend-log.workspace = true
 litellm-coroutine.workspace = true
 litellm-callbacks-budgets.workspace = true
 litellm-spend-log-writer.workspace = true
@@ -46,6 +46,7 @@ litellm-error.workspace = true
 litellm-auth = { workspace = true, features = ["aws", "gcp"] }
 litellm-auth-aws.workspace = true
 litellm-circuit-breaker.workspace = true
+litellm-cost.workspace = true
 litellm-redis-client.workspace = true
 litellm-redis-store.workspace = true
 litellm-callbacks-parallel-request-limiter.workspace = true
@@ -96,7 +97,7 @@ litellm-callbacks-prometheus = { workspace = true, features = ["test-support"] }
 rcgen = "0.14.10"
 rstest.workspace = true
 litellm-cost = { workspace = true, features = ["test-support"] }
-litellm-callbacks-spend-log.workspace = true
+litellm-spend-log-row.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }

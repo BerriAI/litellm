@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+import gc as _gc
+import threading as _threading
+from typing import Final as _Final
+
+_gc_paused: _Final = _gc.isenabled() and _threading.active_count() == 1
+_gc_thresholds: _Final = _gc.get_threshold()
+if _gc_paused:
+    _gc.set_threshold(1_000_000, *_gc_thresholds[1:])
+
 from litellm._process_defaults import apply_process_defaults as _apply_process_defaults
 
 _apply_process_defaults()
@@ -1568,7 +1577,6 @@ from .images.main import *
 from .videos.main import *
 from .batch_completion.main import *
 from .rerank_api.main import *
-from .messages.dispatch import *
 from .responses.dispatch import *
 from .responses.main import (
     acancel_responses,
@@ -1624,7 +1632,6 @@ from .tool_loop import ToolLoopMaxRoundsExceeded, arun_tool_loop, run_tool_loop
 from .search.main import *
 from .responses.main import _aresponses_websocket
 
-from .fine_tuning.main import *
 from .files.main import *
 from .vector_store_files.main import (
     acreate as avector_store_file_create,
@@ -1644,7 +1651,6 @@ from .scheduler import *
 
 ### ADAPTERS ###
 from .types.adapter import AdapterItem
-import litellm.anthropic_interface as anthropic
 
 adapters: List[AdapterItem] = []
 
@@ -1704,7 +1710,32 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 
 if TYPE_CHECKING:
+    from . import fine_tuning as fine_tuning
+    from . import anthropic_interface as anthropic
+    from . import anthropic_interface as anthropic_interface
     from . import guardrails as guardrails
+    from . import messages as messages
+    from .messages.dispatch import (
+        anthropic_messages as anthropic_messages,
+        anthropic_messages_handler as anthropic_messages_handler,
+    )
+    from .fine_tuning.main import (
+        acancel_fine_tuning_job as acancel_fine_tuning_job,
+        acreate_fine_tuning_job as acreate_fine_tuning_job,
+        alist_fine_tuning_jobs as alist_fine_tuning_jobs,
+        aretrieve_fine_tuning_job as aretrieve_fine_tuning_job,
+        cancel_fine_tuning_job as cancel_fine_tuning_job,
+        create_fine_tuning_job as create_fine_tuning_job,
+        list_fine_tuning_jobs as list_fine_tuning_jobs,
+        retrieve_fine_tuning_job as retrieve_fine_tuning_job,
+        azure_fine_tuning_apis_instance as azure_fine_tuning_apis_instance,
+        openai_fine_tuning_apis_instance as openai_fine_tuning_apis_instance,
+        vertex_fine_tuning_apis_instance as vertex_fine_tuning_apis_instance,
+        AzureOpenAIFineTuningAPI as AzureOpenAIFineTuningAPI,
+        OpenAIFineTuningAPI as OpenAIFineTuningAPI,
+        VertexFineTuningAPI as VertexFineTuningAPI,
+        LiteLLMFineTuningJob as LiteLLMFineTuningJob,
+    )
     from .realtime_api.main import (
         _arealtime as _arealtime,
         acreate_realtime_client_secret as acreate_realtime_client_secret,
@@ -2440,6 +2471,9 @@ if TYPE_CHECKING:
     from litellm.types.utils import ModelResponse as _ModelResponseType
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper as _CustomStreamWrapperType
     from litellm.proxy_auth import ProxyAuthHandler as _ProxyAuthHandlerType
+    from litellm.litellm_core_utils.tokenizer import Encoding as _Tokenizer
+
+    encoding: _Tokenizer
 
     # Cost calculator functions
     cost_per_token: Callable[..., Tuple[float, float]]
@@ -2552,3 +2586,6 @@ if os.getenv("LITELLM_DISABLE_LAZY_LOADING", "").lower() in ("1", "true", "yes",
 
 
 mark_litellm_import_complete()
+
+if _gc_paused:
+    _gc.set_threshold(*_gc_thresholds)
