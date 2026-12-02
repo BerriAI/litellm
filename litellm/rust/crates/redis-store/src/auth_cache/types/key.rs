@@ -72,6 +72,7 @@ record! {
         team_alias: Option<String>,
         team_tpm_limit: Option<i64>,
         team_rpm_limit: Option<i64>,
+        team_max_parallel_requests: Option<i64>,
         team_tpd_limit: Option<i64>,
         team_max_budget: Option<f64>,
         team_soft_budget: Option<f64>,
