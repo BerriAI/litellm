@@ -734,8 +734,8 @@ def _listener_on_a_fresh_port() -> socket.socket:
     """The Rust Redis clients are shared per endpoint for the whole process, so one a finished test left
     uncollected would answer for a new fake Redis that the OS put on the same port."""
     for _ in range(FRESH_PORT_ATTEMPTS):
-        listener = socket.create_server(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+        listener: Final = socket.create_server(("127.0.0.1", 0))
+        port: Final = listener.getsockname()[1]
         if port not in SERVED_PORTS:
             SERVED_PORTS.add(port)
             return listener
