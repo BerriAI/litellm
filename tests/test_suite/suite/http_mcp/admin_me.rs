@@ -328,6 +328,7 @@ impl McpServerRepo for Servers {
         _: &AuditEntry,
         _: McpServerId,
         _: &McpServerDef,
+        _: &litellm_ports::config::ServerSettings,
         _: u64,
         _: UserId,
     ) -> Result<McpServerRow, ServerRepoError> {
@@ -379,6 +380,7 @@ fn server_row(name: &str, tweak: impl FnOnce(&mut McpServerRow)) -> McpServerRow
         timeout: Duration::from_secs(5),
         rpm: None,
         max_concurrent_requests: None,
+        features: Default::default(),
         version: 1,
     };
     tweak(&mut row);

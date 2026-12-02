@@ -1215,6 +1215,31 @@ where
         self.write(pending).await
     }
 
+    /// A held upstream listen of an MCP server (design §8.10.10): one request against the server's
+    /// `rpm` and one of its concurrency permits, with no operation and no price. The listen belongs
+    /// to no tool, so the plan names a nil tool id that no operation refers to. The holder gives the
+    /// ticket back with `abandon` when the listen ends.
+    pub async fn admit_listen(
+        &self,
+        p: &Principal,
+        server: McpServerId,
+    ) -> Result<Ticket, AdmissionFailure> {
+        let plan = ToolCallPlan {
+            server,
+            tool: McpToolId::new(ulid::Ulid::nil()),
+            tags: Vec::new(),
+            end_user: litellm_domain::admission::end_user::RequestIdentities {
+                header: None,
+                body_user: None,
+                anthropic_user_id: None,
+                safety_identifier: None,
+            },
+            price: None,
+            ops: Vec::new(),
+        };
+        self.admit_tool(p, AdmissionShape::SESSION, plan).await
+    }
+
     async fn pending_tool(
         &self,
         p: &Principal,

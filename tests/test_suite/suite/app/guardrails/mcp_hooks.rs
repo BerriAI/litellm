@@ -616,6 +616,7 @@ fn tool(name: &str, description: &str, schema_note: Option<&str>) -> ToolDef {
             "type": "object",
             "properties": { "q": { "type": "string", "description": schema_note.unwrap_or("a query") } },
         }),
+        read_only: false,
     }
 }
 

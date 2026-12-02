@@ -40,6 +40,7 @@ pub struct ListedTool {
     pub display_name: String,
     pub description: Option<String>,
     pub input_schema: Value,
+    pub read_only: bool,
 }
 
 pub fn apply(input: &FilterInput<'_>) -> Vec<ListedTool> {
@@ -91,6 +92,7 @@ fn display(cfg: &ServerFilter, tool: ToolDef, description: Option<String>) -> Li
             .cloned()
             .unwrap_or_else(|| tool.name.clone()),
         description: cfg.descriptions.get(&tool.name).cloned().or(description),
+        read_only: tool.read_only,
         original_name: tool.name,
         input_schema,
     }

@@ -73,6 +73,15 @@ pub struct IdJagClient<F, S, L> {
 }
 
 impl<F: FlowStore, S: OrgRowSealer, L: TokenLock> IdJagClient<F, S, L> {
+    /// Counts the refreshes that reach the token endpoint, by result.
+    pub fn with_metrics(
+        mut self,
+        metrics: std::sync::Arc<dyn litellm_ports::telemetry::McpMetrics>,
+    ) -> Self {
+        self.shared = self.shared.with_metrics(metrics);
+        self
+    }
+
     pub fn new(
         http: OAuthHttp,
         flows: F,

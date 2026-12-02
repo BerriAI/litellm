@@ -279,7 +279,10 @@ async fn open<F: McpFlows>(State(st): State<Arc<McpHttp<F>>>, request: Request<B
         st.config.legacy.remove(&id);
         return refusal(StatusCode::SERVICE_UNAVAILABLE, "session_store_unavailable");
     }
-    let handler = GatewayHandler::new(st.flows.clone(), st.config.protocol.clone());
+    let handler = GatewayHandler::new(st.flows.clone(), st.config.protocol.clone())
+        .with_peers(st.config.peers.clone())
+        .with_sessions(st.config.sessions.clone())
+        .with_legacy_session(id.clone());
     let sessions = st.clone();
     let session_cancel = cancel.clone();
     let sid = id.clone();

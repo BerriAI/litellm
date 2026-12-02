@@ -32,6 +32,7 @@ use litellm_app::config::SnapshotHandle;
 use litellm_app::guardrails::mcp_hooks::GuardrailMcpHooks;
 use litellm_app::identity::api_auth::ProviderSecrets;
 use litellm_app::identity::sessions::LogoutHook;
+use litellm_app::inference::models::ModelListing;
 use litellm_app::mcp::authz::{ManagementMode, McpAuthorizer, McpAuthzConfig};
 use litellm_app::mcp::call::ToolCallPipeline;
 use litellm_app::mcp::catalog::{CatalogConfig, CatalogService};
@@ -43,7 +44,13 @@ use litellm_app::mcp::credentials::{
 };
 use litellm_app::mcp::draft_oauth::{DraftCallbacks, DraftOAuth, DraftOAuthConfig, OpsDrafts};
 use litellm_app::mcp::embedded_catalog::EmbeddedCatalogs;
-use litellm_app::mcp::features::{ProxyIds, ToolSearch};
+use litellm_app::mcp::features::{
+    CallServices, ElicitationRelay, EndHooks, GatewayListenAdmission, ListChangedRouter,
+    ListedSamplingModels, LoggingRelay, MemorySubscriptions, NoticeRouter, PeerRegistry,
+    PortSubscriptions, ProxyIds, ResourceUpdates, RootsRelay, SamplingChat, SamplingService,
+    SessionCleanup, SessionFlows, SessionNotices, SessionServices, SubscriptionManager, ToolSearch,
+    UpstreamOps,
+};
 use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::openapi_specs::OpenApiSpecService;
 use litellm_app::mcp::public_registry::PublicRegistryService;
@@ -103,6 +110,7 @@ use litellm_infra_redis::{
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys, Resolver};
 use litellm_ports::mcp::{LoginCaptureSink, LoginIdpKinds, SessionEndHook, UpstreamConnector};
 use litellm_ports::secrets::{SecretResolver, SubkeyPurpose, SubkeySource};
+use litellm_ports::telemetry::McpMetrics;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -154,6 +162,10 @@ const OAUTH_MAX_BODY_BYTES: usize = 1 << 20;
 const VARIABLE_TTL: Duration = Duration::from_secs(60);
 const VARIABLE_CAPACITY: u64 = 10_000;
 /// The catalog caches and cursor lifetime.
+/// How long a sampling request, an elicitation (a person answers) and a roots request may take.
+const SAMPLING_TIMEOUT: Duration = Duration::from_secs(120);
+const ELICITATION_TIMEOUT: Duration = Duration::from_secs(300);
+const ROOTS_TIMEOUT: Duration = Duration::from_secs(10);
 const CATALOG_TTL: Duration = Duration::from_secs(60);
 const CATALOG_CAPACITY: u64 = 10_000;
 const SCAN_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -312,6 +324,11 @@ pub(crate) struct GatewayParts<'a> {
     pub(crate) auth_headers: Arc<dyn AuthHeaderNames>,
     /// Writes one request log record per tool call; `None` while the request log is off.
     pub(crate) request_log: Option<Arc<litellm_app::request_log::RequestLogHook>>,
+    pub(crate) metrics: Arc<dyn McpMetrics>,
+    /// The inference pipeline a sampling request of an upstream server runs through.
+    pub(crate) chat: Arc<dyn SamplingChat>,
+    /// The listing of the models a caller may use, for the model a sampling request names.
+    pub(crate) models: Arc<dyn ModelListing>,
 }
 
 /// The MCP routes and what shutdown needs of them.
@@ -408,7 +425,8 @@ macro_rules! user_stack {
         redis: $redis:ident, keys: $keys:ident, identity: $identity:ident,
         credentials: $credentials:ident, credential_service: $credential_service:ident,
         resolver: $resolver:ident, stop: $stop:ident, set: $set:ident,
-        clock: $clock:ident, ids: $ids:ident, stdio: $stdio:ident;
+        clock: $clock:ident, ids: $ids:ident, stdio: $stdio:ident,
+        metrics: $metrics:expr, notices: $notices:expr;
         tokens: $tokens:ident, user_credentials: $user_credentials:ident,
         upstream_credentials: $upstream_credentials:ident, connector: $connector:ident
     ) => {
@@ -451,7 +469,8 @@ macro_rules! user_stack {
                 Arc::clone(&$clock),
                 Arc::clone(&$ids),
                 token_config,
-            ),
+            )
+            .with_metrics(Arc::clone(&$metrics)),
             TokenExchangeClient::new(
                 oauth_http.clone(),
                 flows(),
@@ -459,7 +478,8 @@ macro_rules! user_stack {
                 lock(),
                 Arc::clone(&$clock),
                 token_config,
-            ),
+            )
+            .with_metrics(Arc::clone(&$metrics)),
             IdJagClient::new(
                 oauth_http.clone(),
                 flows(),
@@ -468,7 +488,8 @@ macro_rules! user_stack {
                 Arc::clone(&$clock),
                 Arc::clone(&$ids),
                 token_config,
-            ),
+            )
+            .with_metrics(Arc::clone(&$metrics)),
         ));
         let authorization_code = AuthorizationCodeClient::new(
             oauth_http.clone(),
@@ -543,6 +564,10 @@ macro_rules! user_stack {
                 idle_ttl: UPSTREAM_IDLE_TTL,
             },
         );
+        let remote = match $notices {
+            Some(notices) => remote.with_notices(notices),
+            None => remote,
+        };
         let $connector: Arc<dyn UpstreamConnector> =
             Arc::new(RoutedConnector::new(remote, $stdio.clone()));
     };
@@ -569,6 +594,9 @@ pub(crate) async fn gateway(
         guardrails,
         auth_headers,
         request_log,
+        metrics,
+        chat,
+        models,
     } = parts;
     let mcp = &cfg.mcp;
     let Tasks { stop, set } = tasks;
@@ -586,10 +614,12 @@ pub(crate) async fn gateway(
     .await?;
     let session_end = stdio_parts.as_ref().map(|(_, hook)| Arc::clone(hook));
     let stdio = stdio_parts.map(|(connector, _)| connector);
+    let notices = Arc::new(NoticeRouter::new(snapshot.clone()));
     user_stack! {
         cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
         identity: identity, credentials: credentials, credential_service: credential_service,
-        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio;
+        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio,
+        metrics: metrics, notices: Some(Arc::clone(&notices));
         tokens: _tokens, user_credentials: _user_credentials,
         upstream_credentials: upstream_credentials, connector: connector
     }
@@ -619,15 +649,28 @@ pub(crate) async fn gateway(
             cursor_ttl: CURSOR_TTL,
         },
     ));
+    let peers = Arc::new(PeerRegistry::default());
+    let server_requests = CallServices::new(
+        Arc::new(SamplingService::new(
+            Arc::new(ListedSamplingModels::new(models, snapshot.clone())),
+            chat,
+            SAMPLING_TIMEOUT,
+        )),
+        Arc::new(ElicitationRelay::new(ELICITATION_TIMEOUT)),
+        Arc::new(RootsRelay::new(ROOTS_TIMEOUT)),
+        Arc::clone(&peers),
+    );
     let pipeline = ToolCallPipeline::new(
         Arc::clone(&catalog),
-        admission,
+        Arc::clone(&admission),
         connector,
         McpUsageOutbox::new(pools),
         snapshot.clone(),
         Arc::clone(&clock),
         Arc::clone(&ids),
-    );
+    )
+    .with_metrics(Arc::clone(&metrics))
+    .with_server_requests(Arc::new(server_requests));
     let pipeline = Arc::new(match request_log {
         Some(hook) => pipeline.with_request_log(hook),
         None => pipeline,
@@ -646,8 +689,8 @@ pub(crate) async fn gateway(
     ));
     let flows_gateway = McpGateway::new(
         Arc::clone(&identity.api),
-        authorizer,
-        catalog,
+        Arc::clone(&authorizer),
+        Arc::clone(&catalog),
         pipeline,
         search,
         ToolSearchPresentation::default(),
@@ -674,12 +717,44 @@ pub(crate) async fn gateway(
         keys.clone(),
         session_config,
     ));
-    let events = Arc::new(RedisMcpEvents::new(
-        redis.clone(),
-        keys.clone(),
-        session_config,
-        tag_key,
+    let upstream_ops = Arc::new(UpstreamOps::new(Arc::clone(&catalog)));
+    let subscriptions = Arc::new(SubscriptionManager::new(
+        Arc::new(PortSubscriptions(Arc::clone(&sessions))),
+        Arc::new(GatewayListenAdmission::new(Arc::clone(&admission))),
+        Arc::clone(&upstream_ops),
     ));
+    let changes = Arc::new(ListChangedRouter::new(Arc::clone(&catalog)));
+    let listens = Arc::new(SubscriptionManager::new(
+        Arc::new(MemorySubscriptions::default()),
+        Arc::new(GatewayListenAdmission::new(Arc::clone(&admission))),
+        Arc::clone(&upstream_ops),
+    ));
+    let logging = Arc::new(LoggingRelay::new(upstream_ops));
+    let updates: Vec<Arc<dyn ResourceUpdates>> = vec![
+        Arc::clone(&subscriptions) as Arc<dyn ResourceUpdates>,
+        Arc::clone(&listens) as Arc<dyn ResourceUpdates>,
+    ];
+    notices.bind(Arc::new(SessionNotices::new(
+        updates,
+        Arc::clone(&changes),
+        Arc::clone(&logging),
+    )));
+    let cleanup: Arc<dyn litellm_ports::mcp::SessionEndHook> = Arc::new(SessionCleanup::new(
+        Arc::clone(&subscriptions),
+        Arc::clone(&changes),
+    ));
+    let session_flows: Arc<dyn SessionFlows> = Arc::new(SessionServices::new(
+        authorizer,
+        subscriptions,
+        logging,
+        changes,
+        Arc::clone(&catalog),
+        listens,
+    ));
+    let events = Arc::new(
+        RedisMcpEvents::new(redis.clone(), keys.clone(), session_config, tag_key)
+            .with_metrics(Arc::clone(&metrics)),
+    );
     let channel = InstanceChannel::new(instance);
     let manager = GatewaySessionManager::new(
         Arc::clone(&sessions),
@@ -696,10 +771,10 @@ pub(crate) async fn gateway(
             },
         },
     );
-    let manager = Arc::new(match session_end {
-        Some(hook) => manager.with_session_end(hook),
-        None => manager,
-    });
+    let manager = manager.with_metrics(Arc::clone(&metrics));
+    let end_hooks: Vec<Arc<dyn litellm_ports::mcp::SessionEndHook>> =
+        session_end.into_iter().chain([cleanup]).collect();
+    let manager = Arc::new(manager.with_session_end(Arc::new(EndHooks(end_hooks))));
     let legacy = Arc::new(LegacySessions::default());
     let relay = Arc::new(RedisLegacyRelay::new(
         Arc::clone(&sessions),
@@ -792,6 +867,8 @@ pub(crate) async fn gateway(
             session_store: Some(Arc::new(GatewaySessionStore::new(sessions))),
             legacy,
             relay: Some(relay),
+            peers: Some(peers),
+            sessions: Some(session_flows),
         },
     );
     let router = router.layer(middleware::from_fn_with_state(
@@ -952,10 +1029,12 @@ pub(crate) async fn admin(parts: AdminParts<'_>, tasks: Tasks<'_>) -> Result<Rou
     })
     .await?
     .map(|(connector, _)| connector);
+    let admin_metrics: Arc<dyn McpMetrics> = Arc::new(litellm_ports::telemetry::NoopMcpMetrics);
     user_stack! {
         cfg: cfg, http: http, pools: pools, snapshot: snapshot, redis: redis, keys: keys,
         identity: identity, credentials: credentials, credential_service: credential_service,
-        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio;
+        resolver: resolver, stop: stop, set: set, clock: clock, ids: ids, stdio: stdio,
+        metrics: admin_metrics, notices: None::<Arc<NoticeRouter>>;
         tokens: _tokens, user_credentials: user_credentials,
         upstream_credentials: upstream_credentials, connector: connector
     }

@@ -862,6 +862,14 @@ async fn start(
         jobs.register(job);
     }
     metrics.register_source(
+        "sandbox_instances",
+        Arc::new(
+            litellm_app::mcp::sandbox_instances::SandboxInstanceSource::new(
+                litellm_infra_postgres::sandbox_view::SandboxInstancesView::new(&pools),
+            ),
+        ),
+    );
+    metrics.register_source(
         "jobs",
         Arc::new(jobs.metrics_source(Arc::new(PgJobRunStats::new(&pools)))),
     );
@@ -966,6 +974,12 @@ async fn start(
                     ),
                     auth_headers: identity.auth_headers(),
                     request_log: request_log.clone(),
+
+                    metrics: Arc::clone(&metrics) as Arc<dyn litellm_ports::telemetry::McpMetrics>,
+                    chat: Arc::new(litellm_app::subcall::SubCallRunner::new(Arc::clone(
+                        &inference.services,
+                    ))),
+                    models: Arc::clone(&inference.edge.models),
                 },
                 life.tasks(),
             )

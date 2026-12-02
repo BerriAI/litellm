@@ -484,15 +484,28 @@ where
 /// The result object of a tool call as the protocol carries it. Upstream result fields beyond
 /// `content`, `structuredContent` and `isError` are the pipeline's to keep or drop; this takes the
 /// pipeline's content as it stands.
+/// The `_meta` key of the redacted diagnostics a caller with `admin:read` asked for.
+pub const DEBUG_META_KEY: &str = "litellm/mcp_debug";
+
 fn outcome_value(outcome: &ToolCallOutcome) -> Value {
-    match &outcome.content {
-        Value::Object(map) => {
-            let mut map: Map<String, Value> = map.clone();
-            map.insert("isError".to_owned(), Value::Bool(outcome.is_error));
-            Value::Object(map)
+    let mut map: Map<String, Value> = match &outcome.content {
+        Value::Object(map) => map.clone(),
+        other => {
+            let mut map = Map::new();
+            map.insert("content".to_owned(), other.clone());
+            map
         }
-        other => json!({ "content": other, "isError": outcome.is_error }),
+    };
+    map.insert("isError".to_owned(), Value::Bool(outcome.is_error));
+    if let Some(diagnostics) = &outcome.diagnostics {
+        let meta = map
+            .entry("_meta".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(meta) = meta {
+            meta.insert(DEBUG_META_KEY.to_owned(), diagnostics.clone());
+        }
     }
+    Value::Object(map)
 }
 
 impl<A, P, Cat, Inv, K> McpFlows for McpGateway<A, P, Cat, Inv, K>

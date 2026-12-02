@@ -109,6 +109,30 @@ pub struct IdentifiedSession {
     pub summary: SessionSummary,
 }
 
+/// The resources a downstream session subscribed to, kept with the session record so that the
+/// instance that takes over its stream can listen again. A session that is gone has none: `add`
+/// is `Fenced` for it and `list` is empty.
+pub trait McpSubscriptions: Send + Sync {
+    fn add(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    fn remove(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        uri: &str,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    fn list(
+        &self,
+        sid: &SessionId,
+    ) -> impl Future<Output = Result<Vec<(McpServerId, String)>, McpStoreError>> + Send;
+}
+
 /// Session records in Redis. Atomicity exists only inside one session (`claim_stream`, `create`,
 /// `lease_in_flight`, `terminate`); the owner and organization indexes are advisory, so
 /// `enforce_cap` is best effort and may be overshot by concurrent `initialize` calls.
@@ -382,6 +406,75 @@ pub struct CallContext {
     pub cancel: CancellationToken,
     /// Who the call is made for, which the launch of a stdio server depends on.
     pub caller: CallerScope,
+    /// Set for a call of a server that may ask the gateway for sampling or elicitation: the
+    /// connection then belongs to this one call (it is never pooled), so every request the server
+    /// makes is answered for this call and no other.
+    pub server_requests: Option<ServerRequests>,
+}
+
+/// What an upstream server may ask of the call it is working for (design §8.10.10).
+#[derive(Debug, Clone)]
+pub struct ServerRequests {
+    /// The ledger request id of the tool call, the one the usage of a sampling request is booked
+    /// under as its parent. It is not `CallContext::request_id`.
+    pub ledger_request: litellm_domain::ids::RequestId,
+    pub capabilities: ServerRequestCaps,
+    pub handler: Arc<dyn ServerRequestHandler>,
+}
+
+/// The client capabilities the connection declares to the upstream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerRequestCaps {
+    pub sampling: bool,
+    pub elicitation: bool,
+    pub roots: bool,
+}
+
+/// A refusal the gateway answers an upstream request with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRequestError {
+    pub code: i64,
+    pub message: String,
+}
+
+/// The notifications of an upstream that the gateway passes on while a call runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamNotice {
+    Progress,
+    Message,
+    ToolsListChanged,
+    PromptsListChanged,
+    ResourcesListChanged,
+    ResourceUpdated,
+}
+
+/// A server as an upstream connection knows it: its owner and name, which identify it in the
+/// configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamServerRef {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+}
+
+/// Where the notifications of pooled upstream connections go. A call's own connection answers to
+/// its handler instead.
+pub trait UpstreamNoticeSink: Send + Sync {
+    fn notice(&self, server: &UpstreamServerRef, kind: UpstreamNotice, params: Value);
+}
+
+/// The answers to the requests an upstream makes during one call. Parameters and results are the
+/// MCP JSON as it came, so the gateway never reshapes what it does not decide.
+pub trait ServerRequestHandler: Send + Sync + fmt::Debug {
+    fn create_message<'a>(
+        &'a self,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, ServerRequestError>>;
+
+    fn elicit<'a>(&'a self, params: Value) -> BoxFuture<'a, Result<Value, ServerRequestError>>;
+
+    fn list_roots<'a>(&'a self) -> BoxFuture<'a, Result<Value, ServerRequestError>>;
+
+    fn notice<'a>(&'a self, kind: UpstreamNotice, params: Value) -> BoxFuture<'a, ()>;
 }
 
 /// Who a call is made for, as far as the launch of a stdio server depends on it: the organization
@@ -443,6 +536,19 @@ pub enum CredentialSource {
     Org(OrgId),
     User(UserId),
     Passthrough,
+}
+
+impl CredentialSource {
+    /// The source without any identifier, for diagnostics.
+    pub fn name(&self) -> &'static str {
+        match self {
+            CredentialSource::None => "none",
+            CredentialSource::Platform => "platform",
+            CredentialSource::Org(_) => "org",
+            CredentialSource::User(_) => "user",
+            CredentialSource::Passthrough => "passthrough",
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -561,6 +667,19 @@ pub trait UpstreamClient: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, UpstreamError>>;
 
+    /// The same call with the request `_meta` (a `progressToken`). A transport that cannot carry it
+    /// makes the call without.
+    fn call_tool_with_meta<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Option<Value>,
+        resume: Option<&'a ToolResume>,
+        _meta: Option<Value>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, UpstreamError>> {
+        self.call_tool(name, arguments, resume, cancel)
+    }
+
     fn list_prompts<'a>(
         &'a self,
         cursor: Option<&'a str>,
@@ -600,6 +719,19 @@ pub trait UpstreamClient: Send + Sync {
 
     /// Tells the upstream to stop the request with this id.
     fn cancel<'a>(&'a self, request_id: &'a str) -> BoxFuture<'a, Result<(), UpstreamError>>;
+
+    /// `logging/setLevel` at the upstream. A transport without logging refuses it.
+    fn set_level<'a>(
+        &'a self,
+        _level: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), UpstreamError>> {
+        Box::pin(async {
+            Err(UpstreamError::Protocol(
+                "logging is not supported".to_owned(),
+            ))
+        })
+    }
 }
 
 /// Proof of holding a [`TokenLock`]; only the holder can release it.
@@ -1386,6 +1518,8 @@ pub enum ServerRepoError {
     PrefixTaken,
     #[error("the server changed since it was read")]
     VersionConflict,
+    #[error("the settings are not valid for this server")]
+    InvalidSettings,
     #[error("the server is not waiting for a decision")]
     NotReviewable,
     #[error("the idempotency key was used with a different request")]
@@ -1430,13 +1564,16 @@ pub trait McpServerRepo: Send + Sync {
     ) -> impl Future<Output = Result<McpServerId, ServerRepoError>> + Send;
 
     /// Writes the mutable part of the definition (alias, short prefix, url, protocol, auth, static
-    /// and forwarded headers, visibility, network exposure) when the stored version is
-    /// `expected`, and raises the version and the config version.
+    /// and forwarded headers, visibility, network exposure) and the settings (features, timeout, rpm,
+    /// concurrency) when the stored version is `expected`, and raises the version and the config
+    /// version. A default sampling model group the server's owner cannot use is
+    /// `InvalidSettings`.
     fn update(
         &self,
         audit: &AuditEntry,
         id: McpServerId,
         def: &McpServerDef,
+        settings: &crate::config::ServerSettings,
         expected_version: u64,
         updated_by: UserId,
     ) -> impl Future<Output = Result<crate::config::McpServerRow, ServerRepoError>> + Send;

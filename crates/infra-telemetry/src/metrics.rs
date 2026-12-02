@@ -23,6 +23,7 @@ use prometheus::{
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::mapping::{MappingError, PrometheusConfig, RESERVED_FAMILY_PREFIXES, TenantCounter};
+use crate::mcp::McpFamilies;
 use crate::platform::PlatformFamilies;
 use crate::service::ServiceFamilies;
 use crate::sources::{ScrapeSources, exposition};
@@ -78,6 +79,7 @@ pub struct MetricsRegistry {
     families: Mutex<BTreeMap<&'static str, (&'static [&'static str], CounterVec)>>,
     pub(crate) service: ServiceFamilies,
     pub(crate) platform: PlatformFamilies,
+    pub(crate) mcp: McpFamilies,
     job_polls: CounterVec,
     loop_last_success: GaugeVec,
     loop_failures: CounterVec,
@@ -304,6 +306,7 @@ impl MetricsRegistry {
             families: Mutex::new(BTreeMap::new()),
             service: ServiceFamilies::new(&registry)?,
             platform: PlatformFamilies::new(&registry)?,
+            mcp: McpFamilies::new(&registry)?,
             job_polls: counter(
                 &registry,
                 "litellm_async_job_poll_total",

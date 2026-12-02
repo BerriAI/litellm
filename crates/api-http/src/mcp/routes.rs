@@ -232,6 +232,7 @@ pub(super) async fn admit<F: McpFlows>(
         Authenticated {
             principal,
             scope: scope.clone(),
+            client_ip: ctx.client_ip,
         },
         ctx.client_ip,
     ))
