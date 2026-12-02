@@ -148,6 +148,20 @@ where
             .map_err(|_| OAuthError::unavailable())
     }
 
+    /// Whether the relay of `route` sits on a server whose shared upstream client is confidential.
+    /// A downstream client registered there would be handed a client of the gateway's that the
+    /// gateway cannot let others use, so the registration is refused; an upstream that cannot be
+    /// asked refuses it too.
+    pub async fn shares_confidential_client(&self, route: &RouteScope) -> Result<bool, OAuthError> {
+        let RouteScope::Server(name) = route else {
+            return Ok(false);
+        };
+        self.upstream
+            .confidential_client(name)
+            .await
+            .map_err(|_| OAuthError::unavailable())
+    }
+
     fn flow_key(state: &str) -> String {
         format!("bridge-{}", sha256_hex(state))
     }

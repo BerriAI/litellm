@@ -701,10 +701,19 @@ async fn cli_contract<S: OAuthFlows, A: SessionFlows>(
 async fn register<S: OAuthFlows, A: SessionFlows>(
     State(st): State<OAuthState<S, A>>,
     _admitted: Admitted,
+    path: Option<Path<String>>,
     request: Request,
 ) -> Response {
     if let Err(response) = configured(st.service.as_ref()) {
         return response;
+    }
+    if let Some(Path(server)) = path
+        && let Err(error) = st
+            .service
+            .registration_allowed(&RouteScope::Server(server))
+            .await
+    {
+        return error_body(&error);
     }
     let (parts, body) = request.into_parts();
     let parsed: Result<Value, _> = match crate::session::read_body(body, BODY_LIMIT).await {

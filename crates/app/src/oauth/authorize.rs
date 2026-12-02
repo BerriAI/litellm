@@ -173,6 +173,14 @@ pub trait UpstreamAuthorizer: Send + Sync {
         server: McpServerId,
         refresh: &SecretValue,
     ) -> impl Future<Output = Result<BridgedGrant, UpstreamAuthError>> + Send;
+
+    /// Whether the client the gateway shares with every caller of the platform server `name` at
+    /// its upstream is confidential. A server with no registered client, or an unknown name, is
+    /// not.
+    fn confidential_client(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, UpstreamAuthError>> + Send;
 }
 
 /// The parameters of `GET /authorize`; `route` is the route the request arrived on.
