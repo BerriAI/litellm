@@ -29,7 +29,7 @@ pub async fn flag_breached_attestations<R: SpecAttestationRepo>(
     lease: &LeaderLease,
     paused: &BTreeSet<DeploymentId>,
     deployments: &[DeploymentRow],
-    attested: &dyn Fn(&str) -> Option<AttestedSpec>,
+    attested: &(dyn Fn(&str) -> Option<AttestedSpec> + Sync),
 ) -> Result<Vec<String>, AttestationError> {
     let mut flagged = Vec::new();
     let mut seen = BTreeSet::new();

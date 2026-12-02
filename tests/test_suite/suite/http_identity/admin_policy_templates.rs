@@ -107,7 +107,12 @@ fn router(role: Role, replies: Replies) -> (axum::Router, Arc<AtomicUsize>) {
     };
     let service = Arc::new(PolicyTemplates::new(model, Tester));
     (
-        policy_templates::router(Fixed(actor), service, edge(&[], false, None)),
+        policy_templates::router(
+            Fixed(actor),
+            service,
+            edge(&[], false, None),
+            std::time::Duration::from_secs(15),
+        ),
         calls,
     )
 }

@@ -978,7 +978,6 @@ struct SeenRequest {
 
 struct FixedSpecs {
     content: String,
-    fetched: Arc<AtomicUsize>,
 }
 
 impl OpenApiSpecSource for FixedSpecs {
@@ -1046,7 +1045,6 @@ fn spec_connector(content: &str, policy: UrlPolicy, max_redirects: u8) -> OpenAp
         HttpClients::new(HttpConfig::default()).unwrap(),
         Arc::new(FixedSpecs {
             content: content.to_owned(),
-            fetched: Arc::new(AtomicUsize::new(0)),
         }),
         OpenApiConfig {
             global_policy: policy,

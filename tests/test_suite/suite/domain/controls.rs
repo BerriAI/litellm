@@ -1742,7 +1742,7 @@ fn each_cache_control_needs_its_own_entry_in_the_key_list() {
             "cache.max_age",
         ),
     ];
-    for (entry, request, path) in cases {
+    for (entry, request, path) in cases.clone() {
         assert!(
             check(request.clone(), &listed(&[entry])).is_ok(),
             "{entry} listed allows {path}"

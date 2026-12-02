@@ -1832,13 +1832,14 @@ async fn concurrent_callers_of_a_sampling_server_each_get_their_own_sampling_req
         let pipeline = Rig::pipeline(&rig.stack, &rig.up, &rig.catalog, admission)
             .with_server_requests(Arc::new(services));
         let (a, b) = (rig.principal.clone(), other_caller(&rig));
-        let call = |principal: &McpPrincipal| {
+        let call = async |principal: &McpPrincipal| {
             pipeline.call(
                 principal,
                 &RouteScope::Aggregate,
                 Rig::request("echo", json!({"text": "x"})),
                 CancellationToken::new(),
             )
+            .await
         };
         let (first, second) = tokio::join!(call(&a), call(&b));
         let (first, second) = (first.unwrap(), second.unwrap());
@@ -2149,7 +2150,7 @@ async fn concurrent_calls_get_only_their_own_upstream_progress_under_their_own_t
             .with_server_requests(Arc::new(services));
         let a = in_session(rig.principal.clone(), "sess-a");
         let b = in_session(other_caller(&rig), "sess-b");
-        let call = |principal: &McpPrincipal, token: Value| {
+        let call = async |principal: &McpPrincipal, token: Value| {
             let mut request = Rig::request("echo", json!({"text": "x"}));
             request.meta = Some(litellm_app::mcp::call::RequestMeta {
                 progress_token: Some(token),
@@ -2161,6 +2162,7 @@ async fn concurrent_calls_get_only_their_own_upstream_progress_under_their_own_t
                 request,
                 CancellationToken::new(),
             )
+            .await
         };
         let (first, second) = tokio::join!(call(&a, json!("token-a")), call(&b, json!(7)));
         first.unwrap();
@@ -2622,7 +2624,7 @@ mod tool_policy {
             assert_eq!(record.org_id, Some(rig.principal.principal.org));
             assert_eq!(record.team_id, Some(rig.principal.principal.team));
             assert_eq!(
-                record.cost_display.map(|c| c.to_string()),
+                record.cost_display.map(|c| c.amount().normalize().to_string()),
                 Some("0.25".to_owned())
             );
             assert_eq!(
@@ -2769,7 +2771,7 @@ mod tool_policy {
                 litellm_domain::request_log::Outcome::RejectedForbidden
             );
             assert_eq!(
-                record.cost_display.map(|c| c.to_string()),
+                record.cost_display.map(|c| c.amount().normalize().to_string()),
                 Some("0".to_owned())
             );
             rig.close().await;

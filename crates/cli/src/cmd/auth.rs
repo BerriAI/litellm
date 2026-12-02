@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use super::Ctx;
 use crate::exit::CliError;
 use crate::oauth::{self, AuthError, DeviceStart};
-use crate::store::{CredentialStore, StoredCredentials};
+use crate::store::StoredCredentials;
 
 #[derive(Debug, Args)]
 pub struct LoginArgs {

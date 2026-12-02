@@ -8,6 +8,7 @@ mod backup;
 mod ledger_check;
 mod maintenance;
 mod pg_failover;
+mod privileged_steps;
 mod redis_loss;
 mod rollback;
 mod rolling;

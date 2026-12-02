@@ -409,6 +409,7 @@ fn caller(
             .map(|name| HeaderName::from_bytes(name.as_bytes()).unwrap())
             .collect::<HashSet<_>>(),
         headers: map,
+        client_ip: None,
     }
 }
 

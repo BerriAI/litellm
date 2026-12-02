@@ -248,6 +248,7 @@ impl<'a> Caller<'a> {
         hasher.update(server.to_string().as_bytes());
         Caller {
             user: None,
+            service_account: None,
             idp: None,
             downstream: None,
             headers,

@@ -26,7 +26,7 @@ pub trait AccessToken: Send + Sync {
 }
 
 /// The names of the two metadata headers of a backend.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MetaNames {
     pub stored_at_ms: HeaderName,
     pub ttl_s: HeaderName,

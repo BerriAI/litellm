@@ -2441,9 +2441,9 @@ struct HeldListen<B, L, E, Ck, G>
 where
     B: litellm_ports::billing::BillingRepo + Clone + 'static,
     L: litellm_ports::limits::RateLimiter + litellm_ports::limits::ConcurrencyLimiter + 'static,
-    E: litellm_ports::end_users::EndUserRepo,
-    Ck: litellm_ports::clock::Clock,
-    G: litellm_ports::clock::IdGen,
+    E: litellm_ports::end_users::EndUserRepo + 'static,
+    Ck: litellm_ports::clock::Clock + 'static,
+    G: litellm_ports::clock::IdGen + 'static,
 {
     service: Arc<crate::admission::AdmissionService<B, L, E, Ck, G>>,
     ticket: std::sync::Mutex<Option<crate::admission::Ticket>>,
@@ -2453,9 +2453,9 @@ impl<B, L, E, Ck, G> Drop for HeldListen<B, L, E, Ck, G>
 where
     B: litellm_ports::billing::BillingRepo + Clone + 'static,
     L: litellm_ports::limits::RateLimiter + litellm_ports::limits::ConcurrencyLimiter + 'static,
-    E: litellm_ports::end_users::EndUserRepo,
-    Ck: litellm_ports::clock::Clock,
-    G: litellm_ports::clock::IdGen,
+    E: litellm_ports::end_users::EndUserRepo + 'static,
+    Ck: litellm_ports::clock::Clock + 'static,
+    G: litellm_ports::clock::IdGen + 'static,
 {
     fn drop(&mut self) {
         let Some(ticket) = locked(&self.ticket).take() else {
@@ -2831,7 +2831,7 @@ where
         uri: &'a str,
     ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
         Box::pin(async move {
-            let (sid, session) = self.captured(session);
+            let (sid, _) = self.captured(session);
             let server = self
                 .subscriptions
                 .held_server(&sid, uri)

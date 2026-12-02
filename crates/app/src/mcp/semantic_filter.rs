@@ -711,6 +711,7 @@ impl<A: ApiAuthentication + 'static> ToolEmbedder for UnbookedEmbedder<A> {
                 priced_as: PricedAs {
                     provider: embedded.provider,
                     model: embedded.model,
+                    unit_prices: Default::default(),
                 },
             })
         })
@@ -796,6 +797,7 @@ where
                 upstream_credential: None,
                 consumed: Default::default(),
                 headers,
+                client_ip: None,
             };
             let visible = match self.catalog.all_tools(&principal, &scope).await {
                 Ok(visible) => visible,

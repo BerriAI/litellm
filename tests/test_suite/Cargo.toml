@@ -59,6 +59,7 @@ name = "fake_harness_cli"
 path = "bin/fake_harness_cli.rs"
 
 [dependencies]
+zeroize.workspace = true
 litellm-sandbox-runner.workspace = true
 litellm-infra-sandbox-client.workspace = true
 rsa.workspace = true
@@ -167,7 +168,6 @@ rsa.workspace = true
 p256.workspace = true
 p384.workspace = true
 p521.workspace = true
-zeroize.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
 http-body-util.workspace = true

@@ -816,7 +816,7 @@ fn k6_scenario_scripts_parse_under_k6_inspect() {
         let mut command = std::process::Command::new("k6");
         command.arg("inspect");
         for setting in settings {
-            command.args(["-e", setting]);
+            command.args(["-e", &setting]);
         }
         let out = command.arg(workspace_root().join(script)).output().unwrap();
         assert!(

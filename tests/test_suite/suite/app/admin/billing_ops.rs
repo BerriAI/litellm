@@ -570,7 +570,7 @@ async fn the_first_take_over_of_a_lease_keeps_the_previous_owner_and_the_time() 
             let pool = l.pool.clone();
             async move {
                 sqlx::query!(
-                    "SELECT lease_owner, taken_over_from, taken_over_at FROM billing_operations
+                    "SELECT lease_owner, taken_over_from, taken_over_at::text AS taken_over_at FROM billing_operations
                       WHERE id = $1",
                     to_uuid(op.ulid())
                 )

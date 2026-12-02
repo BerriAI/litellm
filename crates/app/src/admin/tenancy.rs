@@ -825,7 +825,6 @@ where
             .allowed_agents
             .iter()
             .flatten()
-            .flatten()
             .any(|agents| agents.len() > litellm_domain::platform::limits::MAX_ALLOWED_AGENTS)
         {
             return Err(TenancyError::Validation(

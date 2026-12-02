@@ -494,7 +494,7 @@ async fn update<Au: AdminAuthority, S: ServerFlows>(
         .unwrap_or_default();
     let row = st
         .service
-        .update(&caller.actor, id, definition(body)?, version, patch)
+        .update(&caller.actor, id, definition(body)?, patch, version)
         .await?;
     Ok(ok(&row_json(&row)?))
 }

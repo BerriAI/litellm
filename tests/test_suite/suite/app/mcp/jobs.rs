@@ -79,6 +79,7 @@ fn server(name: &str, transport: UpstreamTransport, auth: UpstreamAuth) -> McpSe
         rpm: None,
         max_concurrent_requests: None,
         version: 1,
+        features: Default::default(),
     }
 }
 
@@ -499,7 +500,7 @@ fn refresh_job(
     max_bytes: u64,
 ) -> OpenApiSpecRefresh<MemoryStore, HttpDocumentFetcher, SystemClock> {
     OpenApiSpecRefresh {
-        store: Arc::clone(store),
+        store: store.clone(),
         fetcher: fetcher(policy),
         clock: SystemClock,
         max_bytes,
@@ -782,7 +783,7 @@ async fn grant(pool: &sqlx::PgPool, client_id: &str, user: Ulid, expires: &str) 
         "INSERT INTO oauth_grants (id, family_id, client_id, user_id, kind, scopes, resource,
                                    refresh_token_sha256, expires_at)
          VALUES ($1, $1, $2, $3, 'mcp', ARRAY['mcp'], 'https://gw.example.test/mcp',
-                 sha256(convert_to($1::text, 'UTF8')), now() + $4::text::interval)",
+                 sha256(convert_to(($1::uuid)::text, 'UTF8')), now() + $4::text::interval)",
         to_uuid(Ulid::new()),
         client_id,
         to_uuid(user),

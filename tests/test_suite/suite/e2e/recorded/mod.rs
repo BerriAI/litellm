@@ -228,15 +228,13 @@ pub(crate) fn cells_recorded(test: &str, cells: &[&str]) -> bool {
 /// such as an overloaded attempt, or a continuation exchange.
 pub(crate) fn shape_missing(test: &str, what: &str) {
     let missing = format!("recorded samples: {what}");
-    drop(
-        live::evaluate(
-            live::mode().unwrap(),
-            test,
-            &[&missing],
-            live::skip_log().unwrap(),
-        )
-        .unwrap(),
-    );
+    live::evaluate(
+        live::mode().unwrap(),
+        test,
+        &[&missing],
+        live::skip_log().unwrap(),
+    )
+    .unwrap();
 }
 
 /// Runs every sample of `cell` that `scenarios` gives scenarios for through the gateway, each

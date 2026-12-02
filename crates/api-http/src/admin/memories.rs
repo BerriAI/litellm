@@ -12,7 +12,7 @@ use litellm_app::platform::memory::{
     AdminMemory, AdminMemoryEdit, MemoryAdminError, MemoryAdminFlows,
 };
 use litellm_domain::ids::{MemoryId, OrgId, TeamId, UserId};
-use litellm_ports::platform::MemoryAdminFilter;
+use litellm_app::platform::memory::MemoryAdminFilter;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 

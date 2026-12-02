@@ -31,6 +31,8 @@ pub(super) fn semantic_cache_policy(embedding: ModelGroupId) -> CachePolicy {
             threshold_milli: ThresholdMilli::try_from(900).unwrap(),
             embedding_group: embedding,
         }),
+        cache_control_injection_points: Vec::new(),
+        auto_cache_control: false,
     }
 }
 

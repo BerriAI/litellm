@@ -48,6 +48,7 @@ pub(crate) fn mcp_principal(tool_search: TriState) -> McpPrincipal {
         project: None,
         user: None,
         service_account: None,
+        agent: None,
         membership: None,
         scopes: BTreeSet::from([KeyScope::Inference]),
         key_admission: KeyAdmission::default(),
@@ -80,6 +81,7 @@ pub(crate) fn mcp_principal(tool_search: TriState) -> McpPrincipal {
         upstream_credential: None,
         consumed: HashSet::new(),
         headers: HeaderMap::new(),
+        client_ip: None,
     }
 }
 

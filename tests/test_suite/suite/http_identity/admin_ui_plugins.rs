@@ -34,7 +34,7 @@ pub(super) struct Handles {
 
 const CAP: usize = 1024;
 
-pub(super) fn routes<Au: AdminAuthority, A: ApiAuthentication>(
+pub(super) fn routes<Au: AdminAuthority, A: ApiAuthentication + 'static>(
     base: &Base,
     auth: Au,
     edge: PublicEdge,
@@ -514,6 +514,7 @@ async fn a_write_authorized_by_a_claim_keeps_its_method_and_counts_in_the_write_
         read_per_min: 1000,
         write_per_min: 3,
         expensive_per_min: 1000,
+        invitation_per_min: 1000,
     };
     let rig = AdminRig::with_throttle("ui_plugins_write_throttle", limits).await;
     let admin = rig

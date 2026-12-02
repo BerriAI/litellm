@@ -696,6 +696,7 @@ where
                 upstream_credential: None,
                 consumed,
                 headers,
+                client_ip: None,
             })
         })
     }
@@ -1032,7 +1033,8 @@ impl<A: ApiAuthentication + 'static> ToolLoopService<A> {
         };
         let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
         let include_usage = body
-            .pointer("/stream_options/include_usage")
+            .get("stream_options")
+            .and_then(|options| options.get("include_usage"))
             .and_then(Value::as_bool)
             == Some(true);
         let ident = Ident {

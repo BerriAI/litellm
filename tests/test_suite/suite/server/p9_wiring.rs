@@ -10,6 +10,7 @@ use super::config::check_config;
 use super::p3_wiring::{Live, Setup, post_request, send};
 use super::p6_wiring::{ADMIN_EMAIL, MASTER, http, with_master_key};
 use super::{Fixture, STARTUP, set, str_field};
+use litellm_infra_postgres::ids::to_uuid;
 
 fn rag_config(fx: &Fixture, key: &str, value: toml::Value) -> String {
     let mut config = fx.config();

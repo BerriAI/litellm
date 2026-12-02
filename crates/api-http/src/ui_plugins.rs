@@ -34,7 +34,7 @@ const VERIFY_DENIED: &str = "ui_plugin_token_denied";
 
 /// The state of `verify-token`: the plugin use cases and the IP failure throttle of the gateway's
 /// authentication, which a plugin's key guesses count against like any other credential's.
-struct PluginSide<P, A> {
+pub(crate) struct PluginSide<P, A> {
     service: Arc<P>,
     ip_gate: Arc<A>,
     edge: PublicEdge,
@@ -54,7 +54,7 @@ pub fn router<Au, P, A>(auth: Au, service: Arc<P>, edge: PublicEdge, ip_gate: Ar
 where
     Au: AdminAuthority,
     P: UiPluginFlows,
-    A: ApiAuthentication,
+    A: ApiAuthentication + 'static,
 {
     // The methods a plugin's own routes can use; HEAD rides on GET.
     let proxied = || {

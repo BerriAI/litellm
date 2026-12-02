@@ -691,6 +691,7 @@ fn authorize_request(client: &str) -> AuthorizeRequest {
         scope: Some("mcp".to_owned()),
         resource: None,
         route: RouteScope::Aggregate,
+        team: None,
     }
 }
 
@@ -1457,7 +1458,7 @@ mod gateway_ask {
     use litellm_app::auth::{ApiCredentials, RequestContext};
     use litellm_app::mcp::McpPrincipal;
     use litellm_app::mcp::call::ToolCallRequest;
-    use litellm_app::mcp::features::{DownstreamPeer, PeerError, PeerRegistry};
+    use litellm_app::mcp::features::{PeerError, PeerRegistry};
     use litellm_app::mcp::session::{
         ListedTools, McpAccessError, McpFlowError, McpFlows, ToolReply,
     };

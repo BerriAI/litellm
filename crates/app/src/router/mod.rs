@@ -98,10 +98,10 @@ pub struct RouteRequest<'a> {
     pub excluded: &'a BTreeSet<DeploymentId>,
     /// The `User-Agent` the client sent, matched by the tag regex fallback (§8.24.8).
     pub user_agent: Option<String>,
-    /// The managed resources the request references: only a deployment with an active binding
-    /// of each of them is a candidate (§8.18.7.3).
     /// The request's `metadata.lar1` (§8.24.6), read by the `lar1` strategy only.
     pub lar1: Option<Lar1Meta>,
+    /// The managed resources the request references: only a deployment with an active binding
+    /// of each of them is a candidate (§8.18.7.3).
     pub resources: &'a ResourceRefSet,
 }
 

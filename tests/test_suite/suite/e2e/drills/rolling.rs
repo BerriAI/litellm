@@ -40,7 +40,7 @@ async fn drain(server: &ServerProcess) -> serde_json::Value {
         .await
         .unwrap();
     assert_eq!(reply.status().as_u16(), 200);
-    reply.json().await.unwrap()
+    serde_json::from_slice(&reply.bytes().await.unwrap()).unwrap()
 }
 
 /// Rolls `server` while `other_port` keeps serving: a call is in flight, the drain waits for it,
@@ -166,7 +166,7 @@ async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
         .await
         .unwrap();
     let status = created.status().as_u16();
-    let body: serde_json::Value = created.json().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&created.bytes().await.unwrap()).unwrap();
     assert!(status == 200 || status == 202, "{status} {body}");
     let id = body["id"].as_str().unwrap().to_owned();
     upstream.wait_for_calls(1).await;
@@ -183,7 +183,8 @@ async fn rolling_restart_fails_a_background_response_that_outlasts_the_grace() {
             .send()
             .await
             .unwrap();
-        let read: serde_json::Value = read.json().await.unwrap_or_default();
+        let read: serde_json::Value =
+            serde_json::from_slice(&read.bytes().await.unwrap_or_default()).unwrap_or_default();
         if read["status"] == "failed" {
             break read;
         }

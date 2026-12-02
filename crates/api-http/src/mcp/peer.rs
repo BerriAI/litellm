@@ -10,9 +10,10 @@ use litellm_app::mcp::features::{
     ClientCaps, DownstreamPeer, ELICITATION_METHOD, MESSAGE_NOTIFICATION, PROGRESS_NOTIFICATION,
     PeerError, RESOURCE_UPDATED, ROOTS_METHOD, SAMPLING_METHOD,
 };
+#[allow(deprecated, reason = "sampling and logging are deprecated in the newest protocol, older clients still use them")]
+use rmcp::model::{CreateMessageRequestParams, LoggingMessageNotificationParam};
 use rmcp::model::{
-    CreateMessageRequestParams, ElicitRequestParams, LoggingMessageNotificationParam,
-    ProgressNotificationParam, ResourceUpdatedNotificationParam,
+    ElicitRequestParams, ProgressNotificationParam, ResourceUpdatedNotificationParam,
 };
 use rmcp::service::{Peer, RoleServer, ServiceError, SubscriptionSendError, SubscriptionSink};
 use serde::Serialize;
@@ -179,6 +180,7 @@ fn listen_error(error: SubscriptionSendError) -> PeerError {
         SubscriptionSendError::SubscriptionClosed | SubscriptionSendError::Service(_) => {
             PeerError::Disconnected
         }
+        _ => PeerError::Disconnected,
     }
 }
 

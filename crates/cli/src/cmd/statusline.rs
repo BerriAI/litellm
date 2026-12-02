@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::Ctx;
 use super::agents::{Agent, integration_key_name};
 use crate::oauth::now_seconds;
-use crate::store::{CredentialStore, write_private};
+use crate::store::write_private;
 
 /// A session's answer is asked of the gateway at most once per this many seconds.
 pub const CACHE_TTL_SECONDS: u64 = 5;

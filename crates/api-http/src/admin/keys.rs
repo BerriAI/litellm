@@ -512,11 +512,14 @@ async fn bulk_update<Au: AdminAuthority, V: KeyViewFlows>(
     for item in body.items {
         let outcome = match path_id::<ApiKeyId>(&item.id) {
             Err(error) => Err(error),
-            Ok(id) => st
-                .service
-                .update(&caller.actor, id, item.version, item.patch.into())
-                .await
-                .map_err(AdminError::from),
+            Ok(id) => match KeyPatch::try_from(item.patch) {
+                Err(error) => Err(error),
+                Ok(patch) => st
+                    .service
+                    .update(&caller.actor, id, item.version, patch)
+                    .await
+                    .map_err(AdminError::from),
+            },
         };
         results.push(match outcome {
             Ok(version) => json!({"id": item.id, "ok": true, "version": version}),

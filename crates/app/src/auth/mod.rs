@@ -1325,6 +1325,7 @@ pub fn billed_principal(
         project: scope.project,
         user: scope.user,
         service_account: None,
+        agent: None,
         membership: None,
         scopes: scopes.clone(),
         key_admission: KeyAdmission::default(),

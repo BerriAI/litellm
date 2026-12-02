@@ -14,7 +14,7 @@ use litellm_app::platform::claude_code_marketplace::{
     NewPlugin, PluginAdminFlows, PluginError, PluginSubmission,
 };
 use litellm_domain::ids::{ClaudeCodePluginId, OrgId};
-use litellm_ports::platform::ClaudeCodePlugin;
+use litellm_app::platform::claude_code_marketplace::ClaudeCodePlugin;
 use serde::Deserialize;
 use serde_json::Value;
 

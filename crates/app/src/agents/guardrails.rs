@@ -83,7 +83,7 @@ impl SnapshotAgentGuardrails {
         }
     }
 
-    async fn check_one(&self, principal: &Principal, name: &str, text: &str) -> GuardrailAnswer {
+    async fn check_one(&self, principal: &Principal, name: &str, (mode, text): (Mode, &str)) -> GuardrailAnswer {
         let snapshot = self.snapshot.load();
         let Some(row) = guardrail(&snapshot, principal.org, name) else {
             tracing::error!(event = "agent_guardrail_missing", guardrail = name);

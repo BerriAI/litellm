@@ -182,7 +182,7 @@ fn reasoning_override_needs_two_hits_and_the_min_score() {
     assert!(classified.reasoning_override);
 }
 
-fn artifact_json(extra: Value) -> Value {
+fn artifact_json(extra: Value) -> String {
     let mut base = json!({
         "schema_version": 1,
         "global_statistics": [
@@ -195,7 +195,7 @@ fn artifact_json(extra: Value) -> Value {
     if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
         base.extend(extra.clone());
     }
-    base
+    base.to_string()
 }
 
 #[test]

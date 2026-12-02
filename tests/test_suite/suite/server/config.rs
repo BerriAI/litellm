@@ -600,12 +600,12 @@ async fn body_retention_cap_is_configurable_and_at_least_one_day() {
     );
 }
 
-fn set_text(config: &mut toml::Value, path: &str, value: &str) {
+fn set_text(config: &mut toml::Table, path: &str, value: &str) {
     set(config, path, toml::Value::String(value.to_owned()));
 }
 
 /// `check-config` of the base config with `edit` applied: the exit code and stderr.
-fn cache_config(case: &str, edit: impl Fn(&mut toml::Value)) -> (Option<i32>, String) {
+fn cache_config(case: &str, edit: impl Fn(&mut toml::Table)) -> (Option<i32>, String) {
     let fx = Fixture::new(case);
     let mut config = fx.config();
     edit(&mut config);
@@ -615,7 +615,7 @@ fn cache_config(case: &str, edit: impl Fn(&mut toml::Value)) -> (Option<i32>, St
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn semantic_cache_section_needs_its_backend_settings() {
-    let ok = |case: &str, edit: &dyn Fn(&mut toml::Value)| cache_config(case, edit);
+    let ok = |case: &str, edit: &dyn Fn(&mut toml::Table)| cache_config(case, edit);
     let (code, stderr) = ok("server_cache_semantic_redis", &|c| {
         set_text(c, "cache.semantic.backend", "redis")
     });
@@ -662,7 +662,7 @@ async fn semantic_cache_section_needs_its_backend_settings() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn object_cache_section_validates_bucket_region_and_credentials() {
-    let s3 = |c: &mut toml::Value| {
+    let s3 = |c: &mut toml::Table| {
         set_text(c, "cache.object.backend", "s3");
         set_text(
             c,
@@ -675,7 +675,7 @@ async fn object_cache_section_validates_bucket_region_and_credentials() {
     let (code, stderr) = cache_config("server_cache_object_s3", s3);
     assert_eq!(code, Some(0), "{stderr}");
 
-    let refused: Vec<(&str, Box<dyn Fn(&mut toml::Value)>, &str)> = vec![
+    let refused: Vec<(&str, Box<dyn Fn(&mut toml::Table)>, &str)> = vec![
         (
             "region_missing",
             Box::new(|c| {
@@ -764,7 +764,7 @@ async fn object_cache_section_validates_bucket_region_and_credentials() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn semantic_payload_cap_and_flush_bounds_are_validated() {
-    let qdrant = |c: &mut toml::Value| {
+    let qdrant = |c: &mut toml::Table| {
         set_text(c, "cache.semantic.backend", "qdrant");
         set_text(
             c,
@@ -815,7 +815,7 @@ async fn semantic_payload_cap_and_flush_bounds_are_validated() {
         assert_ne!(code, Some(0), "{name}: {stderr}");
     }
 
-    let s3 = |c: &mut toml::Value| {
+    let s3 = |c: &mut toml::Table| {
         set_text(c, "cache.object.backend", "s3");
         set_text(
             c,

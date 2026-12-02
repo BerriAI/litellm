@@ -22,7 +22,7 @@ use litellm_app::platform::claude_code_marketplace::{
     KeySource, MarketplaceError, MarketplaceFlows,
 };
 use litellm_domain::platform::marketplace::marketplace_entry;
-use litellm_ports::platform::{ClaudeCodePlugin, MarketplaceReader};
+use litellm_app::platform::claude_code_marketplace::{ClaudeCodePlugin, MarketplaceReader};
 use litellm_util::secret::SecretValue;
 use serde::Serialize;
 use serde_json::Value;

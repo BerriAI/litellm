@@ -237,6 +237,7 @@ impl BridgeMcp for ScriptedMcp {
                     calls: 1,
                     cost: litellm_domain::money::Money::ZERO,
                 },
+                diagnostics: None,
             })
         })
     }

@@ -570,7 +570,7 @@ async fn run_gateway(
     routing.fallbacks = fallbacks;
     let policy = GroupPolicy {
         routing,
-        cache: scenario.cache,
+        cache: scenario.cache.clone(),
         ..GroupPolicy::default()
     };
     create_group(
