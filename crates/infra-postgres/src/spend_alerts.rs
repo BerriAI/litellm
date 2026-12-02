@@ -8,9 +8,9 @@ use std::str::FromStr;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use jiff::civil::Date;
-use litellm_domain::ids::{ModelGroupId, OrgId, UserId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId, UserId};
 use litellm_ports::alerting::{
-    FallbackStat, ProjectedAccount, RankBy, SpendAlertSource, SpendRank, UserSpend,
+    DeploymentDay, FallbackStat, ProjectedAccount, RankBy, SpendAlertSource, SpendRank, UserSpend,
 };
 use litellm_ports::integration::RepoError;
 use rust_decimal::Decimal;
@@ -171,6 +171,38 @@ impl SpendAlertSource for PgSpendAlerts {
                         requested: ModelGroupId::new(from_uuid(row.requested)),
                         served: ModelGroupId::new(from_uuid(row.served)),
                         requests: count(row.requests)?,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn deployment_days(&self, day: Date) -> BoxFuture<'_, Result<Vec<DeploymentDay>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                r#"SELECT deployment_id AS "deployment_id!",
+                          COALESCE(sum(requests), 0)::bigint AS "requests!",
+                          COALESCE(sum(errors), 0)::bigint AS "errors!",
+                          COALESCE(sum(duration_ms_sum), 0)::bigint AS "duration_ms_sum!",
+                          COALESCE(sum(output_tokens), 0)::bigint AS "output_tokens!"
+                     FROM request_rollups
+                    WHERE day = $1::text::date AND deployment_id IS NOT NULL
+                    GROUP BY deployment_id
+                   HAVING sum(requests) > 0
+                    ORDER BY deployment_id"#,
+                day_text(day)
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            rows.into_iter()
+                .map(|row| {
+                    Ok(DeploymentDay {
+                        deployment: DeploymentId::new(from_uuid(row.deployment_id)),
+                        requests: count(row.requests)?,
+                        errors: count(row.errors)?,
+                        duration_ms_sum: count(row.duration_ms_sum)?,
+                        output_tokens: count(row.output_tokens)?,
                     })
                 })
                 .collect()
