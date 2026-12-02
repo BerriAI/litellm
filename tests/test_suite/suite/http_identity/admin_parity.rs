@@ -53,7 +53,7 @@ fn documented() -> BTreeSet<(String, String)> {
         .collect()
 }
 
-fn check(names: &[&str]) {
+pub(super) fn check(names: &[&str]) {
     let design = design();
     let documented = documented();
     for name in names {

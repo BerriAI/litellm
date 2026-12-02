@@ -92,6 +92,7 @@ const GROUPS: [(u8, &[&str]); 13] = [
         33,
         &[
             "g33-analytics",
+            "g33-audit",
             "g33-billing",
             "g33-spend-logs",
             "g33-spend",
