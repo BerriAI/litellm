@@ -419,6 +419,7 @@ _SCANNED_TOOL_SEARCH_NAME: Final = "tool_search"
 _TOOL_SEARCH_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RAW_ITEMS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 _STREAM_EVENT_TYPE_ADAPTER: Final = TypeAdapter(str)
+_STREAM_EVENT_ADAPTER: Final = TypeAdapter(object)
 _TOOL_CALL_PAYLOAD_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
     {"function_call": "arguments", "custom_tool_call": "input"}
 )
@@ -1851,7 +1852,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             return responses_so_far
 
         unchecked_final_chunk: Final = responses_so_far[-1]
-        final_chunk: Final[object] = unchecked_final_chunk
+        final_chunk: Final = _STREAM_EVENT_ADAPTER.validate_python(unchecked_final_chunk)
         # Accept both plain dicts and Pydantic models (BaseLiteLLMOpenAIResponseObject
         # exposes a .get() shim, so all the .get() calls below work for both).
         if not has_attributes(final_chunk, _StreamEventFields, "get"):
@@ -2029,11 +2030,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         string_so_far: Final = self.get_streaming_string_so_far(responses_so_far)
         if string_so_far:
             fallback_inputs: Final = GenericGuardrailAPIInputs(texts=[string_so_far])
-            response_model = (
-                unchecked_final_chunk.get("response", {}).get("model")
-                if isinstance(unchecked_final_chunk.get("response"), dict)
-                else None
+            fallback_envelope: Final[ResponseOutputEnvelope | None] = (
+                unchecked_final_chunk.get("response") if isinstance(final_chunk.get("response"), dict) else None
             )
+            response_model = fallback_envelope.get("model") if fallback_envelope is not None else None
             if response_model:
                 fallback_inputs["model"] = response_model
             fallback_outputs: Final = await guardrail_to_apply.apply_guardrail(
