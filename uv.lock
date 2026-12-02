@@ -5467,7 +5467,7 @@ requires-dist = [
 provides-extras = ["switchyard", "proxy", "cli", "extra-proxy", "utils", "mcp", "saml", "semantic-router", "mlflow", "grpc", "stt-vertex-chirp", "stt-nvidia-riva", "google", "bedrock-realtime", "proxy-runtime"]
 
 [package.metadata.requires-dev]
-admin-mcp = [{ name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/cae4a347de96d7927032ef3daa310cf78f9b08da.tar.gz" }]
+admin-mcp = [{ name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/18720548b47989808ac773e1d010d3c8a33ae748.tar.gz" }]
 benchmarks = [
     { name = "a2a-sdk", specifier = "==1.1.0" },
     { name = "mcp", specifier = ">=2.3.0,<3" },
@@ -5570,7 +5570,7 @@ proxy-dev = [
     { name = "backports-zstd", marker = "python_full_version < '3.14'", specifier = "==1.8.0" },
     { name = "httptools", specifier = ">=0.7.1,<0.8" },
     { name = "hypercorn", specifier = "==0.17.3" },
-    { name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/cae4a347de96d7927032ef3daa310cf78f9b08da.tar.gz" },
+    { name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/18720548b47989808ac773e1d010d3c8a33ae748.tar.gz" },
     { name = "nemo-switchyard", specifier = "==0.4.0a1" },
     { name = "opentelemetry-api", specifier = "==1.45.2" },
     { name = "opentelemetry-exporter-otlp", specifier = "==1.45.2" },
@@ -5587,14 +5587,14 @@ proxy-dev = [
 [[package]]
 name = "litellm-admin-mcp"
 version = "0.1.0"
-source = { url = "https://github.com/BerriAI/liteadmin-mcp/archive/cae4a347de96d7927032ef3daa310cf78f9b08da.tar.gz" }
+source = { url = "https://github.com/BerriAI/liteadmin-mcp/archive/18720548b47989808ac773e1d010d3c8a33ae748.tar.gz" }
 dependencies = [
     { name = "httpx2" },
     { name = "jsonschema" },
     { name = "mcp" },
     { name = "uvicorn" },
 ]
-sdist = { hash = "sha256:91821377e7958ddbdb4a77521a40a839af379a7b138b24211b28adf09b839738" }
+sdist = { hash = "sha256:873ac873be47c53b363fd295e31fcaecb5c6cb54f0cc7311e4091b77080d80b2" }
 
 [package.metadata]
 requires-dist = [
