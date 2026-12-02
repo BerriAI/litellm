@@ -312,6 +312,7 @@ _SERIES_CLEANUP_INTERVAL: Final[TypeAdapter[float]] = TypeAdapter(Annotated[floa
 _DEFAULT_SERIES_CLEANUP_INTERVAL_SECONDS: Final = 60.0
 _ADDITIONAL_HEADERS: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
 _LOGGED_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_KWARG_VALUE: Final[TypeAdapter[object]] = TypeAdapter(object)
 _NO_LOGGED_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -1721,17 +1722,37 @@ class PrometheusLogger(CustomLogger):
         return resolved_labels
 
     @staticmethod
-    def _guardrail_is_additive(info: StandardLoggingGuardrailInformation) -> bool:
+    def _guardrail_mode_values(info: StandardLoggingGuardrailInformation) -> frozenset[str]:
         mode: Final = info.get("guardrail_mode")
         modes: Final = mode if isinstance(mode, list) else [mode]
-        mode_values: Final = frozenset(
-            m.value if isinstance(m, GuardrailEventHooks) else m for m in modes if isinstance(m, str)
-        )
+        return frozenset(m.value if isinstance(m, GuardrailEventHooks) else m for m in modes if isinstance(m, str))
+
+    @staticmethod
+    def _guardrail_is_additive(info: StandardLoggingGuardrailInformation) -> bool:
+        mode_values: Final = PrometheusLogger._guardrail_mode_values(info)
         return bool(mode_values) and mode_values <= PrometheusLogger._ADDITIVE_GUARDRAIL_MODES
+
+    @staticmethod
+    def _guardrail_started_at(info: Mapping[str, object]) -> float | None:
+        started_at: Final = info.get("start_time")
+        return started_at if isinstance(started_at, (int, float)) else None
+
+    @staticmethod
+    def _guardrail_ran_before_llm_call(
+        info: StandardLoggingGuardrailInformation, llm_call_started_at: float | None
+    ) -> bool:
+        """A guardrail configured for both pre_call and post_call logs both modes on
+        each run, so its start time decides which side of the LLM call it ran on."""
+        started_at: Final = PrometheusLogger._guardrail_started_at(info)
+        if started_at is not None and llm_call_started_at is not None:
+            return started_at < llm_call_started_at
+        return PrometheusLogger._guardrail_mode_values(info) == frozenset((GuardrailEventHooks.pre_call.value,))
 
     @staticmethod
     def _get_guardrail_overhead_seconds(
         standard_logging_payload: StandardLoggingPayload,
+        overhead_starts_at_proxy_receive: bool = False,
+        llm_call_started_at: float | None = None,
     ) -> float:
         """Seconds of additive guardrail time (pre/post-call only) on the payload.
 
@@ -1743,6 +1764,9 @@ class PrometheusLogger(CustomLogger):
 
         guardrail_information is typed as a list, but some guardrails assign a
         single dict directly, so normalize that shape to a one-item list.
+
+        An overhead that starts at proxy receive time already spans the guardrails
+        that ran before the LLM call, so those are left out.
         """
         guardrail_information: Final = standard_logging_payload.get("guardrail_information")
         entries: Final[list[StandardLoggingGuardrailInformation]] = (
@@ -1751,7 +1775,15 @@ class PrometheusLogger(CustomLogger):
             else guardrail_information or []
         )
         return sum(
-            (float(info.get("duration") or 0.0) for info in entries if PrometheusLogger._guardrail_is_additive(info)),
+            (
+                float(info.get("duration") or 0.0)
+                for info in entries
+                if PrometheusLogger._guardrail_is_additive(info)
+                and not (
+                    overhead_starts_at_proxy_receive
+                    and PrometheusLogger._guardrail_ran_before_llm_call(info, llm_call_started_at)
+                )
+            ),
             0.0,
         )
 
@@ -1760,6 +1792,8 @@ class PrometheusLogger(CustomLogger):
         standard_logging_payload: StandardLoggingPayload,
         enum_values: UserAPIKeyLabelValues,
         label_context: PrometheusLabelFactoryContext | None = None,
+        overhead_starts_at_proxy_receive: bool = False,
+        llm_call_started_at: float | None = None,
     ) -> None:
         """Record litellm_overhead_with_guardrails_latency_metric (seconds): SDK overhead +
         pre/post-call guardrail time. Recorded outside the SDK-overhead gate so
@@ -1767,7 +1801,11 @@ class PrometheusLogger(CustomLogger):
         is 0 or absent.
         """
         litellm_overhead_time_ms: Final = standard_logging_payload["hidden_params"].get("litellm_overhead_time_ms")
-        guardrail_overhead_seconds: Final = self._get_guardrail_overhead_seconds(standard_logging_payload)
+        guardrail_overhead_seconds: Final = self._get_guardrail_overhead_seconds(
+            standard_logging_payload,
+            overhead_starts_at_proxy_receive=overhead_starts_at_proxy_receive and litellm_overhead_time_ms is not None,
+            llm_call_started_at=llm_call_started_at,
+        )
         if litellm_overhead_time_ms is None and guardrail_overhead_seconds <= 0:
             return
         labels: Final = prometheus_label_factory(
@@ -3897,10 +3935,19 @@ class PrometheusLogger(CustomLogger):
                     litellm_overhead_time_ms / 1000
                 )  # set as seconds
 
+            llm_call_started_at: Final = _REQUEST_METADATA_ADAPTER.validate_python(request_kwargs).get(
+                "api_call_start_time"
+            )
             self._set_overhead_with_guardrails_metric(
                 standard_logging_payload=standard_logging_payload,
                 enum_values=enum_values,
                 label_context=label_context,
+                overhead_starts_at_proxy_receive=isinstance(
+                    _REQUEST_METADATA_ADAPTER.validate_python(_metadata).get("litellm_received_at"), datetime
+                ),
+                llm_call_started_at=(
+                    llm_call_started_at.timestamp() if isinstance(llm_call_started_at, datetime) else None
+                ),
             )
 
             gauge_context: Final = gauge_label_context if gauge_label_context is not None else label_context
@@ -4229,7 +4276,7 @@ class PrometheusLogger(CustomLogger):
         standard_metadata: Final[StandardLoggingMetadata] = StandardLoggingPayloadSetup.get_standard_logging_metadata(
             metadata=_metadata
         )
-        _new_model: Final = kwargs.get("model")
+        _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
         _tags: Final = cast(list[str], kwargs.get("tags") or [])
 
         enum_values: Final = UserAPIKeyLabelValues(
@@ -4268,7 +4315,7 @@ class PrometheusLogger(CustomLogger):
             original_model_group,
             kwargs,
         )
-        _new_model: Final = kwargs.get("model")
+        _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
         _metadata_key: Final = get_metadata_variable_name_from_kwargs(kwargs)
         _metadata: Final = kwargs.get(_metadata_key) or {}
         _tags: Final = cast(list[str], kwargs.get("tags") or [])

@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.gemini.videos.transformation import GeminiVideoConfig
 from litellm.llms.vertex_ai.common_utils import get_vertex_model_id_from_url
@@ -340,6 +341,7 @@ class GeminiPassthroughLoggingHandler:
         # pretty print standard logging object
         verbose_proxy_logger.debug("kwargs= %s", kwargs)
 
+        set_hidden_param(litellm_model_response, "provider_response_id", litellm_model_response.id)
         # set litellm_call_id to logging response object
         litellm_model_response.id = logging_obj.litellm_call_id
         logging_obj.model = litellm_model_response.model or model

@@ -985,6 +985,10 @@ def router_fallback_model_names(
     return reached - {model}
 
 
+def model_name_holds_a_newline(name: object) -> bool:
+    return isinstance(name, str) and "\n" in name
+
+
 def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(
@@ -2937,6 +2941,19 @@ _HANDLER_MODEL_ROUTES: Final[tuple[tuple[re.Pattern[str], str, _HandlerModelKind
     (re.compile(r"^/openai/deployments/(.+)/images/generations$"), "model", "image_generation"),
     (re.compile(r"^/openai/deployments/(.+)/images/edits$"), "model", "image_edit"),
 )
+
+
+GOOGLE_NATIVE_MODEL_PATH_PARAM: Final = "model_name"
+_GOOGLE_NATIVE_MODEL_ROUTE: Final = re.compile(
+    r"^(?:/v1beta)?/models/.*:(?:generateContent|streamGenerateContent|countTokens)$"
+)
+
+
+def google_native_path_model(request: Request, route: str) -> str | None:
+    if _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is None:
+        return None
+    model: Final = (read_request_path_params(request) or {}).get(GOOGLE_NATIVE_MODEL_PATH_PARAM)
+    return model if isinstance(model, str) and model else None
 
 
 def _handler_selected_model(

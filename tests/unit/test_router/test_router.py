@@ -11880,7 +11880,7 @@ class TestAzureBaseModelFallbackLogging:
     "model,provider,expected",
     [
         ("anthropic/claude-opus-5", None, True),
-        ("claude-opus-4-8", None, True),
+        ("claude-opus-5-5", None, True),
         ("anthropic/claude-opus-4-7", None, False),
         ("anthropic/claude-opus-4-6", None, False),
         ("anthropic/claude-sonnet-5", None, False),
@@ -11940,7 +11940,7 @@ def test_model_group_info_fast_mode_fails_closed_without_explicit_boolean(
 @pytest.mark.parametrize(
     "other_model,expected",
     [
-        ("anthropic/claude-opus-4-8", True),
+        ("anthropic/claude-opus-5-5", True),
         ("anthropic/claude-opus-4-7", False),
         ("anthropic/off-map-opus", False),
         ("vertex_ai/claude-opus-5", False),
@@ -16739,11 +16739,6 @@ def setup_and_teardown_router_unit():
 
     asyncio.run(GLOBAL_LOGGING_WORKER.clear_queue())
     importlib.reload(litellm)
-    try:
-        if hasattr(litellm, "proxy") and hasattr(litellm.proxy, "proxy_server"):
-            importlib.reload(litellm.proxy.proxy_server)
-    except Exception as e:
-        print(f"Error reloading litellm.proxy.proxy_server: {e}")
     loop = asyncio.get_event_loop_policy().new_event_loop()
     asyncio.set_event_loop(loop)
     print(litellm)
