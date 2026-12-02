@@ -12,9 +12,11 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
+use futures_util::future::BoxFuture;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use http::request::Parts;
 use http::{HeaderMap, Method, StatusCode};
+use litellm_app::admin::Actor;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::platform::ui_plugins::{PluginError, ProxyRequest, UiPluginFlows};
 use litellm_domain::platform::ui_plugin::{PLUGIN_CLAIM_HEADER, valid_name};
@@ -22,7 +24,7 @@ use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Serialize};
 
 use crate::admin::error::AdminError;
-use crate::admin::extract::{AdminAuthority, AdminCaller, Group};
+use crate::admin::extract::{AdminAuthority, AdminCaller, CsrfSubstitute, Group};
 use crate::admin::{ok, shape};
 use crate::session::{PublicEdge, public_context};
 
@@ -236,44 +238,61 @@ fn is_write(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+/// A claim standing in for the CSRF token: the caller's own claim for this plugin.
+struct ClaimProof<'a, P> {
+    service: &'a P,
+    plugin: &'a str,
+    claim: &'a str,
+}
+
+impl<P: UiPluginFlows> CsrfSubstitute for ClaimProof<'_, P> {
+    fn proves<'a>(&'a self, actor: &'a Actor) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.service
+                .authorize_write(actor, self.plugin, self.claim)
+                .await
+                .is_ok()
+        })
+    }
+}
+
 /// The caller of a proxied request. A write the session cookie authenticates needs the CSRF
 /// header like every other cookie-authenticated write, or else the caller's own identity claim for
 /// this plugin in `x-litellm-plugin-claim` (never in the URL): the plugin's script cannot read the
-/// CSRF cookie of the console, but it was handed a claim. A write with neither is refused, and a
-/// cookie alone never authorizes one.
+/// CSRF cookie of the console, but it was handed a claim. The claim replaces only the CSRF check,
+/// inside the authentication: the request keeps its method, its throttle class and every other
+/// check. A write with neither is refused, and a cookie alone never authorizes one.
 async fn proxy_caller<Au: AdminAuthority, P: UiPluginFlows>(
     st: &Group<Au, P>,
-    parts: &mut Parts,
+    parts: &Parts,
     plugin: &str,
 ) -> Result<AdminCaller, AdminError> {
     let claim = parts
         .headers
         .get(PLUGIN_CLAIM_HEADER)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let Some(claim) = claim.filter(|_| is_write(&parts.method)) else {
-        return st.auth.authenticate(parts).await;
-    };
-    // The claim stands in for the CSRF check, so the session is authenticated as a read.
-    let real = std::mem::replace(&mut parts.method, Method::GET);
-    let authenticated = st.auth.authenticate(parts).await;
-    parts.method = real;
-    let caller = authenticated?;
-    st.service
-        .authorize_write(&caller.actor, plugin, &claim)
-        .await
-        .map_err(|_| AdminError::forbidden())?;
-    Ok(caller)
+        .filter(|_| is_write(&parts.method));
+    match claim {
+        Some(claim) => {
+            let proof = ClaimProof {
+                service: &*st.service,
+                plugin,
+                claim,
+            };
+            st.auth.authenticate_with(parts, Some(&proof)).await
+        }
+        None => st.auth.authenticate(parts).await,
+    }
 }
 
 pub(crate) async fn proxy<Au: AdminAuthority, P: UiPluginFlows>(
     State(st): State<Group<Au, P>>,
     req: Request,
 ) -> Result<Response, AdminError> {
-    let (mut parts, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
     let (plugin, path) = split_proxy_path(parts.uri.path()).ok_or_else(AdminError::not_found)?;
     let (plugin, path) = (plugin.to_owned(), path.to_owned());
-    let caller = proxy_caller(&st, &mut parts, &plugin).await?;
+    let caller = proxy_caller(&st, &parts, &plugin).await?;
     let body = to_bytes(body, st.service.max_body_bytes())
         .await
         .map_err(|_| {

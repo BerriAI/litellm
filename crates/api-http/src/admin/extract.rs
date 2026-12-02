@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::extract::FromRequestParts;
 use axum::response::Response;
+use futures_util::future::BoxFuture;
 use http::request::Parts;
 use http::{HeaderMap, Method, StatusCode};
 use litellm_app::admin::Actor;
@@ -47,6 +48,24 @@ pub trait AdminAuthority: Clone + Send + Sync + 'static {
         &self,
         parts: &Parts,
     ) -> impl Future<Output = Result<AdminCaller, AdminError>> + Send;
+
+    /// [`AdminAuthority::authenticate`] where a session-authenticated unsafe request may carry
+    /// `substitute` instead of the CSRF token: only that one check changes. The method, the
+    /// throttle class and every other check stay those of the real request. An authority that
+    /// has no CSRF check of its own ignores it.
+    fn authenticate_with(
+        &self,
+        parts: &Parts,
+        _substitute: Option<&dyn CsrfSubstitute>,
+    ) -> impl Future<Output = Result<AdminCaller, AdminError>> + Send {
+        self.authenticate(parts)
+    }
+}
+
+/// What a request carries in place of the CSRF token: a proof about the actor the session
+/// authenticated as. The request is refused with a CSRF failure unless the proof holds.
+pub trait CsrfSubstitute: Send + Sync {
+    fn proves<'a>(&'a self, actor: &'a Actor) -> BoxFuture<'a, bool>;
 }
 
 pub struct AdminAuth<A, S> {
@@ -120,6 +139,14 @@ where
     S: SessionFlows,
 {
     async fn authenticate(&self, parts: &Parts) -> Result<AdminCaller, AdminError> {
+        self.authenticate_with(parts, None).await
+    }
+
+    async fn authenticate_with(
+        &self,
+        parts: &Parts,
+        substitute: Option<&dyn CsrfSubstitute>,
+    ) -> Result<AdminCaller, AdminError> {
         let ctx = public_context(parts, &self.edge, parts.uri.path())
             .map_err(|_| AdminError::internal(&"the request carries no peer address"))?;
         let actor = match credentials(&parts.headers)? {
@@ -132,15 +159,22 @@ where
                 let cookies = read_cookies(&parts.headers, &self.edge.cookies);
                 let session = cookies.session.ok_or(AuthError::Unauthenticated)?;
                 let header = csrf_header(&parts.headers);
-                self.sessions
+                let actor = self
+                    .sessions
                     .authenticate(
                         &session,
                         header.as_ref(),
                         cookies.csrf.as_ref(),
-                        is_unsafe(&parts.method),
+                        is_unsafe(&parts.method) && substitute.is_none(),
                         &ctx,
                     )
-                    .await?
+                    .await?;
+                if let Some(proof) = substitute
+                    && !proof.proves(&actor).await
+                {
+                    return Err(AuthError::CsrfFailed.into());
+                }
+                actor
             }
         };
         if let Some(gate) = &self.throttle {
