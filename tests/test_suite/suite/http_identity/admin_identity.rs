@@ -76,6 +76,9 @@ pub(super) struct AdminRig {
     pub(super) base: Base,
     pub(super) app: Router,
     pub(super) delivery: Recording,
+    /// The gateway authorization server's grants and keys; its admission is attached to the
+    /// authenticator, so a token it issues is admitted at `/admin/v1`.
+    pub(super) oauth: crate::app::oauth::support::Rig,
 }
 
 struct NoWebhookSecrets;
@@ -270,11 +273,10 @@ impl AdminRig {
             Arc::clone(&providers),
         ));
         let (invitations, delivery) = build_onboarding(&base);
-        let admin_auth = AdminAuth::new(
-            Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator))),
-            Arc::clone(&base.sessions),
-            public_edge.clone(),
-        );
+        let api = Arc::new(ApiAuthenticator::new(Arc::clone(&authenticator)));
+        let oauth = crate::app::oauth::support::rig();
+        assert!(api.attach_admin_tokens(Arc::new(crate::app::oauth::admission::admission(&oauth))));
+        let admin_auth = AdminAuth::new(api, Arc::clone(&base.sessions), public_edge.clone());
         let admin_auth = match throttle {
             Some(limits) => admin_auth.with_throttle(Arc::new(
                 litellm_app::admin::throttle::AdminThrottle::new(
@@ -633,6 +635,7 @@ impl AdminRig {
             base,
             app,
             delivery,
+            oauth,
         }
     }
 

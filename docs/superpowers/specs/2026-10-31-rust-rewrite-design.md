@@ -4978,6 +4978,8 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 **未交付项（如实登记，不得当作已完成）**：
 
 - **已登录账户接受邀请**与**邀请创建的每 actor 限流**：两者在 P8 邮件通道落地之前都没有可达路径，落点为 P8。限流放在 `Onboarding::invite` 用例内（两种传输共用），接受路径在 `claim` 之外另加已登录入口。在此之前，被邀请人只能经 `claim_token`（本地密码）或 SSO 登录（§8.21.4 的邀请匹配规则）消费邀请。
+**管理面的网关 access token [设计方决定，2026-12-02 用户裁定按推荐，实现期回写 P11 E-T1-6]**：`/admin/v1` 除会话 cookie 与上述方式外，还接受网关自己的授权服务器（§8.10.12、§8.27.1）签发的 access token（`Authorization: Bearer`），这是 CLI 登录得到的令牌，其 grant 的 scope 含 `admin:read`、`admin:write`。准入只在管理面生效（推理与 MCP 经此链不会放行它），在 `sk-` virtual key 与 master key 之后、JWT 之前判定；形态上是本网关签名且 issuer 命中的令牌即"已识别"，已识别者不再交给后面的方式，校验失败直接 401 并计入来源 IP 的认证失败节流（与 JWT、webhook 同口径）。校验与 MCP 路由共用同一个 `GatewayAdmission`（一份验证与 grant 重载，不另写一份）：算法、`kid`、issuer、过期，audience 必须是 CLI 登录资源（聚合资源 `{public_base}/mcp`），grant 家族每个请求都重新读取（撤销、refresh 过期、user、team、audience、scope 任一不符即 401），然后由认证器重新加载用户（停用、无覆盖该 team 的成员关系即 401）。只接受 `kind = cli` 的 grant（映射 key 的 grant 与 MCP grant 一律 403，这类令牌即使带 admin scope 也不能用于管理面）。**选择结果的 scope 只有 `admin:read`、`admin:write` 与令牌所带者的交集，永不含 `mcp` 与 `inference`**，调用者为 `Caller::External { method: GatewayOAuth, user, scopes }`。授权是两者的交集：令牌的 scope 先过门（无 `admin:write` 的令牌永远不能写，无 `admin:read` 的令牌读不了管理数据，403），再由该用户自己的角色判定（按该用户本人，令牌永不超过用户）。令牌是 bearer 而非 cookie，不要求 CSRF；管理面限流按真实 HTTP 方法分类，与 key 相同。
+
 - **`AdminAuth` 构造请求上下文时没有身份头与 webhook 头名称**（用 `public_context`）：可信头（oauth2-proxy）与 webhook 认证只在推理路径生效，管理面请求不会经它们认证。这是当前限制，不是设计意图，登记给 P6 Task 33 的审计与 P10 承接（P10 在管理面扩展时必须把 `AuthHeaderNames` 接入 `AdminAuth`，或明确写出管理面不接受这两种认证并回写 §8.21.8）。
 - **`scoped_ip_allowlist` 与 `key_route_acl` 的授权矩阵**只有创建一个写入点：key 的 CIDR 白名单与路由 ACL 只能在创建 key 时写入（轮换复制，没有更新接口），所以收窄、扩大、删除三类写入在 P6 没有调用点，收窄类以 `Gate::check_write` 的既有用例覆盖。key 更新接口随 P10 落地时必须经 `Gate::check_write`（D24），登记给 P10。
 

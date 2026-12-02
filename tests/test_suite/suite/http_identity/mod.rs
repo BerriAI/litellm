@@ -20,6 +20,7 @@ mod admin_ops;
 mod admin_parity;
 mod admin_passthrough;
 mod admin_cli_login_keys;
+mod admin_gateway_tokens;
 mod admin_playground;
 mod admin_policies;
 mod admin_pricing;

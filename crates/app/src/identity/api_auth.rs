@@ -15,9 +15,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use http::HeaderName;
 use ipnet::IpNet;
 use jiff::Timestamp;
@@ -182,6 +183,19 @@ pub trait BearerAuthentication: Send + Sync {
     ) -> impl Future<Output = Result<Selection, AuthError>> + Send;
 }
 
+/// Gateway access tokens at the management API (design §8.21.8): a bearer the gateway's own
+/// authorization server issued to the CLI login flow. Only the management routes ask it, so such a
+/// token never reaches inference or MCP through this chain.
+pub trait AdminTokens: Send + Sync {
+    /// Whether the credential is a token of this gateway (a verified signature and issuer, even if
+    /// expired or for another audience). A recognized token is never passed on, whatever the verdict.
+    fn recognizes(&self, creds: &Credentials) -> bool;
+
+    /// The entity the token stands for and the admin scopes it carries. A token that is expired,
+    /// for another resource, of a revoked grant or not an admin grant is refused.
+    fn select<'a>(&'a self, creds: &'a Credentials) -> BoxFuture<'a, Result<Selection, AuthError>>;
+}
+
 /// No bearer method: virtual keys and the external methods only.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoBearerAuth;
@@ -237,6 +251,7 @@ pub struct ApiAuthenticator<
     keys: Arc<Authenticator<P, L, C, G>>,
     external: X,
     bearer: B,
+    admin_tokens: OnceLock<Arc<dyn AdminTokens>>,
 }
 
 impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthenticator<P, L, C, G> {
@@ -246,6 +261,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthenticator<P, L
             keys,
             external: NoExternalAuth,
             bearer: NoBearerAuth,
+            admin_tokens: OnceLock::new(),
         }
     }
 }
@@ -262,6 +278,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
             keys,
             external,
             bearer: NoBearerAuth,
+            admin_tokens: OnceLock::new(),
         }
     }
 }
@@ -285,7 +302,15 @@ impl<
             keys: self.keys,
             external: self.external,
             bearer,
+            admin_tokens: self.admin_tokens,
         }
+    }
+
+    /// Admits gateway access tokens at the management API (not at inference or MCP): `tokens` is
+    /// asked after the key check, before a JWT, an introspected token or the webhook. Set once
+    /// at startup, after the authorization server's keys are known; false when already set.
+    pub fn attach_admin_tokens(&self, tokens: Arc<dyn AdminTokens>) -> bool {
+        self.admin_tokens.set(tokens).is_ok()
     }
 
     /// The fixed order of §8.21.8: trusted proxy headers, then a virtual key, then a JWT or an
@@ -309,6 +334,15 @@ impl<
         if key_shaped {
             return Ok(Route::Keys(creds));
         }
+        if admin
+            && let Some(tokens) = self.admin_tokens.get()
+            && tokens.recognizes(creds)
+        {
+            return self
+                .ask_admin_tokens(tokens.as_ref(), creds, ctx)
+                .await
+                .map(Route::Selected);
+        }
         if self.bearer.recognizes(creds) {
             return self.ask_bearer(creds, ctx).await.map(Route::Selected);
         }
@@ -330,6 +364,24 @@ impl<
         if matches!(answer, Err(AuthError::Unauthenticated)) {
             self.keys
                 .count_ip_failure(ctx.client_ip, "webhook_denied")
+                .await;
+        }
+        answer
+    }
+
+    /// The gateway token verdict behind the source IP's failure throttle, like the bearer's: a
+    /// banned IP is refused first and a refused token counts as one failure of the IP.
+    async fn ask_admin_tokens(
+        &self,
+        tokens: &dyn AdminTokens,
+        creds: &Credentials,
+        ctx: &RequestContext,
+    ) -> Result<Selection, AuthError> {
+        self.keys.check_ip_refused(ctx.client_ip).await?;
+        let answer = tokens.select(creds).await;
+        if matches!(answer, Err(AuthError::Unauthenticated)) {
+            self.keys
+                .count_ip_failure(ctx.client_ip, "gateway_token_denied")
                 .await;
         }
         answer
