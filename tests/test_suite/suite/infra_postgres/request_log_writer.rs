@@ -611,7 +611,8 @@ async fn a_list_that_runs_past_the_statement_timeout_is_a_timeout_error_and_a_fr
     let query = PgRequestLogQuery::new(&pools, Duration::from_millis(300));
     let now = jiff::Timestamp::now();
     let from = now.checked_sub(jiff::SignedDuration::from_hours(1)).unwrap();
-    let list = || query.list(&VisibleScope::Platform, from, now, &LogFilter::default(), None, 10);
+    let (scope, filter) = (VisibleScope::Platform, LogFilter::default());
+    let list = || query.list(&scope, from, now, &filter, None, 10);
     assert!(
         list().await.unwrap().is_empty(),
         "an unlocked table answers within the timeout"

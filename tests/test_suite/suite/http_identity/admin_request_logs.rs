@@ -1017,3 +1017,200 @@ async fn tag_activity_comes_from_the_rollups_and_follows_the_organization_scope(
         "tags belong to an organization, so a team scope sees none"
     );
 }
+
+fn plain(org: OrgId, team: TeamId, user: Option<UserId>) -> Seed {
+    Seed {
+        org: Some(org),
+        team: Some(team),
+        user,
+        outcome: "success",
+        status: 200,
+        body: None,
+    }
+}
+
+#[tokio::test]
+async fn pages_follow_the_cursor_newest_first_without_gaps_or_repeats() {
+    let rig = AdminRig::new("rl_http_cursor").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let mut inserted = Vec::new();
+    for _ in 0..5 {
+        inserted.push(seed(&rig, plain(base.org, base.team, None)).await);
+    }
+    inserted.reverse();
+    let admin = rig.admin_browser().await;
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let uri = match &cursor {
+            Some(c) => format!("/admin/v1/request-logs?{}&limit=2&cursor={c}", window()),
+            None => format!("/admin/v1/request-logs?{}&limit=2", window()),
+        };
+        let page = body_json(admin.get(&uri).send(&rig.app).await).await;
+        assert!(page["items"].as_array().unwrap().len() <= 2);
+        seen.extend(ids(&page));
+        pages += 1;
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 10, "the cursor never ends");
+    }
+    assert_eq!(pages, 3, "five rows in pages of two");
+    assert_eq!(seen, inserted, "newest first, each row once");
+    let bad = admin
+        .get(&format!(
+            "/admin/v1/request-logs?{}&cursor=nonsense",
+            window()
+        ))
+        .send(&rig.app)
+        .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_team_admin_sees_its_own_team_and_the_body_stays_closed_to_every_role_but_platform_admin()
+{
+    let rig = AdminRig::new("rl_http_roles").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let sibling = base
+        .tenancy
+        .create_team(
+            &base.root,
+            NewTeam {
+                org: base.org,
+                name: "sibling".into(),
+                limit_policy: None,
+                allowed_models: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, team_admin) = member_of(
+        &rig,
+        "ta@example.test",
+        Role::TeamAdmin,
+        base.org,
+        Some(base.team),
+    )
+    .await;
+    let billing = rig
+        .browser_with("billing@example.test", Some(Role::BillingAdmin), false)
+        .await;
+    let viewer = rig
+        .browser_with("viewer@example.test", Some(Role::PlatformViewer), false)
+        .await;
+    let stored = seed(
+        &rig,
+        Seed {
+            body: Some("hello"),
+            ..plain(base.org, base.team, None)
+        },
+    )
+    .await;
+    let sibling_row = seed(&rig, plain(base.org, sibling, None)).await;
+    let org_level = seed(
+        &rig,
+        Seed {
+            team: None,
+            ..plain(base.org, base.team, None)
+        },
+    )
+    .await;
+    let list = |who: &Browser| {
+        let uri = format!("/admin/v1/request-logs?{}", window());
+        who.get(&uri).send(&rig.app)
+    };
+    let team_sees = ids(&body_json(list(&team_admin).await).await);
+    assert!(team_sees.contains(&stored));
+    assert!(
+        !team_sees.contains(&sibling_row) && !team_sees.contains(&org_level),
+        "a team administrator sees its team's rows only"
+    );
+    for who in [&billing, &viewer] {
+        let rows = ids(&body_json(list(who).await).await);
+        for id in [&stored, &sibling_row, &org_level] {
+            assert!(rows.contains(id), "platform roles list every row");
+        }
+    }
+    let body = |id: &str| format!("/admin/v1/request-logs/{id}/body");
+    for (who, name) in [
+        (&team_admin, "team_admin"),
+        (&billing, "billing_admin"),
+        (&viewer, "platform_viewer"),
+    ] {
+        let denied = who.get(&body(&stored)).send(&rig.app).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{name}");
+    }
+    // The row a team administrator cannot see is as absent as one that never existed, on every route.
+    for path in [
+        format!("/admin/v1/request-logs/{sibling_row}"),
+        format!("/admin/v1/request-logs/{sibling_row}/body"),
+        format!("/admin/v1/request-logs/req_{}", Ulid::new()),
+        format!("/admin/v1/request-logs/req_{}/body", Ulid::new()),
+    ] {
+        let resp = team_admin.get(&path).send(&rig.app).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(code(&body_json(resp).await), "not_found", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_lists_the_last_seven_days_unless_a_window_is_given() {
+    let rig = AdminRig::new("rl_http_session").await;
+    rig.bootstrap().await;
+    let base = &rig.base;
+    let recent = seed(&rig, plain(base.org, base.team, None)).await;
+    let old = format!("req_{}", Ulid::new());
+    sqlx::query!(
+        r#"INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome, org_id, team_id)
+           VALUES ($1, now() - interval '8 days', 'inference', 'chat', 'success', $2, $3)"#,
+        old,
+        to_uuid(base.org.ulid()),
+        to_uuid(base.team.ulid())
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "UPDATE request_logs SET session_id = 'sess-1' WHERE request_id = ANY($1)",
+        &[recent.clone(), old.clone()][..]
+    )
+    .execute(&base.pool)
+    .await
+    .unwrap();
+    let admin = rig.admin_browser().await;
+    let default = body_json(
+        admin
+            .get("/admin/v1/sessions/sess-1/request-logs")
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    assert_eq!(
+        ids(&default),
+        vec![recent.clone()],
+        "the default window is 7 days"
+    );
+    let now = jiff::Timestamp::now();
+    let from = now
+        .checked_sub(jiff::SignedDuration::from_hours(24 * 10))
+        .unwrap();
+    let wide = body_json(
+        admin
+            .get(&format!(
+                "/admin/v1/sessions/sess-1/request-logs?from={from}&to={now}"
+            ))
+            .send(&rig.app)
+            .await,
+    )
+    .await;
+    let mut both = ids(&wide);
+    both.sort();
+    let mut expected = vec![recent, old];
+    expected.sort();
+    assert_eq!(both, expected);
+}
