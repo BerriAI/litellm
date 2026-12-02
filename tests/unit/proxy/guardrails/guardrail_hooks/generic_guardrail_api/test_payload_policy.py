@@ -650,6 +650,50 @@ async def test_an_echo_counts_as_no_change_whatever_container_the_caller_used():
         await _apply(_guardrail(endpoint, exclude_payload_fields=["texts"]), {"texts": ["ssn 1"], "tools": (tool,)})
 
 
+def _without_nulls(value: object) -> object:
+    return json.loads(
+        json.dumps(value), object_pairs_hook=lambda pairs: {key: item for key, item in pairs if item is not None}
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_tool_echoed_without_its_null_fields_does_not_stand_in_for_the_refused_rewrite():
+    endpoint: Final = _GuardrailEndpoint(
+        lambda payload: {
+            "action": "GUARDRAIL_INTERVENED",
+            "texts": ["[MASKED]"],
+            "tools": _without_nulls(payload["tools"]),
+        }
+    )
+    tool: Final = {"type": "function", "function": {"name": "run", "description": None}}
+
+    with pytest.raises(UnappliableRequestRewrite):
+        await _apply(_guardrail(endpoint, exclude_payload_fields=["texts"]), {"texts": ["ssn 1"], "tools": [tool]})
+
+    assert endpoint.payloads[0]["tools"] != _without_nulls(endpoint.payloads[0]["tools"]), (
+        "the posted tool must hold a null for the echo to differ from it"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_response_rewrite_that_does_not_line_up_with_a_withheld_image_names_the_response():
+    endpoint: Final = _GuardrailEndpoint(
+        _answer({"action": "GUARDRAIL_INTERVENED", "structured_messages": [{"role": "user", "content": "[MASKED]"}]})
+    )
+
+    with pytest.raises(UnappliableRequestRewrite) as refusal:
+        await _apply(
+            _guardrail(endpoint, send_images=False),
+            {"texts": _texts(), "structured_messages": [_text_message(), _image_message()]},
+            "response",
+        )
+
+    assert str(refusal.value) == (
+        "Guardrail 'payload-policy-test' rewrote the response in a way this endpoint cannot apply, "
+        "so the response was rejected rather than sent unrewritten"
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_changed_images_list_does_not_let_masking_through_unsent_texts_pass_unmasked():
     endpoint: Final = _GuardrailEndpoint(

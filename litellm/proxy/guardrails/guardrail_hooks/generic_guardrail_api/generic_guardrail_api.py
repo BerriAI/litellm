@@ -599,6 +599,7 @@ class GenericGuardrailAPI(CustomGuardrail):
                 sent=shown_messages,
                 loss=loss,
                 guardrail_name=name,
+                input_type=input_type,
             )
             if accepted.rows
             else None

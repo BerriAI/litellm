@@ -419,7 +419,7 @@ def accepted_rewrites(
 
 
 def _changes(accepted: object, posted: JsonValue) -> bool:
-    return accepted is not None and accepted != posted
+    return accepted is not None and not same_json_ignoring_nulls(accepted, posted)
 
 
 def raise_if_intervention_was_refused(
@@ -503,6 +503,7 @@ def restore_unseen_rows(
     sent: Sequence[AllMessageValues] | None,
     loss: PayloadLoss,
     guardrail_name: str | None,
+    input_type: Literal["request", "response"],
 ) -> tuple[AllMessageValues, ...] | None:
     """At a row the guardrail saw only in part, accept its rewrite only where the parts line up, and put the
     caller's image back into each part that still holds the placeholder. Anything else blocks the request,
@@ -511,7 +512,7 @@ def restore_unseen_rows(
     if rows is None or not altered:
         return rows
     if caller is None or sent is None or not len(rows) == len(caller) == len(sent):
-        raise unappliable_request_rewrite(guardrail_name)
+        raise unappliable_request_rewrite(guardrail_name, input_type=input_type)
     restored: Final = tuple(
         _restored_row(row, caller_row, sent_row, altered=index in altered)
         for index, (row, caller_row, sent_row) in enumerate(zip(rows, caller, sent))
@@ -520,5 +521,5 @@ def restore_unseen_rows(
         [row for row in restored if not isinstance(row, GenericGuardrailUnappliableRewrite)]
     )
     if accepted is None or len(accepted) != len(restored):
-        raise unappliable_request_rewrite(guardrail_name)
+        raise unappliable_request_rewrite(guardrail_name, input_type=input_type)
     return tuple(accepted)
