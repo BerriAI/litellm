@@ -13,6 +13,7 @@ mod bound;
 mod catalog_doc;
 mod cel_cost;
 mod compliance;
+mod compression;
 mod continuity;
 mod controls;
 mod controls_integrations;

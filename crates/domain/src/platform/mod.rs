@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod compliance;
+pub mod compression;
 pub mod limits;
 pub mod marketplace;
 pub mod policy;

@@ -125,6 +125,23 @@ fn inspect(bytes: Bytes, limits: ZipLimits) -> Result<ZipReport, ZipError> {
     })
 }
 
+fn list_files(bytes: Bytes, limits: ZipLimits) -> Result<Vec<String>, ZipError> {
+    inspect(bytes.clone(), limits)?;
+    let mut archive =
+        ::zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| ZipError::Malformed)?;
+    let mut paths = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|_| ZipError::Malformed)?;
+        if entry.is_dir() {
+            continue;
+        }
+        paths.push(entry.name().map_err(|_| ZipError::UnsafePath)?.into_owned());
+    }
+    Ok(paths)
+}
+
 fn is_special(mode: Option<u32>) -> bool {
     mode.is_some_and(|mode| {
         let kind = mode & TYPE_MASK;
@@ -206,6 +223,25 @@ impl ArchiveInspector for ZipInspector {
                 .await
                 .map_err(|error| {
                     tracing::error!(event = "zip_read_panicked", panic = error.is_panic());
+                    ZipError::Failed
+                })?
+        })
+    }
+
+    fn list_files<'a>(
+        &'a self,
+        body: BoxStream<'a, Result<Bytes, BlobError>>,
+        limits: ZipLimits,
+    ) -> BoxFuture<'a, Result<Vec<String>, ZipError>> {
+        Box::pin(async move {
+            let bytes = collect_limited(body, limits.max_archive_bytes)
+                .await
+                .map_err(|_| ZipError::Source)?
+                .ok_or(ZipError::ArchiveTooLarge)?;
+            tokio::task::spawn_blocking(move || list_files(bytes, limits))
+                .await
+                .map_err(|error| {
+                    tracing::error!(event = "zip_list_panicked", panic = error.is_panic());
                     ZipError::Failed
                 })?
         })

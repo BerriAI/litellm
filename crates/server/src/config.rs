@@ -262,6 +262,10 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) ui_plugins: UiPluginsSection,
     #[serde(default)]
+    pub(crate) compression: CompressionSection,
+    #[serde(default)]
+    pub(crate) code_exec: CodeExecSection,
+    #[serde(default)]
     pub(crate) sandbox_client: SandboxClientSection,
     #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
@@ -434,6 +438,9 @@ impl BootstrapConfig {
         self.policy.check()?;
         self.harness.check(self.server.public_base_url())?;
         self.ui_plugins.check()?;
+        self.compression.check()?;
+        self.code_exec
+            .check(self.sandbox_client.runner().is_some())?;
         self.sandbox_client.check()?;
         self.mcp.check()?;
         self.public_catalog.check()?;
@@ -4043,6 +4050,182 @@ fn within<T: PartialOrd + fmt::Display + Copy>(
         ));
     }
     Ok(())
+}
+
+/// `[compression]` (design §8.23.10): the `compression_interception` plugin. It compresses an
+/// over-long `/v1/messages` conversation by relevance and keeps the dropped messages sealed in
+/// Redis for the model to read back.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct CompressionSection {
+    pub(crate) enabled: bool,
+    /// Input tokens above which a `/v1/messages` request is compressed.
+    pub(crate) trigger_tokens: u64,
+    /// Tokens to keep; seven tenths of the trigger when unset.
+    pub(crate) target_tokens: Option<u64>,
+    /// How long the sealed originals are kept at most.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) originals_ttl: Duration,
+    /// How many times the model may ask for dropped content within one request.
+    pub(crate) max_reruns: u32,
+    /// The model group that embeds messages for relevance next to BM25; unset scores by BM25 only.
+    pub(crate) embedding_model: Option<String>,
+    /// How long one embedding call may take.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) embed_timeout: Duration,
+    /// How long the plugin may hold a call, reruns included.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) timeout: Duration,
+}
+
+impl Default for CompressionSection {
+    fn default() -> Self {
+        CompressionSection {
+            enabled: false,
+            trigger_tokens: litellm_app::platform::compression::DEFAULT_TRIGGER_TOKENS,
+            target_tokens: None,
+            originals_ttl: litellm_app::platform::compression::DEFAULT_ORIGINALS_TTL,
+            max_reruns: litellm_app::platform::compression::DEFAULT_MAX_RERUNS,
+            embedding_model: None,
+            embed_timeout: Duration::from_secs(10),
+            timeout: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+impl CompressionSection {
+    pub(crate) fn settings(
+        &self,
+    ) -> Result<litellm_app::platform::compression::CompressionConfig, ConfigError> {
+        litellm_app::platform::compression::CompressionConfig::new(
+            self.trigger_tokens,
+            self.target_tokens,
+            self.originals_ttl,
+            self.max_reruns,
+        )
+        .map_err(|error| invalid("compression", error))
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        self.settings()?;
+        if self.embedding_model.as_deref().is_some_and(str::is_empty) {
+            return Err(invalid(
+                "compression.embedding_model",
+                "must not be empty when set",
+            ));
+        }
+        Ok(())
+    }
+}
+
+const MAX_CODE_EXEC_ROUNDS: u32 = 100;
+const CODE_EXEC_ROUND_MARGIN: Duration = Duration::from_secs(120);
+
+/// `[code_exec]` (design §8.23.4, §8.23.6): code the model writes runs in the sandbox runner of
+/// `[sandbox_client]`, never in the gateway. `skills` turns on the `litellm_skills` plugin and
+/// `code_interpreter` the interception of the Responses `code_interpreter` tool; each needs the
+/// runner connection and the sandbox profile that carries the price of a second of execution.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct CodeExecSection {
+    pub(crate) skills: bool,
+    pub(crate) code_interpreter: bool,
+    /// The runner's code execution backend (`local`, `e2b` or `opensandbox`).
+    pub(crate) backend: String,
+    /// The sandbox profile (id) executions are priced and budgeted under.
+    pub(crate) profile: Option<String>,
+    pub(crate) max_rounds: u32,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) round_timeout: Duration,
+    pub(crate) allow_network: bool,
+    /// The most files, and the largest file in bytes, one execution may hand back.
+    pub(crate) max_files: usize,
+    pub(crate) max_file_bytes: usize,
+}
+
+impl Default for CodeExecSection {
+    fn default() -> Self {
+        CodeExecSection {
+            skills: false,
+            code_interpreter: false,
+            backend: "local".to_owned(),
+            profile: None,
+            max_rounds: litellm_app::sandbox::code_exec::DEFAULT_MAX_ROUNDS,
+            round_timeout: litellm_app::sandbox::code_exec::DEFAULT_ROUND_TIMEOUT,
+            allow_network: false,
+            max_files: 64,
+            max_file_bytes: 10 * 1024 * 1024,
+        }
+    }
+}
+
+impl CodeExecSection {
+    pub(crate) fn enabled(&self) -> bool {
+        self.skills || self.code_interpreter
+    }
+
+    pub(crate) fn settings(
+        &self,
+    ) -> Result<litellm_app::sandbox::code_exec::CodeExecConfig, ConfigError> {
+        within(
+            "code_exec.max_rounds",
+            self.max_rounds,
+            1,
+            MAX_CODE_EXEC_ROUNDS,
+        )?;
+        within("code_exec.max_files", self.max_files, 1, 1_000)?;
+        within(
+            "code_exec.max_file_bytes",
+            self.max_file_bytes,
+            1,
+            64 * 1024 * 1024,
+        )?;
+        litellm_app::sandbox::code_exec::CodeExecConfig::new(
+            self.backend.clone(),
+            self.max_rounds,
+            self.round_timeout,
+            self.allow_network,
+        )
+        .map(|config| config.with_output_caps(self.max_files, self.max_file_bytes))
+        .map_err(|error| invalid("code_exec", error))
+    }
+
+    /// The sandbox profile executions run under, `None` when not configured.
+    pub(crate) fn profile(
+        &self,
+    ) -> Result<Option<litellm_domain::ids::SandboxProfileId>, ConfigError> {
+        self.profile
+            .as_deref()
+            .map(|text| {
+                text.parse()
+                    .map_err(|_| invalid("code_exec.profile", "must be a sandbox profile id"))
+            })
+            .transpose()
+    }
+
+    /// How long the plugins may hold a call: every round at its timeout, plus the model call after
+    /// it.
+    pub(crate) fn plugin_timeout(&self) -> Duration {
+        (self.round_timeout + CODE_EXEC_ROUND_MARGIN).saturating_mul(self.max_rounds)
+    }
+
+    fn check(&self, runner_configured: bool) -> Result<(), ConfigError> {
+        self.settings()?;
+        let profile = self.profile()?;
+        if self.enabled() && !runner_configured {
+            return Err(invalid(
+                "code_exec",
+                "needs the runner connection of [sandbox_client]",
+            ));
+        }
+        if self.enabled() && profile.is_none() {
+            return Err(invalid(
+                "code_exec.profile",
+                "is required: executions are billed in sandbox seconds under that profile",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `[telemetry]`: the dedicated metrics port (plan Task 32, D2, D30).

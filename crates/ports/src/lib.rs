@@ -19,6 +19,7 @@ pub mod cache;
 pub mod cache_admin;
 pub mod catalog;
 pub mod clock;
+pub mod compression;
 pub mod config;
 pub mod continuity;
 pub mod credentials;
