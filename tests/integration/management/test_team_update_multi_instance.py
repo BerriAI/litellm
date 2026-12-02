@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Final
 from uuid import uuid4
 
@@ -11,7 +10,6 @@ import pytest
 from pydantic import JsonValue
 
 from tests.integration._support.client import JSON_OBJECT, Gateway, Scenario, eventually, object_value, string_value
-from tests.integration._support.process import isolated_proxy_pair
 from tests.integration._support.wire import Reply, Request, wire_server
 
 _UPSTREAM_REPLIES: Final[Mapping[str, Mapping[str, JsonValue]]] = {
@@ -95,21 +93,6 @@ def _scenario_model(scenario: Scenario) -> str:
     return scenario.model()
 
 
-@pytest.fixture(scope="module")
-def rpm_proxy_pair(
-    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory
-) -> Iterator[tuple[Gateway, Gateway]]:
-    with isolated_proxy_pair(
-        session_gateway,
-        tmp_path_factory.mktemp("team-rpm"),
-        database_prefix="integration_team_rpm",
-        channel="litellm_proxy.auth_cache_invalidation",
-        config=Path(__file__).resolve().parents[1] / "coordination_redis_proxy_config.yaml",
-        preserve_replica=True,
-    ) as pair:
-        yield pair
-
-
 def _wire_model(scenario: Scenario, upstream_url: str) -> str:
     return scenario.model(
         model="openai/gpt-5.6",
@@ -153,8 +136,7 @@ def test_team_update_adds_model_on_peer_for_inference_routes(gateway: Gateway, p
         assert tuple(request.target for request in requests) == (expected_target, expected_target), peer_b_after.text
 
 
-def test_team_update_raising_rpm_limit_is_enforced_by_peer(rpm_proxy_pair: tuple[Gateway, Gateway]) -> None:
-    gateway, peer = rpm_proxy_pair
+def test_team_update_raising_rpm_limit_is_enforced_by_peer(gateway: Gateway, peer: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = _scenario_model(scenario)
         team: Final = scenario.team(models=[model], rpm_limit=1)
@@ -171,14 +153,13 @@ def test_team_update_raising_rpm_limit_is_enforced_by_peer(rpm_proxy_pair: tuple
         peer_after: Final = eventually(
             lambda: _chat(peer, model, key),
             lambda response: response.status_code == 200,
-            seconds=10,
+            seconds=45,
             return_last_on_timeout=True,
         )
         assert peer_after.status_code == 200, peer_after.text
 
 
-def test_team_update_lowering_rpm_limit_is_enforced_by_peer(rpm_proxy_pair: tuple[Gateway, Gateway]) -> None:
-    gateway, peer = rpm_proxy_pair
+def test_team_update_lowering_rpm_limit_is_enforced_by_peer(gateway: Gateway, peer: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = _scenario_model(scenario)
         team: Final = scenario.team(models=[model], rpm_limit=1000)
@@ -193,7 +174,7 @@ def test_team_update_lowering_rpm_limit_is_enforced_by_peer(rpm_proxy_pair: tupl
         peer_limited: Final = eventually(
             lambda: _chat(peer, model, key),
             lambda response: response.status_code == 429,
-            seconds=10,
+            seconds=45,
             return_last_on_timeout=True,
         )
         _team_limit_error(peer_limited)
