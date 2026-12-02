@@ -663,6 +663,26 @@ async def test_report_reads_each_run_of_unstored_days_and_leaves_the_stored_days
 
 
 @pytest.mark.asyncio
+async def test_report_stops_reading_the_provider_once_one_run_of_days_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(OPENAI_ADMIN_KEY_ENV_VAR, _ADMIN_KEY)
+    db: Final = _FakeSpendDb({}, bill={("openai", "2026-09-20"): 50.0})
+    costs_api: Final = _FakeCostsApi(httpx.Response(500, text="boom"), _page(_bucket("2026-09-21", 30.0)))
+
+    report: Final = await capture_rate_report(
+        _spend_prisma(db),
+        provider="openai",
+        start_date=date(2026, 9, 19),
+        end_date=date(2026, 9, 21),
+        threshold=0.9,
+        http_get=costs_api,
+        use_stored_bill=True,
+    )
+
+    assert isinstance(report, ProviderBillingRequestFailed)
+    assert len(costs_api.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_report_does_not_reuse_a_day_stored_through_a_different_billing_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

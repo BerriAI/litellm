@@ -12,7 +12,6 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
 
@@ -422,6 +421,22 @@ def _missing_spans(days: Sequence[date], stored: Mapping[str, float]) -> tuple[t
     return tuple(zip(starts, ends, strict=True))
 
 
+async def _bill_for_spans(
+    spans: Sequence[tuple[date, date]],
+    read: Callable[[date, date], Awaitable[Mapping[str, float] | ProviderBillingFailure]],
+) -> Mapping[str, float] | ProviderBillingFailure:
+    """Reads the spans in order and stops at the first one the provider fails, since the report has failed by then."""
+    if not spans:
+        return {}
+    bill: Final = await read(*spans[0])
+    if isinstance(bill, (ProviderBillingCredentialMissing, ProviderBillingRequestFailed)):
+        return bill
+    rest: Final = await _bill_for_spans(spans[1:], read)
+    return (
+        rest if isinstance(rest, (ProviderBillingCredentialMissing, ProviderBillingRequestFailed)) else {**bill, **rest}
+    )
+
+
 async def capture_rate_report(
     prisma_client: "PrismaClient",
     *,
@@ -458,8 +473,9 @@ async def capture_rate_report(
         if use_stored_bill
         else {}
     )
-    read: Final = [
-        await _provider_bill(
+    billed: Final = await _bill_for_spans(
+        _missing_spans(_days(start_date, end_date), stored),
+        lambda first, last: _provider_bill(
             provider,
             first,
             last,
@@ -471,16 +487,10 @@ async def capture_rate_report(
             aws_transport=aws_transport,
             azure_transport=azure_transport,
             gcp_transport=gcp_transport,
-        )
-        for first, last in _missing_spans(_days(start_date, end_date), stored)
-    ]
-    failure: Final = next(
-        (bill for bill in read if isinstance(bill, (ProviderBillingCredentialMissing, ProviderBillingRequestFailed))),
-        None,
+        ),
     )
-    if failure is not None:
-        return failure
-    billed: Final = dict(chain.from_iterable(bill.items() for bill in read if isinstance(bill, Mapping)))
+    if isinstance(billed, (ProviderBillingCredentialMissing, ProviderBillingRequestFailed)):
+        return billed
     captured: Final = await captured_spend_by_day(
         prisma_client,
         litellm_providers=_BILLED_LITELLM_PROVIDERS[provider],

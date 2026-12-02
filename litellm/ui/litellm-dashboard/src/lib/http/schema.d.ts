@@ -82655,7 +82655,7 @@ export interface operations {
                 threshold?: number;
                 /** @description Ratio over which the report flags above_threshold */
                 upper_threshold?: number;
-                /** @description Scope the OpenAI bill to these project ids; omit to compare against the whole organization. Captured spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to */
+                /** @description Scope the OpenAI bill to these project ids; omit to use spend_capture_rate_check.openai_project_ids, or the whole organization when that is unset. Captured spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to */
                 project_ids?: string[] | null;
             };
             header?: never;

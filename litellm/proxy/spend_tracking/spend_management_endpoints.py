@@ -1319,8 +1319,9 @@ async def get_spend_capture_rate(
         list[str] | None,
         fastapi.Query(
             description=(
-                "Scope the OpenAI bill to these project ids; omit to compare against the whole organization. Captured "
-                "spend is never scoped, so pass every project LiteLLM's OpenAI keys belong to"
+                "Scope the OpenAI bill to these project ids; omit to use spend_capture_rate_check.openai_project_ids, "
+                "or the whole organization when that is unset. Captured spend is never scoped, so pass every project "
+                "LiteLLM's OpenAI keys belong to"
             )
         ),
     ] = None,
