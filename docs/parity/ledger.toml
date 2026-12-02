@@ -1,2 +1,1353 @@
+# docs/parity/ledger.toml: the evidence map of the parity gate (xtask parity). The status of a row lives only in the design appendix A; this file binds rows to tests.
+# Rows are listed one by one for appendix A.1 and A.2 (a selector is refused there at cutover). A test that exists only on an unmerged lane branch is named in the entry's note and resolves after that branch merges.
+# Evidence rule of the backfill: an A.2 row is bound to a test only when the test requests the row's route (the legacy path, the new path of the design cell or the path of the parity fixture) with the row's method; smoke, assembly, documentation and throttle tests are not bound.
+
 [meta]
 baseline = "a713ed6bab"
+
+[[evidence]]
+id = "g02-01"
+rows = [
+  "A2-g02:DELETE /openai/v1/responses/{response_id}",
+  "A2-g02:GET /openai/v1/responses/{response_id}",
+  "A2-g02:DELETE [/v1]/responses/{response_id}",
+  "A2-g02:GET [/v1]/responses/{response_id}",
+]
+tests = [
+  "api_http::responses_routes::reads_are_served_under_every_prefix",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g02-02"
+rows = [
+  "A2-g02:WEBSOCKET [/v1]/realtime",
+]
+tests = [
+  "api_http::realtime_routes::session_limit_sends_error_event_then_close_1008",
+  "api_http::realtime_routes::vertex_live_route_maps_to_live_adapter",
+  "api_http::realtime_routes::websocket_session_logs_one_record_on_close",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/reqlog-remainders: resolves after the merge"
+
+[[evidence]]
+id = "g02-03"
+rows = [
+  "A2-g02:POST [/v1]/realtime/calls",
+]
+tests = [
+  "api_http::realtime_routes::webrtc_calls_count_requests_and_hold_no_permit",
+  "api_http::realtime_routes::webrtc_calls_route_closed_unless_group_allows",
+  "api_http::realtime_routes::webrtc_calls_settles_estimated_at_safety_factor",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g02-04"
+rows = [
+  "A2-g02:POST [/v1]/realtime/client_secrets",
+]
+tests = [
+  "api_http::realtime_routes::client_secrets_returned_value_is_not_logged",
+  "api_http::realtime_routes::helper_bodies_are_judged_as_the_one_document_the_upstream_reads",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g02-05"
+rows = [
+  "A2-g02:POST [/v1]/realtime/transcription_sessions",
+]
+tests = [
+  "api_http::realtime_routes::helper_bodies_are_judged_as_the_one_document_the_upstream_reads",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g02-06"
+rows = [
+  "A2-g02:WEBSOCKET /vertex_ai/live",
+]
+tests = [
+  "api_http::realtime_routes::vertex_live_route_maps_to_live_adapter",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g04-01"
+rows = [
+  "A2-g04:POST /models/{model_name:path}:generateContent",
+  "A2-g04:POST /v1beta/models/{model_name:path}:generateContent",
+]
+tests = [
+  "api_http::gemini_routes::generate_content_route_takes_model_from_the_path_and_key_from_goog_header",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g05-01"
+rows = [
+  "A2-g05:POST [/v1]/audio/speech",
+]
+tests = [
+  "api_http::media_routes::speech_route_answers_with_the_audio_bytes_and_their_media_type",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g06-01"
+rows = [
+  "A2-g06:GET [/v1]/files",
+  "A2-g06:DELETE [/v1]/files/{file_id:path}",
+  "A2-g06:GET [/v1]/files/{file_id:path}",
+]
+tests = [
+  "api_http::files_routes::a_file_is_invisible_to_another_team_over_http",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g07-01"
+rows = [
+  "A2-g07:POST [/v1]/search",
+  "A2-g07:GET [/v1]/search/tools",
+  "A2-g07:POST [/v1]/search/{search_tool_name}",
+]
+tests = [
+  "api_http::search_routes::every_route_authenticates_and_the_path_names_the_tool",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g09-01"
+rows = [
+  "A2-g09:GET /v1/skills",
+]
+tests = [
+  "api_http::skills_routes::anthropic_provider_requests_are_not_handled_locally",
+  "api_http::skills_routes::upload_errors_are_the_documented_statuses",
+  "api_http::skills_routes::the_local_selector_serves_the_gateway_and_every_other_request_falls_through",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g09-02"
+rows = [
+  "A2-g09:POST /v1/skills",
+]
+tests = [
+  "api_http::skills_routes::upload_errors_are_the_documented_statuses",
+  "api_http::skills_routes::the_local_selector_serves_the_gateway_and_every_other_request_falls_through",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g09-03"
+rows = [
+  "A2-g09:DELETE /v1/skills/{skill_id}",
+  "A2-g09:GET /v1/skills/{skill_id}",
+  "A2-g09:GET /v1/skills/{skill_id}/archive",
+]
+tests = [
+  "api_http::skills_routes::the_local_selector_serves_the_gateway_and_every_other_request_falls_through",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g10-01"
+rows = [
+  "A2-g10:GET /utils/model_info",
+  "A2-g10:GET /utils/supported_openai_params",
+  "A2-g10:POST /utils/token_counter",
+]
+tests = [
+  "api_http::gemini_routes::count_tokens_and_utils_routes_need_a_key_and_answer_in_their_shapes",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-01"
+rows = [
+  "A2-g11:DELETE /config/pass_through_endpoint",
+]
+tests = [
+  "http_identity::admin_passthrough::endpoint_reads_and_writes_do_not_reveal_other_organizations",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-02"
+rows = [
+  "A2-g11:GET /config/pass_through_endpoint",
+  "A2-g11:GET /config/pass_through_endpoint/team/{team_id}",
+  "A2-g11:POST /config/pass_through_endpoint/{endpoint_id}",
+]
+tests = [
+  "http_identity::admin_passthrough::endpoint_update_needs_the_version_last_read",
+  "http_identity::admin_passthrough::endpoint_reads_and_writes_do_not_reveal_other_organizations",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g11-03"
+rows = [
+  "A2-g11:POST /config/pass_through_endpoint",
+]
+tests = [
+  "http_identity::admin_passthrough::endpoint_create_is_idempotent",
+  "http_identity::admin_passthrough::endpoint_update_needs_the_version_last_read",
+  "http_identity::admin_passthrough::auth_none_is_platform_global_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g12-01"
+rows = [
+  "A2-g12:GET /claude_code_gateway/.well-known/oauth-authorization-server",
+  "A2-g12:POST /claude_code_gateway/oauth/device_authorization",
+  "A2-g12:POST /claude_code_gateway/oauth/revoke",
+  "A2-g12:POST /claude_code_gateway/oauth/token",
+]
+tests = [
+  "api_http::claude_code_gateway::oauth_aliases_reach_the_canonical_authorization_server_and_issue_nothing_themselves",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/p9-gateway-misc: resolves after the merge"
+
+[[evidence]]
+id = "g12-02"
+rows = [
+  "A2-g12:GET /claude_code_gateway/managed/settings",
+]
+tests = [
+  "api_http::claude_code_gateway::managed_settings_route_and_unlisted_aliases_are_not_registered",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/p9-gateway-misc: resolves after the merge"
+
+[[evidence]]
+id = "g12-03"
+rows = [
+  "A2-g12:POST /claude_code_gateway/v1/messages",
+  "A2-g12:POST /claude_code_gateway/v1/messages/count_tokens",
+]
+tests = [
+  "api_http::claude_code_gateway::gateway_aliases_use_the_same_auth_admission_and_billing_as_the_canonical_routes",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/p9-gateway-misc: resolves after the merge"
+
+[[evidence]]
+id = "g12-04"
+rows = [
+  "A2-g12:GET /claude_code_gateway/v1/models",
+]
+tests = [
+  "api_http::claude_code_gateway::oauth_aliases_reach_the_canonical_authorization_server_and_issue_nothing_themselves",
+  "api_http::claude_code_gateway::gateway_aliases_use_the_same_auth_admission_and_billing_as_the_canonical_routes",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/p9-gateway-misc: resolves after the merge"
+
+[[evidence]]
+id = "g14-01"
+rows = [
+  "A2-g14:POST /introspect",
+]
+tests = [
+  "http_mcp::oauth::introspect_route_needs_a_credential_and_hides_other_users_tokens",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-02"
+rows = [
+  "A2-g14:POST /mcp-rest/tools/call",
+]
+tests = [
+  "http_mcp::rest::rest_errors_map_to_the_documented_statuses",
+  "http_mcp::rest::tools_list_and_call_use_the_same_use_cases",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-03"
+rows = [
+  "A2-g14:GET /mcp-rest/tools/list",
+]
+tests = [
+  "http_mcp::rest::tools_list_and_call_use_the_same_use_cases",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-04"
+rows = [
+  "A2-g14:GET /v1/mcp/oauth/authorize",
+  "A2-g14:POST /v1/mcp/oauth/authorize",
+  "A2-g14:POST /v1/mcp/oauth/token",
+]
+tests = [
+  "http_mcp::oauth::byok_flow_requires_a_login_session_and_answers_token_errors_as_rfc6749",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-05"
+rows = [
+  "A2-g14:GET /v1/mcp/oauth/protected-resource",
+]
+tests = [
+  "http_mcp::oauth::byok_metadata_and_routes_are_their_own_authorization_server",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-06"
+rows = [
+  "A2-g14:POST /mcp/sse/messages",
+]
+tests = [
+  "http_mcp::legacy::sse_endpoint_event_and_messages_roundtrip",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-07"
+rows = [
+  "A2-g14:GET /oauth/client-metadata.json",
+]
+tests = [
+  "http_mcp::oauth::client_metadata_document_names_the_callback_and_needs_an_https_base",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-08"
+rows = [
+  "A2-g14:POST /token",
+]
+tests = [
+  "http_mcp::oauth::idjag_and_token_exchange_issue_gateway_credentials_through_the_token_route",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-09"
+rows = [
+  "A2-g14:GET /{mcp_server_name}/authorize",
+]
+tests = [
+  "http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g14-10"
+rows = [
+  "A2-g14:POST /{mcp_server_name}/register",
+]
+tests = [
+  "http_mcp::oauth::the_per_server_relay_routes_answer_anonymously_with_rfc6749_errors_and_register_public_clients",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g15-01"
+rows = [
+  "A2-g15:GET /a2a/{agent_id}/.well-known/agent-card.json",
+]
+tests = [
+  "api_http::a2a_routes::every_route_authenticates_and_the_card_names_the_gateway",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g15-02"
+rows = [
+  "A2-g15:GET /v1/agents",
+]
+tests = [
+  "api_http::agents_list_routes::the_agent_listing_authenticates_parses_its_query_and_shows_no_secret",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g16-01"
+rows = [
+  "A2-g16:GET /v1/traces",
+  "A2-g16:POST /v1/traces",
+  "A2-g16:GET /v1/traces/agents",
+  "A2-g16:POST /v1/traces/query",
+  "A2-g16:GET /v1/traces/query/help",
+  "A2-g16:GET /v1/traces/{trace_id}",
+  "A2-g16:GET /v1/traces/{trace_id}/spans/{span_id}",
+  "A2-g16:GET /v1/traces/{trace_id}/spans/{span_id}/error",
+]
+tests = [
+  "api_http::traces_routes::trace_routes_are_authenticated_scoped_and_carry_no_body",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g17-01"
+rows = [
+  "A2-g17:GET /v1/workflows/runs",
+  "A2-g17:POST /v1/workflows/runs",
+  "A2-g17:GET /v1/workflows/runs/{run_id}",
+]
+tests = [
+  "api_http::workflows_routes::default_limits_and_caps_apply_to_every_listing",
+  "api_http::workflows_routes::runs_events_and_messages_round_trip_over_http",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g17-02"
+rows = [
+  "A2-g17:PATCH /v1/workflows/runs/{run_id}",
+  "A2-g17:GET /v1/workflows/runs/{run_id}/events",
+  "A2-g17:POST /v1/workflows/runs/{run_id}/events",
+  "A2-g17:GET /v1/workflows/runs/{run_id}/messages",
+  "A2-g17:POST /v1/workflows/runs/{run_id}/messages",
+]
+tests = [
+  "api_http::workflows_routes::runs_events_and_messages_round_trip_over_http",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g18-01"
+rows = [
+  "A2-g18:GET /v1/memory",
+  "A2-g18:POST /v1/memory",
+  "A2-g18:DELETE /v1/memory/{key:path}",
+  "A2-g18:GET /v1/memory/{key:path}",
+  "A2-g18:PUT /v1/memory/{key:path}",
+]
+tests = [
+  "api_http::memory_routes::memory_is_created_read_listed_changed_and_deleted_over_http",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g19-01"
+rows = [
+  "A2-g19:POST [/v1]/decisions",
+]
+tests = [
+  "api_http::decisions::extraction_is_open_to_any_key_but_needs_one",
+  "api_http::decisions::every_path_serves_its_endpoint_and_answers_in_the_callers_format",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g19-02"
+rows = [
+  "A2-g19:POST [/v1]/extraction",
+]
+tests = [
+  "api_http::decisions::extraction_is_open_to_any_key_but_needs_one",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-01"
+rows = [
+  "A2-g24:POST /add/allowed_ip",
+  "A2-g24:POST /delete/allowed_ip",
+  "A2-g24:GET /get/allowed_ips",
+  "A2-g24:GET /get/sso_settings",
+  "A2-g24:PATCH /update/sso_settings",
+]
+tests = [
+  "http_identity::admin_identity::mappings_settings_policy_guard_domains_and_links_are_served_through_the_admin_api",
+  "http_identity::admin_identity::legacy_jwt_mapping_and_sso_settings_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-02"
+rows = [
+  "A2-g24:GET /fallback/login",
+  "A2-g24:POST /login",
+  "A2-g24:POST /v2/login",
+  "A2-g24:POST /v3/login",
+]
+tests = [
+  "http_identity::auth_v1::local_login_sets_secure_cookies_and_csrf",
+  "http_identity::auth_v1::xff_from_trusted_proxy_drives_throttle_key",
+  "http_identity::auth_v1::local_login_code_is_exchanged_once_for_the_session",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-03"
+rows = [
+  "A2-g24:POST /jwt/key/mapping/delete",
+  "A2-g24:GET /jwt/key/mapping/info",
+  "A2-g24:GET /jwt/key/mapping/list",
+  "A2-g24:POST /jwt/key/mapping/new",
+  "A2-g24:POST /jwt/key/mapping/update",
+  "A2-g24:GET /sso/readiness",
+  "A2-g24:POST /user/password/change",
+]
+tests = [
+  "http_identity::admin_identity::legacy_jwt_mapping_and_sso_settings_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-04"
+rows = [
+  "A2-g24:GET /scim/v2",
+  "A2-g24:GET /scim/v2/",
+  "A2-g24:GET /scim/v2/Groups",
+  "A2-g24:GET /scim/v2/Groups/{group_id}",
+  "A2-g24:GET /scim/v2/ResourceTypes",
+  "A2-g24:GET /scim/v2/ResourceTypes/{resource_type_id}",
+  "A2-g24:GET /scim/v2/Schemas",
+  "A2-g24:GET /scim/v2/Schemas/{schema_id:path}",
+  "A2-g24:GET /scim/v2/ServiceProviderConfig",
+  "A2-g24:GET /scim/v2/Users",
+  "A2-g24:GET /scim/v2/Users/{user_id}",
+]
+tests = [
+  "http_identity::scim::token_failures_are_counted_with_the_configured_login_throttle",
+  "http_identity::scim::tokens_that_do_not_work_throttle_their_source",
+  "http_identity::scim::content_type_errors_and_retry_after",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-05"
+rows = [
+  "A2-g24:POST /scim/v2/Groups",
+  "A2-g24:POST /scim/v2/Users",
+]
+tests = [
+  "http_identity::scim::scim_body_over_one_mebibyte_is_refused_after_authentication",
+  "http_identity::scim::content_type_errors_and_retry_after",
+  "http_identity::scim::all_legacy_routes_answer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-06"
+rows = [
+  "A2-g24:DELETE /scim/v2/Groups/{group_id}",
+  "A2-g24:DELETE /scim/v2/Users/{user_id}",
+]
+tests = [
+  "http_identity::scim::content_type_errors_and_retry_after",
+  "http_identity::scim::all_legacy_routes_answer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-07"
+rows = [
+  "A2-g24:PATCH /scim/v2/Groups/{group_id}",
+  "A2-g24:PUT /scim/v2/Groups/{group_id}",
+  "A2-g24:PATCH /scim/v2/Users/{user_id}",
+  "A2-g24:PUT /scim/v2/Users/{user_id}",
+]
+tests = [
+  "http_identity::scim::all_legacy_routes_answer",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-08"
+rows = [
+  "A2-g24:GET /scim/v2/placeholders",
+  "A2-g24:POST /scim/v2/placeholders/{user_id}/merge",
+]
+tests = [
+  "http_identity::admin_identity::mappings_settings_policy_guard_domains_and_links_are_served_through_the_admin_api",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-09"
+rows = [
+  "A2-g24:POST /session/logout",
+]
+tests = [
+  "http_identity::auth_v1::logout_clears_cookies_and_session",
+  "http_identity::admin_identity::legacy_jwt_mapping_and_sso_settings_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-10"
+rows = [
+  "A2-g24:GET /sso/callback",
+]
+tests = [
+  "http_identity::auth_v1::oidc_callback_without_the_binding_of_this_browser_ends_at_the_login_page",
+  "http_identity::auth_v1::oidc_and_saml_full_browser_flows",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-11"
+rows = [
+  "A2-g24:GET /sso/debug/callback",
+]
+tests = [
+  "http_identity::admin_diagnostics::debug_callback_is_one_shot_and_binding_bound",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-12"
+rows = [
+  "A2-g24:GET /sso/get/ui_settings",
+]
+tests = [
+  "http_identity::auth_v1::providers_lists_the_licensed_platform_providers_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-13"
+rows = [
+  "A2-g24:GET /sso/key/generate",
+]
+tests = [
+  "http_identity::auth_v1::oidc_callback_never_redirects_off_origin",
+  "http_identity::auth_v1::oidc_callback_without_the_binding_of_this_browser_ends_at_the_login_page",
+  "http_identity::auth_v1::oidc_and_saml_full_browser_flows",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-14"
+rows = [
+  "A2-g24:POST /sso/saml/callback",
+]
+tests = [
+  "http_identity::auth_v1::saml_acs_body_limit",
+  "http_identity::auth_v1::oidc_and_saml_full_browser_flows",
+  "http_identity::auth_v1::saml_routes_need_the_license_and_use_the_per_provider_acs",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-15"
+rows = [
+  "A2-g24:GET /sso/saml/login",
+]
+tests = [
+  "http_identity::auth_v1::oidc_and_saml_full_browser_flows",
+  "http_identity::auth_v1::saml_routes_need_the_license_and_use_the_per_provider_acs",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-16"
+rows = [
+  "A2-g24:GET /sso/saml/metadata",
+]
+tests = [
+  "http_identity::auth_v1::saml_routes_need_the_license_and_use_the_per_provider_acs",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-17"
+rows = [
+  "A2-g24:POST /v3/login/exchange",
+]
+tests = [
+  "http_identity::auth_v1::local_login_code_is_exchanged_once_for_the_session",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g25-01"
+rows = [
+  "A2-g25:POST /invitation/delete",
+  "A2-g25:POST /invitation/update",
+]
+tests = [
+  "http_identity::admin_invitations::legacy_invitation_routes_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g25-02"
+rows = [
+  "A2-g25:GET /invitation/info",
+]
+tests = [
+  "http_identity::admin_invitations::withheld_creation_mounts_no_invite_route_and_sends_nothing",
+  "http_identity::admin_invitations::legacy_invitation_routes_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g25-03"
+rows = [
+  "A2-g25:POST /onboarding/claim_token",
+]
+tests = [
+  "http_identity::onboarding::a_source_presenting_bad_tokens_is_throttled",
+  "http_identity::onboarding::legacy_field_names_round_trip",
+  "http_identity::onboarding::bad_requests_get_fixed_error_codes",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g25-04"
+rows = [
+  "A2-g25:GET /onboarding/get_token",
+]
+tests = [
+  "http_identity::onboarding::bad_requests_get_fixed_error_codes",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g26-01"
+rows = [
+  "A2-g26:POST /key/block",
+  "A2-g26:POST /key/delete",
+  "A2-g26:POST /key/unblock",
+]
+tests = [
+  "http_identity::admin_keys::rotate_claim_revoke_block_unblock_flow",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g26-02"
+rows = [
+  "A2-g26:POST /key/generate",
+  "A2-g26:POST /key/service-account/generate",
+]
+tests = [
+  "http_identity::admin_keys::create_requires_idempotency_key_and_returns_the_secret_exactly_once",
+  "http_identity::admin_routing_subscriptions::an_agent_key_needs_the_agent_and_its_owner_to_match_the_keys_organization",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/routing-subscriptions: resolves after the merge"
+
+[[evidence]]
+id = "g26-03"
+rows = [
+  "A2-g26:GET /key/info",
+]
+tests = [
+  "http_identity::admin_keys::opting_a_key_out_of_global_guardrails_needs_an_organization_admin",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/p6-p8-residuals: resolves after the merge"
+
+[[evidence]]
+id = "g27-01"
+rows = [
+  "A2-g27:POST /customer/block",
+  "A2-g27:POST /customer/delete",
+  "A2-g27:GET /customer/info",
+  "A2-g27:GET /customer/list",
+  "A2-g27:POST /customer/new",
+  "A2-g27:POST /end_user/block",
+  "A2-g27:POST /end_user/delete",
+  "A2-g27:GET /end_user/info",
+  "A2-g27:GET /end_user/list",
+  "A2-g27:POST /end_user/new",
+]
+tests = [
+  "http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g27-02"
+rows = [
+  "A2-g27:GET /team/available",
+  "A2-g27:GET /team/filter/ui",
+  "A2-g27:GET /team/list",
+  "A2-g27:GET /v2/team/list",
+]
+tests = [
+  "http_identity::admin_tenancy::teams_list_filters_by_organization_inside_the_callers_visible_scope",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/console-routes: resolves after the merge"
+
+[[evidence]]
+id = "g27-03"
+rows = [
+  "A2-g27:POST /team/block",
+  "A2-g27:POST /team/delete",
+  "A2-g27:POST /team/unblock",
+]
+tests = [
+  "http_identity::admin_tenancy::teams_crud_block_and_cascade_conflict_lists_the_blocker",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g27-04"
+rows = [
+  "A2-g27:POST /team/member_delete",
+]
+tests = [
+  "http_identity::admin_tenancy::projects_members_and_limit_policy_versions",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g27-05"
+rows = [
+  "A2-g27:GET /user/available_roles",
+]
+tests = [
+  "http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g28-01"
+rows = [
+  "A2-g28:GET /v1/access_group",
+  "A2-g28:POST /v1/access_group",
+  "A2-g28:GET /access_group/list",
+  "A2-g28:POST /access_group/new",
+  "A2-g28:GET /v1/access_group/{access_group_id}",
+  "A2-g28:GET /access_group/{access_group}/info",
+  "A2-g28:GET /v1/unified_access_group",
+  "A2-g28:POST /v1/unified_access_group",
+  "A2-g28:GET /v1/unified_access_group/{access_group_id}",
+]
+tests = [
+  "http_identity::admin_tenancy_objects::grants_access_groups_and_meta_roles",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g28-02"
+rows = [
+  "A2-g28:GET /credentials",
+  "A2-g28:POST /credentials",
+  "A2-g28:GET /credentials/by_name/{credential_name:path}",
+]
+tests = [
+  "http_identity::admin_models::org_admin_manages_private_groups_and_credentials_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g28-03"
+rows = [
+  "A2-g28:GET /model_group/info",
+  "A2-g28:GET /v2/model/info",
+]
+tests = [
+  "http_identity::admin_models::group_lifecycle_needs_the_version_last_read",
+  "http_identity::admin_models::org_admin_manages_private_groups_and_credentials_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g28-04"
+rows = [
+  "A2-g28:GET [/v1]/models/{model_id}",
+]
+tests = [
+  "client::data_plane::model_id_is_one_path_segment_and_expand_is_a_query",
+  "e2e::replay_all::generate_content_and_a2a_clients_take_the_model_from_the_recorded_request",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/p11-client-cli, feature/p3p4-remainder: resolves after the merge"
+
+[[evidence]]
+id = "g29-01"
+rows = [
+  "A2-g29:GET /model/cost_map/source",
+  "A2-g29:POST /reload/model_cost_map",
+]
+tests = [
+  "http_identity::admin_pricing::catalog_versions_are_listed_switched_and_refreshed_by_the_platform_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-01"
+rows = [
+  "A2-g33:GET /cost_optimization/prompt_caching/requests",
+]
+tests = [
+  "http_identity::admin_request_logs::prompt_caching_reports_cache_tokens_per_day_weighted_by_the_sample",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-02"
+rows = [
+  "A2-g33:GET /gateway/daily/activity",
+  "A2-g33:GET /global/activity",
+]
+tests = [
+  "http_identity::admin_request_logs::analytics_follow_the_scope_of_each_role_and_the_tenantless_bucket_is_platform_only",
+  "http_identity::admin_request_logs::analytics_money_comes_from_the_ledger_and_windows_are_bounded",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-03"
+rows = [
+  "A2-g33:GET /gateway/errors/activity",
+  "A2-g33:GET /global/activity/exceptions",
+  "A2-g33:GET /global/activity/exceptions/deployment",
+]
+tests = [
+  "http_identity::admin_request_logs::the_errors_report_ranks_deployments_by_their_failures",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-04"
+rows = [
+  "A2-g33:GET /global/activity/model",
+  "A2-g33:GET /model-insights",
+  "A2-g33:GET /model-insights/tasks",
+]
+tests = [
+  "http_identity::admin_request_logs::analytics_money_comes_from_the_ledger_and_windows_are_bounded",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-05"
+rows = [
+  "A2-g33:GET /global/spend/logs",
+  "A2-g33:GET /spend/logs",
+  "A2-g33:GET /spend/logs/ui",
+  "A2-g33:GET /spend/logs/v2",
+]
+tests = [
+  "http_identity::admin_request_logs::each_documented_list_filter_selects_exactly_the_rows_that_match",
+  "http_identity::admin_request_logs::list_needs_a_window_of_at_most_31_days_and_a_selective_filter_beyond_7",
+  "http_identity::admin_request_logs::scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-06"
+rows = [
+  "A2-g33:POST /spend/calculate",
+]
+tests = [
+  "http_identity::admin_pricing::estimate_prices_usage_for_any_signed_in_caller_and_writes_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-07"
+rows = [
+  "A2-g33:GET /spend/capture_rate",
+]
+tests = [
+  "http_identity::admin_billing_ops::legacy_capture_rate_route_parity",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-08"
+rows = [
+  "A2-g33:GET /spend/logs/session/ui",
+]
+tests = [
+  "http_identity::admin_request_logs::a_session_lists_the_last_seven_days_unless_a_window_is_given",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/reqlog-remainders: resolves after the merge"
+
+[[evidence]]
+id = "g33-09"
+rows = [
+  "A2-g33:GET /spend/logs/ui/{request_id}",
+]
+tests = [
+  "http_identity::admin_request_logs::scopes_member_own_rows_org_admin_own_org_auth_failures_platform_only",
+  "http_identity::admin_request_logs::a_team_admin_sees_its_own_team_and_the_body_stays_closed_to_every_role_but_platform_admin",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/reqlog-remainders: resolves after the merge"
+
+[[evidence]]
+id = "g33-10"
+rows = [
+  "A2-g33:GET /tag/daily/activity",
+  "A2-g33:GET /tag/daily/activity/aggregated",
+  "A2-g33:GET /tag/daily/activity/aggregated/keys",
+  "A2-g33:GET /tag/daily/activity/aggregated/model_top_keys",
+  "A2-g33:GET /tag/daily/activity/aggregated/search",
+  "A2-g33:GET /tag/daily/activity/export",
+]
+tests = [
+  "http_identity::admin_request_logs::tag_activity_comes_from_the_rollups_and_follows_the_organization_scope",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-11"
+rows = [
+  "A2-g33:GET /tag/distinct",
+]
+tests = [
+  "http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g33-12"
+rows = [
+  "A2-g33:GET /user/daily/activity/aggregated/cache_leakage_keys",
+]
+tests = [
+  "http_identity::admin_request_logs::analytics_money_comes_from_the_ledger_and_windows_are_bounded",
+  "http_identity::admin_request_logs::leaky_keys_are_weighted_by_the_sample_weight_like_prompt_caching",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/reqlog-remainders: resolves after the merge"
+
+[[evidence]]
+id = "g34-01"
+rows = [
+  "A2-g34:POST /budget/delete",
+  "A2-g34:POST /budget/info",
+  "A2-g34:GET /budget/list",
+  "A2-g34:POST /budget/new",
+  "A2-g34:POST /budget/update",
+  "A2-g34:GET /management/v1/budgets",
+  "A2-g34:POST /tag/delete",
+  "A2-g34:POST /tag/info",
+  "A2-g34:GET /tag/list",
+  "A2-g34:POST /tag/new",
+  "A2-g34:POST /tag/update",
+]
+tests = [
+  "http_identity::admin_tenancy_objects::tags_end_users_and_templates_round_trip_with_hidden_foreign_rows",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g35-01"
+rows = [
+  "A2-g35:GET /config/block_requests_for_models_without_pricing",
+  "A2-g35:PATCH /config/block_requests_for_models_without_pricing",
+]
+tests = [
+  "http_identity::admin_settings::pricing_setting_round_trips_with_version_and_etag",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g35-02"
+rows = [
+  "A2-g35:GET /config/cost_discount_config",
+  "A2-g35:PATCH /config/cost_discount_config",
+  "A2-g35:GET /config/cost_margin_config",
+  "A2-g35:PATCH /config/cost_margin_config",
+]
+tests = [
+  "http_identity::admin_pricing::cost_adjustment_writes_need_the_version_and_platform_rights",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g35-03"
+rows = [
+  "A2-g35:POST /cost/estimate",
+  "A2-g35:POST /cost/predict-cache",
+]
+tests = [
+  "http_identity::admin_pricing::estimate_prices_usage_for_any_signed_in_caller_and_writes_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g42-01"
+rows = [
+  "A2-g42:GET /settings",
+]
+tests = [
+  "http_identity::admin_settings::pricing_setting_round_trips_with_version_and_etag",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g43-01"
+rows = [
+  "A2-g43:GET /public/agent_hub",
+]
+tests = [
+  "http_identity::public_model_hub::v1_and_agent_routes_share_the_configured_address_limit",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/console-routes: resolves after the merge"
+
+[[evidence]]
+id = "g43-02"
+rows = [
+  "A2-g43:GET /public/autorouter_presets",
+]
+tests = [
+  "http_identity::public_catalog::autorouter_presets_are_fetched_once_per_process_and_fall_back_when_unusable",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/console-routes: resolves after the merge"
+
+[[evidence]]
+id = "g43-03"
+rows = [
+  "A2-g43:GET /public/complexity_router/fuse_presets",
+  "A2-g43:GET /public/complexity_router/scorer_defaults",
+  "A2-g43:GET /public/endpoints",
+  "A2-g43:GET /public/providers",
+  "A2-g43:GET /public/providers/fields",
+]
+tests = [
+  "http_identity::public_catalog::static_documents_have_their_shape_and_a_short_cache_lifetime",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/console-routes: resolves after the merge"
+
+[[evidence]]
+id = "g43-04"
+rows = [
+  "A2-g43:GET /public/litellm_blog_posts",
+]
+tests = [
+  "http_identity::public_catalog::blog_posts_are_fetched_once_per_window_and_a_failure_falls_back_to_the_bundled_posts",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/console-routes: resolves after the merge"
+
+[[evidence]]
+id = "g43-05"
+rows = [
+  "A2-g43:GET /public/litellm_model_cost_map",
+]
+tests = [
+  "http_identity::public_catalog::concurrent_cost_map_misses_do_one_rebuild",
+  "http_identity::public_catalog::cost_map_is_built_once_per_versions_and_rebuilt_when_a_version_changes",
+  "http_identity::public_catalog::every_reference_route_is_off_until_the_hub_settings_switch_the_catalog_on",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/console-routes: resolves after the merge"
+
+[[evidence]]
+id = "g43-06"
+rows = [
+  "A2-g43:GET /public/mcp_hub",
+]
+tests = [
+  "http_mcp::admin_me::public_registry_ip_rate_limited_and_no_credentials",
+  "http_mcp::admin_me::public_registry_is_off_by_default_and_gated_by_the_platform_setting",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g43-07"
+rows = [
+  "A2-g43:GET /public/model_hub",
+  "A2-g43:GET /public/model_hub/info",
+]
+tests = [
+  "http_identity::public_model_hub::catalog_is_off_until_the_hub_settings_switch_it_on",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/console-routes: resolves after the merge"
+
+[[evidence]]
+id = "g43-08"
+rows = [
+  "A2-g43:GET /public/v1/model_hub",
+]
+tests = [
+  "http_identity::public_model_hub::v1_list_pages_sorts_searches_and_filters_public_groups",
+  "http_identity::public_model_hub::v1_and_agent_routes_share_the_configured_address_limit",
+  "http_identity::public_model_hub::modes_and_features_are_the_union_of_the_catalog_entries_of_the_groups_models",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/console-routes: resolves after the merge"
+
+[[evidence]]
+id = "g43-09"
+rows = [
+  "A2-g43:GET /public/v1/model_hub/{facet}",
+]
+tests = [
+  "http_identity::public_model_hub::v1_provider_facet_lists_distinct_providers_of_public_groups_only",
+  "http_identity::public_model_hub::v1_and_agent_routes_share_the_configured_address_limit",
+  "http_identity::public_model_hub::modes_and_features_are_the_union_of_the_catalog_entries_of_the_groups_models",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/console-routes: resolves after the merge"
+
+[[evidence]]
+id = "g47-01"
+rows = [
+  "A2-g47:POST /compliance/eu-ai-act",
+]
+tests = [
+  "api_http::compliance_routes::both_checks_answer_any_key_with_the_rules_of_the_reference",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/workflows-compliance: resolves after the merge"
+
+[[evidence]]
+id = "g47-02"
+rows = [
+  "A2-g47:POST /compliance/gdpr",
+]
+tests = [
+  "api_http::compliance_routes::the_mode_shapes_and_the_dead_statuses_follow_the_reference",
+  "api_http::compliance_routes::both_checks_answer_any_key_with_the_rules_of_the_reference",
+]
+kind = "local"
+fresh = "hours72"
+note = "test on unmerged branch feature/workflows-compliance: resolves after the merge"
+
+[[evidence]]
+id = "g49-01"
+rows = [
+  "A2-g49:GET /health/deployment_warnings",
+  "A2-g49:PATCH /health/deployment_warnings/{warning_id}",
+]
+tests = [
+  "http_identity::admin_ops::warnings_can_be_acknowledged_and_org_admins_reach_nothing",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g49-02"
+rows = [
+  "A2-g49:GET /health/license",
+]
+tests = [
+  "http_identity::admin_license::get_license_reports_state",
+  "http_identity::admin_license::entitlements_visible_to_any_admin_caller_without_licensee",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "g24-18"
+rows = [
+  "A2-g24:GET /sso/debug/login",
+]
+tests = [
+  "http_identity::admin_diagnostics::debug_callback_is_one_shot_and_binding_bound",
+]
+kind = "local"
+fresh = "hours72"
+note = "bound through the shared `start` helper of the test (route built by `provider_uri(id, \"debug-login\")`)"
