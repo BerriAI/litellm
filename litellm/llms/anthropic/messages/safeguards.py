@@ -398,9 +398,21 @@ DEFAULT_TRANSCRIPT_LIMITS: Final = TranscriptLimits()
 def render_transcript(
     messages: Sequence[Mapping[str, object]], limits: TranscriptLimits = DEFAULT_TRANSCRIPT_LIMITS
 ) -> str:
-    opening: Final = tuple(chain.from_iterable(_transcript_lines(message, limits) for message in messages[:1]))
-    later: Final = tuple(chain.from_iterable(_transcript_lines(message, limits) for message in messages[1:]))
-    return "\n".join(_lines_within_budget(opening, later, limits.char_budget))
+    fitting: Final = _limits_with_entries_that_fit_the_budget(limits)
+    opening: Final = tuple(chain.from_iterable(_transcript_lines(message, fitting) for message in messages[:1]))
+    later: Final = tuple(chain.from_iterable(_transcript_lines(message, fitting) for message in messages[1:]))
+    return "\n".join(_lines_within_budget(opening, later, fitting.char_budget))
+
+
+def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> TranscriptLimits:
+    """An entry longer than its share of the budget is dropped whole, so a small budget also caps each entry
+    at a quarter of it."""
+    entry_cap: Final = max(limits.char_budget // 4, 1)
+    return TranscriptLimits(
+        char_budget=limits.char_budget,
+        line_char_limit=min(limits.line_char_limit, entry_cap),
+        tool_result_char_limit=min(limits.tool_result_char_limit, entry_cap),
+    )
 
 
 def _lines_within_budget(

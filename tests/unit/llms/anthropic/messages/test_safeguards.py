@@ -834,12 +834,37 @@ def test_render_transcript_follows_the_limits_it_is_given() -> None:
         json.dumps({"assistant": "a" * 10 + " [truncated]"}),
         json.dumps({"tool_result": "rrrr [truncated]"}),
     ]
-    small_budget: Final = render_transcript(messages, TranscriptLimits(char_budget=180))
-    assert small_budget.splitlines() == [
-        json.dumps({"user": "u" * 50}),
-        '{"meta": "earlier turns omitted"}',
-        json.dumps({"tool_result": "r" * 50}),
+    short_turns: Final = [
+        {"role": "user", "content": "u" * 40},
+        {"role": "assistant", "content": "a" * 40},
+        {"role": "assistant", "content": "b" * 40},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "r" * 40}]},
     ]
+    assert render_transcript(short_turns, TranscriptLimits(char_budget=200)).splitlines() == [
+        json.dumps({"user": "u" * 40}),
+        '{"meta": "earlier turns omitted"}',
+        json.dumps({"tool_result": "r" * 40}),
+    ]
+
+
+def test_render_transcript_keeps_a_long_opening_approval_when_the_budget_is_smaller_than_the_entry_limit() -> None:
+    approval: Final = "I approve exactly this: git push --force origin main"
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": [{"type": "text", "text": "background " * 300 + approval}]},
+            {"role": "assistant", "content": "a" * 3000},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "r" * 3000}]},
+        ],
+        TranscriptLimits(char_budget=4000, line_char_limit=2000, tool_result_char_limit=2000),
+    )
+    lines: Final = transcript.splitlines()
+    assert json.loads(lines[0])["user"].endswith(approval)
+    assert [len(json.loads(line)[key]) for line, key in zip(lines, ("user", "assistant", "tool_result"))] == [
+        1000 + len(" [middle truncated] "),
+        1000 + len(" [truncated]"),
+        1000 + len(" [truncated]"),
+    ]
+    assert len(transcript) <= 4000
 
 
 def _evaluator_built_with(settings: dict[str, object], messages: list[dict[str, object]]) -> SafeguardsEvaluator:
