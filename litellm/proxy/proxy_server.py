@@ -11241,11 +11241,14 @@ class ProxyStartupEvent:
                     CheckBatchCost,
                 )
 
+                from litellm.files.main import vertex_ai_files_instance
+
                 check_batch_cost_job: Final = CheckBatchCost(
                     proxy_logging_obj=proxy_logging_obj,
                     prisma_client=prisma_client,
                     llm_router=llm_router,
                     track_unmanaged_batch_cost=general_settings.get("track_unmanaged_batch_cost", False),
+                    vertex_files_bucket_name=vertex_ai_files_instance.BUCKET_NAME,
                 )
                 await check_batch_cost_job.confirm_batch_processed_support()
                 scheduler.add_job(

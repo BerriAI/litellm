@@ -216,6 +216,10 @@ class _OneUnmanagedBatchRowTable:
 
 
 _GEMINI_BATCH_INPUT: Final = "gs://bucket/batches/publishers/google/models/gemini-3.5-flash-lite/batch.jsonl"
+_MANAGED_GEMINI_BATCH_INPUT: Final = (
+    "gs://bucket/litellm-vertex-files/publishers/google/models/gemini-3.5-flash-lite/74b61828-9191-4d80-addb-5a0f9ab0ec6a"
+)
+_GEMINI_MODEL: Final = "vertex_ai/gemini-3.5-flash-lite"
 _BEDROCK_BATCH_INPUT: Final = (
     "s3://bucket/litellm-bedrock-files-us.anthropic.claude-sonnet-4-6-74b61828-9191-4d80-addb-5a0f9ab0ec6a.jsonl"
 )
@@ -230,6 +234,7 @@ def _unmanaged_batch_poller_setup(
     batch_processed: bool,
     deployed_model: str,
     status: str = "validating",
+    vertex_files_bucket_name: str | None = "bucket",
 ) -> tuple[MagicMock, _OneUnmanagedBatchRowTable]:
     import litellm.constants
     import litellm.proxy.proxy_server as proxy_server_module
@@ -251,6 +256,7 @@ def _unmanaged_batch_poller_setup(
             ]
         ),
         track_unmanaged_batch_cost=track_unmanaged_batch_cost,
+        vertex_files_bucket_name=vertex_files_bucket_name,
     )
     poller.batch_processed_support_confirmed = True
     monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", True, raising=False)
@@ -268,7 +274,6 @@ def _unmanaged_batch_poller_setup(
         (True, _BEDROCK_BATCH_INPUT, False, "stale_expired", _BEDROCK_MODEL, False),
         (True, _BEDROCK_BATCH_INPUT, False, "validating", "bedrock/us.amazon.nova-lite-v1:0", False),
         (True, "file-abc-123", False, "validating", _BEDROCK_MODEL, False),
-        (True, _GEMINI_BATCH_INPUT, False, "validating", "vertex_ai/gemini-3.5-flash-lite", False),
     ),
     ids=(
         "tracked_and_routable",
@@ -277,7 +282,6 @@ def _unmanaged_batch_poller_setup(
         "given_up_by_the_poller",
         "no_deployment_for_its_model",
         "no_model_in_its_input_file",
-        "vertex_output_the_poller_cannot_read",
     ),
 )
 async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_retired_or_given_up_on(
@@ -292,6 +296,41 @@ async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_
         batch_processed=batch_processed,
         status=status,
         deployed_model=deployed_model,
+    )
+
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_file_id", "vertex_files_bucket_name", "poller_owns_it"),
+    (
+        (_MANAGED_GEMINI_BATCH_INPUT, "bucket", True),
+        (_MANAGED_GEMINI_BATCH_INPUT, "bucket/team-a", False),
+        (_GEMINI_BATCH_INPUT, "bucket", False),
+        (_MANAGED_GEMINI_BATCH_INPUT, "other-bucket", False),
+        (_MANAGED_GEMINI_BATCH_INPUT, None, False),
+    ),
+    ids=(
+        "uploaded_through_litellm_to_the_files_bucket",
+        "outside_the_files_bucket_folder",
+        "outside_the_litellm_files_folder",
+        "in_another_bucket",
+        "no_files_bucket_configured",
+    ),
+)
+async def test_the_cost_poller_owns_a_vertex_batch_only_when_it_can_read_the_output(
+    monkeypatch, input_file_id, vertex_files_bucket_name, poller_owns_it
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    prisma_client, _ = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=True,
+        input_file_id=input_file_id,
+        batch_processed=False,
+        deployed_model=_GEMINI_MODEL,
+        vertex_files_bucket_name=vertex_files_bucket_name,
     )
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it

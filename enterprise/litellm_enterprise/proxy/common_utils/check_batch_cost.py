@@ -26,6 +26,10 @@ from litellm.constants import (
     MANAGED_OBJECT_STALENESS_CUTOFF_DAYS,
     MAX_OBJECTS_PER_POLL_CYCLE,
 )
+from litellm.litellm_core_utils.cloud_storage_security import (
+    VERTEX_AI_MANAGED_GCS_PREFIX,
+    validate_managed_cloud_file_id,
+)
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
@@ -64,8 +68,6 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
 )
 
 UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
-# this line's deployment credentials drop allow_legacy_cloud_file_ids, so the poller cannot read a raw gs:// output
-POLLER_READABLE_UNMANAGED_BATCH_PROVIDERS: Final = frozenset({"bedrock"})
 
 
 class _ReadableFileContent(Protocol):
@@ -106,6 +108,7 @@ def _row_metadata(row: object) -> dict[str, object]:
 class _UnmanagedBatchModel:
     llm_provider: str
     bare_model_name: str
+    input_file_id: str
 
 
 class CheckBatchCost:
@@ -115,6 +118,7 @@ class CheckBatchCost:
         prisma_client: "PrismaClient",
         llm_router: "Router",
         track_unmanaged_batch_cost: bool = False,
+        vertex_files_bucket_name: str | None = None,
     ):
         from litellm.proxy.utils import PrismaClient, ProxyLogging
         from litellm.router import Router
@@ -123,6 +127,7 @@ class CheckBatchCost:
         self.prisma_client: PrismaClient = prisma_client
         self.llm_router: Router = llm_router
         self.tracks_unmanaged_batch_cost: Final = track_unmanaged_batch_cost
+        self._vertex_files_bucket_name: Final = vertex_files_bucket_name
         self._creator_attribution: Final = ManagedObjectCreatorAttribution(prisma_client, "CheckBatchCost")
         # Cached after the first poll cycle. Once we know the column is absent we skip
         # the guaranteed-failing primary query on every subsequent cycle.
@@ -502,9 +507,25 @@ class CheckBatchCost:
         unmanaged_model: Final = self._unmanaged_batch_model(job)
         return (
             unmanaged_model is not None
-            and unmanaged_model.llm_provider in POLLER_READABLE_UNMANAGED_BATCH_PROVIDERS
+            and self._can_read_batch_output(unmanaged_model)
             and self._unmanaged_batch_deployment_id(job, unmanaged_model) is not None
         )
+
+    def _can_read_batch_output(self, unmanaged_model: _UnmanagedBatchModel) -> bool:
+        if unmanaged_model.llm_provider != "vertex_ai":
+            return True
+        if self._vertex_files_bucket_name is None:
+            return False
+        try:
+            validate_managed_cloud_file_id(
+                file_id=unmanaged_model.input_file_id,
+                scheme="gs://",
+                configured_bucket_name=self._vertex_files_bucket_name,
+                allowed_object_prefixes=(VERTEX_AI_MANAGED_GCS_PREFIX,),
+            )
+        except ValueError:
+            return False
+        return True
 
     def _never_costs_unmanaged_batch(self, job: "ManagedObjectRow") -> bool:
         return not self.tracks_unmanaged_batch_cost or self._unmanaged_batch_model(job) is None
@@ -521,11 +542,13 @@ class CheckBatchCost:
             return _UnmanagedBatchModel(
                 llm_provider="vertex_ai",
                 bare_model_name=VertexAIBatchTransformation.get_bare_model_name_from_gcs_file(input_file_id),
+                input_file_id=input_file_id,
             )
         if BedrockBatchesConfig.is_unmanaged_s3_batch_input_file_id(input_file_id):
             return _UnmanagedBatchModel(
                 llm_provider="bedrock",
                 bare_model_name=BedrockBatchesConfig.get_bare_model_name_from_s3_file(input_file_id),
+                input_file_id=input_file_id,
             )
         return None
 
