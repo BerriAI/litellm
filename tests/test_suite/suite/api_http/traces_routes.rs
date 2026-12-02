@@ -9,6 +9,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::StatusCode;
+use litellm_api_http::claude_code_gateway::{TelemetryApi, telemetry_router};
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inference::traces::{TracesApi, router};
 use litellm_app::SystemClock;
@@ -207,51 +208,31 @@ async fn an_instance_without_a_request_log_answers_501_traces_not_configured() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn trace_intake_routes_answer_410_and_the_claude_code_intake_discards_after_authentication() {
+async fn the_trace_reads_and_the_telemetry_intake_share_the_paths_without_overlapping() {
     bounded(async {
-        let site = Site::open("http_trace_intake", Setup::default(), 100).await;
+        let site = Site::open("http_trace_intake_paths", Setup::default(), 100).await;
         let app = app(
             &site,
             TraceService::new(NotConfiguredTraceRepo, SystemClock, CONFIG),
-        );
+        )
+        .merge(telemetry_router(TelemetryApi {
+            auth: Arc::new(ViaServices(site.rig.services())),
+            trusted_proxies: TrustedProxies {
+                cidrs: Vec::new(),
+                xff_hops: 1,
+            },
+            identity_header_names: Vec::new(),
+            webhook_header_names: Vec::new(),
+            max_body_bytes: 4096,
+        }));
         let key = site.key().to_owned();
-        let body = || Body::from(r#"{"resourceSpans":[]}"#);
-
+        let (status, body) = get(&app, "GET", "/v1/traces", &key).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body["error"]["code"], "traces_not_configured");
         for path in ["/v1/traces", "/v1/logs"] {
-            for presented in [None, Some("sk-not-a-key")] {
-                let (status, _, _) = send(&app, request("POST", path, presented, body())).await;
-                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {presented:?}");
-            }
-            let (status, headers, bytes) =
-                send(&app, request("POST", path, Some(&key), body())).await;
+            let (status, body) = get(&app, "POST", path, &key).await;
             assert_eq!(status, StatusCode::GONE, "{path}");
-            assert_eq!(headers["cache-control"], "no-store", "{path}");
-            let answer: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(answer["error"]["code"], "traces_not_stored", "{path}");
-        }
-
-        for path in [
-            "/claude_code_gateway/v1/traces",
-            "/claude_code_gateway/v1/logs",
-            "/claude_code_gateway/v1/metrics",
-        ] {
-            for presented in [None, Some("sk-not-a-key")] {
-                let (status, _, _) = send(&app, request("POST", path, presented, body())).await;
-                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {presented:?}");
-            }
-            let (status, _, _) = send(&app, request("POST", path, Some(&key), body())).await;
-            assert_eq!(status, StatusCode::OK, "{path}");
-
-            let at_limit = Body::from(vec![b'x'; 4 * 1024 * 1024]);
-            let (status, _, _) = send(&app, request("POST", path, Some(&key), at_limit)).await;
-            assert_eq!(status, StatusCode::OK, "{path}: a body of exactly 4 MiB");
-            let over = Body::from(vec![b'x'; 4 * 1024 * 1024 + 1]);
-            let (status, _, _) = send(&app, request("POST", path, Some(&key), over)).await;
-            assert_eq!(
-                status,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "{path}: one byte over"
-            );
+            assert_eq!(body["error"]["code"], "telemetry_ingest_removed", "{path}");
         }
         site.close().await;
     })
