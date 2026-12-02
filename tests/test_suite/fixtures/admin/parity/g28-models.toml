@@ -7,8 +7,7 @@ rows = [
   ["POST", "/model/delete", "route", "DELETE /admin/v1/deployments/{id}"],
   ["POST", "/model/block", "route", "POST /admin/v1/deployments/{id}/disable"],
   ["POST", "/model/unblock", "route", "POST /admin/v1/deployments/{id}/enable"],
-  ["GET", "/model/info", "route", "GET /admin/v1/model-groups"],
-  ["GET", "/v1/model/info", "route", "GET /admin/v1/model-groups"],
+  ["GET", "[/v1]/model/info", "route", "GET /admin/v1/model-groups"],
   ["GET", "/v2/model/info", "route", "GET /admin/v1/model-groups"],
   ["GET", "/model/settings", "route", "GET /admin/v1/meta/providers"],
   ["GET", "/model_group/info", "route", "GET /admin/v1/model-groups"],
@@ -24,8 +23,4 @@ rows = [
   ["POST", "/credentials/migrate-encryption", "not_applicable", "KEK rotation is system/kek (design 8.13), not a per-request migration"],
   ["GET", "/credentials/migrate-encryption/check", "not_applicable", "KEK rotation is system/kek (design 8.13), not a per-request migration"],
   ["GET", "/credentials/{credential_name:path}/jwks", "other_phase", "P6 identity resources"],
-  ["GET", "/credentials/user_connections", "other_phase", "P10 me/provider-connections"],
-  ["DELETE", "/credentials/{credential_name:path}/user_connection", "other_phase", "P10 me/provider-connections"],
-  ["POST", "/credentials/{credential_name:path}/user_connection/start", "other_phase", "P10 me/provider-connections"],
-  ["POST", "/credentials/{credential_name:path}/user_connection/poll", "other_phase", "P10 me/provider-connections"],
 ]

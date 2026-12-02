@@ -61,7 +61,10 @@ async fn writes_over_the_window_are_429_with_retry_after() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!((1..=60).contains(&retry), "{retry}");
+    // The wait is the earliest admission of the sliding window (domain `ratelimit::check`): the
+    // rest of the current minute plus the time the previous minute's two hits need to weigh at most
+    // one, so it depends on where in the minute the hits fall and stays under two windows.
+    assert!((1..120).contains(&retry), "{retry}");
     assert_eq!(code(&body_json(resp).await), "rate_limited");
 }
 

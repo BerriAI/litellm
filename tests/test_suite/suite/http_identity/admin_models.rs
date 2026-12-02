@@ -172,7 +172,7 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
 }
 
 /// The key encryption key the routes seal under is the active one.
-async fn ensure_kek(rig: &AdminRig) {
+pub(super) async fn ensure_kek(rig: &AdminRig) {
     PgKekStore::new(&rig.base.pools)
         .initialize(&KekId(KEK.to_owned()))
         .await
