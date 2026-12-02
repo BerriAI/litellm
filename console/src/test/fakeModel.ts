@@ -10,7 +10,23 @@ export interface Seen {
   url: string;
   authorization: string | undefined;
   cookie: string | undefined;
-  body: { model?: string; stream?: boolean; messages?: { role: string; content: unknown }[] } | undefined;
+  mcpServers: string | undefined;
+  body:
+    | {
+        model?: string;
+        stream?: boolean;
+        messages?: { role: string; content: unknown; tool_call_id?: string }[];
+        tools?: { function: { name: string } }[];
+        name?: string;
+        arguments?: unknown;
+      }
+    | undefined;
+}
+
+/** What the model answers a non-streamed request with: text, or the tool calls it asks for. */
+export interface ModelReply {
+  content?: string;
+  tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[];
 }
 
 /** A stand-in for the model behind the data plane: it lists models, streams what it is told to
@@ -18,6 +34,11 @@ export interface Seen {
 export class FakeModel {
   readonly seen: Seen[] = [];
   readonly says: string[] = [];
+  /** The answers to non-streamed requests, in order. */
+  readonly replies: ModelReply[] = [];
+  /** The tools `/mcp-rest/tools/list` offers, and what a call of each answers. */
+  tools: { name: string; description: string; inputSchema: object }[] = [];
+  toolAnswer = (name: string) => `result of ${name}`;
   models = ['model-a', 'model-b'];
   url = '';
   private server: Server | undefined;
@@ -41,9 +62,33 @@ export class FakeModel {
       url: req.url ?? '',
       authorization: req.headers.authorization,
       cookie: req.headers.cookie,
+      mcpServers: req.headers['x-mcp-servers'] as string | undefined,
       body: text === '' ? undefined : (JSON.parse(text) as Seen['body']),
     });
     res.setHeader('access-control-allow-origin', '*');
+    res.setHeader('access-control-allow-headers', '*');
+    if (req.method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    const last = this.seen[this.seen.length - 1];
+    if (req.url?.startsWith('/mcp-rest/tools/list')) {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ tools: this.tools }));
+      return;
+    }
+    if (req.url === '/mcp-rest/tools/call') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ content: [{ type: 'text', text: this.toolAnswer(last?.body?.name ?? '') }] }));
+      return;
+    }
+    if (req.url === '/v1/chat/completions' && last?.body?.stream === false) {
+      res.setHeader('content-type', 'application/json');
+      const message = this.replies.shift() ?? { content: 'ok' };
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', ...message } }] }));
+      return;
+    }
     if (req.url === '/v1/models') {
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ data: this.models.map((id) => ({ id })) }));
