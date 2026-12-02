@@ -1552,7 +1552,15 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
         guardrails: p8.guardrails(),
-        prompts: p9_wiring::prompt_expander(pools, Arc::clone(&gate), cfg.prompts.engine_limits()),
+        prompts: p9_wiring::prompt_expander(p9_wiring::PromptExpanderParts {
+            pools,
+            http: &boot.http,
+            cfg,
+            gate: Arc::clone(&gate),
+            snapshot: &snapshot,
+            credentials: credential_service,
+            resolver: &secrets.resolver,
+        }),
         attached: Arc::new(GuardrailAttached::new(
             cfg.guardrails.output_chars_per_token,
         )),

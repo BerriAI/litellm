@@ -60,20 +60,19 @@ use litellm_app::policy::preview::{self as policy_preview, SnapshotPipelineDryRu
 use litellm_app::policy::templates::{
     ContentFilterTester, OutboundTemplateSource, PolicyTemplates, SubCallAssist,
 };
-use litellm_app::prompts::sources::PromptSourceError;
-use litellm_app::prompts::{ExternalVersions, PromptService, RepoPromptExpander};
+use litellm_app::prompts::{
+    ON_DEMAND_LIMITS, PromptService, PromptSources, RepoPromptExpander,
+};
 use litellm_app::sandbox::profiles::SandboxProfileService;
 use litellm_app::secrets::CredentialService;
-use litellm_domain::ids::PromptId;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::sandbox_profiles::PgSandboxProfileRepo;
-use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine};
+use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine, RepositorySource};
 use litellm_infra_secrets::{KeyRing, Resolver};
-use litellm_ports::platform::PromptVersion;
 use litellm_ports::provider::ProviderRegistry;
 
 use litellm_domain::secret_ref::SecretField;
@@ -82,30 +81,48 @@ use crate::config::{BootstrapConfig, RunnerSettings};
 use crate::identity_wiring::Identity;
 use crate::startup::{Exit, StartupError, fail};
 
-/// The prompts whose text lives in an external source cannot be read until the outbound client
-/// and the credential reader of the sources are wired, so a request that names one is refused.
-struct ExternalSourcesNotWired;
-
-impl ExternalVersions for ExternalSourcesNotWired {
-    fn version_at<'a>(
-        &'a self,
-        _prompt: PromptId,
-        _reference: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<PromptVersion, PromptSourceError>> {
-        Box::pin(async { Err(PromptSourceError::Unavailable) })
-    }
+/// What the prompt expander is assembled from.
+pub(crate) struct PromptExpanderParts<'a> {
+    pub(crate) pools: &'a PgPools,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) gate: Arc<dyn RuntimeGate>,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) credentials: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) resolver: &'a Arc<Resolver>,
 }
 
-pub(crate) fn prompt_expander(
-    pools: &PgPools,
-    gate: Arc<dyn RuntimeGate>,
-    limits: EngineLimits,
-) -> Arc<dyn PromptExpander> {
+/// The prompt expander. A prompt whose text lives in an external repository is read on demand
+/// through the agent outbound client (every address passes the URL policy, redirects are not
+/// followed) with the token of its own owner's credential, and a source that cannot be read is
+/// refused, never answered from a guess.
+pub(crate) fn prompt_expander(parts: PromptExpanderParts<'_>) -> Arc<dyn PromptExpander> {
+    let PromptExpanderParts {
+        pools,
+        http,
+        cfg,
+        gate,
+        snapshot,
+        credentials,
+        resolver,
+    } = parts;
+    let limits = cfg.prompts.engine_limits();
+    let external = PromptSources::new(
+        PgPromptRepo::new(pools),
+        RepositorySource::new(HttpAgentOutbound::new(
+            Arc::new(http.clone()),
+            cfg.http.private_networks(),
+        )),
+        SnapshotAgentCredentials::new(Arc::clone(credentials), Arc::clone(resolver), snapshot.clone()),
+        MiniJinjaEngine::new(limits),
+        UlidGen,
+        ON_DEMAND_LIMITS,
+    );
     Arc::new(RepoPromptExpander::new(
         PgPromptRepo::new(pools),
         MiniJinjaEngine::new(limits),
         gate,
-        Arc::new(ExternalSourcesNotWired),
+        Arc::new(external),
     ))
 }
 
