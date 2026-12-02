@@ -4,5 +4,6 @@ mod pipeline;
 mod sdk_replacement;
 mod tls;
 mod transport;
+mod terraform;
 mod vscode;
 mod vscode_package;
