@@ -1256,6 +1256,7 @@ impl Rig {
                 tasks.clone(),
             )),
             tasks,
+            prompt_cache: None,
         };
         let svc = Arc::new(svc);
         Rig {

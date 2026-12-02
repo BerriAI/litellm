@@ -11,10 +11,10 @@ use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
 use litellm_app::admin::pricing::{
-    AdjustmentDraft, AdjustmentTarget, CostAdjustment, CostAdjustmentPatch, EstimateRequest,
-    PricingFlows, RequestedVersion,
+    AdjustmentDraft, AdjustmentTarget, CachePredictionAsk, CostAdjustment, CostAdjustmentPatch,
+    EstimateRequest, PricingFlows, RequestedVersion,
 };
-use litellm_domain::ids::{CatalogVersionId, ModelGroupId, OrgId};
+use litellm_domain::ids::{CatalogVersionId, DeploymentId, ModelGroupId, OrgId, TeamId};
 use litellm_domain::usage::Usage;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
@@ -381,6 +381,21 @@ struct EstimateBody {
     /// The instant the price applies at (off-peak rates); default now.
     at: Option<String>,
     price_version: Option<RequestedVersionBody>,
+    /// Asks for the prompt-cache state of a native Anthropic messages request, from what the
+    /// provider reported for the owner team; needs `org_id`. The estimate is then priced with the
+    /// expected cached tokens as cache reads, and the response gains `cache_prediction`.
+    predict_cache: Option<PredictCacheBody>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct PredictCacheBody {
+    /// The team whose observations are read; the caller must be able to read its prices.
+    team_id: String,
+    deployment_id: String,
+    /// The native Anthropic messages request the next call would send.
+    #[schema(value_type = Object)]
+    request: Value,
 }
 
 #[utoipa::path(post, path = "/admin/v1/pricing/estimate", tag = "pricing", operation_id = "pricing_estimate", request_body = EstimateBody, responses((status = 200, description = "The priced lines, the total, the meters without a price and the price version used", body = Object), (status = 422, description = "validation_failed: unknown model, version or usage", body = crate::admin::openapi::ErrorEnvelope)))]
@@ -427,6 +442,19 @@ async fn estimate<Au: AdminAuthority, P: PricingFlows>(
             .as_deref()
             .map(|raw| parsed::<OrgId>(raw, "org_id"))
             .transpose()?,
+        cache_prediction: body
+            .predict_cache
+            .map(|ask| {
+                Ok::<_, AdminError>(CachePredictionAsk {
+                    team: parsed::<TeamId>(&ask.team_id, "predict_cache.team_id")?,
+                    deployment: parsed::<DeploymentId>(
+                        &ask.deployment_id,
+                        "predict_cache.deployment_id",
+                    )?,
+                    request: ask.request,
+                })
+            })
+            .transpose()?,
     };
     let estimate = st.service.estimate(&caller.actor, request).await?;
     let mut breakdown =
@@ -438,6 +466,22 @@ async fn estimate<Au: AdminAuthority, P: PricingFlows>(
                 "id": markup.id,
                 "margin": markup.margin.to_string(),
                 "discount": markup.discount.to_string(),
+            }),
+        );
+    }
+    if let (Some(fields), Some(prediction)) =
+        (breakdown.as_object_mut(), &estimate.cache_prediction)
+    {
+        let expires_at = prediction
+            .expires_at_ms
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+            .map(|at| at.to_string());
+        fields.insert(
+            "cache_prediction".to_owned(),
+            json!({
+                "cached_tokens_expected": prediction.cached_tokens_expected,
+                "expires_at": expires_at,
+                "deployment_id": prediction.deployment,
             }),
         );
     }

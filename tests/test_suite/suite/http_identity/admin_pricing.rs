@@ -333,6 +333,54 @@ async fn estimate_prices_usage_for_any_signed_in_caller_and_writes_nothing() {
 }
 
 #[tokio::test]
+async fn estimate_accepts_a_cache_prediction_only_with_an_organization_and_valid_ids() {
+    let rig = AdminRig::new("pricing_estimate_predict_cache_http").await;
+    seed_catalog(&rig).await;
+    let member = rig.browser_with("est-pc@example.test", None, false).await;
+    let estimate = |body: Value| {
+        member
+            .write(Method::POST, "/admin/v1/pricing/estimate")
+            .json(&body)
+    };
+    let usage = json!({"input_uncached": 1000});
+    let ask = |team: &str| {
+        json!({
+            "team_id": team,
+            "deployment_id": ulid::Ulid::new().to_string(),
+            "request": {"model": "gpt-4o", "messages": []},
+        })
+    };
+    // Without the field the response carries no prediction.
+    let plain = estimate(json!({"model": "gpt-4o", "usage": usage}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(plain.status(), StatusCode::OK);
+    assert!(body_json(plain).await.get("cache_prediction").is_none());
+    // The observations belong to an organization's team: `org_id` is required.
+    let no_org = estimate(json!({
+        "model": "gpt-4o", "usage": usage, "predict_cache": ask(&ulid::Ulid::new().to_string())
+    }))
+    .send(&rig.app)
+    .await;
+    assert_eq!(no_org.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    // Ids that do not parse, and fields the body does not define, are refused.
+    let bad_team = estimate(json!({
+        "model": "gpt-4o", "usage": usage, "org_id": ulid::Ulid::new().to_string(),
+        "predict_cache": ask("not-an-id")
+    }))
+    .send(&rig.app)
+    .await;
+    assert_eq!(bad_team.status(), StatusCode::BAD_REQUEST);
+    let extra = estimate(json!({
+        "model": "gpt-4o", "usage": usage,
+        "predict_cache": {"team_id": ulid::Ulid::new().to_string(), "deployment_id": ulid::Ulid::new().to_string(), "request": {}, "raw_prompt": "x"}
+    }))
+    .send(&rig.app)
+    .await;
+    assert_eq!(extra.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn catalog_versions_are_listed_switched_and_refreshed_by_the_platform_only() {
     let rig = AdminRig::new("catalog_versions_http").await;
     let admin = platform_admin(&rig).await;

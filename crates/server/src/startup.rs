@@ -218,6 +218,7 @@ use crate::mcp_gateway;
 use crate::mcp_wiring;
 use crate::models_wiring;
 use crate::ops_wiring::{self, OpsParts};
+use crate::pricing_wiring;
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
 use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::p9_wiring;
@@ -1969,6 +1970,11 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),
         tasks,
         sessions,
+        prompt_cache: pricing_wiring::prompt_cache_observations(
+            &redis,
+            &keys,
+            &*identity.subkeys(),
+        ),
     });
     p8.models().connect(&services);
     rag_attached.connect(&services);
