@@ -9,6 +9,7 @@ pub enum Capability {
     DeploymentPin,
     ByokRequest,
     RedactionOptOut,
+    TransformDebug,
 }
 
 persisted_names!(Capability, name, {
@@ -16,6 +17,7 @@ persisted_names!(Capability, name, {
     DeploymentPin => "deployment_pin",
     ByokRequest => "byok_request",
     RedactionOptOut => "redaction_opt_out",
+    TransformDebug => "transform_debug",
 });
 
 /// A switch in the target model group's `RoutingPolicy` that a `GroupOpt` control needs.

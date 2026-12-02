@@ -321,7 +321,8 @@ stream_write_timeout = "30s"
 # Platform switch of the fault_injection control.
 allow_fault_injection = false
 # Capabilities every principal holds until RBAC supplies them per key and team (mock,
-# deployment_pin, byok_request, redaction_opt_out). None by default: those controls are refused.
+# deployment_pin, byok_request, redaction_opt_out, transform_debug). None by default: those controls
+# and the `POST /v1/utils/transform_request` preview are refused.
 capabilities = []
 
 [cost_bound]

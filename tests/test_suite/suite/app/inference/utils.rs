@@ -14,16 +14,26 @@ use litellm_app::inference::count_tokens::CountTokens;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::utils::Utils;
 use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::controls::ControlError;
+use litellm_domain::controls::rules::{Capability, ControlRule};
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
 use litellm_ports::tokenizer::Tokenizer;
 use serde_json::{Value, json};
 
 use super::count_tokens::limited;
-use super::rig::{Api, Rig, STUB, TOKENIZING, closed_base};
+use super::rig::{Api, Rig, STUB, STUB_MESSAGES, STUB_RESPONSES, TOKENIZING, closed_base};
 use super::stream::quick;
 use super::success::PRICED_MODEL;
 use crate::support::bounded;
+
+fn grant_transform_debug(rig: &Rig) {
+    rig.caps
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(Capability::TransformDebug);
+}
 
 async fn group_of(rig: &mut Rig, name: &str, provider: &str, model: &str) {
     let group = rig.group(name, ModelGroupKind::Exact, quick(|_| {})).await;
@@ -95,6 +105,7 @@ async fn utils_transform_request_requires_inference_key() {
     bounded(async {
         let mut rig = Rig::open("utils_transform", limited(100)).await;
         group_of(&mut rig, "previewed", STUB, PRICED_MODEL).await;
+        grant_transform_debug(&rig);
         let utils = Utils::new(rig.services());
         let body =
             json!({ "model": "previewed", "messages": [{ "role": "user", "content": "hi" }] });
@@ -202,6 +213,145 @@ async fn utils_model_info_hides_upstream_url_and_credentials() {
             assert!(!shown.contains("127.0.0.1"));
             assert!(!shown.contains("upstream-test-key") && !shown.contains("base_url"));
         }
+        rig.close().await;
+    })
+    .await;
+}
+
+const MESSAGES_MODEL: &str = "anthropic.claude-3-5-haiku-20241022-v1:0";
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn utils_transform_request_is_refused_without_the_transform_debug_capability() {
+    bounded(async {
+        let mut rig = Rig::open("utils_transform_gate", limited(100)).await;
+        group_of(&mut rig, "gated", STUB, PRICED_MODEL).await;
+        let utils = Utils::new(rig.services());
+        let body = json!({ "model": "gated", "messages": [{ "role": "user", "content": "hi" }] });
+
+        let refused = utils
+            .transform_request(&rig.inbound(body.clone(), &[]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                AppError::Control(ControlError::NotPermitted { rule, .. })
+                    if *rule == ControlRule::Capability(Capability::TransformDebug)
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            rig.stack.operations().await,
+            0,
+            "a refused preview counts nothing"
+        );
+
+        // The other utils endpoints stay open to any inference key.
+        assert!(
+            utils
+                .supported_params(&rig.inbound(json!({}), &[]), "gated")
+                .await
+                .is_ok()
+        );
+
+        // An unrelated capability does not open it; the one named does.
+        rig.caps
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(Capability::Mock);
+        assert!(
+            utils
+                .transform_request(&rig.inbound(body.clone(), &[]))
+                .await
+                .is_err()
+        );
+        grant_transform_debug(&rig);
+        assert!(
+            utils
+                .transform_request(&rig.inbound(body, &[]))
+                .await
+                .is_ok()
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn utils_transform_request_previews_chat_and_bridged_requests_without_secrets() {
+    bounded(async {
+        let mut rig = Rig::open("utils_transform_bridged", limited(100)).await;
+        group_of(&mut rig, "native-chat", STUB, PRICED_MODEL).await;
+        group_of(&mut rig, "via-messages", STUB_MESSAGES, MESSAGES_MODEL).await;
+        group_of(&mut rig, "via-responses", STUB_RESPONSES, PRICED_MODEL).await;
+        grant_transform_debug(&rig);
+        let utils = Utils::new(rig.services());
+        let request = |model: &str| {
+            json!({
+                "model": model,
+                "max_tokens": 64,
+                "messages": [
+                    { "role": "system", "content": "be brief" },
+                    { "role": "user", "content": "hi" }
+                ]
+            })
+        };
+
+        let chat = utils
+            .transform_request(&rig.inbound(request("native-chat"), &[]))
+            .await
+            .unwrap()
+            .answer;
+        assert_eq!((chat.bridge, chat.target_protocol), (None, "chat"));
+        assert_eq!(chat.body["model"], PRICED_MODEL);
+        assert!(chat.body["messages"].to_string().contains("hi"));
+
+        let messages = utils
+            .transform_request(&rig.inbound(request("via-messages"), &[]))
+            .await
+            .unwrap()
+            .answer;
+        assert_eq!(messages.bridge, Some("b1"));
+        assert_eq!(messages.target_protocol, "messages");
+        assert_eq!(messages.body["model"], MESSAGES_MODEL);
+        assert_eq!(messages.body["max_tokens"], 64);
+        assert!(
+            messages.body["system"].to_string().contains("be brief"),
+            "the bridge moves the system turn"
+        );
+        assert!(messages.body["messages"].is_array());
+
+        let responses = utils
+            .transform_request(&rig.inbound(request("via-responses"), &[]))
+            .await
+            .unwrap()
+            .answer;
+        assert_eq!(responses.bridge, Some("b2"));
+        assert_eq!(responses.target_protocol, "responses");
+        assert_eq!(responses.body["model"], PRICED_MODEL);
+
+        // A field the bridge cannot carry is reported, or refused, exactly as the pipeline would.
+        let mut odd = request("via-messages");
+        odd["n"] = json!(2);
+        let refused = utils
+            .transform_request(&rig.inbound(odd, &[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, AppError::Bridge(_)), "{refused:?}");
+
+        for preview in [&chat, &messages, &responses] {
+            let shown = serde_json::to_string(preview).unwrap();
+            assert!(!shown.contains("127.0.0.1"), "{shown}");
+            assert!(!shown.contains("upstream-test-key"), "{shown}");
+            assert!(
+                !shown.contains("base_url") && !shown.contains("authorization"),
+                "{shown}"
+            );
+        }
+        assert_eq!(rig.stack.operations().await, 0);
         rig.close().await;
     })
     .await;

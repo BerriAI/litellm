@@ -6,6 +6,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use litellm_domain::controls::ControlError;
+use litellm_domain::controls::rules::{Capability, ControlRule};
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
@@ -22,7 +24,8 @@ use super::gemini_native::{self, Countable};
 use super::pipeline::deployment_url;
 use super::services::PipelineServices;
 use crate::admission::AdmissionShape;
-use crate::bridge::select_target;
+use crate::bridge::{Bridge, BridgeCx, LossyReport, ModelCaps, b1, b2, select_target};
+use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::router::{RouterError, group_deployments};
@@ -66,8 +69,10 @@ pub(super) fn token_counter_input(req: &TokenCounterRequest) -> Result<Countable
 }
 
 /// What a request would become on its way to the deployment the gateway would pick, as far as the
-/// gateway shapes it. A request that needs a bridge reports the bridge and carries no body: the
-/// conversion is not previewed.
+/// gateway shapes it: the chat request with the upstream model, or, for a deployment that serves
+/// only messages or responses, the request the bridge makes of it and the fields that crossed the
+/// bridge with loss (`lossy`) or were dropped (`dropped`). The preview names no deployment URL and
+/// carries no credential: nothing it is built from holds one.
 #[derive(Debug, Clone, Serialize)]
 pub struct TransformPreview {
     pub model: String,
@@ -75,7 +80,9 @@ pub struct TransformPreview {
     pub target_protocol: &'static str,
     pub bridge: Option<&'static str>,
     pub upstream_model: String,
-    pub body: Option<chat::Request>,
+    pub body: Value,
+    pub lossy: Vec<String>,
+    pub dropped: Vec<String>,
 }
 
 /// A preview or a parameter table, with the rate-limit headers of the caller's scopes.
@@ -111,6 +118,33 @@ fn protocol_name(protocol: Protocol) -> &'static str {
         Protocol::Decisions => "decisions",
         Protocol::Extraction => "extraction",
         Protocol::AssistantsRuns => "assistants_runs",
+    }
+}
+
+fn to_json<T: Serialize>(request: &T) -> Result<Value, AppError> {
+    serde_json::to_value(request)
+        .map_err(|_| AppError::Internal("a preview could not be serialized"))
+}
+
+/// The request chat `request` becomes on the bridge to the deployment's native protocol, by the
+/// request direction of the bridge the pipeline itself converts with.
+fn bridged_body(
+    bridge: Bridge,
+    request: &chat::Request,
+    cx: &BridgeCx<'_>,
+) -> Result<(Value, LossyReport), AppError> {
+    match bridge {
+        Bridge::B1 => {
+            let (converted, report) = b1::request(request, cx)?;
+            Ok((to_json(&converted)?, report))
+        }
+        Bridge::B2 => {
+            let (converted, report) = b2::request(request, cx)?;
+            Ok((to_json(&converted)?, report))
+        }
+        _ => Err(AppError::Internal(
+            "a chat request has no other bridge to preview",
+        )),
     }
 }
 
@@ -197,7 +231,9 @@ impl<A: ApiAuthentication + 'static> Utils<A> {
     }
 
     /// Previews the chat request `inbound` carries for the deployment the gateway would pick
-    /// first: the model it would send, and the bridge it would need.
+    /// first: the request it would send (through the bridge the deployment needs, if any) and what
+    /// the bridge loses. Only a caller that holds `transform_debug` may ask: the answer shows how the
+    /// gateway shapes a request for an upstream.
     pub async fn transform_request(
         &self,
         inbound: &Inbound,
@@ -207,6 +243,16 @@ impl<A: ApiAuthentication + 'static> Utils<A> {
             .auth
             .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
             .await?;
+        if !svc
+            .capabilities
+            .capabilities(&principal)
+            .contains(&Capability::TransformDebug)
+        {
+            return Err(AppError::Control(ControlError::NotPermitted {
+                name: "transform_request".to_owned(),
+                rule: ControlRule::Capability(Capability::TransformDebug),
+            }));
+        }
         svc.admission
             .gate(&principal, AdmissionShape::COUNT_TOKENS)
             .await?;
@@ -237,13 +283,35 @@ impl<A: ApiAuthentication + 'static> Utils<A> {
                     .ok_or(AppError::Routing(RouterError::NoAuthorizedCandidate))?;
                 let upstream_model = upstream_model_of(row, captured).into_owned();
                 request.model.clone_from(&upstream_model);
+                let (body, report) = match bridge {
+                    None => (to_json(&request)?, LossyReport::default()),
+                    Some(bridge) => {
+                        let entry = snapshot
+                            .catalog_for(row.owner_org)
+                            .and_then(|catalog| lookup(catalog, &row.provider, &upstream_model));
+                        let cx = BridgeCx {
+                            target_model: &upstream_model,
+                            target_model_caps: entry.map_or_else(Default::default, |entry| {
+                                ModelCaps::of_catalog(&entry.capabilities)
+                            }),
+                            same_provider_family: false,
+                            unsupported: row.params.unsupported_params,
+                            catalog_max_output: entry
+                                .and_then(|entry| entry.capabilities.max_output_tokens),
+                            effort_table: &svc.effort,
+                        };
+                        bridged_body(bridge, &request, &cx)?
+                    }
+                };
                 Ok(TransformPreview {
                     model: named.model.clone(),
                     protocol: protocol_name(Protocol::Chat),
                     target_protocol: protocol_name(protocol),
                     bridge: bridge.map(|bridge| bridge.name()),
                     upstream_model,
-                    body: bridge.is_none().then_some(request),
+                    body,
+                    lossy: report.lossy().map(str::to_owned).collect(),
+                    dropped: report.dropped().map(str::to_owned).collect(),
                 })
             },
         )
