@@ -478,7 +478,7 @@ impl StoredClient {
     fn client_secret(&self) -> Result<Option<DraftClientSecret>, ServerAdminError> {
         self.secret
             .as_ref()
-            .map(|stored| {
+            .map(|stored| -> Result<DraftClientSecret, ServerAdminError> {
                 Ok(DraftClientSecret {
                     secret: SecretValue::new(stored.secret.clone()),
                     token_endpoint: stored
