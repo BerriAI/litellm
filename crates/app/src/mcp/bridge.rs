@@ -94,7 +94,7 @@ fn scope_of(server_url: &str, gateway_base: &str) -> Option<RouteScope> {
     }
 }
 
-fn function_name_of(tool_name: &str) -> String {
+pub(crate) fn function_name_of(tool_name: &str) -> String {
     tool_name
         .chars()
         .map(|c| {

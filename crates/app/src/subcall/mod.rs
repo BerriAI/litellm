@@ -7,4 +7,5 @@ pub mod runner;
 pub(crate) use runner::internal_inbound;
 pub use runner::{
     EmbedReply, SubCallError, SubCallOpts, SubCallParent, SubCallReply, SubCallRunner, SubCallShape,
+    UnbookedEmbed, UnbookedReply,
 };

@@ -80,7 +80,7 @@ use crate::resources::ResourceRefSet;
 pub use assistants_runs::{AssistantsRunCreate, DONE_FRAME, RunMeta, RunShown, RunStart};
 pub use attached::{
     AttachedCall, AttachedDraft, AttachedError, AttachedItem, AttachedPlan, AttachedReject,
-    AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, expand,
+    AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, RequestEdge, expand,
 };
 pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
 pub use chat::ChatEndpoint;
@@ -574,6 +574,8 @@ pub struct ResponseHeaders {
     /// The spend of the call; absent for a stream, whose cost is only known at its end.
     pub response_cost: Option<Money>,
     pub ratelimit: RateLimitHeaders,
+    /// Headers the attached operations of the call added.
+    pub extra: Vec<(String, String)>,
 }
 
 pub enum ResponseBody<E: CallEndpoint> {

@@ -5,7 +5,7 @@
 //! before the upstream call, the others are dispatched with it, and every one of them settles in
 //! the transaction that settles the call.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use litellm_domain::billing::{
@@ -22,12 +22,13 @@ use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{OperationKey, SettleItem};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use super::CallEndpoint;
 use super::pipeline::{CallPipeline, Frozen};
 use super::settle::{Admitted, OwnedPricing};
 use crate::admission::{CallPlan, PlannedOp, Ticket};
-use crate::auth::Principal;
+use crate::auth::{Principal, RequestContext};
 use crate::billing::settle_item_for_end;
 use crate::config::Snapshot;
 use crate::error::AppError;
@@ -245,6 +246,14 @@ pub fn expand(plan: &AttachedPlan, main: &PlannedOp) -> Vec<PlannedOp> {
         .collect()
 }
 
+/// The edge facts of a client request: its context and headers, what the MCP side reads the
+/// caller's access from.
+#[derive(Debug, Clone)]
+pub struct RequestEdge {
+    pub ctx: RequestContext,
+    pub headers: Vec<(String, String)>,
+}
+
 /// What the runtime sees of the call an attached operation belongs to.
 pub struct AttachedCall<'a> {
     pub principal: &'a Principal,
@@ -255,6 +264,11 @@ pub struct AttachedCall<'a> {
     pub guardrails: &'a BoundGuardrails,
     /// The controls the request carried, judged against its principal at step 1.
     pub controls: &'a RequestControls,
+    /// Where the request came from; `None` for a call the gateway makes with no client behind it.
+    pub edge: Option<&'a RequestEdge>,
+    /// Cancellation and end of the request, for an operation that calls out.
+    pub cancel: &'a CancellationToken,
+    pub deadline: Instant,
     /// The catalog and price version the call is priced by.
     pub snapshot: &'a Snapshot,
     pub price: PriceVersion,
@@ -283,6 +297,8 @@ pub struct AttachedRun {
     /// A refusal the operation ended the request with (a blocking guardrail): the operation is
     /// settled as it ran, and the main call is cancelled before it is dispatched.
     pub reject: Option<AttachedReject>,
+    /// Gateway headers the operation adds to the response of the request.
+    pub response_headers: Vec<(String, String)>,
 }
 
 /// Why an attached operation stops the request.
@@ -319,6 +335,7 @@ impl AttachedRun {
             priced_as: None,
             rewrite: None,
             reject: None,
+            response_headers: Vec::new(),
         }
     }
 }
@@ -381,6 +398,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         request: &Value,
         guardrails: &BoundGuardrails,
         controls: &RequestControls,
+        (cancel, deadline, edge): (&CancellationToken, Instant, Option<&RequestEdge>),
         (snapshot, price, max_output, priced_at): (&Snapshot, PriceVersion, u64, jiff::Timestamp),
     ) -> Result<AttachedPlan, AppError> {
         let call = AttachedCall {
@@ -389,6 +407,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             request,
             guardrails,
             controls,
+            edge,
+            cancel,
+            deadline,
             snapshot,
             price,
             priced_at,
@@ -489,6 +510,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             request: &f.body,
             guardrails: &f.guardrails,
             controls: &f.controls,
+            edge: f.edge.as_deref(),
+            cancel: &f.cancel,
+            deadline: f.deadline,
             snapshot: &f.snapshot,
             price: f.price,
             priced_at: f.frozen.priced_at,
@@ -559,7 +583,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// stay recorded on the ticket and settle when it is abandoned.
     pub(super) async fn run_pre_phase(
         &self,
-        f: Frozen<E>,
+        mut f: Frozen<E>,
         ticket: Ticket,
     ) -> Result<(Frozen<E>, Ticket), AppError> {
         let pre: Vec<AttachedItem> = f.attached.in_phase(Phase::Pre).cloned().collect();
@@ -588,6 +612,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 request: &body,
                 guardrails: &f.guardrails,
                 controls: &f.controls,
+                edge: f.edge.as_deref(),
+                cancel: &f.cancel,
+                deadline: f.deadline,
                 snapshot: &f.snapshot,
                 price: f.price,
                 priced_at: f.frozen.priced_at,
@@ -596,6 +623,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             let mut run = svc.attached.run(&call, item).await;
             let rewrite = run.rewrite.take();
             let reject = run.reject.take();
+            f.response_headers
+                .extend(std::mem::take(&mut run.response_headers));
             let key = key_of(f.request_id, 0, f.part(), item.slot);
             match self.attached_item(&f, &ticket, key, item, run) {
                 Ok(settle) => ticket.record(settle),
