@@ -1444,7 +1444,10 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
     assert_eq!(top_keys[1]["errors"], 5);
     assert_eq!(errors["top_users"]["items"][0]["id"], user2.to_string());
     assert_eq!(errors["top_groups"]["items"][0]["id"], group2.to_string());
-    assert_eq!(errors["top_deployments"]["items"][0]["id"], dep2.to_string());
+    assert_eq!(
+        errors["top_deployments"]["items"][0]["id"],
+        dep2.to_string()
+    );
     assert_eq!(errors["top_teams"]["items"][0]["id"], base.team.to_string());
     assert_eq!(errors["top_teams"]["items"][0]["errors"], 8 + 5 + 27);
     assert_eq!(
