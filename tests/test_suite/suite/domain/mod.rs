@@ -3,6 +3,7 @@ mod agent;
 mod alerting;
 mod alerting_types;
 mod async_jobs;
+mod prompt_cache_prefix;
 mod audit_action;
 mod authz;
 mod authz_identity;

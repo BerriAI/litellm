@@ -20,3 +20,4 @@ mod smart_breaker;
 
 mod budget_window;
 mod priority_queue;
+mod prompt_cache;

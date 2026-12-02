@@ -26,6 +26,7 @@ pub mod mcp_invalidation;
 pub mod oauth_tokens;
 pub mod personal_tokens;
 pub mod priority_queue;
+pub mod prompt_cache;
 pub mod route_pins;
 pub mod sandbox_cache;
 pub mod script;

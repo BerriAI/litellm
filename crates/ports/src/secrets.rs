@@ -195,6 +195,7 @@ pub enum SubkeyPurpose {
     McpDraft,
     OAuthFlow,
     StdioFingerprint,
+    PromptCacheFingerprint,
 }
 
 impl SubkeyPurpose {
@@ -211,6 +212,7 @@ impl SubkeyPurpose {
             Self::McpEventTag => "mcp_event_tag",
             Self::OAuthFlow => "oauth_flow",
             Self::StdioFingerprint => "stdio_env_fingerprint",
+            Self::PromptCacheFingerprint => "prompt_cache_fingerprint",
         }
     }
 }

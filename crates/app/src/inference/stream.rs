@@ -1907,6 +1907,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             tokens,
         )
         .await?;
+        if parts.is_none() && matches!(ending, Ending::Completed(_)) {
+            self.observe_prompt_cache(f, target.group, deployment, &usage);
+        }
         match unsaved {
             Some(error) => Err(error),
             None => Ok(Billed { usage, cost }),

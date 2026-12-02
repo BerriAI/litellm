@@ -1356,6 +1356,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             commit,
         )
         .await?;
+        self.observe_prompt_cache(&f, served, &deployment, &usage);
         self.note_session(
             &f,
             served,
