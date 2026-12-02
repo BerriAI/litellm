@@ -2193,7 +2193,7 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 | 2025-11-25 | 有效 | 有效 | 有效（向后兼容） |
 | 2026-07-28 | 无效 | 有效 | 无效（`/mcp/sse` 拒绝 `2026-07-28`，见 §8.10.5） |
 
-本矩阵由计划 Task 41 的 `mcp_interop::matrix_cell_*` 与 `mcp_interop::invalid_cells_are_rejected_explicitly` 验证；这些用例在 P7 收尾时**尚未编写**（依赖未合并分支 `feature/mcp-interop-tests`，该分支当时没有提交），所以矩阵是设计与协议规则，不是已验收结论。
+本矩阵由计划 Task 41 的 `mcp_interop::matrix_cell_*` 与 `mcp_interop::invalid_cells_are_rejected_explicitly` 验证；这些用例已写在未合并分支 `feature/mcp-interop-tests` 的提交 `22fde9a734`（UNMERGED），该分支上针对无效单元格的生产修复仍在进行，所以矩阵目前是设计与协议规则，不是已验收结论。
 
 #### 8.10.4 数据模型
 
@@ -8199,7 +8199,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 
 #### MCP（93 条，Rust 归属：app::mcp + api-http::mcp）
 
-**P7 收尾状态说明（实现期回写，Task 43，2026-12-02）**：本组与下方 Tool 管理 8 条的路由已在 `main` 上有代码承载，状态逐行写成"实现中"并指明承载者。**没有任何一行记"已验收"**：`xtask parity` 要求每个"已验收"项有 test_suite 用例 id，且本阶段的验收门——Task 41 的 `mcp_interop` 矩阵与安全回归汇总、Task 42 的多进程故障注入——尚未编写（依赖未合并分支 `feature/mcp-interop-tests`，该分支当时没有提交），live 依赖的行（Keycloak、Okta、Entra 的 OAuth 联动，真实第三方 MCP server，Docker 与 Kubernetes 后端，Redis Cluster）另缺环境，欠账见 `docs/superpowers/live-acceptance-register.md`。行内凡写"未合并分支"的，其承载代码在 `feature/mcp-features`、`feature/mcp-debts`、`feature/mcp-openapi-jobs`、`feature/mcp-semantic-filter`、`feature/tool-bridge` 之一，合并后再核对。全局 `x-mcp-auth` 头不是路由，按 §8.10.9 记"不适用（安全）"：它会把同一凭证发给所有上游，违反 §6.3 的凭证 origin 绑定（`adr_047`），由按 server 的 `x-mcp-{alias}-authorization` 加 `allow_caller_credential_override` 取代。托管 admin MCP（下表之外的 `/admin` MOUNT 行，企业特性 `admin_mcp`）按计划 OD-8 不在 P7 实现：设计 §8.10 与本附录没有该端点的路由与语义，待设计方补写。
+**P7 收尾状态说明（实现期回写，Task 43，2026-12-02）**：本组与下方 Tool 管理 8 条的路由已在 `main` 上有代码承载，状态逐行写成"实现中"并指明承载者。**没有任何一行记"已验收"**：`xtask parity` 要求每个"已验收"项有 test_suite 用例 id，且本阶段的验收门——Task 41 的 `mcp_interop` 矩阵与安全回归汇总、Task 42 的多进程故障注入——已写在未合并分支 `feature/mcp-interop-tests` 的提交 `22fde9a734`（UNMERGED），其无效协议单元格的生产修复仍在进行，合并并通过前不能记已验收，live 依赖的行（Keycloak、Okta、Entra 的 OAuth 联动，真实第三方 MCP server，Docker 与 Kubernetes 后端，Redis Cluster）另缺环境，欠账见 `docs/superpowers/live-acceptance-register.md`。行内凡写"未合并分支"的，其承载代码在 `feature/mcp-features`、`feature/mcp-debts`、`feature/mcp-openapi-jobs`、`feature/mcp-semantic-filter`、`feature/tool-bridge` 之一，合并后再核对。全局 `x-mcp-auth` 头不是路由，按 §8.10.9 记"不适用（安全）"：它会把同一凭证发给所有上游，违反 §6.3 的凭证 origin 绑定（`adr_047`），由按 server 的 `x-mcp-{alias}-authorization` 加 `allow_caller_credential_override` 取代。托管 admin MCP（下表之外的 `/admin` MOUNT 行，企业特性 `admin_mcp`）按计划 OD-8 不在 P7 实现：设计 §8.10 与本附录没有该端点的路由与语义，待设计方补写。
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|

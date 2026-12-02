@@ -1131,7 +1131,7 @@ live 项的变量名在 `tests/test_suite/ENVIRONMENT.md` 登记名称与含义�
 
 **Interfaces:** 无代码接口。回写内容必须与代码一致，设计、计划、代码三者不一致时不得合并。
 
-**执行状态（2026-12-02 文档轮）**：Step 1、2（含缺口说明）、3 已完成，Step 4、4b 未做（需编译与 parity 工具层），Step 5 部分；逐项、未合并分支索引、对照表增补与矛盾清单见本计划"P7 收尾回写（Task 43，2026-12-02，文档轮，未编译）"一节。Task 41、42 的用例尚未编写，阶段退出条件不满足。
+**执行状态（2026-12-02 文档轮）**：Step 1、2（含缺口说明）、3 已完成，Step 4、4b 未做（需编译与 parity 工具层），Step 5 部分；逐项、未合并分支索引、对照表增补与矛盾清单见本计划"P7 收尾回写（Task 43，2026-12-02，文档轮，未编译）"一节。Task 41、42 的用例在未合并分支 `feature/mcp-interop-tests`（`22fde9a734`），合并并通过前阶段退出条件不满足。
 
 - [ ] **Step 1: 写三个 ADR**：设计 ADR-014 的 stdio 部分（凭证 owner 与 origin 绑定、stdio 仅平台注册并在受限环境执行）、ADR-038（sandbox-runner 独立服务，网关不执行用户代码、不持有后端凭证）、ADR-039（单一 OAuth 授权服务器，MCP 客户端与 CLI 共用）；每个含背景、决定、被否决的备选、后果。
 - [ ] **Step 2: 回写 adr_008 与设计**：把 D1（infra 依赖约束与端口划分）、D3（Redis 键的 hash tag 形态）、D6、D7（org DEK）、D11、D12、D15 与 OD 的裁定写回设计对应小节；设计 §8.10.3 去掉"infra-mcp 含 Redis 会话存储"的含糊写法；以下回写项必须标 **[设计方决定]** 并与代码一致：§8.10.4 的 `mcp_servers` 补列（`variables`、`allow_caller_credential_override`、`retry_read_only`、`core_tools`、`token_validation`、`identity_binding`、`discovery_mode`、`dcr_mode`）与新增表 `mcp_settings`、`org_deks`、`oauth_clients`、`oauth_grants` 的结构；§8.10.5 每所有者会话上限收窄为"最终不超过 100 加并发窗口"与 Redis 键的 hash tag 形态（D3）；§8.21.11 与 §8.10.9 关于 SSO assertion 存储的矛盾（Task 14 的选择）；§8.10.3 与 §11 的互操作矩阵有效/无效单元格表（OD-9，2024-11-05 只定义 HTTP+SSE，与有状态及无状态 streamable HTTP 的组合无效，2026-07-28 只在无状态 streamable HTTP 有效）；§8.10.12 的 `/authorize/device` 验证页（OD-1）；§5.2 JWS 单一实现位于 `util`（D16）；对 P6 Task 32 的补充：`jsonwebtoken` 替换成本评估结论。A.2 MCP 93 行与 Tool 管理 8 行逐行更新状态（"已验收"需 Task 41 与 live 证据，live 依赖的行保持"实现中"并写明缺的环境）；全局 `x-mcp-auth` 记"不适用（安全）"；`admin_mcp` 托管端点按 OD-8 记录。
@@ -1474,7 +1474,7 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | 4b 台账与 parity | **未做** | `docs/parity/ledger.toml` 当前只有 31 字节，`xtask parity` 的数据面属 P12；附录 A.2 的状态已按"实现中"写好，不是"已验收" |
 | 5 总结与编译次数 | 部分 | 本轮编译次数为 0。各任务的编译次数见 P7 台账各行；总结提交为 `docs(mcp): p7 adrs, design write-back and live register`（本分支；路线图文件不在本轮范围，未改） |
 
-**未完成项（不是遗漏，是前置未满足）**：Task 41（互操作矩阵与安全回归汇总）与 Task 42（多进程故障注入与集群复跑）的用例都**尚未编写**，其承载分支 `feature/mcp-interop-tests` 当时与 `main` 同一提交、没有任何新提交 **UNMERGED**；因此 P7 退出条件"MCP 互操作矩阵"和"adr_008 后续测试 2、3"、"A.2 MCP 与 Tool 管理验收"都不能记通过。路线图 P7 行状态未改（路线图文件不在本轮范围，且退出条件未满足）。
+**未完成项（不是遗漏，是前置未满足）**：Task 41（互操作矩阵与安全回归汇总）与 Task 42（多进程故障注入与集群复跑）的用例已写在未合并分支 `feature/mcp-interop-tests` 的提交 `22fde9a734` **UNMERGED**（本文档轮写作时该分支尚无提交；该分支上无效协议单元格的生产修复仍在进行）；因此 P7 退出条件"MCP 互操作矩阵"和"adr_008 后续测试 2、3"、"A.2 MCP 与 Tool 管理验收"在合并并通过前都不能记通过。路线图 P7 行状态未改（路线图文件不在本轮范围，且退出条件未满足）。
 
 ### 计划裁定 D1 至 D18 的落地核对
 
@@ -1503,7 +1503,7 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | `feature/mcp-openapi-jobs`（`fafd4046a4`、`d238ad5813`、`7ee75b5142`） | E-P7T29-1（OpenAPI 解析与工具生成进 `domain::mcp::openapi`，凭证绑定 server 自己的 `url` origin，内置清单唯一实现 `app::mcp::embedded_catalog`）、E-P7T39-1（四个 MCP 后台任务 `admin_only = false`，围栏事务，过期 DCR client 的密封凭证同事务删除并写 `mcp_oauth_client.expire` 审计） | 设计 §8.10.14、§8.16 |
 | `feature/mcp-semantic-filter`（`db738d740a`、`5bbc580fe2`、`c8650d7e3b`） | E-T24-4、E-T24-5（本分支的计划也加了这两行）：语义过滤是附属 operation，`SubCallRunner::embed_unbooked`，`CatalogToolSource`，响应头 `x-litellm-semantic-filter(-tools)`；溢出告警走 `LogAlerts`（设计未定义 `AlertType`，协调方接受的缺口）；live 登记三节 | 设计 §8.10.11、附录 A.3.3 |
 | `feature/tool-bridge`（`f7594fd056`、`240dc7a318`） | E-T37-4：挂点在 `/v1/chat/completions` 与 `/v1/responses`，每轮 `run_internal` 且 `guarded = true`，网关凭证按 `client_floor` 拆分不上游，流式事件失败关闭（`withheld`），轮数取 `[mcp] bridge_max_rounds`；Responses 最终响应的存储路径未做 | 设计 §8.10.17 |
-| `feature/mcp-interop-tests`（无提交） | Task 41、42 全部未写 | 无 |
+| `feature/mcp-interop-tests`（`22fde9a734`） | Task 41、42 的用例已写（`mcp_interop`、`infra_mcp::fault_injection`，覆盖 adr_008 后续测试 2、3）；无效协议单元格的生产修复进行中 | 无 |
 
 这些分支合并后，本计划的"P7 实现期裁定汇总"表应补入 E-MF-1 至 9、`mcp-debts` 的六条裁定、E-P7T29-1、E-P7T39-1、E-T37-4（E-T24-4、E-T24-5 随 `feature/mcp-semantic-filter` 带入）。
 
@@ -1513,7 +1513,7 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 
 | 设计条目（本轮写入或改写） | 来源任务或裁定 |
 |---|---|
-| §8.10.3 crate 归属、端口划分、rmcp 特性、互操作矩阵 | D1、D8、D15、D17、OD-9；Task 41（验证，未写） |
+| §8.10.3 crate 归属、端口划分、rmcp 特性、互操作矩阵 | D1、D8、D15、D17、OD-9；Task 41（验证，`22fde9a734` UNMERGED） |
 | §8.10.4 `mcp_servers` 补列与 8 张表、`grants` 扩展 | Task 1（E-T1-1 至 9）、D5、D6、D7；Task 24（`mcp_settings`）；Task 13、18c（凭证表） |
 | §8.10.5 hash tag、上限、经典 pub/sub、类型名 | D3、D15、E-T9-2、E-T15-1、E-T16-1 |
 | §8.10.12 `/authorize/device` | OD-1、Task 27 |
@@ -1529,7 +1529,7 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 
 | # | 位置 | 矛盾 | 处理 |
 |---|---|---|---|
-| 1 | 本计划第 15、16、18、25 行与 Task 0 至 43 各任务的验证步骤（第 195 至 1137 行），以及 `tests/test_suite/ENVIRONMENT.md` 的第 4、61、63、93、95 行 | 全部写 `--profile release-fast`；用户全局规则（2026-11-24 裁定）只允许 `--release`，禁止 `release-fast` | 本轮新增文字不使用该 profile；既有行未改（改动面大且属计划整体，需用户确认后统一替换） |
+| 1 | 本计划第 15、16、18、25 行与 Task 0 至 43 各任务的验证步骤（第 195 至 1137 行），以及 `tests/test_suite/ENVIRONMENT.md` 的第 4、61、63、93、95 行 | 全部写 `--profile release-fast`；用户全局规则（2026-11-24 裁定）只允许 `--release`，禁止 `release-fast` | 协调方转述的用户后续裁定：验证使用 `--profile release-fast`，最后用一次普通 `--release` 确认收口，所以 release-fast 各行保留，不做批量替换（本条取代上文"需用户确认"的写法） |
 | 2 | 本计划第 1088 行（Task 41 Interfaces）与第 1451 行（Task 0 入口核对） | 前者写 rmcp 3.8.0 只有 `V_2024_11_05`、`V_2025_11_25`、`V_2026_07_28` 三个常量，后者写五个常量齐全（`model.rs`） | 以入口核对（读源码）为准，Task 41 开工时改写该句 |
 | 3 | 设计 §8.10.12 端点表与 A.2 行 `/authorize/mcp-session`；`crates/api-http/src/oauth.rs` 的路由表 | 设计列出该路径，没有任务与代码 | A.2 行改记"P7 无实现"，待设计方裁定 |
 | 4 | 设计 §8.21.11（原写 Redis、TTL 60 秒、team DEK）与 §8.10.9、`scripts/schema.sql` 的 `mcp_sso_assertions` | 存储位置与密钥层级矛盾 | 已改写 §8.21.11，取 PG 加 org DEK |

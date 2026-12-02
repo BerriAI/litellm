@@ -167,7 +167,7 @@ Costs:
 
 ## P7 closeout update (2026-12-02, plan Task 43)
 
-The decision stands as written. The **[设计方决定]** marker is removed from the decision because the rules above are implemented and exercised against a real Redis (tests below). Two verification items are still open and the decision is reopened if either fails: the multi-process kill and drain tests (2 and 3) and the Redis Cluster half of test 1. Both depend on work that has not landed (below).
+The decision stands as written. The **[设计方决定]** marker is removed from the decision because the rules above are implemented and exercised against a real Redis (tests below). Two verification items are still open and the decision is reopened if either fails: the multi-process kill and drain tests (2 and 3) and the Redis Cluster half of test 1. Both are written on the unmerged branch `feature/mcp-interop-tests` (commit `22fde9a734`, plan Tasks 41 and 42) and count only after it merges and passes.
 
 ### Names as built (plan decision D15)
 
@@ -190,8 +190,8 @@ Tests live in `tests/test_suite/suite/infra_mcp/sessions.rs`, run on a real Redi
 |---|---|---|
 | 1 (single node) | `s1_to_s6_cross_instance_restore_and_replay`, `foreign_event_id_is_rejected_not_empty_200` (S7), `get_resume_stream_has_exactly_one_owner_across_instances` (S8) | covered (`6b8bc1278d`, `e67687532c`) |
 | 1 (cluster) | `s1_to_s8_on_redis_cluster`, plus `infra_redis::mcp::cluster_*` for the Lua scripts | skipped without `LITELLM_TEST_REDIS_CLUSTER_URLS` (live register G7, section 47). **Open** |
-| 2 | `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere` (plan Task 42, real processes) | not written. **Open**, depends on Task 40's `litellm-server` assembly (merged) and the Task 42 branch (`feature/mcp-interop-tests`, no commits yet) |
-| 3 | `infra_mcp::fault_injection::sigterm_drain_writes_retry_and_replays` (Task 42) | not written. **Open**, same dependency. The SIGTERM drain code itself is merged (E-ASM-40b) |
+| 2 | `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere` (plan Task 42, real processes) | written on `feature/mcp-interop-tests` commit `22fde9a734` (UNMERGED, real `litellm-server` processes). **Not yet run on `main`**: counts as covered only after that branch merges and the case passes |
+| 3 | `infra_mcp::fault_injection::sigterm_drain_writes_retry_and_replays` (Task 42) | written in the same commit `22fde9a734` (UNMERGED). The SIGTERM drain code itself is merged (E-ASM-40b). Same condition as test 2 |
 | 4 | `concurrent_restore_leaves_one_stream_owner` | covered in process |
 | 5 | `resume_outside_window_replays_whole_window_with_warning` | covered |
 | 6 | `elicitation_response_on_other_instance_is_forwarded` | covered |
@@ -200,7 +200,7 @@ Tests live in `tests/test_suite/suite/infra_mcp/sessions.rs`, run on a real Redi
 | 9 | `keep_alive_close_then_restore_without_repeating_initialize_side_effects` | covered |
 | 10 | `replay_store_failure_is_503_or_error_event_never_empty_200` | covered |
 
-The in-process form of tests 2 and 3 cannot show real process death or a real SIGTERM, which is why they are tracked separately (plan decision D4). The protocol-version by transport interoperability matrix (plan Task 41, design §11) that an rmcp upgrade must pass is not written yet either (same branch).
+The in-process form of tests 2 and 3 cannot show real process death or a real SIGTERM, which is why they are tracked separately (plan decision D4). The protocol-version by transport interoperability matrix (plan Task 41, design §11) that an rmcp upgrade must pass is `mcp_interop` in the same commit `22fde9a734` (UNMERGED); a production fix for the invalid protocol cells is in progress on that branch, so the matrix is not a passing result yet.
 
 ### rmcp pin
 

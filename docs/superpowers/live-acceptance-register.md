@@ -1249,11 +1249,11 @@ The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` a
 
 ## P7 阶段收尾汇总（计划 Task 43，2026-12-02，MCP 网关与 sandbox-runner）
 
-本节只汇总，逐项细节在各引用节。变量只写名字与含义，不登记值。P7 的 A.2 验收行（MCP 与 Tool 管理）在设计附录 A.2 全部记"实现中"，没有"已验收"：缺 Task 41、42 的验收用例（未编写，见下），且下列 live 项未清偿。
+本节只汇总，逐项细节在各引用节。变量只写名字与含义，不登记值。P7 的 A.2 验收行（MCP 与 Tool 管理）在设计附录 A.2 全部记"实现中"，没有"已验收"：Task 41、42 的验收用例写在未合并分支 `feature/mcp-interop-tests` 的提交 `22fde9a734`，尚未合并与通过（见下），且下列 live 项未清偿。
 
 | 项 | 用例或事项 | 变量与环境（含义） | 阻塞 | 登记位置 |
 |---|---|---|---|---|
-| Task 9、16、42 | `infra_redis::mcp::cluster_claim_publish_and_index_steps_do_not_crossslot`、`cluster_create_append_and_enforce_cap_run_on_three_slots`、`infra_mcp::sessions::s1_to_s8_on_redis_cluster`；Task 42 的 `infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster`（未写） | `LITELLM_TEST_REDIS_CLUSTER_URLS`（G7，逗号分隔的集群节点 URL） | adr_008 后续测试 1 的集群部分 | 第 47 节 |
+| Task 9、16、42 | `infra_redis::mcp::cluster_claim_publish_and_index_steps_do_not_crossslot`、`cluster_create_append_and_enforce_cap_run_on_three_slots`、`infra_mcp::sessions::s1_to_s8_on_redis_cluster`；Task 42 的 `infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster`（已写，`22fde9a734`，UNMERGED） | `LITELLM_TEST_REDIS_CLUSTER_URLS`（G7，逗号分隔的集群节点 URL） | adr_008 后续测试 1 的集群部分 | 第 47 节 |
 | Task 10 | `infra_mcp::upstream::live_public_server_roundtrip` | `LITELLM_TEST_MCP_PUBLIC_URL`（一个无需认证的公共 streamable HTTP MCP server） | 上游客户端的真实互通；计划"公共第三方 MCP server 与其 OAuth 凭证"项 | 第 48 节 |
 | Task 12 | `infra_mcp::oauth::keycloak_client_credentials_roundtrip` | `LITELLM_TEST_KEYCLOAK_URL`、`..._ADMIN_USER`、`..._ADMIN_PASSWORD`（G9，Keycloak 26.x 加 JDK 21） | 上游 OAuth 出站验收 | 第 49 节 |
 | Task 13 | `infra_mcp::oauth::keycloak_authorization_code_with_identity_binding` | 同 G9；用例经 `Browser` 登录 | 授权码流程与身份绑定验收 | 第 50 节 |
@@ -1264,7 +1264,7 @@ The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` a
 | Task 35 | Docker 与 Kubernetes 后端 | G18（`LITELLM_TEST_DOCKER=1`）、G19（`LITELLM_TEST_K8S_KUBECONFIG`） | `adr_048` 的隔离强度只对 `local` 后端有测试，容器后端只测到清单层 | 第 1 节 G18、G19；P7 Tasks 33 至 37 节 |
 | Task 34 | `sandbox_runner::resource_limits_are_enforced_on_linux`（计划 OD-3 的用例名，**测试套件中尚不存在**） | 一台 Linux 主机（macOS 上 `RLIMIT_AS`、`RLIMIT_NPROC` 不可靠，应记 skip 并写明原因，不当作通过） | local 后端 rlimit 的真实验证；P7 台账 Task 37 行记"Linux 上的资源限制强制是 live 欠账" | P7 台账 |
 | Task 36 | 带真实 runner 与 mTLS 的整条 stdio 工具调用（经网关全链路） | 一个运行中的 sandbox-runner 与证书 | 连接器对真实 runner 已测，整条链未测 | 第 104 节 |
-| Task 41 | `mcp_interop::matrix_cell_*`（11 个有效单元格）、`invalid_cells_are_rejected_explicitly`、`security_regression_*` | 无 live 变量；**未编写**，依赖未合并分支 `feature/mcp-interop-tests`（当时无提交） | P7 退出条件"MCP 互操作矩阵"与 A.2 的"已验收" | 本节（欠账为"用例尚未写"，不是 skip） |
-| Task 42 | `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere`、`sigterm_drain_writes_retry_and_replays`、`three_instances_rolling_restart_keeps_sessions`、`redis_failover_midstream_fails_loudly_never_silently`（均未写） | 真实 Redis；`redis_failover_midstream` 另需 `LITELLM_TEST_REDIS_FAILOVER_CMD`（一次性 Redis 的主从切换命令） | adr_008 后续测试 2、3 | 本节；adr_008 文末 |
+| Task 41 | `mcp_interop::matrix_cell_*`（11 个有效单元格）、`invalid_cells_are_rejected_explicitly`、`security_regression_*` | 无 live 变量；已写在未合并分支 `feature/mcp-interop-tests` 的提交 `22fde9a734`，无效单元格的生产修复进行中，合并并通过前不记验收 | P7 退出条件"MCP 互操作矩阵"与 A.2 的"已验收" | 本节 |
+| Task 42 | `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere`、`sigterm_drain_writes_retry_and_replays`、`three_instances_rolling_restart_keeps_sessions`、`redis_failover_midstream_fails_loudly_never_silently`（均已写，`22fde9a734`，UNMERGED） | 真实 Redis；`redis_failover_midstream` 另需 `LITELLM_TEST_REDIS_FAILOVER_CMD`（一次性 Redis 的主从切换命令） | adr_008 后续测试 2、3（`sigkill_owner_then_resume_elsewhere`、`sigterm_drain_writes_retry_and_replays` 覆盖） | 本节；adr_008 文末 |
 
 **依赖未合并分支的 live 欠账（UNMERGED，合并后核对）**：`feature/mcp-semantic-filter` 的三节登记（语义过滤对真实 embedding 模型组、上下文超限错误的各厂商措辞、`SubCallRunner::embed_unbooked` 对真实适配器、响应头经真实代理）；`feature/mcp-debts` 的第 106 节；`feature/mcp-features` 的 sampling、elicitation、订阅与 progress 只对替身上游与真实 rmcp 处理器测过，无真实上游登记；`feature/tool-bridge` 的工具循环只对 `StubChat` 测过，无经真实 HTTP 路由加假 MCP 上游的端到端用例。
