@@ -3,8 +3,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from litellm.router_strategy.adaptive_router.config import MIN_BETA_SHAPE
 from litellm.router_strategy.adaptive_router.update_queue import (
-    AdaptiveRouterUpdateQueue,
+    AdaptiveRouterUpdateQueue
 )
 
 
@@ -78,6 +79,32 @@ async def test_flush_state_sums_correctly(queue, mock_prisma):
     assert call.kwargs["data"]["create"]["alpha"] == 3.0
     assert call.kwargs["data"]["create"]["beta"] == 1.0
     assert call.kwargs["data"]["create"]["total_samples"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delta_alpha", "delta_beta", "expected_create_alpha", "expected_create_beta"),
+    [
+        (0.0, 1.0, MIN_BETA_SHAPE, 1.0),
+        (1.0, 0.0, 1.0, MIN_BETA_SHAPE),
+    ],
+)
+async def test_flush_state_zero_protected(
+    queue,
+    mock_prisma,
+    delta_alpha,
+    delta_beta,
+    expected_create_alpha,
+    expected_create_beta,
+):
+    await queue.add_state_delta("r1", "general", "gpt-4", delta_alpha, delta_beta)
+    await queue.flush_state_to_db(mock_prisma)
+    call = mock_prisma.db.litellm_adaptiverouterstate.upsert.call_args
+    assert call.kwargs["data"]["create"]["alpha"] == expected_create_alpha
+    assert call.kwargs["data"]["create"]["beta"] == expected_create_beta
+    assert call.kwargs["data"]["create"]["total_samples"] == 1
+    assert call.kwargs["data"]["update"]["alpha"]["increment"] == delta_alpha
+    assert call.kwargs["data"]["update"]["beta"]["increment"] == delta_beta
 
 
 @pytest.mark.asyncio

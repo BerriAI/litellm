@@ -21,6 +21,7 @@ COLD_START_MASS: Final[float] = 10.0
 
 # D5 — Sample cap. Hard cap, no rescaling (drift handling is v1).
 SAMPLE_CAP: Final[int] = 200
+MIN_BETA_SHAPE: Final[float] = 1e-9
 
 # D6 — Clean-trace credit: minimum turns before α += 1 can fire.
 MIN_TURNS_FOR_CLEAN_CREDIT: Final[int] = 3
