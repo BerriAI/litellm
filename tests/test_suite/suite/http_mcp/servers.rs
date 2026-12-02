@@ -736,3 +736,76 @@ async fn a_team_administrator_submits_through_a_team_of_the_organization_only() 
     let (status, reply) = submit(format!("team-admin:{team_b}"), "by_outsider").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_review_list_shows_pending_submissions_to_the_organization_administrator_only() {
+    let w = world("http_mcp_servers_review_list").await;
+    let member = format!("member-team:{}", w.team_a);
+    let (status, reply) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-server-submissions",
+            &member,
+            &[],
+            Some(server(
+                "awaiting",
+                Some(w.org_a),
+                "https://mcp.example.org/mcp",
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let id = reply["id"].as_str().unwrap().to_owned();
+    let list = format!("/admin/v1/mcp-servers?org_id={}", w.org_a);
+    let (status, listed) = w
+        .call("GET", &list, &w.org_admin(w.org_a), &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let pending: Vec<&Value> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["approval_status"] == "pending_review")
+        .collect();
+    assert_eq!(pending.len(), 1, "{listed}");
+    assert_eq!(pending[0]["id"], id);
+    assert_eq!(pending[0]["name"], "awaiting");
+    // Another organization's administrator has no view of it, by list or by read.
+    let (status, _) = w
+        .call("GET", &list, &w.org_admin(w.org_b), &[], None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers/{id}"),
+            &w.org_admin(w.org_b),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A decision takes it out of the pending set.
+    let (status, _) = w
+        .call(
+            "POST",
+            &format!("/admin/v1/mcp-server-submissions/{id}/approve"),
+            &w.org_admin(w.org_a),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, listed) = w
+        .call("GET", &list, &w.org_admin(w.org_a), &[], None)
+        .await;
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["approval_status"] != "pending_review"),
+        "{listed}"
+    );
+    w.close().await;
+}
