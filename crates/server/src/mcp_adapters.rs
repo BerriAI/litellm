@@ -11,6 +11,7 @@ use litellm_api_http::mcp::legacy::LegacySessions;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::directory::IdentityDirectory;
 use litellm_app::mcp::credentials::{ServerCredentials, TokenOutcome, UserUpstream};
+use litellm_app::mcp::jobs::{DiscoveryOutcome, McpServerSource, OauthDiscovery};
 use litellm_app::mcp::server_credentials::{ServerSecret, ServerSecrets};
 use litellm_app::oauth::authorize::{BridgedGrant, UpstreamAuthError};
 use litellm_domain::identity::provider::ProviderConfig;
@@ -21,7 +22,8 @@ use litellm_domain::mcp::session::SessionId;
 use litellm_infra_identity::OpenIdClient;
 use litellm_infra_mcp::ClientResponseSink;
 use litellm_infra_mcp::oauth::{
-    AuthorizationCodeClient, ClientCreds, ExchangeError, GatewayUser, UpstreamGrant, UpstreamOAuth,
+    AuthorizationCodeClient, ClientCreds, Corroboration, ExchangeError, GatewayUser, OAuthHttp,
+    UpstreamGrant, UpstreamOAuth, discover,
 };
 use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_ports::identity::IdpError;
@@ -1146,6 +1148,70 @@ impl<R: litellm_ports::mcp::StdioSpecRepo + 'static>
                 return Err(RunnerError::Rejected("spec_version_mismatch".to_owned()));
             }
             Ok(stored.spec)
+        })
+    }
+}
+
+/// The MCP servers of the configuration snapshot: the platform's and every organization's.
+pub(crate) struct SnapshotServers(pub(crate) SnapshotHandle);
+
+impl McpServerSource for SnapshotServers {
+    fn servers(&self) -> Vec<litellm_ports::config::McpServerRow> {
+        let snapshot = self.0.load();
+        snapshot
+            .global
+            .mcp
+            .servers
+            .iter()
+            .chain(snapshot.orgs.values().flat_map(|org| org.mcp.servers.iter()))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Discovers the OAuth metadata of the authorization server a server's registered client names,
+/// under the same policy and cache the authorization flows use.
+pub(crate) struct MetadataDiscovery<F, C> {
+    http: OAuthHttp,
+    flows: F,
+    clients: C,
+}
+
+impl<F, C> MetadataDiscovery<F, C> {
+    pub(crate) fn new(http: OAuthHttp, flows: F, clients: C) -> MetadataDiscovery<F, C> {
+        MetadataDiscovery {
+            http,
+            flows,
+            clients,
+        }
+    }
+}
+
+impl<F: FlowStore, C: UpstreamOAuthClients> OauthDiscovery for MetadataDiscovery<F, C> {
+    fn discover<'a>(
+        &'a self,
+        server: &'a litellm_ports::config::McpServerRow,
+    ) -> futures_util::future::BoxFuture<'a, DiscoveryOutcome> {
+        Box::pin(async move {
+            let registered = match self.clients.for_server(server.id).await {
+                Ok(Some(registered)) => registered,
+                Ok(None) => return DiscoveryOutcome::NotApplicable,
+                Err(error) => {
+                    tracing::warn!(server = %server.id, ?error, "mcp_oauth_client_unreadable");
+                    return DiscoveryOutcome::Failed;
+                }
+            };
+            let corroboration = Corroboration {
+                authorization_url: &registered.issuer,
+                allowed_origins: &[],
+            };
+            match discover(&self.http, &self.flows, &registered.issuer, corroboration).await {
+                Ok(_) => DiscoveryOutcome::Found,
+                Err(error) => {
+                    tracing::warn!(server = %server.id, ?error, "mcp_oauth_discovery_failed");
+                    DiscoveryOutcome::Failed
+                }
+            }
         })
     }
 }

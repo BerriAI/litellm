@@ -51,6 +51,7 @@ pub mod mcp;
 pub mod mcp_catalog;
 pub mod mcp_credentials;
 pub mod mcp_directory;
+pub mod mcp_jobs;
 pub mod mcp_openapi_specs;
 pub mod mcp_servers;
 pub mod mcp_settings;
