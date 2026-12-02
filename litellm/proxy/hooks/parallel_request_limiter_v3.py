@@ -34,7 +34,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm import DualCache
-from litellm._internal_context import with_service_target
+from litellm._internal_context import reporting_nested_tool_call_failure, with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_batch import Batch
 from litellm.caching.redis_cache import log_redis_failure
@@ -120,10 +120,10 @@ if TYPE_CHECKING:
 
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
     from litellm.router import Router
-    from litellm.rust_bridge._native import (
-        NativeModelCapacityState,
-        NativeParallelRequestLimiter,
-        NativeParallelRequestLimiterState,
+    from litellm.rust_bridge._rust import (
+        ModelCapacityState,
+        ParallelRequestLimiter,
+        ParallelRequestLimiterState,
     )
     from litellm.types.agents import AgentResponse
     from litellm.types.responses.streaming_websocket import ResponsesWsQuotaRefund
@@ -490,6 +490,8 @@ _AUDIO_BYTES_PER_TOKEN: Final = 1600
 # on the same project+model simultaneously without colliding on cache keys.
 PROJECT_ITPM_DESCRIPTOR_KEY: Final = "model_per_project_itpm"
 PROJECT_OTPM_DESCRIPTOR_KEY: Final = "model_per_project_otpm"
+ITPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_ITPM_DESCRIPTOR_KEY, "model_per_key_itpm", "model_per_team_itpm"})
+OTPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_OTPM_DESCRIPTOR_KEY, "model_per_key_otpm", "model_per_team_otpm"})
 PTU_TEAM_DESCRIPTOR_KEY: Final = "model_per_team_ptu"
 # How long an acquired slot counts toward the in-flight total before it is
 # considered leaked (worker crashed without any release callback firing) and
@@ -663,7 +665,7 @@ def _window_identities(windows: Sequence[_NativeWindow]) -> frozenset[Reservatio
 
 
 class _MemorySection:
-    def __init__(self, native: "NativeParallelRequestLimiter | None") -> None:
+    def __init__(self, native: "ParallelRequestLimiter | None") -> None:
         self.native: Final = native
 
     def __enter__(self) -> None:
@@ -825,10 +827,10 @@ class RequestRateLimiterStash:
     tpm_limited_tags: frozenset[str] = field(default_factory=frozenset)
     socket_agent_windows: tuple[RateLimitDescriptor, ...] = ()
     socket_turn_owner: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
-    native_state: "NativeParallelRequestLimiterState | None" = None
-    native_capacity_state: "NativeModelCapacityState | None" = None
+    native_state: "ParallelRequestLimiterState | None" = None
+    native_capacity_state: "ModelCapacityState | None" = None
 
-    def native_capacity(self, create: Callable[[], "NativeModelCapacityState"]) -> "NativeModelCapacityState":
+    def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
         if self.native_capacity_state is None:
             self.native_capacity_state = create()
         return self.native_capacity_state
@@ -888,6 +890,12 @@ def claim_request_stash_for_data(data: Mapping[str, object]) -> RequestRateLimit
     if isinstance(owner_call_id, str):
         stash.owner_litellm_call_id = owner_call_id
     return stash
+
+
+def mark_parallel_slot_reused_by_tool_calls() -> None:
+    stash: Final = get_request_stash()
+    if stash is not None:
+        stash.parallel_slot_reused_at = datetime.now()  # noqa: DTZ005  # naive like the logged end_time it is compared with
 
 
 def _ended_before_slot_reuse(ended_at: datetime | None, reused_at: datetime | None) -> bool:
@@ -964,7 +972,7 @@ def request_stash_for_callback(kwargs: Mapping[str, object]) -> RequestRateLimit
 
 
 _SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS: Final = frozenset(
-    {PROJECT_ITPM_DESCRIPTOR_KEY, PROJECT_OTPM_DESCRIPTOR_KEY, PTU_TEAM_DESCRIPTOR_KEY}
+    {*ITPM_DESCRIPTOR_KEYS, *OTPM_DESCRIPTOR_KEYS, PTU_TEAM_DESCRIPTOR_KEY}
 )
 
 
@@ -1233,7 +1241,7 @@ class ParallelRequestLimiterHook(CustomLogger):
             limiter_engine,
         )
 
-        self.native_companion: Final[NativeParallelRequestLimiter] = limiter_engine(self)
+        self.native_companion: Final[ParallelRequestLimiter] = limiter_engine(self)
         self.batch_enqueued_token_store = NativeBatchEnqueuedTokenStore(internal_usage_cache, self.native_companion)
 
     @with_service_target(RATE_LIMITS_TARGET)
@@ -1393,7 +1401,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         """
         from litellm.proxy.hooks.parallel_request_limiter_v3_native import post_call_request
 
-        native_state: NativeParallelRequestLimiterState | None = None
+        native_state: ParallelRequestLimiterState | None = None
         try:
             callback_kwargs: Final = _callback_kwargs_mapping(kwargs)
             stash: Final = get_request_stash_for_call(_call_id_from_callback_kwargs(callback_kwargs))
@@ -1501,7 +1509,7 @@ class ParallelRequestLimiterHook(CustomLogger):
 
     async def _close_finished_responses_websocket(
         self,
-        native_state: "NativeParallelRequestLimiterState",
+        native_state: "ParallelRequestLimiterState",
         turns_logged: Callable[[], Awaitable[bool]] | None,
     ) -> None:
         try:
@@ -1562,6 +1570,8 @@ class ParallelRequestLimiterHook(CustomLogger):
         partial usage settles the reservation at that usage instead of refunding it.
         """
         try:
+            if reporting_nested_tool_call_failure():
+                return
             native_state: Final = _native_state(self, get_request_stash())
             if native_state is None:
                 return
@@ -1594,7 +1604,7 @@ def limiter_post_call(limiter: ParallelRequestLimiterHook) -> "LimiterPostCall":
 
 def _native_state(
     limiter: ParallelRequestLimiterHook, stash: RequestRateLimiterStash | None
-) -> "NativeParallelRequestLimiterState | None":
+) -> "ParallelRequestLimiterState | None":
     return limiter_native_state(limiter_post_call(limiter), stash)
 
 
@@ -2346,7 +2356,7 @@ async def run_scoped(
     action: Mapping[str, object],
     *,
     call_type: str | None = None,
-    state: "NativeParallelRequestLimiterState | None" = None,
+    state: "ParallelRequestLimiterState | None" = None,
     lookups: bool = True,
     batched: bool = True,
 ) -> _ScopedReply:
@@ -2360,7 +2370,7 @@ async def run_scoped(
     )
 
     inputs: Final = await scoped_inputs(limiter, user_api_key_dict, data, call_type, lookups=lookups)
-    reply: Final = await limiter.native_companion.scoped(
+    reply: Final = await limiter.native_companion.run_scoped(
         {**inputs, "selection": selection, "action": action},
         state=state,
         request=pre_call_request()
@@ -2557,10 +2567,10 @@ def _project_io_refund_operations(
     reserved: Final = MappingProxyType(
         {
             RateLimitScope(descriptor["key"], descriptor["value"]).counter("tokens"): (
-                input_tokens if descriptor["key"] == PROJECT_ITPM_DESCRIPTOR_KEY else output_tokens
+                input_tokens if descriptor["key"] in ITPM_DESCRIPTOR_KEYS else output_tokens
             )
             for descriptor in descriptors
-            if descriptor["key"] in (PROJECT_ITPM_DESCRIPTOR_KEY, PROJECT_OTPM_DESCRIPTOR_KEY)
+            if descriptor["key"] in ITPM_DESCRIPTOR_KEYS | OTPM_DESCRIPTOR_KEYS
         }
     )
     return tuple(
@@ -2624,7 +2634,7 @@ def _team_counts_cached_tokens_from_request_metadata(
 def _settlement_resolved(
     limiter: ParallelRequestLimiterHook,
     kwargs: Mapping[str, object],
-    native_state: "NativeParallelRequestLimiterState | None",
+    native_state: "ParallelRequestLimiterState | None",
     *,
     charges_ptu: bool = True,
 ) -> Mapping[str, object]:
@@ -2998,7 +3008,7 @@ def resolve_rate_limited_model(
 @dataclass(frozen=True)
 class LimiterPostCall:
     rate_limits: RateLimitStore
-    native: "NativeParallelRequestLimiter | None"
+    native: "ParallelRequestLimiter | None"
     batch_enqueued_token_store: BatchEnqueuedTokenStore
     memory_lock: asyncio.Lock
 
@@ -3008,7 +3018,7 @@ SlotRelease = Callable[[ParallelSlotAcquisition, "Span | None"], Awaitable[None]
 
 def limiter_native_state(
     limiter: LimiterPostCall, stash: RequestRateLimiterStash | None
-) -> "NativeParallelRequestLimiterState | None":
+) -> "ParallelRequestLimiterState | None":
     if limiter.native is None or stash is None:
         return None
     return stash.native_state

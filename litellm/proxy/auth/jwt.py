@@ -14,7 +14,7 @@ from litellm.proxy._types import JWTAuthBuilderResult, LiteLLM_JWTAuth
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.team_grants import team_grants
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     JWT_ID_JAG_TYP,
     RustAuth,
     RustAuthOutcome,
@@ -77,7 +77,7 @@ async def _drive(call: RustAuth, token: str, route: str = "") -> RustAuthOutcome
 
 
 def _raise_if_denied(outcome: RustAuthOutcome) -> None:
-    if outcome.denied:
+    if outcome.is_denied:
         auth_denial.raise_denial(outcome)
 
 

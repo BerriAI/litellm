@@ -16,7 +16,7 @@ import litellm
 from litellm._internal_context import current_billing_time
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
-from litellm.rust_bridge._native import NativeCallContext, NativePrices, NativeQuote, NativeTokenUsage
+from litellm.rust_bridge._rust import RustCallContext, RustPrices, RustQuote, RustTokenUsage
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -77,10 +77,17 @@ _IMAGE_TOKEN_RATE_KEYS: Final[tuple[str, ...]] = (
 )
 
 
-def _deployment_prices_images_without_an_output_price(pricing: ModelInfo | None) -> bool:
+_FLAT_OUTPUT_IMAGE_PRICE: Final[frozenset[str]] = frozenset({"output_cost_per_image"})
+_VOLCENGINE_OUTPUT_IMAGE_PRICES: Final[frozenset[str]] = frozenset(
+    {"output_cost_per_image", "output_cost_per_image_1K", "output_cost_per_image_2K"}
+)
+
+
+def _deployment_prices_images_without_an_output_price(
+    pricing: ModelInfo | None, output_prices: frozenset[str] = _FLAT_OUTPUT_IMAGE_PRICE
+) -> bool:
     return pricing is not None and (
-        "input_cost_per_pixel" in pricing
-        or ("input_cost_per_image" in pricing and "output_cost_per_image" not in pricing)
+        "input_cost_per_pixel" in pricing or ("input_cost_per_image" in pricing and output_prices.isdisjoint(pricing))
     )
 
 
@@ -900,7 +907,7 @@ def _reads_explicit_cache(usage: Usage) -> bool:
     return parse_prompt_tokens_details(usage)["cache_hit_tokens"] > 0
 
 
-def billed_cache_read_rate(quote: NativeQuote, usage: Usage) -> float:
+def billed_cache_read_rate(quote: RustQuote, usage: Usage) -> float:
     """The rate ``usage``'s cached tokens bill at: the explicit cache-read rate when they are reads of a
     cache the caller created, the implicit one otherwise."""
     return quote.explicit_cache_read if _reads_explicit_cache(usage) else quote.cache_read
@@ -999,8 +1006,8 @@ def billed_usage(usage: Usage) -> BilledUsage:
     )
 
 
-def billed_quantities(usage: Usage) -> NativeTokenUsage:
-    return NativeTokenUsage(billed_usage(usage))
+def billed_quantities(usage: Usage) -> RustTokenUsage:
+    return RustTokenUsage(billed_usage(usage))
 
 
 def call_context(
@@ -1008,11 +1015,11 @@ def call_context(
     data_residency: str | None,
     vertex_location: str | None,
     current_time: datetime | None,
-) -> NativeCallContext:
+) -> RustCallContext:
     """The call facts that pick a price. A missing ``current_time`` is the pinned billing moment, and a
     naive one is read as UTC."""
     reference: Final = current_time if current_time is not None else current_billing_time()
-    return NativeCallContext(
+    return RustCallContext(
         service_tier=service_tier,
         data_residency=data_residency,
         vertex_location=vertex_location,
@@ -1056,7 +1063,7 @@ def generic_cost_per_token(
     row: Final = (
         get_model_info(model=model, custom_llm_provider=custom_llm_provider) if model_info is None else model_info
     )
-    priced: Final = NativePrices(row, custom_llm_provider).calculate(
+    priced: Final = RustPrices(row, custom_llm_provider).calculate(
         billed_quantities(usage),
         call_context(service_tier, data_residency, vertex_location, current_time),
     )
@@ -1161,7 +1168,7 @@ def _cost_map_billed_rates(
     vertex_location: str | None,
     current_time: datetime | None,
 ) -> BilledTokenRates:
-    quote: Final = NativePrices(model_info, custom_llm_provider).quote(
+    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
         _count(usage.prompt_tokens),
         call_context(service_tier, data_residency, vertex_location, current_time),
     )
@@ -1315,7 +1322,7 @@ def calculate_prompt_caching_savings(
     ``billed_at`` is the request's completion time, so off-peak windows resolve as the
     biller saw them rather than at the later spend write.
     """
-    quote: Final = NativePrices(model_info, custom_llm_provider).quote(
+    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
         _count(usage.prompt_tokens),
         call_context(service_tier, data_residency, vertex_location, billed_at),
     )
@@ -1561,6 +1568,14 @@ def _model_priced_image_cost_calculator(
                 if is_tokenhub_image_model(model)
                 else None
             )
+        case litellm.LlmProviders.VOLCENGINE.value:
+            if _deployment_prices_images_without_an_output_price(pricing, _VOLCENGINE_OUTPUT_IMAGE_PRICES):
+                return None
+            from litellm.llms.volcengine.image_generation.cost_calculator import (
+                cost_calculator as volcengine_image_cost_calculator,
+            )
+
+            return volcengine_image_cost_calculator
         case litellm.LlmProviders.DASHSCOPE.value:
             if _deployment_prices_images_without_an_output_price(pricing):
                 return None

@@ -125,7 +125,7 @@ async fn an_ended_cooldown_is_not_active_but_still_counts_toward_the_minimum(
     }
 
     assert_eq!(
-        store.minimum(&models).await.unwrap(),
+        store.get_min_cooldown(&models).await.unwrap(),
         Some(Number::Float(0.5))
     );
     assert_eq!(read_active(&store, &models).await, vec![]);
@@ -418,6 +418,39 @@ async fn a_miss_is_read_from_redis_again_only_after_the_one_second_refresh(
     assert_eq!(throttled, vec![]);
     assert_eq!(
         refreshed,
+        vec![(case.model_id.to_owned(), case.cooldown.clone())]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn flushing_memory_forgets_the_refresh_throttle_so_the_next_read_goes_to_redis(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let time = StepClock::at(1_730_000_000.75);
+    let store = std::sync::Arc::new(RouterCooldowns::with_clock(
+        Some(remote(connect(&deployment))),
+        POLICY,
+        time.clock(),
+    ));
+    let [case, _] = cooldowns();
+
+    let before = read_active(&store, &[case.model_id.to_owned()]).await;
+    raw.send(commands::set(
+        case.key,
+        case.str_dict,
+        Duration::from_secs(60),
+    ))
+    .await
+    .unwrap();
+    store.flush_local().unwrap();
+    let after_flush = read_active(&store, &[case.model_id.to_owned()]).await;
+
+    assert_eq!(before, vec![]);
+    assert_eq!(
+        after_flush,
         vec![(case.model_id.to_owned(), case.cooldown.clone())]
     );
 }

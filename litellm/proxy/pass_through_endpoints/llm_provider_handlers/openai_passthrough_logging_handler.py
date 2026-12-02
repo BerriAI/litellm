@@ -31,7 +31,6 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import POL
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.base_passthrough_logging_handler import (
     BasePassthroughLoggingHandler,
 )
-from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
@@ -244,6 +243,8 @@ def pricing_deployment_id(model: str | None, declared_provider: object, url_rout
     """
     if declared_provider != LlmProviders.OPENAI.value or model is None:
         return None
+    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+
     return PassthroughEndpointRouter().get_openai_pricing_deployment_id(model=model, called_url=url_route)
 
 
@@ -1017,6 +1018,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
             litellm_params: Final = existing_litellm_params.copy()
 
             # Prepare kwargs for logging
+            stream: Final = litellm_logging_obj.model_call_details.get("stream")
             kwargs: Final = {
                 "response_cost": response_cost,
                 SETTLES_BACKGROUND_RESPONSE_KWARG: settles_background_response,
@@ -1025,6 +1027,8 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
                 "call_type": litellm_logging_obj.call_type,
                 "messages": litellm_logging_obj.model_call_details.get("messages"),
                 "litellm_params": litellm_params,
+                "litellm_call_id": litellm_logging_obj.model_call_details.get("litellm_call_id"),
+                "stream": stream,
             }
 
             # Extract user information for tracking
@@ -1043,7 +1047,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
             # coerced to chat shape and serializes as total_tokens only,
             # zeroing the prompt/completion split in spend logs.
             standard_logging_object: Final = get_standard_logging_object_payload(
-                kwargs=kwargs,
+                kwargs={**kwargs, "complete_streaming_response": complete_response} if stream is True else kwargs,
                 init_response_obj=complete_response,
                 start_time=start_time,
                 end_time=end_time,

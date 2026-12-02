@@ -5,6 +5,8 @@ Tests the response transformation to extract citation tokens and search queries
 from Perplexity API responses.
 """
 
+import asyncio
+import copy
 import datetime
 import json
 from typing import Final
@@ -1170,3 +1172,86 @@ def test_model_info_advertises_the_params_a_chat_request_to_the_same_perplexity_
     )
 
     assert sorted(advertised) == sorted(accepted)
+
+
+_EMPTY_TEXT_PART: Final = [{"type": "text", "text": ""}]
+
+
+def _request_messages(messages: list[dict[str, object]], *, is_async: bool) -> list[dict[str, object]]:
+    config: Final = PerplexityChatConfig()
+    kwargs: Final = {
+        "model": "sonar",
+        "messages": messages,
+        "optional_params": {},
+        "litellm_params": {},
+        "headers": {},
+    }
+    request: Final = (
+        asyncio.run(config.async_transform_request(**kwargs)) if is_async else config.transform_request(**kwargs)
+    )
+    return request["messages"]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "assistant_message",
+    [
+        {"role": "assistant", "content": None, "reasoning_content": "the user greeted me"},
+        {"role": "assistant", "reasoning_content": "the user greeted me"},
+        {
+            "role": "assistant",
+            "content": None,
+            "thinking_blocks": [{"type": "thinking", "thinking": "", "signature": "c2ln"}],
+        },
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": "", "reasoning_content": "the user greeted me"},
+    ],
+)
+def test_an_assistant_message_with_no_text_reaches_perplexity_as_one_empty_text_part(
+    assistant_message: dict[str, object], is_async: bool
+):
+    """Perplexity answers 400 "content cannot be empty" to "" and 400 to null, and 200 to one empty text part (checked live 2026-12-02)"""
+    sent: Final = _request_messages(
+        [{"role": "user", "content": "hi"}, assistant_message, {"role": "user", "content": "go on"}],
+        is_async=is_async,
+    )
+
+    assert sent[1]["content"] == _EMPTY_TEXT_PART
+    assert [message["content"] for message in (sent[0], sent[2])] == ["hi", "go on"]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "assistant", "content": "Hello!"},
+        {"role": "assistant", "content": "Hello!", "reasoning_content": "the user greeted me"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hello!"}]},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "call the tool",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}],
+        },
+        {"role": "assistant", "content": None},
+        {"role": "user", "content": ""},
+        {"role": "system", "content": ""},
+    ],
+)
+def test_perplexity_messages_that_are_not_empty_assistant_text_keep_their_content(
+    message: dict[str, object], is_async: bool
+):
+    original: Final = copy.deepcopy(message)
+
+    sent: Final = _request_messages([{"role": "user", "content": "hi"}, message], is_async=is_async)
+
+    assert sent[1].get("content") == original.get("content")
+    assert message == original
+
+
+def test_the_callers_empty_assistant_message_is_not_rewritten_in_place():
+    messages: Final = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": ""}]
+
+    _request_messages(messages, is_async=False)
+
+    assert messages[1] == {"role": "assistant", "content": ""}

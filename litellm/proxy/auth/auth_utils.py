@@ -2,7 +2,8 @@ import importlib.util
 import os
 import re
 import sys
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
 from itertools import accumulate, chain, repeat
@@ -18,6 +19,7 @@ from litellm import Router, constants, provider_list
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
+    AUTHENTICATION_FAILURE_MARKER,
     EMPTY_MAPPING,
     INVALID_VIRTUAL_KEY_ERROR_MARKER,
     MINIMUM_CUSTOM_KEY_LENGTH,
@@ -91,6 +93,25 @@ def is_invalid_virtual_key_error(exception: BaseException | None) -> bool:
     quiet log path.
     """
     return is_unauthorized_error(exception) and getattr(exception, INVALID_VIRTUAL_KEY_ERROR_MARKER, False) is True
+
+
+def mark_authentication_failure(exception: BaseException) -> None:
+    """Stamp a refusal made before the caller's credential authenticated, so it leaves no spend log row."""
+    setattr(exception, AUTHENTICATION_FAILURE_MARKER, True)
+
+
+def is_authentication_failure(exception: BaseException) -> bool:
+    return getattr(exception, AUTHENTICATION_FAILURE_MARKER, False) is True
+
+
+@contextmanager
+def refusals_fail_authentication() -> Generator[None, None, None]:
+    """Marks whatever the block raises, for code that runs before the caller's credential authenticates."""
+    try:
+        yield
+    except Exception as e:
+        mark_authentication_failure(e)
+        raise
 
 
 def log_model_access_denial(exc: BaseException) -> None:
@@ -962,6 +983,10 @@ def router_fallback_model_names(
     )
     _, reached = next(hop for hop in hops if not hop[0])
     return reached - {model}
+
+
+def model_name_holds_a_newline(name: object) -> bool:
+    return isinstance(name, str) and "\n" in name
 
 
 def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
@@ -2916,6 +2941,19 @@ _HANDLER_MODEL_ROUTES: Final[tuple[tuple[re.Pattern[str], str, _HandlerModelKind
     (re.compile(r"^/openai/deployments/(.+)/images/generations$"), "model", "image_generation"),
     (re.compile(r"^/openai/deployments/(.+)/images/edits$"), "model", "image_edit"),
 )
+
+
+GOOGLE_NATIVE_MODEL_PATH_PARAM: Final = "model_name"
+_GOOGLE_NATIVE_MODEL_ROUTE: Final = re.compile(
+    r"^(?:/v1beta)?/models/.*:(?:generateContent|streamGenerateContent|countTokens)$"
+)
+
+
+def google_native_path_model(request: Request, route: str) -> str | None:
+    if _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is None:
+        return None
+    model: Final = (read_request_path_params(request) or {}).get(GOOGLE_NATIVE_MODEL_PATH_PARAM)
+    return model if isinstance(model, str) and model else None
 
 
 def _handler_selected_model(
