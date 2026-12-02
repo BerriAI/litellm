@@ -17452,6 +17452,68 @@
         "description": "筛选 {{team}} 的密钥",
         "userIdPlaceholder": "按用户 ID 筛选…",
         "keyIdPlaceholder": "输入密钥 ID…"
+      },
+      "bulkActions": {
+        "limit": "一次最多选择 {{limit}} 个密钥。",
+        "noResult": "服务器未返回此密钥的结果。",
+        "menu": {
+          "budget": "设置预算",
+          "rateLimits": "设置速率限制",
+          "expiry": "更改过期时间",
+          "block": "封禁",
+          "unblock": "解除封禁",
+          "delete": "删除"
+        },
+        "titles": {
+          "budget_one": "为 {{count}} 个密钥设置预算",
+          "budget_other": "为 {{count}} 个密钥设置预算",
+          "rateLimits_one": "为 {{count}} 个密钥设置速率限制",
+          "rateLimits_other": "为 {{count}} 个密钥设置速率限制",
+          "expiry_one": "更改 {{count}} 个密钥的过期时间",
+          "expiry_other": "更改 {{count}} 个密钥的过期时间",
+          "block_one": "封禁 {{count}} 个密钥",
+          "block_other": "封禁 {{count}} 个密钥",
+          "unblock_one": "解除封禁 {{count}} 个密钥",
+          "unblock_other": "解除封禁 {{count}} 个密钥",
+          "delete_one": "删除 {{count}} 个密钥",
+          "delete_other": "删除 {{count}} 个密钥"
+        },
+        "descriptions": {
+          "budget": "每个密钥都会以此预算作为自己的上限。已有支出和重置周期保持不变。",
+          "rateLimits": "每个密钥都会应用这些限制。留空的限制保持不变。",
+          "expiry": "每个密钥将在从现在起的这段时间后过期，并替换其当前的过期时间。",
+          "block": "被封禁的密钥在解除封禁前无法通过请求认证。",
+          "unblock": "解除封禁的密钥可以再次通过请求认证。"
+        },
+        "fields": {
+          "budget": "每个密钥的预算 (USD)",
+          "tpm": "每分钟令牌数 (TPM)",
+          "rpm": "每分钟请求数 (RPM)",
+          "rateLimitsHint": "填写其中一项或两项限制。",
+          "duration": "过期时间",
+          "durationHint": "一个数字加一个单位，例如 14d、12h 或 2w。"
+        },
+        "invalid": {
+          "budget": "请输入大于或等于 0 的有限金额。",
+          "rateLimits": "请输入大于或等于 0 的整数。",
+          "expiry": "请输入时长，例如 30s、15m、12h、14d、2w 或 1mo。"
+        },
+        "partialFailure_one": "{{count}} 个密钥无法更改。请查看下方原因后重试。",
+        "partialFailure_other": "{{count}} 个密钥无法更改。请查看下方原因后重试。",
+        "success": {
+          "budget_one": "已为 {{count}} 个密钥设置预算",
+          "budget_other": "已为 {{count}} 个密钥设置预算",
+          "rateLimits_one": "已为 {{count}} 个密钥设置速率限制",
+          "rateLimits_other": "已为 {{count}} 个密钥设置速率限制",
+          "expiry_one": "已更改 {{count}} 个密钥的过期时间",
+          "expiry_other": "已更改 {{count}} 个密钥的过期时间",
+          "block_one": "已封禁 {{count}} 个密钥",
+          "block_other": "已封禁 {{count}} 个密钥",
+          "unblock_one": "已解除封禁 {{count}} 个密钥",
+          "unblock_other": "已解除封禁 {{count}} 个密钥",
+          "delete_one": "已删除 {{count}} 个密钥",
+          "delete_other": "已删除 {{count}} 个密钥"
+        }
       }
     },
     "adminSettingsForm": {

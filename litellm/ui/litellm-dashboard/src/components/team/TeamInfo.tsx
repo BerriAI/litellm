@@ -1973,6 +1973,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           teamAlias={info.team_alias}
           organization={organization}
           initialOwnerFilter={keyOwnerFilter}
+          canManageKeys={canCreateMemberKeys}
         />
       ),
     },
