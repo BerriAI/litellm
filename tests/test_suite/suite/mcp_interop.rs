@@ -1638,10 +1638,9 @@ mod gateway_ask {
 
     /// Legacy HTTP+SSE: the asking request arrives on the session stream, the answer is POSTed to
     /// the messages endpoint. The gateway looks the client up by the `Mcp-Session-Id` of the
-    /// request (`GatewayHandler::lease_peer`), and a legacy request has no such header (its
-    /// session id is a query parameter), so on `feature/mcp-features` as it stands the tool finds
-    /// no client and this case is expected to fail with "no client to ask" until `lease_peer`
-    /// keys a legacy session by its own id. That is a production finding, not a test defect.
+    /// request (`GatewayHandler::lease_peer`); a legacy request has no such header (its session id
+    /// is a query parameter), so `GatewayHandler::authenticated` sets the stream's own id as that
+    /// header and the asking tool finds its client.
     #[tokio::test(flavor = "multi_thread")]
     async fn gateway_elicitation_relay_legacy_sse() {
         let (asked, done) = run(Transport::LegacySse, "2025-06-18").await;

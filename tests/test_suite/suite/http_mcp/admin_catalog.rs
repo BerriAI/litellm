@@ -5,6 +5,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -19,7 +20,11 @@ use litellm_api_http::admin::{mcp_catalog, mcp_servers, mcp_toolsets, tools};
 use litellm_api_http::client_ip::{TrustedProxies, request_context};
 use litellm_api_http::session::{CookieConfig, PublicEdge};
 use litellm_app::admin::Actor;
-use litellm_app::admin::request_logs::RequestLogAdmin;
+use litellm_app::admin::failure::AdminFailure;
+use litellm_app::admin::request_logs::{
+    BodyView, ErasureRequest, ListRequest, LogCursor, LogDetail, LogPage, RequestLogAdmin,
+    RequestLogFlows,
+};
 use litellm_app::mcp::access::GrantService;
 use litellm_app::mcp::permissions::{PermissionService, ToolPriceService};
 use litellm_app::mcp::servers::ServerService;
@@ -121,6 +126,56 @@ struct World {
     team_b1: TeamId,
     key_a1: ApiKeyId,
     admin: UserId,
+    /// How many times the tool logs route reached the request log.
+    log_reads: Arc<AtomicUsize>,
+}
+
+/// The real request log use case, counting the reads that reach it.
+struct CountingLogs<L> {
+    inner: L,
+    reads: Arc<AtomicUsize>,
+}
+
+impl<L: RequestLogFlows> RequestLogFlows for CountingLogs<L> {
+    async fn list(&self, actor: &Actor, req: ListRequest) -> Result<LogPage, AdminFailure> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.list(actor, req).await
+    }
+
+    async fn get(&self, actor: &Actor, request_id: &str) -> Result<LogDetail, AdminFailure> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(actor, request_id).await
+    }
+
+    async fn body(&self, actor: &Actor, request_id: &str) -> Result<BodyView, AdminFailure> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.body(actor, request_id).await
+    }
+
+    async fn session(
+        &self,
+        actor: &Actor,
+        session_id: &str,
+        from: Option<jiff::Timestamp>,
+        to: Option<jiff::Timestamp>,
+        cursor: Option<LogCursor>,
+        limit: u32,
+    ) -> Result<LogPage, AdminFailure> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .session(actor, session_id, from, to, cursor, limit)
+            .await
+    }
+
+    async fn erase(
+        &self,
+        actor: &Actor,
+        key: &str,
+        req: ErasureRequest,
+    ) -> Result<ulid::Ulid, AdminFailure> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.erase(actor, key, req).await
+    }
 }
 
 async fn world(case: &str) -> World {
@@ -209,6 +264,7 @@ async fn world(case: &str) -> World {
     };
     let auth = Actors(proxies);
     let repo = || PgMcpCatalogRepo::new(&pools);
+    let log_reads = Arc::new(AtomicUsize::new(0));
     let app = mcp_servers::router(
         auth.clone(),
         Arc::new(ServerService::new(PgMcpServerRepo::new(&pools), UlidGen)),
@@ -242,12 +298,15 @@ async fn world(case: &str) -> World {
     .merge(tools::logs_router(
         auth,
         Arc::new(ToolRegistryService::new(repo(), repo(), UlidGen)),
-        Arc::new(RequestLogAdmin::new(
-            PgRequestLogQuery::new(&pools, Duration::from_secs(10)),
-            Arc::new(NoBodies),
-            UlidGen,
-            SystemClock,
-        )),
+        Arc::new(CountingLogs {
+            inner: RequestLogAdmin::new(
+                PgRequestLogQuery::new(&pools, Duration::from_secs(10)),
+                Arc::new(NoBodies),
+                UlidGen,
+                SystemClock,
+            ),
+            reads: Arc::clone(&log_reads),
+        }),
         edge,
     ));
     World {
@@ -263,6 +322,7 @@ async fn world(case: &str) -> World {
         team_b1: teams[2],
         key_a1: key,
         admin,
+        log_reads,
     }
 }
 
@@ -1527,5 +1587,52 @@ async fn tool_logs_return_that_tools_calls_inside_the_visible_scope_and_the_wind
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_logs_refuse_a_tool_the_caller_cannot_read_before_any_log_is_read() {
+    let w = world("http_mcp_catalog_tool_logs_refusal").await;
+    let alpha = w.server("alpha_private", Some(w.org_a)).await;
+    w.seen_tool(&alpha, "search").await;
+    w.tool_call_log(w.org_a, &alpha, "search").await;
+    let (_, tools) = w
+        .call(
+            "GET",
+            "/admin/v1/tools?name=search",
+            &w.org_admin(w.org_a),
+            None,
+        )
+        .await;
+    let a_tool = tools["items"][0]["id"].as_str().unwrap().to_owned();
+    let path = format!("/admin/v1/tools/{a_tool}/logs?{}", window());
+
+    // Another organization's administrator is refused at the tool, so the request log is never
+    // asked: no row and no read.
+    let (status, body) = w.call("GET", &path, &w.org_admin(w.org_b), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body["items"].is_null(), "no rows: {body}");
+    assert_eq!(
+        w.log_reads.load(Ordering::SeqCst),
+        0,
+        "the log was read for a tool the caller cannot read"
+    );
+    // A tool id that does not exist is refused the same way.
+    let missing = litellm_domain::ids::ToolId::new(Ulid::new());
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{missing}/logs?{}", window()),
+            "platform",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(w.log_reads.load(Ordering::SeqCst), 0);
+
+    // The owner reads it, and that one read is counted.
+    let (status, page) = w.call("GET", &path, &w.org_admin(w.org_a), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(w.log_reads.load(Ordering::SeqCst), 1);
     w.close().await;
 }

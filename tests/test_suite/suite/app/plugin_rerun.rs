@@ -17,7 +17,7 @@ use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::inference::CallScope;
 use litellm_app::mcp::bridge::RoundModel;
 use litellm_app::mcp::round::PipelineRoundModel;
-use litellm_app::plugins::rerun::RerunModel;
+use litellm_app::plugins::rerun::{RerunFailure, RerunModel};
 use litellm_app::plugins::runtime::PipelineRerun;
 use litellm_app::plugins::{DuringScope, FailureMode, PluginBinding, PluginMode};
 use litellm_app::subcall::{SubCallOpts, SubCallShape};
@@ -33,7 +33,8 @@ use ulid::Ulid;
 
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::rig::{Rig, chat as chat_body};
-use crate::app::subcall::{parent_of, request, runner, stocked_with};
+use crate::app::mcp::round::{guard_key, parts_in};
+use crate::app::subcall::{drained, parent_of, request, runner, stocked_with};
 use crate::support::bounded;
 
 #[derive(Default)]
@@ -245,6 +246,64 @@ async fn a_sub_call_is_not_seen_by_a_gateway_plugin() {
             "a plugin saw the sub call"
         );
         assert_eq!(counts.post.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+/// The request body of a rerun whose conversation holds `text` (a guardrail driver blocks the
+/// marker `BLOCKME`).
+fn rerun_body(text: &str) -> Value {
+    let mut body = chat_body("chat");
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "role": "user", "content": text }));
+    body
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_plugin_rerun_at_a_later_part_runs_the_requests_guardrails() {
+    bounded(async {
+        let mut rig = stocked_with("plugin_rerun_guardrails", Setup::default(), Vec::new()).await;
+        guard_key(&mut rig).await;
+        let principal = principal_of(&rig).await;
+        let request_id = RequestId::from_ulid(Ulid::new());
+        let scope = CallScope::new(Arc::clone(&principal), request_id, CancellationToken::new());
+        let rerun = PipelineRerun::new(rig.services());
+        let clean = rerun_body("tell me more");
+        let ctx = view_of(&principal, clean.clone());
+
+        // Part 1 with nothing for the guardrail to refuse is answered.
+        let answer = scope
+            .run(async { rerun.rerun(&ctx, clean, 1).await })
+            .await
+            .unwrap();
+        assert!(answer.get("choices").is_some(), "{answer}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+
+        // Parts 1 and 2 whose conversation the guardrail refuses never reach the model: no part
+        // skips the guardrails.
+        for part in [1, 2] {
+            let blocked = rerun_body("BLOCKME");
+            let ctx = view_of(&principal, blocked.clone());
+            let outcome = scope
+                .run(async { rerun.rerun(&ctx, blocked, part).await })
+                .await;
+            assert_eq!(outcome, Err(RerunFailure::Failed), "part {part}");
+            assert_eq!(
+                rig.stub.calls.load(Ordering::SeqCst),
+                1,
+                "part {part} reached the model past the guardrail"
+            );
+        }
+        drained(&rig).await;
+        assert_eq!(
+            parts_in(rig.pg(), request_id).await,
+            [1],
+            "only the answered rerun is booked"
+        );
         rig.close().await;
     })
     .await;

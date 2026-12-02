@@ -9,7 +9,7 @@ pub(crate) mod draft_oauth;
 mod envelope_binding;
 pub(crate) mod features;
 mod jobs;
-mod round;
+pub(crate) mod round;
 mod semantic_filter;
 mod server_credentials;
 mod settings;

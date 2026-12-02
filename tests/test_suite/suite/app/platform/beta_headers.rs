@@ -675,3 +675,122 @@ async fn schedule_needs_a_source_and_a_sane_interval() {
     })
     .await;
 }
+
+/// A clock the test moves by hand, so "one interval has passed" needs no sleeping.
+#[derive(Clone)]
+struct SteppedClock(Arc<std::sync::atomic::AtomicI64>);
+
+impl SteppedClock {
+    fn at(timestamp: jiff::Timestamp) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicI64::new(
+            timestamp.as_second(),
+        )))
+    }
+
+    fn set(&self, timestamp: jiff::Timestamp) {
+        self.0
+            .store(timestamp.as_second(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl litellm_ports::clock::Clock for SteppedClock {
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::from_second(self.0.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn refresh_fetches_only_once_the_interval_has_elapsed_and_keeps_the_old_version_on_failure() {
+    bounded(async {
+        let e = env("beta_interval").await;
+        let hours = |n: i64| jiff::SignedDuration::from_hours(n);
+        let first_at = jiff::Timestamp::now()
+            .checked_add(hours(1))
+            .unwrap()
+            .round(jiff::Unit::Second)
+            .unwrap();
+        let clock = SteppedClock::at(first_at);
+        let job = |server: &Server| BetaHeadersRefreshJob {
+            source: remote(server, loopback(), MAX_BETA_CATALOG_BYTES),
+            store: e.store(),
+            repo: e.repo(),
+            clock: clock.clone(),
+            poll: Duration::from_secs(60),
+            limits: LIMITS,
+        };
+        e.repo().set_schedule(&audit(), 6).await.unwrap();
+        let embedded = e.active_sha(DocKind::BetaHeaders).await;
+        let lease = e.lease().await;
+
+        // No attempt yet since the schedule was set: due at once. The upstream equals the active
+        // document, so the attempt is recorded and nothing is activated.
+        let same = Server::start(EMBEDDED_BETA_HEADERS, 0).await.unwrap();
+        job(&same).run_once(&lease).await.unwrap();
+        assert_eq!(same.requests(), 1);
+        assert_eq!(e.active_sha(DocKind::BetaHeaders).await, embedded);
+        let schedule = e.repo().schedule().await.unwrap().unwrap();
+        assert_eq!(schedule.last_run_at, Some(first_at));
+        assert_eq!(schedule.last_error, None);
+
+        // Not due: one minute short of the interval fetches nothing and activates nothing.
+        let renamed = Server::start(&renamed_document(), 0).await.unwrap();
+        clock.set(
+            first_at
+                .checked_add(hours(6))
+                .unwrap()
+                .checked_sub(jiff::SignedDuration::from_mins(1))
+                .unwrap(),
+        );
+        job(&renamed).run_once(&lease).await.unwrap();
+        assert_eq!(renamed.requests(), 0, "not due: no fetch");
+        assert_eq!(e.active_sha(DocKind::BetaHeaders).await, embedded);
+        assert_eq!(
+            e.repo().schedule().await.unwrap().unwrap().last_run_at,
+            Some(first_at),
+            "a poll that is not due records no attempt"
+        );
+
+        // Elapsed: the changed document is fetched and becomes the active version.
+        let second_at = first_at.checked_add(hours(6)).unwrap();
+        clock.set(second_at);
+        let versions = e.versions("beta_headers").await;
+        job(&renamed).run_once(&lease).await.unwrap();
+        assert_eq!(renamed.requests(), 1);
+        let activated = e.active_sha(DocKind::BetaHeaders).await;
+        assert_ne!(activated, embedded);
+        assert_eq!(
+            activated,
+            parse(&renamed_document()).unwrap().content_sha256()
+        );
+        assert_eq!(e.versions("beta_headers").await, versions + 1);
+        assert_eq!(
+            e.repo().schedule().await.unwrap().unwrap().last_run_at,
+            Some(second_at)
+        );
+
+        // Elapsed again but the upstream fails: the attempt and the error are recorded, the
+        // version activated before stays active and no version is added.
+        let broken =
+            Server::start_with(b"", 0, axum::http::StatusCode::INTERNAL_SERVER_ERROR, false)
+                .await
+                .unwrap();
+        let third_at = second_at.checked_add(hours(6)).unwrap();
+        clock.set(third_at);
+        let versions = e.versions("beta_headers").await;
+        let error = job(&broken).run_once(&lease).await.unwrap_err();
+        assert!(
+            error.to_string().contains("beta_headers_refresh_failed"),
+            "{error}"
+        );
+        assert_eq!(broken.requests(), 1);
+        assert_eq!(e.active_sha(DocKind::BetaHeaders).await, activated);
+        assert_eq!(e.versions("beta_headers").await, versions);
+        let schedule = e.repo().schedule().await.unwrap().unwrap();
+        assert_eq!(schedule.last_run_at, Some(third_at));
+        assert!(schedule.last_error.is_some());
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}

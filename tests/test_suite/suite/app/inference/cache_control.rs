@@ -10,7 +10,10 @@ use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::rig::{ANTHROPIC_STUB, OPENAI_STUB, Rig, STUB, StubChat, closed_base};
+use super::rig::{
+    ANTHROPIC_STUB, OPENAI_STUB, Rig, STUB, STUB_MESSAGES, Scripted, StubChat, closed_base,
+};
+use super::stream::{all_frames, messages_stream};
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 
@@ -362,6 +365,93 @@ async fn the_same_messages_request_through_another_provider_id_stays_unmarked() 
     bounded(async {
         let sent = sent_for_messages_call("cc_msg_other", STUB, |r| &r.stub).await;
         assert!(!is_marked(&sent), "{sent:?}");
+    })
+    .await;
+}
+
+/// The events of a complete messages stream, so the call settles and the stub's request is the
+/// one under test.
+fn complete_messages_script() -> Vec<Scripted> {
+    vec![
+        Scripted::Chunk(json!({
+            "type": "message_start",
+            "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+                        "content": [], "stop_reason": null,
+                        "usage": {"input_tokens": 25, "output_tokens": 1}},
+        })),
+        Scripted::Chunk(json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        })),
+        Scripted::Chunk(json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "ok"},
+        })),
+        Scripted::Chunk(json!({"type": "content_block_stop", "index": 0})),
+        Scripted::Chunk(json!({
+            "type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 2},
+        })),
+        Scripted::Chunk(json!({"type": "message_stop"})),
+    ]
+}
+
+/// One streaming /v1/messages call to a group served natively by a messages-speaking stub; the
+/// messages that stub received, as the wire carries them.
+async fn sent_to_native_messages_stub(name: &str, native_anthropic: bool) -> Vec<Value> {
+    let mut rig = if native_anthropic {
+        Rig::open_messages_native_anthropic(name, Setup::default()).await
+    } else {
+        Rig::open(name, Setup::default()).await
+    };
+    let group = rig
+        .group("marked", ModelGroupKind::Exact, marking_group(true))
+        .await;
+    let provider = if native_anthropic {
+        ANTHROPIC_STUB
+    } else {
+        STUB_MESSAGES
+    };
+    rig.deployment(group, provider, closed_base(), CLAUDE).await;
+    rig.publish().await;
+    let stub = if native_anthropic {
+        &rig.stub_messages_anthropic
+    } else {
+        &rig.stub_messages
+    };
+    stub.scripts
+        .lock()
+        .unwrap()
+        .push_back(complete_messages_script());
+    let frames = all_frames(messages_stream(&rig, "marked").await).await;
+    assert!(!frames.join("").contains("event: error"), "{frames:?}");
+    let seen = stub.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "one call reached the messages stub");
+    let messages = wire(&seen[0])["messages"].as_array().unwrap().clone();
+    rig.close().await;
+    messages
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_messages_native_anthropic_deployment_receives_the_groups_cache_control() {
+    bounded(async {
+        let sent = sent_to_native_messages_stub("cc_msg_native_anthropic", true).await;
+        assert_eq!(
+            sent[0]["content"],
+            json!([{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_messages_native_deployment_under_another_provider_id_is_left_unmarked() {
+    bounded(async {
+        let sent = sent_to_native_messages_stub("cc_msg_native_other", false).await;
+        assert!(!is_marked(&sent), "{sent:?}");
+        assert_eq!(sent[0]["content"], json!("hi"));
     })
     .await;
 }

@@ -629,6 +629,9 @@ pub(crate) struct Rig {
     pub(in crate::app) stub_anthropic: Arc<StubChat>,
     pub(in crate::app) stub_openai: Arc<StubChat>,
     pub(in crate::app) stub_messages: Arc<StubMessages>,
+    /// A messages-native stub under the provider id `anthropic`; registered in place of the chat
+    /// stub of that id by [`Rig::open_messages_native_anthropic`].
+    pub(in crate::app) stub_messages_anthropic: Arc<StubMessages>,
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
     pub(in crate::app) stub_count: Arc<StubCount>,
     pub(crate) stub_gemini: Arc<super::gemini_native::StubGemini>,
@@ -928,6 +931,25 @@ impl Rig {
             prometheus,
             whitelist_caller,
             None,
+            false,
+        )
+        .await
+    }
+
+    /// As [`Rig::open`], with the provider id `anthropic` served by a messages-native stub
+    /// ([`Rig::stub_messages_anthropic`]) instead of the chat stub.
+    pub(in crate::app) async fn open_messages_native_anthropic(case: &str, setup: Setup) -> Rig {
+        Rig::open_assembled(
+            case,
+            setup,
+            false,
+            Vec::new(),
+            Duration::from_secs(30),
+            |_| {},
+            &PrometheusConfig::default(),
+            false,
+            None,
+            true,
         )
         .await
     }
@@ -949,6 +971,7 @@ impl Rig {
             &PrometheusConfig::default(),
             false,
             Some(limits),
+            false,
         )
         .await
     }
@@ -964,6 +987,7 @@ impl Rig {
         prometheus: &PrometheusConfig,
         whitelist_caller: bool,
         queue: Option<litellm_domain::router::priority_queue::QueueLimits>,
+        anthropic_messages_native: bool,
     ) -> Rig {
         let mut stack = Stack::open(case, setup).await;
         stack.running.caught_up(&stack.fx).await;
@@ -1005,6 +1029,12 @@ impl Rig {
         let stub_anthropic = Arc::new(StubChat::named(ANTHROPIC_STUB));
         let stub_openai = Arc::new(StubChat::named(OPENAI_STUB));
         let stub_messages = Arc::new(StubMessages::default());
+        let stub_messages_anthropic = Arc::new(StubMessages::named(ANTHROPIC_STUB));
+        let anthropic_ports = if anthropic_messages_native {
+            stub_messages_anthropic.ports()
+        } else {
+            stub_anthropic.ports()
+        };
         let stub_embed = Arc::new(StubEmbeddings::default());
         let stub_count = Arc::new(StubCount::default());
         let stub_gemini = Arc::new(super::gemini_native::StubGemini::default());
@@ -1018,7 +1048,7 @@ impl Rig {
                     .into_iter()
                     .chain([
                         stub.ports(),
-                        stub_anthropic.ports(),
+                        anthropic_ports,
                         stub_openai.ports(),
                         stub_messages.ports(),
                         stub_embed.ports(),
@@ -1234,9 +1264,9 @@ impl Rig {
             sealer: Arc::clone(&sealer) as Arc<_>,
             metrics: metrics.clone(),
             service_metrics: metrics.clone(),
-            request_end: Arc::new(litellm_infra_postgres::integrations::PgRequestEndWriter::new(
-                &stack.pools,
-            )),
+            request_end: Arc::new(
+                litellm_infra_postgres::integrations::PgRequestEndWriter::new(&stack.pools),
+            ),
             clock,
             ids: Arc::new(UlidGen),
             rng: Arc::new(Zero),
@@ -1276,6 +1306,7 @@ impl Rig {
             stub_anthropic,
             stub_openai,
             stub_messages,
+            stub_messages_anthropic,
             stub_embed,
             stub_count,
             stub_gemini,
@@ -2221,14 +2252,30 @@ pub(in crate::app) const STUB_MESSAGES: &str = "stubmessages";
 /// A typed `MessagesProvider` injected through the port (same D2 exception as [`StubChat`]): it
 /// yields the stream events a test scripts, only to drive the repository's commit point,
 /// settlement and ending for the Messages protocol. It imitates no provider's bytes.
-#[derive(Default)]
 pub(in crate::app) struct StubMessages {
+    /// The provider id the stub answers to (`STUB_MESSAGES` unless it stands in for a named one).
+    id: &'static str,
     pub(in crate::app) calls: AtomicUsize,
     pub(in crate::app) seen: Mutex<Vec<litellm_protocol::messages::Request>>,
     pub(in crate::app) scripts: Mutex<VecDeque<Vec<Scripted>>>,
 }
 
+impl Default for StubMessages {
+    fn default() -> StubMessages {
+        StubMessages::named(STUB_MESSAGES)
+    }
+}
+
 impl StubMessages {
+    fn named(id: &'static str) -> StubMessages {
+        StubMessages {
+            id,
+            calls: AtomicUsize::new(0),
+            seen: Mutex::default(),
+            scripts: Mutex::default(),
+        }
+    }
+
     fn ports(self: &Arc<StubMessages>) -> litellm_ports::provider::ProviderPorts {
         litellm_ports::provider::ProviderPorts {
             chat: None,
@@ -2246,7 +2293,7 @@ impl StubMessages {
 
 impl litellm_ports::provider::Provider for StubMessages {
     fn id(&self) -> litellm_ports::provider::ProviderId {
-        litellm_ports::provider::ProviderId(STUB_MESSAGES.to_owned())
+        litellm_ports::provider::ProviderId(self.id.to_owned())
     }
 
     fn capabilities(
