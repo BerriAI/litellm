@@ -2756,9 +2756,7 @@ def test_apply_patch_call_stream_emits_tool_call_and_tool_calls_finish_reason():
 
     added = iterator.chunk_parser({"type": "response.output_item.added", "output_index": 0, "item": item})
     done = iterator.chunk_parser({"type": "response.output_item.done", "output_index": 0, "item": item})
-    completed = iterator.chunk_parser(
-        {"type": "response.completed", "response": {"id": "resp_1", "output": [item]}}
-    )
+    completed = iterator.chunk_parser({"type": "response.completed", "response": {"id": "resp_1", "output": [item]}})
 
     assert added.choices[0].delta.tool_calls[0]["function"]["name"] == "apply_patch"
     assert done.choices[0].delta.tool_calls[0]["function"]["arguments"] == (
