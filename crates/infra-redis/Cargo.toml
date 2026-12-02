@@ -24,3 +24,4 @@ sha2.workspace = true
 hex.workspace = true
 serde_json.workspace = true
 ulid.workspace = true
+rust_decimal.workspace = true

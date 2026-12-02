@@ -1244,3 +1244,10 @@ Bridge flow (`/{s}/authorize`, `/callback`, `/{s}/token`) against a real upstrea
 ## 105. MCP draft OAuth relay (2026-12-01, not compiled, no network)
 
 The draft relay (`/admin/v1/mcp-server-drafts/{id}/oauth/{register,authorize}` and the `/callback` hand-off) is covered against `FakeOAuthServer` and in-memory fakes only. Not run against a real authorization server with dynamic registration (Keycloak, Okta, Auth0, a real MCP server's own AS): which `error` codes real servers answer a refused RFC 7591 request with, whether they accept the gateway callback as the only redirect, whether they hand out `client_secret_expires_at` and registration management fields the gateway must ignore, and RFC 9728 resource documents whose `resource` differs from the server URL by a trailing slash or path. The admin console page that drives the relay (opens `authorization_url`, returns to `return_to`) is not part of this branch.
+
+## (number at merge) router controls: tag routing, provider budgets, priority queue
+
+- Tag routing by User-Agent regex needs the request's `User-Agent` plumbed into `RouteRequest`; until then the regex path never matches (domain rules are tested).
+- `x-litellm-request-prioritization-used` is set on `RouteDecision.prioritized` but not yet written onto the HTTP response.
+- Tag budgets (`tags.limit_policy` routing part) have no contract in the design; not implemented.
+- Redis cluster-mode behaviour of the queue scripts (single slot per group) is untested against a real cluster.

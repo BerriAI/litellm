@@ -15,3 +15,5 @@ pub(crate) mod mcp;
 mod p5_oauth_tokens;
 mod session_summary;
 mod sessions;
+mod budget_window;
+mod priority_queue;

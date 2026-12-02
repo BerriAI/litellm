@@ -52,6 +52,7 @@ pub mod policy_templates;
 pub mod pricing;
 pub mod projects;
 pub mod prompts;
+pub mod provider_budgets;
 pub mod provider_connections;
 pub mod provider_specs;
 pub mod request_logs;

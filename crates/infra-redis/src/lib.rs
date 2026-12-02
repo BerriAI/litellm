@@ -6,6 +6,7 @@
 
 pub mod alert_windows;
 pub mod background_wake;
+pub mod budget_window;
 pub mod cache;
 pub mod cache_admin;
 pub mod client;
@@ -23,6 +24,7 @@ pub mod mcp_drafts;
 pub mod mcp_invalidation;
 pub mod oauth_tokens;
 pub mod personal_tokens;
+pub mod priority_queue;
 pub mod route_pins;
 pub mod script;
 pub mod session_summary;
@@ -32,6 +34,7 @@ pub mod token_lock;
 
 pub use alert_windows::RedisAlertWindows;
 pub use background_wake::RedisEventWake;
+pub use budget_window::RedisBudgetWindow;
 pub use cache::RedisCache;
 pub use cache_admin::RedisCacheAdmin;
 pub use client::{RedisClient, RedisStatus};
@@ -49,6 +52,7 @@ pub use mcp_drafts::RedisMcpDrafts;
 pub use mcp_invalidation::RedisCredentialInvalidation;
 pub use oauth_tokens::RedisOauthTokens;
 pub use personal_tokens::RedisPersonalTokens;
+pub use priority_queue::RedisPriorityQueue;
 pub use route_pins::RedisRoutePins;
 pub use script::Script;
 pub use session_summary::RedisSessionSummaries;

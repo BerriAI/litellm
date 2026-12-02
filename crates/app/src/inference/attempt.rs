@@ -380,7 +380,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 let request = self.route_request(f, target, excluded);
                 self.svc
                     .router
-                    .route_with_affinity(&request, affinity.take())
+                    .route_queued(
+                        &request,
+                        affinity.take(),
+                        f.controls.priority.as_deref(),
+                        f.controls.drop_params == Some(true),
+                    )
                     .await?
             };
             if decision.bridge.is_none_or(E::serves_bridge) {
@@ -399,7 +404,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 Some(UpstreamErrorClass::RateLimited)
             }
             RouterError::Unavailable(_) => Some(UpstreamErrorClass::Server),
-            RouterError::PinnedTargetUnavailable | RouterError::NoAuthorizedCandidate => None,
+            RouterError::NoDeploymentsWithProviderBudgetRouting => Some(UpstreamErrorClass::RateLimited),
+            RouterError::PinnedTargetUnavailable
+            | RouterError::NoAuthorizedCandidate
+            | RouterError::NoDeploymentsWithTagRouting
+            | RouterError::QueueFull { .. }
+            | RouterError::InvalidPriority => None,
         };
         st.last_route = Some(error);
         class

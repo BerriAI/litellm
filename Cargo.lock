@@ -4541,6 +4541,7 @@ dependencies = [
  "litellm-ports",
  "litellm-util",
  "redis",
+ "rust_decimal",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",

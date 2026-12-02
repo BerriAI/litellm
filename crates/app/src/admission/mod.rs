@@ -47,7 +47,7 @@ use litellm_domain::admission::scopes::{
 use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
 use litellm_domain::billing::{
-    BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin, evidence_basis,
+    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin, evidence_basis,
 };
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
@@ -62,7 +62,9 @@ use litellm_domain::mcp::server::ApprovalStatus;
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::alerting::SettlementObserver;
+use litellm_ports::budget_window::{DeploymentSpend, SettledSpend};
 use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{
     AdmissionBatch, AdmitEffect, AdmitEffectResult, AdmitError, Admitted, AdmittedOp, BillingError,
@@ -1098,6 +1100,7 @@ pub struct AdmissionService<
     cfg: AdmissionConfig,
     alarm: DegradedAlarm,
     settlements: Option<Arc<dyn SettlementObserver>>,
+    settled_spend: Option<Arc<dyn SettledSpend>>,
 }
 
 impl<B, L, E, C, G> AdmissionService<B, L, E, C, G>
@@ -1123,7 +1126,14 @@ where
             cfg,
             alarm: DegradedAlarm::default(),
             settlements: None,
+            settled_spend: None,
         }
+    }
+
+    /// Tells `sink` what the model calls of every committed settlement cost (§8.24.8).
+    pub fn with_settled_spend(mut self, sink: Arc<dyn SettledSpend>) -> Self {
+        self.settled_spend = Some(sink);
+        self
     }
 
     /// Reports every settlement transaction's outcome to `observer`.
@@ -1781,6 +1791,9 @@ where
                 Err(SettleError::Failed(error))
             }
             Ok((settled, uncertain)) => {
+                if let Some(sink) = &self.settled_spend {
+                    sink.settled(model_spend(&written));
+                }
                 self.finish_settled(t, actual_tokens).await;
                 if uncertain.is_empty() {
                     Ok(settled)
@@ -2302,4 +2315,21 @@ fn priority_scope(
             capacity_tpm,
         }),
     }))
+}
+
+/// What the model calls among settled `items` cost, per deployment, for the budget windows.
+/// Only a settlement that charged counts; a free or refunded one adds nothing.
+fn model_spend(items: &[SettleItem]) -> Vec<DeploymentSpend> {
+    items
+        .iter()
+        .filter(|item| matches!(item.event, BillingEvent::Settle { .. }))
+        .filter_map(|item| match &item.usage_detail {
+            UsageDetail::Llm { deployment, .. } => Some(DeploymentSpend {
+                deployment: *deployment,
+                amount: item.cost.total.amount(),
+            }),
+            _ => None,
+        })
+        .filter(|spend| spend.amount > rust_decimal::Decimal::ZERO)
+        .collect()
 }
