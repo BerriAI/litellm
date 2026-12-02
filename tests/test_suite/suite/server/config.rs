@@ -892,7 +892,8 @@ async fn ui_plugins_section_accepts_its_bounds_and_refuses_values_outside_them()
         assert_eq!(code, Some(2), "{case}: {stderr}");
         assert!(stderr.contains("ui_plugins"), "{case}: {stderr}");
     }
-} 
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn a_health_reference_must_belong_to_the_backend_of_its_section() {

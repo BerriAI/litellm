@@ -1086,6 +1086,15 @@ async fn start(
                 max_spans: cfg.request_log.trace_max_spans,
             },
             cfg.request_log.query_statement_timeout,
+        ))
+        .merge(p9_wiring::workflow_routes(
+            &pools,
+            &inference.services,
+            &inference.edge,
+        ))
+        .merge(p9_wiring::compliance_routes(
+            &inference.services,
+            &inference.edge,
         ));
         (routes, plane.skills)
     });

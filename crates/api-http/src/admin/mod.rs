@@ -19,6 +19,7 @@ pub mod budgets;
 pub mod cache;
 pub mod catalog;
 pub mod claude_code_plugins;
+pub mod compliance;
 pub mod credentials;
 pub mod deployments;
 pub mod diagnostics;
@@ -70,6 +71,7 @@ pub mod tools;
 pub mod ui_plugins;
 pub mod users;
 pub mod vector_stores;
+pub mod workflows;
 
 use std::str::FromStr;
 use std::sync::Arc;
