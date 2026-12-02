@@ -14,6 +14,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use http::HeaderName;
+use litellm_domain::catalog::beta_headers::Placement;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::PriceVersion;
@@ -572,6 +573,12 @@ pub trait CostBoundProvider: Provider {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable>;
+}
+
+/// How the active Anthropic beta header catalog places a beta for a provider (design §8.23.19).
+/// A gateway without a catalog loaded answers [`Placement::Strip`] for everything.
+pub trait BetaPlacements: Send + Sync + fmt::Debug {
+    fn placement(&self, provider: &str, beta: &str) -> Placement;
 }
 
 /// The catalog entry a cost bound prices a model with: the version's catalog row with that

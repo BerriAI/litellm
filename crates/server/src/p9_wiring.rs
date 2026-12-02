@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
-use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::admin::{
+    agents, beta_headers, mcp_settings, policies, prompts, sandbox, search_tools,
+};
 use litellm_api_http::claude_code_gateway::{self, TelemetryApi};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
@@ -25,6 +27,7 @@ use litellm_app::inference::search::{
     SearchToolService,
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
+use litellm_app::platform::beta_headers::{BetaHeaderAdmin, BetaHeaderLimits};
 use litellm_app::platform::traces::TraceService;
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
@@ -34,9 +37,12 @@ use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent, SubCallRunne
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
+use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
+use litellm_infra_postgres::beta_headers::PgBetaHeaderRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::traces::PgTraceRepo;
@@ -282,6 +288,13 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) search_providers: BTreeSet<String>,
     pub(crate) providers: Arc<ProviderRegistry>,
     pub(crate) provider_credentials: Arc<dyn CredentialResolver>,
+    pub(crate) beta_headers: BetaHeadersParts,
+}
+
+/// What the beta header catalog management routes need besides the pools.
+pub(crate) struct BetaHeadersParts {
+    pub(crate) source: Option<RemoteCatalogSource>,
+    pub(crate) limits: BetaHeaderLimits,
 }
 
 /// The P9 management routes, behind the authentication of the identity side. A search tool may
@@ -297,6 +310,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         search_providers,
         providers,
         provider_credentials,
+        beta_headers,
     } = parts;
     let tools = Arc::new(SearchToolService::new(
         PgSearchToolRepo::new(pools),
@@ -353,6 +367,17 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
         identity.edge(),
     );
+    let beta_header_routes = beta_headers::router(
+        identity.admin_auth(),
+        Arc::new(BetaHeaderAdmin::new(
+            PgBetaHeaderRepo::new(pools, Arc::new(UlidGen)),
+            PgCatalogStore::new(pools, Arc::new(UlidGen)),
+            beta_headers.source,
+            beta_headers.limits,
+            UlidGen,
+        )),
+        identity.edge(),
+    );
     search
         .merge(probe_routes)
         .merge(allowance_routes)
@@ -360,6 +385,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(sandbox_routes)
         .merge(policy_routes)
         .merge(mcp_settings_routes)
+        .merge(beta_header_routes)
 }
 
 /// The harness session service over PostgreSQL, the sandbox runner and the sandbox billing.

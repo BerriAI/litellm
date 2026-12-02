@@ -25,6 +25,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use litellm_domain::catalog::beta_headers::Placement;
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
     BoundInputs, Unboundable, UpperBound, apply_estimate_margin, output_cap, price_upper_bound,
@@ -40,10 +41,10 @@ use litellm_infra_providers_core::retry_after::retry_after;
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, ChatProvider, CostBoundProvider, CountTokensProvider,
-    DeploymentView, FrozenBody, FrozenRequest, MessagesProvider, ParamMatrix, PriceLookup,
-    Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, ResolvedCredentials, UpstreamError,
-    upstream_model_of,
+    BetaPlacements, Call, CallResult, Capabilities, ChatProvider, CostBoundProvider,
+    CountTokensProvider, DeploymentView, FrozenBody, FrozenRequest, MessagesProvider, ParamMatrix,
+    PriceLookup, Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, ResolvedCredentials,
+    UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat as chat_wire, messages as messages_wire};
 use litellm_util::secret::SecretValue;
@@ -84,26 +85,50 @@ const PROVEN_ZERO: [u16; 8] = [400, 401, 402, 403, 404, 409, 413, 429];
 const CONTEXT_WINDOW_MARKERS: [&str; 2] = ["prompt is too long", "exceed context limit"];
 
 /// The `anthropic-beta` values the gateway may send, set in the bootstrap configuration (design
-/// §3). Any other value a deployment or a client asks for is dropped.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// §3). Any other value a deployment or a client asks for is dropped. With a catalog attached
+/// (design §8.23.19) a value must also be accepted by the active beta header catalog, which can
+/// map it to another name; the catalog narrows what the allowlist lets through and never widens
+/// it.
+#[derive(Debug, Clone, Default)]
 pub struct BetaPolicy {
     allowed: BTreeSet<String>,
+    catalog: Option<Arc<dyn BetaPlacements>>,
 }
 
 impl BetaPolicy {
     pub fn new(allowed: impl IntoIterator<Item = String>) -> BetaPolicy {
         BetaPolicy {
             allowed: allowed.into_iter().collect(),
+            catalog: None,
+        }
+    }
+
+    /// This policy with the beta header catalog the values are placed by.
+    pub fn with_catalog(mut self, catalog: Arc<dyn BetaPlacements>) -> BetaPolicy {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// The name `beta` is sent under, `None` when the catalog strips it.
+    fn placed(&self, beta: &str) -> Option<String> {
+        let Some(catalog) = &self.catalog else {
+            return Some(beta.to_owned());
+        };
+        match catalog.placement(PROVIDER_ID, beta) {
+            Placement::Strip => None,
+            Placement::Mapped(name) => Some(name),
+            Placement::Header | Placement::Body => Some(beta.to_owned()),
         }
     }
 
     /// The header value for the comma separated `requested` betas: the allowed ones, once each and
     /// in sorted order; `None` when none is allowed.
     pub fn header(&self, requested: &str) -> Option<HeaderValue> {
-        let kept: BTreeSet<&str> = requested
+        let kept: BTreeSet<String> = requested
             .split(',')
             .map(str::trim)
             .filter(|beta| self.allowed.contains(*beta))
+            .filter_map(|beta| self.placed(beta))
             .collect();
         if kept.is_empty() {
             return None;
