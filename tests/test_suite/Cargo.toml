@@ -30,6 +30,11 @@ path = "bin/bench_outbox.rs"
 name = "bench_sequencer"
 path = "bin/bench_sequencer.rs"
 
+# The adr_007 §4 tenant dataset seeder (plan Task 14).
+[[bin]]
+name = "bench_seed"
+path = "bin/bench_seed.rs"
+
 # The billing crash-point driver (plan D10).
 # The adr_007 SQL checks (G9 backlog).
 [[bin]]
