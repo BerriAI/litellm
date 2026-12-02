@@ -12,6 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import PROVIDERS_WITH_UNRELIABLE_USAGE_COST
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
@@ -108,6 +109,13 @@ def _as_mapping(value: object) -> Mapping[str, object] | None:
         return _PAYLOAD_ADAPTER.validate_python(value)
     except ValidationError:
         return None
+
+
+def _without_reported_usage_cost(payload: Mapping[str, object]) -> Mapping[str, object]:
+    usage: Final = _as_mapping(payload.get("usage"))
+    if usage is None or "cost" not in usage:
+        return payload
+    return {**payload, "usage": {key: value for key, value in usage.items() if key != "cost"}}
 
 
 def _is_json_object_format(value: object) -> bool:
@@ -426,10 +434,16 @@ def create_config_class(provider: SimpleProviderConfig):
         ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
             """
             Carry the provider's usage.tool_usage search count as usage.server_tool_use.web_search_requests,
-            the field the built-in tool cost path bills per call.
+            the field the built-in tool cost path bills per call, and drop a usage.cost that is not what the
+            provider charges, so the client never reads it as the price of the call.
             """
-            repaired: Final = _PAYLOAD_ADAPTER.validate_python(
+            parsed: Final = _PAYLOAD_ADAPTER.validate_python(
                 super().transform_parsed_response_dict(parsed_response)  # pyright: ignore[reportUnknownMemberType]  # base_class is picked at runtime
+            )
+            repaired: Final = (
+                _without_reported_usage_cost(parsed)
+                if provider.slug in PROVIDERS_WITH_UNRELIABLE_USAGE_COST
+                else parsed
             )
             if not provider.special_handling.get("web_search_requests_from_tool_usage"):
                 return {**repaired}

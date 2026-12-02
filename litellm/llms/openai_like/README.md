@@ -166,6 +166,18 @@ When some models are served at a different base URL than the rest, list them und
 }
 ```
 
+When the provider serves the Anthropic Messages API from a different host than its chat completions, set `messages_base_url`. Native `/v1/messages` requests go there, while a deployment's `api_base` and the provider's `api_base_env` still take precedence:
+
+```json
+{
+  "your_provider": {
+    "base_url": "https://api.example.com/v1",
+    "messages_base_url": "https://messages.api.example.com/v1",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/messages"]
+  }
+}
+```
+
 When only some models need a `special_handling` flag, set it under `model_special_handling`. A model's flags override the provider's:
 
 ```json

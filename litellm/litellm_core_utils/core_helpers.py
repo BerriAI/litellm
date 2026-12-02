@@ -1309,7 +1309,7 @@ def chunk_usage(chunk: object) -> object:
     return getattr(chunk, "usage", None)
 
 
-PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode_go", "thegrid"})
+PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode_go"})
 
 
 PROVIDERS_WITH_UNRELIABLE_USAGE_COST: Final = frozenset({"thegrid"})
@@ -1340,9 +1340,13 @@ def stamp_litellm_bill_on_usage(response: object, usage: object, bill: float) ->
 
 def billed_usage_cost(response: object, custom_llm_provider: str | None) -> float | None:
     """The charge an OpenAI-compatible upstream reports in ``usage.cost``, skipped for providers billed from their own
-    usage fields. Once litellm wrote its own bill into ``usage.cost`` (the stream builder and the Responses terminal
-    event do), the upstream's figure is read from ``upstream_usage_cost`` instead."""
-    if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
+    usage fields or whose ``usage.cost`` is not what they charge. Once litellm wrote its own bill into ``usage.cost``
+    (the stream builder and the Responses terminal event do), the upstream's figure is read from
+    ``upstream_usage_cost`` instead."""
+    if (
+        custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS
+        or custom_llm_provider in PROVIDERS_WITH_UNRELIABLE_USAGE_COST
+    ):
         return None
     hidden: Final = as_str_mapping(getattr(response, "_hidden_params", None))
     cost: Final = (

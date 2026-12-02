@@ -1553,20 +1553,19 @@ def _carry_upstream_usage_cost(response: ModelResponse, chunks: Sequence[object]
         return
 
 
-_PROVIDERS_KEEPING_THEIR_STREAMED_USAGE_COST: Final = (
-    PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS - PROVIDERS_WITH_UNRELIABLE_USAGE_COST
-)
-
-
 def _stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
     if logging_obj is None:
         return
-    if _logged_provider(logging_obj) in _PROVIDERS_KEEPING_THEIR_STREAMED_USAGE_COST and (
-        finite_cost(getattr(usage, "cost", None)) is not None
+    provider: Final = _logged_provider(logging_obj)
+    if (
+        provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS
+        and finite_cost(getattr(usage, "cost", None)) is not None
     ):
         return
     computed_cost: Final = logging_obj.response_cost_calculator(result=response)
     if isinstance(computed_cost, bool) or not isinstance(computed_cost, (int, float)) or computed_cost < 0:
+        if provider in PROVIDERS_WITH_UNRELIABLE_USAGE_COST and getattr(usage, "cost", None) is not None:
+            delattr(usage, "cost")
         return
     if (
         computed_cost > 0

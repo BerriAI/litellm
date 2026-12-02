@@ -52545,7 +52545,6 @@
         "supports_vision": true,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52563,7 +52562,6 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52581,7 +52579,6 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52599,7 +52596,6 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52617,7 +52613,6 @@
         "supports_vision": true,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52635,16 +52630,15 @@
         "supports_vision": true,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
     "thegrid/code-prime": {
         "max_input_tokens": 120000,
         "max_output_tokens": 131072,
-        "input_cost_per_token": 1.208e-07,
-        "output_cost_per_token": 1.208e-07,
-        "cache_read_input_token_cost": 1.208e-07,
+        "input_cost_per_token": 1.164e-07,
+        "output_cost_per_token": 1.164e-07,
+        "cache_read_input_token_cost": 1.164e-07,
         "litellm_provider": "thegrid",
         "mode": "chat",
         "supports_function_calling": true,
@@ -52653,7 +52647,6 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52671,16 +52664,15 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
     "thegrid/deepseek-pro-latest": {
         "max_input_tokens": 922000,
         "max_output_tokens": 384000,
-        "input_cost_per_token": 3.183e-07,
-        "output_cost_per_token": 3.183e-07,
-        "cache_read_input_token_cost": 3.183e-07,
+        "input_cost_per_token": 3.302e-07,
+        "output_cost_per_token": 3.302e-07,
+        "cache_read_input_token_cost": 3.302e-07,
         "litellm_provider": "thegrid",
         "mode": "chat",
         "supports_function_calling": true,
@@ -52689,7 +52681,6 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52707,7 +52698,6 @@
         "supports_vision": true,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52725,16 +52715,15 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
     "thegrid/gpt-sol-latest": {
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
-        "input_cost_per_token": 1.4059e-06,
-        "output_cost_per_token": 1.4059e-06,
-        "cache_read_input_token_cost": 1.4059e-06,
+        "input_cost_per_token": 1.423e-06,
+        "output_cost_per_token": 1.423e-06,
+        "cache_read_input_token_cost": 1.423e-06,
         "litellm_provider": "thegrid",
         "mode": "chat",
         "supports_function_calling": true,
@@ -52743,7 +52732,6 @@
         "supports_vision": true,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52761,16 +52749,15 @@
         "supports_vision": true,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
     "thegrid/minimax-latest": {
         "max_input_tokens": 922000,
         "max_output_tokens": 512000,
-        "input_cost_per_token": 1.131e-07,
-        "output_cost_per_token": 1.131e-07,
-        "cache_read_input_token_cost": 1.131e-07,
+        "input_cost_per_token": 1.117e-07,
+        "output_cost_per_token": 1.117e-07,
+        "cache_read_input_token_cost": 1.117e-07,
         "litellm_provider": "thegrid",
         "mode": "chat",
         "supports_function_calling": true,
@@ -52779,7 +52766,6 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52797,16 +52783,15 @@
         "supports_vision": true,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
     "thegrid/text-prime": {
         "max_input_tokens": 120000,
         "max_output_tokens": 131072,
-        "input_cost_per_token": 9.91e-08,
-        "output_cost_per_token": 9.91e-08,
-        "cache_read_input_token_cost": 9.91e-08,
+        "input_cost_per_token": 9.97e-08,
+        "output_cost_per_token": 9.97e-08,
+        "cache_read_input_token_cost": 9.97e-08,
         "litellm_provider": "thegrid",
         "mode": "chat",
         "supports_function_calling": true,
@@ -52815,7 +52800,6 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },
@@ -52833,7 +52817,6 @@
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions",
-            "/v1/responses",
             "/v1/messages"
         ]
     },

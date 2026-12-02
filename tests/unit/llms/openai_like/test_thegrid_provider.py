@@ -10,7 +10,7 @@ import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
-from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
+from litellm.types.utils import Delta, ModelResponse, ModelResponseStream, StreamingChoices, Usage
 
 _REPO_ROOT: Final = Path(__file__).resolve().parents[4]
 _PRIMARY_PRICES: Final = json.loads((_REPO_ROOT / "model_prices_and_context_window.json").read_text())
@@ -25,7 +25,7 @@ _MODEL: Final = "thegrid/code-standard"
 _MODEL_ID: Final = "code-standard"
 _CHAT_URL: Final = "https://api.thegrid.ai/v1/chat/completions"
 _RESPONSES_URL: Final = "https://api.thegrid.ai/v1/responses"
-_MESSAGES_URL: Final = "https://api.thegrid.ai/v1/messages"
+_MESSAGES_URL: Final = "https://messages-beta.api.thegrid.ai/v1/messages"
 # The Grid AI's usage.cost is several times what it charges, so it must never be the bill.
 _REPORTED_COST: Final = 3.8e-06
 
@@ -37,26 +37,6 @@ def _chat_body(usage: dict[str, object]) -> dict[str, object]:
         "created": 1_792_000_000,
         "model": _MODEL_ID,
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
-        "usage": usage,
-    }
-
-
-def _responses_body(usage: dict[str, object]) -> dict[str, object]:
-    return {
-        "id": "resp_thegrid",
-        "object": "response",
-        "created_at": 1_792_000_000,
-        "model": _MODEL_ID,
-        "status": "completed",
-        "output": [
-            {
-                "id": "msg_thegrid",
-                "type": "message",
-                "role": "assistant",
-                "status": "completed",
-                "content": [{"type": "output_text", "text": "pong", "annotations": []}],
-            }
-        ],
         "usage": usage,
     }
 
@@ -126,19 +106,21 @@ def test_thegrid_does_not_forward_the_openai_organization(monkeypatch: pytest.Mo
     assert "openai-organization" not in route.calls.last.request.headers
 
 
-def test_thegrid_responses_request():
-    with respx.mock() as upstream:
-        route: Final = upstream.post(_RESPONSES_URL).respond(
-            200, json=_responses_body({"input_tokens": 4, "output_tokens": 1, "total_tokens": 5})
+def test_thegrid_responses_are_bridged_through_chat_completions():
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.post(_CHAT_URL).respond(
+            200, json=_chat_body({"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5})
         )
+        native: Final = upstream.post(_RESPONSES_URL)
         response: Final = litellm.responses(model=_MODEL, input="ping", api_key="grid-test-key")
 
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
     assert route.call_count == 1
+    assert native.call_count == 0
     assert request.headers["authorization"] == "Bearer grid-test-key"
     assert body["model"] == _MODEL_ID
-    assert body["input"] == "ping"
+    assert body["messages"] == [{"role": "user", "content": "ping"}]
     assert response.output[0].content[0].text == "pong"
 
 
@@ -196,25 +178,26 @@ def test_thegrid_chat_is_billed_at_its_catalog_row_not_its_reported_usage_cost()
     expected: Final = _catalog_price(_MODEL, 13, 5)
     assert response._hidden_params["response_cost"] == pytest.approx(expected)
     assert litellm.completion_cost(completion_response=response) == pytest.approx(expected)
+    assert "cost" not in response.usage.model_dump()
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
 def test_thegrid_responses_are_billed_at_their_catalog_row_not_their_reported_usage_cost():
     with respx.mock() as upstream:
-        upstream.post(_RESPONSES_URL).respond(
+        upstream.post(_CHAT_URL).respond(
             200,
-            json=_responses_body({"input_tokens": 13, "output_tokens": 5, "total_tokens": 18, "cost": _REPORTED_COST}),
+            json=_chat_body({"prompt_tokens": 13, "completion_tokens": 5, "total_tokens": 18, "cost": _REPORTED_COST}),
         )
         response: Final = litellm.responses(model=_MODEL, input="ping", api_key="grid-test-key")
 
     assert response._hidden_params["response_cost"] == pytest.approx(_catalog_price(_MODEL, 13, 5))
 
 
-def _stream_chunk(content: str, finish_reason: str | None = None) -> ModelResponseStream:
+def _stream_chunk(model_id: str, content: str, finish_reason: str | None = None) -> ModelResponseStream:
     return ModelResponseStream(
         id="chatcmpl_thegrid",
         created=1_792_000_000,
-        model=_MODEL_ID,
+        model=model_id,
         object="chat.completion.chunk",
         choices=[
             StreamingChoices(finish_reason=finish_reason, index=0, delta=Delta(content=content, role="assistant"))
@@ -222,12 +205,11 @@ def _stream_chunk(content: str, finish_reason: str | None = None) -> ModelRespon
     )
 
 
-@pytest.mark.usefixtures("local_model_cost_map")
-def test_thegrid_stream_is_billed_and_reported_at_its_catalog_row_not_its_reported_usage_cost():
-    usage_chunk: Final = _stream_chunk("")
+def _built_stream(model_id: str) -> tuple[LiteLLMLogging, ModelResponse]:
+    usage_chunk: Final = _stream_chunk(model_id, "")
     usage_chunk.usage = Usage(prompt_tokens=13, completion_tokens=5, total_tokens=18, cost=_REPORTED_COST)
     logging_obj: Final = LiteLLMLogging(
-        model=_MODEL_ID,
+        model=model_id,
         messages=[{"role": "user", "content": "ping"}],
         stream=True,
         call_type="completion",
@@ -236,22 +218,39 @@ def test_thegrid_stream_is_billed_and_reported_at_its_catalog_row_not_its_report
         function_id="thegrid-function",
     )
     logging_obj.update_environment_variables(
-        model=_MODEL_ID,
+        model=model_id,
         user=None,
         optional_params={},
         litellm_params={"custom_llm_provider": "thegrid"},
         custom_llm_provider="thegrid",
     )
-
     response: Final = litellm.stream_chunk_builder(
-        chunks=[_stream_chunk("pong", finish_reason="stop"), usage_chunk],
+        chunks=[_stream_chunk(model_id, "pong", finish_reason="stop"), usage_chunk],
         messages=[{"role": "user", "content": "ping"}],
         logging_obj=logging_obj,
     )
+    assert isinstance(response, ModelResponse)
+    return logging_obj, response
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_thegrid_stream_is_billed_and_reported_at_its_catalog_row_not_its_reported_usage_cost():
+    logging_obj, response = _built_stream(_MODEL_ID)
 
     expected: Final = _catalog_price(_MODEL, 13, 5)
     assert logging_obj.response_cost_calculator(result=response) == pytest.approx(expected)
+    assert litellm.completion_cost(completion_response=response, custom_llm_provider="thegrid") == pytest.approx(
+        expected
+    )
     assert response.usage.cost == pytest.approx(expected)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_thegrid_stream_for_a_model_litellm_cannot_price_does_not_report_the_grid_usage_cost():
+    logging_obj, response = _built_stream("model-missing-from-the-cost-map")
+
+    assert logging_obj.response_cost_calculator(result=response) is None
+    assert "cost" not in response.usage.model_dump()
 
 
 def test_thegrid_wildcard_lists_every_catalog_model():
