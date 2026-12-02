@@ -11,6 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 from typing_extensions import Unpack
 
+from litellm._internal_context import tool_calls_of_a_request
 from litellm._logging import verbose_logger
 from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
@@ -875,6 +876,7 @@ class LiteLLM_Proxy_MCP_Handler:
 
     @staticmethod
     @catalog_operation(global_manager)
+    @tool_calls_of_a_request
     async def execute_tool_calls(
         tool_server_map: dict[str, str],
         tool_calls: Sequence[object],

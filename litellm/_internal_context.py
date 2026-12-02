@@ -31,6 +31,8 @@ _post_response: Final[ContextVar[bool]] = ContextVar("post_response", default=Fa
 
 _internal_outside_the_round: Final[ContextVar[bool | None]] = ContextVar("internal_outside_the_round", default=None)
 
+_tool_call_of_a_request: Final[ContextVar[bool]] = ContextVar("tool_call_of_a_request", default=False)
+
 _service_target: Final[ContextVar[str | None]] = ContextVar("service_target", default=None)
 # Event-metadata key under which a Redis pipeline reports the sorted, comma-joined families its ops were
 # declared under when they span more than one.
@@ -112,6 +114,24 @@ def agentic_loop_outside_a_parent_round(hooks: Callable[_P, Awaitable[_R]]) -> C
         return replaced
 
     return run
+
+
+def tool_calls_of_a_request(run_tools: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Mark the tool calls a request runs inside itself, which ride the request's parallel slot."""
+
+    @wraps(run_tools)
+    async def run(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: ParamSpec keeps the tool runner's signature
+        token: Final = _tool_call_of_a_request.set(True)
+        try:
+            return await run_tools(*args, **kwargs)
+        finally:
+            _restore(_tool_call_of_a_request, token)
+
+    return run
+
+
+def in_a_tool_call_of_a_request() -> bool:
+    return _tool_call_of_a_request.get()
 
 
 @contextmanager
