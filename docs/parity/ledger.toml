@@ -3654,3 +3654,401 @@ tests = [
 kind = "local"
 fresh = "hours72"
 note = "P11 evidence of an in-progress row: the row is not accepted until the live debts of the register are paid; test on unmerged branch feature/p11-client-cli: resolves after the merge"
+
+[[evidence]]
+id = "s11-01"
+rows = [
+  "S11:两次相同 Responses 请求命中缓存",
+]
+tests = [
+  "app::responses::create::cache_hit_returns_new_id_and_own_metadata",
+  "app::responses::create::responses_cache_allows_only_stateless_text_output",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-02"
+rows = [
+  "S11:并发请求竞争最后一份硬预算",
+]
+tests = [
+  "infra_postgres::billing::concurrency::last_budget_race_never_overcommits",
+  "infra_postgres::billing::concurrency::cross_period_last_budget_race",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-03"
+rows = [
+  "S11:reserved 提交后、dispatched 提交后、上游完成后分别 kill -9",
+]
+tests = [
+  "app::billing::crash::kill_after_reserved_commit_cancels_safely",
+  "app::billing::crash::kill_after_dispatched_commit_keeps_uncertain_reservation",
+  "app::billing::crash::kill_after_upstream_completion_keeps_uncertain_reservation",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-04"
+rows = [
+  "S11:结算提交成功但 ACK 丢失，重复恢复且跨月重投",
+]
+tests = [
+  "app::billing::recovery::ack_loss_replay_and_recovery_race_settle_once",
+  "app::billing::recovery::cross_month_replay_keeps_event_at",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-05"
+rows = [
+  "S11:Redis 清空、PG 中断、PG 安全故障切换",
+]
+tests = [
+  "app::admission::e2e::redis_flush_does_not_change_financial_truth",
+  "app::admission::e2e::redis_outage_fails_closed_or_degrades_with_an_alert",
+  "app::billing::recovery::in_flight_stream_survives_connection_loss_and_settles_with_original_generation",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-06"
+rows = [
+  "S11:post_call 拒绝非流式结果，on_stream_chunk 拒绝指定内容",
+]
+tests = [
+  "app::guardrails::plugin::post_call_checks_the_response_and_rewrites_or_refuses_it",
+  "app::plugins::post_call_rewrites_or_rejects_the_response",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-07"
+rows = [
+  "S11:Rust 系统内回滚演练：版本回退、单项能力关闭、配置回退",
+]
+tests = [
+  "app::config_reload::revision_increment_and_rollback_converge",
+  "app::admin::catalog_admin::activate_and_rollback_bump_global_revision_and_snapshot_follows",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-08"
+rows = [
+  "S11:旧系统签发的 response id 在新系统中续接或 GET",
+]
+tests = [
+  "app::responses::read::legacy_response_id_is_404",
+  "e2e::p4_exit::legacy_response_id_is_404",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-09"
+rows = [
+  "S11:零 Python 扫描（仓库、构建镜像、测试镜像、运行镜像）",
+]
+tests = [
+  "xtask::zero_python::rust_and_docs_files_are_clean",
+  "xtask::zero_python::script_invocations_are_detected",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-10"
+rows = [
+  "S11:Codex 风格 store=false + 加密 reasoning 的多轮对话，期间原 deployment 熔断",
+]
+tests = [
+  "app::responses::create::codex_style_store_false_with_encrypted_content_routes_by_provenance",
+  "e2e::recorded::routing::codex_store_false_encrypted_reasoning_returns_to_origin",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-11"
+rows = [
+  "S11:OpenAI chat 流式请求客户端未要求 usage",
+]
+tests = [
+  "app::inference::stream::include_usage_injected_and_stripped",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-12"
+rows = [
+  "S11:embeddings 超过 provider max_batch",
+]
+tests = [
+  "app::inference::embeddings::split_respects_max_batch",
+  "app::inference::embeddings::deployment_may_narrow_max_batch_only",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-13"
+rows = [
+  "S11:embeddings 2048 条经 max_batch=1 的 provider",
+]
+tests = [
+  "app::inference::embeddings::embeddings_max_batch_1_is_2_plus_1_txns",
+  "e2e::recorded::embeddings::embeddings_max_batch_1_is_2_plus_1_txns",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-14"
+rows = [
+  "S11:月初零点附近持续写入",
+]
+tests = [
+  "app::jobs_p2::month_start_writes_never_hit_default",
+  "app::jobs_p2::size_cap_keeps_the_previous_month_just_after_month_start",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-15"
+rows = [
+  "S11:吊销 key 后 LISTEN 断线重连",
+]
+tests = [
+  "app::config_reload::listen_reconnect_resubscribes_then_full_reloads",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-16"
+rows = [
+  "S11:删除组织",
+]
+tests = [
+  "app::cascade::delete_org_requires_no_teams",
+  "app::cascade::delete_org_refuses_the_system_org",
+  "app::cascade::delete_org_retires_the_organizations_private_agents",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-17"
+rows = [
+  "S11:KEK 轮换",
+]
+tests = [
+  "app::admin::credentials_admin::stale_kek_is_503_kek_rotating",
+  "app::identity::onboarding::token_survives_kek_rotation_window",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-18"
+rows = [
+  "S11:EndUser 数量上限前后请求未知 user，并发争抢最后一个名额",
+]
+tests = [
+  "app::end_users::concurrent_unknown_users_respect_cap",
+  "app::admin::end_users_admin::the_organization_cap_refuses_one_more_end_user",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-19"
+rows = [
+  "S11:自动轮换待领取期间重启，并发 claim，签发事务回滚或提交后响应丢失",
+]
+tests = [
+  "app::jobs_p2::lifecycle_and_ptu::auto_rotation_creates_one_pending_even_on_retry",
+  "app::identity::onboarding::concurrent_claims_for_one_address_create_one_account",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-20"
+rows = [
+  "S11:crate 依赖检查的允许图与禁止图",
+]
+tests = [
+  "xtask::deps::provider_adapter_may_depend_on_providers_core",
+  "xtask::deps::core_must_not_depend_on_a_concrete_adapter",
+  "xtask::deps::unrelated_infra_must_not_depend_on_providers_core",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-21"
+rows = [
+  "S11:PG 故障切换期间的在途长流",
+]
+tests = [
+  "app::billing::live::pg_failover_long_stream",
+]
+kind = "live"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-22"
+rows = [
+  "S11:uncertain 人工核对",
+]
+tests = [
+  "app::admin::billing_ops::billing_admin_resolves_an_uncertain_operation_and_the_ledger_settles",
+  "app::admin::billing_ops::an_uncertain_operation_is_resolved_once_its_worker_is_gone",
+  "app::admin::billing_ops::resolve_of_a_non_uncertain_operation_is_409",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence; test on unmerged branch feature/vector-prompts: resolves after the merge"
+
+[[evidence]]
+id = "s11-23"
+rows = [
+  "S11:请求日志：认证失败洪泛、写入队列满、PG 写入失败、读取正文",
+]
+tests = [
+  "app::request_log::hook::flood_of_bad_keys_keeps_the_detail_limit_and_counts_every_request",
+  "app::request_log::queue::queue_full_drops_and_counts_without_blocking",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-24"
+rows = [
+  "S11:授权：到期前 30 天、到期、宽限期结束、吊销列表导入、时钟回拨 1 天、50 个 SCIM 开户争抢最后 1 个席位",
+]
+tests = [
+  "app::license::state_walks_valid_expiring_grace_lapsed",
+  "app::license::clock_rollback_keeps_t_eval_and_alerts",
+  "app::license::srl_import_revokes_without_grace",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-25"
+rows = [
+  "S11:CLI 登录：PKCE、device code、refresh token 复用、用户被禁用",
+]
+tests = [
+  "cli::login::loopback_login_exchanges_the_code_with_the_verifier",
+  "cli::login::device_flow_handles_pending_slow_down_expired_and_denied",
+  "cli::login::refresh_reuse_error_clears_credentials_and_exits_3",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence; test on unmerged branch feature/p11-client-cli: resolves after the merge"
+
+[[evidence]]
+id = "s11-26"
+rows = [
+  "S11:私有 deployment 引用全局凭证，或修改已绑定 origin",
+]
+tests = [
+  "app::admin::credentials_admin::org_admin_cannot_read_or_use_global_credentials",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-27"
+rows = [
+  "S11:realtime 会话：server VAD 自动回复、硬预算在第 N 回合耗尽、回合进行中 kill -9",
+]
+tests = [
+  "app::session::realtime::client_disconnect_mid_turn_settles_partial_and_cancels_upstream",
+  "app::session::realtime::next_turn_is_admitted_before_settle_commits",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence"
+
+[[evidence]]
+id = "s11-28"
+rows = [
+  "S11:MCP 有状态会话：POST 落到不同实例、GET 流持有实例 kill -9 后以 Last-Event-ID 重连、elicitation 应答落到非等待实例",
+]
+tests = [
+  "app::mcp::authz::revocation_applies_to_live_session",
+  "app::mcp::features::server_requests::elicitation_accept_decline_cancel_are_passed_through_verbatim",
+]
+kind = "local"
+fresh = "hours72"
+note = "S11 scenario bound to the case that exercises its core; the section 11 table has no status column, so the row stays open until the matrix gate reads this evidence; test on unmerged branch feature/mcp-features: resolves after the merge"
+
+[[evidence]]
+id = "g24-lg-01"
+rows = [
+  "A2-g24:GET /scim/v2",
+  "A2-g24:GET /scim/v2/",
+  "A2-g24:GET /scim/v2/Groups",
+  "A2-g24:POST /scim/v2/Groups",
+  "A2-g24:DELETE /scim/v2/Groups/{group_id}",
+  "A2-g24:GET /scim/v2/Groups/{group_id}",
+  "A2-g24:PATCH /scim/v2/Groups/{group_id}",
+  "A2-g24:PUT /scim/v2/Groups/{group_id}",
+  "A2-g24:GET /scim/v2/ResourceTypes",
+  "A2-g24:GET /scim/v2/ResourceTypes/{resource_type_id}",
+  "A2-g24:GET /scim/v2/Schemas",
+  "A2-g24:GET /scim/v2/Schemas/{schema_id:path}",
+  "A2-g24:GET /scim/v2/ServiceProviderConfig",
+  "A2-g24:GET /scim/v2/Users",
+  "A2-g24:POST /scim/v2/Users",
+  "A2-g24:DELETE /scim/v2/Users/{user_id}",
+  "A2-g24:GET /scim/v2/Users/{user_id}",
+  "A2-g24:PATCH /scim/v2/Users/{user_id}",
+  "A2-g24:PUT /scim/v2/Users/{user_id}",
+]
+tests = [
+  "app::identity::scim::unlicensed_scim_returns_403_and_changes_nothing",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "the SCIM routes are enterprise rows: unlicensed SCIM answers 403 and changes nothing"
