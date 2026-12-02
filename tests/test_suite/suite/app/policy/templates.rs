@@ -621,3 +621,65 @@ async fn enrich_stream_reports_status_competitors_and_the_outcome_last() {
         Some(EnrichEvent::Failed(TemplateError::Forbidden))
     );
 }
+
+struct Sequence {
+    answers: Mutex<VecDeque<Result<Vec<Template>, SourceError>>>,
+    fetches: Mutex<u32>,
+}
+
+impl Sequence {
+    fn fetched(&self) -> u32 {
+        *self.fetches.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl TemplateSource for Sequence {
+    fn fetch(&self) -> BoxFuture<'_, Result<Vec<Template>, SourceError>> {
+        *self.fetches.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        let next = self
+            .answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(Err(SourceError::Unreadable));
+        Box::pin(std::future::ready(next))
+    }
+}
+
+#[tokio::test]
+async fn periodic_refresh_fetches_again_each_interval_keeps_the_list_on_failure_and_stops() {
+    let source = std::sync::Arc::new(Sequence {
+        answers: Mutex::new(VecDeque::from([
+            Err(SourceError::Unreadable),
+            Ok(vec![one_template("remote-only")]),
+        ])),
+        fetches: Mutex::new(0),
+    });
+    let model = Scripted::of(Vec::new());
+    let service = PolicyTemplates::new(&model, Fixed(Vec::new()))
+        .with_remote(source.clone(), RemoteMode::Refresh);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let admin = org_admin();
+    let watcher = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while service.get(&admin, "remote-only").is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the list was never refreshed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            source.fetched() >= 2,
+            "the failed first fetch did not stop the loop"
+        );
+        stop.cancel();
+    };
+    tokio::join!(
+        service.refresh_every(std::time::Duration::from_millis(20), &stop),
+        watcher
+    );
+    let after = source.fetched();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(source.fetched(), after, "no fetch after the stop");
+}

@@ -401,6 +401,20 @@ impl<M: AssistModel, T: DefinitionTester> PolicyTemplates<M, T> {
         }
     }
 
+    /// Refreshes now and then every `interval` until `stop` is cancelled, so a list that changed
+    /// upstream reaches this instance without a restart. The first refresh is immediate.
+    pub async fn refresh_every(&self, interval: Duration, stop: &CancellationToken) {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            self.refresh().await;
+        }
+    }
+
     /// The served templates, the one source of both the list and the lookups.
     pub fn list(&self, actor: &Actor) -> Result<Arc<[Template]>, TemplateError> {
         if !may_assist(actor) {

@@ -862,3 +862,32 @@ async fn sandbox_client_keys_that_cannot_work_exit_2_with_the_key_path_only() {
     }
     rig.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn policy_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
+    let fx = Fixture::new("server_policy_check");
+    let cases: [(&str, toml::Value); 6] = [
+        ("policy.templates_refresh_interval", "30s".into()),
+        ("policy.templates_refresh_interval", "31d".into()),
+        ("policy.templates_timeout", "0s".into()),
+        ("policy.draft_cache_capacity", 0.into()),
+        ("policy.cel_max_in_flight", 0.into()),
+        ("policy.templates_url", "ftp://example.com/t.json".into()),
+    ];
+    for (n, (key, value)) in cases.into_iter().enumerate() {
+        let (code, stderr) = check_config(
+            &format!("server_policy_range_{n}"),
+            &rag_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains("policy"), "{key}: {stderr}");
+    }
+    let mut config = fx.config();
+    set(&mut config, "policy.templates_refresh_interval", "1m".into());
+    let (code, stderr) = check_config("server_policy_low", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+    set(&mut config, "policy.templates_refresh_interval", "30d".into());
+    let (code, stderr) = check_config("server_policy_high", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+}

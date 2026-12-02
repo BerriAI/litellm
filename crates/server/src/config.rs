@@ -4187,8 +4187,8 @@ impl RequestLogSection {
 
 /// `[policy]` (plan P9 Task 54, design §8.23.2): the draft cache of the policy resolver, the CEL
 /// condition limits, the model calls of the template helpers and the optional remote template
-/// list. Without `templates_url` the built-in templates are served; `templates_offline` keeps them
-/// even with a URL.
+/// list, read again every `templates_refresh_interval`. Without `templates_url` the built-in
+/// templates are served; `templates_offline` keeps them even with a URL.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct PolicySection {
@@ -4207,6 +4207,8 @@ pub(crate) struct PolicySection {
     #[serde(deserialize_with = "de_duration")]
     templates_timeout: Duration,
     templates_offline: bool,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) templates_refresh_interval: Duration,
 }
 
 impl Default for PolicySection {
@@ -4221,6 +4223,7 @@ impl Default for PolicySection {
             templates_url: None,
             templates_timeout: Duration::from_secs(10),
             templates_offline: false,
+            templates_refresh_interval: Duration::from_secs(3600),
         }
     }
 }
@@ -4251,6 +4254,12 @@ impl PolicySection {
             self.templates_timeout.as_secs(),
             1,
             120,
+        )?;
+        within(
+            "policy.templates_refresh_interval",
+            self.templates_refresh_interval.as_secs(),
+            60,
+            30 * 86_400,
         )
     }
 
