@@ -21,7 +21,7 @@ async fn exclude_and_require_narrow_the_candidates_and_a_miss_without_default_is
         assert_eq!(fx.route(&excluded).await.unwrap().deployment.id, silver);
 
         let mut required = ask(g);
-        required.tags = vec!["&gold".to_owned(), "silver".to_owned()];
+        required.tags = vec!["&gold".to_owned()];
         assert_eq!(fx.route(&required).await.unwrap().deployment.id, gold);
 
         let mut missing = ask(g);

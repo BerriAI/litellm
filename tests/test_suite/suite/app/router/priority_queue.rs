@@ -84,7 +84,10 @@ async fn request_enters_the_queue_only_when_the_candidate_set_is_empty() {
         fx.cool(only, 60_000).await;
         let started = Instant::now();
         let refused = wait(&fx, g, 300, None, false).await;
-        assert!(matches!(refused, Err(RouterError::Unavailable(u)) if u.status == 429));
+        assert!(
+            matches!(&refused, Err(RouterError::Unavailable(u)) if u.status == 429),
+            "{refused:?}"
+        );
         // The wait was the request budget, not an immediate refusal.
         assert!(started.elapsed() >= Duration::from_millis(250));
     })
