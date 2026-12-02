@@ -1,0 +1,7 @@
+# Legacy enterprise alerting and event mail routes (appendix A.2 g41) and where they went (design 8.22.6).
+rows = [
+  ["GET", "/alerting/settings", "route", "GET /admin/v1/alert-channels"],
+  ["GET", "/email/event_settings", "route", "GET /admin/v1/email-event-settings"],
+  ["PATCH", "/email/event_settings", "route", "PATCH /admin/v1/email-event-settings"],
+  ["POST", "/email/event_settings/reset", "route", "POST /admin/v1/email-event-settings/reset"],
+]
