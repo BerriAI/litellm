@@ -3,6 +3,8 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+import litellm
+
 from litellm.llms.openrouter.common_utils import OpenRouterException
 from litellm.llms.openrouter.image_generation import get_openrouter_image_generation_config
 from litellm.llms.openrouter.image_generation.images_api_transformation import OpenRouterImagesAPIGenerationConfig
@@ -40,6 +42,29 @@ def test_images_api_only_models_are_sent_to_images_and_the_rest_stay_on_chat(mod
     monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
 
     assert _url(model, api_base) == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "endpoints", "expected"),
+    [
+        ("acme/unlisted-image-model", ["/v1/images/generations"], "https://openrouter.ai/api/v1/images"),
+        ("acme/unlisted-image-model", ["/v1/chat/completions"], "https://openrouter.ai/api/v1/chat/completions"),
+        ("acme/unlisted-image-model", None, "https://openrouter.ai/api/v1/chat/completions"),
+        (IMAGES_API_ONLY_MODEL, ["/v1/chat/completions"], "https://openrouter.ai/api/v1/chat/completions"),
+        (IMAGES_API_ONLY_MODEL, [], "https://openrouter.ai/api/v1/images"),
+    ],
+)
+def test_cost_map_supported_endpoints_decide_the_route_before_the_name_list(model, endpoints, expected, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    entry = {"litellm_provider": "openrouter", "mode": "image_generation"}
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {f"openrouter/{model}": entry if endpoints is None else {**entry, "supported_endpoints": endpoints}},
+    )
+
+    assert _url(model, None) == expected
+    assert _url(f"openrouter/{model}", None) == expected
 
 
 def test_chat_model_request_keeps_the_chat_completions_body():

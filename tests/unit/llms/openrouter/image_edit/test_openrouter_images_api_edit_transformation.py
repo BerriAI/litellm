@@ -5,6 +5,8 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+import litellm
+
 from litellm.llms.openrouter.common_utils import OpenRouterException
 from litellm.llms.openrouter.image_edit import get_openrouter_image_edit_config
 from litellm.types.router import GenericLiteLLMParams
@@ -35,6 +37,28 @@ def test_images_api_only_models_are_edited_on_images_and_the_rest_stay_on_chat(m
     config = get_openrouter_image_edit_config(model)
 
     assert config.get_complete_url(model=model, api_base=api_base, litellm_params={}) == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "endpoints", "expected"),
+    [
+        ("acme/unlisted-image-model", ["/v1/images/edits"], "https://openrouter.ai/api/v1/images"),
+        (IMAGES_API_ONLY_MODEL, ["/v1/chat/completions"], "https://openrouter.ai/api/v1/chat/completions"),
+    ],
+)
+def test_cost_map_supported_endpoints_decide_the_edit_route_before_the_name_list(
+    model, endpoints, expected, monkeypatch
+):
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {f"openrouter/{model}": {"litellm_provider": "openrouter", "supported_endpoints": endpoints}},
+    )
+
+    config = get_openrouter_image_edit_config(model)
+
+    assert config.get_complete_url(model=model, api_base=None, litellm_params={}) == expected
 
 
 def test_chat_model_edit_request_keeps_the_chat_completions_body():

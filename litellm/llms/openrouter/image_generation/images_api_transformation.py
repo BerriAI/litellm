@@ -55,11 +55,19 @@ _IMAGES: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(h
 _OPTIONAL_STR: Final[TypeAdapter[str | None]] = TypeAdapter(
     str | None, config=ConfigDict(strict=True, hide_input_in_errors=True)
 )
+_CHAT_ENDPOINT: Final = "/v1/chat/completions"
 _DALLE_QUALITY_ALIASES: Final[Mapping[str, str]] = {"standard": "medium", "hd": "high"}
 
 
 def requires_images_api(model: str) -> bool:
-    return model.removeprefix("openrouter/") in IMAGES_API_ONLY_MODELS
+    from litellm.utils import ModelInfoLookupMiss, lookup_model_info_for_registration
+
+    bare_model: Final = model.removeprefix("openrouter/")
+    model_info: Final = lookup_model_info_for_registration(bare_model, "openrouter")
+    endpoints: Final = None if isinstance(model_info, ModelInfoLookupMiss) else model_info.get("supported_endpoints")
+    if endpoints:
+        return _CHAT_ENDPOINT not in endpoints
+    return bare_model in IMAGES_API_ONLY_MODELS
 
 
 def images_api_url(api_base: str | None) -> str:
