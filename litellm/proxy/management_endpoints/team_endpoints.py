@@ -246,6 +246,11 @@ from litellm.proxy.management_helpers.utils import (
     budget_windows_json,
     management_endpoint_wrapper,
 )
+from litellm.proxy.spend_tracking.agent_budget import (
+    AgentBudget,
+    AgentBudgetStore,
+    AgentBudgetUpdate,
+)
 from litellm.proxy.spend_tracking.ai_tool_budget import AIToolBudget, AIToolBudgetDuration, AIToolBudgetStore
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.spend_tracking.spend_log_api_key_scope import spend_log_api_keys_for_teams
@@ -4743,6 +4748,82 @@ async def update_team_member_ai_tool_budget(
     """Set a member's limit for one AI tool, or remove that limit with null."""
     store: Final = await _ai_tool_budget_store(team_id, user_id, auth)
     return await _set_ai_tool_budget(store, team_id, user_id, data)
+
+
+async def _agent_budget_store(team_id: str, user_id: str | None, auth: UserAPIKeyAuth) -> AgentBudgetStore:
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    team: Final = await get_team_object(
+        team_id=team_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        check_db_only=True,
+    )
+    if not await get_team_access().allows(auth, team, TEAM_OR_ORG_ADMIN):
+        team_access_denied()
+    if user_id is not None and (
+        await _team_membership_db(prisma_client).find_unique(
+            where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
+        )
+        is None
+    ):
+        raise HTTPException(status_code=404, detail="User is not a member of this team.")
+    return AgentBudgetStore(prisma_client)
+
+
+@router.get("/team/{team_id}/agent_budgets", tags=["team management"])
+async def list_team_agent_budgets(
+    team_id: str, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AgentBudget, ...]:
+    """List a team's shared agent limits and tracked spend."""
+    store: Final = await _agent_budget_store(team_id, None, auth)
+    return await store.list_team(team_id)
+
+
+@router.put("/team/{team_id}/agent_budgets", tags=["team management"])
+async def update_team_agent_budget(
+    team_id: str, data: AgentBudgetUpdate, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AgentBudget, ...]:
+    """Set a team's shared limit (and optional default member limit) for one agent."""
+    store: Final = await _agent_budget_store(team_id, None, auth)
+    await store.set_team_limit(
+        team_id=team_id,
+        agent_id=data.agent_id,
+        max_budget=data.max_budget,
+        default_member_max_budget=data.default_member_max_budget,
+        update_default="default_member_max_budget" in data.model_fields_set,
+        budget_duration=data.budget_duration,
+        update_duration="budget_duration" in data.model_fields_set,
+    )
+    return await store.list_team(team_id)
+
+
+@router.get("/team/{team_id}/member/{user_id}/agent_budgets", tags=["team management"])
+async def list_team_member_agent_budgets(
+    team_id: str, user_id: str, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AgentBudget, ...]:
+    """List a team member's per-agent limits and tracked spend."""
+    store: Final = await _agent_budget_store(team_id, user_id, auth)
+    return await store.list_team_member(team_id, user_id)
+
+
+@router.put("/team/{team_id}/member/{user_id}/agent_budgets", tags=["team management"])
+async def update_team_member_agent_budget(
+    team_id: str, user_id: str, data: AgentBudgetUpdate, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AgentBudget, ...]:
+    """Set a team member's per-agent limit override, or remove it with null."""
+    store: Final = await _agent_budget_store(team_id, user_id, auth)
+    await store.set_team_member_limit(
+        team_id=team_id,
+        user_id=user_id,
+        agent_id=data.agent_id,
+        max_budget=data.max_budget,
+        budget_duration=data.budget_duration,
+        update_duration="budget_duration" in data.model_fields_set,
+    )
+    return await store.list_team_member(team_id, user_id)
 
 
 @router.post(

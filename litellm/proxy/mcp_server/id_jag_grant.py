@@ -499,6 +499,7 @@ async def identity_from_id_jag(
         replay_ttl_seconds=replay_ttl_seconds,
         scope=scope.scope,
         allowed_routes=scope.allowed_routes,
+        agent_id=app.agent_id,
     )
 
 

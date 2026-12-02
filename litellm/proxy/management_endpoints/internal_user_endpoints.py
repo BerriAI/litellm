@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, cast, overload
+from typing import Annotated, Final, Literal, Protocol, cast, overload
 
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -103,6 +103,11 @@ from litellm.proxy.management_helpers.utils import (
     BUDGET_WINDOWS_ADAPTER,
     budget_windows_json,
     management_endpoint_wrapper,
+)
+from litellm.proxy.spend_tracking.agent_budget import (
+    AgentBudget,
+    AgentBudgetStore,
+    AgentBudgetUpdate,
 )
 from litellm.proxy.utils import handle_exception_on_proxy, hash_password, query_raw_rows, run_off_loop_if_fips
 from litellm.redis.stores.auth_cache import AuthObject
@@ -3381,3 +3386,49 @@ async def get_user_daily_activity(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error": f"Failed to fetch analytics: {e}"},
         )
+
+
+async def _user_agent_budget_store(
+    user_id: str, auth: UserAPIKeyAuth, *, write: bool
+) -> AgentBudgetStore:
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    is_admin: Final = auth.user_role == LitellmUserRoles.PROXY_ADMIN
+    if not is_admin and (write or auth.user_id != user_id):
+        raise HTTPException(status_code=403, detail="Not authorized to manage agent budgets for this user.")
+    user_row: Final = await get_user_object(
+        user_id=user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        user_id_upsert=False,
+    )
+    if user_row is None:
+        raise HTTPException(status_code=404, detail=f"User '{user_id}' not found.")
+    return AgentBudgetStore(prisma_client)
+
+
+@router.get("/user/{user_id}/agent_budgets", tags=["Internal User management"])
+async def list_user_agent_budgets(
+    user_id: str, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AgentBudget, ...]:
+    """List a user's global per-agent limits and tracked spend."""
+    store: Final = await _user_agent_budget_store(user_id, auth, write=False)
+    return await store.list_user(user_id)
+
+
+@router.put("/user/{user_id}/agent_budgets", tags=["Internal User management"])
+async def update_user_agent_budget(
+    user_id: str, data: AgentBudgetUpdate, auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+) -> tuple[AgentBudget, ...]:
+    """Set a user's global limit for one agent, or remove it with null."""
+    store: Final = await _user_agent_budget_store(user_id, auth, write=True)
+    await store.set_user_limit(
+        user_id=user_id,
+        agent_id=data.agent_id,
+        max_budget=data.max_budget,
+        budget_duration=data.budget_duration,
+        update_duration="budget_duration" in data.model_fields_set,
+    )
+    return await store.list_user(user_id)

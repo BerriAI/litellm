@@ -255,6 +255,9 @@ class SpendLogHost:
         team_id: Final = _text(request.get("team_id"))
         billable_cost: Final = _cost(request.get("billable_cost"))
         await writer.record_ai_tool_spend(prisma_client, team_id, _text(row.get("user")), billable_cost, kwargs)
+        await writer.record_agent_spend(
+            prisma_client, _text(row.get("agent_id")), team_id, _text(row.get("user")), billable_cost
+        )
         _spawn(
             writer.record_after_ledger_row(
                 payload=_payload(row),

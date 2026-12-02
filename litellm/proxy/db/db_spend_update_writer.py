@@ -85,6 +85,7 @@ from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, u
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.route_llm_request import spend_endpoint
+from litellm.proxy.spend_tracking.agent_budget import AgentBudgetStore
 from litellm.proxy.spend_tracking.ai_tool_budget import (
     AI_TOOL_SPEND_KEY,
     AI_TOOL_WINDOW_KEY,
@@ -1159,6 +1160,14 @@ class DBSpendUpdateWriter:
                 return False
 
             await self.record_ai_tool_spend(prisma_client, team_id, user_id, billable_cost, request_fields)
+            payload_agent_id: Final = payload.get("agent_id")
+            await self.record_agent_spend(
+                prisma_client,
+                payload_agent_id if isinstance(payload_agent_id, str) else None,
+                team_id,
+                user_id,
+                billable_cost,
+            )
 
             # The auto-router router-day rollup is an aggregate like the daily spend tables, so it is
             # written whether or not per-request spend logs are kept; per-session rows are not.
@@ -1252,6 +1261,23 @@ class DBSpendUpdateWriter:
         self._record_request_error_safely(payload=payload, prisma_client=prisma_client)
         self._enqueue_tool_registry_upsert(  # pyright: ignore[reportUnknownMemberType]  # the step takes the untyped kwargs dict
             kwargs=dict(kwargs), completion_response=completion_response, hashed_token=hashed_token, team_id=team_id
+        )
+
+    async def record_agent_spend(
+        self,
+        prisma_client: "PrismaClient | None",
+        agent_id: str | None,
+        team_id: str | None,
+        user_id: str | None,
+        spend: float | None,
+    ) -> None:
+        if prisma_client is None or not agent_id or not spend or spend <= 0:
+            return
+        await AgentBudgetStore(prisma_client).record_spend(
+            agent_id=agent_id,
+            team_id=team_id,
+            user_id=user_id,
+            spend=spend,
         )
 
     async def record_ai_tool_spend(

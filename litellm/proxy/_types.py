@@ -943,6 +943,9 @@ class LiteLLMRoutes(enum.Enum):
         "/team/member_update",
         "/team/{team_id}/ai_tool_budgets",
         "/team/{team_id}/member/{user_id}/ai_tool_budgets",
+        "/team/{team_id}/agent_budgets",
+        "/team/{team_id}/member/{user_id}/agent_budgets",
+        "/user/{user_id}/agent_budgets",
         "/team/{team_id}/member/{user_id}/reset_spend",
         "/team/{team_id}/member/{user_id}/reset_budget",
         "/team/permissions_list",
@@ -5255,6 +5258,11 @@ class IdJagRequestingApp(LiteLLMBaseModel):
         default=None,
         min_length=1,
         description="Shared secret the app must present at the gateway's token endpoint. Omit for a public client.",
+    )
+    agent_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Optional LiteLLM agent_id bound server-side onto every credential minted for this requesting app.",
     )
 
 

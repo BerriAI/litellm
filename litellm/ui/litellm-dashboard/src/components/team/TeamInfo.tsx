@@ -150,6 +150,7 @@ import { BudgetAlertEmailsEditor } from "../key_team_helpers/BudgetAlertEmailsEd
 import { TeamVirtualKeysTable } from "./TeamVirtualKeysTable";
 import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
 import { AIToolBudgets } from "./AIToolBudgets";
+import { AgentBudgets } from "./AgentBudgets";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
@@ -1765,8 +1766,9 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                 </p>
               )}
               {canEditTeam && (
-                <div className="mt-4">
+                <div className="mt-4 space-y-4">
                   <AIToolBudgets key={teamId} teamId={teamId} />
+                  <AgentBudgets key={`agent-${teamId}`} teamId={teamId} />
                 </div>
               )}
             </div>
@@ -3030,7 +3032,14 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         mode="edit"
         perToolLimits={
           isEditMemberModalVisible && selectedEditMember?.user_id ? (
-            <AIToolBudgets key={selectedEditMember.user_id} teamId={teamId} userId={selectedEditMember.user_id} />
+            <div className="space-y-4">
+              <AIToolBudgets key={selectedEditMember.user_id} teamId={teamId} userId={selectedEditMember.user_id} />
+              <AgentBudgets
+                key={`agent-${selectedEditMember.user_id}`}
+                teamId={teamId}
+                userId={selectedEditMember.user_id}
+              />
+            </div>
           ) : null
         }
         config={{

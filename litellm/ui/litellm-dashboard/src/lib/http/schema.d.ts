@@ -19468,6 +19468,30 @@ export interface paths {
         patch: operations["patch_team_team__team_id__patch"];
         trace?: never;
     };
+    "/team/{team_id}/agent_budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Team Agent Budgets
+         * @description List a team's shared agent limits and tracked spend.
+         */
+        get: operations["list_team_agent_budgets_team__team_id__agent_budgets_get"];
+        /**
+         * Update Team Agent Budget
+         * @description Set a team's shared limit (and optional default member limit) for one agent.
+         */
+        put: operations["update_team_agent_budget_team__team_id__agent_budgets_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/team/{team_id}/ai_tool_budgets": {
         parameters: {
             query?: never;
@@ -19652,6 +19676,30 @@ export interface paths {
          *     ```
          */
         post: operations["disable_team_logging_team__team_id__disable_logging_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/team/{team_id}/member/{user_id}/agent_budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Team Member Agent Budgets
+         * @description List a team member's per-agent limits and tracked spend.
+         */
+        get: operations["list_team_member_agent_budgets_team__team_id__member__user_id__agent_budgets_get"];
+        /**
+         * Update Team Member Agent Budget
+         * @description Set a team member's per-agent limit override, or remove it with null.
+         */
+        put: operations["update_team_member_agent_budget_team__team_id__member__user_id__agent_budgets_put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -21028,6 +21076,30 @@ export interface paths {
          *         - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
          */
         post: operations["user_update_user_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/user/{user_id}/agent_budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List User Agent Budgets
+         * @description List a user's global per-agent limits and tracked spend.
+         */
+        get: operations["list_user_agent_budgets_user__user_id__agent_budgets_get"];
+        /**
+         * Update User Agent Budget
+         * @description Set a user's global limit for one agent, or remove it with null.
+         */
+        put: operations["update_user_agent_budget_user__user_id__agent_budgets_put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -27937,6 +28009,36 @@ export interface components {
             /** Tools */
             tools: string[];
         };
+        /** AgentBudget */
+        AgentBudget: {
+            /** Agent Id */
+            agent_id: string;
+            /** Agent Name */
+            agent_name?: string | null;
+            /** Budget Duration */
+            budget_duration?: ("1d" | "7d" | "30d") | null;
+            /** Budget Reset At */
+            budget_reset_at?: string | null;
+            /** Default Member Max Budget */
+            default_member_max_budget?: number | null;
+            /** Limit Source */
+            limit_source?: ("team_default" | "override") | null;
+            /** Max Budget */
+            max_budget: number | null;
+            /** Spend */
+            spend: number;
+        };
+        /** AgentBudgetUpdate */
+        AgentBudgetUpdate: {
+            /** Agent Id */
+            agent_id: string;
+            /** Budget Duration */
+            budget_duration?: ("1d" | "7d" | "30d") | null;
+            /** Default Member Max Budget */
+            default_member_max_budget?: number | null;
+            /** Max Budget */
+            max_budget?: number | null;
+        };
         /**
          * AgentCapabilities
          * @description Defines optional capabilities supported by an agent.
@@ -28323,6 +28425,10 @@ export interface components {
             agent_id: string;
             /** Agent Name */
             agent_name: string;
+            /** Budget Duration */
+            budget_duration?: string | null;
+            /** Budget Reset At */
+            budget_reset_at?: string | null;
             /** Created At */
             created_at?: string | null;
             /** Created By */
@@ -28358,6 +28464,8 @@ export interface components {
             litellm_params?: {
                 [key: string]: unknown;
             } | null;
+            /** Max Budget */
+            max_budget?: number | null;
             /** Object Permission */
             object_permission?: {
                 [key: string]: unknown;
@@ -85305,6 +85413,72 @@ export interface operations {
             };
         };
     };
+    list_team_agent_budgets_team__team_id__agent_budgets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentBudget"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_team_agent_budget_team__team_id__agent_budgets_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentBudgetUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentBudget"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_team_ai_tool_budgets_team__team_id__ai_tool_budgets_get: {
         parameters: {
             query?: never;
@@ -85496,6 +85670,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_team_member_agent_budgets_team__team_id__member__user_id__agent_budgets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentBudget"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_team_member_agent_budget_team__team_id__member__user_id__agent_budgets_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                team_id: string;
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentBudgetUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentBudget"][];
                 };
             };
             /** @description Validation Error */
@@ -87455,6 +87697,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_user_agent_budgets_user__user_id__agent_budgets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentBudget"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_user_agent_budget_user__user_id__agent_budgets_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentBudgetUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentBudget"][];
                 };
             };
             /** @description Validation Error */

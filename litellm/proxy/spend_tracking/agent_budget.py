@@ -1,0 +1,608 @@
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+from litellm import BudgetExceededError
+from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.proxy.common_utils.timezone_utils import compute_budget_reset_at, get_budget_reset_settings
+from litellm.repositories.prisma_protocols import TableActions
+
+if TYPE_CHECKING:
+    from prisma import models as prisma_models
+
+    from litellm.proxy.utils import PrismaClient
+
+
+AgentBudgetDuration: TypeAlias = Literal["1d", "7d", "30d"]
+
+
+class AgentBudget(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    agent_id: str
+    agent_name: str | None = None
+    spend: float
+    max_budget: float | None
+    default_member_max_budget: float | None = None
+    limit_source: Literal["team_default", "override"] | None = None
+    budget_duration: AgentBudgetDuration | None = None
+    budget_reset_at: datetime | None = None
+
+
+class AgentBudgetUpdate(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    agent_id: str = Field(min_length=1)
+    max_budget: float | None = Field(default=None, ge=0)
+    default_member_max_budget: float | None = Field(default=None, ge=0)
+    budget_duration: AgentBudgetDuration | None = None
+
+
+class AgentBudgetRow(AgentBudget):
+    window_spend: float | None = None
+    window_end: datetime | None = None
+
+    def for_period(self, now: datetime) -> AgentBudget:
+        if self.budget_duration is None:
+            return AgentBudget.model_validate(self.model_dump())
+        reset_at: Final = agent_budget_reset_at(self.budget_duration, now)
+        spend: Final = (self.window_spend or 0.0) if self.window_end == reset_at else 0.0
+        return AgentBudget.model_validate({**self.model_dump(), "spend": spend, "budget_reset_at": reset_at})
+
+
+def agent_budget_reset_at(duration: AgentBudgetDuration, now: datetime) -> datetime:
+    return compute_budget_reset_at(duration, get_budget_reset_settings(), now).astimezone(timezone.utc)
+
+
+_AGENT_SCOPE_KEY: Final = TypeAdapter(tuple[str, str | None, str | None, str])
+_AGENT_WINDOW_KEY: Final = TypeAdapter(tuple[str, str | None, str | None, str, AgentBudgetDuration, datetime])
+AGENT_GLOBAL_COUNTER_PREFIX: Final = "spend:agent_global:"
+TEAM_AGENT_COUNTER_PREFIX: Final = "spend:team_agent:"
+TEAM_MEMBER_AGENT_COUNTER_PREFIX: Final = "spend:team_member_agent:"
+USER_AGENT_COUNTER_PREFIX: Final = "spend:user_agent:"
+
+
+def agent_budget_counter(
+    scope: Literal["agent", "team_agent", "team_member_agent", "user_agent"],
+    team_id: str | None,
+    user_id: str | None,
+    agent_id: str,
+    duration: AgentBudgetDuration | None = None,
+    reset_at: datetime | None = None,
+) -> str:
+    prefix: Final = {
+        "agent": AGENT_GLOBAL_COUNTER_PREFIX,
+        "team_agent": TEAM_AGENT_COUNTER_PREFIX,
+        "team_member_agent": TEAM_MEMBER_AGENT_COUNTER_PREFIX,
+        "user_agent": USER_AGENT_COUNTER_PREFIX,
+    }[scope]
+    if duration is not None and reset_at is not None:
+        return prefix + _AGENT_WINDOW_KEY.dump_json((scope, team_id, user_id, agent_id, duration, reset_at)).decode()
+    return prefix + _AGENT_SCOPE_KEY.dump_json((scope, team_id, user_id, agent_id)).decode()
+
+
+def resolve_request_agent_id(
+    key_agent_id: str | None,
+    invoked_agent_id: str | None,
+    headers: Mapping[str, object],
+) -> str | None:
+    if invoked_agent_id:
+        return invoked_agent_id
+    if key_agent_id:
+        return key_agent_id
+    raw: Final = next((v for k, v in headers.items() if k.lower() == "x-litellm-agent-id"), None)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _member_budget(budget: AgentBudget, default: float | None) -> AgentBudget:
+    if budget.max_budget is not None:
+        return budget.model_copy(update={"default_member_max_budget": default, "limit_source": "override"})
+    if default is not None:
+        return budget.model_copy(
+            update={
+                "max_budget": default,
+                "default_member_max_budget": default,
+                "limit_source": "team_default",
+            }
+        )
+    return budget
+
+
+class _AgentBudgetDatabase(Protocol):
+    @property
+    def litellm_agentstable(self) -> "TableActions[prisma_models.LiteLLM_AgentsTable]": ...
+
+    @property
+    def litellm_teamagentspend(self) -> "TableActions[prisma_models.LiteLLM_TeamAgentSpend]": ...
+
+    @property
+    def litellm_teammemberagentspend(self) -> "TableActions[prisma_models.LiteLLM_TeamMemberAgentSpend]": ...
+
+    @property
+    def litellm_useragentspend(self) -> "TableActions[prisma_models.LiteLLM_UserAgentSpend]": ...
+
+    @property
+    def litellm_teammembership(self) -> "TableActions[prisma_models.LiteLLM_TeamMembership]": ...
+
+
+async def _read_counter(counter_key: str, fallback_spend: float) -> float:
+    from litellm.proxy.proxy_server import redis_usage_cache
+
+    if redis_usage_cache is None:
+        return fallback_spend
+    try:
+        raw: Final[object] = await redis_usage_cache.async_get_cache(key=counter_key)
+        if isinstance(raw, (int, float)):
+            return max(fallback_spend, float(raw))
+        if isinstance(raw, str):
+            return max(fallback_spend, float(raw))
+    except Exception:  # noqa: BLE001  # redis counter read is best-effort; DB remains authoritative
+        verbose_proxy_logger.debug("Failed to read agent budget redis counter %s", counter_key)
+    return fallback_spend
+
+
+async def _increment_counter(prisma: "PrismaClient", counter_key: str, spend: float) -> None:
+    from litellm.proxy.proxy_server import redis_usage_cache
+
+    if redis_usage_cache is None:
+        return
+    try:
+        _ = await redis_usage_cache.async_increment(key=counter_key, value=spend)
+    except Exception:  # noqa: BLE001  # redis counter update is best-effort; DB remains authoritative
+        verbose_proxy_logger.debug("Failed to increment agent budget redis counter %s", counter_key)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentBudgetStore:
+    prisma: "PrismaClient"
+
+    @property
+    def _db(self) -> _AgentBudgetDatabase:
+        return require_attributes(
+            self.prisma.writer_db,
+            _AgentBudgetDatabase,
+            "litellm_agentstable",
+            "litellm_teamagentspend",
+            "litellm_teammemberagentspend",
+            "litellm_useragentspend",
+            "litellm_teammembership",
+        )
+
+    async def _agent_names(self, agent_ids: set[str]) -> dict[str, str]:
+        if not agent_ids:
+            return {}
+        rows: Final = await self._db.litellm_agentstable.find_many(where={"agent_id": {"in": sorted(agent_ids)}})
+        return {row.agent_id: row.agent_name for row in rows}
+
+    async def _resolve_agent(self, agent_id: str) -> "prisma_models.LiteLLM_AgentsTable | None":
+        row: Final = await self._db.litellm_agentstable.find_unique(where={"agent_id": agent_id})
+        if row is not None:
+            return row
+        return await self._db.litellm_agentstable.find_unique(where={"agent_name": agent_id})
+
+    async def list_team(self, team_id: str) -> tuple[AgentBudget, ...]:
+        now: Final = datetime.now(timezone.utc)
+        rows: Final = await self._db.litellm_teamagentspend.find_many(
+            where={"team_id": team_id}, order={"agent_id": "asc"}
+        )
+        names: Final = await self._agent_names({row.agent_id for row in rows})
+        return tuple(
+            AgentBudgetRow.model_validate(row, from_attributes=True)
+            .for_period(now)
+            .model_copy(update={"agent_name": names.get(row.agent_id)})
+            for row in rows
+        )
+
+    async def list_team_member(self, team_id: str, user_id: str) -> tuple[AgentBudget, ...]:
+        now: Final = datetime.now(timezone.utc)
+        membership: Final = await self._db.litellm_teammembership.find_unique(
+            where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}},
+            include={"agent_spend": True},
+        )
+        if membership is None:
+            return ()
+        member_budgets: Final = {
+            row.agent_id: AgentBudgetRow.model_validate(row, from_attributes=True).for_period(now)
+            for row in membership.agent_spend or ()
+        }
+        defaults: Final = await self._db.litellm_teamagentspend.find_many(
+            where={"team_id": team_id, "default_member_max_budget": {"not": None}}
+        )
+        default_limits: Final = {row.agent_id: row.default_member_max_budget for row in defaults}
+        all_ids: Final = default_limits.keys() | member_budgets.keys()
+        names: Final = await self._agent_names(set(all_ids))
+        return tuple(
+            _member_budget(
+                member_budgets.get(agent_id) or AgentBudget(agent_id=agent_id, spend=0, max_budget=None),
+                default_limits.get(agent_id),
+            ).model_copy(update={"agent_name": names.get(agent_id)})
+            for agent_id in sorted(all_ids)
+        )
+
+    async def list_user(self, user_id: str) -> tuple[AgentBudget, ...]:
+        now: Final = datetime.now(timezone.utc)
+        rows: Final = await self._db.litellm_useragentspend.find_many(
+            where={"user_id": user_id}, order={"agent_id": "asc"}
+        )
+        names: Final = await self._agent_names({row.agent_id for row in rows})
+        return tuple(
+            AgentBudgetRow.model_validate(row, from_attributes=True)
+            .for_period(now)
+            .model_copy(update={"agent_name": names.get(row.agent_id)})
+            for row in rows
+        )
+
+    async def set_team_limit(
+        self,
+        team_id: str,
+        agent_id: str,
+        max_budget: float | None,
+        default_member_max_budget: float | None = None,
+        update_default: bool = False,
+        budget_duration: AgentBudgetDuration | None = None,
+        update_duration: bool = False,
+    ) -> None:
+        update: Final = {
+            "max_budget": max_budget,
+            **({"budget_duration": budget_duration} if update_duration else {}),
+            **({"default_member_max_budget": default_member_max_budget} if update_default else {}),
+        }
+        await self._db.litellm_teamagentspend.upsert(
+            where={"team_id_agent_id": {"team_id": team_id, "agent_id": agent_id}},
+            data={
+                "create": {
+                    "agent_id": agent_id,
+                    "max_budget": max_budget,
+                    "default_member_max_budget": default_member_max_budget,
+                    "budget_duration": budget_duration,
+                    "team": {"connect": {"team_id": team_id}},
+                },
+                "update": update,
+            },
+        )
+
+    async def set_team_member_limit(
+        self,
+        team_id: str,
+        user_id: str,
+        agent_id: str,
+        max_budget: float | None,
+        budget_duration: AgentBudgetDuration | None = None,
+        update_duration: bool = False,
+    ) -> None:
+        update: Final = {
+            "max_budget": max_budget,
+            **({"budget_duration": budget_duration} if update_duration else {}),
+        }
+        await self._db.litellm_teammemberagentspend.upsert(
+            where={"team_id_user_id_agent_id": {"team_id": team_id, "user_id": user_id, "agent_id": agent_id}},
+            data={
+                "create": {
+                    "agent_id": agent_id,
+                    "max_budget": max_budget,
+                    "budget_duration": budget_duration,
+                    "membership": {"connect": {"user_id_team_id": {"user_id": user_id, "team_id": team_id}}},
+                },
+                "update": update,
+            },
+        )
+
+    async def set_user_limit(
+        self,
+        user_id: str,
+        agent_id: str,
+        max_budget: float | None,
+        budget_duration: AgentBudgetDuration | None = None,
+        update_duration: bool = False,
+    ) -> None:
+        update: Final = {
+            "max_budget": max_budget,
+            **({"budget_duration": budget_duration} if update_duration else {}),
+        }
+        await self._db.litellm_useragentspend.upsert(
+            where={"user_id_agent_id": {"user_id": user_id, "agent_id": agent_id}},
+            data={
+                "create": {
+                    "agent_id": agent_id,
+                    "max_budget": max_budget,
+                    "budget_duration": budget_duration,
+                    "user": {"connect": {"user_id": user_id}},
+                },
+                "update": update,
+            },
+        )
+
+    async def check(self, agent_id: str | None, team_id: str | None, user_id: str | None) -> None:
+        if not agent_id:
+            return
+        now: Final = datetime.now(timezone.utc)
+        agent_row: Final = await self._resolve_agent(agent_id)
+        canonical_agent_id: Final = agent_row.agent_id if agent_row is not None else agent_id
+        agent_label: Final = agent_row.agent_name if agent_row is not None else agent_id
+
+        if agent_row is not None and agent_row.max_budget is not None:
+            ceiling: Final = AgentBudgetRow.model_validate(agent_row, from_attributes=True).for_period(now)
+            await self._check_limit(
+                scope="agent",
+                team_id=None,
+                user_id=None,
+                agent_id=canonical_agent_id,
+                agent_label=agent_label,
+                budget=ceiling,
+            )
+
+        if team_id:
+            team_row: Final = await self._db.litellm_teamagentspend.find_unique(
+                where={"team_id_agent_id": {"team_id": team_id, "agent_id": canonical_agent_id}}
+            )
+            team_budget_row: Final = (
+                AgentBudgetRow.model_validate(team_row, from_attributes=True) if team_row is not None else None
+            )
+            if team_budget_row is not None:
+                await self._check_limit(
+                    scope="team_agent",
+                    team_id=team_id,
+                    user_id=None,
+                    agent_id=canonical_agent_id,
+                    agent_label=agent_label,
+                    budget=team_budget_row.for_period(now),
+                )
+            if user_id:
+                member_row: Final = await self._db.litellm_teammemberagentspend.find_unique(
+                    where={
+                        "team_id_user_id_agent_id": {
+                            "team_id": team_id,
+                            "user_id": user_id,
+                            "agent_id": canonical_agent_id,
+                        }
+                    }
+                )
+                default_limit: Final = (
+                    team_budget_row.default_member_max_budget if team_budget_row is not None else None
+                )
+                if member_row is not None or default_limit is not None:
+                    base: Final = (
+                        AgentBudgetRow.model_validate(member_row, from_attributes=True).for_period(now)
+                        if member_row is not None
+                        else AgentBudget(agent_id=canonical_agent_id, spend=0.0, max_budget=None)
+                    )
+                    await self._check_limit(
+                        scope="team_member_agent",
+                        team_id=team_id,
+                        user_id=user_id,
+                        agent_id=canonical_agent_id,
+                        agent_label=agent_label,
+                        budget=_member_budget(base, default_limit),
+                    )
+
+        if user_id:
+            user_row: Final = await self._db.litellm_useragentspend.find_unique(
+                where={"user_id_agent_id": {"user_id": user_id, "agent_id": canonical_agent_id}}
+            )
+            if user_row is not None:
+                await self._check_limit(
+                    scope="user_agent",
+                    team_id=None,
+                    user_id=user_id,
+                    agent_id=canonical_agent_id,
+                    agent_label=agent_label,
+                    budget=AgentBudgetRow.model_validate(user_row, from_attributes=True).for_period(now),
+                )
+
+    async def _check_limit(
+        self,
+        scope: Literal["agent", "team_agent", "team_member_agent", "user_agent"],
+        team_id: str | None,
+        user_id: str | None,
+        agent_id: str,
+        agent_label: str,
+        budget: AgentBudget | None,
+    ) -> None:
+        if budget is None or budget.max_budget is None:
+            return
+        counter: Final = agent_budget_counter(
+            scope=scope,
+            team_id=team_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            duration=budget.budget_duration,
+            reset_at=budget.budget_reset_at,
+        )
+        spend: Final = await _read_counter(
+            counter_key=counter,
+            fallback_spend=budget.spend,
+        )
+        if spend >= budget.max_budget:
+            scope_text: Final = {
+                "agent": "",
+                "team_agent": " for team",
+                "team_member_agent": " for team member",
+                "user_agent": " for user",
+            }[scope]
+            raise BudgetExceededError(
+                current_cost=spend,
+                max_budget=budget.max_budget,
+                message=f"Budget exceeded for agent {agent_label}{scope_text}.",
+                entity_type=scope,
+                entity_id=agent_id,
+            )
+
+    async def record_spend(
+        self,
+        agent_id: str | None,
+        team_id: str | None,
+        user_id: str | None,
+        spend: float | None,
+    ) -> None:
+        if not agent_id or spend is None or spend <= 0:
+            return
+        now: Final = datetime.now(timezone.utc)
+        agent_row: Final = await self._resolve_agent(agent_id)
+        canonical_agent_id: Final = agent_row.agent_id if agent_row is not None else agent_id
+
+        if agent_row is not None:
+            await self._record_agent_window_spend(agent_row, spend, now)
+
+        if team_id:
+            await self._record_team_agent_spend(team_id, canonical_agent_id, spend, now)
+            if user_id:
+                await self._record_team_member_agent_spend(team_id, user_id, canonical_agent_id, spend, now)
+
+        if user_id:
+            await self._record_user_agent_spend(user_id, canonical_agent_id, spend, now)
+
+    async def _record_agent_window_spend(
+        self, agent_row: "prisma_models.LiteLLM_AgentsTable", spend: float, now: datetime
+    ) -> None:
+        row: Final = AgentBudgetRow.model_validate(agent_row, from_attributes=True)
+        budget: Final = row.for_period(now)
+        await _increment_counter(
+            self.prisma,
+            agent_budget_counter("agent", None, None, agent_row.agent_id, budget.budget_duration, budget.budget_reset_at),
+            spend,
+        )
+        if budget.budget_duration is not None and budget.budget_reset_at is not None:
+            same_window: Final = row.window_end == budget.budget_reset_at
+            await self._db.litellm_agentstable.update(
+                where={"agent_id": agent_row.agent_id},
+                data={
+                    "window_spend": {"increment": spend} if same_window else spend,
+                    "window_end": budget.budget_reset_at,
+                },
+            )
+
+    async def _record_team_agent_spend(
+        self, team_id: str, agent_id: str, spend: float, now: datetime
+    ) -> None:
+        try:
+            existing: Final = await self._db.litellm_teamagentspend.find_unique(
+                where={"team_id_agent_id": {"team_id": team_id, "agent_id": agent_id}}
+            )
+            if existing is None:
+                await self._db.litellm_teamagentspend.create(
+                    data={
+                        "agent_id": agent_id,
+                        "spend": spend,
+                        "team": {"connect": {"team_id": team_id}},
+                    }
+                )
+                await _increment_counter(
+                    self.prisma, agent_budget_counter("team_agent", team_id, None, agent_id), spend
+                )
+                return
+            row: Final = AgentBudgetRow.model_validate(existing, from_attributes=True)
+            budget: Final = row.for_period(now)
+            update_data: dict[str, object] = {"spend": {"increment": spend}}
+            if budget.budget_duration is not None and budget.budget_reset_at is not None:
+                same_window: Final = row.window_end == budget.budget_reset_at
+                update_data["window_spend"] = {"increment": spend} if same_window else spend
+                update_data["window_end"] = budget.budget_reset_at
+            await self._db.litellm_teamagentspend.update(
+                where={"team_id_agent_id": {"team_id": team_id, "agent_id": agent_id}},
+                data=update_data,
+            )
+            await _increment_counter(
+                self.prisma,
+                agent_budget_counter(
+                    "team_agent", team_id, None, agent_id, budget.budget_duration, budget.budget_reset_at
+                ),
+                spend,
+            )
+        except Exception:  # noqa: BLE001  # missing team FK must not break core spend logging
+            verbose_proxy_logger.warning(
+                "Skipping team agent spend write for team=%s agent=%s", team_id, agent_id, exc_info=True
+            )
+
+    async def _record_team_member_agent_spend(
+        self, team_id: str, user_id: str, agent_id: str, spend: float, now: datetime
+    ) -> None:
+        try:
+            existing: Final = await self._db.litellm_teammemberagentspend.find_unique(
+                where={"team_id_user_id_agent_id": {"team_id": team_id, "user_id": user_id, "agent_id": agent_id}}
+            )
+            if existing is None:
+                await self._db.litellm_teammemberagentspend.create(
+                    data={
+                        "agent_id": agent_id,
+                        "spend": spend,
+                        "membership": {"connect": {"user_id_team_id": {"user_id": user_id, "team_id": team_id}}},
+                    }
+                )
+                await _increment_counter(
+                    self.prisma, agent_budget_counter("team_member_agent", team_id, user_id, agent_id), spend
+                )
+                return
+            row: Final = AgentBudgetRow.model_validate(existing, from_attributes=True)
+            budget: Final = row.for_period(now)
+            update_data: dict[str, object] = {"spend": {"increment": spend}}
+            if budget.budget_duration is not None and budget.budget_reset_at is not None:
+                same_window: Final = row.window_end == budget.budget_reset_at
+                update_data["window_spend"] = {"increment": spend} if same_window else spend
+                update_data["window_end"] = budget.budget_reset_at
+            await self._db.litellm_teammemberagentspend.update(
+                where={"team_id_user_id_agent_id": {"team_id": team_id, "user_id": user_id, "agent_id": agent_id}},
+                data=update_data,
+            )
+            await _increment_counter(
+                self.prisma,
+                agent_budget_counter(
+                    "team_member_agent", team_id, user_id, agent_id, budget.budget_duration, budget.budget_reset_at
+                ),
+                spend,
+            )
+        except Exception:  # noqa: BLE001  # missing membership FK must not break core spend logging
+            verbose_proxy_logger.warning(
+                "Skipping team member agent spend write for team=%s user=%s agent=%s",
+                team_id,
+                user_id,
+                agent_id,
+                exc_info=True,
+            )
+
+    async def _record_user_agent_spend(
+        self, user_id: str, agent_id: str, spend: float, now: datetime
+    ) -> None:
+        try:
+            existing: Final = await self._db.litellm_useragentspend.find_unique(
+                where={"user_id_agent_id": {"user_id": user_id, "agent_id": agent_id}}
+            )
+            if existing is None:
+                await self._db.litellm_useragentspend.create(
+                    data={
+                        "agent_id": agent_id,
+                        "spend": spend,
+                        "user": {"connect": {"user_id": user_id}},
+                    }
+                )
+                await _increment_counter(
+                    self.prisma, agent_budget_counter("user_agent", None, user_id, agent_id), spend
+                )
+                return
+            row: Final = AgentBudgetRow.model_validate(existing, from_attributes=True)
+            budget: Final = row.for_period(now)
+            update_data: dict[str, object] = {"spend": {"increment": spend}}
+            if budget.budget_duration is not None and budget.budget_reset_at is not None:
+                same_window: Final = row.window_end == budget.budget_reset_at
+                update_data["window_spend"] = {"increment": spend} if same_window else spend
+                update_data["window_end"] = budget.budget_reset_at
+            await self._db.litellm_useragentspend.update(
+                where={"user_id_agent_id": {"user_id": user_id, "agent_id": agent_id}},
+                data=update_data,
+            )
+            await _increment_counter(
+                self.prisma,
+                agent_budget_counter(
+                    "user_agent", None, user_id, agent_id, budget.budget_duration, budget.budget_reset_at
+                ),
+                spend,
+            )
+        except Exception:  # noqa: BLE001  # missing user FK must not break core spend logging
+            verbose_proxy_logger.warning(
+                "Skipping user agent spend write for user=%s agent=%s", user_id, agent_id, exc_info=True
+            )
