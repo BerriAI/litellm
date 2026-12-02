@@ -2121,7 +2121,7 @@ fn de_capabilities<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<Capabilit
         .collect::<Result<_, _>>()
         .map_err(|_| {
             de::Error::custom(
-                "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out)",
+                "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out, semantic_filter_opt_out)",
             )
         })
 }
@@ -3911,6 +3911,14 @@ pub(crate) struct McpSection {
     pub(crate) max_sse_event_bytes: usize,
     pub(crate) page_cap: u32,
     pub(crate) bridge_max_rounds: u32,
+    /// How long a tool vector of the semantic tool filter stays in the embedding index after its
+    /// last write.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) semantic_filter_index_ttl: Duration,
+    /// How many vectors of one organization and embedding group a query reads back from the index.
+    pub(crate) semantic_filter_fetch_limit: usize,
+    /// The longest `x-litellm-semantic-filter-tools` response header value.
+    pub(crate) semantic_filter_tools_header_max: usize,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3939,6 +3947,9 @@ impl Default for McpSection {
             max_sse_event_bytes: 4 << 20,
             page_cap: 100,
             bridge_max_rounds: 10,
+            semantic_filter_index_ttl: Duration::from_secs(24 * 60 * 60),
+            semantic_filter_fetch_limit: 1000,
+            semantic_filter_tools_header_max: 150,
         }
     }
 }
@@ -3980,6 +3991,24 @@ impl McpSection {
         )?;
         within("mcp.page_cap", self.page_cap, 1, 10_000)?;
         within("mcp.bridge_max_rounds", self.bridge_max_rounds, 1, 100)?;
+        within(
+            "mcp.semantic_filter_fetch_limit",
+            self.semantic_filter_fetch_limit,
+            1,
+            100_000,
+        )?;
+        within(
+            "mcp.semantic_filter_tools_header_max",
+            self.semantic_filter_tools_header_max,
+            1,
+            8192,
+        )?;
+        if self.semantic_filter_index_ttl.is_zero() {
+            return Err(invalid(
+                "mcp.semantic_filter_index_ttl",
+                "must be greater than zero",
+            ));
+        }
         for (key, list) in [
             ("mcp.allowed_hosts", &self.allowed_hosts),
             ("mcp.allowed_origins", &self.allowed_origins),

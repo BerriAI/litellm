@@ -48,6 +48,7 @@ use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::openapi_specs::OpenApiSpecService;
 use litellm_app::mcp::public_registry::PublicRegistryService;
 use litellm_app::mcp::sandbox_instances::SandboxInstanceService;
+use litellm_app::mcp::semantic_filter::{CatalogToolSource, Late, McpToolSource};
 use litellm_app::mcp::server_credentials::{CredentialServerSecrets, ServerCredentialResolver};
 use litellm_app::mcp::server_ops::{
     ConnectorProbe, CredentialDraftTokens, ProbeLimits, ServerOps, ServerOpsConfig, ServerOpsFlows,
@@ -306,6 +307,9 @@ pub(crate) struct GatewayParts<'a> {
     pub(crate) credential_service: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
     pub(crate) resolver: &'a Arc<Resolver>,
     pub(crate) admission: Arc<PgAdmission>,
+    /// Told which tools of an inference request are MCP tools the caller sees, once the catalog
+    /// and the authorizer exist (the semantic tool filter reads it).
+    pub(crate) filter_source: Arc<Late<dyn McpToolSource>>,
     pub(crate) guardrails: GuardrailMcpHooks,
     pub(crate) auth_headers: Arc<dyn AuthHeaderNames>,
 }
@@ -562,6 +566,7 @@ pub(crate) async fn gateway(
         credential_service,
         resolver,
         admission,
+        filter_source,
         guardrails,
         auth_headers,
     } = parts;
@@ -635,6 +640,10 @@ pub(crate) async fn gateway(
         McpRepo::new(pools),
         authz_config(cfg),
     ));
+    filter_source.set(Arc::new(CatalogToolSource::new(
+        Arc::clone(&catalog),
+        Arc::clone(&authorizer),
+    )));
     let flows_gateway = McpGateway::new(
         Arc::clone(&identity.api),
         authorizer,

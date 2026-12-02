@@ -42,7 +42,8 @@ use litellm_app::guardrails::billing::GuardrailAttached;
 use litellm_app::guardrails::binder::GuardrailTranscriptionCheck;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
-    BoundedCache, CredentialResolver, PipelineServices, RbacCapabilities, Tokenizers,
+    AttachedRuntime, BoundedCache, CredentialResolver, PipelineServices, RbacCapabilities,
+    Tokenizers,
 };
 use litellm_app::integrations::{
     ContentRecorder, PayloadStore, PolicyEventControls, SnapshotPolicies,
@@ -54,6 +55,11 @@ use litellm_app::jobs::{
     ProbeServices, PtuAccrual, partitions_ahead,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
+use litellm_app::mcp::semantic_filter::{
+    FilterLimits, Late, LogAlerts, McpToolSource, SemanticFilterAttached, ToolEmbedder,
+    UnbookedEmbedder,
+};
+use litellm_app::mcp::settings::SettingsService;
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::readiness::run_publisher;
 use litellm_app::ops::{
@@ -103,6 +109,7 @@ use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
+use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::platform_stats::PgPlatformStats;
@@ -123,8 +130,8 @@ use litellm_infra_providers_google::GoogleNativeDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
-    KeySpace, RedisCache, RedisClient, RedisEventWake, RedisHealthStore, RedisLimiter, RedisMode,
-    RedisOauthTokens, RedisSessionSummaries, RedisStatus,
+    KeySpace, RedisCache, RedisClient, RedisEmbeddingIndex, RedisEventWake, RedisHealthStore,
+    RedisLimiter, RedisMode, RedisOauthTokens, RedisSessionSummaries, RedisStatus,
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
@@ -896,6 +903,7 @@ async fn start(
                     credential_service: &credential_service,
                     resolver: &secrets.resolver,
                     admission: Arc::clone(&inference.mcp_admission),
+                    filter_source: Arc::clone(&inference.filter_source),
                     guardrails: litellm_app::guardrails::mcp_hooks::GuardrailMcpHooks::new(
                         p8.guardrails(),
                         snapshot.clone(),
@@ -1077,6 +1085,9 @@ struct Inference {
     mcp_admission: Arc<mcp_gateway::PgAdmission>,
     /// The MCP routes of the data plane, set once the inference side exists.
     mcp: Option<Router>,
+    /// Where the semantic tool filter learns which tools of a request are MCP tools, set when the
+    /// MCP gateway exists.
+    filter_source: Arc<Late<dyn McpToolSource>>,
     edge: Edge,
     drain: Arc<DrainState>,
     surface: Surface,
@@ -1545,10 +1556,30 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             webhook_header_names: auth_headers.webhook(),
         },
     );
+    let filter_source = Arc::new(Late::<dyn McpToolSource>::default());
+    let filter_embedder = Arc::new(Late::<dyn ToolEmbedder>::default());
+    let attached: Arc<dyn AttachedRuntime> = Arc::new(SemanticFilterAttached::new(
+        (
+            Arc::new(GuardrailAttached::new(
+                cfg.guardrails.output_chars_per_token,
+            )),
+            Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
+            Arc::clone(&filter_source) as Arc<dyn McpToolSource>,
+            Arc::clone(&filter_embedder) as Arc<dyn ToolEmbedder>,
+            Arc::new(LogAlerts),
+        ),
+        RedisEmbeddingIndex::new(
+            redis.clone(),
+            keys.clone(),
+            cfg.mcp.semantic_filter_index_ttl,
+        ),
+        FilterLimits {
+            fetch_limit: cfg.mcp.semantic_filter_fetch_limit,
+            tools_header_max: cfg.mcp.semantic_filter_tools_header_max,
+        },
+    ));
     let rag_attached = Arc::new(litellm_app::inference::rag::RagAttached::over(
-        Arc::new(GuardrailAttached::new(
-            cfg.guardrails.output_chars_per_token,
-        )),
+        attached,
         cfg.rag.query_limits(),
     ));
     let services = Arc::new(PipelineServices {
@@ -1559,7 +1590,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         plugins: Arc::from(Vec::new()),
         guardrails: p8.guardrails(),
         prompts: p9_wiring::prompt_expander(pools, gate, cfg.prompts.engine_limits()),
-        attached: Arc::clone(&rag_attached) as Arc<dyn litellm_app::inference::AttachedRuntime>,
+        attached: Arc::clone(&rag_attached) as Arc<dyn AttachedRuntime>,
         providers: registry,
         snapshot: snapshot.clone(),
         tokenizers: Arc::new(tokenizers(cfg)?),
@@ -1585,6 +1616,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     });
     p8.models().connect(&services);
     rag_attached.connect(&services);
+    // The embedder runs through the services the filter sits in, so it exists only now. The services
+    // and the filter then hold each other for the life of the process.
+    filter_embedder.set(Arc::new(UnbookedEmbedder::new(Arc::clone(&services))));
     let drain = DrainState::new();
     let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(
         Arc::clone(&limiter),
@@ -1668,6 +1702,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         services,
         mcp_admission,
         mcp: None,
+        filter_source,
         edge,
         drain,
         surface,
