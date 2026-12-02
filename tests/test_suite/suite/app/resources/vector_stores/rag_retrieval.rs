@@ -962,10 +962,28 @@ async fn a_principal_at_its_rerank_group_rpm_limit_is_refused_before_any_search(
     .await;
 }
 
-/// Lets the background release of a finished ticket's permits run: the limiter gives them back on
-/// a task the settlement spawns (admission/mod.rs `finish_settled`), as it does for every call.
-async fn settled() {
-    tokio::time::sleep(Duration::from_millis(150)).await;
+/// Runs the query `body`, retrying while the limiter refuses it: a finished ticket's permits are
+/// given back on a task the settlement spawns (admission/mod.rs `finish_settled`), so a refusal
+/// right after another query is not yet a leak. A permit that is never released keeps the refusal
+/// up to the deadline, which fails with the last refusal; any other failure fails at once.
+async fn answered(rig: &crate::app::inference::rig::Rig, body: Value) {
+    let started = std::time::Instant::now();
+    loop {
+        let (_, outcome) = call(rig, body.clone()).await;
+        match outcome {
+            Ok(_) => return,
+            Err(AppError::Admission(AdmissionFailure::RateLimited(refusal)))
+                if started.elapsed() < Duration::from_secs(5) =>
+            {
+                let _ = refusal;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!(
+                "the query was refused after {:?}: {error:?}",
+                started.elapsed()
+            ),
+        }
+    }
 }
 
 #[tokio::test]
@@ -1006,29 +1024,19 @@ async fn the_concurrency_permit_of_a_rag_query_is_released_on_success_cancel_and
         ]}));
         let body = || query(&w.store.id, rerank_ask(1));
         // More queries than the limit, one after another: every permit was given back.
-        for round in 0..4 {
-            let (_, outcome) = call(rig, body()).await;
-            assert!(outcome.is_ok(), "query {round}: {:?}", outcome.err());
-            settled().await;
+        for _ in 0..4 {
+            answered(rig, body()).await;
         }
         // A query whose client has gone before the call starts.
         let gone = rig.inbound(body(), &[]);
         gone.cancel.cancel();
         let cancelled = rig.pipe.run(gone).await;
         assert!(cancelled.is_err(), "a cancelled query does not answer");
-        settled().await;
         // A query dropped while it is being admitted.
         let dropped = tokio::time::timeout(Duration::ZERO, call(rig, body())).await;
         assert!(dropped.is_err(), "the future was dropped at its first wait");
-        settled().await;
-        for round in 0..2 {
-            let (_, outcome) = call(rig, body()).await;
-            assert!(
-                outcome.is_ok(),
-                "after the cancel and the drop, query {round}: {:?}",
-                outcome.err()
-            );
-            settled().await;
+        for _ in 0..2 {
+            answered(rig, body()).await;
         }
         w.v.close().await;
     })
