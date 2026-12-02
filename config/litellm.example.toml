@@ -320,6 +320,9 @@ settle_retries = 3
 stream_write_timeout = "30s"
 # Platform switch of the fault_injection control.
 allow_fault_injection = false
+# Most body bytes a Claude Code gateway telemetry post (/claude_code_gateway/v1/traces, logs, metrics)
+# is read before the answer is 413; the body is discarded, never kept.
+claude_code_telemetry_max_bytes = 4194304
 # Capabilities every principal holds until RBAC supplies them per key and team (mock,
 # deployment_pin, byok_request, redaction_opt_out). None by default: those controls are refused.
 capabilities = []
