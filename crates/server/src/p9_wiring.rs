@@ -9,7 +9,7 @@ use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
     agents, claude_code_plugins, mcp_settings, memories, policies, prompts, sandbox, search_tools,
-    skills,
+    skills, vector_stores,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
 use litellm_api_http::inference::AgentChatEntry;
@@ -40,17 +40,24 @@ use litellm_app::platform::memory::MemoryService;
 use litellm_app::platform::skills::SkillAdmin;
 use litellm_app::platform::skills::{SkillDeps, SkillEdge, SkillService, SkillsThrottle};
 use litellm_app::platform::traces::TraceService;
+use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
+use litellm_app::resources::vector_stores::{
+    VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
+};
+use litellm_app::resources::{BindingSealer, Deleters, ManagedResourceService, ResourcesConfig};
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
 };
 use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent, SubCallRunner};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
+use litellm_domain::router::Timeouts;
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_documents::ZipInspector;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
+use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::blobs::PgBlobStore;
 use litellm_infra_postgres::claude_code_plugins::PgClaudeCodePluginRepo;
@@ -63,6 +70,7 @@ use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_redis::RedisLimiter;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
+use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::sandbox::{RunnerError, SpecRef};
 use litellm_ports::secrets::SecretResolver;
@@ -73,11 +81,15 @@ use url::Url;
 
 use futures_util::future::BoxFuture;
 use litellm_app::inference::PromptExpander;
+use litellm_app::jobs::DynJob;
 use litellm_app::license::RuntimeGate;
 use litellm_app::mcp::settings::SettingsService;
 use litellm_app::policy::admin::PolicyAdmin;
 use litellm_app::prompts::sources::PromptSourceError;
-use litellm_app::prompts::{ExternalVersions, PromptService, RepoPromptExpander};
+use litellm_app::prompts::{
+    ExternalVersions, ON_DEMAND_LIMITS, PromptService, PromptSources, PromptSyncJob,
+    PromptSyncStatusService, RepoPromptExpander,
+};
 use litellm_app::sandbox::profiles::SandboxProfileService;
 use litellm_app::secrets::CredentialService;
 use litellm_domain::ids::PromptId;
@@ -86,8 +98,9 @@ use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::prompts::PgPromptRepo;
+use litellm_infra_postgres::resources::PgResourceRepo;
 use litellm_infra_postgres::sandbox_profiles::PgSandboxProfileRepo;
-use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine};
+use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine, RepositorySource};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::platform::PromptVersion;
 use litellm_ports::provider::ProviderRegistry;
@@ -175,6 +188,61 @@ where
         tasks: services.tasks.clone(),
         shutdown: edge.shutdown.clone(),
     })
+}
+
+/// The management routes of the managed vector stores (design §8.11.7). They are part of the
+/// admin side, so an instance that runs the admin role serves them whether or not it serves the
+/// data plane: the stores are read from the database and deleted through the vector store use
+/// cases over a resource service of their own (the deleters are the ones the data plane has).
+fn vector_store_admin_routes(
+    identity: &Identity,
+    pools: &PgPools,
+    snapshot: &SnapshotHandle,
+    providers: &Arc<ProviderRegistry>,
+    provider_credentials: &Arc<dyn CredentialResolver>,
+    resources: VectorStoreResourceParts,
+) -> Router {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let ids: Arc<dyn IdGen> = Arc::new(UlidGen);
+    let service = Arc::new(ManagedResourceService::new(
+        Arc::new(PgResourceRepo::new(pools)),
+        resources.sealer,
+        snapshot.clone(),
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+        resources.deleters,
+        resources.cfg,
+    ));
+    let upstream = Arc::new(VectorStoreUpstream::new(
+        Arc::clone(providers),
+        Arc::clone(provider_credentials),
+        Timeouts::default(),
+    ));
+    let stores = VectorStores::new(
+        Arc::clone(&service),
+        Arc::new(VectorStoresEndpoint::new(Arc::clone(&upstream))),
+        Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&upstream))),
+        upstream,
+        None,
+    );
+    vector_stores::router(
+        identity.admin_auth(),
+        Arc::new(VectorStoreAdmin::new(
+            service,
+            Arc::new(stores),
+            Arc::new(PgAuditSink::new(pools)),
+            clock,
+            ids,
+        )),
+        identity.edge(),
+    )
+}
+
+/// What the managed resource service of the vector store routes is built from.
+pub(crate) struct VectorStoreResourceParts {
+    pub(crate) sealer: Arc<dyn BindingSealer>,
+    pub(crate) deleters: Deleters,
+    pub(crate) cfg: ResourcesConfig,
 }
 
 /// The `/v1/traces*` read routes over the request log (design §8.23.13): inference-key
@@ -286,6 +354,7 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) providers: Arc<ProviderRegistry>,
     pub(crate) provider_credentials: Arc<dyn CredentialResolver>,
     pub(crate) team_sealer: Arc<PgTeamSealer>,
+    pub(crate) vector_store_resources: VectorStoreResourceParts,
 }
 
 /// The management routes of the memories, the hosted skills and the Claude Code plugins
@@ -339,6 +408,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         providers,
         provider_credentials,
         team_sealer,
+        vector_store_resources,
     } = parts;
     let resource_routes = platform_resource_routes(identity, pools, &team_sealer);
     let tools = Arc::new(SearchToolService::new(
@@ -346,6 +416,14 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         UlidGen,
         search_providers,
     ));
+    let vector_store_routes = vector_store_admin_routes(
+        identity,
+        pools,
+        snapshot,
+        &providers,
+        &provider_credentials,
+        vector_store_resources,
+    );
     let search = search_tools::router(identity.admin_auth(), Arc::clone(&tools), identity.edge());
     let probe_routes = search_tools::probe_router(
         identity.admin_auth(),
@@ -364,17 +442,26 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(SearchAllowances::new(PgSearchToolRepo::new(pools), UlidGen)),
         identity.edge(),
     );
+    let prompt_service = Arc::new(PromptService::new(
+        PgPromptRepo::new(pools),
+        MiniJinjaEngine::new(prompt_limits),
+        SnapshotAgentCredentials::new(
+            Arc::clone(credentials),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
+        UlidGen,
+    ));
     let prompt_routes = prompts::router(
         identity.admin_auth(),
-        Arc::new(PromptService::new(
+        Arc::clone(&prompt_service),
+        identity.edge(),
+    );
+    let prompt_sync_routes = prompts::sync_router(
+        identity.admin_auth(),
+        Arc::new(PromptSyncStatusService::new(
+            prompt_service,
             PgPromptRepo::new(pools),
-            MiniJinjaEngine::new(prompt_limits),
-            SnapshotAgentCredentials::new(
-                Arc::clone(credentials),
-                Arc::clone(resolver),
-                snapshot.clone(),
-            ),
-            UlidGen,
         )),
         identity.edge(),
     );
@@ -400,10 +487,58 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(probe_routes)
         .merge(allowance_routes)
         .merge(prompt_routes)
+        .merge(prompt_sync_routes)
+        .merge(vector_store_routes)
         .merge(sandbox_routes)
         .merge(policy_routes)
         .merge(mcp_settings_routes)
         .merge(resource_routes)
+}
+
+/// What the external prompt sync job is assembled from.
+pub(crate) struct PromptSyncParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) pools: &'a PgPools,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) credentials: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) resolver: &'a Arc<Resolver>,
+    pub(crate) snapshot: &'a SnapshotHandle,
+}
+
+/// The leader job that reads the tracked refs of the external-source prompts every
+/// `prompts.sync_interval` (design §8.23.1). A source is reached through the outbound client that
+/// sends to a private network only where `[http] private_networks` allows it, with the credential
+/// of the prompt's own owner.
+pub(crate) fn prompt_sync_job(parts: PromptSyncParts<'_>) -> Box<dyn DynJob> {
+    let PromptSyncParts {
+        cfg,
+        pools,
+        http,
+        credentials,
+        resolver,
+        snapshot,
+    } = parts;
+    let sources = PromptSources::new(
+        PgPromptRepo::new(pools),
+        RepositorySource::new(HttpAgentOutbound::new(
+            Arc::new(http.clone()),
+            cfg.http.private_networks(),
+        )),
+        SnapshotAgentCredentials::new(
+            Arc::clone(credentials),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
+        MiniJinjaEngine::new(cfg.prompts.engine_limits()),
+        UlidGen,
+        ON_DEMAND_LIMITS,
+    );
+    Box::new(PromptSyncJob::new(
+        sources,
+        PgPromptRepo::new(pools),
+        SystemClock,
+        cfg.prompts.sync_interval,
+    ))
 }
 
 /// The harness session service over PostgreSQL, the sandbox runner and the sandbox billing.

@@ -11,6 +11,7 @@ pub mod reconcile;
 mod rewrite;
 mod service;
 pub mod storage_meter;
+pub mod vector_store_admin;
 pub mod vector_store_api;
 pub mod vector_stores;
 

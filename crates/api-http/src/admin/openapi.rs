@@ -726,6 +726,9 @@ pub struct GrantBody {
         super::users::UserPatchBody,
         super::users::UserUnblockReply,
         super::users::UserView,
+        super::vector_stores::VectorStoreView,
+        super::prompts::PromptSyncSourceView,
+        super::prompts::PromptSyncStatusReply,
 
     )),
     tags(
@@ -5030,6 +5033,42 @@ const TABLE_ROUTES: &[TableRoute] = &[
         Request::None,
         Reply::Ok("ClaudeCodePluginView"),
         headers(No, Required, false),
+    ),
+    (
+        "GET",
+        "/admin/v1/vector-stores",
+        "vector-stores",
+        "list",
+        Request::None,
+        Reply::Page("VectorStoreView"),
+        NO_HEADERS,
+    ),
+    (
+        "GET",
+        "/admin/v1/vector-stores/{id}",
+        "vector-stores",
+        "read",
+        Request::None,
+        Reply::Ok("VectorStoreView"),
+        NO_HEADERS,
+    ),
+    (
+        "DELETE",
+        "/admin/v1/vector-stores/{id}",
+        "vector-stores",
+        "remove",
+        Request::None,
+        Reply::NoContent,
+        NO_HEADERS,
+    ),
+    (
+        "GET",
+        "/admin/v1/prompts/sync-status",
+        "prompts",
+        "sync_status",
+        Request::None,
+        Reply::Ok("PromptSyncStatusReply"),
+        NO_HEADERS,
     ),
 ];
 

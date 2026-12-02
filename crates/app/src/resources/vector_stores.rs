@@ -15,7 +15,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId, VectorStoreId};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::managed::ownership::{client_visible, visible};
-use litellm_domain::responses::Access;
+use litellm_domain::responses::{Access, Viewer};
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::state::managed_resource::{
@@ -519,6 +519,11 @@ fn stored_of(row: &ResourceRow) -> Stored {
     })
 }
 
+/// The name a client gave the store, as the gateway row keeps it.
+pub(super) fn store_name(row: &ResourceRow) -> Option<String> {
+    stored_of(row).name
+}
+
 fn internal(_: serde_json::Error) -> AppError {
     AppError::Internal("a vector store answer could not be encoded")
 }
@@ -678,12 +683,25 @@ impl VectorStores {
         principal: &Principal,
         raw: &str,
     ) -> Result<files::DeleteResponse, AppError> {
-        let row = self.store_row(principal, raw).await?;
+        self.delete_as(&viewer_of(principal), raw).await
+    }
+
+    /// [`delete`](Self::delete) for a caller already reduced to a viewer: the management API acts
+    /// as the store's owner after it has authorized the administrator against that owner.
+    pub async fn delete_as(
+        &self,
+        viewer: &Viewer,
+        raw: &str,
+    ) -> Result<files::DeleteResponse, AppError> {
+        let row = self.resources.get_as(raw, viewer).await?;
+        if row.kind != VectorStoresEndpoint::KIND {
+            return Err(AppError::NotFound);
+        }
         self.resources
-            .authorize_delete(row.id.as_str(), principal)
+            .authorize_delete_as(row.id.as_str(), viewer)
             .await?;
         self.cascade(&row.id).await?;
-        self.resources.delete(row.id.as_str(), principal).await?;
+        self.resources.delete_as(row.id.as_str(), viewer).await?;
         Ok(files::DeleteResponse {
             id: row.id.to_string(),
             deleted: true,

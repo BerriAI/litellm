@@ -999,7 +999,8 @@
         "/admin/v1/prompts",
         "/admin/v1/prompts/{id}",
         "/admin/v1/prompts/{prompt_id}/versions",
-        "/admin/v1/prompts/convert-dotprompt"
+        "/admin/v1/prompts/convert-dotprompt",
+        "/admin/v1/prompts/sync-status"
       ],
       "depends": [
         "P9"
@@ -1054,7 +1055,9 @@
       "id": "vector-stores",
       "path": "/vector-stores",
       "group": "dashboard",
-      "requires": [],
+      "requires": [
+        "vector_stores:read"
+      ],
       "gated": [],
       "functions": [
         "register_create_edit_delete",
@@ -1062,7 +1065,10 @@
         "retrieval_test",
         "credentials_selector"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/vector-stores",
+        "/admin/v1/vector-stores/{id}"
+      ],
       "depends": [
         "P9"
       ]

@@ -1330,3 +1330,237 @@ async fn a_key_without_the_admin_read_scope_lists_nothing_whatever_its_owner_may
     })
     .await;
 }
+
+fn status_service(env: &Env) -> litellm_app::prompts::PromptSyncStatusService<Svc, PgPromptRepo> {
+    litellm_app::prompts::PromptSyncStatusService::new(
+        Arc::new(PromptService::new(
+            PgPromptRepo::new(&env.pools),
+            MiniJinjaEngine::new(EngineLimits::default()),
+            SharedCreds(Arc::new(Creds::default())),
+            UlidGen,
+        )),
+        PgPromptRepo::new(&env.pools),
+    )
+}
+
+async fn elected(env: &Env, epoch: i64) -> litellm_ports::jobs::LeaderLease {
+    sqlx::query!(
+        "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, $2)
+         ON CONFLICT (job_name) DO UPDATE SET leader_epoch = EXCLUDED.leader_epoch",
+        litellm_app::prompts::PROMPT_EXTERNAL_SYNC.0,
+        epoch
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    litellm_ports::jobs::LeaderLease {
+        job: litellm_app::prompts::PROMPT_EXTERNAL_SYNC,
+        epoch: litellm_ports::jobs::LeaderEpoch(u64::try_from(epoch).unwrap()),
+        instance: litellm_domain::ids::InstanceId::new(Ulid::new()),
+        last_started: None,
+    }
+}
+
+fn run_of(
+    prompt: PromptId,
+    at: i64,
+    failed: u32,
+    cause: Option<&'static str>,
+) -> litellm_ports::platform::PromptSyncRun {
+    let moment = jiff::Timestamp::from_second(at).unwrap();
+    litellm_ports::platform::PromptSyncRun {
+        prompt,
+        started_at: moment,
+        finished_at: moment,
+        refs: 2,
+        failed_refs: failed,
+        cause,
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_sync_status_lists_the_external_prompts_a_caller_may_read_and_nothing_else() {
+    use litellm_app::prompts::PromptSyncStatusFlows;
+    bounded(async {
+        let env = env("prompt_sync_status_scope").await;
+        let config = gitlab_config("https://git.example.com/api/v4");
+        let own = env
+            .svc
+            .create_sourced(&env.admin_a, sourced(env.org_a(), "own", config.clone()))
+            .await
+            .unwrap();
+        let theirs = env
+            .svc
+            .create_sourced(
+                &env.admin_b,
+                sourced(Some(OrgId::new(env.b.org)), "theirs", config.clone()),
+            )
+            .await
+            .unwrap();
+        make(&env, &env.admin_a, env.org_a(), "inline").await;
+        let status = status_service(&env);
+
+        let seen = |sources: Vec<litellm_app::prompts::PromptSyncSource>| {
+            sources
+                .into_iter()
+                .map(|source| source.prompt.id)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            seen(status.status(&env.admin_a).await.unwrap()),
+            BTreeSet::from([own.id]),
+            "an org admin sees its own external prompts, not inline ones and not another org's"
+        );
+        assert_eq!(
+            seen(status.status(&env.admin_b).await.unwrap()),
+            BTreeSet::from([theirs.id])
+        );
+        assert_eq!(
+            seen(status.status(&env.platform).await.unwrap()),
+            BTreeSet::from([own.id, theirs.id])
+        );
+        let bare = Actor {
+            subject: Subject {
+                caller: Caller::Session {
+                    user: UserId::new(Ulid::new()),
+                },
+                grants: Vec::new(),
+            },
+            audit_id: "test".to_owned(),
+        };
+        assert!(status.status(&bare).await.unwrap().is_empty());
+        let no_admin_scope = Actor {
+            subject: Subject {
+                caller: Caller::Key {
+                    key: ApiKeyId::new(Ulid::new()),
+                    scopes: BTreeSet::from([KeyScope::Inference]),
+                    owner_user: Some(UserId::new(env.a.user)),
+                },
+                grants: vec![RoleGrant {
+                    role: Role::OrgAdmin,
+                    scope: RoleScope::Org(OrgId::new(env.a.org)),
+                }],
+            },
+            audit_id: "test".to_owned(),
+        };
+        assert!(
+            status.status(&no_admin_scope).await.unwrap().is_empty(),
+            "a key without the admin read scope sees nothing"
+        );
+        let own_state = status.status(&env.admin_a).await.unwrap().remove(0).state;
+        assert_eq!(own_state, None, "before the first sync there is no state");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_last_sync_of_a_prompt_keeps_the_time_of_its_last_success_through_failures() {
+    use litellm_app::prompts::PromptSyncStatusFlows;
+    use litellm_ports::platform::PromptSyncRepo;
+    bounded(async {
+        let env = env("prompt_sync_status_runs").await;
+        let own = env
+            .svc
+            .create_sourced(
+                &env.admin_a,
+                sourced(
+                    env.org_a(),
+                    "own",
+                    gitlab_config("https://git.example.com/api/v4"),
+                ),
+            )
+            .await
+            .unwrap();
+        let status = status_service(&env);
+        let repo = PgPromptRepo::new(&env.pools);
+        let lease = elected(&env, 1).await;
+        let state = || async {
+            status
+                .status(&env.admin_a)
+                .await
+                .unwrap()
+                .remove(0)
+                .state
+                .expect("a sync was recorded")
+        };
+
+        repo.record_run(
+            &lease,
+            &run_of(own.id, 1_000, 2, Some("source_unavailable")),
+        )
+        .await
+        .unwrap();
+        let failed = state().await;
+        assert_eq!(
+            (
+                failed.refs,
+                failed.failed_refs,
+                failed.error_summary.as_deref()
+            ),
+            (2, 2, Some("source_unavailable"))
+        );
+        assert_eq!(failed.last_success_at, None, "it never fully succeeded");
+
+        repo.record_run(&lease, &run_of(own.id, 2_000, 0, None))
+            .await
+            .unwrap();
+        let healed = state().await;
+        assert_eq!((healed.failed_refs, healed.error_summary), (0, None));
+        let success = jiff::Timestamp::from_second(2_000).unwrap();
+        assert_eq!(healed.last_success_at, Some(success));
+
+        repo.record_run(&lease, &run_of(own.id, 3_000, 1, Some("invalid_content")))
+            .await
+            .unwrap();
+        let again = state().await;
+        assert_eq!(again.error_summary.as_deref(), Some("invalid_content"));
+        assert_eq!(
+            again.finished_at,
+            jiff::Timestamp::from_second(3_000).unwrap()
+        );
+        assert_eq!(
+            again.last_success_at,
+            Some(success),
+            "the last success is kept"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_deposed_leader_records_no_sync_result() {
+    use litellm_ports::platform::PromptSyncRepo;
+    bounded(async {
+        let env = env("prompt_sync_status_fenced").await;
+        let own = env
+            .svc
+            .create_sourced(
+                &env.admin_a,
+                sourced(
+                    env.org_a(),
+                    "own",
+                    gitlab_config("https://git.example.com/api/v4"),
+                ),
+            )
+            .await
+            .unwrap();
+        let repo = PgPromptRepo::new(&env.pools);
+        let deposed = elected(&env, 1).await;
+        let _current = elected(&env, 2).await;
+        let refused = repo
+            .record_run(&deposed, &run_of(own.id, 1_000, 0, None))
+            .await;
+        assert!(
+            matches!(refused, Err(litellm_ports::jobs::JobError::Fenced { .. })),
+            "{refused:?}"
+        );
+        assert!(repo.standings(&[own.id]).await.unwrap().is_empty());
+        env.close().await;
+    })
+    .await;
+}

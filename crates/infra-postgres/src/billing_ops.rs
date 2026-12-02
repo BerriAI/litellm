@@ -3,15 +3,15 @@
 //! The resolution itself is the ledger's own transaction (`PgBillingRepo::resolve`). Operations
 //! that left the main table for the archive are not listed: an archived operation is final.
 
-use litellm_domain::ids::{OperationId, OrgId, RequestId};
+use litellm_domain::ids::{InstanceId, OperationId, OrgId, RequestId};
 use litellm_domain::money::Money;
 use litellm_ports::billing_ops::{
-    BillingOpsRepo, CaptureCheck, OperationFilter, OperationView, ResolutionView,
+    BillingOpsRepo, CaptureCheck, OperationFilter, OperationView, ResolutionView, WorkerFacts,
 };
 use litellm_ports::tenancy::TenancyError;
 use sqlx::PgPool;
 
-use crate::ids::{from_uuid, to_uuid};
+use crate::ids::{from_uuid, to_uuid, ts_from_micros};
 use crate::pools::PgPools;
 use crate::tenancy::persistence;
 
@@ -91,6 +91,29 @@ impl BillingOpsRepo for PgBillingOpsRepo {
                 resolution: None,
             })
             .collect())
+    }
+
+    async fn worker_facts(&self, id: OperationId) -> Result<Option<WorkerFacts>, TenancyError> {
+        let row = sqlx::query!(
+            r#"SELECT COALESCE(taken_over_from, lease_owner) AS owner,
+                      (extract(epoch from taken_over_at) * 1000000)::bigint AS "taken_over_us"
+                 FROM billing_operations WHERE id = $1"#,
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?;
+        row.map(|r| {
+            Ok(WorkerFacts {
+                owner: r.owner.map(|owner| InstanceId::new(from_uuid(owner))),
+                taken_over_at: r
+                    .taken_over_us
+                    .map(ts_from_micros)
+                    .transpose()
+                    .map_err(persistence)?,
+            })
+        })
+        .transpose()
     }
 
     async fn get(&self, id: OperationId) -> Result<Option<OperationView>, TenancyError> {

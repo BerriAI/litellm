@@ -59,6 +59,16 @@ pub struct CaptureCheck {
     pub ratio: Option<Money>,
 }
 
+/// Who held the lease of an operation before its first take-over, and when that was: the inputs of
+/// the "worker is gone" check that precedes a manual resolution (design §8.7). `owner` is the
+/// lease owner as it stood before the take-over, or the current one when the lease was never
+/// taken over; `None` when no instance ever held it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerFacts {
+    pub owner: Option<litellm_domain::ids::InstanceId>,
+    pub taken_over_at: Option<jiff::Timestamp>,
+}
+
 pub trait BillingOpsRepo: Send + Sync {
     fn list(
         &self,
@@ -69,6 +79,12 @@ pub trait BillingOpsRepo: Send + Sync {
         &self,
         id: OperationId,
     ) -> impl Future<Output = Result<Option<OperationView>, TenancyError>> + Send;
+
+    /// The worker facts of operation `id`; `None` when there is no such operation.
+    fn worker_facts(
+        &self,
+        id: OperationId,
+    ) -> impl Future<Output = Result<Option<WorkerFacts>, TenancyError>> + Send;
 
     /// The checks of the UTC days `[from, to)`, newest day first.
     fn capture_checks(

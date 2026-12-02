@@ -69,6 +69,7 @@ pub mod tenant_objects;
 pub mod tools;
 pub mod ui_plugins;
 pub mod users;
+pub mod vector_stores;
 
 use std::str::FromStr;
 use std::sync::Arc;

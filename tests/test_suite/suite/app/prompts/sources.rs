@@ -700,3 +700,66 @@ async fn a_prompt_service_answer_that_cannot_be_a_plain_template_is_refused() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_sync_job_records_each_prompts_result_with_a_fixed_word_and_never_the_source_text() {
+    use litellm_app::jobs::Job;
+    use litellm_ports::platform::PromptSyncRepo;
+    const SOURCE_TEXT: &str = "canary-source-answer-51f0";
+    bounded(async {
+        let env = env("psrc_sync_job").await;
+        let peer = Peer::start(Mode::Text(PROMPT.to_owned())).await;
+        let tracked = env.gitlab(&peer, &["main"], json!({})).await;
+        let untracked = env.gitlab(&peer, &[], json!({})).await;
+        sqlx::query!(
+            "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, 1)
+             ON CONFLICT (job_name) DO UPDATE SET leader_epoch = 1",
+            litellm_app::prompts::PROMPT_EXTERNAL_SYNC.0
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let lease = litellm_ports::jobs::LeaderLease {
+            job: litellm_app::prompts::PROMPT_EXTERNAL_SYNC,
+            epoch: litellm_ports::jobs::LeaderEpoch(1),
+            instance: litellm_domain::ids::InstanceId::new(Ulid::new()),
+            last_started: None,
+        };
+        let job = litellm_app::prompts::PromptSyncJob::new(
+            test_sources(&env.pools, Arc::clone(&env.creds), SYNC),
+            PgPromptRepo::new(&env.pools),
+            litellm_app::SystemClock,
+            Duration::from_secs(300),
+        );
+        job.run_once(&lease).await.unwrap();
+        let ok = env.repo.standings(&[tracked, untracked]).await.unwrap();
+        assert_eq!(
+            ok.len(),
+            1,
+            "a prompt that tracks no ref has nothing to sync"
+        );
+        assert_eq!((ok[0].prompt, ok[0].state.failed_refs), (tracked, 0));
+        assert!(ok[0].state.last_success_at.is_some());
+
+        peer.set(Mode::Text(SOURCE_TEXT.to_owned()));
+        job.run_once(&lease).await.unwrap();
+        let bad = env.repo.standings(&[tracked]).await.unwrap();
+        assert_eq!(
+            bad[0].state.error_summary.as_deref(),
+            Some("invalid_content")
+        );
+        assert!(!format!("{bad:?}").contains(SOURCE_TEXT));
+        assert_eq!(bad[0].state.last_success_at, ok[0].state.last_success_at);
+
+        peer.set(Mode::Status(500));
+        job.run_once(&lease).await.unwrap();
+        let down = env.repo.standings(&[tracked]).await.unwrap();
+        assert_eq!(
+            down[0].state.error_summary.as_deref(),
+            Some("source_unavailable")
+        );
+        env.close().await;
+    })
+    .await;
+}

@@ -591,6 +591,11 @@ impl AdminRig {
                 PgIdempotencyRepo::new(&base.pools),
                 UlidGen,
                 litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+                Arc::new(litellm_app::billing::HeartbeatWorkerCheck::new(
+                    litellm_infra_postgres::instances::PgInstanceRegistry::new(&base.pools),
+                    litellm_app::SystemClock,
+                    Duration::from_secs(600),
+                )),
             )),
             public_edge.clone(),
         ));
