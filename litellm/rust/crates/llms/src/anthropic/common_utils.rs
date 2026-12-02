@@ -1062,7 +1062,7 @@ pub fn map_messages(
     map_known_runs(messages, known)
         .into_iter()
         .filter_map(|message| match message {
-            Recognized::Unrecognized(message) => raw(message).map(reparsed),
+            Recognized::Unrecognized(message) => raw(message).map(parse_message),
             known => Some(known),
         })
         .collect()
@@ -1083,7 +1083,7 @@ pub fn map_messages_rejecting_emptied(
     Ok(kept)
 }
 
-fn reparsed(message: Value) -> Recognized<Message> {
+fn parse_message(message: Value) -> Recognized<Message> {
     match Message::deserialize(&message) {
         Ok(parsed) => Recognized::Known(parsed),
         Err(_) => Recognized::Unrecognized(message),

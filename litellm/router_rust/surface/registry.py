@@ -132,6 +132,7 @@ from litellm.types.router import (
     validate_litellm_params_strictly,
 )
 from litellm.types.utils import (
+    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
@@ -156,7 +157,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.steps.prerouting import PreRoutingStrategies
     from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.utils import ModelInfo as ModelMapInfo
 
 # The PTU share teams and the team ceilings read so far.
@@ -470,14 +471,14 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     """The ``model_info`` a deployment contributes to ``litellm.model_cost``
     (``_deployment_model_cost_payload``): its model_info, its custom pricing, then the inherited rates."""
     declared: Final = dict(_MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True)))
+    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     custom_pricing: Final = {
         field: value
-        for field in CustomPricingLiteLLMParams.model_fields
-        if (value := deployment.litellm_params.get(field)) is not None
+        for field, value in params.items()
+        if field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field)
     }
     backend_model: Final = cost_map_backend_model(deployment)
     provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider
-    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     priced: Final = {**declared, **custom_pricing}
     profile_backend: Final = bool(
         params.get("model_id")

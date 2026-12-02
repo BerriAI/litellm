@@ -1,3 +1,4 @@
+import asyncio
 import email.policy
 import io
 import itertools
@@ -26,6 +27,7 @@ import litellm
 from litellm import CreateFileRequest, Router
 from litellm.constants import ANTHROPIC_DEFAULT_FILE_LIST_LIMIT
 from litellm.files.types import FileContentStreamingResult
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import extract_file_data
 from litellm.llms.openai.common_utils import CreatedOnSomeDeployments
@@ -1579,6 +1581,42 @@ async def _route_alias_upload(llm_router: Router, file: FileTypes) -> None:
         custom_llm_provider="openai",
         model="gpt-5.4-nano-batch",
     )
+
+
+class _FirstLoggedId(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.id: Final[asyncio.Future[object]] = asyncio.get_running_loop().create_future()
+
+    async def async_log_success_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if not self.id.done():
+            self.id.set_result(getattr(response_obj, "id", None))
+
+
+@pytest.mark.asyncio
+async def test_model_routed_upload_is_logged_under_the_file_id_the_caller_receives(
+    uploads_at_the_provider: Collection[ExtractedFileData], monkeypatch: pytest.MonkeyPatch
+):
+    logged: Final = _FirstLoggedId()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+
+    uploaded: Final = await route_create_file(
+        llm_router=_router_with_executed_batch_model(),
+        _create_file_request=CreateFileRequest(file=("batch.jsonl", b"{}\n", "application/jsonl"), purpose="batch"),
+        purpose="batch",
+        proxy_logging_obj=MagicMock(get_proxy_hook=MagicMock(return_value=None)),
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+        target_model_names_list=[],
+        is_router_model=False,
+        router_model=None,
+        custom_llm_provider="openai",
+        model="gpt-5.4-nano-batch",
+    )
+
+    assert uploaded.id != "file-kept"
+    assert await asyncio.wait_for(logged.id, timeout=5) == uploaded.id
 
 
 MALFORMED_TRAILING_BATCH_CONTENT: Final = (

@@ -248,7 +248,7 @@ fn a_terminal_hook_failure_is_reported_once_and_never_replays_callbacks(
 
 #[rstest]
 #[case::preparation(HookScript::FailBegin, OpScript::Respond)]
-#[case::native_decode(HookScript::Plain, OpScript::RejectRequestNatively)]
+#[case::rust_decode(HookScript::Plain, OpScript::RejectRequestInRust)]
 #[case::python_decode(HookScript::Plain, OpScript::RaiseRequestPython)]
 fn startup_failures_release_the_factory_without_constructing_a_machine(
     #[from(interpreter)] _python: Interpreter,
@@ -556,7 +556,7 @@ struct Classification {
     op: OpScript,
     classifier_fails: bool,
     message: &'static str,
-    native_context: Option<&'static str>,
+    rust_context: Option<&'static str>,
     steps: &'static [&'static str],
 }
 
@@ -566,15 +566,15 @@ struct Classification {
     op: OpScript::Respond,
     classifier_fails: false,
     message: "classified: provider exploded",
-    native_context: None,
+    rust_context: None,
     steps: &["project", "classify:provider exploded"],
 })]
 #[case::host_op_rejection(Classification {
     provider_fails: false,
-    op: OpScript::RejectNatively,
+    op: OpScript::RejectInRust,
     classifier_fails: false,
     message: "classified: op rejected",
-    native_context: None,
+    rust_context: None,
     steps: &["project", "op:sign", "classify:op rejected"],
 })]
 #[case::host_op_python_exception(Classification {
@@ -582,7 +582,7 @@ struct Classification {
     op: OpScript::RaisePython,
     classifier_fails: false,
     message: "op failed",
-    native_context: None,
+    rust_context: None,
     steps: &["project", "op:sign"],
 })]
 #[case::failing_classifier(Classification {
@@ -590,10 +590,10 @@ struct Classification {
     op: OpScript::Respond,
     classifier_fails: true,
     message: "classifier failed",
-    native_context: Some("provider exploded"),
+    rust_context: Some("provider exploded"),
     steps: &["project", "classify:provider exploded"],
 })]
-fn a_native_failure_is_classified_once_and_a_python_exception_is_raised_as_is(
+fn a_rust_failure_is_classified_once_and_a_python_exception_is_raised_as_is(
     #[from(interpreter)] _python: Interpreter,
     #[case] case: Classification,
     #[values(false, true)] asynchronous: bool,
@@ -604,7 +604,7 @@ fn a_native_failure_is_classified_once_and_a_python_exception_is_raised_as_is(
             op,
             classifier_fails,
             message,
-            native_context,
+            rust_context,
             steps,
         } = case;
         let log = Log::default();
@@ -628,7 +628,7 @@ fn a_native_failure_is_classified_once_and_a_python_exception_is_raised_as_is(
         );
         let error = result.unwrap_err();
         assert_eq!(error.value(py).to_string(), message);
-        match native_context {
+        match rust_context {
             Some(context) => {
                 assert!(error.is_instance_of::<PyTypeError>(py));
                 let chained = error.context(py).unwrap();

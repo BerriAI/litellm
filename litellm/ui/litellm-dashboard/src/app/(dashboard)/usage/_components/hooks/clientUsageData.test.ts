@@ -60,6 +60,19 @@ describe("client usage from request logs", () => {
     expect(identifyUsageClient(agent, [])).toBe(expected);
   });
 
+  it("should aggregate only matching budgetable tools in the selected scope", () => {
+    const rows = [
+      log({ request_id: "cursor", metadata: { user_agent: "Cursor/1.2" } }),
+      log({ request_id: "custom", metadata: null, request_tags: ["User-Agent: CustomClient/0.1"] }),
+      log({ request_id: "untagged", metadata: null, request_tags: [] }),
+    ];
+    const result = (client: ClientUsageScope["client"]) =>
+      clientUsageFromLogs(page(rows), { ...scope, client, fromToolBudget: true }).data.metadata?.total_api_requests;
+    expect(result("cursor")).toBe(1);
+    expect(result("user-agent:customclient")).toBe(1);
+    expect(result("all")).toBe(2);
+  });
+
   it("should preserve recorded totals, local days, model groups, providers and measured latency", () => {
     const result = clientUsageFromLogs(page([log(), log({ request_id: "request-2", status: "failure" })]), scope);
     expect(result.error).toBeNull();

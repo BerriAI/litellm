@@ -160,8 +160,8 @@ impl VertexLoginService {
             None => adc::locate(&*self.environment),
         };
         let key = match (&credentials, &adc) {
-            (Some(text), _) => CredentialCacheKey::versioned(text),
-            (None, Some(file)) => CredentialCacheKey::versioned(&file.path),
+            (Some(text), _) => CredentialCacheKey::for_credentials(text),
+            (None, Some(file)) => CredentialCacheKey::for_credentials(&file.path),
             (None, None) => CredentialCacheKey::metadata(),
         };
         // Python's `load_auth` loads, mints the first token and resolves the project, and logs
@@ -200,7 +200,7 @@ impl VertexLoginService {
             false => failure.into(),
         })?;
         let project_id = project
-            .or(source.project_id().await.ok())
+            .or(source.fetch_project_id().await.ok())
             .filter(|project| !project.is_empty())
             .ok_or_else(|| {
                 credentials_failed(value_failure("Could not resolve project_id").into())
@@ -997,7 +997,7 @@ mod tests {
         #[case] env: &[(&'static str, &str)],
         #[case] found_project: Option<&'static str>,
         #[case] expected: Result<&str, &str>,
-        #[case] asked: usize,
+        #[case] expected_calls: usize,
     ) {
         let google = google.await;
         let directory = tempfile::tempdir().unwrap();
@@ -1028,7 +1028,7 @@ mod tests {
             *fake.resource_manager_urls.lock().unwrap(),
             vec![
                 "https://cloudresourcemanager.googleapis.com/v1/projects/123456".to_owned();
-                asked
+                expected_calls
             ]
         );
     }
@@ -1202,7 +1202,7 @@ mod tests {
     struct Errors(Arc<Mutex<Vec<String>>>);
 
     impl litellm_tracing::Sink for Errors {
-        fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
             *metadata.level() == litellm_tracing::Level::ERROR
         }
 

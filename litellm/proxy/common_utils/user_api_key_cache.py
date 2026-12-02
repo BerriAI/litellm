@@ -16,7 +16,7 @@ from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec, CacheVal
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject
 from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.redis.stores.connection import connect
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -115,7 +115,7 @@ class UserApiKeyCache:
     ) -> object:
         try:
             return await self._store.team_fields(key, fields, user_id)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error("UserApiKeyCache.get_team_fields failed for key=%r: %s", key.key, e)
             return None
 
@@ -129,7 +129,7 @@ class UserApiKeyCache:
     async def get_team_snapshot(self, key: AuthObject) -> tuple[LiteLLM_TeamTableCachedObj, TeamRoster | None] | None:
         try:
             snapshot: Final = await self._store.team_snapshot(key)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error("UserApiKeyCache.get_team_snapshot failed for key=%r: %s", key.key, e)
             return None
         if snapshot is None:
@@ -220,7 +220,7 @@ class UserApiKeyCache:
     ) -> object:
         try:
             cached: Final = self._store.get_local(key) if local_only else self._store.get_sync(key)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error("UserApiKeyCache.get_cache failed for key=%r: %s", key.key, e)
             return None
         return self._decoded(_CACHED_VALUE.validate_python(cached), key, model_type, "get_cache")
@@ -237,7 +237,7 @@ class UserApiKeyCache:
         store: Final = self._store
         try:
             cached: Final = store.get_local(key) if local_only or not store.has_redis else await store.get(key)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error("UserApiKeyCache.async_get_cache failed for key=%r: %s", key.key, e)
             return None
         return self._decoded(_CACHED_VALUE.validate_python(cached), key, model_type, "async_get_cache")

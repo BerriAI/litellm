@@ -18,12 +18,12 @@ const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
 /// The one proxy header the auth core reads, so the caller check decides on it.
 pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
-/// The proxy headers the native call reads as Python does.
+/// The proxy headers the Rust call reads as Python does.
 const SERVED_PROXY_HEADERS: [&str; 3] = [CALL_ID, TEAM_HEADER, INCLUDE_COST_HEADER];
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
-/// The native app serves `POST /v1/messages` and nothing else, and not even that when a setting
+/// The Rust app serves `POST /v1/messages` and nothing else, and not even that when a setting
 /// Python reads only there is on.
 pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
     if request.method != Method::POST || request.uri.path() != MESSAGES {
@@ -33,7 +33,7 @@ pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
 }
 
 /// With `use_x_forwarded_for` off, the client's address is the one Python's server resolved, which
-/// reads `x-forwarded-for` from a peer the operator trusts, and the native app does not know that
+/// reads `x-forwarded-for` from a peer the operator trusts, and the Rust app does not know that
 /// trust. So a request that sends the header is left to Python when its address decides
 /// anything: the address `allowed_ips` checks, or the one a callback that reads
 /// `HostFact::TrustedClientAddress` logs.
@@ -42,7 +42,7 @@ pub(super) fn forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
         return None;
     }
     if admit.allowlists.client_addresses.reads_address() {
-        return Some(addressed());
+        return Some(allowed_ips_reason());
     }
     registration::reads(&admit.config, HostFact::TrustedClientAddress)
         .then(|| Reason::new(Refused::Headers, "litellm_settings.callbacks"))
@@ -55,7 +55,7 @@ fn is_forwarded_untrusted(admit: &Admit, request: &Parts) -> bool {
         && request.headers.contains_key(FORWARDED_FOR)
 }
 
-fn addressed() -> Reason {
+fn allowed_ips_reason() -> Reason {
     Reason::new(Refused::Headers, "general_settings.allowed_ips")
 }
 
@@ -76,7 +76,7 @@ pub(super) fn scrape_forwarded_for(admit: &Admit, request: &Parts) -> Option<Rea
     (!prometheus::is_open(&admit.config)
         && is_forwarded_untrusted(admit, request)
         && admit.allowlists.client_addresses.reads_address())
-    .then(addressed)
+    .then(allowed_ips_reason)
 }
 
 pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
@@ -140,7 +140,7 @@ fn is_coding_agent(user_agent: &str) -> bool {
             .any(|prefix| user_agent.starts_with(prefix))
 }
 
-/// The proxy turns `drop_params` on for a coding agent unless the setting is set, and the native
+/// The proxy turns `drop_params` on for a coding agent unless the setting is set, and the Rust
 /// app only reads the setting.
 fn defaults_differ_for_a_coding_agent(settings: &LiteLlmSettings) -> bool {
     settings.drop_params.is_none()

@@ -161,7 +161,7 @@ struct Held {
     output_multiplier: i64,
 }
 
-pub fn bound(source: &impl RowSource, query: &BoundQuery) -> Bound {
+pub fn estimate_cost_bound(source: &impl RowSource, query: &BoundQuery) -> Bound {
     let BoundPolicy::Legacy = query.policy;
     let request = &query.request;
     let per_model = |estimate: &dyn Fn(&Shape<'_>, &Held) -> Option<f64>| {
@@ -362,13 +362,13 @@ impl<'a> Shape<'a> {
     fn cache_read_rate(&self) -> Option<f64> {
         let text = self.highest_deployment_rate(&Meter::CACHE_READ)?;
         Some(
-            self.listed(AUDIO_CACHE_READ)
+            self.listed_rates(AUDIO_CACHE_READ)
                 .fold(text, |highest, rate| highest.max(rate)),
         )
     }
 
     /// `_listed_rates`: the base price of `meter` in every table that lists it
-    fn listed(&self, meter: Meter) -> impl Iterator<Item = f64> + '_ {
+    fn listed_rates(&self, meter: Meter) -> impl Iterator<Item = f64> + '_ {
         let own = self.own(&meter);
         own.into_iter().chain(
             self.deployments
@@ -604,7 +604,7 @@ mod parity {
         };
         let (request, requested_output, output_multiplier) =
             caps(&case["body"], case["route"].as_str().unwrap());
-        bound(
+        estimate_cost_bound(
             &source,
             &BoundQuery {
                 models: vec![BoundModel {
@@ -772,7 +772,7 @@ mod tests {
     ) {
         let source = TestSource::default();
         assert_eq!(
-            bound(
+            estimate_cost_bound(
                 &source,
                 &query(counted, vec![group(Some(1.0), Some(4.0))], requested)
             )
@@ -789,7 +789,7 @@ mod tests {
         #[case] expected: Option<f64>,
     ) {
         assert_eq!(
-            bound(
+            estimate_cost_bound(
                 &TestSource::default(),
                 &query(Some(10), vec![shape], capped(5))
             )
@@ -802,7 +802,7 @@ mod tests {
     fn a_row_without_an_input_rate_holds_an_empty_prompt_at_nothing() {
         let source =
             TestSource::with_row("output_only", priced(&[(Meter::TEXT_OUTPUT, BASE, 4.0)]));
-        let bound = bound(
+        let bound = estimate_cost_bound(
             &source,
             &query(Some(0), vec![row("output_only")], capped(5)),
         );
@@ -824,7 +824,7 @@ mod tests {
             deployments: vec![],
         };
         assert_eq!(
-            bound(
+            estimate_cost_bound(
                 &TestSource::default(),
                 &query(Some(0), vec![shape], capped(DEFAULT_MAX_OUTPUT_TOKENS + 1))
             )
@@ -836,7 +836,7 @@ mod tests {
     #[rstest]
     fn each_model_holds_its_own_output_caps() {
         let source = TestSource::default();
-        let bound = bound(
+        let bound = estimate_cost_bound(
             &source,
             &BoundQuery {
                 models: vec![
@@ -861,7 +861,7 @@ mod tests {
     fn the_hold_is_the_highest_shape_and_model() {
         let source =
             TestSource::with_row("cheap", text_row(1.0, 1.0)).and_row("dear", text_row(2.0, 8.0));
-        let bound = bound(
+        let bound = estimate_cost_bound(
             &source,
             &BoundQuery {
                 models: vec![
@@ -911,7 +911,7 @@ mod tests {
             ..capped(5)
         };
         assert_eq!(
-            bound(&source, &query(counted, vec![row("banded")], requested)).max,
+            estimate_cost_bound(&source, &query(counted, vec![row("banded")], requested)).max,
             expected
         );
     }
@@ -931,7 +931,7 @@ mod tests {
             request: gemini(false, false),
             ..capped(5)
         };
-        let bound = bound(&source, &query(Some(200), vec![shape], requested));
+        let bound = estimate_cost_bound(&source, &query(Some(200), vec![shape], requested));
         assert_eq!(
             (bound.max, bound.input_floor),
             (Some(200.0 * 3.0 + 5.0 * 9.0), Some(600.0))
@@ -956,7 +956,7 @@ mod tests {
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(10), vec![shape], requested)).input_floor,
+            estimate_cost_bound(&source, &query(Some(10), vec![shape], requested)).input_floor,
             expected
         );
     }
@@ -970,7 +970,7 @@ mod tests {
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(0), vec![shape], requested)).input_floor,
+            estimate_cost_bound(&source, &query(Some(0), vec![shape], requested)).input_floor,
             Some(0.0)
         );
     }
@@ -1003,7 +1003,8 @@ mod tests {
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(10), vec![row("cached")], requested)).input_floor,
+            estimate_cost_bound(&source, &query(Some(10), vec![row("cached")], requested))
+                .input_floor,
             expected
         );
     }
@@ -1022,7 +1023,7 @@ mod tests {
             ..capped(0)
         };
         assert_eq!(
-            bound(
+            estimate_cost_bound(
                 &source,
                 &query(Some(10), vec![row("unwindowed")], requested)
             )
@@ -1047,7 +1048,7 @@ mod tests {
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(0), vec![shape], requested)).input_floor,
+            estimate_cost_bound(&source, &query(Some(0), vec![shape], requested)).input_floor,
             None
         );
     }
@@ -1063,7 +1064,7 @@ mod tests {
             ]),
         );
         assert_eq!(
-            bound(&source, &query(Some(10), vec![row("reasoner")], capped(5))).max,
+            estimate_cost_bound(&source, &query(Some(10), vec![row("reasoner")], capped(5))).max,
             Some(10.0 + 15.0)
         );
     }
@@ -1100,7 +1101,7 @@ mod tests {
         #[case] floor: Option<f64>,
     ) {
         let source = TestSource::with_row("tiered", tiered());
-        let bound = bound(&source, &query(counted, vec![row("tiered")], capped(5)));
+        let bound = estimate_cost_bound(&source, &query(counted, vec![row("tiered")], capped(5)));
         assert_eq!((bound.max, bound.input_floor), (max, floor));
     }
 
@@ -1118,7 +1119,8 @@ mod tests {
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(100), vec![row("tiered")], requested)).input_floor,
+            estimate_cost_bound(&source, &query(Some(100), vec![row("tiered")], requested))
+                .input_floor,
             floor
         );
     }
@@ -1141,7 +1143,8 @@ mod tests {
             ..capped(0)
         };
         assert_eq!(
-            bound(&source, &query(Some(10), vec![row("tiered")], requested)).input_floor,
+            estimate_cost_bound(&source, &query(Some(10), vec![row("tiered")], requested))
+                .input_floor,
             Some(10.0 * 2.0 + 90.0 * 2.0)
         );
     }
@@ -1178,7 +1181,7 @@ mod tests {
             ..capped(5)
         };
         assert_eq!(
-            bound(&source, &query(Some(0), vec![row("painter")], requested)).max,
+            estimate_cost_bound(&source, &query(Some(0), vec![row("painter")], requested)).max,
             expected
         );
     }

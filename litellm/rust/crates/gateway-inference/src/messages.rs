@@ -28,9 +28,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    Checked, Error, Gateway, JsonObject,
+    CallType, Checked, Error, Gateway, JsonObject,
     error::ErrorFormat,
-    hooks::CallType,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
     pricing,
@@ -60,7 +59,11 @@ pub const INCLUDE_COST_HEADER: &str = "x-litellm-include-cost-in-streaming-usage
 pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> Response {
     if let Ok(JsonObject(body)) = &body {
         let max_base64_length = call.gateway.max_base64_length_for_logging;
-        record::write(|entries| entries.logged_request.sent(body, max_base64_length));
+        record::write(|entries| {
+            entries
+                .logged_request
+                .record_request_body(body, max_base64_length)
+        });
     }
     serve::run(&call, body.map(|JsonObject(body)| body), |body| {
         MessagesAttempt::new(&call, body)
@@ -194,7 +197,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
             timeout: routing::timeout(
                 deployment,
                 attempt.timeout,
-                <Self as Endpoint>::streamed(&self.body),
+                <Self as Endpoint>::is_streaming(&self.body),
                 shaping.settings.request_timeout(),
             ),
             ..project(
@@ -223,7 +226,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
         counts(ran)
     }
 
-    fn held(ran: &mut Self::Output) -> Option<&mut RouteChunks> {
+    fn stream_chunks(ran: &mut Self::Output) -> Option<&mut RouteChunks> {
         match ran {
             RouteOutput::Stream { chunks, .. } => Some(chunks.as_mut()),
             RouteOutput::Complete(_) => None,
@@ -303,7 +306,8 @@ fn project(
     headers: &HeaderMap,
     max_base64_length: usize,
 ) -> Result<MessagesCall, Error> {
-    let shaping = with_header_stream_cost(requested(deployment_shaping, &body), headers);
+    let shaping =
+        with_header_stream_cost(with_request_settings(deployment_shaping, &body), headers);
     let tools = merged_tools(deployment, body.get(TOOLS)).map(|tools| (TOOLS.to_owned(), tools));
     let params = &deployment.params;
     let client_params = body
@@ -318,7 +322,7 @@ fn project(
         .chain(tools)
         .collect();
     record::write(|entries| {
-        entries.logged_request.attempted(
+        entries.logged_request.record_attempt_body(
             &body,
             &shaping.settings.additional_drop_params,
             shaping.settings.reasoning_auto_summary,
@@ -342,7 +346,7 @@ fn project(
 /// kwargs over the deployment's (`{**deployment, **request}`). The request's `drop_params` turns
 /// dropping on or off for its call, and `litellm_settings.drop_params` keeps it on whatever the
 /// request says (`litellm.drop_params or drop_params`).
-fn requested(shaping: MessagesShaping, body: &Map<String, Value>) -> MessagesShaping {
+fn with_request_settings(shaping: MessagesShaping, body: &Map<String, Value>) -> MessagesShaping {
     let settings = shaping.settings;
     let drops = body
         .get("drop_params")
@@ -545,7 +549,7 @@ mod tests {
         #[case] deployment: bool,
         #[case] expected: bool,
     ) {
-        let settings = requested(
+        let settings = with_request_settings(
             deployment_shaping(global, deployment),
             body.as_object().unwrap(),
         )
@@ -570,7 +574,8 @@ mod tests {
         #[case] expected: &[&str],
     ) {
         let settings =
-            requested(deployment_shaping(false, false), body.as_object().unwrap()).settings;
+            with_request_settings(deployment_shaping(false, false), body.as_object().unwrap())
+                .settings;
 
         assert_eq!(settings.additional_drop_params, expected);
     }
