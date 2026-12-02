@@ -8,6 +8,7 @@ use axum::Router;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
 use axum::routing::get;
+use litellm_app::admin::request_logs::{ListRequest, LogFilter, RequestLogFlows};
 use litellm_app::mcp::tool_registry::{
     OverrideTarget, SeenMcpTool, ToolDetail, ToolOverrideRow, ToolPolicy, ToolRegistryFlows,
     ToolRow, Uuid,
@@ -18,6 +19,7 @@ use serde_json::Value;
 
 use super::error::AdminError;
 use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
+use super::request_logs;
 use super::{created, no_content, ok, parsed, path_id, query_param, shape};
 
 pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: crate::session::PublicEdge) -> Router
@@ -42,7 +44,6 @@ where
             axum::routing::delete(remove_override::<Au, S>),
         )
         .route("/admin/v1/tools/{id}/spend", get(spend::<Au, S>))
-        .route("/admin/v1/tools/{id}/logs", get(logs::<Au, S>))
         .route("/admin/v1/mcp-tools", get(mcp_tools::<Au, S>))
         .with_state(Group {
             auth,
@@ -108,13 +109,13 @@ pub struct ToolSpendReply {
     pub requests: u64,
 }
 
-/// The request logs of a tool; empty, and `source` says why.
+/// The request logs of the calls of a tool: the rows of `GET /admin/v1/request-logs`, filtered to the
+/// tool, a keyset page.
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ToolLogsReply {
     #[schema(value_type = Vec<Object>)]
     pub items: Vec<Value>,
     pub next_cursor: Option<String>,
-    pub source: String,
 }
 
 /// An MCP tool seen on a live server.
@@ -340,20 +341,70 @@ async fn spend<Au: AdminAuthority, S: ToolRegistryFlows>(
     })))
 }
 
-/// The request logs of a tool come from the observability phase (P10); until it lands the page is
-/// empty and says so, after the caller proved it may read the tool.
-async fn logs<Au: AdminAuthority, S: ToolRegistryFlows>(
-    State(st): State<Group<Au, S>>,
+/// What the tool logs route reads: the registry (to prove the caller may read the tool and to
+/// name its calls) and the request log (which applies the caller's visible scope).
+pub struct ToolLogs<S, L> {
+    tools: Arc<S>,
+    logs: Arc<L>,
+}
+
+/// `GET /admin/v1/tools/{id}/logs`, the request logs of one tool's calls (design §8.26.5): the
+/// same `from`/`to` window (at most 31 days), cursor, limit and visible scope as
+/// `GET /admin/v1/request-logs`, narrowed to the tool's name, its server when it has one and its
+/// organization when it has one. A tool the caller cannot read is a 404, as for every tool route.
+pub fn logs_router<Au, S, L>(
+    auth: Au,
+    tools: Arc<S>,
+    logs: Arc<L>,
+    edge: crate::session::PublicEdge,
+) -> Router
+where
+    Au: AdminAuthority,
+    S: ToolRegistryFlows,
+    L: RequestLogFlows,
+{
+    Router::new()
+        .route("/admin/v1/tools/{id}/logs", get(logs_of::<Au, S, L>))
+        .with_state(Group {
+            auth,
+            service: Arc::new(ToolLogs { tools, logs }),
+            edge,
+        })
+}
+
+async fn logs_of<Au: AdminAuthority, S: ToolRegistryFlows, L: RequestLogFlows>(
+    State(st): State<Group<Au, ToolLogs<S, L>>>,
     caller: AdminCaller,
     Path(id): Path<String>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, AdminError> {
     let id: ToolId = path_id(&id)?;
-    st.service.get(&caller.actor, id).await?;
-    Ok(ok(&shape(&ToolLogsReply {
-        items: Vec::new(),
-        next_cursor: None,
-        source: "request_logs_not_available_until_observability".to_owned(),
-    })))
+    let tool = st.service.tools.get(&caller.actor, id).await?.tool;
+    let from = request_logs::timestamp(&query, "from")?
+        .ok_or_else(|| AdminError::bad_request("`from` is required"))?;
+    let to = request_logs::timestamp(&query, "to")?
+        .ok_or_else(|| AdminError::bad_request("`to` is required"))?;
+    let page = st
+        .service
+        .logs
+        .list(
+            &caller.actor,
+            ListRequest {
+                from,
+                to,
+                filter: LogFilter {
+                    tool: Some(tool.name),
+                    mcp_server_id: tool.server.map(|server| server.ulid()),
+                    org_id: tool.owner_org.map(|org| org.ulid()),
+                    ..LogFilter::default()
+                },
+                me: false,
+                cursor: request_logs::cursor_of(&query)?,
+                limit: request_logs::limit_of(&query)?,
+            },
+        )
+        .await?;
+    Ok(ok(&request_logs::page_json(&page)))
 }
 
 async fn mcp_tools<Au: AdminAuthority, S: ToolRegistryFlows>(
