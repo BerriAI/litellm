@@ -25,6 +25,7 @@ from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.trace import Link, SpanContext, Status, StatusCode
 
 import litellm
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel import GenAIOperation
 from litellm.integrations.otel import logger as otel_logger
@@ -4028,6 +4029,39 @@ class TestLangfuseDestinationFields:
         assert len(squeezed) == len(whole) - 1
         assert whole.keys() - squeezed.keys() <= LANGFUSE_REQUEST_METADATA_ATTRIBUTES
         assert squeezed["langfuse.observation.type"] == "generation"
+
+    def test_a_masked_call_at_its_attribute_limit_reaches_the_langfuse_destination_masked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        call: Final = replace(_MODEL_CALL_WITH_CONTENT, trace=TraceControls(mask_input=True, mask_output=True))
+        monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", str(len(self._attributes((), None, call))))
+        credential_less_proxy(monkeypatch)
+        capture: Final = _ExporterCapture()
+        for kind in ("otlp_grpc", "otlp_http", "console"):
+            monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, kind, capture.build)  # pyright: ignore[reportPrivateUsage]  # the factory table is the seam for capturing each exporter
+        config: Final = OpenTelemetryV2Config()
+        provider: Final = build_tracer_provider(config, tenant_overrides=True, console_default=True)
+        attach_tenant_fan_out(provider, config)
+        destination: Final = destination_for(
+            "langfuse_otel",
+            StandardCallbackDynamicParams(langfuse_public_key="pk", langfuse_secret_key="sk"),
+            capture_message_content="span_only",
+        )
+        assert destination is not None
+
+        def with_destination() -> None:
+            set_request_destinations(deliverable_destinations((destination,), provider))
+            SpanEmitter(get_tracer(provider, "litellm"), config).emit(SpanRole.LLM_CALL, call)
+
+        in_fresh_context(with_destination)
+        provider.force_flush()
+        received: Final = {
+            headers: dict(exporter.get_finished_spans()[0].attributes or {}) for headers, exporter in capture.built
+        }[destination.header_string()]
+
+        assert received["langfuse.observation.input"] == REDACTED_BY_LITELLM
+        assert received["langfuse.observation.output"] == REDACTED_BY_LITELLM
+        assert not [key for key, value in received.items() if _SECRET in str(value)]
 
 
 class TestContextIsolation:

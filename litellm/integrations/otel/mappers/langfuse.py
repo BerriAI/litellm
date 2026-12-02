@@ -11,7 +11,7 @@ the JSON-serialized payloads. ``trace_attributes`` maps the caller's trace contr
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
@@ -159,3 +159,11 @@ class LangfuseMapper:
 
 def _masked(value: str | None, mask: bool) -> str | None:
     return REDACTED_BY_LITELLM if mask and value is not None else value
+
+
+def masked_observations(attributes: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        key
+        for key in (LANGFUSE_OBSERVATION_INPUT, LANGFUSE_OBSERVATION_OUTPUT)
+        if attributes.get(key) == REDACTED_BY_LITELLM
+    )

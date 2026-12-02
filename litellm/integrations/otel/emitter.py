@@ -12,7 +12,11 @@ from opentelemetry.trace.status import Status, StatusCode
 
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.mappers.base import AttributeMapper, AttrValue, SpanData
-from litellm.integrations.otel.mappers.langfuse import LANGFUSE_REQUEST_METADATA_ATTRIBUTES, LangfuseMapper
+from litellm.integrations.otel.mappers.langfuse import (
+    LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
+    LangfuseMapper,
+    masked_observations,
+)
 from litellm.integrations.otel.mappers.openinference import fit_indexed_messages
 from litellm.integrations.otel.model.config import ExporterOwner, OpenTelemetryV2Config
 from litellm.integrations.otel.model.payloads import (
@@ -313,11 +317,12 @@ class SpanEmitter:
         reserved: Final = len(stamped_later.keys() - mapped.keys())
         overwrites: Final = carried_keys(span) & mapped.keys()
         # The Langfuse request metadata, and the Langfuse vocabulary only a destination asked for, shed first,
-        # so a span at its attribute limit loses nothing else to them.
+        # so a span at its attribute limit loses nothing else to them. A masked observation stays, since the
+        # Langfuse export view reads it to drop the other copies of what it masks.
         fitted: Final = fit_indexed_messages(
             MappingProxyType({key: value for key, value in mapped.items() if key not in overwrites}),
             attribute_budget(span, reserved),
-            LANGFUSE_REQUEST_METADATA_ATTRIBUTES.union(for_langfuse),
+            LANGFUSE_REQUEST_METADATA_ATTRIBUTES.union(for_langfuse) - masked_observations(for_langfuse),
         )
         for key, value in mapped.items():
             if key in overwrites or key in fitted:

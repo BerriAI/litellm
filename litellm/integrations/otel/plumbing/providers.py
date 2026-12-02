@@ -42,13 +42,13 @@ from opentelemetry.util.types import Attributes, AttributeValue
 
 from litellm._logging import verbose_logger
 from litellm._version import version as litellm_version
-from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel.mappers.langfuse import (
     LANGFUSE_OBSERVATION_INPUT,
     LANGFUSE_OBSERVATION_OUTPUT,
     LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
     LANGFUSE_TRACE_NAME,
     LangfuseMapper,
+    masked_observations,
 )
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.config import (
@@ -574,10 +574,9 @@ def without_named_trace_marks(span: ReadableSpan) -> ReadableSpan:
 def without_masked_content(span: ReadableSpan) -> ReadableSpan:
     """``span`` without the other copies of an input or output its Langfuse observation masks."""
     attributes: Final = span.attributes or _NO_ATTRIBUTES
+    observations: Final = masked_observations(attributes)
     masked: Final = tuple(
-        (keys, prefix)
-        for observation, keys, prefix in _MASKABLE_CONTENT
-        if attributes.get(observation) == REDACTED_BY_LITELLM
+        (keys, prefix) for observation, keys, prefix in _MASKABLE_CONTENT if observation in observations
     )
     if not masked:
         return span
