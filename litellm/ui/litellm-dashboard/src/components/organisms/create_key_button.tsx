@@ -140,9 +140,21 @@ const SECTION_HEADER_CLASS = "group/section flex w-full items-center justify-bet
 const SECTION_CHEVRON_CLASS =
   "size-5 shrink-0 text-muted-foreground transition-transform group-data-[panel-open]/section:rotate-180";
 
-function FormGroup({ title, children }: { title: string; children: ReactNode }) {
+function FormGroup({
+  title,
+  revealSignal,
+  children,
+}: {
+  title: string;
+  revealSignal: number | false;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (revealSignal !== false) setOpen(true);
+  }, [revealSignal]);
   return (
-    <Collapsible className="mt-4 mb-4 overflow-hidden rounded-lg border">
+    <Collapsible open={open} onOpenChange={setOpen} className="mt-4 mb-4 overflow-hidden rounded-lg border">
       <CollapsibleTrigger className={SECTION_HEADER_CLASS}>
         <b>{title}</b>
         <ChevronDown className={SECTION_CHEVRON_CLASS} />
@@ -153,6 +165,10 @@ function FormGroup({ title, children }: { title: string; children: ReactNode }) 
     </Collapsible>
   );
 }
+
+const ADVANCED_BUDGET_FIELDS = [KEY_MAX_BUDGET_ALERT_EMAILS_KEY, "end_user_budget_id"];
+const BUDGET_FIELDS = ["max_budget", "budget_duration", ...ADVANCED_BUDGET_FIELDS];
+const RATE_LIMIT_FIELDS = ["tpm_limit", "rpm_limit", "tpd_limit"];
 
 type FieldWrite = (value: unknown) => void;
 
@@ -572,6 +588,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       toast.fromError(simplifiedError);
     }
   };
+
+  const { errors: formErrors, submitCount } = form.formState;
+  const revealSignalFor = (fields: readonly string[]) =>
+    fields.some((field) => field in formErrors) ? submitCount : false;
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) =>
     void form.handleSubmit(() => {
@@ -1114,7 +1134,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                       </CollapsibleTrigger>
                     </h3>
                     <CollapsibleContent className="px-4 pb-3">
-                      <FormGroup title={t("createKey.sections.budget")}>
+                      <FormGroup title={t("createKey.sections.budget")} revealSignal={revealSignalFor(BUDGET_FIELDS)}>
                         <MountedFormField
                           className="mt-4"
                           label={
@@ -1171,7 +1191,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                             />
                           )}
                         </MountedFormField>
-                        <FormGroup title={t("createKey.sections.advancedBudget")}>
+                        <FormGroup
+                          title={t("createKey.sections.advancedBudget")}
+                          revealSignal={revealSignalFor(ADVANCED_BUDGET_FIELDS)}
+                        >
                           <div className="mt-4">
                             <MountedBudgetAlertEmailsEditor
                               control={form.control}
@@ -1262,7 +1285,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                           )}
                         </FormGroup>
                       </FormGroup>
-                      <FormGroup title={t("createKey.sections.rateLimit")}>
+                      <FormGroup
+                        title={t("createKey.sections.rateLimit")}
+                        revealSignal={revealSignalFor(RATE_LIMIT_FIELDS)}
+                      >
                         <MountedFormField
                           className="mt-4"
                           label={

@@ -827,6 +827,20 @@ describe("CreateKey", () => {
       expect(vi.mocked(keyCreateCall)).not.toHaveBeenCalled();
     });
 
+    it("reopens the minimized budget sections to show a duplicate budget alert threshold", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await addBudgetAlertRow("80", "a@example.com");
+      await addBudgetAlertRow("80", "b@example.com");
+      await userEvent.click(screen.getByRole("button", { name: "Budget Settings" }));
+      await submit();
+
+      const errors = await screen.findAllByText("Duplicate threshold");
+      await waitFor(() => expect(errors[0]).toBeVisible());
+      expect(vi.mocked(keyCreateCall)).not.toHaveBeenCalled();
+    });
+
     it("carries the typed key alias and the chosen team onto the wire", async () => {
       state.teams = [{ team_id: "team-1", team_alias: "Team One", models: [] }];
       await openModal({ teams: state.teams as unknown as Team[] });
