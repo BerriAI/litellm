@@ -68,3 +68,30 @@ def test_oci_chat_config_loads_its_module_on_first_access():
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == "False True"
+
+
+def test_requests_loads_only_when_otlp_export_skips_tls_verification():
+    result: Final = run_child_interpreter(
+        "import sys, litellm\n"
+        "loaded_at_import = 'requests' in sys.modules\n"
+        "from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls\n"
+        "verified = resolve_otlp_http_tls('TRACES')\n"
+        "loaded_when_verifying = 'requests' in sys.modules\n"
+        "litellm.ssl_verify = False\n"
+        "session = resolve_otlp_http_tls('TRACES').session\n"
+        "import requests\n"
+        "adapter = session.get_adapter('https://collector.example')\n"
+        "request = requests.Request('GET', 'https://collector.example').prepare()\n"
+        "pool = adapter.get_connection_with_tls_context(request, verify=True)\n"
+        "adapter.cert_verify(pool, request.url, True, None)\n"
+        "print(loaded_at_import, loaded_when_verifying, verified.session, type(session) is requests.Session, pool.cert_reqs)\n",
+        env={
+            key: value
+            for key, value in {**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True", "PYDANTIC_DISABLE_PLUGINS": "1"}.items()
+            if key not in ("SSL_VERIFY", "SSL_CERT_FILE") and not key.startswith("OTEL_EXPORTER_OTLP_")
+        },
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "False False None True CERT_NONE"
