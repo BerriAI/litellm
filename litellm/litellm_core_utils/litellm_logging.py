@@ -70,6 +70,7 @@ from litellm.cost_calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
+    bedrock_arn_without_rates,
     billed_flat_cost,
     declared_cost_map_pricing,
     get_response_cost_from_hidden_params,
@@ -116,6 +117,7 @@ from litellm.integrations.sqs import SQSLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
+from litellm.litellm_core_utils.aws_partition import strip_to_bedrock_arn
 from litellm.litellm_core_utils.batch_utils import (
     POLLED_BATCH_COST_IS_FINAL_KWARG,
     POLLED_BATCH_ID_KWARG,
@@ -178,6 +180,7 @@ from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import
     InteractionsUsageObjectTransformation,
 )
 from litellm.litellm_core_utils.llm_cost_calc.zero_cost_diagnostic import (
+    diagnose_unpriced_bedrock_arn,
     diagnose_zero_cost,
     is_explicitly_free_usage,
     zero_cost_warning,
@@ -3073,10 +3076,16 @@ class Logging(LiteLLMLoggingBaseClass):
             ),
             litellm_logging_obj=self,
         )
-        if pricing is None:
-            return None
-        diagnostic: Final = diagnose_zero_cost(
-            usage=usage, pricing_model=pricing[0], pricing_entry=pricing[1], calculation_failed=calculation_failed
+        diagnostic: Final = (
+            None
+            if pricing is None
+            else diagnose_zero_cost(
+                usage=usage, pricing_model=pricing[0], pricing_entry=pricing[1], calculation_failed=calculation_failed
+            )
+        ) or diagnose_unpriced_bedrock_arn(
+            usage,
+            self._per_call_pricing(self.custom_pricing_for(result)) or ({} if pricing is None else pricing[1]),
+            self._unpriced_bedrock_arn(model),
         )
         if diagnostic is None:
             return None
@@ -3089,15 +3098,26 @@ class Logging(LiteLLMLoggingBaseClass):
             usage=usage,
         )
 
+    def _unpriced_bedrock_arn(self, model: str) -> str | None:
+        optional_params: Final = object_mapping(getattr(self, "optional_params", None)) or {}
+        arn_source: Final = next(
+            (
+                candidate
+                for candidate in (model, optional_params.get("model_id"))
+                if isinstance(candidate, str) and bedrock_arn_without_rates(candidate)
+            ),
+            None,
+        )
+        return None if arn_source is None else strip_to_bedrock_arn(arn_source)
+
     def is_usage_explicitly_free(self, result: object) -> bool:
         usage: Final = get_usage_object(completion_response=result)
         if usage is None or self.model_call_details.get("response_cost_failure_debug_information") is not None:
             return False
         custom_pricing: Final = self.custom_pricing_for(result)
-        if custom_pricing and self.custom_model_info is not None:
-            return is_explicitly_free_usage(usage, self.custom_model_info)
-        if custom_pricing and self.custom_cost_per_token is not None:
-            return is_explicitly_free_usage(usage, self.custom_cost_per_token)
+        per_call_pricing: Final = self._per_call_pricing(custom_pricing)
+        if per_call_pricing is not None:
+            return is_explicitly_free_usage(usage, per_call_pricing)
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
         pricing: Final = pricing_entry_for_cost_calc(
             model=self.model,
@@ -3133,6 +3153,11 @@ class Logging(LiteLLMLoggingBaseClass):
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``."""
         self.custom_model_info = custom_model_info
+
+    def _per_call_pricing(self, custom_pricing: bool) -> Mapping[str, object] | None:
+        if not custom_pricing:
+            return None
+        return self.custom_model_info if self.custom_model_info is not None else self.custom_cost_per_token
 
     def custom_pricing_for(self, result: object) -> bool:
         if self.spilled_over_ptu_for(result):
