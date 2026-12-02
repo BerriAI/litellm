@@ -11,7 +11,7 @@ use axum::routing::{get, post, put};
 use litellm_app::admin::scope::failure as to_failure;
 use litellm_app::admin::tenancy::{ListedTeam as TeamRow, TenancyFlows};
 use litellm_app::admin::types::{CascadeMode, LimitTarget, NewTeam, TeamDetail, TeamPatch};
-use litellm_domain::ids::{GuardrailId, OrgId, TeamId};
+use litellm_domain::ids::{AgentId, GuardrailId, OrgId, TeamId};
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::responses::StorePolicy;
 use rust_decimal::Decimal;
@@ -177,6 +177,7 @@ fn detail_json(detail: &TeamDetail) -> Value {
             .iter()
             .map(ToString::to_string)
             .collect(),
+        allowed_agents: detail.allowed_agents.as_ref().map(|ids| ids.iter().map(ToString::to_string).collect()),
     })
 }
 
@@ -257,11 +258,26 @@ pub(crate) struct PatchBody {
     disable_global_guardrails: Option<bool>,
     #[schema(value_type = Option<Vec<String>>)]
     opted_out_global_guardrails: Option<Vec<GuardrailId>>,
+    /// Absent: unchanged; null: no restriction; a list of agent ids: the agents its keys may reach.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<Vec<String>>)]
+    allowed_agents: Option<Option<Vec<String>>>,
 }
 
-impl From<PatchBody> for TeamPatch {
-    fn from(body: PatchBody) -> TeamPatch {
-        TeamPatch {
+impl TryFrom<PatchBody> for TeamPatch {
+    type Error = AdminError;
+
+    fn try_from(body: PatchBody) -> Result<TeamPatch, AdminError> {
+        let allowed_agents = match body.allowed_agents {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(ids)) => Some(Some(
+                ids.iter()
+                    .map(|id| parsed::<AgentId>(id, "allowed_agents"))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+        };
+        Ok(TeamPatch {
             name: body.name,
             allowed_models: body.allowed_models,
             model_aliases: body.model_aliases,
@@ -281,7 +297,8 @@ impl From<PatchBody> for TeamPatch {
             allow_request_modification: body.allow_request_modification,
             disable_global_guardrails: body.disable_global_guardrails,
             opted_out_global_guardrails: body.opted_out_global_guardrails,
-        }
+            allowed_agents,
+        })
     }
 }
 
@@ -297,7 +314,7 @@ async fn update<Au: AdminAuthority, T: TenancyFlows>(
     let body: PatchBody = json_body(&parts.headers, body).await?;
     let new_version = st
         .service
-        .update_team(&caller.actor, path_id(&id)?, version, body.into())
+        .update_team(&caller.actor, path_id(&id)?, version, body.try_into()?)
         .await
         .map_err(tenancy_error)?;
     Ok(with_etag(ok(&version_reply(new_version)), new_version))
@@ -432,6 +449,8 @@ pub struct TeamDetailView {
     pub allow_request_modification: bool,
     pub disable_global_guardrails: bool,
     pub opted_out_global_guardrails: Vec<String>,
+    /// The agents the team's keys may reach; null is unrestricted.
+    pub allowed_agents: Option<Vec<String>>,
 }
 
 /// The permissions a plain member of the team holds.

@@ -12,7 +12,7 @@ use litellm_domain::ids::{ApiKeyId, EventId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::platform::limits::{
-    MAX_ALLOWED_SEARCH_TOOLS, MAX_BOUND_POLICIES, MAX_BOUND_PROMPTS,
+    MAX_ALLOWED_AGENTS, MAX_ALLOWED_SEARCH_TOOLS, MAX_BOUND_POLICIES, MAX_BOUND_PROMPTS,
 };
 use litellm_domain::platform::policy::wire::valid_policy_name;
 use litellm_domain::platform::prompt::template::valid_name as valid_prompt_name;
@@ -374,6 +374,15 @@ fn validate(patch: &KeyPatch) -> Result<(), KeyError> {
         return Err(invalid(
             "`allowed_search_tools` holds too many or invalid search tool names",
         ));
+    }
+    if patch
+        .allowed_agents
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|agents| agents.len() > MAX_ALLOWED_AGENTS)
+    {
+        return Err(invalid("`allowed_agents` holds too many agents"));
     }
     if patch
         .policies

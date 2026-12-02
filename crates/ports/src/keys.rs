@@ -396,6 +396,8 @@ pub struct KeyRow {
     pub allowed_models: Vec<String>,
     pub allowed_tags: Vec<String>,
     pub default_tags: Vec<String>,
+    /// The agents the key may reach; `None` is unrestricted.
+    pub allowed_agents: Option<Vec<AgentId>>,
     pub expires_at: Option<Timestamp>,
     pub origin: String,
     /// The key opts out of every `default_on` global guardrail (license `guardrail_opt_out`).
@@ -439,6 +441,9 @@ pub struct KeyPatch {
     /// Opts the key out of the `default_on` global guardrails. Guardrail governance: only an actor
     /// who may write teams of the key's organization may change it.
     pub disable_global_guardrails: Option<bool>,
+    /// The agents the key may reach: the outer `Option` says whether to change the list, the inner
+    /// `None` lifts the restriction (every agent the team allows). An empty list reaches none.
+    pub allowed_agents: Option<Option<Vec<AgentId>>>,
 }
 
 /// Listing, reading and editing keys for the management API (design §8.11.3).

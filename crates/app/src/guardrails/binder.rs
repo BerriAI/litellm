@@ -479,7 +479,7 @@ pub(super) fn effective_in_spend(row: &GuardrailConfigRow, params: &Value, defau
         .unwrap_or(default)
 }
 
-pub(super) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String, Value>>) -> Value {
+pub(crate) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String, Value>>) -> Value {
     let mut params = match &row.params {
         Value::Object(params) => params.clone(),
         _ => Map::new(),
@@ -573,7 +573,7 @@ fn sticky_of(params: &Value) -> bool {
         .unwrap_or(true)
 }
 
-pub(super) fn instance_of(
+pub(crate) fn instance_of(
     row: &GuardrailConfigRow,
     params: Value,
     (models, request, vault): (RequestModels, RequestFacts, PiiVault),

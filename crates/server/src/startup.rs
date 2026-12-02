@@ -1050,6 +1050,27 @@ async fn start(
             resolver: &secrets.resolver,
         })
     });
+    // The policy previews and template helpers are management routes: roles `all` and `admin`.
+    let policy_assist = matches!(role, Role::All | Role::Admin).then(|| {
+        let parts = p9_wiring::PolicyAssistParts {
+            pools: &pools,
+            http: &boot.http,
+            cfg,
+            identity: &identity,
+            snapshot: &snapshot,
+            gate: Arc::new(identity.gate.clone()),
+            runner: p8.runner(),
+            guardrail_timeout: p8.default_timeout(),
+        };
+        match &serving {
+            Some(serving) => p9_wiring::policy_assist_with_pipeline(
+                parts,
+                Arc::clone(&serving.services),
+                life.tasks(),
+            ),
+            None => p9_wiring::policy_assist_without_pipeline(parts, life.tasks()),
+        }
+    });
     let admin_routes = p9_wiring::admin_routes(p9_wiring::AdminParts {
         identity: &identity,
         pools: &pools,
@@ -1179,7 +1200,8 @@ async fn start(
                 .merge(ops_routes)
                 .merge(request_log_routes)
                 .merge(model_routes)
-                .merge(agents_admin.unwrap_or_default()),
+                .merge(agents_admin.unwrap_or_default())
+                .merge(policy_assist.unwrap_or_default()),
         )
         .await?,
     );
@@ -1767,8 +1789,16 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         semantic,
         plugins: Arc::from(Vec::new()),
         guardrails: p8.guardrails(),
-        prompts: p9_wiring::prompt_expander(pools, gate, cfg.prompts.engine_limits()),
         attached: Arc::clone(&rag_attached) as Arc<dyn AttachedRuntime>,
+        prompts: p9_wiring::prompt_expander(p9_wiring::PromptExpanderParts {
+            pools,
+            http: &boot.http,
+            cfg,
+            gate: Arc::clone(&gate),
+            snapshot: &snapshot,
+            credentials: credential_service,
+            resolver: &secrets.resolver,
+        }),
         providers: registry,
         snapshot: snapshot.clone(),
         tokenizers: Arc::new(tokenizers(cfg)?),
@@ -1840,6 +1870,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         edge: &edge,
         sealer: Arc::clone(&team_sealer),
         credentials: Arc::clone(&passthrough_credentials),
+        runner: p8.runner(),
+        guardrail_timeout: p8.default_timeout(),
     })
     .map(|(router, chat)| {
         edge.agents = Some(chat);

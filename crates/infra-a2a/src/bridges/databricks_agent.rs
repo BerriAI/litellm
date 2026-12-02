@@ -1,8 +1,9 @@
 //! Databricks ResponsesAgent endpoints (reference `litellm/llms/databricks/agent/`):
 //! `POST {workspace}/serving-endpoints/{endpoint}/invocations`, the unified
 //! `POST {workspace}/serving-endpoints/responses` with the endpoint as the body `model`, and
-//! `POST {app}/responses` of a Databricks App. The credential is a bearer token in a header;
-//! OAuth M2M is not minted by the gateway.
+//! `POST {app}/responses` of a Databricks App. The credential is a bearer token in a header: a
+//! stored token, or the OAuth M2M token of a `databricks_oauth` credential, which the credential
+//! resolver mints for the workspace the request goes to and for no other address.
 
 use std::sync::Arc;
 

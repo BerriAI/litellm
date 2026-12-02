@@ -1079,3 +1079,104 @@ async fn blocked_end_users_are_a_platform_setting_that_reaches_the_snapshot() {
             .is_empty()
     );
 }
+
+async fn insert_agent(pool: &PgPool, owner: Option<OrgId>, name: &str) -> litellm_domain::ids::AgentId {
+    let id = litellm_domain::ids::AgentId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)
+         VALUES ($1, $2, $3, '{}'::jsonb, '0.3', 'a2a')",
+        to_uuid(id.ulid()),
+        owner.map(|org| to_uuid(org.ulid())),
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn team_allowed_agents_round_trip_and_refuse_agents_of_another_organization() {
+    let rig = rig("tenancy_admin_allowed_agents").await;
+    let own = insert_agent(&rig.pool, Some(rig.org_a), "own").await;
+    let global = insert_agent(&rig.pool, None, "global").await;
+    let foreign = insert_agent(&rig.pool, Some(rig.org_b), "foreign").await;
+    let unknown = litellm_domain::ids::AgentId::new(Ulid::new());
+    let with = |list: Option<Option<Vec<litellm_domain::ids::AgentId>>>| TeamPatch {
+        allowed_agents: list,
+        ..TeamPatch::default()
+    };
+
+    let detail = rig.admin.get_team(&rig.root, rig.team_a).await.unwrap();
+    assert_eq!(detail.allowed_agents, None, "a new team is unrestricted");
+
+    let v = team_version(&rig, rig.team_a).await;
+    for bad in [vec![own, foreign], vec![unknown], vec![foreign]] {
+        assert!(
+            matches!(
+                rig.admin
+                    .update_team(&rig.root, rig.team_a, v, with(Some(Some(bad))))
+                    .await,
+                Err(TenancyError::Validation(_))
+            ),
+            "an agent that is another organization's or unknown is refused"
+        );
+    }
+    assert_eq!(
+        team_version(&rig, rig.team_a).await,
+        v,
+        "a refused write changes nothing"
+    );
+
+    rig.admin
+        .update_team(&rig.root, rig.team_a, v, with(Some(Some(vec![own, global]))))
+        .await
+        .unwrap();
+    let mut got = rig
+        .admin
+        .get_team(&rig.root, rig.team_a)
+        .await
+        .unwrap()
+        .allowed_agents
+        .unwrap();
+    got.sort();
+    let mut want = vec![own, global];
+    want.sort();
+    assert_eq!(got, want);
+
+    let v = team_version(&rig, rig.team_a).await;
+    rig.admin
+        .update_team(&rig.root, rig.team_a, v, with(Some(Some(Vec::new()))))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.admin
+            .get_team(&rig.root, rig.team_a)
+            .await
+            .unwrap()
+            .allowed_agents,
+        Some(Vec::new()),
+        "an empty list reaches no agent"
+    );
+
+    let v = team_version(&rig, rig.team_a).await;
+    rig.admin
+        .update_team(&rig.root, rig.team_a, v, with(Some(None)))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.admin
+            .get_team(&rig.root, rig.team_a)
+            .await
+            .unwrap()
+            .allowed_agents,
+        None
+    );
+    let audited = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'team.update'"#
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 3, "every accepted write is audited");
+}

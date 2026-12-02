@@ -53,3 +53,6 @@ pub const MAX_WORKFLOW_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Search tool names one team, project, user or key may list (§8.23.9).
 pub const MAX_ALLOWED_SEARCH_TOOLS: usize = 1_000;
+
+/// Agents one team or key may list in `allowed_agents` (§8.23.7).
+pub const MAX_ALLOWED_AGENTS: usize = 1_000;

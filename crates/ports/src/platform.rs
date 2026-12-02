@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::{
-    AgentId, CredentialId, EventId, GrantId, MemoryId, OrgId, ProjectId, RequestId,
+    AgentId, ApiKeyId, CredentialId, EventId, GrantId, MemoryId, OrgId, ProjectId, RequestId,
     SandboxProfileId, SandboxToolId, SearchToolId, TeamId, UserId, WorkflowRunId,
 };
 use litellm_domain::platform::agent::record::{Agent, AgentSpec};
@@ -175,6 +175,32 @@ pub trait AgentRepo: Send + Sync {
 pub enum NetworkScope {
     PublicOnly,
     PrivateAllowed,
+}
+
+/// What the grants on agents say about one caller: the lists of its key and of its team (`None` is
+/// the column NULL, unrestricted), and the agent a key of an agent identity acts as.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentGrantFacts {
+    pub key: Option<Vec<AgentId>>,
+    pub team: Option<Vec<AgentId>>,
+    pub actor: Option<AgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AgentGrantError {
+    #[error("the key or the team of the caller does not exist")]
+    Unknown,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Reads the agent grants of a caller's key and team.
+pub trait AgentGrants: Send + Sync {
+    fn facts(
+        &self,
+        key: Option<ApiKeyId>,
+        team: TeamId,
+    ) -> BoxFuture<'_, Result<AgentGrantFacts, AgentGrantError>>;
 }
 
 /// One request to a tenant-supplied address. It has no `Debug`: the url may carry a query

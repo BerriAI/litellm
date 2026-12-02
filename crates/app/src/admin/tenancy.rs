@@ -821,6 +821,17 @@ where
             let org = target.org.ok_or(TenancyError::Forbidden)?;
             self.validate_aliases(org, aliases).await?;
         }
+        if patch
+            .allowed_agents
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|agents| agents.len() > litellm_domain::platform::limits::MAX_ALLOWED_AGENTS)
+        {
+            return Err(TenancyError::Validation(
+                "`allowed_agents` holds too many agents".to_owned(),
+            ));
+        }
         validate_object_lists(
             patch.policies.as_ref(),
             patch.allowed_prompts.as_ref(),
