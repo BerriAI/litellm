@@ -11,6 +11,7 @@ import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
 import { displayTime } from "@/i18n/displayDate";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useAutoRouterListCache } from "@/app/(dashboard)/hooks/models/useModels";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { useUrlTab } from "@/hooks/useUrlTab";
@@ -99,6 +100,7 @@ export default function ModelsAndEndpointsPage() {
   const { data: teams } = useTeams();
   const { data: uiSettings } = useUISettings();
   const queryClient = useQueryClient();
+  const autoRouterListCache = useAutoRouterListCache();
   const { modelId, teamId, close } = useModelDetailRouting();
   const { availableModelAccessGroups, allModelsOnProxy } = useModelDashboardData();
 
@@ -174,6 +176,12 @@ export default function ModelsAndEndpointsPage() {
 
   const invalidateModels = () => queryClient.invalidateQueries({ queryKey: ["models", "list"] });
 
+  const handleModelUpdate = (update: { deleted?: boolean; model_info?: { id?: string | null } } | null) => {
+    const deletedId = update?.deleted === true ? update.model_info?.id : null;
+    if (deletedId) autoRouterListCache.forget(deletedId);
+    return invalidateModels();
+  };
+
   if (teamId) {
     return (
       <TeamInfoView
@@ -211,7 +219,7 @@ export default function ModelsAndEndpointsPage() {
           userID={userID}
           userRole={userRole}
           isViewOnly={isViewOnly}
-          onModelUpdate={invalidateModels}
+          onModelUpdate={handleModelUpdate}
           modelAccessGroups={availableModelAccessGroups}
         />
       ) : (

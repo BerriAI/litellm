@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { AutoRouterDeployment } from "@/app/(dashboard)/hooks/models/useModels";
+
 import {
   type AddAutoRouterValues,
   handleAddAutoRouterSubmit,
@@ -16,47 +18,92 @@ const COMPLEXITY_VALUES: AddAutoRouterValues = {
   auto_router_name: "balanced-router",
   auto_router_default_model: "small",
   model_type: "complexity_router",
-  complexity_router_config: { tiers: { SIMPLE: "small", COMPLEX: "large" }, classifier_type: "heuristic" },
+  complexity_router_config: {
+    tiers: { SIMPLE: "small", COMPLEX: "large" },
+    classifier_type: "llm",
+    classifier_llm_config: { model: "judge", timeout_ms: 8000 },
+  },
+  team_id: "team-1",
+  auto_router_routing_compression: "aggressive",
 };
 
 const SWITCHYARD_DRAFT = {
-  name: "switchyard-router",
+  name: " switchyard-router ",
   config: { ...emptySwitchyardConfig(), models: { capable: "large", efficient: "small" } },
   toolSemanticsError: null,
   modelInfo: {},
 };
 
-const DUPLICATE_NAME = new Error("409: an auto router named balanced-router already exists");
+// The stored row /model/new answers with: every litellm_params string is encrypted at rest.
+const storedRow = (modelName: string) => ({
+  model_id: "created-1",
+  model_name: modelName,
+  litellm_params: { model: "gAAAAB-encrypted", complexity_router_config: { tiers: "gAAAAB-encrypted" } },
+  model_info: { id: "created-1" },
+  created_at: "2026-12-02T04:00:00.000Z",
+  created_by: "admin-user",
+});
 
-const submitters = [
+const submitters: {
+  kind: string;
+  submit: (onCreated: (created: AutoRouterDeployment | null) => void) => Promise<unknown>;
+  expected: AutoRouterDeployment;
+}[] = [
   {
     kind: "complexity",
-    submit: (onCreated: (createdModelId: string | null) => void) =>
-      handleAddAutoRouterSubmit(COMPLEXITY_VALUES, "token", vi.fn(), onCreated),
+    submit: (onCreated) => handleAddAutoRouterSubmit(COMPLEXITY_VALUES, "token", vi.fn(), onCreated),
+    expected: {
+      model_name: "balanced-router",
+      litellm_params: {
+        model: "auto_router/complexity_router",
+        complexity_router_config: { tiers: { SIMPLE: "small", COMPLEX: "large" }, classifier_type: "llm" },
+        complexity_router_default_model: "small",
+      },
+      model_info: {
+        id: "created-1",
+        db_model: true,
+        created_at: "2026-12-02T04:00:00.000Z",
+        created_by: "admin-user",
+        team_id: "team-1",
+      },
+    },
   },
   {
     kind: "switchyard",
-    submit: (onCreated: (createdModelId: string | null) => void) =>
-      handleAddSwitchyardSubmit(SWITCHYARD_DRAFT, "token", vi.fn(), onCreated),
+    submit: (onCreated) => handleAddSwitchyardSubmit(SWITCHYARD_DRAFT, "token", vi.fn(), onCreated),
+    expected: {
+      model_name: "switchyard-router",
+      litellm_params: {
+        model: "auto_router/switchyard",
+        switchyard_router_config: { models: { capable: "large", efficient: "small" } },
+      },
+      model_info: {
+        id: "created-1",
+        db_model: true,
+        created_at: "2026-12-02T04:00:00.000Z",
+        created_by: "admin-user",
+        team_id: null,
+      },
+    },
   },
 ];
 
-describe.each(submitters)("$kind auto router create", ({ submit }) => {
+describe.each(submitters)("$kind auto router create", ({ submit, expected }) => {
   beforeEach(() => {
     modelCreateCall.mockReset();
   });
 
-  it("hands the created model id to the caller so it can wait for the router to be listed", async () => {
-    modelCreateCall.mockResolvedValue({ model_id: "created-1", model_name: "balanced-router" });
+  it("hands back a listable row built from the submitted display fields and the server's id", async () => {
+    modelCreateCall.mockResolvedValue(storedRow(expected.model_name ?? ""));
     const onCreated = vi.fn();
 
     await submit(onCreated);
 
     expect(modelCreateCall).toHaveBeenCalledOnce();
-    expect(onCreated).toHaveBeenCalledExactlyOnceWith("created-1");
+    expect(onCreated).toHaveBeenCalledExactlyOnceWith(expected);
   });
 
-  it("reports no id when the create response does not carry one", async () => {
+  it("hands back no row when the create response does not carry a model id", async () => {
     modelCreateCall.mockResolvedValue({ model_name: "balanced-router" });
     const onCreated = vi.fn();
 
@@ -66,7 +113,7 @@ describe.each(submitters)("$kind auto router create", ({ submit }) => {
   });
 
   it("does not report a create that the proxy rejected", async () => {
-    modelCreateCall.mockRejectedValue(DUPLICATE_NAME);
+    modelCreateCall.mockRejectedValue(new Error("409: an auto router named balanced-router already exists"));
     const onCreated = vi.fn();
 
     await submit(onCreated);

@@ -1,10 +1,15 @@
 "use client";
 
 import { Plus } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { useAutoRouters, useInvalidateAutoRouters } from "@/app/(dashboard)/hooks/models/useModels";
+import {
+  type AutoRouterDeployment,
+  useAutoRouterListCache,
+  useAutoRouters,
+  useInvalidateAutoRouters,
+} from "@/app/(dashboard)/hooks/models/useModels";
 import { useModelDetailRouting } from "@/app/(dashboard)/models-and-endpoints/detailNavigation";
 import AddAutoRouterTab from "@/components/add_model/add_auto_router_tab";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
@@ -28,9 +33,6 @@ interface AutoRoutersPanelProps {
   createScope: ModelWriteScope;
 }
 
-/** Outlasts the proxy's default 30 s DB reload, after which every worker lists the new router. */
-export const AUTO_ROUTER_CREATE_WAIT_MS = 45_000;
-
 export function AutoRoutersPanel({
   accessToken,
   userRole,
@@ -41,9 +43,9 @@ export function AutoRoutersPanel({
 }: AutoRoutersPanelProps) {
   const { t } = useTranslation();
   const canCreate = createScope !== "forbidden";
-  const [awaitedRouterId, setAwaitedRouterId] = useState<string | null>(null);
-  const { data: deployments, isLoading } = useAutoRouters(awaitedRouterId);
+  const { data: deployments, isLoading } = useAutoRouters();
   const invalidateAutoRouters = useInvalidateAutoRouters();
+  const autoRouterListCache = useAutoRouterListCache();
   // Clicking a router opens the same ?model= drill-in the Deployed Models table uses, so an auto
   // router gets the full ModelInfoView: Model Settings, Edit Settings, Edit Auto Router and
   // Delete. A separate detail view here would be a worse copy of it.
@@ -57,15 +59,9 @@ export function AutoRoutersPanel({
     [deployments, userRole, userID, isViewOnly, teams],
   );
 
-  useEffect(() => {
-    if (awaitedRouterId === null) return;
-    const giveUp = setTimeout(() => setAwaitedRouterId(null), AUTO_ROUTER_CREATE_WAIT_MS);
-    return () => clearTimeout(giveUp);
-  }, [awaitedRouterId]);
-
-  const handleCreated = (createdModelId: string | null) => {
+  const handleCreated = (created: AutoRouterDeployment | null) => {
     setIsCreating(false);
-    setAwaitedRouterId(createdModelId);
+    if (created) autoRouterListCache.confirmCreated(created);
     void invalidateAutoRouters();
   };
 
@@ -76,6 +72,7 @@ export function AutoRoutersPanel({
       await modelDeleteCall(accessToken, deletingRouter.id);
       toast.success(t("modelsAndEndpoints.autoRoutersPanel.deleted", { name: deletingRouter.name }));
       setDeletingRouter(null);
+      autoRouterListCache.forget(deletingRouter.id);
       await invalidateAutoRouters();
     } catch (error) {
       toast.fromError(t("modelsAndEndpoints.autoRoutersPanel.deleteFailed", { error: String(error) }));

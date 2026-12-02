@@ -17,11 +17,23 @@ vi.mock("./panels/ModelGroupAliasPanel", () => ({ default: () => <div data-testi
 vi.mock("./panels/PriceDataPanel", () => ({ default: () => <div data-testid="panel-price" /> }));
 vi.mock("./panels/AccessGroupBudgetsPanel", () => ({ default: () => <div data-testid="panel-budgets" /> }));
 vi.mock("@/components/model_info_view", () => ({
-  default: ({ modelId }: { modelId: string }) => <div data-testid="model-info">model:{modelId}</div>,
+  default: ({ modelId, onModelUpdate }: { modelId: string; onModelUpdate: (update: unknown) => void }) => (
+    <div data-testid="model-info">
+      model:{modelId}
+      <button type="button" onClick={() => onModelUpdate({ deleted: true, model_info: { id: modelId } })}>
+        Delete model
+      </button>
+      <button type="button" onClick={() => onModelUpdate({ model_name: "renamed", model_info: { id: modelId } })}>
+        Save model
+      </button>
+    </div>
+  ),
 }));
 vi.mock("./useModelDashboardData", () => ({
   useModelDashboardData: () => ({ availableModelAccessGroups: [], allModelsOnProxy: [], availableModelGroups: [] }),
 }));
+
+const { forgetConfirmedRouter } = vi.hoisted(() => ({ forgetConfirmedRouter: vi.fn() }));
 
 const authState = vi.hoisted(() => ({ userRole: "Admin", isViewOnly: false }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
@@ -87,6 +99,7 @@ vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useAllProxyModels: vi.fn(() => ({ data: { data: [] }, isLoading: false })),
   useModelAccessGroupNames: vi.fn(() => new Set<string>()),
+  useAutoRouterListCache: vi.fn(() => ({ confirmCreated: vi.fn(), forget: forgetConfirmedRouter })),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", () => ({
@@ -241,5 +254,31 @@ describe("ModelsAndEndpointsPage ?team drill-in", () => {
 
     expect(screen.queryByRole("button", { name: /edit settings/i })).not.toBeInTheDocument();
     expect(screen.queryByText("Disable all global guardrails")).not.toBeInTheDocument();
+  });
+});
+
+// A router created moments ago is kept listed while workers catch up; deleting it from its detail
+// view must drop it from that list too, or the table would show a router that no longer exists.
+describe("ModelsAndEndpointsPage ?model drill-in", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("drops a router deleted from its detail view from the auto-router list", async () => {
+    const user = userEvent.setup({ delay: null });
+    renderWithProviders(<ModelsAndEndpointsPage />, { searchParams: { model: "auto-new" } });
+
+    await user.click(await screen.findByRole("button", { name: "Delete model" }));
+
+    expect(forgetConfirmedRouter).toHaveBeenCalledExactlyOnceWith("auto-new");
+  });
+
+  it("keeps the router listed when its detail view only saves an edit", async () => {
+    const user = userEvent.setup({ delay: null });
+    renderWithProviders(<ModelsAndEndpointsPage />, { searchParams: { model: "auto-new" } });
+
+    await user.click(await screen.findByRole("button", { name: "Save model" }));
+
+    expect(forgetConfirmedRouter).not.toHaveBeenCalled();
   });
 });

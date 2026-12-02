@@ -7,6 +7,7 @@ import {
   selectAutoRouterModelGroups,
   selectPlainChatModelGroups,
   useAllProxyModels,
+  useAutoRouterListCache,
   useAutoRouterModelGroups,
   useAutoRouters,
   useInfiniteModelInfo,
@@ -1354,5 +1355,27 @@ describe("useAutoRouterModelGroups", () => {
 
       expect(keys.some((key) => JSON.stringify(key).includes("autoRouters"))).toBe(true);
     });
+  });
+
+  it("keeps a router one user just created out of another user's list", async () => {
+    const created: AutoRouterDeployment = {
+      model_name: "fresh-router",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "fresh-1", db_model: true },
+    };
+    (modelInfoCall as any).mockResolvedValue({ data: [], total_count: 0, current_page: 1, total_pages: 1, size: 1000 });
+    const creator = renderHook(() => useAutoRouterListCache(), { wrapper });
+    act(() => creator.result.current.confirmCreated(created));
+
+    mockUseAuthorized.mockReturnValue({ ...mockUseAuthorized(), userId: "other-user-id" });
+    const other = renderHook(() => useAutoRouters(), { wrapper });
+    await waitFor(() => expect(other.result.current.isSuccess).toBe(true));
+    expect(other.result.current.data).toEqual([]);
+
+    mockUseAuthorized.mockReturnValue({ ...mockUseAuthorized(), userId: "test-user-id" });
+    const own = renderHook(() => useAutoRouters(), { wrapper });
+    await waitFor(() => expect(own.result.current.isSuccess).toBe(true));
+    await act(() => queryClient.refetchQueries({ queryKey: ["models", "list"], type: "active" }));
+    expect(own.result.current.data).toEqual([created]);
   });
 });
