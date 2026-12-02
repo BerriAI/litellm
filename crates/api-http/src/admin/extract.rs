@@ -21,8 +21,9 @@ use serde_json::{Value, json};
 use super::error::AdminError;
 use crate::auth::credentials;
 use crate::auth_v1::csrf_header;
+use crate::inference::AuthHeaderNames;
 use crate::session::{
-    PublicEdge, form_pairs, is_json, json_reply, only, public_context, read_cookies,
+    PublicEdge, context_with_headers, form_pairs, is_json, json_reply, only, read_cookies,
 };
 
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -54,6 +55,7 @@ pub struct AdminAuth<A, S> {
     sessions: Arc<S>,
     edge: PublicEdge,
     throttle: Option<Arc<dyn AdminRateGate>>,
+    header_names: Option<Arc<dyn AuthHeaderNames>>,
 }
 
 impl<A, S> AdminAuth<A, S> {
@@ -63,12 +65,20 @@ impl<A, S> AdminAuth<A, S> {
             sessions,
             edge,
             throttle: None,
+            header_names: None,
         }
     }
 
     /// Counts every authenticated call against the principal's per-minute limits.
     pub fn with_throttle(mut self, gate: Arc<dyn AdminRateGate>) -> Self {
         self.throttle = Some(gate);
+        self
+    }
+
+    /// The header names the trusted-proxy and webhook methods read, as the identity providers
+    /// configure them now. Without them only keys, JWTs and sessions authenticate a call.
+    pub fn with_header_names(mut self, names: Arc<dyn AuthHeaderNames>) -> Self {
+        self.header_names = Some(names);
         self
     }
 }
@@ -80,6 +90,7 @@ impl<A, S> Clone for AdminAuth<A, S> {
             sessions: Arc::clone(&self.sessions),
             edge: self.edge.clone(),
             throttle: self.throttle.clone(),
+            header_names: self.header_names.clone(),
         }
     }
 }
@@ -114,13 +125,65 @@ fn is_unsafe(method: &Method) -> bool {
     )
 }
 
+impl<A, S> AdminAuth<A, S>
+where
+    A: ApiAuthentication + 'static,
+    S: SessionFlows,
+{
+    /// A call without a credential header. Identity headers a trusted proxy set (only collected
+    /// from a trusted peer) go through the authentication chain first, as they do for inference;
+    /// when the chain cannot name a user from them, the session cookie decides. The proxy's own
+    /// login cookie travels with a cross-site request, so such a `POST` must declare
+    /// `application/json`, which a forged form cannot: the same defence the session path gets from
+    /// its CSRF token.
+    async fn authenticate_ambient(
+        &self,
+        parts: &Parts,
+        ctx: &RequestContext,
+    ) -> Result<Actor, AdminError> {
+        if !ctx.identity_headers.is_empty() {
+            match self.authenticator.authenticate_admin(None, ctx).await {
+                Ok(actor) => {
+                    if parts.method == Method::POST && !is_json(&parts.headers) {
+                        return Err(AdminError::new(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported_media_type",
+                            "the body must be application/json",
+                        ));
+                    }
+                    return Ok(actor);
+                }
+                Err(AuthError::Unauthenticated) => {}
+                Err(other) => return Err(other.into()),
+            }
+        }
+        let cookies = read_cookies(&parts.headers, &self.edge.cookies);
+        let session = cookies.session.ok_or(AuthError::Unauthenticated)?;
+        let header = csrf_header(&parts.headers);
+        Ok(self
+            .sessions
+            .authenticate(
+                &session,
+                header.as_ref(),
+                cookies.csrf.as_ref(),
+                is_unsafe(&parts.method),
+                ctx,
+            )
+            .await?)
+    }
+}
+
 impl<A, S> AdminAuthority for AdminAuth<A, S>
 where
     A: ApiAuthentication + 'static,
     S: SessionFlows,
 {
     async fn authenticate(&self, parts: &Parts) -> Result<AdminCaller, AdminError> {
-        let ctx = public_context(parts, &self.edge, parts.uri.path())
+        let (identity, webhook) = match &self.header_names {
+            Some(names) => (names.identity(), names.webhook()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let ctx = context_with_headers(parts, &self.edge, parts.uri.path(), &identity, &webhook)
             .map_err(|_| AdminError::internal(&"the request carries no peer address"))?;
         let actor = match credentials(&parts.headers)? {
             Some(creds) => {
@@ -128,20 +191,7 @@ where
                     .authenticate_admin(Some(&creds), &ctx)
                     .await?
             }
-            None => {
-                let cookies = read_cookies(&parts.headers, &self.edge.cookies);
-                let session = cookies.session.ok_or(AuthError::Unauthenticated)?;
-                let header = csrf_header(&parts.headers);
-                self.sessions
-                    .authenticate(
-                        &session,
-                        header.as_ref(),
-                        cookies.csrf.as_ref(),
-                        is_unsafe(&parts.method),
-                        &ctx,
-                    )
-                    .await?
-            }
+            None => self.authenticate_ambient(parts, &ctx).await?,
         };
         if let Some(gate) = &self.throttle {
             gate.check(

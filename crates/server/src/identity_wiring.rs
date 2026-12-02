@@ -410,7 +410,8 @@ pub(crate) async fn build(
         "dns_resolver_invalid",
     ))?;
     let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone())
-        .with_throttle(admin_throttle);
+        .with_throttle(admin_throttle)
+        .with_header_names(Arc::new(DirectoryHeaders(directory.clone())));
     let license_api = Arc::new(LicenseApi::new(
         Arc::clone(&service),
         Arc::clone(&providers),

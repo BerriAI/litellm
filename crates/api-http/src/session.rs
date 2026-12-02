@@ -176,6 +176,18 @@ pub(crate) fn public_context(
     edge: &PublicEdge,
     route: &str,
 ) -> Result<RequestContext, Early> {
+    context_with_headers(parts, edge, route, &[], &[])
+}
+
+/// Like [`public_context`], collecting the identity headers a trusted proxy sets and the headers
+/// the authentication webhook may receive.
+pub(crate) fn context_with_headers(
+    parts: &Parts,
+    edge: &PublicEdge,
+    route: &str,
+    identity_header_names: &[String],
+    webhook_header_names: &[String],
+) -> Result<RequestContext, Early> {
     let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() else {
         tracing::error!(route, "the request carries no peer address");
         return Err(early(error_reply(
@@ -188,8 +200,8 @@ pub(crate) fn public_context(
         *peer,
         &edge.trusted_proxies,
         route,
-        &[],
-        &[],
+        identity_header_names,
+        webhook_header_names,
     ))
 }
 
