@@ -185,6 +185,16 @@ impl AdmissionShape {
         billable: true,
         checks_model_access: false,
     };
+    /// The check of a `logging_only` guardrail on a request that already ran (§8.20.5): one
+    /// operation of that request, billed against its scopes, that is not a request of its own and
+    /// takes no tokens and no permit.
+    pub const LOGGING_CHECK: AdmissionShape = AdmissionShape {
+        counts_rpm: false,
+        counts_tpm: false,
+        counts_concurrency: false,
+        billable: true,
+        checks_model_access: false,
+    };
     /// A tool call that has no price (§8.10.8 step 4): the principal's and the server's rpm and
     /// concurrency, no tokens and no operation unless a hard budget applies.
     pub const TOOL_CALL: AdmissionShape = AdmissionShape {

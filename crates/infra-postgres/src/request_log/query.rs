@@ -532,3 +532,21 @@ impl RequestLogQuery for PgRequestLogQuery {
         found.map_err(storage)
     }
 }
+
+impl litellm_ports::request_log::RequestRoutes for PgRequestLogQuery {
+    fn route_family<'a>(
+        &'a self,
+        request: RequestId,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<String>, RequestLogError>> {
+        Box::pin(async move {
+            sqlx::query_scalar!(
+                "SELECT route_family FROM request_logs WHERE request_id = $1
+                  ORDER BY started_at DESC LIMIT 1",
+                request.to_string()
+            )
+            .fetch_optional(&self.read)
+            .await
+            .map_err(|e| RequestLogError::Storage(e.to_string()))
+        })
+    }
+}

@@ -571,3 +571,14 @@ pub trait RequestLogMaintenance: Send + Sync {
         audit: &AuditEntry,
     ) -> impl Future<Output = Result<(), JobError>> + Send;
 }
+
+/// The route family the request log recorded for a request (`chat`, `messages`, `responses`,
+/// `embeddings`, `completions`, `gemini`, ...). It is the recorded protocol of a call, which a
+/// reader of the call's logged body must prefer to any guess from the body's shape.
+pub trait RequestRoutes: Send + Sync {
+    /// `None` when the log has no row for the request (it is sampled, or already purged).
+    fn route_family<'a>(
+        &'a self,
+        request: litellm_domain::ids::RequestId,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<String>, RequestLogError>>;
+}

@@ -28,9 +28,7 @@ use litellm_app::guardrails::apply::{ApplyParts, GuardrailApplier};
 use litellm_app::guardrails::binder::RefusingModels;
 use litellm_app::guardrails::binder::{RequestModelsFactory, SnapshotGuardrailBinder};
 use litellm_app::guardrails::content_lists::ContentFilterLists;
-use litellm_app::guardrails::logging::{
-    LoggedContent, LoggingOnlyChecks, LoggingOnlyServices,
-};
+use litellm_app::guardrails::logging::{LoggedContent, LoggingOnlyChecks, LoggingOnlyServices};
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers, NoPolicySource};
 use litellm_app::guardrails::runner::RequestModels;
@@ -480,6 +478,13 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
             parts.pools,
             Arc::clone(&clock),
         )),
+        routes: Arc::new(litellm_infra_postgres::request_log::PgRequestLogQuery::new(
+            parts.pools,
+            cfg.guardrails.default_timeout,
+        )),
+        // Billing a check to its request needs the principal the request ran as, rebuilt from
+        // its key; no such source exists yet, so checks of guardrails that cost money are not run.
+        billing: None,
         default_timeout: cfg.guardrails.default_timeout,
     }));
     let worker = Arc::new(DeliveryWorker::new(
@@ -872,11 +877,8 @@ impl P8 {
         if !matches!(role, Role::All | Role::DataPlane) {
             return;
         }
-        let consumers: [&dyn InternalConsumer; 3] = [
-            &*self.router,
-            &*self.guardrail_logging,
-            &*self.logging_only,
-        ];
+        let consumers: [&dyn InternalConsumer; 3] =
+            [&*self.router, &*self.guardrail_logging, &*self.logging_only];
         for consumer in consumers {
             if let Err(error) = ensure_internal_consumer(&self.integrations, consumer).await {
                 tracing::error!(%error, "internal_consumer_not_registered");
