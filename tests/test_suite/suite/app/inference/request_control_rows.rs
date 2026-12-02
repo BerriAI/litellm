@@ -26,7 +26,11 @@ fn with(litellm: Value) -> Value {
 }
 
 async fn world(case: &str) -> (Rig, litellm_domain::ids::DeploymentId) {
-    let mut rig = Rig::open(case, Setup::default()).await;
+    world_with(case, Setup::default()).await
+}
+
+async fn world_with(case: &str, setup: Setup) -> (Rig, litellm_domain::ids::DeploymentId) {
+    let mut rig = Rig::open(case, setup).await;
     let group = rig
         .group(MODEL, ModelGroupKind::Exact, GroupPolicy::default())
         .await;
@@ -588,7 +592,18 @@ async fn a_header_and_the_body_with_different_values_conflict_per_row() {
 #[serial_test::serial(pg_heavy)]
 async fn open_controls_are_accepted_and_the_litellm_object_never_reaches_the_provider() {
     bounded(async {
-        let (rig, _) = world("rows_open").await;
+        // Request tags stay under tag trust (design §6.1): the key may use the tags the call names,
+        // and the organization has registered them.
+        let tags = ["rows-tag", "a", "b"];
+        let (rig, _) = world_with(
+            "rows_open",
+            Setup {
+                key_allowed_tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+                tags: tags.iter().map(|t| ((*t).to_owned(), None)).collect(),
+                ..Setup::default()
+            },
+        )
+        .await;
         let litellm = json!({
             "tags": ["rows-tag"],
             "session_id": "rows-session",
