@@ -501,6 +501,9 @@ pub struct TeamPatch {
     pub allowed_plugins: Option<Vec<String>>,
     pub allowed_search_tools: Option<Vec<String>>,
     pub allowed_harnesses: Option<Vec<String>>,
+    /// The agents the team's keys may reach: the outer `Option` says whether to change the list, the
+    /// inner `None` lifts the restriction. An empty list reaches none.
+    pub allowed_agents: Option<Option<Vec<litellm_domain::ids::AgentId>>>,
 }
 
 /// Fields of a project an administrator may change.
@@ -643,6 +646,8 @@ pub struct TeamDetail {
     pub allowed_plugins: Vec<String>,
     pub allowed_search_tools: Vec<String>,
     pub allowed_harnesses: Vec<String>,
+    /// The agents the team's keys may reach; `None` is unrestricted.
+    pub allowed_agents: Option<Vec<litellm_domain::ids::AgentId>>,
 }
 
 /// A project as the API reads it.

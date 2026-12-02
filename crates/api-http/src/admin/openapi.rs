@@ -54,6 +54,8 @@ pub struct KeyView {
     pub allowed_models: Vec<String>,
     pub allowed_tags: Vec<String>,
     pub default_tags: Vec<String>,
+    /// The agents the key may reach; null is unrestricted.
+    pub allowed_agents: Option<Vec<String>>,
     pub expires_at: Option<String>,
     pub origin: String,
     pub version: u64,

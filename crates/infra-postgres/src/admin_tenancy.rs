@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use litellm_domain::admin::VisibleScope;
 use litellm_domain::authz::Role;
-use litellm_domain::ids::{MembershipId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, MembershipId, OrgId, ProjectId, TeamId, UserId};
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
 use litellm_ports::tenancy::{
     AuditEntry, BulkFailure, BulkMembersOutcome, BulkNewMember, MemberRow, OrgPatch, OrgRow,
@@ -190,6 +190,11 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             .map_err(persistence)?;
         let priority_set = patch.priority_class.is_some();
         let priority = patch.priority_class.clone().flatten();
+        let allowed_agents: Option<Vec<Uuid>> = patch
+            .allowed_agents
+            .as_ref()
+            .and_then(|list| list.as_ref())
+            .map(|list| list.iter().map(|id| to_uuid(id.ulid())).collect());
         let raw = to_uuid(id.ulid());
         let mut tx = self.pool.begin().await.map_err(persistence)?;
         let updated = sqlx::query!(
@@ -210,6 +215,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                       allowed_plugins = COALESCE($19::text[], allowed_plugins),
                       allowed_search_tools = COALESCE($20::text[], allowed_search_tools),
                       allowed_harnesses = COALESCE($21::text[], allowed_harnesses),
+                      allowed_agents = CASE WHEN $22 THEN $23::uuid[] ELSE allowed_agents END,
                       version = version + 1, updated_at = now()
                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
             RETURNING org_id, version"#,
@@ -233,7 +239,9 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             patch.allowed_prompts.as_deref(),
             patch.allowed_plugins.as_deref(),
             patch.allowed_search_tools.as_deref(),
-            patch.allowed_harnesses.as_deref()
+            patch.allowed_harnesses.as_deref(),
+            patch.allowed_agents.is_some(),
+            allowed_agents.as_deref()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -250,6 +258,16 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             return Err(stale_or_missing(exists, expected_version));
         };
         let org = OrgId::new(from_uuid(row.org_id));
+        if let Some(list) = &allowed_agents
+            && !crate::admin_keys::agents_reachable(&mut tx, org, list)
+                .await
+                .map_err(persistence)?
+        {
+            return Err(TenancyError::Validation(
+                "`allowed_agents` names an agent that does not exist or is not reachable"
+                    .to_owned(),
+            ));
+        }
         record(
             &mut tx,
             audit,
@@ -532,7 +550,7 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
                       allowed_models, model_aliases, allowed_tags, default_tags, end_user_sources,
                       priority_class, ptu_share::text AS ptu_share, store_policy, joinable,
                       policies, allowed_prompts, allowed_plugins, allowed_search_tools,
-                      allowed_harnesses
+                      allowed_harnesses, allowed_agents
                  FROM teams WHERE id = $1"#,
             to_uuid(id.ulid())
         )
@@ -563,6 +581,9 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
             allowed_plugins: r.allowed_plugins,
             allowed_search_tools: r.allowed_search_tools,
             allowed_harnesses: r.allowed_harnesses,
+            allowed_agents: r
+                .allowed_agents
+                .map(|ids| ids.into_iter().map(|id| AgentId::new(from_uuid(id))).collect()),
         })
     }
 

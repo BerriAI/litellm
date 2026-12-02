@@ -1,7 +1,7 @@
 //! Listing, reading and editing keys for the management API (design §8.11.3; plan P10 Task 13).
 
 use litellm_domain::admin::VisibleScope;
-use litellm_domain::ids::{ApiKeyId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, ApiKeyId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
 use litellm_ports::keys::{KeyAdminRepo, KeyError, KeyListFilter, KeyPatch, KeyRow, KeyWrite};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -45,6 +45,7 @@ struct Raw {
     allowed_models: Vec<String>,
     allowed_tags: Vec<String>,
     default_tags: Vec<String>,
+    allowed_agents: Option<Vec<Uuid>>,
     expires_us: Option<i64>,
     origin: String,
     version: i64,
@@ -67,6 +68,9 @@ fn row(raw: Raw) -> Result<KeyRow, KeyError> {
         allowed_models: raw.allowed_models,
         allowed_tags: raw.allowed_tags,
         default_tags: raw.default_tags,
+        allowed_agents: raw
+            .allowed_agents
+            .map(|ids| ids.into_iter().map(|id| AgentId::new(from_uuid(id))).collect()),
         expires_at: raw
             .expires_us
             .map(ts_from_micros)
@@ -76,6 +80,25 @@ fn row(raw: Raw) -> Result<KeyRow, KeyError> {
         version: u64::try_from(raw.version).map_err(persistence)?,
         deleted: raw.deleted,
     })
+}
+
+/// Whether every agent of `list` exists and `org` may reach it: its own or a gateway-wide one. An
+/// id of another organization's agent, a deleted agent and an unknown id are the same refusal.
+pub(crate) async fn agents_reachable(
+    tx: &mut sqlx::PgConnection,
+    org: OrgId,
+    list: &[Uuid],
+) -> Result<bool, sqlx::Error> {
+    let distinct: std::collections::BTreeSet<&Uuid> = list.iter().collect();
+    let found = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "found!" FROM agents
+            WHERE id = ANY($1) AND deleted_at IS NULL AND (owner_org IS NULL OR owner_org = $2)"#,
+        list,
+        to_uuid(org.ulid())
+    )
+    .fetch_one(tx)
+    .await?;
+    Ok(usize::try_from(found).ok() == Some(distinct.len()))
 }
 
 impl KeyAdminRepo for PgKeyAdminRepo {
@@ -147,7 +170,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
         let rows = sqlx::query_as!(
             Raw,
             r#"SELECT id, team_id, project_id, owner_user_id, owner_service_account_id, name, state,
-                      key_prefix, scopes, allowed_models, allowed_tags, default_tags,
+                      key_prefix, scopes, allowed_models, allowed_tags, default_tags, allowed_agents,
                       (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us",
                       origin, version, deleted_at IS NOT NULL AS "deleted!"
                  FROM api_keys
@@ -187,7 +210,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
         let raw = sqlx::query_as!(
             Raw,
             r#"SELECT id, team_id, project_id, owner_user_id, owner_service_account_id, name, state,
-                      key_prefix, scopes, allowed_models, allowed_tags, default_tags,
+                      key_prefix, scopes, allowed_models, allowed_tags, default_tags, allowed_agents,
                       (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us",
                       origin, version, deleted_at IS NOT NULL AS "deleted!"
                  FROM api_keys WHERE id = $1"#,
@@ -230,6 +253,11 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             .map_err(|_| KeyError::Validation("version is out of range".to_owned()))?;
         let raw = to_uuid(id.ulid());
         let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let allowed_agents: Option<Vec<Uuid>> = patch
+            .allowed_agents
+            .as_ref()
+            .and_then(|list| list.as_ref())
+            .map(|list| list.iter().map(|id| to_uuid(id.ulid())).collect());
         let updated = sqlx::query!(
             r#"UPDATE api_keys
                   SET name = COALESCE($3, name),
@@ -241,6 +269,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
                       allowed_search_tools = COALESCE($9::text[], allowed_search_tools),
                       allowed_passthrough_routes = CASE WHEN $10 THEN $11::text[] ELSE allowed_passthrough_routes END,
                       denied_passthrough_routes = CASE WHEN $12 THEN $13::text[] ELSE denied_passthrough_routes END,
+                      allowed_agents = CASE WHEN $14 THEN $15::uuid[] ELSE allowed_agents END,
                       version = version + 1, updated_at = now()
                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
                   AND state IN ('active', 'rotating', 'blocked')
@@ -257,7 +286,9 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             patch.allowed_passthrough_routes.is_some(),
             patch.allowed_passthrough_routes.as_ref().and_then(|v| v.as_deref()),
             patch.denied_passthrough_routes.is_some(),
-            patch.denied_passthrough_routes.as_ref().and_then(|v| v.as_deref())
+            patch.denied_passthrough_routes.as_ref().and_then(|v| v.as_deref()),
+            patch.allowed_agents.is_some(),
+            allowed_agents.as_deref()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -279,6 +310,16 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             OrgId::new(from_uuid(updated.org_id)),
             TeamId::new(from_uuid(updated.team_id)),
         );
+        if let Some(list) = &allowed_agents
+            && !agents_reachable(&mut tx, org, list)
+                .await
+                .map_err(persistence)?
+        {
+            return Err(KeyError::Validation(
+                "`allowed_agents` names an agent that does not exist or is not reachable"
+                    .to_owned(),
+            ));
+        }
         record(
             &mut tx,
             &w.audit,
