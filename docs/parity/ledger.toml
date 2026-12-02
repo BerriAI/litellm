@@ -1351,3 +1351,418 @@ tests = [
 kind = "local"
 fresh = "hours72"
 note = "bound through the shared `start` helper of the test (route built by `provider_uri(id, \"debug-login\")`)"
+
+[[evidence]]
+id = "a3-3-01"
+rows = [
+  "A3.3:proxy_track_cost_callback",
+]
+tests = [
+  "app::admission::e2e::call_shape_happy_path",
+  "app::admission::e2e::attached_and_fan_out_ops_share_transactions",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-01"
+rows = [
+  "A3.3.1:D-W1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_w1",
+  "api_http::admission_http::d_w1_the_sliding_window_refuses_across_the_boundary",
+  "app::admission::e2e::zero_limit_and_reset_at_are_reported",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-02"
+rows = [
+  "A3.3.1:D-W2",
+]
+tests = [
+  "infra_redis::limiter_diff::d_w2",
+  "infra_redis::limiter::settle_takes_window_and_day_from_redis_time",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-03"
+rows = [
+  "A3.3.1:D-A1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_a1",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-04"
+rows = [
+  "A3.3.1:D-T1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_t1",
+  "api_http::admission_http::d_t1_the_reservation_of_input_and_output_is_refused_up_front",
+  "app::admission::failure_categories_for_p3",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-05"
+rows = [
+  "A3.3.1:D-T2",
+]
+tests = [
+  "infra_redis::limiter_diff::d_t2",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-06"
+rows = [
+  "A3.3.1:D-T3",
+]
+tests = [
+  "infra_redis::limiter_diff::d_t3",
+  "app::admission::e2e::output_cap_follows_the_d_t3_chain",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-07"
+rows = [
+  "A3.3.1:D-T4",
+]
+tests = [
+  "infra_redis::limiter_diff::d_t4",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-08"
+rows = [
+  "A3.3.1:D-T5",
+]
+tests = [
+  "app::inference::pipeline::chat_max_tokens_above_capacity_is_tightened",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-09"
+rows = [
+  "A3.3.1:D-C1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_c1",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-10"
+rows = [
+  "A3.3.1:D-C2",
+]
+tests = [
+  "infra_redis::limiter_diff::d_c2",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-11"
+rows = [
+  "A3.3.1:D-C3",
+]
+tests = [
+  "infra_redis::limiter_diff::d_c3",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-12"
+rows = [
+  "A3.3.1:D-Z1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_z1",
+  "app::admission::e2e::zero_limit_and_reset_at_are_reported",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-13"
+rows = [
+  "A3.3.1:D-R1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_r1",
+  "api_http::admission_http::d_r1_a_redis_outage_is_a_503_by_default",
+  "app::admission::e2e::redis_outage_fails_closed_or_degrades_with_an_alert",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-14"
+rows = [
+  "A3.3.1:D-H1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_h1",
+  "api_http::admission_http::d_h1_success_headers_carry_the_tightest_scope_and_every_scope",
+  "app::admission::e2e::zero_limit_and_reset_at_are_reported",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-15"
+rows = [
+  "A3.3.1:D-H2",
+]
+tests = [
+  "infra_redis::limiter_diff::d_h2",
+  "api_http::admission_http::d_h2_retry_after_is_the_real_earliest_second",
+  "app::admission::e2e::zero_limit_and_reset_at_are_reported",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-16"
+rows = [
+  "A3.3.1:D-P1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_p1",
+  "app::admission::e2e::ptu_and_priority_shares_are_enforced_by_admission",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-17"
+rows = [
+  "A3.3.1:D-P2",
+]
+tests = [
+  "infra_redis::limiter_diff::d_p2",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-18"
+rows = [
+  "A3.3.1:D-P3",
+]
+tests = [
+  "infra_redis::limiter_diff::d_p3",
+  "app::admission::e2e::low_class_key_cannot_use_the_default_share",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-19"
+rows = [
+  "A3.3.1:D-P4",
+]
+tests = [
+  "app::license::runtime_block_and_skip_responses_and_dedup",
+  "server::p6_wiring::license_evaluation_publishes_into_the_runtime_handle",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-20"
+rows = [
+  "A3.3.1:D-B1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_b1",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-21"
+rows = [
+  "A3.3.1:D-B2",
+]
+tests = [
+  "infra_redis::limiter_diff::d_b2",
+  "api_http::admission_http::d_b2_a_bound_above_the_remaining_budget_is_a_402",
+  "app::admission::e2e::budget_rejection_compensates_redis",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-22"
+rows = [
+  "A3.3.1:D-I1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_i1",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-3-1-23"
+rows = [
+  "A3.3.1:D-PTU1",
+]
+tests = [
+  "infra_redis::limiter_diff::d_ptu1",
+  "api_http::admission_http::d_ptu1_an_estimate_above_the_ptu_share_is_a_400",
+  "app::admission::e2e::ptu_and_priority_shares_are_enforced_by_admission",
+  "app::admission::failure_categories_for_p3",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-7-01"
+rows = [
+  "A3.7:virtual key",
+]
+tests = [
+  "app::auth::admin_role_follows_current_user_role",
+  "app::auth::blocked_team_or_disabled_owner_rejects",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-7-02"
+rows = [
+  "A3.7:SCIM v2",
+]
+tests = [
+  "app::identity::scim::a_token_request_with_an_unusable_idempotency_key_issues_nothing",
+  "app::identity::scim::admin_group_promotion_only_via_confirmed_platform_mapping",
+  "http_identity::scim::all_legacy_routes_answer",
+  "http_identity::scim::content_type_errors_and_retry_after",
+  "http_identity::admin_scim::scim_group_links_crud_and_scope",
+  "http_identity::admin_scim::scim_token_plaintext_is_in_the_creating_response_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-7-03"
+rows = [
+  "A3.7:本地账户、会话、CSRF、登录限流",
+]
+tests = [
+  "app::identity::local::a_disabled_user_is_never_issued_a_session",
+  "app::identity::local::a_session_store_outage_is_unavailable_never_unauthenticated",
+  "http_identity::auth_v1::a_login_that_names_no_path_ends_at_the_configured_default",
+  "http_identity::auth_v1::local_login_code_is_exchanged_once_for_the_session",
+  "http_identity::admin_identity::a_read_only_role_cannot_update_an_org_identity_provider",
+  "http_identity::admin_identity::authorization_reads_rows_and_enforces_the_role_ceiling",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-10-01"
+rows = [
+  "A3.10:8",
+]
+tests = [
+  "app::jobs_p2::lifecycle_and_ptu::ptu_accrues_once_per_deployment_day",
+  "app::jobs_p2::lifecycle_and_ptu::ptu_partial_first_day_and_disabled",
+  "app::jobs_p2::lifecycle_and_ptu::ptu_failed_day_is_retried_by_a_later_run",
+  "app::jobs_p2::lifecycle_and_ptu::ptu_month_end_lands_in_its_own_period",
+  "app::jobs_p2::lifecycle_and_ptu::ptu_anchor_outside_the_window_is_rejected",
+  "app::jobs_p2::lifecycle_and_ptu::ptu_failure_emits_failed_tracking_spend",
+  "app::jobs_p2::lifecycle_and_ptu::ptu_lookback_stays_inside_the_archive_horizon",
+  "server::p2_wiring::admin_role_registers_p2_jobs",
+  "server::p2_wiring::data_plane_runs_recovery_not_admin_jobs",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-10-02"
+rows = [
+  "A3.10:13",
+]
+tests = [
+  "app::jobs_p2::lifecycle_and_ptu::grace_elapsed_expires_rotating_key",
+  "app::jobs_p2::lifecycle_and_ptu::unclaimed_pending_expires_without_touching_predecessor",
+  "app::jobs_p2::lifecycle_and_ptu::auto_rotation_creates_one_pending_even_on_retry",
+  "app::jobs_p2::lifecycle_and_ptu::expired_blocked_key_becomes_expired",
+  "app::jobs_p2::lifecycle_and_ptu::skipped_keys_are_logged_and_never_block_the_rest",
+  "app::keys::pending_claim_survives_restart_and_has_no_secret",
+  "server::p2_wiring::admin_role_registers_p2_jobs",
+  "server::p2_wiring::p2_config_rules_exit_2_with_the_key_path_only",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-4-01"
+rows = [
+  "A3.4:local",
+]
+tests = [
+  "infra_cache::memory::contract",
+  "infra_cache::memory::ttl_and_capacity_eviction",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-5-01"
+rows = [
+  "A3.5:local",
+]
+tests = [
+  "infra_secrets::resolver::env_reference_resolves_process_variable",
+  "infra_secrets::resolver::missing_env_variable_is_not_found",
+  "infra_secrets::resolver::empty_env_variable_is_malformed",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-9-01"
+rows = [
+  "A3.9:memory",
+]
+tests = [
+  "api_http::memory_routes::memory_is_created_read_listed_changed_and_deleted_over_http",
+]
+kind = "local"
+fresh = "hours72"
+
+[[evidence]]
+id = "a3-9-02"
+rows = [
+  "A3.9:workflows",
+]
+tests = [
+  "api_http::workflows_routes::default_limits_and_caps_apply_to_every_listing",
+  "api_http::workflows_routes::runs_events_and_messages_round_trip_over_http",
+]
+kind = "local"
+fresh = "hours72"
