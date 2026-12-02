@@ -228,6 +228,10 @@ impl CallEndpoint for MessagesEndpoint {
         Ok(added)
     }
 
+    fn prompt_cache_body(req: &messages::Request) -> Option<serde_json::Value> {
+        serde_json::to_value(req).ok()
+    }
+
     fn strip_usage(chunk: StreamEvent) -> Option<StreamEvent> {
         Some(chunk)
     }

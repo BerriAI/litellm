@@ -1,6 +1,8 @@
 //! Response caching policy of one model group (§8.5), stored as `model_groups.cache_policy`
 //! JSONB (D27).
 
+pub mod prefix;
+
 use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Duration;
 

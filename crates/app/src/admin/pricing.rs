@@ -18,7 +18,7 @@ use litellm_domain::cost::backfill::{
 use litellm_domain::cost::lower::lower_override_entry;
 use litellm_domain::cost::price::Markup;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{CatalogVersionId, EventId, ModelGroupId, OrgId};
+use litellm_domain::ids::{CatalogVersionId, DeploymentId, EventId, ModelGroupId, OrgId, TeamId};
 use litellm_domain::usage::Usage;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind};
 use litellm_ports::clock::{Clock, IdGen};
@@ -28,13 +28,16 @@ pub use litellm_ports::pricing_admin::{
 use litellm_ports::pricing_admin::{
     CostAdjustmentRepo, EntryChange, NewCostAdjustment, PriceOverrideRepo, PricingAdminError,
 };
+use litellm_ports::prompt_cache::ObservationScope;
 use litellm_ports::tenancy::Actor;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
+use std::sync::Arc;
 use ulid::Ulid;
 
 use super::failure::{AdminFailure, FieldError};
 use super::tenancy::audit_entry;
+use crate::inference::PromptCacheObservations;
 
 /// The entries the sandbox profile prices live under; the sandbox writer owns them.
 const RESERVED_KEY_PREFIX: &str = "sandbox_profile/";
@@ -189,6 +192,29 @@ pub struct EstimateRequest {
     /// Prices a private deployment of this organization, under its own price overrides; the
     /// caller must be able to read the organization's prices.
     pub org: Option<OrgId>,
+    /// Predicts the prompt-cache state of the request from what the provider reported for it.
+    pub cache_prediction: Option<CachePredictionAsk>,
+}
+
+/// The request whose Anthropic prompt-cache prefix a prediction is asked for. The observations
+/// are the owner team's: the estimate's `org` and this `team` are the key scope, and the caller
+/// must be able to read the prices of both.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachePredictionAsk {
+    pub team: TeamId,
+    pub deployment: DeploymentId,
+    /// The native Anthropic messages request the next call would send.
+    pub request: Value,
+}
+
+/// What the observations say about the cache of a deployment for the asked request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachePrediction {
+    /// The input tokens expected to be read from the cache; `0` without a live observation.
+    pub cached_tokens_expected: u64,
+    /// When the observed cache entry expires; `None` without a live observation.
+    pub expires_at_ms: Option<i64>,
+    pub deployment: DeploymentId,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,6 +223,9 @@ pub struct Estimate {
     pub price_version: PriceVersion,
     /// The cost adjustment the amounts carry, when one applies.
     pub adjustment: Option<Markup>,
+    /// Present when a prediction was asked for and the observations could be read; the priced
+    /// usage then has the expected cached tokens moved from uncached input to cache reads.
+    pub cache_prediction: Option<CachePrediction>,
 }
 
 /// Price overrides, cost adjustments and the estimate.
@@ -206,6 +235,7 @@ pub struct PricingAdmin<O, A, S, C, G> {
     store: S,
     clock: C,
     ids: G,
+    prompt_cache: Option<Arc<PromptCacheObservations>>,
 }
 
 impl<O, A, S, C, G> PricingAdmin<O, A, S, C, G>
@@ -223,7 +253,14 @@ where
             store,
             clock,
             ids,
+            prompt_cache: None,
         }
+    }
+
+    /// Reads the prompt-cache observations a prediction is made from.
+    pub fn with_prompt_cache(mut self, observations: Arc<PromptCacheObservations>) -> Self {
+        self.prompt_cache = Some(observations);
+        self
     }
 
     fn audit(&self, actor: &Actor) -> litellm_ports::tenancy::AuditEntry {
@@ -473,6 +510,7 @@ where
         if request.org.is_some() {
             permit_scope(actor, Action::Read(AdminResource::Pricing), request.org)?;
         }
+        let (usage, cache_prediction) = self.predicted_usage(actor, &request).await?;
         let catalog = match request.version.catalog {
             Some(id) => id,
             None => {
@@ -579,7 +617,7 @@ where
         let breakdown = apply(
             &entry.lowered.prices,
             &entry.lowered.adjustments,
-            &request.usage,
+            &usage,
             &context,
         )
         .map_err(|error| field("usage", &error.to_string()))?;
@@ -587,7 +625,74 @@ where
             breakdown,
             price_version,
             adjustment,
+            cache_prediction,
         })
+    }
+
+    /// `request.usage`, with the cached tokens the observations expect moved from uncached input
+    /// to cache reads when a prediction is asked for. A store that cannot answer is no
+    /// prediction (`None`): the estimate is still the cold one.
+    async fn predicted_usage(
+        &self,
+        actor: &Actor,
+        request: &EstimateRequest,
+    ) -> Result<(Usage, Option<CachePrediction>), AdminFailure> {
+        let Some(ask) = &request.cache_prediction else {
+            return Ok((request.usage.clone(), None));
+        };
+        let org = request.org.ok_or_else(|| {
+            field(
+                "predict_cache",
+                "needs org_id: the observations belong to a team of an organization",
+            )
+        })?;
+        let target = Target {
+            org: Some(org),
+            team: Some(ask.team),
+            ..Target::default()
+        };
+        let readable = authorize(
+            &actor.subject,
+            &Action::Read(AdminResource::Pricing),
+            &target,
+        );
+        if !matches!(readable, Decision::Allow) {
+            return Err(AdminFailure::NotFound);
+        }
+        let Some(observations) = &self.prompt_cache else {
+            return Ok((request.usage.clone(), None));
+        };
+        let scope = ObservationScope {
+            org,
+            team: ask.team,
+            deployment: ask.deployment,
+        };
+        let now_ms = self.clock.now().as_millisecond();
+        let observed = match observations.predict(&scope, &ask.request, now_ms).await {
+            Ok(observed) => observed,
+            Err(error) => {
+                tracing::warn!(event = "prompt_cache_prediction_unavailable", %error);
+                return Ok((request.usage.clone(), None));
+            }
+        };
+        let mut usage = request.usage.clone();
+        let Some(live) = observed else {
+            let cold = CachePrediction {
+                cached_tokens_expected: 0,
+                expires_at_ms: None,
+                deployment: ask.deployment,
+            };
+            return Ok((usage, Some(cold)));
+        };
+        let cached = live.cached_tokens.min(usage.input_uncached);
+        usage.input_uncached -= cached;
+        usage.cache_read = usage.cache_read.saturating_add(cached);
+        let prediction = CachePrediction {
+            cached_tokens_expected: cached,
+            expires_at_ms: Some(live.expires_at_ms),
+            deployment: ask.deployment,
+        };
+        Ok((usage, Some(prediction)))
     }
 }
 

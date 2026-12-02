@@ -440,6 +440,9 @@ pub struct PipelineServices<A: ApiAuthentication> {
     /// left), so that shutdown can wait for them.
     pub tasks: TaskTracker,
     pub sessions: Arc<SessionSummaries>,
+    /// Records the prompt-cache prefix a completed Anthropic call proved (§8.23); `None` without
+    /// a key for the fingerprints.
+    pub prompt_cache: Option<Arc<super::PromptCacheObservations>>,
 }
 
 /// A cache whose lookup ends after `lookup_timeout`: a slow store is a miss (`StoreUnavailable`),

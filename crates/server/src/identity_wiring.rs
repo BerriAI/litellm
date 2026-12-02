@@ -750,6 +750,7 @@ pub(crate) async fn build(
         &admin_auth,
         &public_edge,
         &gate,
+        &*subkeys,
     ))
     .merge(crate::passthrough_wiring::routes(
         &parts,

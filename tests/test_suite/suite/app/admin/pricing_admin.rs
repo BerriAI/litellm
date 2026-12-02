@@ -169,6 +169,7 @@ fn request(model: &str, version: RequestedVersion) -> EstimateRequest {
         version,
         model_group: None,
         org: None,
+        cache_prediction: None,
     }
 }
 
@@ -1611,4 +1612,329 @@ async fn a_deployment_bound_lookup_prices_at_the_instant_it_is_given() {
         priced(outside) * dec("2"),
         "the margin applies at an instant inside its window and not after it"
     );
+}
+
+mod cache_prediction {
+    use litellm_app::admin::pricing::{CachePrediction, CachePredictionAsk};
+    use litellm_app::inference::PromptCacheObservations;
+    use litellm_domain::cache::prefix::ObservedUsage;
+    use litellm_domain::ids::{DeploymentId, TeamId};
+    use litellm_infra_redis::prompt_cache::RedisPromptCache;
+    use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisMode};
+    use litellm_ports::prompt_cache::{ObservationScope, PromptCacheStore};
+    use litellm_test_suite::redis::TestRedis;
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::infra_redis::limiter::connect;
+
+    const FINGERPRINT_KEY: [u8; 32] = [3; 32];
+    const MODEL: &str = "claude-sonnet-4-5";
+    /// 1000 uncached input tokens at 3e-6.
+    const COLD: &str = "0.003";
+    /// 200 uncached at 3e-6 and 800 cache reads at 3e-7.
+    const WARM: &str = "0.00084";
+
+    fn observations(store: Arc<dyn PromptCacheStore>) -> Arc<PromptCacheObservations> {
+        Arc::new(PromptCacheObservations::with_keys(
+            store,
+            vec![Zeroizing::new(FINGERPRINT_KEY)],
+        ))
+    }
+
+    fn body() -> Value {
+        json!({
+            "model": MODEL,
+            "max_tokens": 64,
+            "system": "You are terse.",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "long shared context", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "and the question"},
+            ]}],
+        })
+    }
+
+    fn org_admin_of(org: OrgId) -> Actor {
+        actor(vec![RoleGrant {
+            role: Role::OrgAdmin,
+            scope: RoleScope::Org(org),
+        }])
+    }
+
+    fn now_ms() -> i64 {
+        Timestamp::now().as_millisecond()
+    }
+
+    struct World {
+        env: Env,
+        redis: TestRedis,
+        observations: Arc<PromptCacheObservations>,
+        scope: ObservationScope,
+    }
+
+    async fn world(case: &str) -> World {
+        let env = env(case).await;
+        env.seed_catalog().await;
+        let redis = TestRedis::new(case).unwrap();
+        let store = Arc::new(RedisPromptCache::new(
+            connect(&redis).await,
+            KeySpace::new(redis.prefix()),
+        ));
+        World {
+            env,
+            redis,
+            observations: observations(store),
+            scope: ObservationScope {
+                org: OrgId::new(Ulid::new()),
+                team: TeamId::new(Ulid::new()),
+                deployment: DeploymentId::new(Ulid::new()),
+            },
+        }
+    }
+
+    impl World {
+        fn admin(&self) -> Pricing {
+            pricing(&self.env).with_prompt_cache(Arc::clone(&self.observations))
+        }
+
+        fn ask(&self, team: TeamId) -> EstimateRequest {
+            EstimateRequest {
+                usage: Usage {
+                    input_uncached: 1000,
+                    ..Usage::default()
+                },
+                org: Some(self.scope.org),
+                cache_prediction: Some(CachePredictionAsk {
+                    team,
+                    deployment: self.scope.deployment,
+                    request: body(),
+                }),
+                ..request(MODEL, LATEST)
+            }
+        }
+
+        /// What a settled call that wrote 800 cached tokens `age_ms` ago reports.
+        async fn settle_write(&self, age_ms: i64) {
+            let now = now_ms();
+            self.observations
+                .record(
+                    &self.scope,
+                    &body(),
+                    ObservedUsage {
+                        input_total: 1000,
+                        cache_read: 0,
+                        cache_write_5m: 800,
+                        cache_write_1h: 0,
+                    },
+                    (now - age_ms, now),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    fn total(estimate: &litellm_app::admin::pricing::Estimate) -> Decimal {
+        estimate.breakdown.total.amount()
+    }
+
+    fn dec(text: &str) -> Decimal {
+        text.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn no_observation_before_the_settled_call_and_a_prediction_after_it() {
+        let w = world("cache_prediction_after_settle").await;
+        let admin = w.admin();
+        let caller = org_admin_of(w.scope.org);
+        let before = admin.estimate(&caller, w.ask(w.scope.team)).await.unwrap();
+        assert_eq!(
+            before.cache_prediction,
+            Some(CachePrediction {
+                cached_tokens_expected: 0,
+                expires_at_ms: None,
+                deployment: w.scope.deployment,
+            })
+        );
+        assert_eq!(total(&before), dec(COLD));
+
+        let now = now_ms();
+        w.settle_write(1_000).await;
+        let after = admin.estimate(&caller, w.ask(w.scope.team)).await.unwrap();
+        let prediction = after.cache_prediction.unwrap();
+        assert_eq!(prediction.cached_tokens_expected, 800);
+        assert_eq!(prediction.deployment, w.scope.deployment);
+        let expires = prediction.expires_at_ms.unwrap();
+        assert!(
+            expires >= now - 1_000 + 300_000 && expires <= now_ms() + 300_000,
+            "{expires}"
+        );
+        assert_eq!(total(&after), dec(WARM));
+    }
+
+    #[tokio::test]
+    async fn an_expired_observation_predicts_nothing() {
+        let w = world("cache_prediction_expiry").await;
+        let admin = w.admin();
+        let caller = org_admin_of(w.scope.org);
+        // The 5 minute entry was written 400 s ago: it expired 100 s ago.
+        w.settle_write(400_000).await;
+        let estimate = admin.estimate(&caller, w.ask(w.scope.team)).await.unwrap();
+        let prediction = estimate.cache_prediction.unwrap();
+        assert_eq!(prediction.cached_tokens_expected, 0);
+        assert_eq!(prediction.expires_at_ms, None);
+        assert_eq!(total(&estimate), dec(COLD));
+        // Ten seconds before its expiry it still predicts.
+        w.settle_write(290_000).await;
+        let estimate = admin.estimate(&caller, w.ask(w.scope.team)).await.unwrap();
+        assert_eq!(
+            estimate.cache_prediction.unwrap().cached_tokens_expected,
+            800
+        );
+    }
+
+    #[tokio::test]
+    async fn another_teams_observation_is_never_used() {
+        let w = world("cache_prediction_other_team").await;
+        w.settle_write(1_000).await;
+        let admin = w.admin();
+        let caller = org_admin_of(w.scope.org);
+        let other_team = TeamId::new(Ulid::new());
+        let estimate = admin.estimate(&caller, w.ask(other_team)).await.unwrap();
+        assert_eq!(estimate.cache_prediction.unwrap().cached_tokens_expected, 0);
+        assert_eq!(total(&estimate), dec(COLD));
+        // The organization is part of the scope too: another organization's observation of the
+        // same team id, deployment and prompt is not this one.
+        let foreign_org = OrgId::new(Ulid::new());
+        let mut foreign = w.ask(w.scope.team);
+        foreign.org = Some(foreign_org);
+        let estimate = admin
+            .estimate(&org_admin_of(foreign_org), foreign)
+            .await
+            .unwrap();
+        assert_eq!(estimate.cache_prediction.unwrap().cached_tokens_expected, 0);
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_cannot_read_the_scope_gets_nothing_of_it() {
+        let w = world("cache_prediction_authorization").await;
+        w.settle_write(1_000).await;
+        let admin = w.admin();
+        // Another organization's administrator addresses this organization.
+        let intruder = org_admin_of(OrgId::new(Ulid::new()));
+        assert_eq!(
+            admin
+                .estimate(&intruder, w.ask(w.scope.team))
+                .await
+                .unwrap_err(),
+            AdminFailure::NotFound
+        );
+        // A caller with no grant in the organization cannot read the team's observations.
+        assert_eq!(
+            admin
+                .estimate(&member(), w.ask(w.scope.team))
+                .await
+                .unwrap_err(),
+            AdminFailure::NotFound
+        );
+        // The prediction needs the organization the observations belong to.
+        let mut without_org = w.ask(w.scope.team);
+        without_org.org = None;
+        let refused = admin
+            .estimate(&org_admin_of(w.scope.org), without_org)
+            .await
+            .unwrap_err();
+        assert_eq!(validation_path(&refused), "predict_cache");
+    }
+
+    #[tokio::test]
+    async fn without_the_flag_the_estimate_is_unchanged() {
+        let w = world("cache_prediction_flag_off").await;
+        w.settle_write(1_000).await;
+        let admin = w.admin();
+        let caller = org_admin_of(w.scope.org);
+        let mut plain = w.ask(w.scope.team);
+        plain.cache_prediction = None;
+        let estimate = admin.estimate(&caller, plain).await.unwrap();
+        assert_eq!(estimate.cache_prediction, None);
+        assert_eq!(total(&estimate), dec(COLD));
+        let bare = pricing(&w.env)
+            .estimate(&caller, {
+                let mut plain = w.ask(w.scope.team);
+                plain.cache_prediction = None;
+                plain
+            })
+            .await
+            .unwrap();
+        assert_eq!(bare, estimate);
+    }
+
+    #[tokio::test]
+    async fn with_redis_down_the_estimate_is_the_cold_one_without_a_prediction() {
+        let mut w = world("cache_prediction_redis_down").await;
+        w.settle_write(1_000).await;
+        let dead = Arc::new(RedisPromptCache::new(
+            RedisClient::connect_lazy(RedisConfig::new(RedisMode::Single {
+                url: litellm_util::secret::SecretValue::new("redis://127.0.0.1:1".to_owned()),
+            })),
+            KeySpace::new(w.redis.prefix()),
+        ));
+        w.observations = observations(dead);
+        let estimate = w
+            .admin()
+            .estimate(&org_admin_of(w.scope.org), w.ask(w.scope.team))
+            .await
+            .unwrap();
+        assert_eq!(estimate.cache_prediction, None);
+        assert_eq!(total(&estimate), dec(COLD));
+    }
+
+    #[tokio::test]
+    async fn a_team_scoped_caller_never_reads_another_teams_observation() {
+        let w = world("cache_prediction_team_scope").await;
+        w.settle_write(1_000).await;
+        let admin = w.admin();
+        let team_a = TeamId::new(Ulid::new());
+        let team_admin_of_a = actor(vec![RoleGrant {
+            role: Role::TeamAdmin,
+            scope: RoleScope::Team(team_a),
+        }]);
+        let member_of_a = actor(vec![RoleGrant {
+            role: Role::Member,
+            scope: RoleScope::Team(team_a),
+        }]);
+        // The observation belongs to the team of `w.scope`, not to team A of the caller.
+        for caller in [team_admin_of_a, member_of_a] {
+            assert_eq!(
+                admin
+                    .estimate(&caller, w.ask(w.scope.team))
+                    .await
+                    .unwrap_err(),
+                AdminFailure::NotFound
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn expected_cached_tokens_never_exceed_the_input_and_the_price_is_never_negative() {
+        let w = world("cache_prediction_cap").await;
+        // 800 cached tokens are observed; the request has only 500 input tokens.
+        w.settle_write(1_000).await;
+        let mut small = w.ask(w.scope.team);
+        small.usage = Usage {
+            input_uncached: 500,
+            ..Usage::default()
+        };
+        let estimate = w
+            .admin()
+            .estimate(&org_admin_of(w.scope.org), small)
+            .await
+            .unwrap();
+        assert_eq!(
+            estimate.cache_prediction.unwrap().cached_tokens_expected,
+            500
+        );
+        // 500 cache reads at 3e-7, nothing left uncached.
+        assert_eq!(total(&estimate), dec("0.00015"));
+        assert!(total(&estimate) > Decimal::ZERO);
+    }
 }
