@@ -10,18 +10,29 @@
 //! gateway-wide guardrail only with every declared category consented); anything less fails
 //! closed to a `not_run` result.
 //!
-//! A guardrail whose driver costs money is not run: its check would be an attached operation
-//! that no request admitted, and a check that cannot be priced and settled must not run.
+//! The protocol a logged body is read as is the route family the request log recorded for the
+//! request; only a request the log has no row for falls back to the shape of the body.
+//!
+//! A guardrail whose driver costs money is billed as an attached operation of the original
+//! request (`Attached(GuardrailLogging)`, the request's id and part numbering, the original
+//! principal's budget scopes), admitted after the fact through the normal admission and settled
+//! on the units the check reported. A check that cannot be priced, that would exceed a hard
+//! budget (which also raises a budget alert) or that has no principal to be billed to is not
+//! run and is recorded as `not_run` at no cost.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use litellm_domain::billing::{OperationRole, UsageOrigin};
+use litellm_domain::billing::{
+    AttachedRole, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
+};
+use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::GuardrailStatus;
-use litellm_domain::guardrails::input::{Direction, RequestFacts};
+use litellm_domain::guardrails::input::{Direction, GuardrailInput, RequestFacts, ScanScope};
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, FrozenMember, RequestGuardrailFields, ResolveOptions, TeamGuardrailFlags,
 };
@@ -33,20 +44,31 @@ use litellm_domain::integrations::{
 };
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
+use litellm_ports::alerting::{OpsAlert, OpsAlertWriter};
+use litellm_ports::billing::{OperationKey, SettleItem};
+use litellm_ports::clock::Clock;
 use litellm_ports::event_payloads::{PayloadRefs, PayloadRepo};
 use litellm_ports::guardrail::{
-    GuardrailVerdict, GuardrailVerdictWriter, PiiVault, PolicyFacts, ResolveCtx,
+    GuardrailVerdict, GuardrailVerdictWriter, Metering, PiiVault, PolicyFacts, ResolveCtx,
+    UnitBasis,
 };
 use litellm_ports::provider::Protocol;
+use litellm_ports::request_log::RequestRoutes;
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
 use serde_json::Value;
 
-use super::binder::{RefusingModels, instance_of, params_of};
+use super::apply::plan_of;
+use super::billing::{Reserved, priced_bound, settle_reserved};
+use super::binder::{RefusingModels, effective_in_spend, instance_of, params_of};
 use super::resolver::{
     DriverFacts, GuardrailResolver, ResolveRequest, ResolveStage, ResolvedGuardrails,
 };
 use super::runner::{GuardrailResult, GuardrailRunner, RequestModels, RunCtx};
 use super::view::{GuardrailView, view_for};
+use crate::admission::{AdmissionFailure, AdmissionShape, PlannedOp, Ticket};
+use crate::auth::Principal;
+use crate::config::SnapshotHandle;
+use crate::inference::{CallAdmission, price_version, settle_with_retries};
 use crate::integrations::{InternalConsumer, PayloadError, PayloadStore};
 
 pub const LOGGING_ONLY_CONSUMER: &str = "guardrail_logging_only";
@@ -113,6 +135,9 @@ pub struct LoggingOnlyServices {
     pub drivers: Arc<dyn DriverFacts>,
     pub content: Arc<dyn LoggedContent>,
     pub writer: Arc<dyn GuardrailVerdictWriter>,
+    pub routes: Arc<dyn RequestRoutes>,
+    /// Bills the checks of guardrails that cost money; without it those checks are not run.
+    pub billing: Option<LoggingBilling>,
     pub default_timeout: Duration,
 }
 
@@ -147,10 +172,36 @@ fn is_checked(usage: &UsageEvent) -> bool {
         && usage.status == UsageEventStatus::Settled
 }
 
-/// The protocol a logged body is shaped as, read from the body itself (the log keeps no
-/// protocol). `None` for a body no view can read, which is then not checked. The request
-/// shapes `input` (Responses) and `messages` with a top-level `system` (Messages) are inferred.
-pub fn protocol_of(body: &Value, direction: Direction) -> Option<Protocol> {
+/// The protocol of the route family the request log recorded (`chat`, `messages`, ...). A family
+/// no guardrail view reads is not checked.
+pub fn protocol_of_family(family: &str) -> Option<Protocol> {
+    match family {
+        "chat" => Some(Protocol::Chat),
+        "messages" => Some(Protocol::Messages),
+        "responses" => Some(Protocol::Responses),
+        "completions" => Some(Protocol::TextCompletion),
+        "gemini" => Some(Protocol::GenerateContent),
+        "embeddings" => Some(Protocol::Embeddings),
+        _ => None,
+    }
+}
+
+/// The protocol a logged body is read as: the recorded route family when the log has one, and
+/// only without a record the shape of the body (see [`shaped_as`]). `None` for a body no view can
+/// read, which is then not checked.
+pub fn protocol_of(body: &Value, direction: Direction, recorded: Option<&str>) -> Option<Protocol> {
+    if !body.is_object() {
+        return None;
+    }
+    match recorded {
+        Some(family) => protocol_of_family(family),
+        None => shaped_as(body, direction),
+    }
+}
+
+/// The fallback for a request the log has no row for: the shapes `input` (Responses) and
+/// `messages` with a top-level `system` (Messages) are inferred, and an inference can be wrong.
+fn shaped_as(body: &Value, direction: Direction) -> Option<Protocol> {
     let object = body.as_object()?;
     let has = |key: &str| object.contains_key(key);
     match direction {
@@ -308,9 +359,29 @@ impl LoggingOnlyChecks {
         let Some(resolved) = self.resolve(usage).await else {
             return Ok(Vec::new());
         };
+        let members = logging_only_members(&resolved);
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        let family = self
+            .svc
+            .routes
+            .route_family(usage.request_id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(event = "logging_only_route_unavailable", %error);
+                DeliveryError::Retryable { retry_after: None }
+            })?;
         let mut verdicts = Vec::new();
-        for member in logging_only_members(&resolved) {
-            if let Some(found) = self.check_one(event, usage, &resolved, &member).await? {
+        for (index, member) in members.iter().enumerate() {
+            let at = Checked {
+                event,
+                usage,
+                resolved: &resolved,
+                family: family.as_deref(),
+                index,
+            };
+            if let Some(found) = self.check_one(&at, member).await? {
                 verdicts.push(found);
             }
         }
@@ -319,20 +390,19 @@ impl LoggingOnlyChecks {
 
     /// One guardrail on one request. `None` when the request kept no content (nothing to check
     /// and nothing to record); a verdict otherwise, `not_run` when the guardrail may not read
-    /// the content or could not be run.
+    /// the content, could not be billed or could not be run.
     async fn check_one(
         &self,
-        event: &IntegrationEvent,
-        usage: &UsageEvent,
-        resolved: &ResolvedGuardrails,
+        at: &Checked<'_>,
         member: &FrozenMember,
     ) -> Result<Option<GuardrailVerdict>, DeliveryError> {
+        let (event, usage) = (at.event, at.usage);
         let id = member.guardrail;
-        let Some(row) = resolved.instances.get(&id) else {
+        let Some(row) = at.resolved.instances.get(&id) else {
             return Ok(None);
         };
         let record = |status| Ok(Some(verdict(usage, member, outcome_of(status))));
-        if !self.declares_content(resolved, id) {
+        if !self.declares_content(at.resolved, id) {
             tracing::warn!(
                 event = "logging_only_content_not_declared",
                 guardrail = %id,
@@ -348,9 +418,10 @@ impl LoggingOnlyChecks {
             tags: usage.tags.clone(),
             ..RequestFacts::default()
         };
+        let params = params_of(row, None);
         let instance = match instance_of(
             row,
-            params_of(row, None),
+            params.clone(),
             (
                 RequestModels(Arc::new(RefusingModels)),
                 facts,
@@ -364,11 +435,15 @@ impl LoggingOnlyChecks {
                 return record(GuardrailStatus::FailedClosed);
             }
         };
-        if self.svc.runner.metering(&instance).is_some() {
+        let metering = self.svc.runner.metering(&instance);
+        if metering
+            .as_ref()
+            .is_some_and(|m| self.svc.billing.is_none() || m.units.is_empty())
+        {
             tracing::warn!(
                 event = "logging_only_metered_refused",
                 guardrail = %id,
-                "a guardrail that costs money is not run after the request"
+                "a guardrail whose cost cannot be billed to the request is not run"
             );
             return record(GuardrailStatus::NotRun);
         }
@@ -399,38 +474,62 @@ impl LoggingOnlyChecks {
             return record(GuardrailStatus::NotRun);
         };
         let group = requested_group(usage).unwrap_or_else(|| ModelGroupId::new(id.ulid()));
-        let results = self.run(member, instance, &content, group).await;
+        let inputs = inputs_of(&content, &instance.scan, (group, at.family));
+        if inputs.is_empty() {
+            return record(GuardrailStatus::NotRun);
+        }
+        let reservation = match (&metering, &self.svc.billing) {
+            (Some(metering), Some(billing)) => {
+                let bill = Bill {
+                    usage,
+                    id,
+                    index: at.index,
+                    metering,
+                    charge: charge_of(effective_in_spend(row, &params, metering.in_spend)),
+                };
+                match billing
+                    .reserve(&bill, billed_size(&inputs, &instance.scan, metering))
+                    .await
+                {
+                    Ok(reservation) => Some(reservation),
+                    Err(declined) => {
+                        tracing::warn!(
+                            event = "logging_only_check_declined",
+                            guardrail = %id,
+                            reason = declined.as_str(),
+                            "the check of a guardrail that costs money was not run"
+                        );
+                        return record(GuardrailStatus::NotRun);
+                    }
+                }
+            }
+            _ => None,
+        };
+        let results = self.run(member, instance, &inputs).await;
+        if let (Some(reservation), Some(billing)) = (reservation, &self.svc.billing) {
+            billing.settle(reservation, &results).await;
+        }
         Ok(Some(verdict(usage, member, fold(&results))))
     }
 
-    /// Runs the guardrail on the request side and the response side of `content`, each through
-    /// the view of the protocol it is shaped as; a side no view reads is not checked.
+    /// Runs the guardrail on each side of the logged call that has text to check.
     async fn run(
         &self,
         member: &FrozenMember,
         instance: super::runner::GuardrailInstance,
-        content: &EventContent,
-        group: ModelGroupId,
+        inputs: &[(Direction, GuardrailInput)],
     ) -> Vec<GuardrailResult> {
-        let scan = instance.scan.clone();
         let instances = BTreeMap::from([(member.guardrail, instance)]);
         let set = FrozenGuardrailSet::single(member.clone());
         let mut results = Vec::new();
-        for (direction, body) in [
-            (Direction::Request, &content.messages),
-            (Direction::Response, &content.response),
-        ] {
-            let Some(view) = protocol_of(body, direction).and_then(view_for) else {
-                continue;
-            };
-            let input = view.extract(body, direction, &scan, group);
+        for (_, input) in inputs {
             let outcome = self
                 .svc
                 .runner
                 .run(
                     &set,
                     Mode::LoggingOnly,
-                    &input,
+                    input,
                     &RunCtx {
                         instances: &instances,
                         streaming: false,
@@ -440,6 +539,275 @@ impl LoggingOnlyChecks {
             results.extend(outcome.results);
         }
         results
+    }
+}
+
+/// What one check is made of: the event it reads, the resolved guardrails, the recorded route
+/// family of the request and the check's place among the checks of the request.
+struct Checked<'a> {
+    event: &'a IntegrationEvent,
+    usage: &'a UsageEvent,
+    resolved: &'a ResolvedGuardrails,
+    family: Option<&'a str>,
+    index: usize,
+}
+
+/// The request side and the response side of `content`, each extracted through the view of the
+/// protocol it is read as; a side no view reads is left out.
+fn inputs_of(
+    content: &EventContent,
+    scan: &ScanScope,
+    (group, family): (ModelGroupId, Option<&str>),
+) -> Vec<(Direction, GuardrailInput)> {
+    [
+        (Direction::Request, &content.messages),
+        (Direction::Response, &content.response),
+    ]
+    .into_iter()
+    .filter_map(|(direction, body)| {
+        let view = protocol_of(body, direction, family).and_then(view_for)?;
+        Some((direction, view.extract(body, direction, scan, group)))
+    })
+    .collect()
+}
+
+fn charge_of(in_spend: bool) -> ChargePolicy {
+    if in_spend {
+        ChargePolicy::Billable
+    } else {
+        ChargePolicy::MeteredOnly
+    }
+}
+
+/// The most characters and images the checks of `inputs` can bill: each side up to the
+/// instance's `max_input_chars`, and one more unit of the largest unit size for every side after
+/// the first, because each side is a check of its own that rounds up on its own.
+fn billed_size(
+    inputs: &[(Direction, GuardrailInput)],
+    scan: &ScanScope,
+    metering: &Metering,
+) -> (u64, u64) {
+    let cap = scan.max_input_chars;
+    let chars: u64 = inputs
+        .iter()
+        .map(|(_, input)| {
+            let chars = input.text_chars();
+            u64::try_from(cap.map_or(chars, |cap| chars.min(cap))).unwrap_or(u64::MAX)
+        })
+        .fold(0, u64::saturating_add);
+    let unit = metering
+        .units
+        .iter()
+        .filter_map(|rule| match rule.basis {
+            UnitBasis::Chars { per_unit } => Some(per_unit.get()),
+            UnitBasis::Images => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let sides = u64::try_from(inputs.len().saturating_sub(1)).unwrap_or(u64::MAX);
+    let images = inputs
+        .iter()
+        .map(|(_, input)| u64::try_from(input.images.len()).unwrap_or(u64::MAX))
+        .fold(0, u64::saturating_add);
+    (chars.saturating_add(unit.saturating_mul(sides)), images)
+}
+
+/// Who a logged call belonged to: the principal it ran as, rebuilt from its entities as they are
+/// now. `None` when the principal can no longer act (its key was revoked or deleted).
+pub trait LoggedPrincipals: Send + Sync {
+    fn principal<'a>(&'a self, usage: &'a UsageEvent) -> BoxFuture<'a, Option<Arc<Principal>>>;
+}
+
+/// Bills the checks of `logging_only` guardrails that cost money. A check is an attached
+/// operation of the original request, admitted after the fact against the original principal's
+/// scopes by the normal admission, and settled with the units the check reported.
+pub struct LoggingBilling {
+    pub admission: Arc<dyn CallAdmission>,
+    pub principals: Arc<dyn LoggedPrincipals>,
+    pub snapshot: SnapshotHandle,
+    pub clock: Arc<dyn Clock>,
+    pub ops: Arc<dyn OpsAlertWriter>,
+    pub settle_retries: u32,
+}
+
+/// What one billed check needs to be admitted.
+struct Bill<'a> {
+    usage: &'a UsageEvent,
+    id: GuardrailId,
+    index: usize,
+    metering: &'a Metering,
+    charge: ChargePolicy,
+}
+
+/// Why a check was not admitted. None of them runs the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Declined {
+    /// The check has no price, so its cost cannot be bounded.
+    Unpriced,
+    /// A hard budget of the original request's scopes would be exceeded.
+    OverBudget,
+    /// No principal to bill, or the admission refused or failed.
+    Unavailable,
+}
+
+impl Declined {
+    fn as_str(self) -> &'static str {
+        match self {
+            Declined::Unpriced => "unpriced",
+            Declined::OverBudget => "over_budget",
+            Declined::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// An admitted and dispatched check, until it settles.
+struct Reservation {
+    ticket: Ticket,
+    key: OperationKey,
+    bound: UpperBound,
+    metering: Metering,
+    price: PriceVersion,
+    id: GuardrailId,
+}
+
+/// The slot of the `index`th check of a request. The operations of the request itself are
+/// numbered up from 1 when it is admitted, so the checks count down from the highest slot and
+/// never meet them.
+fn logging_slot(index: usize) -> Slot {
+    Slot(u16::MAX.saturating_sub(u16::try_from(index).unwrap_or(u16::MAX)))
+}
+
+impl LoggingBilling {
+    /// Admits and dispatches the operation of one check at the most `size` (characters, images)
+    /// can cost.
+    async fn reserve(&self, bill: &Bill<'_>, size: (u64, u64)) -> Result<Reservation, Declined> {
+        let usage = bill.usage;
+        let principal = self
+            .principals
+            .principal(usage)
+            .await
+            .ok_or(Declined::Unavailable)?;
+        let snapshot = self.snapshot.load();
+        let price = price_version(&snapshot).map_err(|_| Declined::Unpriced)?;
+        let priced_at = self.clock.now();
+        let bound =
+            priced_bound(&snapshot, (price, priced_at), bill.metering, size).map_err(|reason| {
+                tracing::warn!(event = "logging_only_unpriced", guardrail = %bill.id, ?reason);
+                Declined::Unpriced
+            })?;
+        let key = OperationKey {
+            request_id: usage.request_id,
+            attempt_index: usage.attempt_index,
+            part_index: usage.part_index,
+            slot: logging_slot(bill.index),
+        };
+        let op = PlannedOp {
+            key,
+            role: OperationRole::Attached(AttachedRole::GuardrailLogging),
+            parent: Some(OperationKey {
+                slot: usage.slot,
+                ..key
+            }),
+            origin: UsageOrigin::System,
+            resource: litellm_domain::resource::ResourceRef::Guardrail(bill.id),
+            contract: SettlementContract::Metered,
+            charge: bill.charge,
+            bound: bound.clone(),
+            priced_at,
+        };
+        let group = requested_group(usage).unwrap_or_else(|| ModelGroupId::new(bill.id.ulid()));
+        let mut ticket = match self
+            .admission
+            .admit(
+                &principal,
+                AdmissionShape::LOGGING_CHECK,
+                plan_of(group, vec![op], None),
+            )
+            .await
+        {
+            Ok(ticket) => ticket,
+            Err(failure) => return Err(self.declined(usage, failure).await),
+        };
+        if let Err(failure) = self.admission.dispatch(&mut ticket, &[key]).await {
+            self.admission.abandon(ticket).await;
+            return Err(self.declined_after(failure));
+        }
+        Ok(Reservation {
+            ticket,
+            key,
+            bound,
+            metering: bill.metering.clone(),
+            price,
+            id: bill.id,
+        })
+    }
+
+    /// An admission refusal: a hard budget raises a budget alert, which is the existing alert
+    /// path of the budget, and the scope's new admissions are then refused by the normal budget
+    /// rule.
+    async fn declined(&self, usage: &UsageEvent, failure: AdmissionFailure) -> Declined {
+        match failure {
+            AdmissionFailure::BudgetExceeded { scope } => {
+                self.alert_over_budget(usage, &scope.to_string()).await;
+                Declined::OverBudget
+            }
+            other => {
+                tracing::warn!(event = "logging_only_admission_refused", failure = %other);
+                Declined::Unavailable
+            }
+        }
+    }
+
+    fn declined_after(&self, failure: AdmissionFailure) -> Declined {
+        tracing::warn!(event = "logging_only_dispatch_refused", failure = %failure);
+        Declined::Unavailable
+    }
+
+    async fn alert_over_budget(&self, usage: &UsageEvent, scope: &str) {
+        let alert = OpsAlert {
+            alert_type: litellm_domain::alerting::AlertType::BudgetAlerts,
+            level: litellm_domain::alerting::AlertType::BudgetAlerts.default_level(),
+            org: Some(usage.org),
+            summary: format!(
+                "a logging_only guardrail check was not run: budget exceeded for {scope}"
+            ),
+            detail: serde_json::json!({
+                "request_id": usage.request_id.to_string(),
+                "scope": scope,
+                "reason": "logging_only_check_over_budget",
+            }),
+        };
+        if let Err(error) = self.ops.emit(&alert).await {
+            tracing::warn!(%error, "the budget alert of a logging_only check was not written");
+        }
+    }
+
+    /// Settles the operation on what the check reported. A failure is logged: the verdict stands,
+    /// and recovery settles what was left reserved.
+    async fn settle(&self, reservation: Reservation, results: &[GuardrailResult]) {
+        let item: Option<SettleItem> = settle_reserved(
+            &self.snapshot.load(),
+            &reservation.ticket,
+            &Reserved {
+                id: reservation.id,
+                key: &reservation.key,
+                bound: &reservation.bound,
+                metering: &reservation.metering,
+                price: reservation.price,
+            },
+            results,
+        );
+        if let Err(error) = settle_with_retries(
+            &*self.admission,
+            self.settle_retries,
+            reservation.ticket,
+            item.into_iter().collect(),
+            0,
+        )
+        .await
+        {
+            tracing::error!(event = "logging_only_settlement_failed", %error);
+        }
     }
 }
 

@@ -12,10 +12,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::authz::KeyScope;
-use litellm_domain::billing::{
-    CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
-};
-use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::guardrails::Mode;
@@ -33,14 +30,14 @@ use litellm_ports::billing::{OperationKey, SettleItem};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::guardrail::{Metering, PiiVault};
 
-use super::billing::{priced_bound, settled};
-use super::binder::{CallerFacts, RequestModelsFactory, facts_of, instance_of, params_of};
-use super::plugin::settlement_of;
+use super::billing::{Reserved, priced_bound, settle_reserved};
+use super::binder::{
+    CallerFacts, RequestModelsFactory, effective_in_spend, facts_of, instance_of, params_of,
+};
 use super::resolver::{GuardrailResolver, NamedGuardrail};
 use super::runner::{GuardrailInstance, GuardrailRunner, RunCtx, RunOutcome};
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, Ticket};
 use crate::auth::{AuthError, Principal};
-use crate::billing::{Pricing, settle_item_for_end};
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::{CallAdmission, price_version, settle_with_retries, zero_bound};
@@ -272,7 +269,11 @@ fn input_of(
     }
 }
 
-fn plan_of(group: ModelGroupId, ops: Vec<PlannedOp>, unboundable: Option<Unboundable>) -> CallPlan {
+pub(super) fn plan_of(
+    group: ModelGroupId,
+    ops: Vec<PlannedOp>,
+    unboundable: Option<Unboundable>,
+) -> CallPlan {
     CallPlan {
         captured_model: None,
         served_group: group,
@@ -366,17 +367,7 @@ impl GuardrailApplier {
                 Ok(bound) => (bound, None),
                 Err(reason) => (zero_bound(price), Some(reason)),
             };
-        let in_spend = named
-            .row
-            .in_spend
-            .or_else(|| {
-                named
-                    .row
-                    .params
-                    .get("in_spend")
-                    .and_then(serde_json::Value::as_bool)
-            })
-            .unwrap_or(metering.in_spend);
+        let in_spend = effective_in_spend(&named.row, &named.row.params, metering.in_spend);
         let key = OperationKey {
             request_id,
             attempt_index: 0,
@@ -429,48 +420,18 @@ impl GuardrailApplier {
         outcome: &RunOutcome,
     ) -> Option<SettleItem> {
         let metered = books.metered.as_ref()?;
-        let op = books.ticket.operation(&metered.key)?;
-        let admitted = books
-            .ticket
-            .operations()
-            .iter()
-            .find(|admitted| admitted.key == metered.key)?;
-        let event_at = admitted.event_at;
-        let run = settled(
-            (ResourceRef::Guardrail(id), &metered.bound),
-            id,
-            &metered.metering,
-            &settlement_of(&outcome.results),
-        );
-        let snapshot = self.p.snapshot.load();
-        let entry = run.priced_as.as_ref().and_then(|priced| {
-            let markup =
-                snapshot.adjustment_for(&priced.provider, None, admitted.pricing_instant());
-            snapshot.entry_for(None, &priced.provider, &priced.model, markup)
-        });
-        let prices = entry
-            .as_ref()
-            .map(|e| e.lowered.prices.clone())
-            .unwrap_or_default();
-        let adjustments = entry
-            .as_ref()
-            .map(|e| e.lowered.adjustments.clone())
-            .unwrap_or_default();
-        let pricing = Pricing {
-            prices: &prices,
-            adjustments: &adjustments,
-            ctx: PricingContext {
-                at: event_at,
-                explicit_cache: false,
-                price_version: metered.price,
+        settle_reserved(
+            &self.p.snapshot.load(),
+            &books.ticket,
+            &Reserved {
+                id,
+                key: &metered.key,
+                bound: &metered.bound,
+                metering: &metered.metering,
+                price: metered.price,
             },
-        };
-        settle_item_for_end(op, run.end, run.detail.clone(), &pricing)
-            .or_else(|_| settle_item_for_end(op, CallEnd::NoEvidence, run.detail, &pricing))
-            .map_err(|error| {
-                tracing::error!(event = "guardrail_apply_unpriceable", %error);
-            })
-            .ok()
+            &outcome.results,
+        )
     }
 
     async fn close(&self, books: Books, id: GuardrailId, outcome: &RunOutcome) -> RateLimitHeaders {

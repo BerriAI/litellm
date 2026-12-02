@@ -3,13 +3,14 @@
 //! the content rules, and a guardrail that costs money is not run.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
 use litellm_app::guardrails::logging::{
-    LOGGING_ONLY_CONSUMER, LoggedBody, LoggedContent, LoggingOnlyChecks, LoggingOnlyServices,
-    protocol_of,
+    LOGGING_ONLY_CONSUMER, LoggedBody, LoggedContent, LoggedPrincipals, LoggingBilling,
+    LoggingOnlyChecks, LoggingOnlyServices, protocol_of,
 };
 use litellm_app::guardrails::resolver::{DriverFacts, DriverRule, NoPolicySource};
 use litellm_app::guardrails::runner::GuardrailRunner;
@@ -20,18 +21,20 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
 use litellm_domain::guardrails::input::Direction;
 use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Blocked, Verdict};
-use litellm_domain::ids::{GuardrailId, TeamId};
+use litellm_domain::ids::{GuardrailId, RequestId, TeamId};
 use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{EventBody, EventContent, EventKind, IntegrationEvent};
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_domain::usage::event::{EventControls, UsageEvent};
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::guardrail::{
     Capabilities, GuardrailCx, GuardrailDriver, GuardrailVerdict, GuardrailVerdictWriter, Metering,
-    ModeSet, ResolvedGuardrail, VerdictWriteError,
+    ModeSet, ResolvedGuardrail, UnitBasis, UnitRule, VerdictWriteError,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::provider::Protocol;
+use litellm_ports::request_log::{RequestLogError, RequestRoutes};
 use litellm_ports::telemetry::NoopServiceMetrics;
 use litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider;
 use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec};
@@ -45,8 +48,13 @@ const DRIVER: &str = "scripted_logging_driver";
 const REQUEST_TEXT: &str = "request text to check";
 const RESPONSE_TEXT: &str = "response text to check";
 
+/// A catalog row that prices the units of the scripted driver.
+const PRICED_ROW: &str = "bedrock/guardrails";
+const UNIT: &str = "contentPolicyUnits";
+
 struct Scripted {
-    metered: bool,
+    /// The catalog row the driver's units are priced by; `None` for a driver that costs nothing.
+    model: Option<&'static str>,
     calls: Arc<AtomicU64>,
     seen: Arc<Mutex<Vec<String>>>,
 }
@@ -68,10 +76,15 @@ impl GuardrailDriver for Scripted {
     }
 
     fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        self.metered.then(|| Metering {
-            provider: "scripted".to_owned(),
-            model: "scripted".to_owned(),
-            units: Vec::new(),
+        self.model.map(|model| Metering {
+            provider: "bedrock".to_owned(),
+            model: model.to_owned(),
+            units: vec![UnitRule {
+                unit: GuardrailUnitName::new(UNIT),
+                basis: UnitBasis::Chars {
+                    per_unit: NonZeroU64::new(1000).unwrap(),
+                },
+            }],
             in_spend: true,
             free_on_failure: false,
         })
@@ -83,6 +96,9 @@ impl GuardrailDriver for Scripted {
     ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.model.is_some() {
+                cx.units.report(GuardrailUnitName::new(UNIT), 2);
+            }
             self.seen
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -124,6 +140,18 @@ struct NoAlerts;
 impl OpsAlertWriter for NoAlerts {
     fn emit<'a>(&'a self, _a: &'a OpsAlert) -> BoxFuture<'a, Result<(), AlertWriteError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// The route family the request log recorded for every request (`None`: no row).
+struct Routes(Option<&'static str>);
+
+impl RequestRoutes for Routes {
+    fn route_family<'a>(
+        &'a self,
+        _request: RequestId,
+    ) -> BoxFuture<'a, Result<Option<String>, RequestLogError>> {
+        Box::pin(async move { Ok(self.0.map(str::to_owned)) })
     }
 }
 
@@ -224,6 +252,7 @@ struct Rig {
     writer: Arc<Writer>,
     calls: Arc<AtomicU64>,
     seen: Arc<Mutex<Vec<String>>>,
+    runner: Arc<GuardrailRunner>,
 }
 
 impl Rig {
@@ -232,7 +261,7 @@ impl Rig {
         let calls = Arc::new(AtomicU64::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let driver: Arc<dyn GuardrailDriver> = Arc::new(Scripted {
-            metered,
+            model: metered.then_some(PRICED_ROW),
             calls: Arc::clone(&calls),
             seen: Arc::clone(&seen),
         });
@@ -254,10 +283,12 @@ impl Rig {
                 Arc::new(Facts),
                 Arc::new(OsRandom),
             )),
-            runner,
+            runner: Arc::clone(&runner),
             drivers: Arc::new(Facts),
             content: Arc::clone(&content) as Arc<dyn LoggedContent>,
             writer: Arc::clone(&writer) as Arc<dyn GuardrailVerdictWriter>,
+            routes: Arc::new(Routes(None)),
+            billing: None,
             default_timeout: std::time::Duration::from_secs(5),
         });
         Rig {
@@ -267,6 +298,7 @@ impl Rig {
             writer,
             calls,
             seen,
+            runner,
         }
     }
 
@@ -393,7 +425,7 @@ fn a_logged_body_is_read_as_the_protocol_it_is_shaped_as() {
         (json!({"unknown": 1}), Direction::Response, None),
     ];
     for (body, direction, expected) in shapes {
-        assert_eq!(protocol_of(&body, direction), expected, "{body}");
+        assert_eq!(protocol_of(&body, direction, None), expected, "{body}");
     }
 }
 
@@ -558,5 +590,412 @@ async fn only_the_primary_call_of_a_user_is_checked() {
 
 #[test]
 fn a_value_that_is_not_json_text_is_not_a_body() {
-    assert_eq!(protocol_of(&Value::Null, Direction::Request), None);
+    assert_eq!(protocol_of(&Value::Null, Direction::Request, None), None);
+}
+
+fn messages_content() -> EventContent {
+    EventContent {
+        messages: json!({
+            "model": "m",
+            "max_tokens": 16,
+            "system": "system text",
+            "messages": [{ "role": "user", "content": REQUEST_TEXT }]
+        }),
+        response: json!({
+            "choices": [{ "message": { "role": "assistant", "content": RESPONSE_TEXT } }]
+        }),
+        redaction_version: 1,
+    }
+}
+
+#[test]
+fn the_recorded_route_decides_the_protocol_and_the_shape_is_only_the_fallback() {
+    let body = messages_content().messages;
+    assert_eq!(
+        protocol_of(&body, Direction::Request, None),
+        Some(Protocol::Messages),
+        "without a record the shape of the body decides"
+    );
+    for (family, protocol) in [
+        ("chat", Some(Protocol::Chat)),
+        ("messages", Some(Protocol::Messages)),
+        ("responses", Some(Protocol::Responses)),
+        ("completions", Some(Protocol::TextCompletion)),
+        ("gemini", Some(Protocol::GenerateContent)),
+        ("embeddings", Some(Protocol::Embeddings)),
+        ("other", None),
+        ("realtime", None),
+    ] {
+        assert_eq!(
+            protocol_of(&body, Direction::Request, Some(family)),
+            protocol,
+            "a Messages-shaped body on the {family} route is read as that route says"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_body_on_a_route_no_view_reads_is_not_checked_whatever_its_shape() {
+    bounded(async {
+        let mut rig = Rig::new("gr_logging_only_route_unread", false).await;
+        rig.checks = rig.with_routes(Routes(Some("other")));
+        rig.mount("watch", true, &["content"]).await;
+        rig.content.keep(21, Stored::Content(chat_content()));
+        rig.handle(21, rig.usage(21)).await;
+        let written = rig.writer.written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            written[0].status,
+            GuardrailStatus::NotRun,
+            "the recorded route is not guessed away from its shape"
+        );
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 0);
+        rig.world.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_messages_body_served_on_the_chat_route_is_read_by_its_recorded_route() {
+    bounded(async {
+        let mut rig = Rig::new("gr_logging_only_route_chat", false).await;
+        rig.checks = rig.with_routes(Routes(Some("chat")));
+        rig.mount("watch", true, &["content"]).await;
+        rig.content.keep(22, Stored::Content(messages_content()));
+        rig.handle(22, rig.usage(22)).await;
+        let seen = rig.seen();
+        assert!(
+            seen.iter().any(|text| text == REQUEST_TEXT),
+            "the chat view reads the body: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|text| text == "system text"),
+            "the chat view does not read the top-level `system` of a Messages body: {seen:?}"
+        );
+        rig.world.close().await;
+    })
+    .await;
+}
+
+impl Rig {
+    /// The consumer over the same guardrails and content with another route record.
+    fn with_routes(&self, routes: Routes) -> LoggingOnlyChecks {
+        LoggingOnlyChecks::new(LoggingOnlyServices {
+            resolver: Arc::new(self.world.resolver_with(
+                Arc::new(NoPolicySource),
+                Arc::new(Facts),
+                Arc::new(OsRandom),
+            )),
+            runner: Arc::clone(&self.runner),
+            drivers: Arc::new(Facts),
+            content: Arc::clone(&self.content) as Arc<dyn LoggedContent>,
+            writer: Arc::clone(&self.writer) as Arc<dyn GuardrailVerdictWriter>,
+            routes: Arc::new(routes),
+            billing: None,
+            default_timeout: std::time::Duration::from_secs(5),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Alerts(Mutex<Vec<OpsAlert>>);
+
+impl Alerts {
+    fn taken(&self) -> Vec<OpsAlert> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl OpsAlertWriter for Alerts {
+    fn emit<'a>(&'a self, alert: &'a OpsAlert) -> BoxFuture<'a, Result<(), AlertWriteError>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(alert.clone());
+            Ok(())
+        })
+    }
+}
+
+/// The principal the logged request ran as, or nobody.
+struct Principals(Option<Arc<litellm_app::auth::Principal>>);
+
+impl LoggedPrincipals for Principals {
+    fn principal<'a>(
+        &'a self,
+        _usage: &'a UsageEvent,
+    ) -> BoxFuture<'a, Option<Arc<litellm_app::auth::Principal>>> {
+        Box::pin(async move { self.0.clone() })
+    }
+}
+
+/// The consumer over the real admission stack and ledger, with one priced guardrail.
+struct Billed {
+    rig: crate::app::inference::rig::Rig,
+    checks: LoggingOnlyChecks,
+    content: Arc<Content>,
+    writer: Arc<Writer>,
+    alerts: Arc<Alerts>,
+    calls: Arc<AtomicU64>,
+    id: GuardrailId,
+    principal: Arc<litellm_app::auth::Principal>,
+}
+
+/// `budget` is the monthly hard budget of the key; `model` the catalog row the driver is priced by.
+async fn billed(case: &str, budget: &str, model: &'static str, known: bool) -> Billed {
+    use crate::app::admission::e2e::{Setup, policy};
+    use crate::infra_postgres::billing::monthly;
+    let mut rig = crate::app::inference::rig::Rig::open(
+        case,
+        Setup {
+            key_policy: Some(policy(Some(monthly(budget)), None)),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let calls = Arc::new(AtomicU64::new(0));
+    let driver: Arc<dyn GuardrailDriver> = Arc::new(Scripted {
+        model: Some(model),
+        calls: Arc::clone(&calls),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    let registry = StaticGuardrailRegistry::new()
+        .register(&[DRIVER], driver)
+        .unwrap();
+    let org = rig.stack.fx.org;
+    let spec = InstanceSpec {
+        modes: vec!["logging_only".to_owned()],
+        ..InstanceSpec::new("billed", DRIVER, Some(org))
+    };
+    let id = GuardrailFixture::instance(rig.pg(), &spec).await.unwrap();
+    GuardrailFixture::set_params(rig.pg(), id, &json!({ "data_categories": ["content"] }))
+        .await
+        .unwrap();
+    GuardrailFixture::mount(rig.pg(), "org", org.ulid(), id)
+        .await
+        .unwrap();
+    super::binder::publish_all(&mut rig).await;
+    let runner = Arc::new(GuardrailRunner::new(
+        Arc::new(registry),
+        Arc::new(LoopbackEgressProvider::new()),
+        Arc::new(NoAlerts),
+        Arc::new(NoopServiceMetrics),
+        Arc::new(SystemClock),
+    ));
+    let principal = rig.stack.principal().await;
+    let content = Arc::new(Content::default());
+    let writer = Arc::new(Writer::default());
+    let alerts = Arc::new(Alerts::default());
+    let checks = LoggingOnlyChecks::new(LoggingOnlyServices {
+        resolver: Arc::new(litellm_app::guardrails::resolver::GuardrailResolver::new(
+            rig.svc.snapshot.clone(),
+            Arc::clone(&rig.stack.gate),
+            Arc::new(NoPolicySource),
+            Arc::new(Facts),
+            Arc::new(OsRandom),
+        )),
+        runner,
+        drivers: Arc::new(Facts),
+        content: Arc::clone(&content) as Arc<dyn LoggedContent>,
+        writer: Arc::clone(&writer) as Arc<dyn GuardrailVerdictWriter>,
+        routes: Arc::new(Routes(Some("chat"))),
+        billing: Some(LoggingBilling {
+            admission: Arc::clone(&rig.svc.admission),
+            principals: Arc::new(Principals(known.then(|| Arc::clone(&principal)))),
+            snapshot: rig.svc.snapshot.clone(),
+            clock: Arc::new(SystemClock),
+            ops: Arc::clone(&alerts) as Arc<dyn OpsAlertWriter>,
+            settle_retries: 1,
+        }),
+        default_timeout: std::time::Duration::from_secs(5),
+    });
+    Billed {
+        rig,
+        checks,
+        content,
+        writer,
+        alerts,
+        calls,
+        id,
+        principal,
+    }
+}
+
+impl Billed {
+    fn usage(&self, n: u64) -> UsageEvent {
+        let mut usage = usage_event(
+            n,
+            self.principal.org.ulid(),
+            self.principal.team.ulid(),
+            None,
+        );
+        usage.key = self.principal.key;
+        usage
+    }
+
+    async fn handle(&self, seq: u64, usage: UsageEvent) {
+        self.content.keep(seq, Stored::Content(chat_content()));
+        let event = IntegrationEvent {
+            schema_version: 1,
+            seq,
+            event_id: usage.event_id,
+            kind: EventKind::Usage,
+            org: Some(usage.org),
+            team: Some(usage.team),
+            key: None,
+            body: EventBody::Usage(Box::new(usage)),
+            content: None,
+        };
+        self.checks.handle(&[event]).await.unwrap();
+    }
+
+    async fn operations(&self) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations
+                WHERE resource_kind = 'guardrail' AND resource_id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(self.id.ulid())
+        )
+        .fetch_one(self.rig.pg())
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn priced_check_is_run_and_settled_on_the_original_request() {
+    bounded(async {
+        let b = billed("gr_logging_only_billed", "100.00", PRICED_ROW, true).await;
+        let usage = b.usage(31);
+        let request = usage.request_id;
+        b.handle(31, usage).await;
+        assert_eq!(b.calls.load(Ordering::SeqCst), 2, "both sides were checked");
+        let written = b.writer.written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].status, GuardrailStatus::Flagged);
+        assert_eq!(written[0].units.get(UNIT), Some(&4));
+        let row = sqlx::query!(
+            "SELECT role, attached_role, state, settlement_basis, charge_policy, origin, slot,
+                    org_id, team_id, key_id, settled_amount
+               FROM billing_operations
+              WHERE resource_kind = 'guardrail' AND resource_id = $1",
+            litellm_infra_postgres::ids::to_uuid(b.id.ulid())
+        )
+        .fetch_one(b.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(row.role, "attached");
+        assert_eq!(row.attached_role.as_deref(), Some("guardrail_logging"));
+        assert_eq!(row.state, "settled");
+        assert_eq!(row.settlement_basis.as_deref(), Some("authoritative"));
+        assert_eq!(row.charge_policy, "billable");
+        assert_eq!(row.origin, "system");
+        assert_eq!(row.slot, i32::from(u16::MAX));
+        assert_eq!(
+            row.org_id,
+            litellm_infra_postgres::ids::to_uuid(b.principal.org.ulid()),
+            "billed to the organization of the original request"
+        );
+        assert_eq!(
+            row.team_id,
+            litellm_infra_postgres::ids::to_uuid(b.principal.team.ulid())
+        );
+        assert_eq!(
+            row.key_id,
+            b.principal
+                .key
+                .map(|key| litellm_infra_postgres::ids::to_uuid(key.ulid()))
+        );
+        assert!(
+            row.settled_amount
+                .is_some_and(|amount| amount > rust_decimal::Decimal::ZERO)
+        );
+        let on_request = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations
+                WHERE resource_kind = 'guardrail' AND request_id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(request.ulid())
+        )
+        .fetch_one(b.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(
+            on_request, 1,
+            "the operation carries the original request id"
+        );
+        b.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn hard_budget_exceeded_only_alerts_and_blocks_new_admissions() {
+    bounded(async {
+        let b = billed("gr_logging_only_budget", "0.0000000001", PRICED_ROW, true).await;
+        b.handle(32, b.usage(32)).await;
+        let written = b.writer.written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].status, GuardrailStatus::NotRun);
+        assert!(
+            written[0].units.is_empty(),
+            "a check that did not run costs nothing"
+        );
+        assert_eq!(b.calls.load(Ordering::SeqCst), 0, "the check did not run");
+        assert_eq!(b.operations().await, 0, "nothing was reserved or settled");
+        let alerts = b.alerts.taken();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].alert_type,
+            litellm_domain::alerting::AlertType::BudgetAlerts
+        );
+        assert_eq!(alerts[0].org, Some(b.principal.org));
+        b.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_unit_with_no_price_is_never_run() {
+    bounded(async {
+        let b = billed(
+            "gr_logging_only_unpriced",
+            "100.00",
+            "bedrock/no_such_price_row",
+            true,
+        )
+        .await;
+        b.handle(33, b.usage(33)).await;
+        let written = b.writer.written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].status, GuardrailStatus::NotRun);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(b.operations().await, 0);
+        assert!(
+            b.alerts.taken().is_empty(),
+            "an unpriced check is not a budget event"
+        );
+        b.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_check_with_no_principal_to_bill_is_not_run() {
+    bounded(async {
+        let b = billed("gr_logging_only_nobody", "100.00", PRICED_ROW, false).await;
+        b.handle(34, b.usage(34)).await;
+        let written = b.writer.written();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].status, GuardrailStatus::NotRun);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(b.operations().await, 0);
+        b.rig.close().await;
+    })
+    .await;
 }
