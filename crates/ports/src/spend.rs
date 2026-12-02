@@ -4,7 +4,9 @@
 
 use std::future::Future;
 
-use litellm_domain::ids::{ApiKeyId, MembershipId, OrgId, ProjectId, RequestId, TeamId, UserId};
+use litellm_domain::ids::{
+    AgentId, ApiKeyId, MembershipId, OrgId, ProjectId, RequestId, TeamId, UserId,
+};
 use litellm_domain::money::Money;
 
 use crate::tenancy::TenancyError;
@@ -57,6 +59,22 @@ pub struct SpendQuery {
     pub to: String,
     pub granularity: Granularity,
     pub group: RollupGroup,
+    pub after: Option<SpendKey>,
+    pub limit: u32,
+}
+
+/// One page request over the rollups of the calls one agent served (design §8.23.7: the rows with
+/// `resource_kind = agent`). Each operation has exactly one `org_team` row, so summing them counts
+/// every call once whatever organization made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSpendQuery {
+    pub agent: AgentId,
+    /// `YYYY-MM-DD`, inclusive.
+    pub from: String,
+    /// `YYYY-MM-DD`, exclusive.
+    pub to: String,
+    pub granularity: Granularity,
+    /// Only `period_start` of the key orders the rows of one agent.
     pub after: Option<SpendKey>,
     pub limit: u32,
 }
@@ -135,6 +153,19 @@ pub trait SpendReadRepo: Send + Sync {
     fn rollups(
         &self,
         query: &SpendQuery,
+    ) -> impl Future<Output = Result<Vec<SpendRow>, TenancyError>> + Send;
+
+    /// The owner of an agent: `None` when there is no such agent (a deleted one still has its
+    /// owner), `Some(None)` for a gateway-wide one.
+    fn agent_owner(
+        &self,
+        agent: AgentId,
+    ) -> impl Future<Output = Result<Option<Option<OrgId>>, TenancyError>> + Send;
+
+    /// One page of the rollup rows of an agent in period order, at most `query.limit` of them.
+    fn agent_rollups(
+        &self,
+        query: &AgentSpendQuery,
     ) -> impl Future<Output = Result<Vec<SpendRow>, TenancyError>> + Send;
 
     /// The events of one request, oldest first.

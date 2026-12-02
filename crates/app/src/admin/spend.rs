@@ -8,10 +8,10 @@ use std::collections::BTreeMap;
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource, Decision, Subject, Target, authorize};
 use litellm_domain::ids::{
-    ApiKeyId, EndUserId, MembershipId, OrgId, ProjectId, RequestId, TagId, TeamId, UserId,
+    AgentId, ApiKeyId, EndUserId, MembershipId, OrgId, ProjectId, RequestId, TagId, TeamId, UserId,
 };
 use litellm_ports::spend::{
-    Granularity, RollupGroup, SpendKey, SpendQuery, SpendReadRepo, SpendRow,
+    AgentSpendQuery, Granularity, RollupGroup, SpendKey, SpendQuery, SpendReadRepo, SpendRow,
 };
 use litellm_ports::tenancy::{Actor, LimitTarget, TenancyRepo};
 use serde::{Deserialize, Serialize};
@@ -215,10 +215,6 @@ impl<S: SpendReadRepo, R: TenancyRepo + Clone> SpendAdmin<S, R> {
         };
         match scope_type {
             "user" => self.user_plan(actor, scope_id, group).await,
-            "agent" => Err(invalid(
-                "scope_type",
-                "agent spend is not part of the rollups",
-            )),
             "org" | "team" | "project" | "key" | "membership" | "end_user" | "tag" => {
                 Self::require_any(subject)?;
                 let target = self.target_of(scope_type, scope_id).await;
@@ -320,6 +316,18 @@ impl<S: SpendReadRepo, R: TenancyRepo + Clone> SpendAdmin<S, R> {
         };
         let limit = req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
+        if scope_type == "agent" {
+            let window = AgentWindow {
+                from: from.to_string(),
+                to: to.to_string(),
+                granularity,
+                after,
+                limit,
+            };
+            return self
+                .agent_page(actor, scope_id, req.group_by.as_deref(), window)
+                .await;
+        }
         let plan = self
             .plan(actor, scope_type, scope_id, req.group_by.as_deref())
             .await?;
@@ -339,21 +347,50 @@ impl<S: SpendReadRepo, R: TenancyRepo + Clone> SpendAdmin<S, R> {
             after,
             limit: u32::try_from(limit + 1).unwrap_or(u32::MAX),
         };
-        let mut rows = self.reads.rollups(&query).await.map_err(failure)?;
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        let next_cursor = match (more, rows.last()) {
-            (true, Some(last)) => Some(encode_cursor(&last.key(plan.group))?),
-            _ => None,
+        let rows = self.reads.rollups(&query).await.map_err(failure)?;
+        page_of(rows, limit, plan.group, &plan.members)
+    }
+
+    /// One page of the spend of the calls an agent served (design §8.11, §8.23.7). The agent is
+    /// read as its owner's: a caller who may not read the owner's spend finds no such agent.
+    async fn agent_page(
+        &self,
+        actor: &Actor,
+        scope_id: &str,
+        group_by: Option<&str>,
+        window: AgentWindow,
+    ) -> Result<SpendPage, AdminFailure> {
+        if !matches!(group_by, None | Some("resource")) {
+            return Err(invalid("group_by", "is resource for an agent"));
+        }
+        Self::require_any(&actor.subject)?;
+        let agent: AgentId = scope_id.parse().map_err(|_| AdminFailure::NotFound)?;
+        let owner = self
+            .reads
+            .agent_owner(agent)
+            .await
+            .map_err(failure)?
+            .ok_or(AdminFailure::NotFound)?;
+        let target = Target {
+            org: owner,
+            ..Target::default()
         };
-        let items = rows
-            .into_iter()
-            .map(|row| SpendItem {
-                user: plan.members.get(&row.scope_id).copied(),
-                row,
+        if !Self::may_read(&actor.subject, &target) {
+            return Err(AdminFailure::NotFound);
+        }
+        let rows = self
+            .reads
+            .agent_rollups(&AgentSpendQuery {
+                agent,
+                from: window.from,
+                to: window.to,
+                granularity: window.granularity,
+                after: window.after,
+                limit: u32::try_from(window.limit + 1).unwrap_or(u32::MAX),
             })
-            .collect();
-        Ok(SpendPage { items, next_cursor })
+            .await
+            .map_err(failure)?;
+        page_of(rows, window.limit, RollupGroup::Resource, &BTreeMap::new())
     }
 
     /// The events of one request the caller may read; none readable is a 404.
@@ -390,6 +427,38 @@ impl<S: SpendReadRepo, R: TenancyRepo + Clone> SpendAdmin<S, R> {
         }
         Ok(visible)
     }
+}
+
+/// What an agent query reads: the window, the granularity and where the page starts.
+struct AgentWindow {
+    from: String,
+    to: String,
+    granularity: Granularity,
+    after: Option<SpendKey>,
+    limit: usize,
+}
+
+/// A page of the `limit + 1` rows a query fetched: the extra row only says there is a next page.
+fn page_of(
+    mut rows: Vec<SpendRow>,
+    limit: usize,
+    group: RollupGroup,
+    members: &BTreeMap<String, UserId>,
+) -> Result<SpendPage, AdminFailure> {
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next_cursor = match (more, rows.last()) {
+        (true, Some(last)) => Some(encode_cursor(&last.key(group))?),
+        _ => None,
+    };
+    let items = rows
+        .into_iter()
+        .map(|row| SpendItem {
+            user: members.get(&row.scope_id).copied(),
+            row,
+        })
+        .collect();
+    Ok(SpendPage { items, next_cursor })
 }
 
 fn rollup_scope(scope_type: &str) -> &'static str {

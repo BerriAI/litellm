@@ -1,5 +1,6 @@
 import type { PageSpec } from '../kit/types';
 import { body, form, id, list, remove, setting, text, unavailable, upload } from './helpers';
+import { spend } from './usage';
 
 const AGENTS = '/admin/v1/agents';
 const SEARCH = '/admin/v1/search-tools';
@@ -27,7 +28,7 @@ export const platformSpecs: Readonly<Record<string, PageSpec>> = {
       fields: [id, body],
     }),
     agent_keys: unavailable('/admin/v1/keys?owner_agent={id}'),
-    agent_spend: unavailable('/admin/v1/spend?agent={id}'),
+    agent_spend: spend('/admin/v1/spend?scope_type=agent&scope_id={scope_id}'),
   },
   memory: {
     list_edit_delete_by_user_and_team: unavailable('/admin/v1/memories'),

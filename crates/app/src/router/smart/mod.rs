@@ -1,5 +1,6 @@
 //! Smart routing in the application layer (design §8.24).
 
+pub mod admin;
 pub mod embeddings_job;
 pub mod semantic;
 

@@ -581,6 +581,9 @@
         "/admin/v1/catalog-versions:refresh",
         "/admin/v1/passthrough-endpoints",
         "/admin/v1/passthrough-endpoints/{id}",
+        "/admin/v1/router-profiles",
+        "/admin/v1/router-profiles/validate",
+        "/admin/v1/router-profiles/{id}",
         "/admin/v1/keys/{id}",
         "/admin/v1/teams/{id}",
         "/admin/v1/access-groups",
@@ -734,7 +737,10 @@
         "/admin/v1/analytics/user-agents",
         "/admin/v1/spend/exports",
         "/admin/v1/spend/exports/{id}",
-        "/admin/v1/spend/exports/{id}/download"
+        "/admin/v1/spend/exports/{id}/download",
+        "/admin/v1/subscription-accounts",
+        "/admin/v1/subscription-accounts/usage",
+        "/admin/v1/subscription-accounts/{id}"
       ],
       "depends": [
         "P9"
