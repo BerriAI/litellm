@@ -13499,7 +13499,10 @@ def _replayed_tool_history() -> list[AllMessageValues]:
                 for n, tool_call_id in enumerate(_REPLAYED_TOOL_CALL_IDS)
             ],
         },
-        *({"role": "tool", "tool_call_id": tool_call_id, "content": "ok"} for tool_call_id in _REPLAYED_TOOL_CALL_IDS),
+        *(
+            {"role": "tool", "tool_call_id": tool_call_id, "content": "ok"}
+            for tool_call_id in _REPLAYED_TOOL_CALL_IDS
+        ),
         {"role": "user", "content": "Sum it up."},
     ]
 
@@ -13711,7 +13714,9 @@ def test_converse_drops_thinking_when_a_dropped_number_leaves_a_tool_turn_withou
         pytest.param("abc", None, id="string"),
         pytest.param({"a": 1}, None, id="object"),
         pytest.param(["abc"], None, id="string_block"),
-        pytest.param([_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"),
+        pytest.param(
+            [_CONVERSE_REPLAYED_THINKING, "abc"], [_CONVERSE_REPLAYED_THINKING], id="string_after_a_block"
+        ),
     ],
 )
 def test_converse_keeps_building_thinking_blocks_shapes_that_worked(
