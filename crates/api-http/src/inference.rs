@@ -28,7 +28,7 @@ use litellm_app::agents::{AGENT_MODEL_PREFIX, AgentCalls, AgentChatRequest, Agen
 use litellm_app::auth::{AuthError, Principal};
 use litellm_app::error::AppError;
 use litellm_app::guardrails::resolver::policy_header_values;
-use litellm_app::mcp::round::{ToolLoopEntry, ToolLoopReply};
+use litellm_app::mcp::round::{ToolLoopEntry, ToolLoopReply, ToolWire};
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::count_tokens::{CountTokens, Counted};
 use litellm_app::inference::models::ModelListing;
@@ -780,6 +780,8 @@ async fn serve<E: CallEndpoint, A: ApiAuthentication + 'static>(
 /// What the edge hands a pipeline once the request is admitted to the instance: the call, the
 /// slot that counts it as in flight, and the guard that cancels it when the client goes away.
 struct Arrival {
+    /// The caller, authenticated once at the edge.
+    principal: Arc<Principal>,
     inbound: Inbound,
     in_flight: InFlightGuard,
     client_gone: DropGuard,
@@ -830,6 +832,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
     let cancel = http.edge.shutdown.child_token();
     let client_gone = cancel.clone().drop_guard();
     Ok(Arrival {
+        principal,
         inbound: Inbound {
             creds: Some(creds),
             ctx,
@@ -860,6 +863,25 @@ pub(crate) async fn detached<T: Send + 'static>(
         .spawn(work.instrument(tracing::Span::current()))
         .await
         .map_err(|_| AppError::Internal("the call task failed"))
+}
+
+/// The routes whose requests the tool loop may serve: chat completions and Responses creation, not
+/// the harness aliases or the Azure style paths.
+const RESPONSES_PATHS: [&str; 3] = ["/v1/responses", "/responses", "/openai/v1/responses"];
+
+fn tool_wire<E: CallEndpoint>(pattern: &str, bound: bool) -> Option<ToolWire> {
+    if bound {
+        return None;
+    }
+    if is_chat::<E>() && pattern == CHAT_PATH {
+        Some(ToolWire::Chat)
+    } else if std::any::TypeId::of::<E>() == std::any::TypeId::of::<ResponsesEndpoint>()
+        && RESPONSES_PATHS.contains(&pattern)
+    {
+        Some(ToolWire::Responses)
+    } else {
+        None
+    }
 }
 
 /// Whether the endpoint is the chat completions endpoint.
@@ -968,6 +990,7 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
 ) -> Response {
     let bound = path_model.is_some();
     let Arrival {
+        principal,
         inbound,
         in_flight,
         client_gone,
@@ -994,12 +1017,16 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
         .extensions
         .get::<Arc<litellm_app::request_log::RequestLogContext>>()
         .cloned();
-    if let Some(tool_loop) = http.edge.tool_loop.get().filter(|tool_loop| {
-        route.pattern == CHAT_PATH && !bound && is_chat::<E>() && tool_loop.wants(&inbound.body)
-    }) {
-        let tool_loop = Arc::clone(tool_loop);
+    let looped = tool_wire::<E>(route.pattern, bound).and_then(|wire| {
+        http.edge
+            .tool_loop
+            .get()
+            .filter(|tool_loop| tool_loop.wants(&inbound.body))
+            .map(|tool_loop| (Arc::clone(tool_loop), wire))
+    });
+    if let Some((tool_loop, wire)) = looped {
         let finished = detached(&http.svc.tasks, async move {
-            let run = tool_loop.chat(inbound);
+            let run = tool_loop.serve(wire, principal, inbound);
             let result = match &log {
                 Some(log) => log.scope(run).await,
                 None => run.await,
@@ -1124,6 +1151,7 @@ async fn count<A: ApiAuthentication + 'static>(
         inbound,
         in_flight,
         client_gone,
+        ..
     } = match arrive(http, &entry, route, binding, parts, body).await {
         Ok(arrival) => arrival,
         Err(error) => return fail(&error, route.protocol),
@@ -1328,6 +1356,7 @@ async fn utils_supported_params<A: ApiAuthentication + 'static>(
             inbound,
             in_flight: _in_flight,
             client_gone,
+            ..
         } = match arrive(http, &entry, route, None, parts, body).await {
             Ok(arrival) => arrival,
             Err(error) => return fail(&error, route.protocol),
@@ -1370,6 +1399,7 @@ async fn utils_transform_request<A: ApiAuthentication + 'static>(
             inbound,
             in_flight: _in_flight,
             client_gone,
+            ..
         } = match arrive(http, &entry, route, None, parts, body).await {
             Ok(arrival) => arrival,
             Err(error) => return fail(&error, route.protocol),

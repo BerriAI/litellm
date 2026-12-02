@@ -907,7 +907,7 @@ async fn start(
             .await?;
             life.mcp_drain = Some(mcp.drain);
             // The chat route serves requests that name MCP tools of this gateway with the model and
-            // tool loop; its first-class limits are the bootstrap defaults of the loop.
+            // tool loop; its round limit is `[mcp] bridge_max_rounds`.
             inference.edge.tool_loop.set(Arc::new(litellm_app::mcp::round::ToolLoopService::new(
                 Arc::clone(&inference.services),
                 mcp.bridge,
@@ -915,7 +915,9 @@ async fn start(
                     .public_base_url()
                     .map(|url| url.to_string())
                     .unwrap_or_default(),
-                litellm_app::mcp::bridge::LoopConfig::default(),
+                litellm_app::mcp::bridge::LoopConfig {
+                    max_rounds: cfg.mcp.bridge_max_rounds,
+                },
             )));
             inference.mcp = Some(mcp.router);
             tracing::info!(
