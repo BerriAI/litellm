@@ -3167,31 +3167,38 @@ def _tool_message_carries_tool_reference(message: AllMessageValues) -> bool:
     return isinstance(content, list) and any(_is_tool_reference_part(part) for part in content)
 
 
-def _drop_tool_reference_parts(message: AllMessageValues) -> AllMessageValues:
+def _tool_reference_part_as_text(part: object) -> tuple[object, ...]:
+    if not _is_tool_reference_part(part):
+        return (part,)
+    text: Final = tool_reference_text(part)
+    return () if text is None else (ChatCompletionTextObject(type="text", text=text),)
+
+
+def _tool_reference_parts_as_text(message: AllMessageValues) -> AllMessageValues:
     if not _tool_message_carries_tool_reference(message):
         return message
-    content = cast(list, message.get("content"))  # cast-ok: shape checked by _tool_message_carries_tool_reference
-    remaining_parts = [part for part in content if not _is_tool_reference_part(part)]
-    new_content = remaining_parts if remaining_parts else ""
-    rewritten = {**message, "content": new_content}
+    content: Final = cast(list, message.get("content"))  # cast-ok: checked by _tool_message_carries_tool_reference
+    rendered_parts: Final = list(chain.from_iterable(map(_tool_reference_part_as_text, content)))
+    rewritten: Final = {**message, "content": rendered_parts or ""}
     return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps keys like cache_control
 
 
-def drop_tool_reference_parts_from_tool_messages(
+def tool_reference_parts_as_text_in_tool_messages(
     messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
 ) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
     """
-    Remove tool_reference content parts from role:"tool" messages.
+    Rewrite tool_reference content parts in role:"tool" messages as text parts.
 
     The OpenAI chat spec only accepts text in tool messages, so a tool_reference
     part carried through the Anthropic adapter makes strict providers reject the
-    request. The reference names an already-declared tool rather than carrying
-    content, so it is dropped; a reference-only result keeps its tool message with
-    empty text so the preceding tool_call stays answered.
+    request. Each named reference becomes the same "Loaded tool <name>." text the
+    Responses routes send, a nameless one is dropped, and a result left with no
+    parts keeps its tool message with empty text so the preceding tool_call stays
+    answered.
     """
     if not any(_tool_message_carries_tool_reference(message) for message in messages):
         return messages
-    return [_drop_tool_reference_parts(message) for message in messages]
+    return [_tool_reference_parts_as_text(message) for message in messages]
 
 
 INSTRUCTION_MESSAGE_ROLES: Final = frozenset({"system", "developer"})

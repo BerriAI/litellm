@@ -1665,7 +1665,7 @@ class LiteLLMAnthropicMessagesAdapter:
                 return self._tool_result_image_part(block.get("source"))
             case "tool_reference":
                 return ChatCompletionToolReferenceObject(
-                    type="tool_reference", tool_name=str(block.get("tool_name") or "")
+                    type="tool_reference", tool_name=truncate_tool_name(str(block.get("tool_name") or ""))
                 )
             case _:
                 return None

@@ -1573,7 +1573,7 @@ def test_azure_ai_stripping_does_not_mutate_caller_messages():
     }
 
 
-def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
+def test_azure_ai_reference_only_tool_result_names_the_loaded_tool():
     messages: Final = [
         {"role": "user", "content": "load the WebFetch tool"},
         {
@@ -1596,7 +1596,11 @@ def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
         headers={},
     )
 
-    assert request["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
+    assert request["messages"][2] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "Loaded tool WebFetch.",
+    }
 
 
 @pytest.mark.parametrize(
