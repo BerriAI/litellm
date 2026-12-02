@@ -647,7 +647,11 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
     /// leaves the unranked top chunks: the query is not failed by it.
     async fn rerank(&self, call: &AttachedCall<'_>, item: &AttachedItem) -> AttachedRun {
         let Some(pending) = self.pending(call.request) else {
-            return AttachedRun::not_invoked(item.resource);
+            // Nothing to rank, or state that cannot be read: either way it must not travel on.
+            return AttachedRun {
+                rewrite: without_state(call.request),
+                ..AttachedRun::not_invoked(item.resource)
+            };
         };
         let top_n = usize::try_from(pending.ask.top_n).unwrap_or(usize::MAX);
         let degraded = |end: CallEnd, chat: Map<String, Value>, chunks: Vec<String>| AttachedRun {
@@ -763,6 +767,15 @@ fn refused_run(resource: ResourceRef, sent: bool) -> impl Fn(AppError) -> Attach
         reject: Some(AttachedReject::Failed(error.into())),
         response_headers: Vec::new(),
     }
+}
+
+/// `request` without the private retrieval state and the rerank section that rode with it, when it
+/// holds the state; `None` when there is nothing to remove.
+fn without_state(request: &Value) -> Option<Value> {
+    let mut chat = request.as_object()?.clone();
+    chat.remove(STATE_KEY)?;
+    chat.remove("rerank");
+    Some(Value::Object(chat))
 }
 
 fn first(mut chunks: Vec<String>, n: usize) -> Vec<String> {
