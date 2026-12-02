@@ -1122,19 +1122,40 @@ class TestOllamaToolCallTransformation:
             (message["role"], message["tool_call_id"], message["content"]) for message in result["messages"][2:]
         ] == [("tool", call_id, "fn main() {}") for call_id in call_ids]
 
-    def test_replayed_tool_call_repeating_one_object_stays_one_call(self):
+    @pytest.mark.parametrize(
+        ("arguments", "expected"),
+        [('{"path": "a.rs"}{"path": "a.rs"}', {"path": "a.rs"}), ('{"path": "a}{b.rs"}', {"path": "a}{b.rs"})],
+        ids=["repeated_object", "braces_inside_a_string"],
+    )
+    def test_replayed_tool_call_holding_one_distinct_object_stays_one_call(self, arguments: str, expected: object):
         result: Final = OllamaChatConfig().transform_request(
             model="qwen3:8b",
-            messages=self._replayed_history('{"path": "a.rs"}{"path": "a.rs"}'),
+            messages=self._replayed_history(arguments),
             optional_params={},
             litellm_params={},
             headers={},
         )
 
         assert result["messages"][1]["tool_calls"] == [
-            {"id": "call_abc123", "function": {"name": "read_file", "arguments": {"path": "a.rs"}}}
+            {"id": "call_abc123", "function": {"name": "read_file", "arguments": expected}}
         ]
         assert [message["tool_call_id"] for message in result["messages"][2:]] == ["call_abc123"]
+
+    def test_replayed_glued_tool_call_outside_an_assistant_turn_answers_400(self):
+        glued_call: Final = {
+            "id": "call_abc123",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.rs"}{"path": "b.rs"}'},
+        }
+        messages: Final = cast(
+            list[AllMessageValues], [{"role": "user", "content": "Read a.rs and b.rs", "tool_calls": [glued_call]}]
+        )
+
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            litellm.completion(model="ollama_chat/qwen3:8b", messages=messages, api_base="http://127.0.0.1:9")
+
+        assert exc_info.value.status_code == 400
+        assert "call_abc123" in str(exc_info.value)
 
     @pytest.mark.parametrize(
         "arguments",
