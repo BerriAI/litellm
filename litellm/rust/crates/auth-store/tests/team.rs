@@ -308,7 +308,7 @@ async fn a_team_read_from_the_database_is_the_entry_python_caches(
         .unwrap();
     let read = teams
         .database
-        .team(team_id, Side::Read)
+        .find_with_object_permission(team_id, Side::Read)
         .await
         .unwrap()
         .unwrap();
@@ -325,7 +325,11 @@ async fn a_team_read_from_the_database_is_the_entry_python_caches(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_team_no_row_has_is_not_found(#[future(awt)] teams: Teams) {
-    let read = teams.database.team("gone", Side::Read).await.unwrap();
+    let read = teams
+        .database
+        .find_with_object_permission("gone", Side::Read)
+        .await
+        .unwrap();
 
     assert_eq!(read, None);
 }
@@ -333,9 +337,13 @@ async fn a_team_no_row_has_is_not_found(#[future(awt)] teams: Teams) {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_team_read_by_alias_is_the_team_read_by_id(#[future(awt)] teams: Teams) {
-    let by_id = teams.database.team("full", Side::Read).await.unwrap();
+    let by_id = teams
+        .database
+        .find_with_object_permission("full", Side::Read)
+        .await
+        .unwrap();
 
-    let by_alias = teams.database.team_by_alias("Full").await.unwrap();
+    let by_alias = teams.database.find_team_by_alias("Full").await.unwrap();
 
     assert_eq!(by_alias, AliasMatch::Found(by_id.unwrap()));
 }
@@ -343,7 +351,7 @@ async fn a_team_read_by_alias_is_the_team_read_by_id(#[future(awt)] teams: Teams
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_alias_no_team_has_is_absent(#[future(awt)] teams: Teams) {
-    let read = teams.database.team_by_alias("Gone").await.unwrap();
+    let read = teams.database.find_team_by_alias("Gone").await.unwrap();
 
     assert_eq!(read, AliasMatch::Absent);
 }
@@ -357,7 +365,7 @@ async fn an_alias_two_teams_share_is_ambiguous(#[future(awt)] teams: Teams) {
     )
     .await;
 
-    let read = teams.database.team_by_alias("Full").await.unwrap();
+    let read = teams.database.find_team_by_alias("Full").await.unwrap();
 
     assert_eq!(read, AliasMatch::Ambiguous);
 }
@@ -371,7 +379,7 @@ async fn a_shared_alias_with_a_row_the_model_refuses_fails_the_read(#[future(awt
     )
     .await;
 
-    let read = teams.database.team_by_alias("Full").await;
+    let read = teams.database.find_team_by_alias("Full").await;
 
     assert!(
         matches!(
@@ -429,7 +437,10 @@ async fn a_team_row_the_model_refuses_fails_the_read(
 ) {
     execute(teams.postgres.pool(), corrupt).await;
 
-    let read = teams.database.team("created", Side::Read).await;
+    let read = teams
+        .database
+        .find_with_object_permission("created", Side::Read)
+        .await;
 
     assert!(
         matches!(&read, Err(Error::Row { column, within }) if (*column, *within) == refused),
@@ -441,7 +452,7 @@ async fn a_team_row_the_model_refuses_fails_the_read(
 async fn stored_entry(teams: &Teams, team_id: &str) -> Option<String> {
     teams
         .database
-        .team(team_id, Side::Writer)
+        .find_with_object_permission(team_id, Side::Writer)
         .await
         .unwrap()
         .map(dumped)

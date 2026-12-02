@@ -325,6 +325,26 @@ async def test_proxy_config_starts_sentry_at_boot_without_request_bodies(
     assert litellm_logging.sentry_sdk_instance is sentry_sdk
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config_value", ("langfuse", "[langfuse]"), ids=("string_value", "list_value"))
+@pytest.mark.parametrize("key", ("success_callback", "failure_callback", "audit_log_callbacks"))
+async def test_proxy_config_loads_a_single_string_callback_setting_like_a_one_item_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, config_value: str
+) -> None:
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "audit_log_callbacks", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    config_file: Final = tmp_path / "callbacks.yaml"
+    config_file.write_text(f"model_list: []\nlitellm_settings:\n  {key}: {config_value}\n")
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert getattr(litellm, key) == ["langfuse"]
+
+
 # ---------------------------------------------------------------------------
 # _is_remote_module_url
 # ---------------------------------------------------------------------------

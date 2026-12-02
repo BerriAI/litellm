@@ -7,7 +7,7 @@ use litellm_host::interceptors::WireRequest;
 use litellm_http::{
     Client, ClientVariant, HttpClientConfig, HttpClientPool,
     media::{MediaFetcher, UrlPolicy},
-    outbound::{RequestSigner, json, signed},
+    outbound::{RequestSigner, json, sign_request},
     request::header_pairs,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -264,7 +264,7 @@ pub async fn transform_request_body<C: BaseOcrConfig, B: Serialize>(
         Some(request.connection.timeout),
     )?;
     Ok(match signer {
-        Some(signer) => signed(built, signer)?,
+        Some(signer) => sign_request(built, signer)?,
         None => built,
     })
 }
@@ -421,8 +421,8 @@ mod tests {
         .await
         .unwrap_err();
 
-        let (status, body, _) = error.upstream_response().expect("the provider answered");
-        assert_eq!((status, body), (429, prefix.as_str()));
+        let response = error.upstream_response().expect("the provider answered");
+        assert_eq!((response.status, response.body), (429, prefix.as_str()));
     }
 
     mod release {

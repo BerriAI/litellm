@@ -68,7 +68,7 @@ fn messages_request() -> Request<Body> {
 }
 
 /// A provider that answers every call.
-async fn answering() -> MockServer {
+async fn upstream_server() -> MockServer {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -530,7 +530,7 @@ async fn a_call_served_by_a_fallback_is_counted_for_the_group_it_asked_for() {
         })))
         .mount(&failing)
         .await;
-    let backup = answering().await;
+    let backup = upstream_server().await;
     let config = Config::from_yaml(&format!(
         "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: claude-1\n  - model_name: backup\n    litellm_params:\n      model: anthropic/claude-unlisted-8\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: backup-1\nrouter_settings:\n  num_retries: 0\n  fallbacks: [{{claude: [backup]}}]\nlitellm_settings:\n  callbacks: [prometheus]\ngeneral_settings:\n  master_key: {MASTER_KEY}\n",
         failing.uri(),
@@ -621,7 +621,7 @@ async fn a_scrape_the_config_opens_is_checked_against_no_allowlist(#[case] gener
 async fn standalone_a_call_forwarded_for_a_client_is_answered_alike_with_the_logger(
     #[case] callbacks: &str,
 ) {
-    let upstream = answering().await;
+    let upstream = upstream_server().await;
     let config = configured(&upstream, callbacks, "");
     let mut request = from_peer(messages_request(), "10.0.0.1");
     request
@@ -688,7 +688,7 @@ fn gauge(text: &str, name: &str, labels: &[&str]) -> Option<f64> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limited_keys_call_sets_the_rate_limit_gauges_to_the_limiters_counts() {
-    let upstream = answering().await;
+    let upstream = upstream_server().await;
     let config = configured(
         &upstream,
         "[prometheus]",
