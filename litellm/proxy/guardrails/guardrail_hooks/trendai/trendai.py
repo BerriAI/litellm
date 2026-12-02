@@ -19,6 +19,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # the decorator is untyped upstream
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # the factory's params are untyped upstream
@@ -121,6 +122,21 @@ def _windows(text: str) -> tuple[str, ...]:
     return (*_windows(text[:cut]), *_windows(text[cut:]))
 
 
+def _latest_user_message_texts(inputs: GenericGuardrailAPIInputs) -> range | None:
+    """Positions in ``texts`` taken from the latest user message, or None when the two cannot be lined up."""
+    messages: Final[Sequence[Mapping[str, object]]] = inputs.get("structured_messages") or []
+    texts_per_message: Final = tuple(message_slot_texts(message) for message in messages)
+    if not messages or [*chain.from_iterable(texts_per_message)] != (inputs.get("texts") or []):
+        return None
+    latest: Final = max(
+        (index for index, message in enumerate(messages) if message.get("role") == "user"), default=None
+    )
+    if latest is None:
+        return range(0)
+    start: Final = sum(len(texts) for texts in texts_per_message[:latest])
+    return range(start, start + len(texts_per_message[latest]))
+
+
 def _payload(text: str, input_type: InputType, model: str | None) -> Mapping[str, object]:
     if input_type == "request":
         return {"prompt": text}
@@ -179,6 +195,7 @@ class TrendAIGuardrail(CustomGuardrail):
         api_key: str | None = None,
         app_name: str | None = None,
         unreachable_fallback: Literal["fail_closed", "fail_open"] = "fail_closed",
+        experimental_use_latest_role_message_only: bool | None = None,
         supported_event_hooks: list[GuardrailEventHooks] | None = None,  # mutable-ok: matches CustomGuardrail.__init__
         async_handler: AsyncHTTPHandler | None = None,
         **kwargs: Unpack[_CustomGuardrailOptions],  # kwargs-ok: passed straight through to CustomGuardrail.__init__
@@ -189,6 +206,7 @@ class TrendAIGuardrail(CustomGuardrail):
         self.api_key: Final = api_key or os.getenv("TMV1_API_KEY")
         self.app_name: Final = app_name or os.getenv("TMV1_APPLICATION_NAME") or DEFAULT_APP_NAME
         self.unreachable_fallback: Final = unreachable_fallback
+        self.experimental_use_latest_role_message_only: Final = experimental_use_latest_role_message_only is True
         self.async_handler: Final = async_handler or get_async_httpx_client(
             llm_provider=httpxSpecialProvider.GuardrailCallback
         )
@@ -217,6 +235,16 @@ class TrendAIGuardrail(CustomGuardrail):
     def supports_structured_messages(self) -> bool:
         return False
 
+    def supports_scan_only_tool_results(self) -> bool:
+        return not self.experimental_use_latest_role_message_only
+
+    def _texts_to_scan(self, inputs: GenericGuardrailAPIInputs, input_type: InputType) -> range:
+        every_text: Final = range(len(inputs.get("texts") or []))
+        if not self.experimental_use_latest_role_message_only or input_type != "request":
+            return every_text
+        latest_user_message: Final = _latest_user_message_texts(inputs)
+        return every_text if latest_user_message is None else latest_user_message
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -226,7 +254,8 @@ class TrendAIGuardrail(CustomGuardrail):
         logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> GenericGuardrailAPIInputs:
         texts: Final = inputs.get("texts") or []
-        windows_per_text: Final = tuple(_windows(text) for text in texts)
+        scanned: Final = self._texts_to_scan(inputs, input_type)
+        windows_per_text: Final = tuple(_windows(text) for text in texts[scanned.start : scanned.stop])
         outcomes_per_text: Final = await asyncio.gather(
             *(self._scan_windows(windows, input_type, inputs.get("model")) for windows in windows_per_text)
         )
@@ -238,8 +267,12 @@ class TrendAIGuardrail(CustomGuardrail):
             raise self._blocked(blocked.reason)
 
         passed_texts: Final = [
-            self._passed_text(outcomes, windows, input_type)
-            for outcomes, windows in zip(outcomes_per_text, windows_per_text, strict=True)
+            *texts[: scanned.start],
+            *(
+                self._passed_text(outcomes, windows, input_type)
+                for outcomes, windows in zip(outcomes_per_text, windows_per_text, strict=True)
+            ),
+            *texts[scanned.stop :],
         ]
         if passed_texts == texts:
             return inputs

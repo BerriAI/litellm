@@ -27,6 +27,12 @@ class TrendAIGuardrailConfigModel(GuardrailConfigModel):  # pyright: ignore[repo
         description="What to do when AI Guard cannot evaluate the content. 'fail_closed' = block (default), "
         "'fail_open' = allow.",
     )
+    experimental_use_latest_role_message_only: bool | None = Field(
+        default=False,
+        description="Scan only the latest user message of a request instead of every message, which costs one "
+        "AI Guard call per request instead of one per message. Earlier turns, system prompts and tool results "
+        "are not scanned, so enable it only where the history is trusted. Responses are always scanned in full.",
+    )
 
     @staticmethod
     def ui_friendly_name() -> str:

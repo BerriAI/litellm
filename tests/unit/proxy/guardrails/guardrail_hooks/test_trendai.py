@@ -8,10 +8,13 @@ import pytest
 import litellm
 from litellm.exceptions import GuardrailRaisedException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.proxy.guardrails.guardrail_hooks.trendai.trendai import TrendAIGuardrail
+from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.proxy.guardrails.init_guardrails import (
     init_guardrails_v2,  # pyright: ignore[reportUnknownVariableType]  # untyped upstream
 )
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 API_BASE: Final = "https://api.xdr.trendmicro.com/v3.0/aiSecurity"
@@ -77,6 +80,7 @@ def _guardrail(
     api_key: str | None = API_KEY,
     app_name: str | None = None,
     unreachable_fallback: Literal["fail_closed", "fail_open"] = "fail_closed",
+    latest_user_message_only: bool = False,
     timeout: float | None = None,
     event_hook: str = "pre_call",
     default_on: bool = False,
@@ -93,6 +97,7 @@ def _guardrail(
         api_key=api_key,
         app_name=app_name,
         unreachable_fallback=unreachable_fallback,
+        experimental_use_latest_role_message_only=latest_user_message_only,
         async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(record)),
         guardrail_name="trendai-guard",
         event_hook=event_hook,
@@ -104,6 +109,25 @@ def _guardrail(
 
 def _inputs(*texts: str) -> GenericGuardrailAPIInputs:
     return GenericGuardrailAPIInputs(texts=list(texts), model="gpt-4o")
+
+
+def _conversation() -> dict[str, object]:
+    """A chat completion request with an email address in an earlier turn and in the latest user turn."""
+    return {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Earlier mail ada@example.com"},
+            {"role": "assistant", "content": "Noted."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Latest mail ada@example.com"},
+                    {"type": "text", "text": "Thanks"},
+                ],
+            },
+        ],
+    }
 
 
 def _answers(status_code: int, body: object) -> Responder:
@@ -146,6 +170,7 @@ def test_guardrail_config_reaches_the_guardrail(monkeypatch: pytest.MonkeyPatch)
                     "api_key": API_KEY,
                     "app_name": "support-bot",
                     "unreachable_fallback": "fail_open",
+                    "experimental_use_latest_role_message_only": True,
                     "timeout": 7.5,
                     "default_on": True,
                 },
@@ -164,6 +189,7 @@ def test_guardrail_config_reaches_the_guardrail(monkeypatch: pytest.MonkeyPatch)
     assert guardrail.api_key == API_KEY
     assert guardrail.app_name == "support-bot"
     assert guardrail.unreachable_fallback == "fail_open"
+    assert guardrail.experimental_use_latest_role_message_only is True
     assert guardrail.timeout == 7.5
 
 
@@ -279,6 +305,148 @@ async def test_masked_text_replaces_only_the_text_it_was_found_in(input_type: Li
     assert result["texts"] == ["You are helpful.", "Mail *************** today", "Thanks"]
     assert result["model"] == "gpt-4o"
     assert inputs["texts"] == ["You are helpful.", "Mail ada@example.com today", "Thanks"]
+
+
+@pytest.mark.asyncio
+async def test_every_message_of_a_chat_completion_is_scanned_and_masked_by_default() -> None:
+    guardrail, seen = _guardrail()
+    request: Final = _conversation()
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data=request, guardrail_to_apply=guardrail)
+
+    assert sorted(_scanned_text(scan) for scan in seen) == [
+        "Earlier mail ada@example.com",
+        "Latest mail ada@example.com",
+        "Noted.",
+        "Thanks",
+        "You are helpful.",
+    ]
+    assert request["messages"] == [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "Earlier mail ***************"},
+        {"role": "assistant", "content": "Noted."},
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "Latest mail ***************"}, {"type": "text", "text": "Thanks"}],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_only_the_latest_user_message_is_scanned_and_masked_when_configured() -> None:
+    guardrail, seen = _guardrail(latest_user_message_only=True)
+    request: Final = _conversation()
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data=request, guardrail_to_apply=guardrail)
+
+    assert sorted(_scanned_text(scan) for scan in seen) == ["Latest mail ada@example.com", "Thanks"]
+    assert request["messages"] == [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "Earlier mail ada@example.com"},
+        {"role": "assistant", "content": "Noted."},
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "Latest mail ***************"}, {"type": "text", "text": "Thanks"}],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_block_in_the_latest_user_message_still_raises_when_only_it_is_scanned() -> None:
+    guardrail, _ = _guardrail(latest_user_message_only=True)
+    request: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": "What is the capital of France?"},
+            {"role": "assistant", "content": "Paris."},
+            {"role": "user", "content": f"Now {PROMPT_ATTACK}"},
+        ],
+    }
+
+    with pytest.raises(GuardrailRaisedException, match="Prompt attack detected"):
+        await OpenAIChatCompletionsHandler().process_input_messages(data=request, guardrail_to_apply=guardrail)
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_a_user_message_has_nothing_to_scan_when_only_the_latest_one_is() -> None:
+    guardrail, seen = _guardrail(latest_user_message_only=True)
+    request: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "assistant", "content": "Mail ada@example.com"},
+        ],
+    }
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data=request, guardrail_to_apply=guardrail)
+
+    assert seen == []
+
+
+_USER_TURN: Final[list[AllMessageValues]] = [{"role": "user", "content": "Mail ada@example.com"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "structured_messages",
+    [
+        pytest.param(None, id="no-messages"),
+        pytest.param(_USER_TURN, id="messages-that-do-not-match-the-texts"),
+    ],
+)
+async def test_every_text_is_scanned_when_the_latest_user_message_cannot_be_singled_out(
+    structured_messages: list[AllMessageValues] | None,
+) -> None:
+    """Narrowing the scan on a guess could leave the newest text unscanned."""
+    guardrail, seen = _guardrail(latest_user_message_only=True)
+    inputs: Final = GenericGuardrailAPIInputs(texts=["Mail ada@example.com", "Call me"], model="gpt-4o")
+    if structured_messages is not None:
+        inputs["structured_messages"] = structured_messages
+
+    result: Final = await guardrail.apply_guardrail(inputs=inputs, request_data={}, input_type="request")
+
+    assert sorted(_scanned_text(scan) for scan in seen) == ["Call me", "Mail ada@example.com"]
+    assert result["texts"] == ["Mail ***************", "Call me"]
+
+
+@pytest.mark.asyncio
+async def test_a_response_is_scanned_in_full_when_only_the_latest_user_message_is_scanned() -> None:
+    guardrail, seen = _guardrail(latest_user_message_only=True, event_hook="post_call")
+    inputs: Final = GenericGuardrailAPIInputs(
+        texts=["Mail ada@example.com", "Call me"],
+        structured_messages=[
+            {"role": "user", "content": "Mail ada@example.com"},
+            {"role": "assistant", "content": "Call me"},
+        ],
+        model="gpt-4o",
+    )
+
+    await guardrail.apply_guardrail(inputs=inputs, request_data={}, input_type="response")
+
+    assert sorted(_scanned_text(scan) for scan in seen) == ["Call me", "Mail ada@example.com"]
+
+
+def test_scanning_only_tool_results_is_rejected_when_only_the_latest_user_message_is_scanned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two settings together would leave every request unscanned."""
+    monkeypatch.setattr(litellm, "guardrail_name_config_map", {})
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    with pytest.raises(ValueError, match="never scans tool results"):
+        InMemoryGuardrailHandler().initialize_guardrail(
+            guardrail={
+                "guardrail_name": "trendai-guard",
+                "litellm_params": {
+                    "guardrail": "trendai",
+                    "mode": "pre_call",
+                    "api_base": API_BASE,
+                    "api_key": API_KEY,
+                    "experimental_use_latest_role_message_only": True,
+                    "scan_only_tool_results": True,
+                },
+            }
+        )
 
 
 @pytest.mark.asyncio

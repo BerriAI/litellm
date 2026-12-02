@@ -16,6 +16,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         api_key=litellm_params.api_key,
         app_name=app_name if isinstance(app_name, str) else None,
         unreachable_fallback=litellm_params.unreachable_fallback,
+        experimental_use_latest_role_message_only=litellm_params.experimental_use_latest_role_message_only,
         timeout=litellm_params.timeout,
         guardrail_name=guardrail["guardrail_name"],
         event_hook=litellm_params.mode,
