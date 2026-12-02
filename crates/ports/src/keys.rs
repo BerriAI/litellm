@@ -23,7 +23,9 @@ use std::time::Duration;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::authz::{KeyScope, Role, Target};
-use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{
+    AgentId, ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+};
 use litellm_domain::keys::{KeyHash, KeyPrefix, KeyTimes};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::LimitPolicy;
@@ -68,6 +70,8 @@ pub struct NewKey {
     pub allowed_cidrs: Option<Vec<IpNet>>,
     /// The routes the key may call (`key_route_acl`); `None` allows every route.
     pub allowed_routes: Option<Vec<String>>,
+    /// The agent the key acts as (§8.23.7); `None` for every other key. A rotation keeps it.
+    pub agent: Option<AgentId>,
     pub kind: KeyKind,
     pub origin: KeyOrigin,
 }
@@ -246,6 +250,13 @@ pub trait KeyRepo: Send + Sync {
     /// The tags a key of the live `team` may carry (`NotFound` if missing or deleted).
     fn team_tags(&self, team: TeamId) -> impl Future<Output = Result<TeamTags, KeyError>> + Send;
 
+    /// The owner of a live agent: `None` for a gateway-wide one; `NotFound` if the agent is
+    /// missing or deleted.
+    fn agent_owner(
+        &self,
+        agent: AgentId,
+    ) -> impl Future<Output = Result<Option<OrgId>, KeyError>> + Send;
+
     /// A live ServiceAccount (`NotFound` if missing or deleted).
     fn service_account(
         &self,
@@ -387,6 +398,8 @@ pub struct KeyRow {
     pub default_tags: Vec<String>,
     pub expires_at: Option<Timestamp>,
     pub origin: String,
+    /// The agent the key acts as; `None` for every other key.
+    pub agent: Option<AgentId>,
     pub version: u64,
     pub deleted: bool,
 }
@@ -401,6 +414,8 @@ pub struct KeyListFilter {
     pub project: Option<ProjectId>,
     pub team: Option<TeamId>,
     pub owner: Option<UserId>,
+    /// Only the keys of this agent.
+    pub agent: Option<AgentId>,
 }
 
 /// The fields of a key an administrator may change in place; `None` leaves a field alone. Wider

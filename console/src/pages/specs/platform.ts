@@ -27,7 +27,16 @@ export const platformSpecs: Readonly<Record<string, PageSpec>> = {
       needs: 'agents:make_public',
       fields: [id, body],
     }),
-    agent_keys: unavailable('/admin/v1/keys?owner_agent={id}'),
+    agent_keys: [
+      list('/admin/v1/keys?agent_id={id}', { columns: ['id', 'name', 'state', 'team_id', 'prefix', 'agent_id', 'expires_at', 'version'] }),
+      form('create_agent_key', {
+        method: 'POST',
+        path: `${AGENTS}/{id}/keys`,
+        needs: 'agents:write',
+        secret: 'secret',
+        fields: [id, text('name', true), text('team_id', true), { name: 'scopes', type: 'list', required: true }, text('project_id'), text('expires_at'), { name: 'owner', type: 'json' }],
+      }),
+    ],
     agent_spend: spend('/admin/v1/spend?scope_type=agent&scope_id={scope_id}'),
   },
   memory: {

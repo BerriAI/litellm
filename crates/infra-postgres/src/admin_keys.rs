@@ -1,7 +1,7 @@
 //! Listing, reading and editing keys for the management API (design §8.11.3; plan P10 Task 13).
 
 use litellm_domain::admin::VisibleScope;
-use litellm_domain::ids::{ApiKeyId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, ApiKeyId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
 use litellm_ports::keys::{KeyAdminRepo, KeyError, KeyListFilter, KeyPatch, KeyRow, KeyWrite};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -47,6 +47,7 @@ struct Raw {
     default_tags: Vec<String>,
     expires_us: Option<i64>,
     origin: String,
+    agent_id: Option<Uuid>,
     version: i64,
     deleted: bool,
 }
@@ -73,6 +74,7 @@ fn row(raw: Raw) -> Result<KeyRow, KeyError> {
             .transpose()
             .map_err(persistence)?,
         origin: raw.origin,
+        agent: raw.agent_id.map(|a| AgentId::new(from_uuid(a))),
         version: u64::try_from(raw.version).map_err(persistence)?,
         deleted: raw.deleted,
     })
@@ -149,7 +151,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             r#"SELECT id, team_id, project_id, owner_user_id, owner_service_account_id, name, state,
                       key_prefix, scopes, allowed_models, allowed_tags, default_tags,
                       (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us",
-                      origin, version, deleted_at IS NOT NULL AS "deleted!"
+                      origin, agent_id, version, deleted_at IS NOT NULL AS "deleted!"
                  FROM api_keys
                 WHERE ($1 OR org_id = ANY($2) OR team_id = ANY($3)
                        OR project_id = ANY($12)
@@ -159,6 +161,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
                   AND ($8::uuid IS NULL OR project_id = $8)
                   AND ($9::uuid IS NULL OR owner_user_id = $9)
                   AND ($13::uuid IS NULL OR team_id = $13)
+                  AND ($14::uuid IS NULL OR agent_id = $14)
                   AND ($10::uuid IS NULL OR id > $10)
                   AND state <> 'pending_claim'
                 ORDER BY id
@@ -175,7 +178,8 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             after.map(|a| to_uuid(a.ulid())),
             i64::from(limit),
             &projects,
-            filter.team.map(|t| to_uuid(t.ulid()))
+            filter.team.map(|t| to_uuid(t.ulid())),
+            filter.agent.map(|a| to_uuid(a.ulid()))
         )
         .fetch_all(&self.pool)
         .await
@@ -189,7 +193,7 @@ impl KeyAdminRepo for PgKeyAdminRepo {
             r#"SELECT id, team_id, project_id, owner_user_id, owner_service_account_id, name, state,
                       key_prefix, scopes, allowed_models, allowed_tags, default_tags,
                       (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us",
-                      origin, version, deleted_at IS NOT NULL AS "deleted!"
+                      origin, agent_id, version, deleted_at IS NOT NULL AS "deleted!"
                  FROM api_keys WHERE id = $1"#,
             to_uuid(id.ulid())
         )

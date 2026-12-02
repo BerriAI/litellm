@@ -13,7 +13,7 @@ use axum::routing::post;
 use ipnet::IpNet;
 use litellm_app::admin::keys::{KeyFlows, KeyRequest, OwnerRef};
 use litellm_domain::authz::{Caller, KeyScope};
-use litellm_domain::ids::{ApiKeyId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, ApiKeyId, ProjectId, ServiceAccountId, TeamId, UserId};
 use litellm_domain::limits::LimitPolicy;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ where
 {
     Router::new()
         .route("/admin/v1/keys", post(create::<Au, K>))
+        .route("/admin/v1/agents/{id}/keys", post(create_agent::<Au, K>))
         .route("/admin/v1/keys/{id}/rotate", post(rotate::<Au, K>))
         .route("/admin/v1/keys/{id}/claim", post(claim::<Au, K>))
         .route("/admin/v1/keys/{id}/revoke", post(revoke::<Au, K>))
@@ -176,6 +177,28 @@ async fn create<Au: AdminAuthority, K: KeyFlows>(
     Ok(issued(made.key, made.secret.expose()))
 }
 
+#[utoipa::path(post, path = "/admin/v1/agents/{id}/keys", tag = "keys", request_body = CreateBody, params(("id" = String, Path), ("Idempotency-Key" = String, Header, description = "1 to 255 bytes; required")), responses((status = 201, description = "The key acting as the agent; its secret is in this response only", body = crate::admin::openapi::IssuedSecret), (status = 409, description = "secret_already_issued, with the key id", body = crate::admin::openapi::ErrorEnvelope), (status = 422, description = "idempotency_mismatch or validation_failed", body = crate::admin::openapi::ErrorEnvelope), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn create_agent<Au: AdminAuthority, K: KeyFlows>(
+    State(st): State<Group<Au, K>>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let agent: AgentId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let raw: Value = json_body(&parts.headers, body).await?;
+    let parsed_body: CreateBody = serde_json::from_value(raw.clone())
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
+    let request = request_of(parsed_body, &caller)?;
+    let made = st
+        .service
+        .create_agent(&caller.actor, agent, request, &idem, &raw)
+        .await?;
+    Ok(issued(made.key, made.secret.expose()))
+}
+
 /// The body of rotate and claim is an empty JSON object, or none at all.
 async fn empty_body(req: Request) -> Result<Value, AdminError> {
     let (parts, body) = req.into_parts();
@@ -297,12 +320,13 @@ fn key_json(key: &KeyRow) -> Value {
         "default_tags": key.default_tags,
         "expires_at": key.expires_at.map(|at| at.to_string()),
         "origin": key.origin,
+        "agent_id": key.agent,
         "version": key.version,
         "deleted": key.deleted,
     })
 }
 
-#[utoipa::path(get, path = "/admin/v1/keys", tag = "keys", operation_id = "keys_list", params(("q" = Option<String>, Query), ("state" = Option<String>, Query, description = "deleted"), ("owner" = Option<String>, Query, description = "me"), ("project_id" = Option<String>, Query), ("team_id" = Option<String>, Query, description = "only the keys of this team, within the caller's visible scope"), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::KeyPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(get, path = "/admin/v1/keys", tag = "keys", operation_id = "keys_list", params(("q" = Option<String>, Query), ("state" = Option<String>, Query, description = "deleted"), ("owner" = Option<String>, Query, description = "me"), ("project_id" = Option<String>, Query), ("team_id" = Option<String>, Query, description = "only the keys of this team, within the caller's visible scope"), ("agent_id" = Option<String>, Query, description = "only the keys acting as this agent"), ("cursor" = Option<String>, Query), ("limit" = Option<u32>, Query)), responses((status = 200, body = crate::admin::openapi::KeyPage), (status = 400, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn list<Au: AdminAuthority, V: KeyViewFlows>(
     State(st): State<Group<Au, V>>,
     caller: AdminCaller,
@@ -320,6 +344,7 @@ async fn list<Au: AdminAuthority, V: KeyViewFlows>(
         },
         project: query_param::<ProjectId>(&query, "project_id")?,
         team: query_param::<TeamId>(&query, "team_id")?,
+        agent: query_param::<AgentId>(&query, "agent_id")?,
         owner: match owner.as_deref() {
             None => None,
             Some("me") => Some(caller_user(&caller)?),
