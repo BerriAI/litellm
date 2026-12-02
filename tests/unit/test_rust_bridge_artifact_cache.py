@@ -8,7 +8,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
-from typing import Protocol, cast
+from typing import Final, Protocol, cast
 
 import pytest
 
@@ -183,9 +183,7 @@ def test_install_uses_uv_project_environment_before_active_virtualenv(
     installs: list[tuple[str, ...]] = []
     imports: list[tuple[str, ...]] = []
 
-    def record_install(
-        command: Sequence[str], *, cwd: Path, environment: Mapping[str, str] | None = None
-    ) -> None:
+    def record_install(command: Sequence[str], *, cwd: Path, environment: Mapping[str, str] | None = None) -> None:
         installs.append(tuple(command))
 
     def record_import(
@@ -216,11 +214,9 @@ def test_local_build_avoids_gnu_strip_options_on_macos(
     output: Final = tmp_path / "output"
     commands: list[tuple[str, ...]] = []
 
-    def build(
-        command: Sequence[str], *, cwd: Path, environment: Mapping[str, str] | None = None
-    ) -> None:
+    def build(command: Sequence[str], *, cwd: Path, environment: Mapping[str, str] | None = None) -> None:
         commands.append(tuple(command))
-        if "build_backend.py" in command:
+        if len(commands) == 1:
             native: Final = repository / cache_tools.ARTIFACT_REQUIRED
             native.parent.mkdir(parents=True)
             native.write_bytes(b"native extension")
