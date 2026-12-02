@@ -29,6 +29,7 @@ pub mod moderations;
 pub mod ocr;
 mod pipeline;
 pub mod prompt;
+pub mod rag;
 pub mod rerank;
 mod responses;
 pub mod search;
