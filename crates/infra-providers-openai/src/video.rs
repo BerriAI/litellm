@@ -53,6 +53,9 @@ impl VideoProvider for OpenAiFamilies {
                     mut request,
                     reference,
                 } => {
+                    if !request.extra.is_empty() {
+                        return Err(refused(UpstreamErrorClass::BadRequest));
+                    }
                     if request.model.is_some() {
                         request.model =
                             Some(upstream_model_of(ctx.d.row, ctx.d.captured_model).into_owned());

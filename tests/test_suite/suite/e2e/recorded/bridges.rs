@@ -9,6 +9,25 @@ const BRIDGES: [&str; 18] = [
     "b9c", "b10a", "b10b", "b10c",
 ];
 
+/// The bridges whose source protocol the replay driver cannot speak as a client, with why.
+const UNSPOKEN: [(&str, &str); 6] = [
+    (
+        "b8a",
+        "generateContent carries the model in the request path",
+    ),
+    (
+        "b8b",
+        "generateContent carries the model in the request path",
+    ),
+    (
+        "b8c",
+        "generateContent carries the model in the request path",
+    ),
+    ("b10a", "an a2a call is JSON-RPC to an agent card"),
+    ("b10b", "an a2a call is JSON-RPC to an agent card"),
+    ("b10c", "an a2a call is JSON-RPC to an agent card"),
+];
+
 const MODES: [&str; 2] = ["non_stream", "stream"];
 const SUCCESSES: usize = 2;
 
@@ -29,6 +48,16 @@ async fn two_successes_per_bridge_and_mode() {
         return;
     }
     for cell in &cells {
+        if let Some((bridge, why)) = UNSPOKEN
+            .iter()
+            .find(|(bridge, _)| cell.contains(&format!("/{bridge}/")))
+        {
+            super::shape_missing(
+                test,
+                &format!("a client path for {bridge} in the replay driver: {why}"),
+            );
+            continue;
+        }
         let passed;
         per_sample(
             test,
