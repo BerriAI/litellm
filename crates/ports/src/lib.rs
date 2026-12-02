@@ -70,6 +70,7 @@ pub mod session_summary;
 pub mod sessions;
 pub mod settings;
 pub mod smart_insight;
+pub mod smart_rollups;
 pub mod spec_attestation;
 pub mod spend;
 pub mod spend_exports;

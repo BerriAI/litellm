@@ -345,6 +345,7 @@ pub struct GrantBody {
         super::router_insight::adaptive_state,
         super::router_insight::session,
         super::router_insight::availability,
+        super::router_insight::benchmarks,
         super::router_profiles::list,
         super::router_profiles::validate,
         super::router_profiles::read,

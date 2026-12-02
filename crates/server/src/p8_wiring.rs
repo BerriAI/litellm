@@ -21,6 +21,7 @@ use litellm_app::alerting::{
     StateAlertSweeper, TrackingDetector, UserSpendDetector,
 };
 use litellm_app::config::SnapshotHandle;
+use litellm_app::router::smart::rollup::SmartRollupConsumer;
 use litellm_app::guardrails::admin::{
     AdminServices as GuardrailAdminServices, GuardrailAdmin, GuardrailWriteGate,
 };
@@ -63,6 +64,7 @@ use litellm_infra_integrations_core::schema::ManifestSchemas;
 use litellm_infra_integrations_core::{DriverDeps, EgressConfig, EgressFactory};
 use litellm_infra_postgres::alerting::PgAlerts;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::smart_rollups::PgSmartRollupStore;
 use litellm_infra_postgres::event_log::{PgEventLog, PgEventLogRetention};
 use litellm_infra_postgres::export_runs::PgExports;
 use litellm_infra_postgres::guardrail_lists::{
@@ -332,6 +334,7 @@ pub(crate) struct P8 {
     router: Arc<AlertRouter>,
     guardrail_logging: Arc<GuardrailLogging>,
     logging_only: Arc<LoggingOnlyChecks>,
+    smart_rollup: Arc<SmartRollupConsumer<PgSmartRollupStore>>,
     worker: Arc<PgDelivery>,
     integrations: PgIntegrations,
     sidecar: Arc<AlertSidecar>,
@@ -507,6 +510,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         )),
         default_timeout: cfg.guardrails.default_timeout,
     }));
+    let smart_rollup = Arc::new(SmartRollupConsumer::new(PgSmartRollupStore::new(parts.pools)));
     let worker = Arc::new(DeliveryWorker::new(
         PgEventLog::new(parts.pools, Arc::clone(&clock))
             .with_retention(cfg.integrations.event_log_retention),
@@ -519,6 +523,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
                 Arc::clone(&router) as Arc<dyn InternalConsumer>,
                 Arc::clone(&guardrail_logging) as Arc<dyn InternalConsumer>,
                 Arc::clone(&logging_only) as Arc<dyn InternalConsumer>,
+                Arc::clone(&smart_rollup) as Arc<dyn InternalConsumer>,
             ],
             egress: Arc::clone(&egress_provider),
             secrets: Arc::clone(&core.secrets),
@@ -686,6 +691,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         router,
         guardrail_logging,
         logging_only,
+        smart_rollup,
         worker,
         integrations,
         sidecar,
@@ -925,8 +931,12 @@ impl P8 {
         if !matches!(role, Role::All | Role::DataPlane) {
             return;
         }
-        let consumers: [&dyn InternalConsumer; 3] =
-            [&*self.router, &*self.guardrail_logging, &*self.logging_only];
+        let consumers: [&dyn InternalConsumer; 4] = [
+            &*self.router,
+            &*self.guardrail_logging,
+            &*self.logging_only,
+            &*self.smart_rollup,
+        ];
         for consumer in consumers {
             if let Err(error) = ensure_internal_consumer(&self.integrations, consumer).await {
                 tracing::error!(%error, "internal_consumer_not_registered");

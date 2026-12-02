@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource, Caller};
-use litellm_domain::ids::{OrgId, RouterProfileId};
+use litellm_domain::ids::{ApiKeyId, OrgId, RouterProfileId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{Entitlement, entitled};
 use litellm_domain::license::limits::{LimitCounter, counter_cap};
@@ -22,9 +22,11 @@ use litellm_ports::router_profiles::{
     ProfileRow, ProfileVisibility, RouterProfileAdminRepo, RouterProfileStoreError,
 };
 use litellm_ports::smart_insight::{
-    InsightStoreError, RollupPrincipal, SessionRollup, SmartInsightRepo,
+    BenchmarkWindow, GroupBenchmark, InsightStoreError, RollupPrincipal, SessionRollup,
+    SmartBenchmarkRepo, SmartInsightRepo,
 };
 use litellm_ports::tenancy::Actor;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use super::adaptive::AdaptiveAccumulator;
@@ -34,6 +36,9 @@ use crate::platform::allowed;
 
 /// The router capabilities the `auto_router` license gates, in the order they are listed.
 pub const GATED_CAPABILITIES: [&str; 4] = ["heuristic_v2", "capability", "llm_v2", "customization"];
+
+/// Days a benchmark covers when the caller names none, the last day included.
+const DEFAULT_WINDOW_DAYS: i64 = 30;
 
 /// Profiles read per store page while looking for adaptive ones.
 const SCAN_PAGE: u32 = 200;
@@ -116,6 +121,116 @@ pub fn session_json(session_id: &str, row: &SessionRollup) -> Value {
     })
 }
 
+
+
+/// `part / whole` in percent with two decimals; unknown when there is no whole.
+fn percent(part: u64, whole: u64) -> Option<Value> {
+    if whole == 0 {
+        return None;
+    }
+    let ratio = Decimal::from(part) * Decimal::ONE_HUNDRED / Decimal::from(whole);
+    Some(number(&ratio.round_dp(2)))
+}
+
+/// `total / count` with two decimals; unknown when there is nothing to average over.
+fn average(total: Decimal, count: u64) -> Option<Value> {
+    if count == 0 {
+        return None;
+    }
+    Some(number(&(total / Decimal::from(count)).round_dp(2)))
+}
+
+/// One router group's benchmark as the API shows it.
+pub fn benchmark_json(group: &GroupBenchmark) -> Value {
+    let compared = savings_cohort(group.turns, group.estimated_turns, &group.cost, &group.saved_cost);
+    let saved_percent = compared.as_ref().and_then(|(saved, baseline)| {
+        if baseline.is_zero() {
+            None
+        } else {
+            Some(number(&(*saved * Decimal::ONE_HUNDRED / *baseline).round_dp(2)))
+        }
+    });
+    let classifier_complete = group.classifier_cost_recorded_turns >= group.turns;
+    json!({
+        "router": group.router,
+        "router_type": group.router_type,
+        "turns": group.turns,
+        "total_tokens": group.total_tokens,
+        "spend": number(&group.cost),
+        "saved_spend": compared.as_ref().map(|(saved, _)| number(saved)),
+        "baseline_spend": compared.as_ref().map(|(_, baseline)| number(baseline)),
+        "saved_percent": saved_percent,
+        "savings_estimated_turns": group.estimated_turns,
+        "savings_estimated_actual_spend": number(&group.estimated_actual_cost),
+        "savings_estimated_saved_spend": number(&group.estimated_saved_cost),
+        "classifier_spend": number(&group.classifier_cost),
+        "classifier_spend_complete": classifier_complete,
+        "avg_tokens_per_turn": average(Decimal::from(group.total_tokens), group.token_recorded_turns),
+        "sessions": group.sessions,
+        "avg_turns_per_session": average(Decimal::from(group.session_turns), group.sessions),
+        "avg_tokens_per_session": average(Decimal::from(group.session_tokens), group.sessions),
+        "avg_session_seconds": rust_decimal::Decimal::from_f64_retain(group.session_seconds)
+            .and_then(|seconds| average(seconds, group.sessions)),
+        "cache": {
+            "covered_turns": group.covered_turns,
+            "unordered_turns": group.unordered_turns,
+            "hit_percent": percent(group.cache_hits, group.covered_turns),
+            "same_model_hit_percent": percent(group.same_hits, group.same_turns),
+            "first_visit_hit_percent": percent(group.first_visit_hits, group.first_visit_turns),
+            "return_hit_percent": percent(group.return_hits, group.return_turns),
+            "return_expired_misses": group.return_expired_misses,
+            "return_within_ttl_misses": group.return_within_ttl_misses,
+            "ttl_5m_turns": group.ttl_5m_turns,
+            "ttl_1h_turns": group.ttl_1h_turns,
+        },
+        "tier_turns": group.tier_turns,
+    })
+}
+
+/// What a benchmark asks about; absent days default to the last [`DEFAULT_WINDOW_DAYS`] days.
+#[derive(Debug, Clone, Copy)]
+pub struct BenchmarkQuery {
+    pub start: Option<jiff::civil::Date>,
+    pub end: Option<jiff::civil::Date>,
+    pub key: Option<ApiKeyId>,
+    pub user: Option<UserId>,
+}
+
+fn today() -> jiff::civil::Date {
+    jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date()
+}
+
+fn window_of(query: BenchmarkQuery) -> Result<BenchmarkWindow, AdminFailure> {
+    let end = query.end.unwrap_or_else(today);
+    let start = match query.start {
+        Some(start) => start,
+        None => end
+            .checked_sub(jiff::Span::new().days(DEFAULT_WINDOW_DAYS - 1))
+            .map_err(|_| AdminFailure::Validation {
+                fields: vec![FieldError {
+                    path: "end_date".to_owned(),
+                    reason: "out of range".to_owned(),
+                }],
+            })?,
+    };
+    if end < start {
+        return Err(AdminFailure::Validation {
+            fields: vec![FieldError {
+                path: "end_date".to_owned(),
+                reason: "must not be before start_date".to_owned(),
+            }],
+        });
+    }
+    Ok(BenchmarkWindow {
+        start,
+        end,
+        key: query.key,
+        user: query.user,
+    })
+}
+
 /// The use cases behind the router profile reads that are not the profile.
 pub struct RouterProfileInsight<R, S, I> {
     profiles: R,
@@ -129,7 +244,7 @@ impl<R, S, I> RouterProfileInsight<R, S, I>
 where
     R: RouterProfileAdminRepo,
     S: AdaptiveStore,
-    I: SmartInsightRepo,
+    I: SmartInsightRepo + SmartBenchmarkRepo,
 {
     pub fn new(
         profiles: R,
@@ -294,6 +409,36 @@ where
         Ok(session_json(session_id, &row))
     }
 
+    /// The benchmarks of the router groups of profile `id` over a window, for a caller who may
+    /// read the profile; a profile the caller cannot see is `NotFound`.
+    pub async fn benchmarks(
+        &self,
+        actor: &Actor,
+        id: RouterProfileId,
+        query: BenchmarkQuery,
+    ) -> Result<Value, AdminFailure> {
+        let row = self.profiles.get(id).await.map_err(store_failure)?;
+        if !allowed(
+            actor,
+            Action::Read(AdminResource::RouterProfiles),
+            row.draft.org,
+        ) {
+            return Err(AdminFailure::NotFound);
+        }
+        let window = window_of(query)?;
+        let groups = self
+            .rollups
+            .benchmarks(id, &window)
+            .await
+            .map_err(insight_failure)?;
+        Ok(json!({
+            "profile_id": id,
+            "start_date": window.start.to_string(),
+            "end_date": window.end.to_string(),
+            "routers": groups.iter().map(benchmark_json).collect::<Vec<_>>(),
+        }))
+    }
+
     /// How many routers may still use each gated capability. A caller who may write profiles at
     /// `query.org` asks; the capabilities of the saved profile count as held by this router, and
     /// the configuration about to be saved is checked against what is left.
@@ -389,13 +534,20 @@ pub trait RouterProfileInsightFlows: Send + Sync + 'static {
         actor: &Actor,
         query: AvailabilityQuery,
     ) -> impl std::future::Future<Output = Result<Value, AdminFailure>> + Send;
+
+    fn benchmarks(
+        &self,
+        actor: &Actor,
+        id: RouterProfileId,
+        query: BenchmarkQuery,
+    ) -> impl std::future::Future<Output = Result<Value, AdminFailure>> + Send;
 }
 
 impl<R, S, I> RouterProfileInsightFlows for RouterProfileInsight<R, S, I>
 where
     R: RouterProfileAdminRepo + 'static,
     S: AdaptiveStore + 'static,
-    I: SmartInsightRepo + 'static,
+    I: SmartInsightRepo + SmartBenchmarkRepo + 'static,
 {
     async fn adaptive_state(
         &self,
@@ -424,5 +576,14 @@ where
         query: AvailabilityQuery,
     ) -> Result<Value, AdminFailure> {
         RouterProfileInsight::availability(self, actor, query).await
+    }
+
+    async fn benchmarks(
+        &self,
+        actor: &Actor,
+        id: RouterProfileId,
+        query: BenchmarkQuery,
+    ) -> Result<Value, AdminFailure> {
+        RouterProfileInsight::benchmarks(self, actor, id, query).await
     }
 }
