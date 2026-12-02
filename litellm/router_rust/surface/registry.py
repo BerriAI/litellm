@@ -469,6 +469,8 @@ def cost_map_backend_model(deployment: Deployment) -> str:
 
 def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str | None:
     model: Final = deployment.litellm_params.model
+    if not is_bedrock_application_inference_profile_arn(model):
+        return None
     params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     if not _bedrock_profile(params, model) or not is_bedrock_application_inference_profile_arn(
         cost_map_backend_model(deployment)
