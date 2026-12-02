@@ -1053,3 +1053,74 @@ mod session_features {
         assert!(check_listen(&without(&[Capability::Resources]), &only_tools).is_ok());
     }
 }
+
+#[tokio::test]
+async fn the_mcp_mcp_mount_is_scoped_to_the_server_named_mcp_and_needs_authentication() {
+    let rig = rig();
+    let call = rpc_body(1, "tools/call", json!({"name": "scope", "arguments": {}}));
+    let served = send(
+        &rig,
+        request("POST", "/mcp/mcp", Some("good-a"), &[], Some(&call)),
+    )
+    .await;
+    assert_eq!(served.status, StatusCode::OK, "{:?}", served.messages);
+    assert_eq!(
+        served.result()["content"][0]["text"],
+        "server:mcp",
+        "/mcp/mcp is the nested server route with the server name `mcp`, not the aggregate"
+    );
+    let anonymous = send(&rig, request("POST", "/mcp/mcp", None, &[], Some(&call))).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let unknown = send(
+        &rig,
+        request("POST", "/mcp/missing/mcp", Some("good-a"), &[], Some(&call)),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_toolset_route_refuses_every_method_before_the_service_runs_a_tool() {
+    let rig = rig();
+    for method in ["GET", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"] {
+        let anonymous = send(&rig, request(method, "/toolset/kit/mcp", None, &[], None)).await;
+        assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{method}");
+        let challenge = anonymous.headers["www-authenticate"].to_str().unwrap();
+        assert!(
+            challenge.contains("/.well-known/oauth-protected-resource/toolset/kit/mcp"),
+            "{method}: the challenge names the toolset resource: {challenge}"
+        );
+        let cross_site = send(
+            &rig,
+            request(
+                method,
+                "/toolset/kit/mcp",
+                Some("good-a"),
+                &[("origin", "https://evil.example")],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(cross_site.status, StatusCode::FORBIDDEN, "{method}");
+        let served = send(
+            &rig,
+            request(method, "/toolset/kit/mcp", Some("good-a"), &[], None),
+        )
+        .await;
+        assert!(
+            served.status != StatusCode::NOT_FOUND
+                && served.status != StatusCode::UNAUTHORIZED
+                && !served.status.is_server_error(),
+            "{method}: {}",
+            served.status
+        );
+    }
+    assert_eq!(
+        rig.flows
+            .seen
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no tool ran"
+    );
+}

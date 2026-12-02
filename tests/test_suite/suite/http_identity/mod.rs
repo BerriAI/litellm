@@ -5,6 +5,7 @@
 mod admin_agents;
 mod admin_audit;
 mod admin_billing_import;
+mod admin_claude_code_plugin_read;
 mod admin_billing_ops;
 mod admin_budgets;
 mod admin_conventions;
@@ -23,6 +24,7 @@ mod admin_cli_login_keys;
 mod admin_gateway_tokens;
 mod admin_playground;
 mod admin_policies;
+mod admin_policy_templates;
 mod admin_pricing;
 mod admin_prompts;
 mod admin_request_logs;

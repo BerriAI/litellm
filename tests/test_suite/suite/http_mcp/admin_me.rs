@@ -2178,3 +2178,94 @@ mod pg_adapters {
         pools.close().await.unwrap();
     }
 }
+
+// ---------------------------------------------------------------- per user OAuth credential routes
+
+#[tokio::test]
+async fn oauth_credential_status_reports_only_the_callers_own_authorization_and_never_the_secret() {
+    let r = rig();
+    r.creds
+        .seed(r.alice, r.org_a, r.oauth, UserCredentialKind::OAuth);
+    let status_path = format!(
+        "/admin/v1/me/mcp-servers/{}/oauth-credential/status",
+        r.oauth
+    );
+    let (status, body) = r.as_user(r.alice, "GET", &status_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["authorized"], true);
+    assert!(
+        !body.to_string().contains("seeded-secret-value-31337"),
+        "the status never returns the stored token: {body}"
+    );
+    // Another user of the same organization has stored nothing: alice's token is not theirs.
+    let (status, body) = r.as_user(r.bob, "GET", &status_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["authorized"], false);
+    // A server that does not authorize with a code has no OAuth credential to report.
+    let (status, body) = r
+        .as_user(
+            r.alice,
+            "GET",
+            &format!(
+                "/admin/v1/me/mcp-servers/{}/oauth-credential/status",
+                r.byok
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_oauth");
+}
+
+#[tokio::test]
+async fn oauth_credential_delete_removes_only_the_callers_token_and_leaves_an_audit_entry() {
+    let r = rig();
+    r.creds
+        .seed(r.alice, r.org_a, r.oauth, UserCredentialKind::OAuth);
+    r.creds
+        .seed(r.bob, r.org_a, r.oauth, UserCredentialKind::OAuth);
+    let path = format!("/admin/v1/me/mcp-servers/{}/oauth-credential", r.oauth);
+    let audits_before = r.creds.audits().len();
+    let (status, body) = r.as_user(r.alice, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!r.creds.holds(r.alice, r.oauth, UserCredentialKind::OAuth));
+    assert!(
+        r.creds.holds(r.bob, r.oauth, UserCredentialKind::OAuth),
+        "the revocation reaches the caller's own token only"
+    );
+    assert_eq!(r.creds.audits().len(), audits_before + 1);
+    let (_, body) = r
+        .as_user(r.alice, "GET", &format!("{path}/status"), None)
+        .await;
+    assert_eq!(body["authorized"], false, "{body}");
+    // A server that does not authorize with a code is refused, and the caller's other
+    // credentials are left alone.
+    r.creds
+        .seed(r.alice, r.org_a, r.byok, UserCredentialKind::ApiKey);
+    let (status, body) = r
+        .as_user(
+            r.alice,
+            "DELETE",
+            &format!("/admin/v1/me/mcp-servers/{}/oauth-credential", r.byok),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_oauth");
+    assert!(r.creds.holds(r.alice, r.byok, UserCredentialKind::ApiKey));
+}
+
+#[tokio::test]
+async fn oauth_credential_routes_refuse_a_caller_without_a_gateway_user_identity() {
+    let r = rig();
+    r.creds
+        .seed(r.alice, r.org_a, r.oauth, UserCredentialKind::OAuth);
+    let path = format!("/admin/v1/me/mcp-servers/{}/oauth-credential", r.oauth);
+    let (status, _) = r.as_admin("platform", "DELETE", &path).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = r
+        .as_admin("platform", "GET", &format!("{path}/status"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(r.creds.holds(r.alice, r.oauth, UserCredentialKind::OAuth));
+}

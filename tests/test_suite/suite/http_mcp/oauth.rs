@@ -25,7 +25,7 @@ use litellm_app::OsSecretRng;
 use litellm_app::admin::Actor;
 use litellm_app::auth::{AuthError, RequestContext};
 use litellm_app::identity::sessions::{SessionError, SessionFlows};
-use litellm_app::oauth::authorize::{ResourceAuth, ResourceDirectory};
+use litellm_app::oauth::authorize::{ResourceAuth, ResourceDirectory, TeamChoice};
 use litellm_app::oauth::byok::{ByokServers, ByokTarget};
 use litellm_app::oauth::exchange::{
     AssertionRefusal, AssertionVerifier, ExchangeApp, ExchangeService, IdentityExchange, Principal,
@@ -226,13 +226,14 @@ fn bare_server(
     rig: &Rig,
     cfg: Arc<OAuthConfig>,
     exchange: Option<Arc<dyn IdentityExchange>>,
+    teams: Vec<TeamChoice>,
 ) -> Server {
     OAuthServer::new(
         cfg,
         Arc::clone(&rig.registration),
         Arc::clone(&rig.grants),
         rig.flows.clone(),
-        Teams(Vec::new()),
+        Teams(teams),
         rig.upstream.clone(),
         Directory,
         NoByok,
@@ -250,8 +251,9 @@ fn server(
     rig: &Rig,
     cfg: Arc<OAuthConfig>,
     exchange: Option<Arc<dyn IdentityExchange>>,
+    teams: Vec<TeamChoice>,
 ) -> Arc<Server> {
-    Arc::new(bare_server(rig, cfg, exchange))
+    Arc::new(bare_server(rig, cfg, exchange, teams))
 }
 
 fn app_for(base: &str, limit: u32, trusted: &[&str]) -> (Router, Rig) {
@@ -275,7 +277,19 @@ fn app_over<A: SessionFlows>(
     sessions: A,
     exchange: Option<Arc<dyn IdentityExchange>>,
 ) -> (Router, Rig) {
-    app_built(rig, config(base), limit, trusted, sessions, exchange)
+    app_over_teams(rig, base, limit, trusted, sessions, exchange, Vec::new())
+}
+
+fn app_over_teams<A: SessionFlows>(
+    rig: Rig,
+    base: &str,
+    limit: u32,
+    trusted: &[&str],
+    sessions: A,
+    exchange: Option<Arc<dyn IdentityExchange>>,
+    teams: Vec<TeamChoice>,
+) -> (Router, Rig) {
+    app_built(rig, config(base), limit, trusted, sessions, exchange, teams)
 }
 
 fn app_built<A: SessionFlows>(
@@ -285,8 +299,9 @@ fn app_built<A: SessionFlows>(
     trusted: &[&str],
     sessions: A,
     exchange: Option<Arc<dyn IdentityExchange>>,
+    teams: Vec<TeamChoice>,
 ) -> (Router, Rig) {
-    let service = server(&rig, cfg, exchange);
+    let service = server(&rig, cfg, exchange, teams);
     app_around(service, rig, limit, trusted, sessions)
 }
 
@@ -809,7 +824,7 @@ async fn jwks_endpoint_publishes_the_upstream_signing_keys_beside_the_gateway_ke
     let shadowing =
         json!({"kty": "RSA", "n": "AQAB", "e": "AQAB", "kid": "k1", "alg": "RS256", "use": "sig"});
     let service = Arc::new(
-        bare_server(&rig, config(BASE), None).with_upstream_signing_keys(Arc::new(SigningKeys(
+        bare_server(&rig, config(BASE), None, Vec::new()).with_upstream_signing_keys(Arc::new(SigningKeys(
             vec![upstream_key.clone(), shadowing],
         ))),
     );
@@ -1569,6 +1584,7 @@ async fn the_connection_page_redirects_only_to_the_configured_console() {
         &[],
         NoSessions,
         None,
+        Vec::new(),
     );
     for path in [
         "/authorize/flow",
@@ -1596,8 +1612,533 @@ async fn the_connection_page_redirects_only_to_the_configured_console() {
     for console in unusable {
         let cfg = with_console(console);
         assert!(cfg.console_flow_url().is_none(), "{console:?}");
-        let (app, _) = app_built(rig(), cfg, 100, &[], NoSessions, None);
+        let (app, _) = app_built(rig(), cfg, 100, &[], NoSessions, None, Vec::new());
         let reply = call(&app, "GET", "/authorize/flow", PEER, &[], None).await;
         assert!(reply.headers.get("location").is_none(), "{console:?}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The aggregate authorization code flow over the browser routes: `/authorize`,
+// `/authorize/flow`, `/authorize/complete`, then `/token` and `/revoke`.
+
+const FLOW_COOKIE_NAME: &str = "litellm_oauth_flow";
+const CLIENT_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+fn team(name: &str) -> TeamChoice {
+    TeamChoice {
+        id: TeamId::new(Ulid::new()),
+        name: name.to_owned(),
+    }
+}
+
+async fn register_client(app: &Router) -> String {
+    call(
+        app,
+        "POST",
+        "/register",
+        PEER,
+        &[],
+        Some(registration_body()),
+    )
+    .await
+    .body["client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn authorize_path(prefix: &str, client: &str) -> String {
+    let challenge = litellm_domain::oauth::pkce::challenge_s256(CLIENT_VERIFIER);
+    format!(
+        "{prefix}?response_type=code&client_id={client}&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&state=client-state&code_challenge={challenge}&code_challenge_method=S256"
+    )
+}
+
+/// The `Cookie` request header of the flow handle the authorization route set.
+fn flow_cookie_header(reply: &Reply) -> String {
+    let set = reply
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with(FLOW_COOKIE_NAME))
+        .expect("the authorization route sets the flow cookie");
+    let pair = set.split(';').next().unwrap();
+    format!("litellm_session=s1; {pair}")
+}
+
+fn complete_form(csrf: &str, team: Option<TeamId>) -> (&'static str, String) {
+    let mut body = format!("csrf={csrf}");
+    if let Some(team) = team {
+        body.push_str(&format!("&team={team}"));
+    }
+    ("application/x-www-form-urlencoded", body)
+}
+
+#[tokio::test]
+async fn authorize_routes_send_an_anonymous_browser_to_login_and_a_signed_in_one_to_the_connection_page()
+ {
+    let user = UserId::new(Ulid::new());
+    let (app, _) = app_with(BASE, 100, &[], LoggedIn(user));
+    let client = register_client(&app).await;
+    for route in ["/authorize"] {
+        let path = authorize_path(route, &client);
+        // Anonymous: the login page, which returns to the very same authorization request.
+        let anonymous = get(&app, &path).await;
+        assert_eq!(anonymous.status, StatusCode::SEE_OTHER, "{route}");
+        let login = location(&anonymous);
+        assert_eq!(login.path(), "/login", "{route}");
+        assert_eq!(query(&login, "return_to").as_deref(), Some(path.as_str()));
+        assert!(anonymous.headers.get("set-cookie").is_none());
+        // Signed in: the connection page and a flow handle bound to the browser.
+        let signed_in = call(&app, "GET", &path, PEER, &[SESSION], None).await;
+        assert_eq!(signed_in.status, StatusCode::SEE_OTHER, "{route}");
+        assert_eq!(location(&signed_in).path(), "/authorize/flow", "{route}");
+        let cookie = signed_in
+            .headers
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .find(|v| v.starts_with(FLOW_COOKIE_NAME))
+            .unwrap_or_default();
+        assert!(cookie.contains("HttpOnly"), "{route}: {cookie}");
+    }
+}
+
+#[tokio::test]
+async fn authorize_refuses_an_unregistered_client_and_a_redirect_it_did_not_register_without_redirecting_there()
+ {
+    let user = UserId::new(Ulid::new());
+    let (app, _) = app_with(BASE, 100, &[], LoggedIn(user));
+    let client = register_client(&app).await;
+    let unknown = call(
+        &app,
+        "GET",
+        &authorize_path("/authorize", "not-a-client"),
+        PEER,
+        &[SESSION],
+        None,
+    )
+    .await;
+    assert_ne!(
+        unknown.status,
+        StatusCode::SEE_OTHER,
+        "no redirect for a stranger"
+    );
+    assert!(unknown.headers.get("set-cookie").is_none());
+    let challenge = litellm_domain::oauth::pkce::challenge_s256(CLIENT_VERIFIER);
+    let other_redirect = call(
+        &app,
+        "GET",
+        &format!(
+            "/authorize?response_type=code&client_id={client}&redirect_uri=https%3A%2F%2Fevil.example%2Fcb&code_challenge={challenge}&code_challenge_method=S256"
+        ),
+        PEER,
+        &[SESSION],
+        None,
+    )
+    .await;
+    assert_ne!(
+        other_redirect.status,
+        StatusCode::SEE_OTHER,
+        "an unregistered redirect is shown as an error, never followed"
+    );
+    assert!(other_redirect.headers.get("set-cookie").is_none());
+    // PKCE is mandatory and only S256.
+    let plain = call(
+        &app,
+        "GET",
+        &format!(
+            "/authorize?response_type=code&client_id={client}&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&code_challenge={challenge}&code_challenge_method=plain"
+        ),
+        PEER,
+        &[SESSION],
+        None,
+    )
+    .await;
+    assert!(plain.headers.get("set-cookie").is_none());
+    assert!(
+        !location_string(&plain).contains("/authorize/flow"),
+        "a plain challenge does not open a flow"
+    );
+}
+
+fn location_string(reply: &Reply) -> String {
+    reply
+        .headers
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn connection_page_and_complete_issue_a_single_use_code_that_token_exchanges_and_revoke_ends()
+{
+    let user = UserId::new(Ulid::new());
+    let chosen = team("platform");
+    let (app, _) = app_over_teams(
+        rig(),
+        BASE,
+        100,
+        &[],
+        LoggedIn(user),
+        None,
+        vec![chosen.clone()],
+    );
+    let client = register_client(&app).await;
+    let started = call(
+        &app,
+        "GET",
+        &authorize_path("/authorize", &client),
+        PEER,
+        &[SESSION],
+        None,
+    )
+    .await;
+    let cookie = flow_cookie_header(&started);
+
+    // The connection page answers only the browser that holds the flow handle and a session.
+    let blind = call(&app, "GET", "/authorize/flow", PEER, &[SESSION], None).await;
+    assert_eq!(blind.status, StatusCode::FORBIDDEN);
+    let page = call(
+        &app,
+        "GET",
+        "/authorize/flow",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = String::from_utf8_lossy(&page.raw).into_owned();
+    assert!(html.contains("/authorize/complete"), "{html}");
+
+    // Completing needs the flow handle: without it, and without a session, no code is issued.
+    let no_handle = call(
+        &app,
+        "POST",
+        "/authorize/complete",
+        PEER,
+        &[SESSION],
+        Some(complete_form("c", None)),
+    )
+    .await;
+    assert_eq!(no_handle.status, StatusCode::FORBIDDEN);
+    assert!(!location_string(&no_handle).contains("code="));
+    let flow_only = cookie.split("; ").nth(1).unwrap().to_owned();
+    let no_session = call(
+        &app,
+        "POST",
+        "/authorize/complete",
+        PEER,
+        &[("cookie", flow_only.as_str())],
+        Some(complete_form("c", None)),
+    )
+    .await;
+    assert_eq!(no_session.status, StatusCode::FORBIDDEN);
+    assert!(!location_string(&no_session).contains("code="));
+
+    // The one team of the user is chosen without a form field: the client gets its code back
+    // with its own state and the issuer.
+    let done = call(
+        &app,
+        "POST",
+        "/authorize/complete",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        Some(complete_form("c", None)),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let back = location(&done);
+    assert_eq!(back.host_str(), Some("127.0.0.1"));
+    assert_eq!(query(&back, "state").as_deref(), Some("client-state"));
+    assert_eq!(query(&back, "iss").as_deref(), Some(BASE));
+    let code = query(&back, "code").unwrap();
+
+    // The flow handle is spent with the code: a second completion issues nothing.
+    let again = call(
+        &app,
+        "POST",
+        "/authorize/complete",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        Some(complete_form("c", None)),
+    )
+    .await;
+    assert!(!location_string(&again).contains("code="));
+
+    // A team the user does not belong to is refused and issues nothing (the flow is spent by the
+    // attempt, so it runs on a second flow).
+    let second = call(
+        &app,
+        "GET",
+        &authorize_path("/authorize", &client),
+        PEER,
+        &[SESSION],
+        None,
+    )
+    .await;
+    let second_cookie = flow_cookie_header(&second);
+    let stranger_team = call(
+        &app,
+        "POST",
+        "/authorize/complete",
+        PEER,
+        &[("cookie", second_cookie.as_str())],
+        Some(complete_form("c", Some(TeamId::new(Ulid::new())))),
+    )
+    .await;
+    assert_eq!(stranger_team.status, StatusCode::FORBIDDEN);
+    assert!(!location_string(&stranger_team).contains("code="));
+
+    // The code is bound to its verifier and used once.
+    let exchange = |verifier: &str| {
+        (
+            "application/x-www-form-urlencoded",
+            format!(
+                "grant_type=authorization_code&client_id={client}&code={code}&redirect_uri=http%3A%2F%2F127.0.0.1%3A7777%2Fcallback&code_verifier={verifier}"
+            ),
+        )
+    };
+    let wrong = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[],
+        Some(exchange(&"v".repeat(43))),
+    )
+    .await;
+    assert_eq!(wrong.body["error"], "invalid_grant");
+    let tokens = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[],
+        Some(exchange(CLIENT_VERIFIER)),
+    )
+    .await;
+    assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
+    let refresh = tokens.body["refresh_token"].as_str().unwrap().to_owned();
+    let replay = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[],
+        Some(exchange(CLIENT_VERIFIER)),
+    )
+    .await;
+    assert_eq!(replay.body["error"], "invalid_grant");
+
+    // RFC 7009: revoking the refresh token ends the family; a token nobody issued answers the same
+    // empty 200, and a request without a token is invalid.
+    let form = |body: String| Some(("application/x-www-form-urlencoded", body));
+    let refresh_form = |token: &str| {
+        form(format!(
+            "grant_type=refresh_token&client_id={client}&refresh_token={token}"
+        ))
+    };
+    let renewed = call(&app, "POST", "/token", PEER, &[], refresh_form(&refresh)).await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+    let live_refresh = renewed.body["refresh_token"].as_str().unwrap().to_owned();
+    let unknown = call(
+        &app,
+        "POST",
+        "/revoke",
+        PEER,
+        &[],
+        form("token=never-issued".to_owned()),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::OK);
+    assert!(unknown.raw.is_empty());
+    let missing = call(&app, "POST", "/revoke", PEER, &[], form(String::new())).await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    assert_eq!(missing.body["error"], "invalid_request");
+    let revoked = call(
+        &app,
+        "POST",
+        "/revoke",
+        PEER,
+        &[],
+        form(format!("token={live_refresh}")),
+    )
+    .await;
+    assert_eq!(revoked.status, StatusCode::OK);
+    let after = call(
+        &app,
+        "POST",
+        "/token",
+        PEER,
+        &[],
+        refresh_form(&live_refresh),
+    )
+    .await;
+    assert_eq!(after.status, StatusCode::BAD_REQUEST);
+    assert_eq!(after.body["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn complete_without_a_team_issues_no_code_and_asks_a_user_with_several_to_choose() {
+    let user = UserId::new(Ulid::new());
+    let (first, second) = (team("one"), team("two"));
+    for teams in [Vec::new(), vec![first.clone(), second.clone()]] {
+        let (app, _) = app_over_teams(rig(), BASE, 100, &[], LoggedIn(user), None, teams);
+        let client = register_client(&app).await;
+        let started = call(
+            &app,
+            "GET",
+            &authorize_path("/authorize", &client),
+            PEER,
+            &[SESSION],
+            None,
+        )
+        .await;
+        let cookie = flow_cookie_header(&started);
+        let reply = call(
+            &app,
+            "POST",
+            "/authorize/complete",
+            PEER,
+            &[("cookie", cookie.as_str())],
+            Some(complete_form("c", None)),
+        )
+        .await;
+        assert!(!location_string(&reply).contains("code="));
+        assert_ne!(reply.status, StatusCode::SEE_OTHER, "{}", reply.body);
+    }
+}
+
+#[tokio::test]
+async fn per_server_oauth_routes_register_a_public_client_for_a_named_server_and_refuse_an_unknown_one()
+ {
+    let user = UserId::new(Ulid::new());
+    let (app, rig) = app_with(BASE, 100, &[], LoggedIn(user));
+    *rig.upstream.bridge.lock().unwrap() =
+        Some(("relay".to_owned(), McpServerId::new(Ulid::new())));
+    // `/v1/mcp/server/oauth/{server_id}/register`: the per server registration.
+    let registered = call(
+        &app,
+        "POST",
+        "/relay/register",
+        PEER,
+        &[],
+        Some(registration_body()),
+    )
+    .await;
+    assert_eq!(
+        registered.status,
+        StatusCode::CREATED,
+        "{}",
+        registered.body
+    );
+    // `/v1/mcp/server/oauth/{server_id}/authorize`: a name nobody uses answers like the login
+    // redirect for an anonymous browser, so the name is not an oracle.
+    let client = registered.body["client_id"].as_str().unwrap().to_owned();
+    let path = authorize_path("/nobody-uses-this/authorize", &client);
+    let anonymous = get(&app, &path).await;
+    assert!(location(&anonymous).path().starts_with("/login"));
+    let known = get(&app, &authorize_path("/relay/authorize", &client)).await;
+    assert!(location(&known).path().starts_with("/login"));
+    // `/v1/mcp/server/oauth/{server_id}/token`: an unknown name is the same invalid_grant as a
+    // known one, and needs no gateway credential.
+    let token = |route: &str| {
+        let client = client.clone();
+        let app = app.clone();
+        let route = route.to_owned();
+        async move {
+            call(
+                &app,
+                "POST",
+                &route,
+                PEER,
+                &[],
+                Some((
+                    "application/x-www-form-urlencoded",
+                    format!("grant_type=refresh_token&client_id={client}&refresh_token=a.b"),
+                )),
+            )
+            .await
+        }
+    };
+    let relay = token("/relay/token").await;
+    let nobody = token("/nobody-uses-this/token").await;
+    assert_eq!(relay.status, nobody.status);
+    assert_eq!(relay.body["error"], nobody.body["error"]);
+    assert_eq!(relay.body["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn legacy_discovery_paths_describe_the_same_resources_as_the_bare_forms() {
+    let (app, _) = app_for(BASE, 100, &[]);
+    // Aggregate: the bare, `/mcp` and openid forms all describe the one gateway issuer.
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-authorization-server/mcp",
+        "/.well-known/openid-configuration",
+    ] {
+        let doc = get(&app, path).await;
+        assert_eq!(doc.status, StatusCode::OK, "{path}");
+        assert_eq!(doc.body["issuer"], BASE, "{path}");
+        assert_eq!(
+            doc.body["authorization_endpoint"],
+            format!("{BASE}/authorize")
+        );
+    }
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let doc = get(&app, path).await;
+        assert_eq!(doc.status, StatusCode::OK, "{path}");
+        assert_eq!(doc.body["resource"], format!("{BASE}/mcp"), "{path}");
+    }
+    // A relay server: the bare name and both path-appended forms name its own issuer, for the
+    // authorization server document and for the protected resource document alike.
+    for path in [
+        "/.well-known/oauth-authorization-server/relay",
+        "/.well-known/oauth-authorization-server/mcp/relay",
+        "/.well-known/oauth-authorization-server/relay/mcp",
+    ] {
+        let doc = get(&app, path).await;
+        assert_eq!(doc.status, StatusCode::OK, "{path}");
+        assert_eq!(doc.body["issuer"], format!("{BASE}/relay"), "{path}");
+        assert_eq!(doc.body["token_endpoint"], format!("{BASE}/relay/token"));
+    }
+    for path in [
+        "/.well-known/oauth-protected-resource/mcp/relay",
+        "/.well-known/oauth-protected-resource/relay/mcp",
+    ] {
+        let doc = get(&app, path).await;
+        assert_eq!(doc.status, StatusCode::OK, "{path}");
+        assert_eq!(doc.body["resource"], format!("{BASE}/relay/mcp"), "{path}");
+        assert_eq!(
+            doc.body["authorization_servers"],
+            json!([format!("{BASE}/relay")])
+        );
+    }
+    // A server that authenticates at the gateway has no authorization server of its own, in any
+    // form, and a name nobody uses answers alike (no oracle).
+    for path in [
+        "/.well-known/oauth-authorization-server/files",
+        "/.well-known/oauth-authorization-server/mcp/files",
+        "/.well-known/oauth-authorization-server/files/mcp",
+    ] {
+        let doc = get(&app, path).await;
+        let nobody = get(&app, &path.replace("files", "nobody-uses-this")).await;
+        assert_eq!(doc.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(answer(&doc), answer(&nobody), "{path}");
+    }
+    // The key-per-user flow publishes its own document under the same discovery prefix.
+    let byok = get(&app, "/.well-known/oauth-authorization-server/v1/mcp/oauth").await;
+    assert_eq!(byok.status, StatusCode::OK);
+    assert_eq!(
+        byok.body["authorization_endpoint"],
+        format!("{BASE}/v1/mcp/oauth/authorize")
+    );
 }

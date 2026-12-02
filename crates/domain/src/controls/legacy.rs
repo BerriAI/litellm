@@ -318,6 +318,7 @@ const RESERVED_METADATA_KEYS: &[&str] = &[
     "pillar_session_id_response",
     "applied_guardrails",
     "applied_policies",
+    "standard_logging_guardrail_information",
     "policy_sources",
     "guardrail_scan_ids",
     "guardrail_scan_metadata",
