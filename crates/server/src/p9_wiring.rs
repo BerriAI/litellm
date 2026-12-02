@@ -356,6 +356,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
             PgRouterProfileAdminRepo::new(pools),
             PgIdempotencyRepo::new(pools),
             UlidGen,
+            identity.gate.clone(),
         )),
         identity.edge(),
     );

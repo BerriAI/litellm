@@ -9,6 +9,8 @@ use litellm_api_http::admin::extract::AdminAuthority;
 use litellm_api_http::admin::{router_profiles, subscription_accounts};
 use litellm_api_http::session::PublicEdge;
 use litellm_app::UlidGen;
+use litellm_app::license::{Gate, GateCounters};
+use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
 use litellm_app::router::smart::admin::RouterProfileAdmin;
 use litellm_domain::authz::Role;
@@ -30,6 +32,12 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
         PgRouterProfileAdminRepo::new(&base.pools),
         PgIdempotencyRepo::new(&base.pools),
         UlidGen,
+        Gate::new(
+            base.license.clone(),
+            PgLicenseRepo::new(&base.pools, Arc::new(UlidGen)),
+            UlidGen,
+            Arc::new(GateCounters::default()),
+        ),
     ));
     let accounts = Arc::new(SubscriptionAccountAdmin::new(
         PgSubscriptionAdminRepo::new(&base.pools),

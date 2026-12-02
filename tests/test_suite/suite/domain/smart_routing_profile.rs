@@ -1203,3 +1203,43 @@ fn empty_tier_params_are_the_default_and_a_tier_can_be_a_bare_model() {
         Some(vec!["deep", "deep2"])
     );
 }
+
+fn capabilities_of(extra: Value) -> Vec<&'static str> {
+    let mut config = complexity_json();
+    for (key, value) in extra.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    RouterProfileConfig::from_stored(RouterKind::Complexity, config)
+        .unwrap()
+        .licensed_capabilities()
+        .into_iter()
+        .collect()
+}
+
+#[test]
+fn a_default_profile_uses_no_licensed_capability_and_each_capability_is_named() {
+    assert!(capabilities_of(json!({})).is_empty());
+    assert_eq!(
+        capabilities_of(json!({"classifier_type": "heuristic_v2"})),
+        ["heuristic_v2"]
+    );
+    assert_eq!(
+        capabilities_of(json!({"classifier_type": "capability"})),
+        ["capability"]
+    );
+    assert_eq!(
+        capabilities_of(json!({"classifier_type": "llm_v2"})),
+        ["llm_v2"]
+    );
+    assert_eq!(
+        capabilities_of(json!({"simple_keywords": ["hi"]})),
+        ["customization"]
+    );
+    let semantic = RouterProfileConfig::from_stored(
+        RouterKind::Quality,
+        json!({"available_models": ["a"]}),
+    );
+    if let Ok(config) = semantic {
+        assert!(config.licensed_capabilities().is_empty());
+    }
+}
