@@ -18,7 +18,9 @@ use xtask::deps::{CrateGraph, cargo_metadata, check};
 use xtask::gates::compare::{
     DEFAULT_WARN_MARGIN_SHRINK, diff as diff_verdicts, warnings as margin_warnings,
 };
-use xtask::gates::verdict::Verdict;
+use xtask::gates::verdict::{
+    Verdict, evaluate as evaluate_verdict, load_inputs as load_verdict_inputs,
+};
 use xtask::gen_integrations::run as run_gen_integrations;
 use xtask::host_probe::{rss_samples, startup_runs};
 use xtask::k6_quantiles::{compute as compute_k6_quantiles, compute_shapes as compute_k6_shapes};
@@ -66,6 +68,7 @@ fn main() -> ExitCode {
         Some("ttfb-probe") => ttfb_probe_command(args.get(1..).unwrap_or_default()),
         Some("k6-quantiles") => k6_quantiles_command(args.get(1..).unwrap_or_default()),
         Some("bench-compare") => bench_compare_command(args.get(1..).unwrap_or_default()),
+        Some("bench-verdict") => bench_verdict_command(args.get(1..).unwrap_or_default()),
         Some("replay-gate") => replay_gate_command(args.get(1..).unwrap_or_default()),
         Some("parity") => parity_command(args.get(1..).unwrap_or_default()),
         Some("rss-sampler") => rss_sampler_command(args.get(1..).unwrap_or_default()),
@@ -473,6 +476,39 @@ fn print_bench_compare(base: &str, head: &str, threshold: f64) -> Result<(), Xta
         );
     }
     Ok(())
+}
+
+const BENCH_VERDICT_USAGE: &str =
+    "usage: xtask bench-verdict --dir <results dir> --out <verdict.toml>";
+
+fn bench_verdict_command(flags: &[String]) -> ExitCode {
+    let [d, dir, o, out] = flags else {
+        eprintln!("{BENCH_VERDICT_USAGE}");
+        return ExitCode::from(2);
+    };
+    if d != "--dir" || o != "--out" {
+        eprintln!("{BENCH_VERDICT_USAGE}");
+        return ExitCode::from(2);
+    }
+    match write_bench_verdict(dir, out) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(err) => {
+            eprintln!("xtask bench-verdict: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Evaluates the runs of `dir`, writes the verdict to `out`, and reports whether every gate
+/// passed (a gate without a verdict is not a pass).
+fn write_bench_verdict(dir: &str, out: &str) -> Result<bool, XtaskError> {
+    let verdict = evaluate_verdict(&load_verdict_inputs(std::path::Path::new(dir))?)?;
+    std::fs::write(out, verdict.to_toml()?)?;
+    for line in verdict.summary_lines() {
+        println!("{line}");
+    }
+    Ok(verdict.all_pass())
 }
 
 fn license_command(args: &[String]) -> ExitCode {
