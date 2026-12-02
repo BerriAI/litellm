@@ -2825,6 +2825,8 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 | 平台功能资源（§8.23.26） | `agents`（含 identity、kill-switch、make-public、discover）、`verified-subjects`、`skills`、`memories`、`sandbox-profiles`、`sandbox-tools`、`harness`（数据面 `/v1/harness/*`）、`search-tools`、`workflows/runs`、`claude-code-plugins`、`model-groups/{id}/fallbacks`、`catalogs/anthropic-beta-headers/*`、`subscription-accounts`、`ui-plugins`、`invitations`、`connected-apps`、`router-profiles`、`shadow-evals`、`provider-budgets`、`cache/*` | 见 §8.23.26 | P；O；T；M（按资源） | 见 §8.17.4 |
 | `vector-stores` | 注册表：CRUD（外部索引登记与托管 store），`ingest` 转发到数据面 RAG | `vector_stores:write` | P；O；T | —（核心，§8.17.2 managed vector stores） |
 
+**实现期裁定（workflows-compliance）**：`workflows/runs` 在管理面只提供读（list、detail、events、messages）。§8.23.26 把 CRUD 列在数据面 `/v1/workflows/*` 与 `workflows:write` scope 下，写入者是外部编排器（ServiceAccount）与管理员的 key，没有控制台里的取消或删除这类具体管理动作，设计也没有为它们定义契约，所以管理面不重复一套写路由：写只走 `/v1/workflows/runs*`，控制台只读。若以后要在控制台里取消或删除 run，需要先在设计里定义动作与审计，再加路由。`AdminResource::Workflows` 的 Write 规则保留，对应的是 org_admin 与 platform_admin 经数据面的写权限。
+
 #### 8.11.8 用量、计费、日志与健康（`app::admin::spend`、`app::ops`）
 
 | 资源 | 操作 | 权限 | 作用域 | 门控 |
