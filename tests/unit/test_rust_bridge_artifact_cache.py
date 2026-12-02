@@ -43,6 +43,7 @@ class CacheTools(Protocol):
     VERIFIED_RUN_NAME: str
     ARTIFACT_REQUIRED: str
     BUILD_PLATFORM: Mapping[str, str]
+    platform: ModuleType
     subprocess: ModuleType
 
     def fingerprint_from_hashes(
@@ -77,6 +78,8 @@ class CacheTools(Protocol):
     def _run_json(self, command: Sequence[str]) -> object | None: ...
 
     def _install_directory(self, directory: Path, repository: Path) -> None: ...
+
+    def _build_local(self, repository: Path, output: Path) -> None: ...
 
 
 class WheelTools(Protocol):
@@ -202,6 +205,34 @@ def test_install_uses_uv_project_environment_before_active_virtualenv(
     python_option = install.index("--python")
     assert install[python_option + 1] == str(project_python)
     assert imports[0][0] == str(project_python)
+
+
+def test_local_build_avoids_gnu_strip_options_on_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_tools: CacheTools
+) -> None:
+    repository: Final = tmp_path / "repo"
+    output: Final = tmp_path / "output"
+    commands: list[tuple[str, ...]] = []
+
+    def build(
+        command: Sequence[str], *, cwd: Path, environment: Mapping[str, str] | None = None
+    ) -> None:
+        commands.append(tuple(command))
+        if "build_backend.py" in command:
+            native: Final = repository / cache_tools.ARTIFACT_REQUIRED
+            native.parent.mkdir(parents=True)
+            native.write_bytes(b"native extension")
+            (output / "litellm-1.0-cp310-abi3-macosx_10_12_x86_64.whl").write_bytes(b"root wheel")
+        else:
+            (output / "litellm_proxy-1.0-py3-none-any.whl").write_bytes(b"gateway wheel")
+
+    monkeypatch.setattr(cache_tools.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(cache_tools, "_run", build)
+    cache_tools._build_local(repository, output)
+
+    gateway_build = next(command for command in commands if command.count("maturin") == 1)
+    assert all(command[0] != "strip" for command in commands)
+    assert "--strip" not in gateway_build
 
 
 def test_rust_source_model_map_and_builder_platform_invalidate_the_key(cache_tools: CacheTools) -> None:

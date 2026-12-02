@@ -669,10 +669,12 @@ def _build_local(repository: Path, output: Path) -> None:
         environment=environment,
     )
     native: Final = repository / ARTIFACT_REQUIRED
-    _run(("strip", "--strip-debug", str(native)), cwd=repository)
+    if platform.system() != "Darwin":
+        _run(("strip", "--strip-debug", str(native)), cwd=repository)
     native_copy: Final = output / ARTIFACT_REQUIRED
     native_copy.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(native, native_copy)
+    strip_arguments: Final[tuple[str, ...]] = () if platform.system() == "Darwin" else ("--strip",)
     _run(
         (
             "uv",
@@ -684,7 +686,7 @@ def _build_local(repository: Path, output: Path) -> None:
             "build",
             "--profile",
             "dev",
-            "--strip",
+            *strip_arguments,
             "--out",
             str(output),
         ),
