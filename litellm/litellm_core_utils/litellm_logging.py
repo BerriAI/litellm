@@ -780,6 +780,34 @@ def _fixed_margin(cost_breakdown: CostBreakdown | None) -> float:
     return 0.0 if cost_breakdown is None else cost_breakdown.get("margin_fixed_amount", 0.0)
 
 
+@dataclass(frozen=True, slots=True)
+class FailedAttemptsCost:
+    total: float = 0.0
+    original: float = 0.0
+    discount: float = 0.0
+    margin: float = 0.0
+
+    @staticmethod
+    def of(cost: float, breakdown: CostBreakdown | None, served_fixed_margin: float) -> "FailedAttemptsCost":
+        if breakdown is None:
+            return FailedAttemptsCost(total=cost, original=cost)
+        margin_owed_twice: Final = min(served_fixed_margin, _fixed_margin(breakdown))
+        return FailedAttemptsCost(
+            total=cost - margin_owed_twice,
+            original=breakdown.get("original_cost", cost),
+            discount=breakdown.get("discount_amount", 0.0),
+            margin=breakdown.get("margin_total_amount", 0.0) - margin_owed_twice,
+        )
+
+    def __add__(self, other: "FailedAttemptsCost") -> "FailedAttemptsCost":
+        return FailedAttemptsCost(
+            total=self.total + other.total,
+            original=self.original + other.original,
+            discount=self.discount + other.discount,
+            margin=self.margin + other.margin,
+        )
+
+
 def _timestamp_seconds(moment: object) -> float | None:
     if isinstance(moment, datetime.datetime):
         return moment.timestamp()
@@ -1330,11 +1358,11 @@ class Logging(LiteLLMLoggingBaseClass):
         self._holding_stream_failure: bool = False
         self._held_stream_failure: Exception | None = None
         self._stash_owed_on_success: bool = False
-        self._stash_fixed_margin: float = 0.0
+        self._stash_cost_breakdown: CostBreakdown | None = None
         self._stash_failure_logged: bool = False
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
-        self._fixed_margins_owed_on_success: tuple[float, ...] = ()
+        self._failed_attempt_breakdowns_owed_on_success: tuple[CostBreakdown | None, ...] = ()
         self._failure_logged_cost_owed_on_success: float = 0.0
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
@@ -3348,7 +3376,7 @@ class Logging(LiteLLMLoggingBaseClass):
         that serves the request."""
         self.record_billed_rounds_for_failure(spend)
         self._stash_owed_on_success = True
-        self._stash_fixed_margin = _fixed_margin(spend.cost_breakdown)
+        self._stash_cost_breakdown = spend.cost_breakdown
 
     def record_every_round_breakdown(self, cost_breakdown: CostBreakdown | None) -> None:
         self.cost_breakdown = cost_breakdown
@@ -3488,10 +3516,10 @@ class Logging(LiteLLMLoggingBaseClass):
         response_cost: Final = self._model_call_details_view.get("response_cost")
         billed_by_continuation: Final = self._stash_billed_by_continuation
         owed_on_success: Final = self._stash_owed_on_success
-        fixed_margin: Final = self._stash_fixed_margin
+        breakdown: Final = self._stash_cost_breakdown
         self._stash_billed_by_continuation = False
         self._stash_owed_on_success = False
-        self._stash_fixed_margin = 0.0
+        self._stash_cost_breakdown = None
         self.model_call_details.pop("_accounting_pricing_snapshot", None)
         self.model_call_details.pop("_accounting_usage_observed", None)
         self.model_call_details.pop("combined_usage_object", None)
@@ -3507,7 +3535,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if not owed_on_success or billed_by_continuation:
             return
         self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, attempt)
-        self._fixed_margins_owed_on_success = (*self._fixed_margins_owed_on_success, fixed_margin)
+        self._failed_attempt_breakdowns_owed_on_success = (*self._failed_attempt_breakdowns_owed_on_success, breakdown)
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
 
@@ -3525,6 +3553,7 @@ class Logging(LiteLLMLoggingBaseClass):
             served,
         )
         self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, served)
+        self._failed_attempt_breakdowns_owed_on_success = (*self._failed_attempt_breakdowns_owed_on_success, None)
         return True
 
     def unpark_success_log(self) -> bool:
@@ -3582,14 +3611,14 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         stored_cost: Final = self.model_call_details.get("response_cost")
         own_cost: Final = stored_cost if isinstance(stored_cost, (int, float)) else 0.0
-        failed_attempts_cost: Final = sum(cost for _, cost in failed_attempts) - self._fixed_margin_owed_twice()
+        failed_attempts_cost: Final = self._failed_attempts_cost()
         self.model_call_details.pop("failed_attempts_usage", None)
         self.failed_attempts_billed_on_success = failed_attempts
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
             usage_objects=[own_usage, *(usage for usage, _ in failed_attempts)]
         )
-        self.model_call_details["response_cost"] = own_cost + failed_attempts_cost
+        self.model_call_details["response_cost"] = own_cost + failed_attempts_cost.total
         continued_partial_logged: Final = self.model_call_details.get("failure_logged_cost_billed_on_success")
         self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
             self._failure_logged_cost_owed_on_success
@@ -3665,15 +3694,21 @@ class Logging(LiteLLMLoggingBaseClass):
         return usage, price.cost or 0.0
 
     def with_failed_attempts_owed(self, own_cost: float) -> float:
-        return (
-            own_cost + sum(cost for _, cost in self._failed_attempts_owed_on_success) - self._fixed_margin_owed_twice()
-        )
+        return own_cost + self._failed_attempts_cost().total
 
-    def _fixed_margin_owed_twice(self) -> float:
+    def _failed_attempts_cost(self) -> FailedAttemptsCost:
         """The fixed margin is a per-request fee, so a failed attempt's margin is dropped when the attempt that served
         the request already charged one."""
         served_fixed_margin: Final = _fixed_margin(self.cost_breakdown)
-        return sum(min(served_fixed_margin, margin) for margin in self._fixed_margins_owed_on_success)
+        return sum(
+            (
+                FailedAttemptsCost.of(cost, breakdown, served_fixed_margin)
+                for (_, cost), breakdown in zip(
+                    self._failed_attempts_owed_on_success, self._failed_attempt_breakdowns_owed_on_success, strict=True
+                )
+            ),
+            FailedAttemptsCost(),
+        )
 
     @property
     def failed_attempts_owed_on_success(self) -> tuple[ServedRound, ...]:
@@ -9174,10 +9209,13 @@ def _billed_usage(result: object) -> Usage | None:
     return image_usage or get_usage_object(completion_response=result)
 
 
-def _with_failed_attempts_cost(breakdown: CostBreakdown, own_cost: float, failed_attempts_cost: float) -> CostBreakdown:
+def _with_failed_attempts_cost(breakdown: CostBreakdown, own_cost: float, failed: FailedAttemptsCost) -> CostBreakdown:
     return breakdown | CostBreakdown(
-        total_cost=own_cost + failed_attempts_cost,
-        additional_costs={**breakdown.get("additional_costs", {}), "failed_attempts_cost": failed_attempts_cost},
+        total_cost=own_cost + failed.total,
+        original_cost=breakdown.get("original_cost", own_cost) + failed.original,
+        discount_amount=breakdown.get("discount_amount", 0.0) + failed.discount,
+        margin_total_amount=breakdown.get("margin_total_amount", 0.0) + failed.margin,
+        additional_costs={**breakdown.get("additional_costs", {}), "failed_attempts_cost": failed.total},
     )
 
 
@@ -9185,7 +9223,9 @@ def _cached_cost_breakdown(served: CostBreakdown | None, failed_attempts: tuple[
     cached: Final = _cache_hit_cost_breakdown(served)
     if not failed_attempts:
         return cached
-    return _with_failed_attempts_cost(cached, 0.0, sum(cost for _, cost in failed_attempts))
+    return _with_failed_attempts_cost(
+        cached, 0.0, sum((FailedAttemptsCost.of(cost, None, 0.0) for _, cost in failed_attempts), FailedAttemptsCost())
+    )
 
 
 def _finalized_cost_of(logging_obj: object) -> FinalizedCost | None:

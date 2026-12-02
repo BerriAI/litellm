@@ -15,6 +15,7 @@ from litellm._logging import verbose_logger
 from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.anthropic.messages.native.mcp_round_billing import BilledRounds, RoundBilling
 from litellm.responses.mcp.request_context import MCPRequestContext
+from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.anthropic import (
     AnthropicMessagesTool,
     AnthropicMessagesToolResultParam,
@@ -61,6 +62,10 @@ async def _messages_round(
 
 def _requests_stream(kwargs: Mapping[str, object]) -> bool:
     return bool(kwargs.get("stream", False))
+
+
+def _client_awaits_stream(kwargs: Mapping[str, object]) -> bool:
+    return _requests_stream(kwargs) or (converted_stream_requested(kwargs) and not kwargs.get("_agentic_loop_depth"))
 
 
 def _build_tool_result_message(tool_results: Sequence[Mapping[str, object]]) -> AnthropicMessagesUserMessageParam:
@@ -138,6 +143,7 @@ async def anthropic_messages_with_mcp(
         mcp_tools_with_litellm_proxy=mcp_references
     )
     stream: Final = _requests_stream(kwargs)
+    client_awaits_stream: Final = _client_awaits_stream(kwargs)
     kwargs.pop("stream", None)
 
     base_call_args: Final[Mapping[str, object]] = {
@@ -221,4 +227,4 @@ async def anthropic_messages_with_mcp(
             if classified_here
             else billed.response
         )
-    return billing.finish(billed, client_response, stream)
+    return billing.finish(billed, client_response, client_awaits_stream)

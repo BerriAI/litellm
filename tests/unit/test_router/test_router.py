@@ -3116,8 +3116,10 @@ async def test_fallback_after_a_failed_agentic_follow_up_bills_the_primarys_firs
     assert recovered["cost_breakdown"]["total_cost"] == pytest.approx(recovered["response_cost"])
     assert recovered["cost_breakdown"]["additional_costs"]["failed_attempts_cost"] == pytest.approx(first_call_cost)
     assert float(recovered_headers["x-litellm-response-cost"]) == pytest.approx(recovered["response_cost"])
-    assert {key: value for key, value in recovered_headers.items() if key != "x-litellm-response-cost"} == {
-        key: value for key, value in first_try_headers.items() if key != "x-litellm-response-cost"
+    assert float(recovered_headers["x-litellm-response-cost-original"]) == pytest.approx(recovered["response_cost"])
+    billed_totals: Final = ("x-litellm-response-cost", "x-litellm-response-cost-original")
+    assert {key: value for key, value in recovered_headers.items() if key not in billed_totals} == {
+        key: value for key, value in first_try_headers.items() if key not in billed_totals
     }
 
 
