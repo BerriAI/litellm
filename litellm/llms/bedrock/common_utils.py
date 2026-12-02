@@ -12,6 +12,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -1768,7 +1769,35 @@ def _declared_marker_support(model: str, model_info: Mapping[str, object] | None
 
 
 def _documents_cache_checkpoints(model: str) -> bool:
-    return _is_claude(model) or get_bedrock_base_model(model).startswith("amazon.nova")
+    return _is_claude(model) or _is_nova(model)
+
+
+def _is_nova(model: str) -> bool:
+    return get_bedrock_base_model(model).startswith("amazon.nova")
+
+
+def _names_nova(model: str) -> bool:
+    return _is_nova(model) or "amazon.nova" in model.lower()
+
+
+_TOOL_CACHE_POINT_FLAG: Final = "supports_bedrock_tool_cache_point"
+
+
+def _tool_cache_point_flags(model: str, model_info: Mapping[str, object] | None) -> tuple[object, ...]:
+    flags: Final = (entry.get(_TOOL_CACHE_POINT_FLAG) for entry in _cache_point_flag_entries(model, model_info))
+    return tuple(flag for flag in flags if flag is not None)
+
+
+def bedrock_model_accepts_tool_cache_points(
+    model: str | None, deployment_model: str | None = None, model_info: Mapping[str, object] | None = None
+) -> bool:
+    candidates: Final = tuple(candidate for candidate in (deployment_model, model) if candidate is not None)
+    declared: Final = next(
+        (flag is True for flag in chain.from_iterable(map(_tool_cache_point_flags, candidates, repeat(model_info)))),
+        None,
+    )
+    tools_cacheable: Final = declared if declared is not None else not any(map(_names_nova, candidates))
+    return tools_cacheable and bedrock_model_accepts_cache_points(model, deployment_model, model_info)
 
 
 _CACHE_POINT_FLAG: Final = "supports_bedrock_converse_cache_point"
