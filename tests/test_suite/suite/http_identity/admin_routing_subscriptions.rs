@@ -220,11 +220,13 @@ async fn grant_to_org(rig: &AdminRig, group: Ulid, org: OrgId, by: UserId) {
 }
 
 fn semantic(org: Option<OrgId>, name: &str, embedding: &str, default_target: &str) -> Value {
+    // A route is named after the model group it sends to (design §8.17), so each route names the
+    // default group, a group the owner is expected to be able to use.
     let mut body = json!({
         "name": name,
         "kind": "semantic",
         "config": {
-            "routes": [{"name": "code", "utterances": ["write a function that sorts a list"]}],
+            "routes": [{"name": default_target, "utterances": ["write a function that sorts a list"]}],
             "embedding_model": embedding,
         },
         "default_target": default_target,
@@ -1009,7 +1011,8 @@ async fn an_agent_key_acts_as_its_agent_shows_its_secret_once_and_keeps_the_agen
     .await
     .unwrap();
     assert_ne!(stored.key_hash.as_deref(), Some(secret.as_bytes()));
-    assert!(secret.starts_with(stored.key_prefix.as_deref().unwrap()));
+    // The key reads `sk-<prefix>-<secret>`: the stored prefix is the eight characters after `sk-`.
+    assert!(secret.starts_with(&format!("sk-{}-", stored.key_prefix.as_deref().unwrap())));
 
     // A retry never shows the secret again.
     let (status, again) = post(&rig, &oa, &uri, "k1", &agent_key(team, "agent-key")).await;
@@ -1181,6 +1184,7 @@ fn capability_paths() -> Vec<(&'static str, Value)> {
             "capability classifier",
             json!({
                 "classifier_type": "capability",
+                "classifier_llm_config": {"model": "fast"},
                 "capability_classifier_config": {
                     "efficient_tier": "SIMPLE", "capable_tier": "COMPLEX", "base_threshold": 0.5
                 }
@@ -1188,7 +1192,17 @@ fn capability_paths() -> Vec<(&'static str, Value)> {
         ),
         (
             "llm_v2 classifier",
-            json!({"classifier_type": "llm_v2", "llm_v2_config": {}}),
+            json!({
+                "classifier_type": "llm_v2",
+                "classifier_llm_config": {"model": "fast"},
+                "tiers": {"SIMPLE": "fast", "REASONING": "deep"},
+                "llm_v2_config": {
+                    "efficient_profile_preset": "efficient",
+                    "capable_profile_preset": "capable",
+                    "harness_preset": "harness",
+                    "max_quality_gap": 0.1
+                }
+            }),
         ),
         ("simple keywords", json!({"simple_keywords": ["hi"]})),
         (
@@ -1587,13 +1601,19 @@ async fn a_microsoft_login_registers_the_person_and_the_first_account_keeps_the_
 
 async fn stored_profile(rig: &AdminRig, owner: Option<OrgId>, name: &str, kind: &str) -> Ulid {
     let id = Ulid::new();
+    // The stored document must be the shape of its kind: a read parses it.
+    let config = if kind == "complexity" {
+        json!({"tiers": {"SIMPLE": "fast"}})
+    } else {
+        json!({"available_models": ["fast"]})
+    };
     sqlx::query!(
         "INSERT INTO router_profiles (id, owner_org, name, kind, config) VALUES ($1, $2, $3, $4, $5)",
         to_uuid(id),
         owner.map(|o| to_uuid(o.ulid())),
         name,
         kind,
-        json!({"available_models": ["fast"]}),
+        config,
     )
     .execute(&rig.base.pool)
     .await

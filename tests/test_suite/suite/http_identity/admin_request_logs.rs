@@ -1436,19 +1436,19 @@ async fn the_error_cache_client_tool_guardrail_and_leaky_key_reports_read_their_
     };
 
     let errors = get("errors").await;
-    let top_keys = errors["top_keys"].as_array().unwrap();
+    let top_keys = errors["top_keys"]["items"].as_array().unwrap();
     assert_eq!(top_keys.len(), 25, "a ranking keeps 25 entries");
     assert_eq!(top_keys[0]["id"], key2.to_string(), "most failures first");
     assert_eq!(top_keys[0]["errors"], 8);
     assert_eq!(top_keys[1]["id"], key1.to_string());
     assert_eq!(top_keys[1]["errors"], 5);
-    assert_eq!(errors["top_users"][0]["id"], user2.to_string());
-    assert_eq!(errors["top_groups"][0]["id"], group2.to_string());
-    assert_eq!(errors["top_deployments"][0]["id"], dep2.to_string());
-    assert_eq!(errors["top_teams"][0]["id"], base.team.to_string());
-    assert_eq!(errors["top_teams"][0]["errors"], 8 + 5 + 27);
+    assert_eq!(errors["top_users"]["items"][0]["id"], user2.to_string());
+    assert_eq!(errors["top_groups"]["items"][0]["id"], group2.to_string());
+    assert_eq!(errors["top_deployments"]["items"][0]["id"], dep2.to_string());
+    assert_eq!(errors["top_teams"]["items"][0]["id"], base.team.to_string());
+    assert_eq!(errors["top_teams"]["items"][0]["errors"], 8 + 5 + 27);
     assert_eq!(
-        errors["top_users"].as_array().unwrap().len(),
+        errors["top_users"]["items"].as_array().unwrap().len(),
         25,
         "a ranking keeps 25 entries"
     );

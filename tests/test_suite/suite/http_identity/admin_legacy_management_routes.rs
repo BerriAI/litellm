@@ -660,6 +660,8 @@ async fn organizations_and_projects(rig: AdminRig) -> Vec<String> {
         .base
         .user_with_password("om@example.test", PASSWORD)
         .await;
+    // An organization-level membership holds the `org_admin` role and no other (design §6.1; the
+    // memberships table pairs a null team with it alone).
     let members_uri = format!("/admin/v1/organizations/{own}/members");
     let (s, added) = call(
         &rig,
@@ -668,7 +670,7 @@ async fn organizations_and_projects(rig: AdminRig) -> Vec<String> {
         &members_uri,
         None,
         None,
-        json!({"user_id": user.to_string(), "role": "viewer"}),
+        json!({"user_id": user.to_string(), "role": "org_admin"}),
     )
     .await;
     step(&mut t, "organization member add", s, &[StatusCode::CREATED]);
@@ -687,7 +689,7 @@ async fn organizations_and_projects(rig: AdminRig) -> Vec<String> {
         &member_uri,
         Some(version_of(&row)),
         None,
-        json!({"role": "member"}),
+        json!({"role": "org_admin"}),
     )
     .await;
     step(
@@ -703,7 +705,7 @@ async fn organizations_and_projects(rig: AdminRig) -> Vec<String> {
         &member_uri,
         Some(version_of(&row)),
         None,
-        json!({"role": "member"}),
+        json!({"role": "org_admin"}),
     )
     .await;
     step(&mut t, "organization member update", s, &[StatusCode::OK]);
@@ -1063,11 +1065,13 @@ async fn teams(rig: AdminRig) -> Vec<String> {
         json!({"user_id": user.to_string(), "role": "member"}),
     )
     .await;
+    // The route reads the team first to learn its organization, and a plain member cannot read a
+    // team (design D3: what the caller cannot see is `NotFound`); either way nothing is added.
     step(
         &mut t,
         "team member add by a plain member",
         s,
-        &[StatusCode::FORBIDDEN],
+        &[StatusCode::FORBIDDEN, StatusCode::NOT_FOUND],
     );
     let (s, added) = call(
         &rig,
