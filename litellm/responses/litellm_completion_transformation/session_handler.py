@@ -15,6 +15,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.cold_storage_handler import ColdStorageHandler
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.thinking_text_layout import replay_messages
 from litellm.litellm_core_utils.tool_fields import (
     declared_function_names,
     truncate_tool_name,
@@ -378,10 +379,14 @@ class ResponsesSessionHandler:
                 ),
                 declared_tool_names,
             )
-            for choice in model_response.choices:
-                if hasattr(choice, "message"):
-                    _normalize_redacted_tool_call_arguments(choice.message)
-                    chat_completion_message_history.append(choice.message)
+            replayed_messages: Final = tuple(
+                chain.from_iterable(
+                    replay_messages(choice.message) for choice in model_response.choices if hasattr(choice, "message")
+                )
+            )
+            for message in replayed_messages:
+                _normalize_redacted_tool_call_arguments(message)
+            chat_completion_message_history.extend(replayed_messages)
         return chat_completion_message_history
 
     @staticmethod

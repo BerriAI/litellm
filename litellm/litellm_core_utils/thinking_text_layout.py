@@ -1,15 +1,23 @@
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
-from itertools import accumulate, pairwise
+from itertools import accumulate, chain, pairwise
 from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import Field, NonNegativeInt, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_items, attribute_or_none
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    attribute_items,
+    attribute_or_none,
+    iter_items,
+)
 from litellm.types.utils import Message
 
 THINKING_TEXT_LAYOUT_KEY: Final = "thinking_text_layout"
+
+_PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset({"thinking_blocks", "citation", "input_transformations"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,14 +85,88 @@ def layout_hidden_param(layout: ThinkingTextLayout) -> tuple[Mapping[str, str | 
     return tuple(map(_run_json, layout))
 
 
-def read_thinking_text_layout(hidden_params: Mapping[str, object] | None) -> ThinkingTextLayout | None:
-    if hidden_params is None or THINKING_TEXT_LAYOUT_KEY not in hidden_params:
+def read_thinking_text_layout(fields: Mapping[str, object] | None) -> ThinkingTextLayout | None:
+    if fields is None or THINKING_TEXT_LAYOUT_KEY not in fields:
         return None
     try:
-        validated: Final = _LAYOUT_ADAPTER.validate_python(hidden_params[THINKING_TEXT_LAYOUT_KEY])
+        validated: Final = _LAYOUT_ADAPTER.validate_python(fields[THINKING_TEXT_LAYOUT_KEY])
     except ValidationError:
         return None
     return interleaved_layout(validated)
+
+
+def _field(source: object, name: str) -> object:
+    fields: Final = as_str_mapping(source)
+    return fields.get(name) if fields is not None else attribute_or_none(source, name)
+
+
+def _is_whole_thinking_block(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return fields is not None and bool(fields.get("signature") or fields.get("data"))
+
+
+def delta_thinking_run(delta: object) -> ThinkingRun:
+    blocks: Final = _field(delta, "thinking_blocks")
+    reasoning: Final = _field(delta, "reasoning_content")
+    return ThinkingRun(
+        blocks=sum(map(_is_whole_thinking_block, iter_items(blocks) if blocks else ())),
+        chars=len(reasoning) if isinstance(reasoning, str) else 0,
+    )
+
+
+def _delta_runs(delta: object) -> tuple[LayoutRun, LayoutRun]:
+    content: Final = _field(delta, "content")
+    return delta_thinking_run(delta), TextRun(chars=len(content) if isinstance(content, str) else 0)
+
+
+def _carries_thinking_or_text(delta: object) -> bool:
+    return not all(map(_is_empty, _delta_runs(delta)))
+
+
+def _is_plain_delta(delta: object) -> bool:
+    provider_fields: Final = as_str_mapping(_field(delta, "provider_specific_fields")) or {}
+    return provider_fields.keys() <= _PLAIN_DELTA_PROVIDER_FIELDS
+
+
+def _first_choice_delta(chunk: object) -> object:
+    choices: Final = as_object_list(_field(chunk, "choices"))
+    return _field(choices[0], "delta") if choices else None
+
+
+def streamed_layout(chunks: Iterable[object]) -> ThinkingTextLayout | None:
+    deltas: Final = tuple(delta for delta in map(_first_choice_delta, chunks) if delta is not None)
+    first_tool_call: Final = next(
+        (index for index, delta in enumerate(deltas) if _field(delta, "tool_calls")), len(deltas)
+    )
+    if not all(map(_is_plain_delta, deltas)) or any(map(_carries_thinking_or_text, deltas[first_tool_call:])):
+        return None
+    return interleaved_layout(chain.from_iterable(map(_delta_runs, deltas[:first_tool_call])))
+
+
+def logged_with_layout(logged: object, hidden_params: Mapping[str, object] | None) -> object:
+    layout: Final = read_thinking_text_layout(hidden_params)
+    fields: Final = as_str_mapping(logged)
+    if layout is None or fields is None:
+        return logged
+    choices: Final = as_object_list(fields.get("choices"))
+    choice: Final = as_str_mapping(choices[0]) if choices is not None and len(choices) == 1 else None
+    message: Final = as_str_mapping(choice.get("message")) if choice is not None else None
+    if choice is None or message is None:
+        return logged
+    provider_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    logged_layout: Final = [dict(run) for run in layout_hidden_param(layout)]
+    return {
+        **fields,
+        "choices": [
+            {
+                **choice,
+                "message": {
+                    **message,
+                    "provider_specific_fields": {**provider_fields, THINKING_TEXT_LAYOUT_KEY: logged_layout},
+                },
+            }
+        ],
+    }
 
 
 def _run_sizes(run: LayoutRun) -> tuple[int, int, int]:
@@ -150,3 +232,26 @@ def split_message_by_layout(
         (run, run_message) for run, run_message in zip(layout, run_messages, strict=True) if run_message is not None
     )
     return split if len(split) == len(layout) else None
+
+
+def _turn_message(message: Message, turn: Sequence[tuple[LayoutRun, Message]], is_last: bool) -> Message:
+    thinking: Final = next((run_message for run, run_message in turn if isinstance(run, ThinkingRun)), None)
+    text: Final = next((run_message for run, run_message in turn if isinstance(run, TextRun)), None)
+    thinking_blocks: Final = thinking.thinking_blocks if thinking is not None else None
+    reasoning: Final = thinking.reasoning_content if thinking is not None else None
+    content: Final = text.content if text is not None else None
+    if not is_last:
+        return Message(content=content, thinking_blocks=thinking_blocks, reasoning_content=reasoning)
+    return message.model_copy(
+        update={"thinking_blocks": thinking_blocks, "reasoning_content": reasoning, "content": content}
+    )
+
+
+def replay_messages(message: Message) -> tuple[Message, ...]:
+    layout: Final = read_thinking_text_layout(as_str_mapping(attribute_or_none(message, "provider_specific_fields")))
+    run_messages: Final = split_message_by_layout(message, layout) if layout is not None else None
+    if layout is None or run_messages is None:
+        return (message,)
+    starts: Final = tuple(index for index, run in enumerate(layout) if index == 0 or isinstance(run, ThinkingRun))
+    turns: Final = tuple(run_messages[start:end] for start, end in pairwise((*starts, len(run_messages))))
+    return tuple(_turn_message(message, turn, index == len(turns) - 1) for index, turn in enumerate(turns))
