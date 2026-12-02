@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
-use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::admin::{
+    agents, mcp_settings, policies, prompts, sandbox, search_tools, vector_stores,
+};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
@@ -25,6 +27,11 @@ use litellm_app::inference::search::{
 };
 use litellm_app::inference::{CredentialResolver, PipelineServices};
 use litellm_app::platform::traces::TraceService;
+use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
+use litellm_app::resources::vector_store_api;
+use litellm_app::resources::vector_stores::{
+    VectorStoreFilesEndpoint, VectorStores, VectorStoresEndpoint,
+};
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
@@ -35,6 +42,7 @@ use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
+use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
@@ -50,11 +58,15 @@ use url::Url;
 
 use futures_util::future::BoxFuture;
 use litellm_app::inference::PromptExpander;
+use litellm_app::jobs::DynJob;
 use litellm_app::license::RuntimeGate;
 use litellm_app::mcp::settings::SettingsService;
 use litellm_app::policy::admin::PolicyAdmin;
 use litellm_app::prompts::sources::PromptSourceError;
-use litellm_app::prompts::{ExternalVersions, PromptService, RepoPromptExpander};
+use litellm_app::prompts::{
+    ExternalVersions, ON_DEMAND_LIMITS, PromptService, PromptSources, PromptSyncJob,
+    PromptSyncStatusService, RepoPromptExpander,
+};
 use litellm_app::sandbox::profiles::SandboxProfileService;
 use litellm_app::secrets::CredentialService;
 use litellm_domain::ids::PromptId;
@@ -64,7 +76,7 @@ use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::sandbox_profiles::PgSandboxProfileRepo;
-use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine};
+use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine, RepositorySource};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::platform::PromptVersion;
 use litellm_ports::provider::ProviderRegistry;
@@ -152,6 +164,38 @@ where
         tasks: services.tasks.clone(),
         shutdown: edge.shutdown.clone(),
     })
+}
+
+/// The management routes of the managed vector stores (design §8.11.7). They run over the
+/// resource service and the vector store use cases of the data plane, so they exist where the
+/// data plane does.
+pub(crate) fn vector_store_admin_routes<A>(
+    identity: &Identity,
+    pools: &PgPools,
+    services: &PipelineServices<A>,
+) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    let upstream = vector_store_api::upstream_of(services);
+    let stores = VectorStores::new(
+        Arc::clone(&services.resources),
+        Arc::new(VectorStoresEndpoint::new(Arc::clone(&upstream))),
+        Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&upstream))),
+        upstream,
+        None,
+    );
+    vector_stores::router(
+        identity.admin_auth(),
+        Arc::new(VectorStoreAdmin::new(
+            Arc::clone(&services.resources),
+            Arc::new(stores),
+            Arc::new(PgAuditSink::new(pools)),
+            Arc::clone(&services.clock),
+            Arc::clone(&services.ids),
+        )),
+        identity.edge(),
+    )
 }
 
 /// The `/v1/traces*` read routes over the request log (design §8.23.13): inference-key
@@ -301,17 +345,26 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(SearchAllowances::new(PgSearchToolRepo::new(pools), UlidGen)),
         identity.edge(),
     );
+    let prompt_service = Arc::new(PromptService::new(
+        PgPromptRepo::new(pools),
+        MiniJinjaEngine::new(prompt_limits),
+        SnapshotAgentCredentials::new(
+            Arc::clone(credentials),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
+        UlidGen,
+    ));
     let prompt_routes = prompts::router(
         identity.admin_auth(),
-        Arc::new(PromptService::new(
+        Arc::clone(&prompt_service),
+        identity.edge(),
+    );
+    let prompt_sync_routes = prompts::sync_router(
+        identity.admin_auth(),
+        Arc::new(PromptSyncStatusService::new(
+            prompt_service,
             PgPromptRepo::new(pools),
-            MiniJinjaEngine::new(prompt_limits),
-            SnapshotAgentCredentials::new(
-                Arc::clone(credentials),
-                Arc::clone(resolver),
-                snapshot.clone(),
-            ),
-            UlidGen,
         )),
         identity.edge(),
     );
@@ -337,9 +390,56 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(probe_routes)
         .merge(allowance_routes)
         .merge(prompt_routes)
+        .merge(prompt_sync_routes)
         .merge(sandbox_routes)
         .merge(policy_routes)
         .merge(mcp_settings_routes)
+}
+
+/// What the external prompt sync job is assembled from.
+pub(crate) struct PromptSyncParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) pools: &'a PgPools,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) credentials: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) resolver: &'a Arc<Resolver>,
+    pub(crate) snapshot: &'a SnapshotHandle,
+}
+
+/// The leader job that reads the tracked refs of the external-source prompts every
+/// `prompts.sync_interval` (design §8.23.1). A source is reached through the outbound client that
+/// sends to a private network only where `[http] private_networks` allows it, with the credential
+/// of the prompt's own owner.
+pub(crate) fn prompt_sync_job(parts: PromptSyncParts<'_>) -> Box<dyn DynJob> {
+    let PromptSyncParts {
+        cfg,
+        pools,
+        http,
+        credentials,
+        resolver,
+        snapshot,
+    } = parts;
+    let sources = PromptSources::new(
+        PgPromptRepo::new(pools),
+        RepositorySource::new(HttpAgentOutbound::new(
+            Arc::new(http.clone()),
+            cfg.http.private_networks(),
+        )),
+        SnapshotAgentCredentials::new(
+            Arc::clone(credentials),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
+        MiniJinjaEngine::new(cfg.prompts.engine_limits()),
+        UlidGen,
+        ON_DEMAND_LIMITS,
+    );
+    Box::new(PromptSyncJob::new(
+        sources,
+        PgPromptRepo::new(pools),
+        SystemClock,
+        cfg.prompts.sync_interval,
+    ))
 }
 
 /// The harness session service over PostgreSQL, the sandbox runner and the sandbox billing.

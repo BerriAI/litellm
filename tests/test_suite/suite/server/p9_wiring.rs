@@ -118,7 +118,9 @@ async fn startup_logs_the_effective_pdf_extraction_settings() {
 #[serial(pg_heavy)]
 async fn prompts_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
     let fx = Fixture::new("server_p9_prompts_check");
-    let cases: [(&str, toml::Value); 4] = [
+    let cases: [(&str, toml::Value); 6] = [
+        ("prompts.sync_interval", "29s".into()),
+        ("prompts.sync_interval", "25h".into()),
         ("prompts.max_instructions", 999.into()),
         ("prompts.max_instructions", 10_000_001.into()),
         ("prompts.max_output_bytes", 1023.into()),
@@ -150,6 +152,7 @@ async fn prompts_boundary_values_are_accepted() {
     let mut config = fx.config();
     set(&mut config, "prompts.max_instructions", 1_000.into());
     set(&mut config, "prompts.max_output_bytes", 1024.into());
+    set(&mut config, "prompts.sync_interval", "30s".into());
     let (code, stderr) = check_config("server_p9_prompts_low", &toml::to_string(&config).unwrap());
     assert_eq!(code, Some(0), "{stderr}");
     set(&mut config, "prompts.max_instructions", 10_000_000.into());
@@ -158,6 +161,7 @@ async fn prompts_boundary_values_are_accepted() {
         "prompts.max_output_bytes",
         (16_i64 * 1024 * 1024).into(),
     );
+    set(&mut config, "prompts.sync_interval", "24h".into());
     let (code, stderr) = check_config("server_p9_prompts_high", &toml::to_string(&config).unwrap());
     assert_eq!(code, Some(0), "{stderr}");
 }

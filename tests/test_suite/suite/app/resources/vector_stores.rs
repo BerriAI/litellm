@@ -16,11 +16,12 @@ use litellm_app::resources::files::FilesEndpoint;
 use litellm_app::resources::storage_meter::{
     StorageMeter, StoragePrices, StoragePricing, StorageSizes,
 };
+use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
 use litellm_app::resources::vector_stores::{
     FileCopier, FileCopy, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores,
     VectorStoresEndpoint,
 };
-use litellm_app::resources::{BindingTarget, Deleters, ResourcesConfig};
+use litellm_app::resources::{BindingTarget, Deleters, ManagedResourceService, ResourcesConfig};
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::managed::ManagedId;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
@@ -335,6 +336,7 @@ impl FileCopier for StubCopier {
 
 struct Vs {
     w: World,
+    svc: Arc<ManagedResourceService>,
     upstream: Arc<VectorStoreUpstream>,
     vs: VectorStores,
     stub: Arc<StubStores>,
@@ -361,6 +363,7 @@ async fn vs_world(case: &str, deployments: usize, with_copier: bool) -> Vs {
         deleters,
         ResourcesConfig::default(),
     ));
+    let admin_svc = Arc::clone(&svc);
     let copier = Arc::new(StubCopier::default());
     let vs = VectorStores::new(
         svc,
@@ -371,6 +374,7 @@ async fn vs_world(case: &str, deployments: usize, with_copier: bool) -> Vs {
     );
     Vs {
         w,
+        svc: admin_svc,
         upstream,
         vs,
         stub,
@@ -2148,6 +2152,248 @@ async fn a_provider_margin_prices_the_vector_store_search_bound_and_settlement()
         .await
         .unwrap();
         assert_eq!(bound, expected, "the bound carries the margin");
+        v.close().await;
+    })
+    .await;
+}
+
+/// What the management API deletes leaves its audit row here.
+#[derive(Default)]
+struct RecordedAudit(Mutex<Vec<litellm_ports::audit::AuditEntry>>);
+
+impl litellm_ports::audit::AuditSink for RecordedAudit {
+    fn record(
+        &self,
+        entry: litellm_ports::audit::AuditEntry,
+    ) -> BoxFuture<'_, Result<(), litellm_ports::audit::AuditError>> {
+        locked(&self.0).push(entry);
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+fn actor_with(
+    role: litellm_domain::authz::Role,
+    scope: litellm_domain::authz::RoleScope,
+) -> litellm_ports::tenancy::Actor {
+    use litellm_domain::authz::{Caller, RoleGrant, Subject};
+    litellm_ports::tenancy::Actor {
+        subject: Subject {
+            caller: Caller::Session {
+                user: litellm_domain::ids::UserId::new(ulid::Ulid::new()),
+            },
+            grants: vec![RoleGrant { role, scope }],
+        },
+        audit_id: "vector-store-admin-test".to_owned(),
+    }
+}
+
+fn admin_over(v: &Vs, audit: &Arc<RecordedAudit>) -> VectorStoreAdmin {
+    let stores = Arc::new(VectorStoresEndpoint::new(Arc::clone(&v.upstream)));
+    let files = Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&v.upstream)));
+    let use_cases = VectorStores::new(
+        Arc::clone(&v.svc),
+        stores,
+        files,
+        Arc::clone(&v.upstream),
+        None,
+    );
+    VectorStoreAdmin::new(
+        Arc::clone(&v.svc),
+        Arc::new(use_cases),
+        Arc::clone(audit) as Arc<dyn litellm_ports::audit::AuditSink>,
+        Arc::clone(&v.w.rig.svc.clock),
+        Arc::new(litellm_app::UlidGen),
+    )
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_org_admin_lists_reads_and_deletes_the_stores_of_its_own_organization() {
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let v = vs_world("vs_admin_org", 2, true).await;
+        let owner = v.w.owner().await;
+        let file = v.file(&owner, "a").await;
+        let first = v.store(&owner, &[&file]).await;
+        let second = v.store(&owner, &[]).await;
+        let third = v.store(&owner, &[]).await;
+        let audit = Arc::new(RecordedAudit::default());
+        let admin = admin_over(&v, &audit);
+        let actor = actor_with(Role::OrgAdmin, RoleScope::Org(owner.org));
+
+        let page = admin.list(&actor, None, 2).await.unwrap();
+        assert_eq!(page.items.len(), 2);
+        let next = page.next.clone().expect("a third store remains");
+        let rest = admin.list(&actor, Some(&next), 2).await.unwrap();
+        assert_eq!(rest.items.len(), 1);
+        assert!(rest.next.is_none());
+        let mut seen: Vec<String> = page
+            .items
+            .iter()
+            .chain(&rest.items)
+            .map(|store| store.id.clone())
+            .collect();
+        seen.sort();
+        let mut made = vec![first.id.clone(), second.id.clone(), third.id.clone()];
+        made.sort();
+        assert_eq!(seen, made);
+
+        let view = admin.get(&actor, &first.id).await.unwrap();
+        assert_eq!((view.org, view.team), (owner.org, owner.team));
+        assert_no_provider_ids(&format!("{view:?}{page:?}"));
+
+        admin.delete(&actor, &first.id).await.unwrap();
+        assert!(matches!(
+            v.vs.get(&owner, &first.id).await,
+            Err(AppError::NotFound)
+        ));
+        assert_eq!(
+            locked(&v.stub.deleted_stores).len(),
+            1,
+            "the data plane's deletion ran"
+        );
+        assert_eq!(locked(&v.stub.deleted_files).len(), 1, "with its cascade");
+        assert!(v.vs.get(&owner, &second.id).await.is_ok());
+        let rows = locked(&audit.0).clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "vector_store.deleted");
+        assert_eq!(rows[0].target_kind, "vector_store");
+        assert_eq!(rows[0].target_id, first.id);
+        assert_eq!(rows[0].org, Some(owner.org));
+        v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_administrator_outside_the_owners_scope_sees_and_deletes_nothing() {
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let mut v = vs_world("vs_admin_foreign", 2, true).await;
+        let owner = v.w.owner().await;
+        let other = v.w.other_team().await;
+        let store = v.store(&owner, &[]).await;
+        let audit = Arc::new(RecordedAudit::default());
+        let admin = admin_over(&v, &audit);
+        let foreign_org = actor_with(
+            Role::OrgAdmin,
+            RoleScope::Org(litellm_domain::ids::OrgId::new(ulid::Ulid::new())),
+        );
+        let foreign_team = actor_with(Role::TeamAdmin, RoleScope::Team(other.team));
+        let project = actor_with(
+            Role::ProjectAdmin,
+            RoleScope::Project(litellm_domain::ids::ProjectId::new(ulid::Ulid::new())),
+        );
+        let member = actor_with(Role::Member, RoleScope::Team(owner.team));
+        let viewer = actor_with(Role::Viewer, RoleScope::Team(owner.team));
+        let billing = actor_with(Role::BillingAdmin, RoleScope::Platform);
+        let bare = litellm_ports::tenancy::Actor {
+            subject: litellm_domain::authz::Subject {
+                caller: litellm_domain::authz::Caller::Session {
+                    user: litellm_domain::ids::UserId::new(ulid::Ulid::new()),
+                },
+                grants: Vec::new(),
+            },
+            audit_id: "bare".to_owned(),
+        };
+        for (who, actor) in [
+            ("an org admin of another organization", &foreign_org),
+            ("a team admin of another team", &foreign_team),
+            ("a project admin", &project),
+            ("a member", &member),
+            ("a viewer", &viewer),
+            ("a billing admin", &billing),
+            ("a caller with no grant", &bare),
+        ] {
+            assert!(
+                admin.list(actor, None, 10).await.unwrap().items.is_empty(),
+                "{who} lists nothing"
+            );
+            assert_eq!(
+                admin.get(actor, &store.id).await,
+                Err(litellm_app::admin::failure::AdminFailure::NotFound),
+                "{who} reads nothing"
+            );
+            assert_eq!(
+                admin.delete(actor, &store.id).await,
+                Err(litellm_app::admin::failure::AdminFailure::Forbidden),
+                "{who} deletes nothing"
+            );
+        }
+        assert!(v.vs.get(&owner, &store.id).await.is_ok());
+        assert!(locked(&v.stub.deleted_stores).is_empty());
+        assert!(locked(&audit.0).is_empty());
+        v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_platform_viewer_reads_every_store_and_a_team_admin_deletes_its_own_teams_store() {
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let v = vs_world("vs_admin_roles", 2, true).await;
+        let owner = v.w.owner().await;
+        let store = v.store(&owner, &[]).await;
+        let audit = Arc::new(RecordedAudit::default());
+        let admin = admin_over(&v, &audit);
+        let viewer = actor_with(Role::PlatformViewer, RoleScope::Platform);
+        assert_eq!(admin.list(&viewer, None, 10).await.unwrap().items.len(), 1);
+        assert!(admin.get(&viewer, &store.id).await.is_ok());
+        assert_eq!(
+            admin.delete(&viewer, &store.id).await,
+            Err(litellm_app::admin::failure::AdminFailure::Forbidden)
+        );
+        let team_admin = actor_with(Role::TeamAdmin, RoleScope::Team(owner.team));
+        admin.delete(&team_admin, &store.id).await.unwrap();
+        assert_eq!(
+            admin.get(&team_admin, &store.id).await,
+            Err(litellm_app::admin::failure::AdminFailure::NotFound)
+        );
+        assert_eq!(
+            admin.delete(&team_admin, &store.id).await,
+            Err(litellm_app::admin::failure::AdminFailure::Forbidden),
+            "a store that is gone is refused like one that is not the caller's"
+        );
+        assert_eq!(locked(&audit.0).len(), 1);
+        v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_file_id_or_another_kind_of_resource_is_not_a_vector_store_to_the_management_api() {
+    use litellm_domain::authz::{Role, RoleScope};
+    bounded(async {
+        let v = vs_world("vs_admin_kind", 2, true).await;
+        let owner = v.w.owner().await;
+        let file = v.file(&owner, "a").await;
+        let audit = Arc::new(RecordedAudit::default());
+        let admin = admin_over(&v, &audit);
+        let actor = actor_with(Role::OrgAdmin, RoleScope::Org(owner.org));
+        assert_eq!(
+            admin.get(&actor, &file).await,
+            Err(litellm_app::admin::failure::AdminFailure::NotFound)
+        );
+        assert_eq!(
+            admin.delete(&actor, &file).await,
+            Err(litellm_app::admin::failure::AdminFailure::Forbidden)
+        );
+        assert_eq!(
+            admin.delete(&actor, "not-an-id").await,
+            Err(litellm_app::admin::failure::AdminFailure::Forbidden)
+        );
+        assert!(
+            v.w.rig
+                .resources_repo
+                .get(&ManagedId::parse(&file).unwrap())
+                .await
+                .unwrap()
+                .is_some_and(|row| row.state == ResourceState::Active)
+        );
         v.close().await;
     })
     .await;

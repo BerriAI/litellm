@@ -163,7 +163,11 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
       needs: 'prompts:write',
       fields: [body],
     }),
-    external_source_sync_status: unavailable('/admin/v1/prompts/sync-status'),
+    external_source_sync_status: list('/admin/v1/prompts/sync-status', {
+      items: 'sources',
+      idField: 'prompt_id',
+      columns: ['name', 'source_kind', 'outcome', 'last_run_at', 'refs', 'failed_refs', 'error_summary', 'last_success_at'],
+    }),
   },
   'mcp-servers': {
     server_crud_import_discover_openapi: [
@@ -272,7 +276,11 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
     }),
   },
   'vector-stores': {
-    register_create_edit_delete: unavailable('/admin/v1/vector-stores'),
+    // Managed stores only: registering an external index and editing a store have no route (design 8.11.7).
+    register_create_edit_delete: list('/admin/v1/vector-stores', {
+      columns: ['id', 'name', 'state', 'org_id', 'team_id', 'owner_user_id', 'owner_service_account_id', 'bytes', 'created_at', 'expires_at'],
+      rowActions: [remove('/admin/v1/vector-stores/{id}', 'vector_stores:write')],
+    }),
     rag_ingest: unavailable('/admin/v1/vector-stores/{id}/ingest'),
     retrieval_test: unavailable('/admin/v1/vector-stores/{id}/search'),
     credentials_selector: unavailable('/admin/v1/credentials?kind=vector_store'),

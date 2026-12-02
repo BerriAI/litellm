@@ -607,6 +607,9 @@ default_timeout = "10s"
 # 10000000) or writes more bytes (1024 to 16 MiB) than these is refused.
 # max_instructions = 100000
 # max_output_bytes = 262144
+# How often the leader reads the tracked refs of prompts whose text lives in an external source
+# (30 seconds to 24 hours).
+# sync_interval = "5m"
 
 # Facts about this deployment that the console shows (`GET /admin/v1/system/egress-ips`).
 [system]

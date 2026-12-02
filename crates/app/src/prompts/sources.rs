@@ -37,6 +37,19 @@ pub enum PromptSourceError {
     Store,
 }
 
+impl PromptSourceError {
+    /// The word a sync status shows for this failure: fixed text, never what a source answered.
+    pub fn code(self) -> &'static str {
+        match self {
+            PromptSourceError::NoSource => "invalid_source_config",
+            PromptSourceError::InvalidRef => "invalid_ref",
+            PromptSourceError::Unavailable => "source_unavailable",
+            PromptSourceError::InvalidContent => "invalid_content",
+            PromptSourceError::Store => "store_failed",
+        }
+    }
+}
+
 impl From<PromptRepoError> for PromptSourceError {
     fn from(error: PromptRepoError) -> PromptSourceError {
         match error {
@@ -55,6 +68,19 @@ pub struct SyncReport {
     pub fetched: usize,
     pub inserted: usize,
     pub failed: usize,
+}
+
+/// What one sync pass did for one prompt that tracks refs: `refs` are the refs it tracks,
+/// `attempted` the ones read (none when its source configuration does not load), `cause` the
+/// first failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptSync {
+    pub prompt: PromptId,
+    pub refs: usize,
+    pub attempted: usize,
+    pub inserted: usize,
+    pub failed: usize,
+    pub cause: Option<PromptSourceError>,
 }
 
 pub struct PromptSources<R, S, C, E, G> {
@@ -188,37 +214,72 @@ where
     /// already stored keep serving.
     pub async fn sync_once(&self) -> Result<SyncReport, PromptSourceError> {
         let mut report = SyncReport::default();
+        for sync in self.sync_each().await? {
+            report.fetched += sync.attempted;
+            report.inserted += sync.inserted;
+            report.failed += sync.failed;
+        }
+        Ok(report)
+    }
+
+    /// [`sync_once`](Self::sync_once) with the outcome of each prompt that tracks a ref, in
+    /// prompt order.
+    pub async fn sync_each(&self) -> Result<Vec<PromptSync>, PromptSourceError> {
+        let mut syncs = Vec::new();
         for sourced in self.repo.all_sourced().await? {
-            let Ok(config) = Self::config(&sourced) else {
-                report.failed += sourced.tracked_refs.len();
+            if sourced.tracked_refs.is_empty() {
                 continue;
+            }
+            syncs.push(self.sync_prompt(&sourced).await);
+        }
+        Ok(syncs)
+    }
+
+    async fn sync_prompt(&self, sourced: &SourcedPrompt) -> PromptSync {
+        let mut sync = PromptSync {
+            prompt: sourced.prompt.id,
+            refs: sourced.tracked_refs.len(),
+            attempted: 0,
+            inserted: 0,
+            failed: 0,
+            cause: None,
+        };
+        let config = match Self::config(sourced) {
+            Ok(config) => config,
+            Err(error) => {
+                sync.failed = sync.refs;
+                sync.cause = Some(error);
+                return sync;
+            }
+        };
+        for reference in &sourced.tracked_refs {
+            sync.attempted += 1;
+            let outcome = self
+                .read(sourced, &config, reference, self.sync_limits)
+                .await;
+            let stored = match outcome {
+                Ok(template) => {
+                    self.store(
+                        sourced.prompt.id,
+                        &config,
+                        reference,
+                        VersionOrigin::Sync,
+                        &template,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
             };
-            for reference in &sourced.tracked_refs {
-                report.fetched += 1;
-                let outcome = self
-                    .read(&sourced, &config, reference, self.sync_limits)
-                    .await;
-                let stored = match outcome {
-                    Ok(template) => {
-                        self.store(
-                            sourced.prompt.id,
-                            &config,
-                            reference,
-                            VersionOrigin::Sync,
-                            &template,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
-                match stored {
-                    Ok(SourcedWrite::Inserted(_)) => report.inserted += 1,
-                    Ok(SourcedWrite::Unchanged(_)) => {}
-                    Err(_) => report.failed += 1,
+            match stored {
+                Ok(SourcedWrite::Inserted(_)) => sync.inserted += 1,
+                Ok(SourcedWrite::Unchanged(_)) => {}
+                Err(error) => {
+                    sync.failed += 1;
+                    sync.cause.get_or_insert(error);
                 }
             }
         }
-        Ok(report)
+        sync
     }
 
     /// The version of a sourced prompt at `requested` (the ref a request names, else the prompt's
