@@ -186,7 +186,7 @@ from litellm.router_utils.auto_router_tuning_baseline import (
     snapshot_tuning_baselines,
     tuning_limit_violation,
 )
-from litellm.router_utils.common_utils import detached, resolve_model_group_alias
+from litellm.router_utils.common_utils import resolve_model_group_alias
 from litellm.router_utils.deployment_pricing import unpriced_bedrock_arn
 from litellm.router_utils.routing_groups import parse_routing_groups
 from litellm.types.caching import RedisPipelineIncrementOperation
@@ -1359,7 +1359,6 @@ _LOGIN_EXCHANGE_REQUEST_BODY: Final = TypeAdapter(_LoginExchangeRequestBody)
 _ANTHROPIC_BETA_HEADERS_RELOAD_CONFIG: Final = TypeAdapter(_AnthropicBetaHeadersReloadConfig)
 _WEBSEARCH_INTERCEPTION_LITELLM_SETTINGS: Final = TypeAdapter(_WebsearchInterceptionLitellmSettings)
 _UNTYPED_VALUE: Final = TypeAdapter(object)
-_YAML_DICT_ADAPTER: Final = TypeAdapter(dict[object, object])
 
 
 class _AiohttpConnectorKwargs(TypedDict, total=False):
@@ -5278,17 +5277,15 @@ def pin_complexity_router_model_id(model: dict) -> None:  # mutable-ok: out-para
     litellm_params: Final = model.get("litellm_params")
     if not isinstance(litellm_params, dict) or not isinstance(litellm_params.get("complexity_router_config"), dict):
         return
-    model_info: Final = model.get("model_info")
-    if isinstance(model_info, dict) and model_info.get("id") is not None:
-        return
-    pinned_id: Final = litellm.Router.generate_model_id(
-        model_group=model.get("model_name", ""),
-        litellm_params=litellm_params,
-    )
-    if isinstance(model_info, dict):
-        model["model_info"] = {**model_info, "id": pinned_id}  # rebind-ok: out-param, stamped in place
-        return
-    model["model_info"] = {"id": pinned_id}  # rebind-ok: out-param, stamped in place
+    model_info = model.get("model_info")
+    if not isinstance(model_info, dict):
+        model_info = {}
+        model["model_info"] = model_info  # rebind-ok: out-param, stamped in place
+    if model_info.get("id") is None:
+        model_info["id"] = litellm.Router.generate_model_id(
+            model_group=model.get("model_name", ""),
+            litellm_params=litellm_params,
+        )
 
 
 def resolve_classifier_plugin(
@@ -5620,19 +5617,15 @@ class ProxyConfig:
         _, file_extension = os.path.splitext(config_file_path)
         return file_extension.lower() == ".yaml" or file_extension.lower() == ".yml"
 
-    def _load_raw_yaml_file(self, file_path: str) -> object:
-        try:
-            with open(file_path, "r") as file:
-                parsed: Final = _UNTYPED_VALUE.validate_python(yaml.safe_load(file) or {})
-                return detached(parsed)
-        except Exception as e:
-            raise Exception(f"Error loading yaml file {file_path}: {e}")
-
     def _load_yaml_file(self, file_path: str) -> dict:
         """
         Load and parse a YAML file
         """
-        return _YAML_DICT_ADAPTER.validate_python(self._load_raw_yaml_file(file_path))
+        try:
+            with open(file_path, "r") as file:
+                return yaml.safe_load(file) or {}
+        except Exception as e:
+            raise Exception(f"Error loading yaml file {file_path}: {e}")
 
     async def _get_config_from_file(self, config_file_path: str | None = None) -> dict:
         """
@@ -5651,8 +5644,7 @@ class ProxyConfig:
         ## Yaml
         if os.path.exists(f"{file_path}"):
             with open(f"{file_path}", "r") as config_file:
-                loaded: Final = _UNTYPED_VALUE.validate_python(yaml.safe_load(config_file))
-                config = None if loaded is None else _YAML_DICT_ADAPTER.validate_python(detached(loaded))
+                config = yaml.safe_load(config_file)
         elif file_path is not None:
             raise Exception(f"Config file not found: {file_path}")
         else:
@@ -5696,7 +5688,7 @@ class ProxyConfig:
             if not os.path.exists(file_path):
                 raise FileNotFoundError(f"Included file not found: {file_path}")
             try:
-                return included_config_adapter.validate_python(self._load_raw_yaml_file(file_path))
+                return included_config_adapter.validate_python(self._load_yaml_file(file_path))
             except ValidationError as e:
                 raise ValueError(f"Included config file is not a YAML mapping: {file_path}") from e
 

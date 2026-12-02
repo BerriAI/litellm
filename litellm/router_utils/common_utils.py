@@ -36,26 +36,21 @@ def without_router_only_kwargs(kwargs: Mapping[str, _V]) -> dict[str, _V]:
     return {key: value for key, value in kwargs.items() if key not in ROUTER_ONLY_CALL_KWARGS}
 
 
-def detached(value: object, _ancestors: frozenset[int] = frozenset()) -> object:
+def detached(value: object, ancestors: frozenset[int] = frozenset()) -> object:
     """``value`` with its plain containers (dict, list, tuple, set) copied, all the way down, so the
     caller's own objects can't change the router afterwards. Other objects (clients, caches,
     callbacks, pydantic models) are kept as they are."""
-    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+    if not isinstance(value, (dict, list, tuple, set)) or id(value) in ancestors:
         return value
-    value_id: Final = id(value)
-    if value_id in _ancestors:
-        return value
-    next_ancestors: Final = _ancestors | {value_id}
+    path: Final = ancestors | {id(value)}
     if isinstance(value, dict):
-        return {
-            key: detached(item, next_ancestors) for key, item in _OBJECT_MAPPING_ADAPTER.validate_python(value).items()
-        }
+        return {key: detached(item, path) for key, item in _OBJECT_MAPPING_ADAPTER.validate_python(value).items()}
     if isinstance(value, list):
-        return [detached(item, next_ancestors) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value)]
+        return [detached(item, path) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value)]
     if type(value) is tuple:
-        return tuple(detached(item, next_ancestors) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value))
+        return tuple(detached(item, path) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value))
     if isinstance(value, set):
-        return {detached(item, next_ancestors) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value)}
+        return {detached(item, path) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value)}
     return value
 
 
