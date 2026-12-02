@@ -7,6 +7,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use super::complexity::custom_dims;
 use super::text::DEFAULT_MAX_INPUT_CHARS;
 use super::tiers::{ReasoningEffort, TierDefinitions, TierTarget};
 use super::{ConfigIssue, IssueCode, push};
@@ -649,7 +650,7 @@ impl Default for TokenThresholds {
     }
 }
 
-fn default_dimension_weights() -> BTreeMap<String, f64> {
+pub(crate) fn default_dimension_weights() -> BTreeMap<String, f64> {
     [
         ("tokenCount", 0.10),
         ("codePresence", 0.30),
@@ -2044,6 +2045,24 @@ impl ComplexityCfg {
                 .any(|d| d.to_lowercase() == folded);
             if shadows || !names.insert(folded) {
                 push(issues, format!("{at}.name"), IssueCode::Duplicate);
+            }
+        }
+        match custom_dims::validate(&self.custom_dimensions) {
+            Ok(()) => {}
+            // A pattern that does not compile is reported by `CustomDimension::validate`.
+            Err(custom_dims::DimIssue::Pattern {
+                refusal: custom_dims::Refusal::Invalid,
+                ..
+            }) => {}
+            Err(custom_dims::DimIssue::Pattern {
+                dimension, pattern, ..
+            }) => push(
+                issues,
+                format!("custom_dimensions[{dimension}].patterns[{pattern}]"),
+                IssueCode::OutOfRange,
+            ),
+            Err(custom_dims::DimIssue::TotalWork { .. }) => {
+                push(issues, "custom_dimensions", IssueCode::TooMany);
             }
         }
     }
