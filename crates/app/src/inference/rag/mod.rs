@@ -4,4 +4,4 @@
 
 pub mod query;
 
-pub use query::{PreparedQuery, RagQuery, RagQueryLimits};
+pub use query::{RagAttached, RagQueryLimits, StoresFactory};

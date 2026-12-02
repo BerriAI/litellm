@@ -82,21 +82,22 @@ pub struct AttachedPlan {
 }
 
 /// The fixed order of the roles: the slots run through the roles in this order, and through the
-/// mounts of one role in the order they were mounted.
+/// mounts of one role in the order they were mounted. The RAG roles come first so that the
+/// retrieved context exists before a pre-call guardrail inspects the request.
 fn rank(role: AttachedRole) -> u8 {
     match role {
-        AttachedRole::GuardrailPre => 0,
-        AttachedRole::GuardrailDuring => 1,
-        AttachedRole::GuardrailPost => 2,
-        AttachedRole::GuardrailLogging => 3,
-        AttachedRole::RouterClassifier => 4,
-        AttachedRole::RouterEmbedding => 5,
-        AttachedRole::CacheEmbedding => 6,
-        AttachedRole::ToolFilterEmbedding => 7,
-        AttachedRole::Compaction => 8,
-        AttachedRole::RagEmbedding => 9,
-        AttachedRole::RagRerank => 10,
-        AttachedRole::RagVectorSearch => 11,
+        AttachedRole::RagEmbedding => 0,
+        AttachedRole::RagVectorSearch => 1,
+        AttachedRole::RagRerank => 2,
+        AttachedRole::GuardrailPre => 3,
+        AttachedRole::GuardrailDuring => 4,
+        AttachedRole::GuardrailPost => 5,
+        AttachedRole::GuardrailLogging => 6,
+        AttachedRole::RouterClassifier => 7,
+        AttachedRole::RouterEmbedding => 8,
+        AttachedRole::CacheEmbedding => 9,
+        AttachedRole::ToolFilterEmbedding => 10,
+        AttachedRole::Compaction => 11,
     }
 }
 
@@ -165,6 +166,19 @@ impl AttachedPlan {
             })
             .collect::<Result<Vec<_>, AttachedError>>()?;
         Ok(AttachedPlan { items })
+    }
+
+    /// This plan with `more` mounted after what it already holds, frozen again: the roles run
+    /// in their fixed order, so the slots of the operations of one request stay deterministic.
+    pub fn with(self, more: Vec<AttachedDraft>) -> Result<AttachedPlan, AttachedError> {
+        let held = self.items.into_iter().map(|item| AttachedDraft {
+            role: item.role,
+            resource: item.resource,
+            bound: item.bound,
+            charge: item.charge,
+            phase: item.phase,
+        });
+        AttachedPlan::freeze(held.chain(more).collect())
     }
 
     pub fn items(&self) -> &[AttachedItem] {
@@ -272,6 +286,29 @@ pub enum AttachedReject {
         cause: GuardrailUnavailable,
         retry_after: Option<Duration>,
     },
+    /// The operation failed in a way that ends the request (a retrieval that could not be
+    /// served): the error is the one the request answers.
+    Failed(AttachedFailure),
+}
+
+/// The failures an attached operation can end its request with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttachedFailure {
+    NotFound,
+    Upstream(litellm_ports::provider::UpstreamError),
+    InvalidRequest(String),
+    Internal(&'static str),
+}
+
+impl From<AppError> for AttachedFailure {
+    fn from(error: AppError) -> AttachedFailure {
+        match error {
+            AppError::NotFound => AttachedFailure::NotFound,
+            AppError::Upstream(failure) => AttachedFailure::Upstream(failure),
+            AppError::InvalidRequest { reason } => AttachedFailure::InvalidRequest(reason),
+            _ => AttachedFailure::Internal("an attached operation failed"),
+        }
+    }
 }
 
 impl From<AttachedReject> for AppError {
@@ -280,6 +317,12 @@ impl From<AttachedReject> for AppError {
             AttachedReject::Blocked(blocked) => AppError::GuardrailBlocked(blocked),
             AttachedReject::Unavailable { cause, retry_after } => {
                 AppError::GuardrailUnavailable { cause, retry_after }
+            }
+            AttachedReject::Failed(failure) => match failure {
+                AttachedFailure::NotFound => AppError::NotFound,
+                AttachedFailure::Upstream(failure) => AppError::Upstream(failure),
+                AttachedFailure::InvalidRequest(reason) => AppError::InvalidRequest { reason },
+                AttachedFailure::Internal(what) => AppError::Internal(what),
             }
         }
     }

@@ -1545,6 +1545,12 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             webhook_header_names: auth_headers.webhook(),
         },
     );
+    let rag_attached = Arc::new(litellm_app::inference::rag::RagAttached::over(
+        Arc::new(GuardrailAttached::new(
+            cfg.guardrails.output_chars_per_token,
+        )),
+        cfg.rag.query_limits(),
+    ));
     let services = Arc::new(PipelineServices {
         auth: api,
         admission,
@@ -1553,9 +1559,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         plugins: Arc::from(Vec::new()),
         guardrails: p8.guardrails(),
         prompts: p9_wiring::prompt_expander(pools, gate, cfg.prompts.engine_limits()),
-        attached: Arc::new(GuardrailAttached::new(
-            cfg.guardrails.output_chars_per_token,
-        )),
+        attached: Arc::clone(&rag_attached) as Arc<dyn litellm_app::inference::AttachedRuntime>,
         providers: registry,
         snapshot: snapshot.clone(),
         tokenizers: Arc::new(tokenizers(cfg)?),
@@ -1580,6 +1584,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         sessions,
     });
     p8.models().connect(&services);
+    rag_attached.connect(&services);
     let drain = DrainState::new();
     let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(
         Arc::clone(&limiter),
@@ -1612,6 +1617,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ),
         agents: None,
         request_log,
+        rag_limits: cfg.rag.query_limits(),
     };
     let a2a = p9_wiring::a2a_routes(p9_wiring::A2aParts {
         cfg,

@@ -1,32 +1,39 @@
-//! `POST /v1/rag/query` before its completion: the last user message is searched in one vector
-//! store, the hits are optionally reranked, and the text that survives the caps becomes one user
-//! message inserted before the last message. The result is the body of an ordinary chat
-//! completion, so the completion is admitted, guarded (pre-call guardrails see the context like
-//! user text) and settled by the chat pipeline.
+//! `POST /v1/rag/query`: a chat request that names a `retrieval_config`. The last user message is
+//! searched in one vector store, the hits are optionally reranked, and the text that survives the
+//! caps becomes one user message inserted before the last message. The search is an attached
+//! operation of the completion (admitted with it, settled with it), and the completion is the
+//! chat pipeline's, so pre-call guardrails see the context like user text.
 //!
 //! The retrieved text is data an attacker may have written. It is only ever put in a `user` role
 //! message, behind a fixed fence that declares it to be data, with its fence tags neutralised;
 //! nothing here parses it for tool calls or instructions.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use litellm_domain::billing::UsageOrigin;
-use litellm_domain::ids::RequestId;
+use futures_util::future::BoxFuture;
+use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy, UsageOrigin};
+use litellm_domain::resource::{ResourceRef, TargetRef};
+use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
+use litellm_ports::provider::upstream_model_of;
 use litellm_protocol::Extra;
 use litellm_protocol::rerank;
 use litellm_protocol::vector_stores::SearchRequest;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::admission::AdmissionFailure;
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
-use crate::inference::PipelineServices;
+use crate::inference::{
+    AttachedCall, AttachedDraft, AttachedItem, AttachedPlan, AttachedReject, AttachedRun,
+    AttachedRuntime, Phase, PipelineServices, PricedAs,
+};
+use crate::plugins::SettlementLog;
 use crate::resources::vector_store_api::VectorStoreResources;
-use crate::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner, SubCallShape};
+use crate::subcall::{SubCallOpts, SubCallParent, SubCallRunner, SubCallShape};
 
 /// The prefix of the context message, as the reference system writes it.
 const CONTEXT_PREFIX: &str = "Context:\n\n";
@@ -67,14 +74,6 @@ impl Default for RagQueryLimits {
     }
 }
 
-/// The chat body to run and what the caller must tell the client about how it was made.
-#[derive(Debug, Clone)]
-pub struct PreparedQuery {
-    pub body: Bytes,
-    /// The rerank was asked for and gave no answer; the chunks are the unranked top ones.
-    pub rerank_degraded: bool,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct RerankAsk {
     pub model: String,
@@ -89,6 +88,20 @@ pub struct ParsedQuery {
     pub store: String,
     pub top_k: u32,
     pub rerank: Option<RerankAsk>,
+}
+
+impl ParsedQuery {
+    /// The vector store search of this query.
+    pub fn search(&self) -> SearchRequest {
+        SearchRequest {
+            query: Value::String(self.query.clone()),
+            filters: None,
+            max_num_results: Some(self.top_k),
+            ranking_options: None,
+            rewrite_query: None,
+            extra: Extra::new(),
+        }
+    }
 }
 
 fn invalid(reason: impl Into<String>) -> AppError {
@@ -202,7 +215,14 @@ fn rerank_of(value: Option<Value>, limits: &RagQueryLimits) -> Result<Option<Rer
 /// Takes the request body apart. Unknown keys of `retrieval_config` and `rerank` are refused by
 /// name; the rest of the body is the chat completion to run.
 pub fn parse_query(raw: &[u8], limits: &RagQueryLimits) -> Result<ParsedQuery, AppError> {
-    let Ok(Value::Object(mut chat)) = serde_json::from_slice::<Value>(raw) else {
+    let value = serde_json::from_slice::<Value>(raw)
+        .map_err(|_| invalid("the body is not a JSON object"))?;
+    parse_value(value, limits)
+}
+
+/// [`parse_query`] over a request already parsed.
+pub fn parse_value(value: Value, limits: &RagQueryLimits) -> Result<ParsedQuery, AppError> {
+    let Value::Object(mut chat) = value else {
         return Err(invalid("the body is not a JSON object"));
     };
     let retrieval = chat.remove("retrieval_config");
@@ -309,134 +329,274 @@ pub fn context_of(chunks: &[String], limits: &RagQueryLimits) -> Option<Context>
 }
 
 /// The chat body with the context as a `user` message before the last message.
-pub fn with_context(
-    mut chat: Map<String, Value>,
-    context: Option<&str>,
-) -> Result<Bytes, AppError> {
+pub fn with_context(mut chat: Map<String, Value>, context: Option<&str>) -> Value {
     if let (Some(text), Some(Value::Array(messages))) = (context, chat.get_mut("messages")) {
         let at = messages.len().saturating_sub(1);
         messages.insert(at, serde_json::json!({"role": "user", "content": text}));
     }
-    serde_json::to_vec(&Value::Object(chat))
-        .map(Bytes::from)
-        .map_err(|_| AppError::Internal("the query body cannot be encoded"))
+    Value::Object(chat)
 }
 
-/// The retrieval half of a RAG query, over the services of the call pipeline.
-pub struct RagQuery<A: ApiAuthentication> {
-    stores: VectorStoreResources<A>,
-    runner: SubCallRunner<A>,
+/// The retrieval of RAG queries as an attached operation (design §8.18.8, §8.23.8). A chat
+/// request that carries `retrieval_config` triggers a [`AttachedRole::RagVectorSearch`]
+/// operation: it is reserved in the admission transaction of the completion, so a budget that
+/// cannot hold the search refuses the whole query before any search runs. The search runs in the
+/// pre-call phase and rewrites the request into the one with the fenced context, so pre-call
+/// guardrails inspect the retrieved text like user text. Everything else is the `inner` runtime's.
+/// How the vector store use cases are made over the services; the default is the production
+/// wiring.
+pub type StoresFactory<A> =
+    Arc<dyn Fn(Arc<PipelineServices<A>>) -> VectorStoreResources<A> + Send + Sync>;
+
+pub struct RagAttached<A: ApiAuthentication> {
+    inner: Arc<dyn AttachedRuntime>,
+    services: OnceLock<Weak<PipelineServices<A>>>,
     limits: RagQueryLimits,
+    stores: StoresFactory<A>,
 }
 
-impl<A: ApiAuthentication + 'static> RagQuery<A> {
-    pub fn new(svc: Arc<PipelineServices<A>>, limits: RagQueryLimits) -> RagQuery<A> {
-        RagQuery {
-            stores: VectorStoreResources::over(Arc::clone(&svc), None),
-            runner: SubCallRunner::new(svc),
+impl<A: ApiAuthentication + 'static> RagAttached<A> {
+    pub fn over(inner: Arc<dyn AttachedRuntime>, limits: RagQueryLimits) -> RagAttached<A> {
+        RagAttached {
+            inner,
+            services: OnceLock::new(),
             limits,
+            stores: Arc::new(|svc| VectorStoreResources::over(svc, None)),
         }
     }
 
-    /// Searches, reranks and builds the chat body of the query `raw` of `principal`. The store
-    /// is looked up as the principal's own, so one it may not use is not found. A rerank that
-    /// is refused or fails leaves the unranked top chunks; a cancelled one ends the query.
-    pub async fn prepare(
-        &self,
-        principal: &Arc<Principal>,
-        request_id: RequestId,
-        cancel: CancellationToken,
-        raw: &[u8],
-    ) -> Result<PreparedQuery, AppError> {
-        let parsed = parse_query(raw, &self.limits)?;
-        let search = SearchRequest {
-            query: Value::String(parsed.query.clone()),
-            filters: None,
-            max_num_results: Some(parsed.top_k),
-            ranking_options: None,
-            rewrite_query: None,
-            extra: Extra::new(),
-        };
-        let found = self.stores.search(principal, &parsed.store, search).await?;
-        let chunks = chunk_texts(&found.body);
-        let (chunks, rerank_degraded) = match &parsed.rerank {
-            Some(ask) if !chunks.is_empty() => {
-                let parent = SubCallParent {
-                    principal: Arc::clone(principal),
-                    request_id: Some(request_id),
-                    origin: UsageOrigin::RagSubcall,
-                    cancel,
-                    deadline: Instant::now() + self.limits.rerank_timeout,
-                };
-                self.reranked(&parent, &parsed.query, ask, chunks).await?
-            }
-            _ => (chunks, false),
-        };
-        let context = context_of(&chunks, &self.limits);
-        match &context {
-            Some(context) if context.dropped > 0 => tracing::warn!(
-                event = "rag_context_capped",
-                used = context.used,
-                dropped = context.dropped,
-                "the retrieved chunks over the context caps were left out"
-            ),
-            None if !chunks.is_empty() => tracing::warn!(
-                event = "rag_context_empty_over_caps",
-                chunks = chunks.len(),
-                "no retrieved chunk fits the context caps"
-            ),
-            _ => {}
+    /// This runtime over vector store use cases made by `stores` instead.
+    pub fn with_stores(self, stores: StoresFactory<A>) -> RagAttached<A> {
+        RagAttached { stores, ..self }
+    }
+
+    /// Links the runtime to the services that hold it; made once they exist.
+    pub fn connect(&self, services: &Arc<PipelineServices<A>>) {
+        if self.services.set(Arc::downgrade(services)).is_err() {
+            tracing::error!("the rag runtime was connected twice");
         }
-        Ok(PreparedQuery {
-            body: with_context(parsed.chat, context.as_ref().map(|c| c.text.as_str()))?,
-            rerank_degraded,
+    }
+
+    fn services(&self) -> Result<Arc<PipelineServices<A>>, AppError> {
+        self.services
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(AppError::Internal("the rag runtime is not connected"))
+    }
+
+    /// The query a request asks for; `None` for a request that names no retrieval.
+    fn asked(&self, request: &Value) -> Result<Option<ParsedQuery>, AppError> {
+        if request.get("retrieval_config").is_none() {
+            return Ok(None);
+        }
+        parse_value(request.clone(), &self.limits).map(Some)
+    }
+
+    async fn draft(
+        &self,
+        call: &AttachedCall<'_>,
+        parsed: &ParsedQuery,
+    ) -> Result<AttachedDraft, AppError> {
+        let stores = (self.stores)(self.services()?);
+        let pricing = stores
+            .search_pricing(call.principal, &parsed.store, &parsed.search())
+            .await?;
+        if let Some(reason) = pricing.unboundable {
+            return Err(AppError::Admission(AdmissionFailure::Unboundable(reason)));
+        }
+        Ok(AttachedDraft {
+            role: AttachedRole::RagVectorSearch,
+            resource: ResourceRef::VectorStore(pricing.store),
+            bound: pricing.bound,
+            charge: ChargePolicy::Billable,
+            phase: Phase::Pre,
         })
     }
 
-    async fn reranked(
+    /// The search, the optional rerank and the request rewritten with the context.
+    async fn retrieve(
         &self,
-        parent: &SubCallParent,
-        query: &str,
-        ask: &RerankAsk,
-        chunks: Vec<String>,
-    ) -> Result<(Vec<String>, bool), AppError> {
-        let top_n = usize::try_from(ask.top_n).unwrap_or(usize::MAX);
-        let request = rerank::Request {
-            model: ask.model.clone(),
-            query: query.to_owned(),
-            documents: chunks.iter().cloned().map(Value::String).collect(),
-            top_n: Some(ask.top_n),
-            return_documents: None,
-            rank_fields: None,
-            max_chunks_per_doc: None,
-            max_tokens_per_doc: None,
-            extra: Extra::new(),
-        };
-        let opts = SubCallOpts {
-            timeout: self.limits.rerank_timeout,
-            shape: SubCallShape::SamePart {
-                part_index: RERANK_PART,
-            },
-        };
-        match self.runner.rerank(parent, request, opts).await {
-            Ok(reply) => {
-                let ranked = ranked_chunks(&chunks, &reply.ranked, top_n);
-                if ranked.is_empty() {
-                    tracing::warn!(event = "rag_rerank_unreadable", "the rerank ranked nothing");
-                    return Ok((first(chunks, top_n), true));
-                }
-                Ok((ranked, false))
+        call: &AttachedCall<'_>,
+        parsed: ParsedQuery,
+        resource: ResourceRef,
+    ) -> Result<AttachedRun, AttachedRun> {
+        let svc = self.services().map_err(refused_run(resource, false))?;
+        let stores = (self.stores)(Arc::clone(&svc));
+        let search = parsed.search();
+        let pricing = stores
+            .search_pricing(call.principal, &parsed.store, &search)
+            .await
+            .map_err(refused_run(resource, false))?;
+        let found = stores
+            .search_unmetered(call.principal, &parsed.store, search)
+            .await
+            .map_err(|error| {
+                let sent = !matches!(&error, AppError::Upstream(failure) if !failure.sent);
+                refused_run(resource, sent)(error)
+            })?;
+        let chunks = chunk_texts(&found);
+        let chunks = match &parsed.rerank {
+            Some(ask) if !chunks.is_empty() => {
+                reranked(
+                    &svc,
+                    call.principal,
+                    &parsed.query,
+                    ask,
+                    &self.limits,
+                    chunks,
+                )
+                .await
             }
-            Err(SubCallError::Cancelled) => Err(AppError::Cancelled),
-            Err(error) => {
-                tracing::warn!(event = "rag_rerank_degraded", %error);
-                Ok((first(chunks, top_n), true))
-            }
+            _ => chunks,
+        };
+        let context = context_of(&chunks, &self.limits);
+        if context.as_ref().is_none_or(|context| context.dropped > 0) && !chunks.is_empty() {
+            tracing::warn!(
+                event = "rag_context_capped",
+                chunks = chunks.len(),
+                used = context.as_ref().map_or(0, |context| context.used),
+                "retrieved chunks over the context caps were left out"
+            );
         }
+        let deployment = pricing.deployment;
+        Ok(AttachedRun {
+            end: CallEnd::CompletedEstimated,
+            priced_as: Some(PricedAs {
+                provider: deployment.provider.clone(),
+                model: upstream_model_of(&deployment, None),
+            }),
+            detail: UsageDetail::Service {
+                family: EndpointFamily::VectorStoreSearch,
+                target: TargetRef::VectorStore(pricing.store),
+                deployment: Some(deployment.id),
+                provider: deployment.provider,
+                usage: pricing.usage,
+            },
+            rewrite: Some(with_context(
+                parsed.chat,
+                context.as_ref().map(|context| context.text.as_str()),
+            )),
+            reject: None,
+        })
     }
+}
+
+/// The run of a search that ended the request: it is settled as it ran (`sent` says whether the
+/// provider may have been reached) and the request answers `error`.
+fn refused_run(resource: ResourceRef, sent: bool) -> impl Fn(AppError) -> AttachedRun {
+    move |error| AttachedRun {
+        end: if sent {
+            CallEnd::NoEvidence
+        } else {
+            CallEnd::NotInvoked
+        },
+        detail: UsageDetail::Operation {
+            resource,
+            deployment: None,
+            provider: None,
+        },
+        priced_as: None,
+        rewrite: None,
+        reject: Some(AttachedReject::Failed(error.into())),
+    }
+}
+
+/// The top `ask.top_n` chunks by the rerank. A rerank that is refused (budget, price), fails,
+/// times out or ranks nothing leaves the unranked top chunks; the query is not failed by it.
+async fn reranked<A: ApiAuthentication + 'static>(
+    svc: &Arc<PipelineServices<A>>,
+    principal: &Principal,
+    query: &str,
+    ask: &RerankAsk,
+    limits: &RagQueryLimits,
+    chunks: Vec<String>,
+) -> Vec<String> {
+    let top_n = usize::try_from(ask.top_n).unwrap_or(usize::MAX);
+    let request = rerank::Request {
+        model: ask.model.clone(),
+        query: query.to_owned(),
+        documents: chunks.iter().cloned().map(Value::String).collect(),
+        top_n: Some(ask.top_n),
+        return_documents: None,
+        rank_fields: None,
+        max_chunks_per_doc: None,
+        max_tokens_per_doc: None,
+        extra: Extra::new(),
+    };
+    let parent = SubCallParent {
+        principal: Arc::new(principal.clone()),
+        request_id: None,
+        origin: UsageOrigin::RagSubcall,
+        cancel: CancellationToken::new(),
+        deadline: Instant::now() + limits.rerank_timeout,
+    };
+    let opts = SubCallOpts {
+        timeout: limits.rerank_timeout,
+        shape: SubCallShape::Independent,
+    };
+    match SubCallRunner::new(Arc::clone(svc))
+        .rerank(&parent, request, opts)
+        .await
+    {
+        Ok(reply) => {
+            let ranked = ranked_chunks(&chunks, &reply.ranked, top_n);
+            if !ranked.is_empty() {
+                return ranked;
+            }
+            tracing::warn!(event = "rag_rerank_degraded", "the rerank ranked nothing");
+        }
+        Err(error) => tracing::warn!(event = "rag_rerank_degraded", %error),
+    }
+    first(chunks, top_n)
 }
 
 fn first(mut chunks: Vec<String>, n: usize) -> Vec<String> {
     chunks.truncate(n);
     chunks
+}
+
+impl<A: ApiAuthentication + 'static> AttachedRuntime for RagAttached<A> {
+    fn plan<'a>(
+        &'a self,
+        call: &'a AttachedCall<'a>,
+    ) -> BoxFuture<'a, Result<AttachedPlan, AppError>> {
+        Box::pin(async move {
+            let held = self.inner.plan(call).await?;
+            let Some(parsed) = self.asked(call.request)? else {
+                return Ok(held);
+            };
+            let draft = self.draft(call, &parsed).await?;
+            held.with(vec![draft])
+                .map_err(|_| AppError::Internal("the attached plan cannot take the retrieval"))
+        })
+    }
+
+    fn run<'a>(
+        &'a self,
+        call: &'a AttachedCall<'a>,
+        item: &'a AttachedItem,
+    ) -> BoxFuture<'a, AttachedRun> {
+        if item.role != AttachedRole::RagVectorSearch {
+            return self.inner.run(call, item);
+        }
+        Box::pin(async move {
+            let parsed = match self.asked(call.request) {
+                Ok(Some(parsed)) => parsed,
+                Ok(None) => return AttachedRun::not_invoked(item.resource),
+                Err(error) => return refused_run(item.resource, false)(error),
+            };
+            match self.retrieve(call, parsed, item.resource).await {
+                Ok(run) | Err(run) => run,
+            }
+        })
+    }
+
+    fn settle(
+        &self,
+        call: &AttachedCall<'_>,
+        item: &AttachedItem,
+        log: &SettlementLog,
+    ) -> AttachedRun {
+        self.inner.settle(call, item, log)
+    }
 }
