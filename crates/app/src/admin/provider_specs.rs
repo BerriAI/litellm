@@ -166,7 +166,9 @@ where
                     "a non-empty list of objects: links, check dates and quoted text",
                 ),
                 AttestationError::UnknownUser => AdminFailure::Forbidden,
-                AttestationError::Persistence(_) => unavailable(&error),
+                AttestationError::Persistence(_) | AttestationError::Fenced { .. } => {
+                    unavailable(&error)
+                }
             })?;
         Ok(SpecView {
             attested: true,
