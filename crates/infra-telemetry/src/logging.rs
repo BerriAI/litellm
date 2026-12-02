@@ -5,7 +5,7 @@ use tracing_subscriber::{
 };
 
 use crate::otlp::{OtlpLayer, OtlpSlot};
-use crate::redact_layer::RedactJsonLayer;
+use crate::redact_layer::{RedactJsonLayer, SESSION_ID_PATTERN};
 use crate::sentry::{SentryLayer, SentrySlot};
 
 #[derive(Debug, thiserror::Error)]
@@ -73,11 +73,20 @@ where
         EnvFilter::try_new(&cfg.level).map_err(|e| TelemetryError::Filter(e.to_string()))?;
     let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH)
         .map_err(|e| TelemetryError::Redactor(e.to_string()))?;
+    let session_id = regex::Regex::new(SESSION_ID_PATTERN)
+        .map_err(|e| TelemetryError::Redactor(e.to_string()))?;
     let (filter_layer, filter_handle) = reload::Layer::new(filter);
     let otlp = OtlpSlot::default();
     let sentry = SentrySlot::default();
     let subscriber = Registry::default()
-        .with(RedactJsonLayer { redactor, writer }.with_filter(filter_layer))
+        .with(
+            RedactJsonLayer {
+                redactor,
+                session_id,
+                writer,
+            }
+            .with_filter(filter_layer),
+        )
         .with(OtlpLayer::new(otlp.clone()).with_filter(OtlpLayer::filter()))
         .with(SentryLayer::new(sentry.clone()).with_filter(SentryLayer::filter()));
     Ok((
