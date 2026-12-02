@@ -1,6 +1,7 @@
 import json
 import os
 from collections.abc import Mapping, Sequence
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # spread dict loses the role literal without a cast
 
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_DROP_INCOMPATIBLE_SCHEMA_REGEXES: Final = partial(drop_non_python_regex_patterns, preserve_sensitive_constraints=True)
 
 
 class GithubCopilotConfig(OpenAIConfig):
@@ -113,7 +115,7 @@ class GithubCopilotConfig(OpenAIConfig):
         if litellm_params.get("custom_llm_provider") != "github_copilot" or tools is None:
             return optional_params
         sanitized: Final = [
-            tool_with_sanitized_parameters(tool_map, drop_non_python_regex_patterns)
+            tool_with_sanitized_parameters(tool_map, _DROP_INCOMPATIBLE_SCHEMA_REGEXES)
             if (tool_map := as_str_mapping(tool)) is not None
             else tool
             for tool in tools

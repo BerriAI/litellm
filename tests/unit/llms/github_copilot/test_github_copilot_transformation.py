@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -80,6 +81,44 @@ def test_copilot_chat_drops_uncompilable_patterns_from_values_and_property_keys(
         }
     ]
     assert json.dumps(tool) == caller_tool
+
+
+_LETTER_PATTERN: Final = r"^\p{L}+$"
+_LETTER_STRING: Final = {"type": "string", "pattern": _LETTER_PATTERN}
+
+
+@pytest.mark.parametrize(
+    "protected",
+    (
+        {"oneOf": [_LETTER_STRING, {"type": "string"}]},
+        {"not": _LETTER_STRING},
+        {"if": _LETTER_STRING, "then": False, "else": True},
+        {"if": True, "then": _LETTER_STRING, "else": _LETTER_STRING},
+        {"patternProperties": {_LETTER_PATTERN: {"type": "string"}}, "additionalProperties": {"type": "integer"}},
+    ),
+    ids=("one-of", "not", "condition", "conditional-branches", "typed-fallback"),
+)
+def test_copilot_chat_keeps_protected_regexes_and_sanitizes_siblings(protected: Mapping[str, object]) -> None:
+    function: Final = {"name": "Artifact", "description": "Create an artifact"}
+    parameters: Final = {"type": "object", "properties": {"protected": protected, "name": _LETTER_STRING}}
+    tool: Final = {"type": "function", "function": {**function, "parameters": parameters}}
+    result: Final = GithubCopilotConfig().transform_request(
+        model="gpt-4.1",
+        messages=[{"role": "user", "content": "Say hello"}],
+        optional_params={"tools": [tool]},
+        litellm_params={"custom_llm_provider": "github_copilot"},
+        headers={},
+    )
+    assert result["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                **function,
+                "parameters": {**parameters, "properties": {"protected": protected, "name": {"type": "string"}}},
+            },
+        }
+    ]
+    assert parameters["properties"]["name"] == {"type": "string", "pattern": _LETTER_PATTERN}
 
 
 def test_github_copilot_config_get_openai_compatible_provider_info():

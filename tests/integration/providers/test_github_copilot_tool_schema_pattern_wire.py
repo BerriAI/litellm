@@ -22,6 +22,17 @@ _NON_PYTHON_PATTERNS: Final = (_PATTERN, r"^\P{Cc}+$", r"^\pL+$", r"\u{1F600}")
 _REJECTED_KEY: Final = r"^\p{Cc}+$"
 _COMPATIBLE_KEY: Final = r"^[a-z]+$"
 _MATCHED_VALUE: Final = {"type": "string"}
+_LETTER_PATTERN: Final = r"^\p{L}+$"
+_PROTECTED_NAME_SCHEMAS: Final = {
+    "Exclusive string alternatives": {
+        "oneOf": [{"type": "string", "pattern": _LETTER_PATTERN}, {"type": "string"}],
+    },
+    "Typed fallback": {
+        "type": "object",
+        "patternProperties": {_LETTER_PATTERN: _MATCHED_VALUE},
+        "additionalProperties": {"type": "integer"},
+    },
+}
 _SANITIZED_NAME_OBJECT: Final = {
     "type": "object",
     "patternProperties": {_COMPATIBLE_KEY: {"type": "integer"}},
@@ -103,8 +114,18 @@ def _copilot_chat(request: Request) -> Reply:
     tools: Final = chat["tools"]
     name_schema: Final = tools[0]["function"]["parameters"]["properties"]["name"]
     keys: Final = name_schema.get("patternProperties")
-    pattern: Final = _REJECTED_KEY if isinstance(keys, dict) and _REJECTED_KEY in keys else name_schema.get("pattern")
-    if pattern in (*_NON_PYTHON_PATTERNS, _REJECTED_KEY):
+    title: Final = name_schema.get("title")
+    protected: Final = _PROTECTED_NAME_SCHEMAS.get(title) if isinstance(title, str) else None
+    if protected is not None:
+        assert tools == [_artifact({**protected, "title": title})]
+    pattern: Final = (
+        _LETTER_PATTERN
+        if protected is not None
+        else _REJECTED_KEY
+        if isinstance(keys, dict) and _REJECTED_KEY in keys
+        else name_schema.get("pattern")
+    )
+    if pattern in (*_NON_PYTHON_PATTERNS, _REJECTED_KEY, _LETTER_PATTERN):
         return Reply(
             status=400,
             body=json.dumps(
@@ -214,6 +235,22 @@ def test_copilot_chat_keeps_compatible_pattern_property_and_value_schema(copilot
         },
     )
     assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("title", tuple(_PROTECTED_NAME_SCHEMAS))
+def test_copilot_chat_forwards_protected_regexes_to_provider(copilot_chat: Gateway, title: str) -> None:
+    response: Final = copilot_chat.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "model": _MODEL,
+            "messages": [{"role": "user", "content": "Say hello"}],
+            "tools": [_artifact({**_PROTECTED_NAME_SCHEMAS[title], "title": title})],
+            "num_retries": 0,
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "is not a 'regex'" in response.text
 
 
 @pytest.mark.parametrize(
