@@ -41,6 +41,7 @@ use ulid::Ulid;
 
 use super::{Vs, locked, vs_world_with_plugins};
 use crate::app::inference::attached::{call, events, ops};
+use crate::app::inference::images::{RERANK_MODEL, media_group};
 use crate::app::inference::rig::{Api, STUB, closed_base};
 use crate::infra_postgres::billing::monthly;
 use crate::support::bounded;
@@ -294,11 +295,19 @@ fn call_of<'a>(
     snapshot: &'a litellm_app::config::Snapshot,
     (group, rig): (ModelGroupId, &crate::app::inference::rig::Rig),
 ) -> AttachedCall<'a> {
+    static CANCEL: std::sync::OnceLock<tokio_util::sync::CancellationToken> =
+        std::sync::OnceLock::new();
+    static CONTROLS: std::sync::OnceLock<litellm_domain::controls::RequestControls> =
+        std::sync::OnceLock::new();
     AttachedCall {
         principal,
         group,
         request,
         guardrails,
+        controls: CONTROLS.get_or_init(Default::default),
+        edge: None,
+        cancel: CANCEL.get_or_init(Default::default),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
         snapshot,
         price: rig.stack.price,
         priced_at: jiff::Timestamp::now(),
@@ -429,17 +438,83 @@ async fn retrieved_context_is_inspected_by_pre_call_guardrails_like_user_text() 
     .await;
 }
 
+/// A world with a rerank group (the typed media stub) on top of [`rag_world`].
+async fn reranking_world(case: &str) -> Rag {
+    let mut w = rag_world(case, Arc::new(NoAttached)).await;
+    media_group(&mut w.v.w.rig, "rerank", RERANK_MODEL, 1).await;
+    w
+}
+
+fn rerank_ask(top_n: u32) -> Value {
+    json!({"rerank": {"enabled": true, "model": "rerank", "top_n": top_n}})
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rerank_is_an_attached_operation_of_the_same_transaction_and_orders_the_context() {
+    bounded(async {
+        let w = reranking_world("rag_rerank_attached").await;
+        let rig = &w.v.w.rig;
+        *locked(&rig.stub_media.rerank_response) = Some(json!({"results": [
+            {"index": 2, "relevance_score": 0.9},
+            {"index": 0, "relevance_score": 0.5}
+        ]}));
+        let cap = SpanCapture::install();
+        let (request, outcome) = call(rig, query(&w.store.id, rerank_ask(2))).await;
+        outcome.unwrap();
+        assert_eq!(
+            cap.closed("billing.admit_txn").len(),
+            1,
+            "the completion, the search and the rerank are reserved together"
+        );
+        let rows = ops(rig, request).await;
+        let roles: Vec<(String, Option<String>)> = rows
+            .iter()
+            .map(|row| (row.1.clone(), row.2.clone()))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                ("primary".to_owned(), None),
+                ("attached".to_owned(), Some("rag_vector_search".to_owned())),
+                ("attached".to_owned(), Some("rag_rerank".to_owned())),
+            ]
+        );
+        assert!(
+            rows.iter()
+                .skip(1)
+                .all(|row| row.7 == "rag_subcall" && row.4 == "settled")
+        );
+        assert_eq!(rig.stub_media.calls.load(Ordering::SeqCst), 1);
+        let messages = upstream_messages(rig);
+        let context = messages[0]["content"].as_str().unwrap();
+        let (third, first) = (context.find("fact three"), context.find("fact one"));
+        assert!(
+            third.is_some() && first.is_some() && third < first,
+            "the context holds the reranked top 2 in rank order: {context}"
+        );
+        assert!(!context.contains("fact two"));
+        let sent = serde_json::to_string(&*rig.stub.seen.lock().unwrap()).unwrap();
+        assert!(
+            !sent.contains("litellm_rag_state"),
+            "the private state never leaves: {sent}"
+        );
+        let recorded = events(rig, request).await;
+        assert_eq!(recorded.len(), 3, "one event per operation");
+        w.v.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn rerank_failure_degrades_to_the_unranked_top_n_and_the_query_still_answers() {
     bounded(async {
-        let w = rag_world("rag_rerank_degraded", Arc::new(NoAttached)).await;
+        let w = reranking_world("rag_rerank_degraded").await;
         let rig = &w.v.w.rig;
-        let body = query(
-            &w.store.id,
-            json!({"rerank": {"enabled": true, "model": "no-such-rerank-model", "top_n": 2}}),
-        );
-        let (_, outcome) = call(rig, body).await;
+        // The adapter answers, and ranks nothing: the unranked top n stands.
+        *locked(&rig.stub_media.rerank_response) = Some(json!({"results": []}));
+        let (request, outcome) = call(rig, query(&w.store.id, rerank_ask(2))).await;
         outcome.unwrap();
         let messages = upstream_messages(rig);
         let context = messages[0]["content"].as_str().unwrap();
@@ -448,9 +523,100 @@ async fn rerank_failure_degrades_to_the_unranked_top_n_and_the_query_still_answe
             !context.contains("fact three"),
             "the unranked top 2 of the 3 chunks, not all of them: {context}"
         );
+        assert_eq!(
+            ops(rig, request).await.len(),
+            3,
+            "the rerank is still settled"
+        );
         w.v.close().await;
     })
     .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_rerank_model_the_caller_cannot_use_refuses_the_query_before_any_search() {
+    bounded(async {
+        let w = rag_world("rag_rerank_unknown", Arc::new(NoAttached)).await;
+        let rig = &w.v.w.rig;
+        let calls = rig.stub.calls.load(Ordering::SeqCst);
+        let body = query(
+            &w.store.id,
+            json!({"rerank": {"enabled": true, "model": "no-such-rerank-model"}}),
+        );
+        let (request, outcome) = call(rig, body).await;
+        assert!(
+            matches!(outcome, Err(AppError::ModelNotFound)),
+            "{:?}",
+            outcome.err()
+        );
+        assert_eq!(locked(&w.v.stub.searches).len(), 0);
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), calls);
+        assert!(ops(rig, request).await.is_empty());
+        w.v.close().await;
+    })
+    .await;
+}
+
+/// The sink of the request log: the body of its one record.
+#[derive(Default)]
+struct BodyRecorder(Mutex<Vec<Option<litellm_ports::request_log::BodyPayload>>>);
+
+impl BodyRecorder {
+    fn request_body(&self) -> Option<String> {
+        let records = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let payload = records.first()?.as_ref()?;
+        String::from_utf8(payload.request.clone()).ok()
+    }
+}
+
+impl litellm_ports::request_log::RequestLogSink for BodyRecorder {
+    fn try_record(
+        &self,
+        _: litellm_domain::request_log::RequestLogRecord,
+        body: Option<litellm_ports::request_log::BodyPayload>,
+    ) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(body);
+    }
+}
+
+struct Always;
+
+impl litellm_ports::clock::Clock for Always {
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now()
+    }
+}
+
+impl litellm_ports::clock::RandomDraw for Always {
+    fn draw(&self) -> u64 {
+        0
+    }
+}
+
+/// A request log that keeps the body of every request.
+fn logging(sink: &Arc<BodyRecorder>) -> Arc<litellm_app::request_log::RequestLogHook> {
+    let cache = litellm_app::request_log::PolicyCache::new();
+    cache.apply(litellm_ports::request_log::PolicyRows {
+        platform: Some(litellm_domain::request_log::RetentionPolicy {
+            body_mode: litellm_domain::admin::settings::BodyMode::All,
+            ..Default::default()
+        }),
+        orgs: Vec::new(),
+        teams: Vec::new(),
+    });
+    litellm_app::request_log::RequestLogHook::new(
+        Arc::clone(sink) as Arc<dyn litellm_ports::request_log::RequestLogSink>,
+        Arc::new(cache),
+        litellm_util::redaction::SecretRedactor::new(16).unwrap(),
+        litellm_domain::request_log::AuthFailureDetailLimiter::new(50, 20),
+        Arc::new(Always),
+        Arc::new(Always),
+        uuid::Uuid::nil(),
+    )
 }
 
 /// Stands for a pre-call guardrail plugin: it masks `SECRET-42` in every message and refuses a
@@ -538,8 +704,28 @@ async fn a_mask_plugin_masks_the_retrieved_context_and_the_stored_body_is_the_ma
         let (w, plugin) = screened_world("rag_masked_context").await;
         let rig = &w.v.w.rig;
         *locked(&w.v.stub.answer) = Some(answer(&["the key is SECRET-42", "plain fact"]));
-        let (_, outcome) = call(rig, query(&w.store.id, json!({}))).await;
+        let sink = Arc::new(BodyRecorder::default());
+        let log = logging(&sink).begin(
+            [10, 1, 1, 1].into(),
+            None,
+            litellm_domain::request_log::Surface::Inference,
+            litellm_domain::request_log::RouteFamily::new("chat").unwrap(),
+        );
+        log.set_principal(&w.owner);
+        let (request, outcome) = log.scope(call(rig, query(&w.store.id, json!({})))).await;
         outcome.unwrap();
+        assert!(log.finish(litellm_app::request_log::ResponseEnd {
+            request_id: Some(request),
+            http_status: 200,
+            ended_at: jiff::Timestamp::now(),
+            cancelled_by_client: false,
+            ttft_ms: None,
+        }));
+        let stored = sink.request_body().expect("the policy keeps the body");
+        assert!(
+            stored.contains("[masked]") && !stored.contains("SECRET-42"),
+            "the stored body is the masked final body, retrieved context included: {stored}"
+        );
         let messages = upstream_messages(rig);
         let sent = serde_json::to_string(&messages).unwrap();
         assert!(

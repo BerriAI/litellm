@@ -339,7 +339,7 @@ fn once_stream(data: Bytes) -> BodyStream {
 
 fn doc_error(error: DocError, limits: &IngestLimits) -> AppError {
     match error {
-        DocError::TooLargeForInline => AppError::PayloadTooLarge {
+        DocError::TooLargeForInline => AppError::PdfTooLargeForInlineExtraction {
             limit_bytes: limit_of(limits.pdf_buffer_limit),
         },
         DocError::Malformed => invalid("the PDF is not a readable document"),
@@ -403,6 +403,11 @@ impl<A: ApiAuthentication + 'static> RagIngest<A> {
             body_limits,
             limits,
         }
+    }
+
+    /// This service over vector store use cases made elsewhere than from the pipeline services.
+    pub fn with_stores(self, stores: VectorStoreResources<A>) -> RagIngest<A> {
+        RagIngest { stores, ..self }
     }
 
     /// Ingests the request a JSON body carries: `ingest_options` and one of `file_url`, `file_id`
@@ -601,7 +606,7 @@ impl<A: ApiAuthentication + 'static> RagIngest<A> {
         whole: BodyStream,
     ) -> Result<String, AppError> {
         let Some(data) = collect_within(whole, self.limits.pdf_buffer_limit).await? else {
-            return Err(AppError::PayloadTooLarge {
+            return Err(AppError::PdfTooLargeForInlineExtraction {
                 limit_bytes: limit_of(self.limits.pdf_buffer_limit),
             });
         };

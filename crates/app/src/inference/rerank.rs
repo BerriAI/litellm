@@ -58,7 +58,9 @@ fn search_units(response: &Response, documents: usize) -> (u64, UsageSource) {
     }
 }
 
-fn settled_usage(usage: Usage, response: &Response, documents: usize) -> Usage {
+/// `usage` with the search units a rerank of `documents` documents is billed, when the adapter
+/// reported none; the booked endpoint and the attached rerank settle with it alike.
+pub(crate) fn settled_usage(usage: Usage, response: &Response, documents: usize) -> Usage {
     if !unmetered(&usage) {
         return usage;
     }
