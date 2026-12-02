@@ -21,6 +21,7 @@ from litellm.constants import (
     HARNESS_RESUME_COMMAND_TIMEOUT_SECONDS,
     HARNESS_STDERR_TAIL_LINES,
     HARNESS_STREAM_READ_CHUNK_BYTES,
+    HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS,
 )
 from litellm.harness.context import SessionContext
 from litellm.harness.errors import HarnessError, HarnessInstallFailed, SandboxError
@@ -162,6 +163,9 @@ class CLIHarnessHandler(BaseHarnessHandler):
             raise HarnessInstallFailed(
                 f"`{binary}` was not found on PATH in the sandbox. Install it with: {self.config.get_install_hint()}"
             )
+        version_command: Final = self.config.transform_version_command()
+        if version_command is not None:
+            await self._note_binary_version(ctx, version_command)
         private_dir = await private_dir_for(ctx.sandbox)
         setup = self.config.transform_session_setup(ctx, private_dir)
         for link, cache_subpath in setup.persisted_dirs:
@@ -172,6 +176,14 @@ class CLIHarnessHandler(BaseHarnessHandler):
             await copy_skills(ctx.sandbox, tuple(ctx.skills), sandbox_path(private_dir, setup.skills_dir))
         self._private_dir = private_dir
         self._setup = setup
+
+    async def _note_binary_version(self, ctx: SessionContext, command: Sequence[str]) -> None:
+        try:
+            run: Final = await ctx.sandbox.run(command, timeout=HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS)
+        except SandboxError:
+            return
+        if run.exit_code == 0:
+            self.config.note_version_output(run.stdout)
 
     async def turn(self, ctx: SessionContext, prompt: str) -> AsyncIterator[Event]:
         if self._setup is None or self._private_dir is None:
