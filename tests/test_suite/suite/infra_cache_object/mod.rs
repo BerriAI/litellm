@@ -84,3 +84,60 @@ pub(super) async fn remaining_ttl_and_expiry(
 pub(super) fn is_backend_error(error: &CacheError) -> bool {
     matches!(error, CacheError::Backend(_))
 }
+
+/// Limits with a listing page of two names, so that a flush of a few objects walks pages.
+pub(super) fn limits(max_object_bytes: usize) -> litellm_infra_cache_object::ObjectLimits {
+    litellm_infra_cache_object::ObjectLimits {
+        max_object_bytes,
+        flush_page_size: 2,
+        flush_max_pages: 50,
+        flush_concurrency: 4,
+    }
+}
+
+/// A flush of one team across listing pages: five objects of one team and two of another, pages of
+/// two names. The team's objects go and the count is exact, the other team's stay readable, a
+/// second flush finds nothing, and a flush that cannot finish is an error to repeat.
+pub(super) async fn team_flush_contract<S>(
+    store: &S,
+    paths: impl Fn() -> Vec<String>,
+    unavailable: impl Fn(Option<u16>),
+) where
+    S: CacheStore + litellm_ports::cache_admin::TeamFlush,
+{
+    let (mine, theirs) = (team(), team());
+    for seed in 1..=5 {
+        store
+            .put(&key(mine, seed), entry(b"mine", 60))
+            .await
+            .unwrap();
+    }
+    for seed in 1..=2 {
+        store
+            .put(&key(theirs, seed), entry(b"theirs", 60))
+            .await
+            .unwrap();
+    }
+    assert_eq!(paths().len(), 7);
+
+    unavailable(Some(503));
+    assert_eq!(
+        store.flush_team(mine).await,
+        Err(CacheError::Unavailable),
+        "a store that cannot answer fails the flush"
+    );
+    unavailable(None);
+    assert_eq!(paths().len(), 7, "nothing was removed while it failed");
+
+    assert_eq!(store.flush_team(mine).await, Ok(5));
+    for seed in 1..=5 {
+        assert_eq!(store.get(&key(mine, seed)).await, Ok(None));
+    }
+    for seed in 1..=2 {
+        assert!(store.get(&key(theirs, seed)).await.unwrap().is_some());
+    }
+    assert_eq!(paths().len(), 2);
+    assert_eq!(store.flush_team(mine).await, Ok(0));
+    assert_eq!(store.flush_team(theirs).await, Ok(2));
+    assert!(paths().is_empty());
+}

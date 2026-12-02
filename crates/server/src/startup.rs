@@ -843,17 +843,18 @@ async fn start(
     let ops_sealer = Arc::clone(&team_sealer);
     let model_registry = Arc::clone(&providers.registry);
     let agents_sealer = Arc::clone(&team_sealer);
+    let cache_backends = p9_wiring::cache_backends(p9_wiring::CacheParts {
+        cfg,
+        http: &boot.http,
+        resolver: &secrets.resolver,
+        redis: &redis,
+        keys: &keys,
+    })
+    .await?;
+    let cache_layers = cache_backends.flush_layers();
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
-            let cache_backends = p9_wiring::cache_backends(p9_wiring::CacheParts {
-                cfg,
-                http: &boot.http,
-                resolver: &secrets.resolver,
-                redis: &redis,
-                keys: &keys,
-            })
-            .await?;
             let mut inference = inference(InferenceParts {
                 boot: &boot,
                 pools: &pools,
@@ -987,6 +988,7 @@ async fn start(
         credential_service: Arc::clone(&credential_service),
         team_sealer: ops_sealer,
         metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
+        cache_layers,
     })?;
     let model_routes = models_wiring::routes(models_wiring::ModelsParts {
         cfg,
@@ -1450,7 +1452,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let cache = BoundedCache::new(
         ResponseCache::new(
             Arc::new(MemoryCache::new(cfg.cache.l1_capacity_bytes.get())),
-            Arc::new(cache_backends.l2),
+            Arc::clone(&cache_backends.l2),
             Arc::clone(&team_sealer),
             snapshot.clone(),
             Arc::clone(&clock),

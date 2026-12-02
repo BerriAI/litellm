@@ -2587,6 +2587,12 @@ pub(crate) struct CacheSemanticSection {
         deserialize_with = "de_duration"
     )]
     pub(crate) embed_timeout: Duration,
+    /// Keys per `SCAN` step of a team flush (Redis backend).
+    #[serde(default = "default_flush_scan_count")]
+    pub(crate) flush_scan_count: NonZeroU32,
+    /// `SCAN` steps per script call of a team flush (Redis backend).
+    #[serde(default = "default_flush_scan_steps")]
+    pub(crate) flush_scan_steps: NonZeroU32,
     /// Required with `backend = "qdrant"`, refused otherwise.
     pub(crate) qdrant: Option<CacheQdrantSection>,
 }
@@ -2614,6 +2620,18 @@ fn default_semantic_candidates() -> NonZeroUsize {
 
 fn default_semantic_embed_timeout() -> Duration {
     Duration::from_secs(3)
+}
+
+fn nz32(value: u32) -> NonZeroU32 {
+    NonZeroU32::new(value).unwrap_or(NonZeroU32::MIN)
+}
+
+fn default_flush_scan_count() -> NonZeroU32 {
+    nz32(500)
+}
+
+fn default_flush_scan_steps() -> NonZeroU32 {
+    nz32(20)
 }
 
 /// `[cache.semantic.qdrant]`: the server (an origin, no path), the collection and the API key.
@@ -2658,6 +2676,16 @@ impl CacheSemanticSection {
         match (self.backend, &self.qdrant) {
             (SemanticBackendKind::Qdrant, Some(qdrant)) => {
                 check_origin("cache.semantic.qdrant.url", &qdrant.url)?;
+                // A search answers `candidates` payloads in base64 within one egress answer.
+                let encoded = self.max_payload_bytes.get().div_ceil(3).saturating_mul(4);
+                if encoded.saturating_mul(self.candidates.get())
+                    > litellm_infra_integrations_core::RESPONSE_LIMIT
+                {
+                    return Err(invalid(
+                        "cache.semantic.max_payload_bytes",
+                        "times candidates (base64 encoded) must fit the 1 MiB answer limit of the destination egress with backend = \"qdrant\"",
+                    ));
+                }
                 let name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
                 if !is_name(&qdrant.collection, 1, 64, name) {
                     return Err(invalid(
@@ -2705,6 +2733,15 @@ pub(crate) struct CacheObjectSection {
     /// The largest payload stored; at most the 1 MiB answer limit of the destination egress.
     #[serde(default = "default_object_bytes")]
     pub(crate) max_object_bytes: NonZeroUsize,
+    /// Names asked of one listing request of a team flush; the object stores answer at most 1000.
+    #[serde(default = "default_flush_page_size")]
+    pub(crate) flush_page_size: NonZeroUsize,
+    /// Listing pages one team flush walks before it stops with an error to be repeated.
+    #[serde(default = "default_flush_max_pages")]
+    pub(crate) flush_max_pages: NonZeroUsize,
+    /// Deletes in flight at once during a team flush.
+    #[serde(default = "default_flush_concurrency")]
+    pub(crate) flush_concurrency: NonZeroUsize,
     #[serde(default, deserialize_with = "de_opt_secret_ref")]
     pub(crate) access_key_id: Option<SecretRef>,
     #[serde(default, deserialize_with = "de_opt_secret_ref")]
@@ -2723,9 +2760,30 @@ fn default_object_bytes() -> NonZeroUsize {
     nz(1_048_576)
 }
 
+/// The most names one listing request returns on any of the three object stores.
+const MAX_LIST_PAGE: usize = 1000;
+
+fn default_flush_page_size() -> NonZeroUsize {
+    nz(MAX_LIST_PAGE)
+}
+
+fn default_flush_max_pages() -> NonZeroUsize {
+    nz(100)
+}
+
+fn default_flush_concurrency() -> NonZeroUsize {
+    nz(16)
+}
+
 impl CacheObjectSection {
     fn check(&self) -> Result<(), ConfigError> {
         check_origin("cache.object.endpoint", &self.endpoint)?;
+        if self.flush_page_size.get() > MAX_LIST_PAGE {
+            return Err(invalid(
+                "cache.object.flush_page_size",
+                format!("must not exceed {MAX_LIST_PAGE}, the most a listing answers"),
+            ));
+        }
         let name = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.';
         if !is_name(&self.bucket, 3, 63, name) {
             return Err(invalid(

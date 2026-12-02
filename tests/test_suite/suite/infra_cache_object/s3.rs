@@ -3,6 +3,7 @@ use std::sync::Arc;
 use litellm_infra_cache_object::{S3CacheStore, S3Config};
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
 use litellm_ports::cache::{CacheError, CacheStore};
+use litellm_ports::cache_admin::TeamFlush;
 use litellm_test_suite::fake_s3::{Auth, FakeS3, egress_to};
 use litellm_test_suite::sigv4::SigV4Credentials;
 use litellm_util::secret::SecretValue;
@@ -49,7 +50,7 @@ fn store_with(
         Arc::new(auth),
         egress_to(&endpoint).unwrap(),
         clock,
-        max_object_bytes,
+        super::limits(max_object_bytes),
     )
 }
 
@@ -268,6 +269,86 @@ async fn s3_requests_are_signed_with_sigv4_using_the_credential_chain() {
             refused,
             CacheError::Backend("the object store refused the credentials".to_owned())
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn s3_team_flush_walks_listing_pages_and_removes_only_that_team() {
+    bounded(async {
+        let server = signed_server().await;
+        let store = store_with(&server, SECRET, clock_at(0), 1 << 20);
+        super::team_flush_contract(
+            &store,
+            || server.paths(),
+            |status| match status {
+                Some(code) => server.answer_status(code),
+                None => server.answer_ok(),
+            },
+        )
+        .await;
+        let lists = server
+            .received()
+            .iter()
+            .filter(|r| r.uri.contains("list-type=2"))
+            .count();
+        assert!(
+            lists >= 3,
+            "five objects in pages of two take three listings, saw {lists}"
+        );
+        for received in server
+            .received()
+            .iter()
+            .filter(|r| r.uri.contains("list-type=2"))
+        {
+            assert!(
+                received.headers["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("AWS4-HMAC-SHA256 ")
+            );
+            assert!(
+                received.uri.contains("prefix=cache%2Fteam_"),
+                "{}",
+                received.uri
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn s3_team_flush_stops_at_its_page_bound_with_an_error_to_repeat() {
+    bounded(async {
+        let server = signed_server().await;
+        let mut bounded_limits = super::limits(1 << 20);
+        bounded_limits.flush_max_pages = 1;
+        let auth = AwsAuth::new(AwsAuthConfig {
+            region: REGION.to_owned(),
+            static_keys: Some((ACCESS.to_owned(), SecretValue::new(SECRET), None)),
+            role_arn: None,
+            external_id: None,
+        })
+        .unwrap();
+        let endpoint = server.endpoint();
+        let store = S3CacheStore::new(
+            S3Config {
+                endpoint: endpoint.clone(),
+                region: REGION.to_owned(),
+                bucket: BUCKET.to_owned(),
+            },
+            Arc::new(auth),
+            egress_to(&endpoint).unwrap(),
+            clock_at(0),
+            bounded_limits,
+        );
+        let team = team();
+        for seed in 1..=5 {
+            store.put(&key(team, seed), entry(b"x", 60)).await.unwrap();
+        }
+        let first = store.flush_team(team).await.unwrap_err();
+        assert!(is_backend_error(&first), "{first:?}");
+        assert_eq!(server.paths().len(), 3, "the first page of two went");
     })
     .await;
 }

@@ -262,6 +262,15 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request<Body>) -> Re
                     }
                     reply(200, &json!({"result": {"status": "completed"}}))
                 }
+                (&Method::POST, ["points", "count"]) => {
+                    let filter = body.get("filter").cloned().unwrap_or(Value::Null);
+                    let count = collection
+                        .points
+                        .iter()
+                        .filter(|(id, point)| matches(&filter, id, point))
+                        .count();
+                    reply(200, &json!({"result": {"count": count}}))
+                }
                 (&Method::POST, ["points", "delete"]) => {
                     let filter = body.get("filter").cloned().unwrap_or(Value::Null);
                     collection

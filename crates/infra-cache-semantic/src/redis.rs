@@ -6,6 +6,7 @@
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use litellm_domain::ids::TeamId;
 use litellm_domain::platform::similarity::top_k;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisError, Script};
 use litellm_ports::semantic_cache::{
@@ -23,11 +24,26 @@ pub struct RedisSemanticStore {
     read: Script,
     payloads: Script,
     delete: Script,
+    flush: Script,
+    flush_scan: FlushScan,
+}
+
+/// How a flush walks the keyspace: keys per `SCAN` step and steps per script call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushScan {
+    pub count: u32,
+    pub steps_per_call: u32,
 }
 
 impl RedisSemanticStore {
-    /// A store that keeps at most `cap` entries per namespace (plan default 1000).
-    pub fn new(client: RedisClient, keys: KeySpace, cap: usize) -> RedisSemanticStore {
+    /// A store that keeps at most `cap` entries per namespace (plan default 1000); `flush_scan`
+    /// bounds each slice of a team flush.
+    pub fn new(
+        client: RedisClient,
+        keys: KeySpace,
+        cap: usize,
+        flush_scan: FlushScan,
+    ) -> RedisSemanticStore {
         RedisSemanticStore {
             client,
             keys,
@@ -36,16 +52,19 @@ impl RedisSemanticStore {
             read: Script::new(include_str!("lua/semantic_read.lua")),
             payloads: Script::new(include_str!("lua/semantic_payloads.lua")),
             delete: Script::new(include_str!("lua/semantic_delete.lua")),
+            flush: Script::new(include_str!("lua/semantic_flush.lua")),
+            flush_scan,
         }
     }
 
-    /// The keys of one namespace: `{prefix}sem:{ns:<team>.<digest>}:<part>`; they share a slot.
+    /// The keys of one namespace: `{prefix}sem:{team:<team>}:<digest>:<part>`. Every namespace of
+    /// a team shares the team's hash tag, so one slot holds them and a team flush finds them.
     fn key(&self, ns: &Namespace, part: &str) -> String {
         self.keys.scoped(
             "sem",
-            "ns",
-            &format!("{}.{}", ns.team, ns.digest_hex()),
-            &[part],
+            "team",
+            &ns.team.to_string(),
+            &[&ns.digest_hex(), part],
         )
     }
 
@@ -192,6 +211,10 @@ impl SemanticStore for RedisSemanticStore {
                 .map_err(error)
         })
     }
+
+    fn flush_team<'a>(&'a self, team: TeamId) -> BoxFuture<'a, Result<u64, SemanticError>> {
+        Box::pin(self.flush(team))
+    }
 }
 
 fn error(error: RedisError) -> SemanticError {
@@ -242,4 +265,56 @@ fn pairs(reply: ::redis::Value) -> Result<Vec<(EntryId, Vec<f32>)>, SemanticErro
         }
     }
     Ok(out)
+}
+
+impl RedisSemanticStore {
+    async fn flush(&self, team: TeamId) -> Result<u64, SemanticError> {
+        let team = team.to_string();
+        let anchor = self.keys.scoped("sem", "team", &team, &["flush"]);
+        let base = self.keys.scoped("sem", "team", &team, &[""]);
+        let glob = format!("{}*", glob_literal(&base));
+        let mut cursor = b"0".to_vec();
+        let mut removed = 0_u64;
+        loop {
+            let reply = self
+                .client
+                .eval(
+                    &self.flush,
+                    std::slice::from_ref(&anchor),
+                    &[
+                        cursor,
+                        glob.clone().into_bytes(),
+                        self.flush_scan.count.to_string().into_bytes(),
+                        self.flush_scan.steps_per_call.to_string().into_bytes(),
+                    ],
+                )
+                .await
+                .map_err(error)?;
+            let ::redis::Value::Array(items) = reply else {
+                return Err(unreadable());
+            };
+            let Ok([::redis::Value::BulkString(next), ::redis::Value::Int(slice)]) =
+                <[::redis::Value; 2]>::try_from(items)
+            else {
+                return Err(unreadable());
+            };
+            removed += u64::try_from(slice).map_err(|_| unreadable())?;
+            if next == b"0" {
+                return Ok(removed);
+            }
+            cursor = next;
+        }
+    }
+}
+
+/// `text` with the characters of a Redis glob made literal.
+fn glob_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }

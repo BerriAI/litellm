@@ -13,7 +13,10 @@ use litellm_ports::clock::Clock;
 use litellm_ports::egress::Egress;
 use url::Url;
 
-use crate::object::{Backend, MetaNames, ObjectCache, credential_error, sha256_hex};
+use crate::object::{
+    Backend, ListPage, MetaNames, ObjectCache, ObjectLimits, credential_error, elements,
+    first_element, listing_text, query_encode, sha256_hex,
+};
 
 const SERVICE: &str = "s3";
 const CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
@@ -44,7 +47,7 @@ impl S3CacheStore {
         auth: Arc<AwsAuth>,
         egress: Arc<dyn Egress>,
         clock: Arc<dyn Clock>,
-        max_object_bytes: usize,
+        limits: ObjectLimits,
     ) -> S3CacheStore {
         ObjectCache::with_backend(
             S3Backend {
@@ -54,8 +57,48 @@ impl S3CacheStore {
             },
             egress,
             clock,
-            max_object_bytes,
+            limits,
         )
+    }
+}
+
+impl S3Backend {
+    fn base(&self) -> String {
+        format!(
+            "{}/{}",
+            self.cfg.endpoint.origin().ascii_serialization(),
+            self.cfg.bucket
+        )
+    }
+
+    /// The request to `uri`, carrying its payload hash and signed; nothing unsigned is returned.
+    async fn signed(
+        &self,
+        method: Method,
+        uri: String,
+        headers: Vec<(HeaderName, String)>,
+        body: Bytes,
+    ) -> Result<Request<Bytes>, CacheError> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(CONTENT_SHA256, sha256_hex(&body));
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        let mut request = builder
+            .body(body)
+            .map_err(|_| CacheError::Backend("the request is not valid".to_owned()))?;
+        self.auth
+            .sign(
+                &mut request,
+                SERVICE,
+                &self.cfg.region,
+                SystemTime::from(self.clock.now()),
+            )
+            .await
+            .map_err(|error| credential_error(&error))?;
+        Ok(request)
     }
 }
 
@@ -67,6 +110,36 @@ impl Backend for S3Backend {
         }
     }
 
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        marker: Option<&'a str>,
+        page_size: usize,
+    ) -> BoxFuture<'a, Result<Request<Bytes>, CacheError>> {
+        let mut query = format!(
+            "list-type=2&max-keys={page_size}&prefix={}",
+            query_encode(prefix)
+        );
+        if let Some(token) = marker {
+            query.push_str(&format!("&continuation-token={}", query_encode(token)));
+        }
+        let uri = format!("{}?{query}", self.base());
+        Box::pin(self.signed(Method::GET, uri, Vec::new(), Bytes::new()))
+    }
+
+    fn parse_page(&self, body: &[u8]) -> Result<ListPage, CacheError> {
+        let text = listing_text(body)?;
+        let truncated = first_element(text, "IsTruncated").as_deref() == Some("true");
+        let next = first_element(text, "NextContinuationToken").filter(|_| truncated);
+        if truncated && next.is_none() {
+            return Err(CacheError::Corrupt);
+        }
+        Ok(ListPage {
+            names: elements(text, "Key"),
+            next,
+        })
+    }
+
     fn request<'a>(
         &'a self,
         method: Method,
@@ -74,33 +147,7 @@ impl Backend for S3Backend {
         headers: Vec<(HeaderName, String)>,
         body: Bytes,
     ) -> BoxFuture<'a, Result<Request<Bytes>, CacheError>> {
-        Box::pin(async move {
-            let uri = format!(
-                "{}/{}/{}",
-                self.cfg.endpoint.origin().ascii_serialization(),
-                self.cfg.bucket,
-                encode_s3_key(name)
-            );
-            let mut builder = Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(CONTENT_SHA256, sha256_hex(&body));
-            for (name, value) in headers {
-                builder = builder.header(name, value);
-            }
-            let mut request = builder
-                .body(body)
-                .map_err(|_| CacheError::Backend("the request is not valid".to_owned()))?;
-            self.auth
-                .sign(
-                    &mut request,
-                    SERVICE,
-                    &self.cfg.region,
-                    SystemTime::from(self.clock.now()),
-                )
-                .await
-                .map_err(|error| credential_error(&error))?;
-            Ok(request)
-        })
+        let uri = format!("{}/{}", self.base(), encode_s3_key(name));
+        Box::pin(self.signed(method, uri, headers, body))
     }
 }

@@ -15,6 +15,9 @@ use litellm_app::admission::{
     AdmissionFailure, AdmissionShape, CallPlan, SessionLimits, SettleError, SettleRetry, Ticket,
 };
 use litellm_app::auth::{Credentials, Principal, RequestContext};
+use litellm_app::cache::semantic::{
+    Embed, NoSemantic, QueryEmbedding, SemanticCache, SemanticConfig, SemanticLayer, SemanticLookup,
+};
 use litellm_app::cache::{
     Bypass, CacheControls, CacheDecision, CacheRequest, CachedResponse, KeyedControls, MissReason,
 };
@@ -213,6 +216,8 @@ struct SeenCache {
     seen: Arc<Mutex<Vec<CacheSeen>>>,
     slot: Arc<Mutex<Option<CachedResponse>>>,
     reuse: Arc<AtomicBool>,
+    /// A miss reports that the lookup ran (`NotFound`) instead of that the group does not cache.
+    runs: Arc<AtomicBool>,
 }
 
 impl CallCache for SeenCache {
@@ -242,6 +247,7 @@ impl CallCache for SeenCache {
                 provider: STUB.to_owned(),
                 entry: Box::new(entry),
             },
+            _ if self.runs.load(Ordering::SeqCst) => CacheDecision::Miss(MissReason::NotFound),
             _ => CacheDecision::Miss(MissReason::NotEnabled),
         };
         Box::pin(std::future::ready(decision))
@@ -571,6 +577,41 @@ impl HealthStore for Store {
     }
 }
 
+/// The semantic layer of the rig's services: swappable, so a test installs one after the rig is
+/// built. It starts as `NoSemantic`.
+pub(crate) struct SemanticSlot(Mutex<Arc<dyn SemanticLayer>>);
+
+impl SemanticSlot {
+    fn current(&self) -> Arc<dyn SemanticLayer> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl SemanticLayer for SemanticSlot {
+    fn lookup<'a>(
+        &'a self,
+        p: &'a Principal,
+        req: CacheRequest<'a>,
+        controls: &'a CacheControls,
+        embed: Embed<'a>,
+    ) -> BoxFuture<'a, SemanticLookup> {
+        let inner = self.current();
+        Box::pin(async move { inner.lookup(p, req, controls, embed).await })
+    }
+
+    fn store<'a>(
+        &'a self,
+        p: &'a Principal,
+        req: CacheRequest<'a>,
+        controls: &'a CacheControls,
+        query: &'a QueryEmbedding,
+        response: &'a CachedResponse,
+    ) -> BoxFuture<'a, ()> {
+        let inner = self.current();
+        Box::pin(async move { inner.store(p, req, controls, query, response).await })
+    }
+}
+
 pub(crate) struct Rig {
     pub(crate) stack: Stack,
     pub(in crate::app) pipe: Pipe,
@@ -593,6 +634,10 @@ pub(crate) struct Rig {
     pub(in crate::app) store_counts: Arc<StoreCounts>,
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
+    /// The semantic layer the services use; `NoSemantic` until a test installs one.
+    pub(in crate::app) semantic: Arc<SemanticSlot>,
+    pub(in crate::app) semantic_sealer: Arc<TeamSealer<KeyRing, PgTeamDekRepo>>,
+    pub(in crate::app) cache_runs: Arc<AtomicBool>,
     pub(in crate::app) settle_retries: Arc<AtomicU64>,
     pub(in crate::app) settled: Arc<Mutex<Vec<SettleItem>>>,
     pub(in crate::app) dropped_at_settle: Arc<Mutex<Vec<usize>>>,
@@ -686,6 +731,61 @@ pub(crate) fn closed_base() -> Url {
 
 pub(in crate::app) fn base_of(addr: SocketAddr) -> Url {
     Url::parse(&format!("http://{addr}/v1")).unwrap()
+}
+
+impl Rig {
+    /// Installs a real semantic cache over `store`, sealed with the rig's team keys, and makes
+    /// the exact cache report that its lookups ran, as a cache of a caching group does.
+    pub(in crate::app) fn install_semantic(
+        &self,
+        store: Arc<dyn litellm_ports::semantic_cache::SemanticStore>,
+    ) {
+        let layer = SemanticCache::new(
+            store,
+            Arc::clone(&self.semantic_sealer),
+            self.stack.running.handle.clone(),
+            Arc::new(SystemClock),
+            Arc::new(Unlimited),
+            SemanticConfig {
+                max_query_bytes: 4096,
+                max_payload_bytes: 65_536,
+                candidates: 3,
+                embed_timeout: Duration::from_secs(10),
+            },
+        );
+        *self
+            .semantic
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(layer);
+        self.cache_runs.store(true, Ordering::SeqCst);
+    }
+
+    /// A gateway-wide group served by the embeddings stub, granted to the caller.
+    pub(in crate::app) async fn semantic_embedder(&self) -> ModelGroupId {
+        let group = self
+            .group("embedder", ModelGroupKind::Exact, Default::default())
+            .await;
+        self.deployment(group, STUB_EMBED, closed_base(), "text-embedding-3-small")
+            .await;
+        group
+    }
+}
+
+/// Retention that limits nothing.
+struct Unlimited;
+
+impl litellm_ports::cache::RetentionSource for Unlimited {
+    fn limits<'a>(
+        &'a self,
+        _: litellm_domain::ids::OrgId,
+        _: litellm_domain::ids::TeamId,
+    ) -> BoxFuture<
+        'a,
+        Result<litellm_domain::cache::RetentionLimits, litellm_ports::cache::RetentionError>,
+    > {
+        Box::pin(async { Ok(litellm_domain::cache::RetentionLimits::default()) })
+    }
 }
 
 impl Rig {
@@ -865,6 +965,8 @@ impl Rig {
         let cache_seen = Arc::new(Mutex::new(Vec::new()));
         let cache_slot = Arc::new(Mutex::new(None));
         let cache_reuse = Arc::new(AtomicBool::new(false));
+        let cache_runs = Arc::new(AtomicBool::new(false));
+        let semantic = Arc::new(SemanticSlot(Mutex::new(Arc::new(NoSemantic))));
         let settle_retries = Arc::new(AtomicU64::new(0));
         let settled = Arc::new(Mutex::new(Vec::new()));
         let dropped_at_settle = Arc::new(Mutex::new(Vec::new()));
@@ -920,6 +1022,7 @@ impl Rig {
                 KeySpace::new(health_redis.prefix()),
             )),
         };
+        let semantic_sealer = Arc::clone(&team_sealer);
         let bindings_sealer: Arc<dyn litellm_app::resources::BindingSealer> = team_sealer;
         let resources_repo = Arc::new(litellm_infra_postgres::resources::PgResourceRepo::new(
             &stack.pools,
@@ -993,8 +1096,9 @@ impl Rig {
                 seen: Arc::clone(&cache_seen),
                 slot: Arc::clone(&cache_slot),
                 reuse: Arc::clone(&cache_reuse),
+                runs: Arc::clone(&cache_runs),
             }),
-            semantic: Arc::new(litellm_app::cache::semantic::NoSemantic),
+            semantic: Arc::clone(&semantic) as Arc<dyn SemanticLayer>,
             plugins: Arc::from(plugins),
             guardrails: Arc::clone(&guardrails) as Arc<dyn GuardrailBinder>,
             prompts: Arc::new(RepoPromptExpander::new(
@@ -1060,6 +1164,9 @@ impl Rig {
             stub_media,
             cache_slot,
             cache_reuse,
+            semantic,
+            semantic_sealer,
+            cache_runs,
             settle_retries,
             settled,
             dropped_at_settle,

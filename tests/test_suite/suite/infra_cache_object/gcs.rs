@@ -24,7 +24,7 @@ fn store_for(
         Arc::new(StaticToken(token)),
         egress_to(&endpoint).unwrap(),
         clock,
-        1 << 20,
+        super::limits(1 << 20),
     )
 }
 
@@ -91,6 +91,36 @@ async fn gcs_requests_use_their_credential_chain() {
         let text = format!("{}{error:?}{none:?}", logs.text());
         for secret in [fake_gcs::TOKEN, "not-the-token"] {
             assert!(!text.contains(secret), "{secret} leaked");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gcs_team_flush_walks_listing_pages_and_removes_only_that_team() {
+    bounded(async {
+        let server = fake_gcs::start().await.unwrap();
+        let store = store_for(&server, Ok(fake_gcs::TOKEN), clock_at(0));
+        super::team_flush_contract(
+            &store,
+            || server.paths(),
+            |status| match status {
+                Some(code) => server.answer_status(code),
+                None => server.answer_ok(),
+            },
+        )
+        .await;
+        let lists: Vec<_> = server
+            .received()
+            .into_iter()
+            .filter(|r| r.method == axum::http::Method::GET && r.uri.contains("prefix="))
+            .collect();
+        assert!(lists.len() >= 3);
+        for list in lists {
+            assert_eq!(
+                list.headers["authorization"],
+                format!("Bearer {}", fake_gcs::TOKEN).as_str()
+            );
         }
     })
     .await;

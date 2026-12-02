@@ -20,6 +20,7 @@ mod rerank_ocr;
 mod search;
 mod search_allowances;
 mod search_call;
+mod semantic;
 mod services;
 mod session_summary;
 mod utils;
