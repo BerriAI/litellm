@@ -596,3 +596,265 @@ pub(crate) fn agents_admin_without_pipeline<S: ChunkSealer + 'static>(
 ) -> Router {
     agents_admin_routes(parts, NoPipelineEmbedder)
 }
+
+const CACHE_STEP: &str = "cache_backends";
+
+/// The L2 of the response cache: Redis, or the object store `[cache.object]` names.
+pub(crate) enum L2Store {
+    Redis(litellm_infra_redis::RedisCache),
+    S3(litellm_infra_cache_object::S3CacheStore),
+    Gcs(litellm_infra_cache_object::GcsCacheStore),
+    AzureBlob(litellm_infra_cache_object::AzureBlobCacheStore),
+}
+
+impl litellm_ports::cache::CacheStore for L2Store {
+    async fn get(
+        &self,
+        k: &litellm_ports::cache::CacheKey,
+    ) -> Result<Option<litellm_ports::cache::CacheEntry>, litellm_ports::cache::CacheError> {
+        match self {
+            L2Store::Redis(store) => store.get(k).await,
+            L2Store::S3(store) => store.get(k).await,
+            L2Store::Gcs(store) => store.get(k).await,
+            L2Store::AzureBlob(store) => store.get(k).await,
+        }
+    }
+
+    async fn put(
+        &self,
+        k: &litellm_ports::cache::CacheKey,
+        e: litellm_ports::cache::CacheEntry,
+    ) -> Result<(), litellm_ports::cache::CacheError> {
+        match self {
+            L2Store::Redis(store) => store.put(k, e).await,
+            L2Store::S3(store) => store.put(k, e).await,
+            L2Store::Gcs(store) => store.put(k, e).await,
+            L2Store::AzureBlob(store) => store.put(k, e).await,
+        }
+    }
+
+    async fn delete(
+        &self,
+        k: &litellm_ports::cache::CacheKey,
+    ) -> Result<(), litellm_ports::cache::CacheError> {
+        match self {
+            L2Store::Redis(store) => store.delete(k).await,
+            L2Store::S3(store) => store.delete(k).await,
+            L2Store::Gcs(store) => store.delete(k).await,
+            L2Store::AzureBlob(store) => store.delete(k).await,
+        }
+    }
+}
+
+/// The semantic store and the bounds of its layer.
+pub(crate) type SemanticBackend = (
+    Arc<dyn litellm_ports::semantic_cache::SemanticStore>,
+    litellm_app::cache::semantic::SemanticConfig,
+);
+
+/// What `[cache]` selects beyond L1: the L2 store and, when configured, the semantic backend.
+pub(crate) struct CacheBackends {
+    pub(crate) l2: L2Store,
+    pub(crate) semantic: Option<SemanticBackend>,
+}
+
+pub(crate) struct CacheParts<'a> {
+    pub(crate) cfg: &'a crate::config::BootstrapConfig,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) resolver: &'a litellm_infra_secrets::Resolver,
+    pub(crate) redis: &'a litellm_infra_redis::RedisClient,
+    pub(crate) keys: &'a litellm_infra_redis::KeySpace,
+}
+
+/// Builds the L2 and the semantic store of `[cache]`. Credentials are resolved here, once; a
+/// reference that does not resolve stops startup.
+pub(crate) async fn cache_backends(parts: CacheParts<'_>) -> Result<CacheBackends, StartupError> {
+    let clock: Arc<dyn litellm_ports::clock::Clock> = Arc::new(SystemClock);
+    let egress = litellm_infra_integrations_core::EgressFactory::new(
+        Arc::new(parts.http.clone()),
+        litellm_infra_integrations_core::EgressConfig {
+            allow_private: parts.cfg.http.allow_private_nets(),
+            request_timeout: parts.cfg.integrations.request_timeout,
+        },
+    );
+    let section = &parts.cfg.cache;
+    let l2 = match &section.object {
+        None => L2Store::Redis(litellm_infra_redis::RedisCache::new(
+            parts.redis.clone(),
+            parts.keys.clone(),
+        )),
+        Some(object) => object_store(object, &egress, &clock, parts.resolver).await?,
+    };
+    let semantic = match &section.semantic {
+        None => None,
+        Some(semantic) => {
+            let store = semantic_store(semantic, &parts, &egress, &clock).await?;
+            let cfg = litellm_app::cache::semantic::SemanticConfig {
+                max_query_bytes: semantic.max_query_bytes.get(),
+                max_payload_bytes: semantic.max_payload_bytes.get(),
+                candidates: semantic.candidates.get(),
+                embed_timeout: semantic.embed_timeout,
+            };
+            Some((store, cfg))
+        }
+    };
+    Ok(CacheBackends { l2, semantic })
+}
+
+async fn reference(
+    resolver: &litellm_infra_secrets::Resolver,
+    source: &litellm_domain::secret_ref::SecretRef,
+) -> Result<SecretValue, StartupError> {
+    resolver.resolve(source).await.map_err(fail(
+        CACHE_STEP,
+        Exit::Dependency,
+        "secret_resolve_failed",
+    ))
+}
+
+fn egress_to(
+    egress: &litellm_infra_integrations_core::EgressFactory,
+    endpoint: &Url,
+) -> Result<Arc<dyn litellm_ports::egress::Egress>, StartupError> {
+    use litellm_ports::egress::EgressProvider;
+    egress
+        .egress_for(
+            &litellm_domain::integrations::IntegrationScope::Global,
+            endpoint,
+            None,
+        )
+        .map_err(fail(CACHE_STEP, Exit::Config, "cache_endpoint_refused"))
+}
+
+async fn object_store(
+    object: &crate::config::CacheObjectSection,
+    egress: &litellm_infra_integrations_core::EgressFactory,
+    clock: &Arc<dyn litellm_ports::clock::Clock>,
+    resolver: &litellm_infra_secrets::Resolver,
+) -> Result<L2Store, StartupError> {
+    use crate::config::ObjectBackendKind;
+    use litellm_infra_cache_object as store;
+    let sink = egress_to(egress, &object.endpoint)?;
+    let max = object.max_object_bytes.get();
+    let auth_failed = fail(CACHE_STEP, Exit::Dependency, "cache_credentials_invalid");
+    Ok(match object.backend {
+        ObjectBackendKind::S3 => {
+            let region = object.region.clone().unwrap_or_default();
+            let static_keys = match (&object.access_key_id, &object.secret_access_key) {
+                (Some(id), Some(secret)) => {
+                    let token = match &object.session_token {
+                        Some(token) => Some(reference(resolver, token).await?),
+                        None => None,
+                    };
+                    Some((
+                        reference(resolver, id).await?.expose().to_owned(),
+                        reference(resolver, secret).await?,
+                        token,
+                    ))
+                }
+                _ => None,
+            };
+            let auth = litellm_infra_cloud_auth::aws::AwsAuth::new(
+                litellm_infra_cloud_auth::aws::AwsAuthConfig {
+                    region: region.clone(),
+                    static_keys,
+                    role_arn: None,
+                    external_id: None,
+                },
+            )
+            .map_err(auth_failed)?;
+            L2Store::S3(store::S3CacheStore::new(
+                store::S3Config {
+                    endpoint: object.endpoint.clone(),
+                    region,
+                    bucket: object.bucket.clone(),
+                },
+                Arc::new(auth),
+                sink,
+                Arc::clone(clock),
+                max,
+            ))
+        }
+        ObjectBackendKind::Gcs => {
+            let scopes = [store::gcs::GCS_SCOPE];
+            let auth = match &object.service_account_json {
+                Some(json) => litellm_infra_cloud_auth::gcp::GcpAuth::from_service_account_json(
+                    &reference(resolver, json).await?,
+                    &scopes,
+                ),
+                None => litellm_infra_cloud_auth::gcp::GcpAuth::application_default(&scopes),
+            }
+            .map_err(auth_failed)?;
+            L2Store::Gcs(store::GcsCacheStore::new(
+                store::GcsConfig {
+                    endpoint: object.endpoint.clone(),
+                    bucket: object.bucket.clone(),
+                },
+                Arc::new(auth),
+                sink,
+                Arc::clone(clock),
+                max,
+            ))
+        }
+        ObjectBackendKind::AzureBlob => {
+            let auth = match (&object.tenant_id, &object.client_id, &object.client_secret) {
+                (Some(tenant), Some(client), Some(secret)) => {
+                    litellm_infra_cloud_auth::azure::AzureAuth::client_secret(
+                        tenant,
+                        client,
+                        &reference(resolver, secret).await?,
+                    )
+                }
+                _ => litellm_infra_cloud_auth::azure::AzureAuth::default_chain(),
+            }
+            .map_err(auth_failed)?;
+            L2Store::AzureBlob(store::AzureBlobCacheStore::new(
+                store::AzureBlobConfig {
+                    endpoint: object.endpoint.clone(),
+                    container: object.bucket.clone(),
+                },
+                Arc::new(store::azure_blob::AzureStorageToken(Arc::new(auth))),
+                sink,
+                Arc::clone(clock),
+                max,
+            ))
+        }
+    })
+}
+
+async fn semantic_store(
+    semantic: &crate::config::CacheSemanticSection,
+    parts: &CacheParts<'_>,
+    egress: &litellm_infra_integrations_core::EgressFactory,
+    clock: &Arc<dyn litellm_ports::clock::Clock>,
+) -> Result<Arc<dyn litellm_ports::semantic_cache::SemanticStore>, StartupError> {
+    use crate::config::SemanticBackendKind;
+    use litellm_infra_cache_semantic as store;
+    match (semantic.backend, &semantic.qdrant) {
+        (SemanticBackendKind::Redis, _) => Ok(Arc::new(store::RedisSemanticStore::new(
+            parts.redis.clone(),
+            parts.keys.clone(),
+            semantic.max_entries_per_namespace.get(),
+        ))),
+        (SemanticBackendKind::Qdrant, Some(qdrant)) => {
+            let api_key = match &qdrant.api_key {
+                Some(source) => Some(reference(parts.resolver, source).await?),
+                None => None,
+            };
+            Ok(Arc::new(store::QdrantSemanticStore::new(
+                store::QdrantConfig {
+                    endpoint: qdrant.url.clone(),
+                    collection: qdrant.collection.clone(),
+                    api_key,
+                },
+                egress_to(egress, &qdrant.url)?,
+                Arc::clone(clock),
+            )))
+        }
+        (SemanticBackendKind::Qdrant, None) => Err(fail(
+            CACHE_STEP,
+            Exit::Config,
+            "cache_semantic_qdrant_missing",
+        )("the qdrant section is missing")),
+    }
+}

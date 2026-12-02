@@ -57,6 +57,7 @@ pub mod router_embeddings;
 pub mod sandbox;
 pub mod search;
 pub mod secrets;
+pub mod semantic_cache;
 pub mod session;
 pub mod session_summary;
 pub mod sessions;

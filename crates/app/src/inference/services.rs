@@ -399,6 +399,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub admission: Arc<dyn CallAdmission>,
     pub router: Arc<Router>,
     pub cache: Arc<dyn CallCache>,
+    /// The semantic layer behind the exact cache (§8.5): what answers a near-identical question.
+    pub semantic: Arc<dyn crate::cache::semantic::SemanticLayer>,
     pub plugins: Arc<[PluginBinding]>,
     /// The guardrails of each request, appended to `plugins` when the request is frozen (D8).
     pub guardrails: Arc<dyn GuardrailBinder>,

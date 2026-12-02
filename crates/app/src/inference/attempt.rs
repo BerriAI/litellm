@@ -1336,10 +1336,37 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             body: reusable.clone(),
             complete: true,
         };
-        self.svc
+        let outcome = self
+            .svc
             .cache
             .store_after_commit(&f.principal, *request, controls, &entry, commit)
-            .await
+            .await?;
+        if matches!(outcome, SettleOutcome::Applied { .. }) {
+            self.store_semantic(f, request, controls, &entry).await;
+        }
+        Ok(outcome)
+    }
+
+    /// Writes the result to the semantic layer, under the embedding the lookup made. A request
+    /// that was not embedded (no semantic policy, a subcall, a failed embedding) writes nothing.
+    async fn store_semantic(
+        &self,
+        f: &Frozen<E>,
+        request: &crate::cache::CacheRequest<'_>,
+        controls: &crate::cache::CacheControls,
+        entry: &CachedResponse,
+    ) {
+        let query = f
+            .semantic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(query) = query {
+            self.svc
+                .semantic
+                .store(&f.principal, *request, controls, &query, entry)
+                .await;
+        }
     }
 
     /// The response of a call as it goes to the client and into the store: this call's own

@@ -609,6 +609,7 @@ pub struct GrantBody {
         super::routing::PolicyDefaults,
         super::routing::RoutingFieldsReply,
         super::routing::RoutingPolicyReply,
+        super::routing::SemanticPolicyBody,
         super::sandbox::CreateProfileBody,
         super::sandbox::CreateToolBody,
         super::sandbox::PutProfileBody,

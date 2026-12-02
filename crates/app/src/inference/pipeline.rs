@@ -138,6 +138,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) spent: Arc<Mutex<Spent>>,
     /// The stored-resource state of an endpoint that keeps one (§8.15).
     pub(super) meta: Option<PreparedMeta>,
+    /// The embedding of the final question, made by the semantic lookup and used by the store.
+    pub(super) semantic: Arc<Mutex<Option<crate::cache::semantic::QueryEmbedding>>>,
 }
 
 impl<E: CallEndpoint> Frozen<E> {
@@ -708,6 +710,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             internal: origin.4,
             spent: Arc::default(),
             meta,
+            semantic: Arc::default(),
             client_headers: origin.2,
             request_id: origin.0,
             identities: identities::<E>(&req, &controls),
@@ -1344,6 +1347,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 }
 
+/// Whether a miss came from a lookup that ran, as opposed to one the request or the group skipped.
+fn cache_lookup_ran(reason: MissReason) -> bool {
+    !matches!(
+        reason,
+        MissReason::Bypass | MissReason::NoCache | MissReason::NotEnabled
+    )
+}
+
 /// The outcome of the cache step.
 enum Cached<E: CallEndpoint> {
     Served(CallResponse<E>),
@@ -1365,7 +1376,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let influence = self.plugin_influence(f);
         let request = self.cache_request(f, &keyed, &influence, row);
         let controls = cache_controls(&f.controls);
-        let decision = svc.cache.lookup(&f.principal, request, &controls).await;
+        let mut decision = svc.cache.lookup(&f.principal, request, &controls).await;
+        if let CacheDecision::Miss(reason) = decision
+            && cache_lookup_ran(reason)
+            && f.internal.is_none()
+        {
+            decision = self.semantic_lookup(f, request, &controls, reason).await;
+        }
         let (entry, served_group, provider) = match decision {
             CacheDecision::Hit {
                 entry,
@@ -1374,11 +1391,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 ..
             } => (entry, served_group, provider),
             CacheDecision::Miss(reason) => {
-                let lookup_ran = !matches!(
-                    reason,
-                    MissReason::Bypass | MissReason::NoCache | MissReason::NotEnabled
-                );
-                if lookup_ran {
+                if cache_lookup_ran(reason) {
                     svc.metrics.cache(&self.labels(row, "none"), false);
                 }
                 return Ok(Cached::Miss(ticket));
@@ -1445,6 +1458,44 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             headers,
             body: ResponseBody::Complete(response),
         }))
+    }
+
+    /// The semantic layer after an exact miss (§8.5): the question is embedded as a child of this
+    /// request, so the embedding is admitted and billed like any other call. A call the gateway
+    /// makes for another request never uses the layer. A miss keeps the exact cache's reason.
+    async fn semantic_lookup(
+        &self,
+        f: &Frozen<E>,
+        request: CacheRequest<'_>,
+        controls: &crate::cache::CacheControls,
+        exact: MissReason,
+    ) -> CacheDecision {
+        let runner = crate::subcall::SubCallRunner::new(Arc::clone(&self.svc));
+        let parent = crate::subcall::SubCallParent {
+            principal: Arc::clone(&f.principal),
+            request_id: Some(f.request_id),
+            origin: UsageOrigin::System,
+            cancel: f.cancel.clone(),
+            deadline: f.deadline,
+        };
+        let found = self
+            .svc
+            .semantic
+            .lookup(
+                &f.principal,
+                request,
+                controls,
+                crate::cache::semantic::Embed {
+                    embedder: &runner,
+                    parent: &parent,
+                },
+            )
+            .await;
+        *f.semantic.lock().unwrap_or_else(PoisonError::into_inner) = found.embedded;
+        match found.decision {
+            hit @ CacheDecision::Hit { .. } => hit,
+            CacheDecision::Miss(_) => CacheDecision::Miss(exact),
+        }
     }
 
     /// A mock response (A.3.13.6): no upstream call, the reserved operation settles at zero.
