@@ -15,6 +15,7 @@ from litellm.types.utils import ProviderSpecificModelInfo
 
 _PROVIDER_INFO_ADAPTER: Final = TypeAdapter(ProviderSpecificModelInfo)
 _SPECIAL_HANDLING_ADAPTER: Final = TypeAdapter(Mapping[str, bool])
+_STR_ADAPTER: Final = TypeAdapter(str)
 _STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _MODEL_SPECIAL_HANDLING_ADAPTER: Final = TypeAdapter(Mapping[str, Mapping[str, bool]])
 AcceptedValue: TypeAlias = bool | int | float | str
@@ -70,6 +71,9 @@ class SimpleProviderConfig:
             if "model_unrestricted_params" in data
             else MappingProxyType({})
         )
+        self.messages_base_url: Final[str | None] = (
+            _STR_ADAPTER.validate_python(data["messages_base_url"]) if "messages_base_url" in data else None
+        )
         self.model_special_handling: Final[Mapping[str, Mapping[str, bool]]] = (
             _MODEL_SPECIAL_HANDLING_ADAPTER.validate_python(data["model_special_handling"])
             if "model_special_handling" in data
@@ -82,6 +86,9 @@ class SimpleProviderConfig:
 
     def api_key_from(self, lookup: Callable[[str], str | None]) -> str | None:
         return next(filter(None, map(lookup, self.api_key_envs)), None)
+
+    def default_messages_base_url(self) -> str:
+        return self.messages_base_url or self.base_url
 
     def special_handling_for(self, model: str) -> Mapping[str, bool]:
         key: Final = _matching_model_key(self.model_special_handling, model.removeprefix(f"{self.slug}/"))
