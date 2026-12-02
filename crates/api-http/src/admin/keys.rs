@@ -177,7 +177,7 @@ async fn create<Au: AdminAuthority, K: KeyFlows>(
     Ok(issued(made.key, made.secret.expose()))
 }
 
-#[utoipa::path(post, path = "/admin/v1/agents/{id}/keys", tag = "keys", request_body = CreateBody, params(("id" = String, Path), ("Idempotency-Key" = String, Header, description = "1 to 255 bytes; required")), responses((status = 201, description = "The key acting as the agent; its secret is in this response only", body = crate::admin::openapi::IssuedSecret), (status = 409, description = "secret_already_issued, with the key id", body = crate::admin::openapi::ErrorEnvelope), (status = 422, description = "idempotency_mismatch or validation_failed", body = crate::admin::openapi::ErrorEnvelope), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
+#[utoipa::path(post, path = "/admin/v1/agents/{id}/keys", tag = "keys", operation_id = "agent_keys_create", request_body = CreateBody, params(("id" = String, Path), ("Idempotency-Key" = String, Header, description = "1 to 255 bytes; required")), responses((status = 201, description = "The key acting as the agent; its secret is in this response only", body = crate::admin::openapi::IssuedSecret), (status = 409, description = "secret_already_issued, with the key id", body = crate::admin::openapi::ErrorEnvelope), (status = 422, description = "idempotency_mismatch or validation_failed", body = crate::admin::openapi::ErrorEnvelope), (status = 403, body = crate::admin::openapi::ErrorEnvelope)))]
 async fn create_agent<Au: AdminAuthority, K: KeyFlows>(
     State(st): State<Group<Au, K>>,
     caller: AdminCaller,

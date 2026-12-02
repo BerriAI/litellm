@@ -90,7 +90,14 @@ fn every_broken_rule_is_reported_with_its_field() {
     let paths: Vec<&str> = issues.iter().map(|issue| issue.path).collect();
     assert_eq!(
         paths,
-        ["name", "provider", "account_id", "label", "monthly_fee", "currency"]
+        [
+            "name",
+            "provider",
+            "account_id",
+            "label",
+            "monthly_fee",
+            "currency"
+        ]
     );
 }
 

@@ -47,9 +47,7 @@ fn corrupt(column: &'static str) -> SubscriptionStoreError {
 
 fn write_error(error: sqlx::Error) -> SubscriptionStoreError {
     match &error {
-        sqlx::Error::Database(d)
-            if matches!(d.constraint(), Some(NAME_INDEX | ACCOUNT_INDEX)) =>
-        {
+        sqlx::Error::Database(d) if matches!(d.constraint(), Some(NAME_INDEX | ACCOUNT_INDEX)) => {
             SubscriptionStoreError::Duplicate
         }
         _ => db(error),
