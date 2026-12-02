@@ -3836,15 +3836,14 @@
         },
         "existing": {
           "key": "Assign the budget to an existing key",
-          "customer": "Assign the budget to an existing customer",
-          "tag": "Assign the budget to an existing tag"
+          "customer": "Assign the budget to an existing customer"
         },
         "create": {
           "key": "Or assign it when you create a key",
           "customer": "Or assign it when you create a customer",
           "organization": "Assign the budget when you create an organization",
           "project": "Assign the budget when you create a project",
-          "tag": "Or assign it when you create a tag"
+          "tag": "Assign the budget when you create a tag"
         }
       }
     },

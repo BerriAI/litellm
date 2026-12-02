@@ -11,7 +11,6 @@ export type BudgetExampleTarget = (typeof BUDGET_EXAMPLE_TARGETS)[number];
 export const BUDGET_UPDATE_EXAMPLES = {
   key: curlPost("/key/update", `{"key": "<KEY>", "budget_id": "<BUDGET_ID>"}`),
   customer: curlPost("/customer/update", `{"user_id": "<CUSTOMER_ID>", "budget_id": "<BUDGET_ID>"}`),
-  tag: curlPost("/tag/update", `{"name": "<TAG_NAME>", "budget_id": "<BUDGET_ID>"}`),
 } as const;
 
 export const hasBudgetUpdateExample = (target: BudgetExampleTarget): target is keyof typeof BUDGET_UPDATE_EXAMPLES =>

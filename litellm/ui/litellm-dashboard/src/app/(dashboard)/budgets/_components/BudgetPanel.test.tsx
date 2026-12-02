@@ -102,7 +102,7 @@ describe("Budget Panel", () => {
     ["Customers", ["/customer/update", "/customer/new"]],
     ["Organizations", ["/organization/new"]],
     ["Projects", ["/project/new"]],
-    ["Tags", ["/tag/update", "/tag/new"]],
+    ["Tags", ["/tag/new"]],
   ])("shows on the %s example tab the calls that assign a budget id", async (tab, routes) => {
     const user = userEvent.setup();
     renderPanel();
