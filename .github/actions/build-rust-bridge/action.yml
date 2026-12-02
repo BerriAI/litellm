@@ -61,13 +61,13 @@ runs:
       run: |
         mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
         docker run --rm \
-          --volume "$GITHUB_WORKSPACE:/io" \
+          --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
           --volume "$HOME/.cargo/registry:/root/.cargo/registry" \
           --volume "$HOME/.cargo/git:/root/.cargo/git" \
-          --workdir /io \
+          --workdir "$GITHUB_WORKSPACE" \
           --env CARGO_INCREMENTAL=0 \
           --env CARGO_PROFILE_DEV_DEBUG=0 \
-          --env CARGO_TARGET_DIR=/io/litellm/rust/target \
+          --env CARGO_TARGET_DIR="$GITHUB_WORKSPACE/litellm/rust/target" \
           --env GATEWAY="$GATEWAY" \
           --env HOST_UID="$(id -u)" \
           --env HOST_GID="$(id -g)" \
