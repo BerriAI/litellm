@@ -1,7 +1,9 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import count
 from types import MappingProxyType
 from typing import Final, TypeAlias
 from urllib.parse import quote
@@ -34,6 +36,8 @@ BACKGROUND_RESPONSE_MAX_ACTIVE_POLLS: Final = 1000
 BACKGROUND_RESPONSE_FETCH_TIMEOUT_SECONDS: Final = 10.0
 
 BACKGROUND_RESPONSE_SWEEP_INTERVAL_SECONDS: Final = 120.0
+
+VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE: Final = 4
 
 BACKGROUND_RESPONSE_CREATOR_RETENTION: Final = timedelta(days=30)
 
@@ -444,6 +448,56 @@ async def sweep_vertex_interaction_polls(
         return ()
 
 
+CredentialedCreator: TypeAlias = tuple[BackgroundResponseCreator, Mapping[str, str]]
+
+
+def _lookup_batches(collections: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
+    return (
+        collections[start : start + VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE]
+        for start in range(0, len(collections), VERTEX_SWEEP_CREDENTIAL_LOOKUPS_AT_ONCE)
+    )
+
+
+async def _credentialed_batch(
+    batch: tuple[str, ...],
+    candidates: tuple[BackgroundResponseCreator, ...],
+    poll_headers: VertexPollHeaders,
+    timeout_seconds: float,
+) -> tuple[CredentialedCreator, ...]:
+    found: Final = await asyncio.gather(*(_credential_or_none(poll_headers, url, timeout_seconds) for url in batch))
+    credentials: Final = MappingProxyType(
+        {url: headers for url, headers in zip(batch, found, strict=True) if headers is not None}
+    )
+    return tuple(
+        (creator, credentials[creator.upstream_url]) for creator in candidates if creator.upstream_url in credentials
+    )
+
+
+async def _credentialed_creators(
+    candidates: tuple[BackgroundResponseCreator, ...],
+    poll_headers: VertexPollHeaders,
+    timeout_seconds: float,
+    slots: int,
+) -> AsyncIterator[CredentialedCreator]:
+    collections: Final = tuple(dict.fromkeys(creator.upstream_url for creator in candidates))
+    yielded: Final = count(1)
+    for batch in _lookup_batches(collections):
+        for credentialed in await _credentialed_batch(batch, candidates, poll_headers, timeout_seconds):
+            yield credentialed
+            if next(yielded) >= slots:
+                return
+
+
+async def _first_credentialed(
+    candidates: tuple[BackgroundResponseCreator, ...],
+    poll_headers: VertexPollHeaders,
+    timeout_seconds: float,
+    slots: int,
+) -> tuple[CredentialedCreator, ...]:
+    async with aclosing(_credentialed_creators(candidates, poll_headers, timeout_seconds, slots)) as credentialed:
+        return tuple([creator_and_headers async for creator_and_headers in credentialed])
+
+
 def _resumes_here(
     creator: BackgroundResponseCreator,
     resumable: Callable[[BackgroundResponseCreator], bool],
@@ -460,27 +514,17 @@ async def _sweep_vertex(
     poll_headers: VertexPollHeaders,
     credential_timeout_seconds: float,
 ) -> tuple["asyncio.Task[None]", ...]:
+    slots: Final = poller.free_poll_slots()
+    if slots == 0:
+        return ()
     with background_job_span("sweep_vertex_interaction_polls"):
         now: Final = poller.now()
         unleased: Final = await creators.unleased(now - timedelta(seconds=poller.schedule.timeout_seconds), now)
         candidates: Final = tuple(creator for creator in unleased if _resumes_here(creator, resumable, poller))
         if not candidates:
             return ()
-        collections: Final = tuple(dict.fromkeys(creator.upstream_url for creator in candidates))
-        credentials: Final = MappingProxyType(
-            dict(
-                zip(
-                    collections,
-                    await asyncio.gather(
-                        *(_credential_or_none(poll_headers, url, credential_timeout_seconds) for url in collections)
-                    ),
-                    strict=True,
-                )
-            )
-        )
-        credentialed: Final = tuple(
-            (creator, headers) for creator in candidates if (headers := credentials[creator.upstream_url]) is not None
-        )[: poller.free_poll_slots()]
+        found: Final = await _first_credentialed(candidates, poll_headers, credential_timeout_seconds, slots)
+        credentialed: Final = found[: poller.free_poll_slots()]
         taken: Final = await asyncio.gather(
             *(creators.take_lease(creator.response_id, now, poller.lease_until()) for creator, _ in credentialed)
         )
