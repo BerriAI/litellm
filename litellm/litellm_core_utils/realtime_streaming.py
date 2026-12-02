@@ -25,7 +25,9 @@ from litellm.constants import (
     REALTIME_OVER_TOKEN_LIMIT_CLOSE_CODE,
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_REFUSAL_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
+    REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.core_helpers import (
@@ -33,10 +35,15 @@ from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     json_contains,
     require_attributes,
+    require_get,
+    subscript,
     without,
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
+from litellm.llms.base_llm.realtime.transcription_protocol import (
+    SESSION_UPDATE_EVENT_TYPES,
+    RealtimeTranscriptionProtocolError,
+)
 from litellm.llms.base_llm.realtime.transformation import (
     BaseRealtimeConfig,
     RealtimeBackend,
@@ -541,9 +548,10 @@ class RealTimeStreaming:
         self.backend_ws = backend_ws
         self.logging_obj = logging_obj
         self._logging_worker = logging_worker
-        self.messages: list[OpenAIRealtimeEvents] = []
+        self.messages: list[object] = []
         self._backend_sent_frames: bool = False
         self._backend_sent_non_error_frames: bool = False
+        self._backend_error_before_session: object = None
         self.input_message: dict = {}
         self.input_messages: list[dict[str, str]] = []
         self.session_tools: list[dict] = []
@@ -685,30 +693,36 @@ class RealTimeStreaming:
 
     def _should_store_message(
         self,
-        message_obj: Mapping[str, object],
+        message_obj: object,
     ) -> bool:
-        _msg_type: Final = message_obj["type"] if "type" in message_obj else None
+        _msg_type: Final = subscript(message_obj, "type") if json_contains(message_obj, "type") else None
         if self.logged_real_time_event_types == "*":
             return True
         if isinstance(_msg_type, str) and _msg_type in self.logged_real_time_event_types:
             return True
         return False
 
+    @classmethod
+    def _logged_event_record_type(cls, event_type: object) -> Callable[..., Mapping[str, object]]:
+        if event_type in cls._SESSION_EVENT_TYPES:
+            return OpenAIRealtimeStreamSessionEvents
+        return OpenAIRealtimeStreamResponseBaseObject
+
     def store_message(self, message: str | bytes | dict[str, object] | OpenAIRealtimeEvents):
         """Store message in list"""
         if isinstance(message, bytes):
             message = message.decode("utf-8")
-        message_obj: Final = cast(dict[str, Any], message if isinstance(message, dict) else json.loads(message))
-        self._collect_tool_calls_from_response_done(message_obj)
+        message_obj: Final = _DECODED_JSON.validate_python(
+            message if isinstance(message, dict) else json.loads(message)
+        )
+        message_fields: Final = as_str_mapping(message_obj)
+        if message_fields is not None:
+            self._collect_tool_calls_from_response_done(message_fields)
         if not self._should_store_message(message_obj):
             return
         try:
-            event_type: Final = decoded_json_object(message_obj).get("type", "")
-            if event_type in self._SESSION_EVENT_TYPES:
-                typed_obj: OpenAIRealtimeEvents = OpenAIRealtimeStreamSessionEvents(**message_obj)
-            else:
-                # Catch-all base object so unknown/new event names never raise.
-                typed_obj = OpenAIRealtimeStreamResponseBaseObject(**message_obj)
+            fields: Final = decoded_json_object(message_obj)
+            typed_obj: Final = self._logged_event_record_type(fields.get("type", ""))(**fields)
         except Exception as e:
             verbose_logger.debug("Error parsing message for logging: %s", e)
             self.messages.append(message_obj)
@@ -798,13 +812,10 @@ class RealTimeStreaming:
             if self._should_store_message(event_obj):
                 return
             self.messages.append(
-                cast(
-                    OpenAIRealtimeEvents,
-                    {
-                        "type": "conversation.item.input_audio_transcription.completed",
-                        "usage": usage,
-                    },
-                )
+                {
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "usage": usage,
+                }
             )
         except (AttributeError, TypeError):
             pass
@@ -867,6 +878,10 @@ class RealTimeStreaming:
         if self.logging_obj:
             if self._usage_meter is not None:
                 self.logging_obj.model_call_details[REALTIME_METERED_USAGE_KEY] = self._usage_meter.snapshot()
+            if self.provider_config is not None:
+                self.logging_obj.model_call_details[REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY] = (
+                    self.provider_config.transcription_addon_pricing_models()
+                )
             if self.input_messages:
                 self.logging_obj.model_call_details["messages"] = self.input_messages
             if self.session_tools or self.tool_calls:
@@ -995,11 +1010,11 @@ class RealTimeStreaming:
         if self._translation_usage_finalized:
             return
         for event in self.messages:
-            if event.get("type") != "session.closed":
+            if require_get(event).get("type") != "session.closed":
                 continue
-            if (event_usage := as_str_mapping(event.get("usage"))) is not None and normalized_audio_duration_seconds(
-                event_usage.get("output_seconds")
-            ) is not None:
+            if (
+                event_usage := as_str_mapping(require_get(event).get("usage"))
+            ) is not None and normalized_audio_duration_seconds(event_usage.get("output_seconds")) is not None:
                 self._translation_usage_finalized = True
                 return
         if self._listens_only and self._is_translation_session:
@@ -1558,7 +1573,7 @@ class RealTimeStreaming:
             return self._event_normalizer.normalize(event)
         return event
 
-    def _event_to_client_json(self, event: dict) -> str:
+    def _event_to_client_json(self, event: dict[str, object]) -> str:
         return json.dumps(self._session_event_for_client(self._normalize_event_for_ga_client(event)))
 
     def _session_event_for_client(self, event: Mapping[str, object]) -> Mapping[str, object]:
@@ -1666,28 +1681,31 @@ class RealTimeStreaming:
         await asyncio.sleep(REALTIME_OVER_LIMIT_USAGE_WAIT_SECONDS)
         await self.backend_ws.close()
 
-    async def _dropped_after_token_limit_end(self, frame: object) -> bool:
+    async def _dropped_after_token_limit_end(self, frame: object, *, logged: bool = False) -> bool:
         if not self._ended_over_token_limit:
             return False
         event: Final = as_str_mapping(frame)
         if event is None:
             return True
         if self._turn_limits is not None:
-            await self._count_billed_frame(event, self._turn_limits)
+            await self._count_billed_frame(event, self._turn_limits, logged=logged)
         if self._over_limit_usage_wait is not None and event.get("type") == "response.done":
             await self.backend_ws.close()
         return True
 
-    async def _count_billed_frame(self, event: Mapping[str, object], turn_limits: RealtimeTurnLimits) -> None:
+    async def _count_billed_frame(
+        self, event: Mapping[str, object], turn_limits: RealtimeTurnLimits, *, logged: bool = False
+    ) -> None:
         event_type: Final = event.get("type")
         is_transcription: Final = (
             self._is_transcription_session and event_type == "conversation.item.input_audio_transcription.completed"
         )
         if event_type != "response.done" and not is_transcription:
             return
-        self.store_message(dict(event))
-        if is_transcription:
-            self._capture_transcription_usage(dict(event))
+        if not logged:
+            self.store_message(dict(event))
+            if is_transcription:
+                self._capture_transcription_usage(dict(event))
         await turn_limits.charge(event)
 
     async def _forward_unparsed_backend_frame(self, raw_response: str) -> None:
@@ -1996,8 +2014,11 @@ class RealTimeStreaming:
         self.current_delta_type = returned_object["current_delta_type"]
         self.session_configuration_request = returned_object["session_configuration_request"]
         events: Final = transformed_response if isinstance(transformed_response, list) else [transformed_response]
-        for event in events:
-            if await self._dropped_after_token_limit_end(event) or self._should_drop_event_from_client(event):
+        logged_before_send: Final = self._log_transcriptions_before_sending(events)
+        for index, event in enumerate(events):
+            if await self._dropped_after_token_limit_end(
+                event, logged=index in logged_before_send
+            ) or self._should_drop_event_from_client(event):
                 continue
             if isinstance(event, dict):
                 self._detect_transcription_session_from_backend(event)
@@ -2040,9 +2061,6 @@ class RealTimeStreaming:
             ## GUARDRAIL: run on transcription events in provider_config path too
             if isinstance(event, dict) and event.get("type") == "conversation.item.input_audio_transcription.completed":
                 transcript = event.get("transcript", "")
-                self._collect_user_input_from_backend_event(cast(dict, event))
-                self.store_message(event_str)
-                self._capture_transcription_usage(event)
                 await self._send_event_to_client(event, event_str)
                 if await self._session_ended_by_transcription_limits(event):
                     continue
@@ -2054,6 +2072,23 @@ class RealTimeStreaming:
             self.store_message(event_str)
             await self._charge_finished_turn(event)
             await self._send_event_to_client(event, event_str)
+
+    def _log_transcriptions_before_sending(self, events: Sequence[object]) -> frozenset[int]:
+        if self._ended_over_token_limit:
+            return frozenset()
+        mappings: Final = tuple((index, as_str_mapping(event)) for index, event in enumerate(events))
+        transcriptions: Final = tuple(
+            (index, event)
+            for index, event in mappings
+            if event is not None
+            and event.get("type") == "conversation.item.input_audio_transcription.completed"
+            and not self._should_drop_event_from_client(event)
+        )
+        for _, transcription in transcriptions:
+            self._collect_user_input_from_backend_event(transcription)
+            self.store_message(dict(transcription))
+            self._capture_transcription_usage(transcription)
+        return frozenset(index for index, _ in transcriptions)
 
     async def _complete_deferred_backend_setup(self) -> None:
         if not self._uses_deferred_backend_setup() or self._backend_setup_complete:
@@ -2142,8 +2177,7 @@ class RealTimeStreaming:
                     continue
             else:
                 event = self._parse_backend_event(raw_response)
-                if event is None or event.get("type") != "error":
-                    self._backend_sent_non_error_frames = True
+                self._note_backend_event(event)
                 if event is None:
                     await self._forward_unparsed_backend_frame(raw_response)
                     continue
@@ -2182,6 +2216,12 @@ class RealTimeStreaming:
                     json.dumps(self._session_event_for_client(self._without_refused_turn_output(translated)))
                 )
 
+    def _note_backend_event(self, event: Mapping[str, object] | None) -> None:
+        if event is None or event.get("type") != "error":
+            self._backend_sent_non_error_frames = True
+        elif not self._backend_sent_non_error_frames and self._backend_error_before_session is None:
+            self._backend_error_before_session = event.get("error")
+
     async def backend_to_client_send_messages(self) -> BackendClose:
         import websockets
 
@@ -2193,14 +2233,14 @@ class RealTimeStreaming:
             else:
                 verbose_logger.exception("Connection closed in backend to client send messages - %s", e)
             close: Final = backend_close_from(e)
-            await self._end_backend_session(e if self._backend_refused_session(close) else None)
+            await self._end_backend_session(self._upstream_refusal(e) if self._backend_refused_session(close) else None)
             return OVER_TOKEN_LIMIT_CLOSE if self._ended_over_token_limit else close
         except asyncio.CancelledError:
-            await self._end_backend_session(None)
+            await self._end_backend_session(self._refusal_before_relay_ended())
             raise
         except Exception as e:
             verbose_logger.exception("Error in backend to client send messages: %s", e)
-            await self._end_backend_session(None)
+            await self._end_backend_session(self._refusal_before_relay_ended())
             return BackendClose(code=1011, reason="proxy failed while relaying the upstream websocket")
 
     def _backend_refused_session(self, close: BackendClose) -> bool:
@@ -2224,6 +2264,26 @@ class RealTimeStreaming:
                 await self._turn_limits.charge(event)
         await self._log_session_end(transport_refusal)
 
+    def _upstream_refusal(self, close: Exception) -> Exception:
+        error_before_session: Final = self._error_before_session()
+        return close if error_before_session is None else error_before_session
+
+    def _refusal_before_relay_ended(self) -> Exception | None:
+        return None if self._backend_sent_non_error_frames else self._error_before_session()
+
+    def _error_before_session(self) -> Exception | None:
+        from litellm.responses.streaming_iterator import map_stream_error_to_exception
+
+        if self._backend_error_before_session is None:
+            return None
+        provider: Final = self.logging_obj.model_call_details.get("custom_llm_provider")
+        return map_stream_error_to_exception(
+            self._backend_error_before_session,
+            model=self.model,
+            custom_llm_provider=provider if isinstance(provider, str) else "",
+            logging_obj=self.logging_obj,
+        )
+
     async def _log_session_end(self, transport_refusal: Exception | None) -> None:
         provider_refusal: Final = None if self.provider_config is None else self.provider_config.session_refusal()
         refusal: Final = provider_refusal or transport_refusal
@@ -2239,6 +2299,7 @@ class RealTimeStreaming:
             self.logging_obj.dispatch_failure_handlers(error, traceback.format_exc(), prefer_async_handlers=True)
         )
         self.logging_obj.model_call_details[REALTIME_SESSION_FAILURE_LOGGED_KEY] = True
+        self.logging_obj.model_call_details[REALTIME_SESSION_REFUSAL_KEY] = error
 
     @staticmethod
     def detect_beta_header(websocket: object) -> bool:
@@ -2411,7 +2472,7 @@ class RealTimeStreaming:
         }
 
     @staticmethod
-    def _translate_event_to_beta(event: dict) -> dict | None:
+    def _translate_event_to_beta(event: dict) -> dict[str, object] | None:
         """Translate a single GA event dict to its beta equivalent.
 
         Returns None when the event must be dropped (the GA-only
@@ -2653,7 +2714,7 @@ class RealTimeStreaming:
                     should_send_setup_before_buffered_messages = (
                         not self._backend_setup_complete
                         and not self._flushing_pending_messages_until_setup
-                        and msg_type == "session.update"
+                        and msg_type in SESSION_UPDATE_EVENT_TYPES
                     )
                     if not should_send_setup_before_buffered_messages:
                         self._buffer_pending_message_until_setup(message)

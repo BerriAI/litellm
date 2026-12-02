@@ -60,6 +60,7 @@ from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
 
 if TYPE_CHECKING:
+    from litellm.caching.in_memory_cache import InMemoryCache
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
     from litellm.types.llms.openai import AllMessageValues
 
@@ -524,17 +525,33 @@ def _sends_strict(tool: Mapping[str, object], supports_strict_tools: bool) -> bo
     return supports_strict_tools and bool(_TOOL_SPEC_ADAPTER.validate_python(tool["function"]).get("strict"))
 
 
+def _without_strict_tools(params: Mapping[str, object], supports_strict_tools: bool) -> Mapping[str, object] | None:
+    tools: Final = _TOOLS_ADAPTER.validate_python(params.get("tools") or ())
+    if not any(_sends_strict(tool, supports_strict_tools) for tool in tools):
+        return None
+    return {**params, "tools": [_without_strict(tool) for tool in tools]}
+
+
 def bedrock_strict_tools_fallback(
     model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> NativeOutputFallback | None:
-    tools: Final = _TOOLS_ADAPTER.validate_python(optional_params.get("tools", ()))
     supports_strict_tools: Final = bedrock_converse_supports_strict_tools(
         bedrock_capability_model(model, litellm_params.get("base_model"))
     )
-    if not any(_sends_strict(tool, supports_strict_tools) for tool in tools):
+    extra_body: Final = optional_params.get("extra_body")
+    extra_body_without_strict: Final = (
+        _without_strict_tools(_JSON_OBJECT.validate_python(extra_body), supports_strict_tools)
+        if isinstance(extra_body, Mapping)
+        else None
+    )
+    without_strict: Final = _without_strict_tools(optional_params, supports_strict_tools)
+    if without_strict is None and extra_body_without_strict is None:
         return None
     return NativeOutputFallback(
-        optional_params={**optional_params, "tools": [_without_strict(tool) for tool in tools]},
+        optional_params={
+            **(optional_params if without_strict is None else without_strict),
+            **({} if extra_body_without_strict is None else {"extra_body": extra_body_without_strict}),
+        },
         litellm_params=litellm_params,
     )
 
@@ -2035,9 +2052,10 @@ class BedrockModelInfo(BaseLLMModelInfo):
     global_config = AmazonBedrockGlobalConfig()
     all_global_regions = global_config.get_all_regions()
 
-    def __init__(self, client: HTTPHandler | None = None) -> None:
+    def __init__(self, client: HTTPHandler | None = None, endpoint_failures: InMemoryCache | None = None) -> None:
         super().__init__()
         self._client: Final = client
+        self._endpoint_failures: Final = endpoint_failures
 
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str | None:
@@ -2062,7 +2080,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
         litellm_params: dict,
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         return headers
 
     def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
@@ -2071,10 +2089,17 @@ class BedrockModelInfo(BaseLLMModelInfo):
     def discover_models(
         self, litellm_params: Mapping[str, object] | None = None
     ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
-        from litellm.llms.bedrock.model_listing import BedrockModelLister
+        from litellm.llms.bedrock.model_listing import CONTROL_PLANE_ENDPOINT_FAILURES, BedrockModelLister
 
         client: Final = self._client if self._client is not None else litellm.module_level_client
-        return sorted(BedrockModelLister(deployment=litellm_params or {}, client=client).invocable_model_ids())
+        endpoint_failures: Final = (
+            self._endpoint_failures if self._endpoint_failures is not None else CONTROL_PLANE_ENDPOINT_FAILURES
+        )
+        return sorted(
+            BedrockModelLister(
+                deployment=litellm_params or {}, client=client, endpoint_failures=endpoint_failures
+            ).invocable_model_ids()
+        )
 
     # def get_provider_info(self, model: str) -> Optional[ProviderSpecificModelInfo]:
     #     """

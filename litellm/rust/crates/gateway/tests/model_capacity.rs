@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::{Router, body::to_bytes, http::StatusCode, response::Response};
 use rstest::rstest;
 use serde_json::{Value, json};
-use support::{MASTER_KEY, Served, asking, send_as};
+use support::{MASTER_KEY, Served, messages_body, send_as};
 
 const RESERVED: &str = "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3]\n  priority_reservation: {prod: 0.9, dev: 0.1}\n";
 const SPLIT_BY_KEY: &str = "litellm_settings:\n  callbacks: [dynamic_rate_limiter_v3]\n  priority_reservation: {prod: 0.9, dev: 0.1}\n  priority_reservation_settings:\n    priority_class_share_config:\n      split_equally_among_active: [key]\n";
@@ -35,15 +35,15 @@ async fn served(litellm_settings: &str) -> Served {
 }
 
 async fn call(app: &Router, token: &str, model: &str) -> Response {
-    send_as(app, token, asking(model, Some(16))).await
+    send_as(app, token, messages_body(model, Some(16))).await
 }
 
 async fn statuses<const N: usize>(app: &Router, tokens: [&str; N]) -> Vec<StatusCode> {
-    let mut answered = Vec::with_capacity(N);
+    let mut seen = Vec::with_capacity(N);
     for token in tokens {
-        answered.push(call(app, token, "claude").await.status());
+        seen.push(call(app, token, "claude").await.status());
     }
-    answered
+    seen
 }
 
 #[rstest]
@@ -56,13 +56,13 @@ async fn a_complete_answer_names_the_priority_it_was_counted_under(
 ) {
     let Served { app, .. } = served(RESERVED).await;
 
-    let answer = call(&app, token, "claude").await;
+    let response = call(&app, token, "claude").await;
 
     assert_eq!(
         (
-            answer.status(),
-            answer.headers()["x-litellm-priority"].to_str().unwrap(),
-            answer.headers()["x-litellm-rate-limiter-version"]
+            response.status(),
+            response.headers()["x-litellm-priority"].to_str().unwrap(),
+            response.headers()["x-litellm-rate-limiter-version"]
                 .to_str()
                 .unwrap(),
         ),
@@ -74,7 +74,7 @@ async fn a_complete_answer_names_the_priority_it_was_counted_under(
 async fn once_its_group_is_saturated_a_priority_is_held_to_what_it_reserves() {
     let Served { app, .. } = served(RESERVED).await;
 
-    let answered = statuses(
+    let seen = statuses(
         &app,
         [
             "sk-dev-1", "sk-dev-1", "sk-dev-1", "sk-dev-1", "sk-prod", "sk-dev-1", "sk-prod",
@@ -84,7 +84,7 @@ async fn once_its_group_is_saturated_a_priority_is_held_to_what_it_reserves() {
 
     let ok = StatusCode::OK;
     assert_eq!(
-        answered,
+        seen,
         [ok, ok, ok, ok, ok, StatusCode::TOO_MANY_REQUESTS, ok]
     );
 }
@@ -139,7 +139,7 @@ async fn the_tokens_a_call_used_are_added_to_its_groups_saturation() {
 
     call(&app, "sk-prod", "claude").await;
 
-    let tokens = || limiter.counted("tokens", "model_saturation_check", "claude");
+    let tokens = || limiter.local_counter_value("tokens", "model_saturation_check", "claude");
     for _ in 0..200 {
         if tokens() == Some(27.0) {
             break;
@@ -149,7 +149,7 @@ async fn the_tokens_a_call_used_are_added_to_its_groups_saturation() {
     assert_eq!(
         (
             tokens(),
-            limiter.counted("requests", "model_saturation_check", "claude")
+            limiter.local_counter_value("requests", "model_saturation_check", "claude")
         ),
         (Some(27.0), Some(1.0))
     );
@@ -159,13 +159,13 @@ async fn the_tokens_a_call_used_are_added_to_its_groups_saturation() {
 async fn a_model_group_that_sets_no_limit_is_answered_uncounted() {
     let Served { app, limiter, .. } = served(RESERVED).await;
 
-    let answer = call(&app, "sk-prod", "gpt").await;
+    let response = call(&app, "sk-prod", "gpt").await;
 
     assert_eq!(
         (
-            answer.status(),
-            answer.headers()["x-litellm-priority"].to_str().unwrap(),
-            limiter.counted("requests", "model_saturation_check", "gpt")
+            response.status(),
+            response.headers()["x-litellm-priority"].to_str().unwrap(),
+            limiter.local_counter_value("requests", "model_saturation_check", "gpt")
         ),
         (StatusCode::OK, "prod", None)
     );
@@ -177,12 +177,12 @@ async fn a_model_group_that_sets_no_limit_is_answered_uncounted() {
 async fn a_caller_over_its_own_limit_is_refused_before_its_model_group_counts_the_call() {
     let Served { app, limiter, .. } = served(RESERVED).await;
 
-    let answered = statuses(&app, ["sk-limited-dev", "sk-limited-dev"]).await;
+    let seen = statuses(&app, ["sk-limited-dev", "sk-limited-dev"]).await;
 
     assert_eq!(
         (
-            answered,
-            limiter.counted("requests", "model_saturation_check", "claude")
+            seen,
+            limiter.local_counter_value("requests", "model_saturation_check", "claude")
         ),
         (
             vec![StatusCode::OK, StatusCode::TOO_MANY_REQUESTS],

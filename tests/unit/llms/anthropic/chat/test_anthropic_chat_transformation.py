@@ -2428,7 +2428,7 @@ def test_anthropic_model_supports_effort_param_rejects_non_supporting_models(mod
     "model",
     [
         "claude-opus-4-6",
-        "claude-opus-4-8",
+        "claude-opus-5-5",
         "claude-opus-4-6-20260205",
     ],
 )
@@ -2449,6 +2449,9 @@ def test_anthropic_model_supports_speed_param_recognizes_supporting_models(model
         # (code.claude.com/docs/en/fast-mode, platform.claude.com/docs/en/build-with-claude/fast-mode, read 2026-10-28)
         "claude-opus-4-7",
         "claude-opus-4-7-20260416",
+        # Anthropic removed Opus 4.8 fast mode on 2026-11-30 and errors for `speed: "fast"` on it
+        # (platform.claude.com/docs/en/release-notes/overview, read 2026-11-30)
+        "claude-opus-4-8",
     ],
 )
 def test_anthropic_model_supports_speed_param_rejects_non_supporting_models(model):
@@ -2461,8 +2464,8 @@ def test_anthropic_model_supports_speed_param_rejects_non_anthropic_providers(
 ):
     """Fast mode is direct-Anthropic-only. Vertex/Azure/Bedrock strip their prefix
     before the shared transform runs, so the bare Opus id must still be rejected."""
-    assert AnthropicConfig._model_supports_speed_param("claude-opus-4-8", custom_llm_provider) is False
-    assert AnthropicConfig._model_supports_speed_param("claude-opus-4-8", "anthropic") is True
+    assert AnthropicConfig._model_supports_speed_param("claude-opus-5-5", custom_llm_provider) is False
+    assert AnthropicConfig._model_supports_speed_param("claude-opus-5-5", "anthropic") is True
 
 
 def test_vertex_anthropic_drops_speed_for_opus_with_drop_params(monkeypatch):
@@ -5298,6 +5301,7 @@ def test_service_tier_without_anthropic_equivalent_raises_with_drop_params_hint(
         litellm.utils.get_optional_params(model="claude-sonnet-4-6", custom_llm_provider="anthropic", service_tier=tier)
 
     assert exc_info.value.status_code == 400
+    assert "`drop_params: true` under `litellm_settings`" in str(exc_info.value)
 
 
 def test_service_tier_without_anthropic_equivalent_dropped_with_drop_params(monkeypatch):
@@ -5763,7 +5767,7 @@ def test_strip_advisor_blocks_when_no_advisor_tool():
             ],
         },
     ]
-    result = strip_advisor_blocks_from_messages(messages)
+    result = strip_advisor_blocks_from_messages(messages, model="claude-opus-5-5")
     assistant_content = result[1]["content"]
     types = [b["type"] for b in assistant_content]
     assert "server_tool_use" not in types
@@ -5817,7 +5821,7 @@ def test_strip_advisor_blocks_no_op_when_no_advisor_blocks():
         },
     ]
     original_content = [dict(b) for b in messages[1]["content"]]
-    result = strip_advisor_blocks_from_messages(messages)
+    result = strip_advisor_blocks_from_messages(messages, model="claude-opus-5-5")
     assert result[1]["content"] == original_content
 
 
@@ -6842,6 +6846,36 @@ def test_anthropic_messages_request_strips_billing_header_for_minimax():
 
     texts = [block["text"] for block in result.get("system", [])]
     assert all(not t.startswith("x-anthropic-billing-header:") for t in texts)
+
+
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "model"),
+    (
+        ("litellm.llms.minimax.messages.transformation", "MinimaxMessagesConfig", "MiniMax-M3"),
+        ("litellm.llms.deepseek.messages.transformation", "DeepSeekAnthropicMessagesConfig", "deepseek-v4-pro"),
+    ),
+    ids=("minimax", "deepseek"),
+)
+def test_billing_header_strip_forwards_a_non_string_system_text_for_the_provider_to_answer(
+    module_path: str, class_name: str, model: str
+) -> None:
+    import importlib
+
+    from litellm.types.router import GenericLiteLLMParams
+
+    config: Final = getattr(importlib.import_module(module_path), class_name)()
+    result: Final = config.transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": None}, BILLING_HEADER_BLOCK, {"type": "text", "text": "real"}],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert result["system"] == [{"type": "text", "text": None}, {"type": "text", "text": "real"}]
 
 
 def test_translate_system_message_strips_billing_header_for_bedrock_invoke():
