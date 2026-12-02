@@ -15,7 +15,8 @@ use litellm_domain::guardrails::failure::OnFail;
 use litellm_domain::guardrails::mounts::InstanceStatus;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, GrantId, GuardrailId, InstanceId, McpServerId,
-    McpToolsetId, ModelGroupId, OrgId, PolicyId, ProjectId, RouterProfileId, TagId, TeamId, UserId,
+    McpToolsetId, ModelGroupId, OrgId, PolicyId, ProjectId, RouterProfileId, SubscriptionAccountId,
+    TagId, TeamId, UserId,
 };
 use litellm_domain::integrations::consent::DataCategory;
 use litellm_domain::integrations::policy::LoggingPolicy;
@@ -265,6 +266,9 @@ pub struct DeploymentRow {
     /// Provisioned throughput units of a fixed-cost deployment (D30).
     pub ptu_count: Option<u32>,
     pub cost_per_ptu_per_hour: Option<Decimal>,
+    /// The subscription account whose flat fee covers the calls this deployment serves
+    /// (§8.23.20): they settle as `MeteredOnly`.
+    pub subscription_account: Option<SubscriptionAccountId>,
 }
 
 impl DeploymentRow {
