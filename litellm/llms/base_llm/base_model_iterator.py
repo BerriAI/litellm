@@ -133,8 +133,12 @@ _CLIENT_ERROR_TYPE_STATUS: Final = MappingProxyType(
 )
 
 
+def _digit_code(code: str) -> int | None:
+    return int(code) if len(code) == 3 and code.isdecimal() else None
+
+
 def _code_status(code: object) -> int | None:
-    status: Final = code if isinstance(code, int) else int(code) if isinstance(code, str) and code.isdecimal() else None
+    status: Final = code if isinstance(code, int) else _digit_code(code) if isinstance(code, str) else None
     return status if status is not None and 400 <= status < 600 else None
 
 
