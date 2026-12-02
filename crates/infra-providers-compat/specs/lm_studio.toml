@@ -1,4 +1,4 @@
-# LM Studio (plan P5 Task 29, batch C6, E-P5E-4). Evidence: https://lmstudio.ai/docs/developer/openai-compat and its chat-completions, embeddings, structured-output and tools pages, https://lmstudio.ai/docs/developer/core/authentication (all checked 2026-11-15, doc, not recorded). The server is the user's own, its address is only known to the deployment: base_url_override = "required" pins none, 1234 is only the port the pages' examples use. The endpoints /v1/chat/completions, /v1/embeddings, /v1/models, /v1/completions, /v1/responses and /v1/decisions are listed, the last belongs to P9 and is not declared.
+# LM Studio (plan P5 Task 29, batch C6, E-P5E-4). Evidence: https://lmstudio.ai/docs/developer/openai-compat and its chat-completions, embeddings, structured-output and tools pages, https://lmstudio.ai/docs/developer/core/authentication (all checked 2026-11-15, doc, not recorded). The server is the user's own, its address is only known to the deployment: base_url_override = "required" pins none, 1234 is only the port the pages' examples use. The endpoints /v1/chat/completions, /v1/embeddings, /v1/models, /v1/completions, /v1/responses and /v1/decisions are listed; decisions (plan P9 Task 15b, design §8.23.3) are declared on the SystemOne wire at POST {server root}/v1/systemone as the reference does (litellm/llms/lm_studio/decisions/transformation.py), with images (the edge inlines remote ones) and no image limit.
 # Authentication is off by default and a Bearer API token when switched on, so the key is optional. The chat page lists model, top_p, top_k, messages, temperature, max_tokens, stream, stop, presence_penalty, frequency_penalty, logit_bias, repeat_penalty and seed, the tools page adds tools, and the structured-output page shows response_format only as json_schema, so json_object is refused (the reference accepted it). top_k and repeat_penalty are not OpenAI names and are not declared. stream_options and tool_choice are not documented. The embeddings page lists model and input only. allow_private_network is for this built-in local spec only and still needs a platform_admin allowance per deployment (design 8.14).
 schema_version = 1
 id = "lm_studio"
@@ -14,6 +14,7 @@ allow_private_network = true
 chat = "/chat/completions"
 embeddings = "/embeddings"
 models = "/models"
+decisions = "/v1/systemone"
 
 [auth]
 kind = "header"
@@ -68,3 +69,8 @@ tools = true
 
 [model_listing]
 kind = "openai_models"
+
+[services.decisions]
+units = "tokens"
+
+[services.decisions.images]

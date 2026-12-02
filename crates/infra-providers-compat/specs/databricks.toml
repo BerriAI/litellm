@@ -11,6 +11,8 @@ base_url_override = "required"
 
 [endpoint.paths]
 chat = "/chat/completions"
+# The path of a serving endpoint call is `{base}/{endpoint}/invocations`; the `ai_decide` AI Function is at the workspace root (the native hook).
+decisions = "/"
 
 [auth]
 kind = "header"
@@ -48,3 +50,8 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# Decisions (plan P9 Task 15b, design §8.23.3). Evidence: reference litellm/llms/databricks/decisions/transformation.py and litellm/llms/base_llm/decisions/transformation.py (pre-rewrite gateway), no vendor documentation was read. The model is `ai_decide` (POST {workspace}/api/2.0/ai-functions/ai-decide, no model in the body, the answer wrapped in `response`) or a bare serving endpoint name (POST {base}/{endpoint}/invocations). Images are not taken. The cost bound is the catalog context window in and the questions out.
+[services.decisions]
+units = "tokens"
+native = "databricks_decisions"
