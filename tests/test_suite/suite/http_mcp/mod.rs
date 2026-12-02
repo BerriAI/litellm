@@ -300,6 +300,7 @@ pub(super) fn config() -> McpHttpConfig {
         session_store: None,
         legacy: Arc::new(litellm_api_http::mcp::legacy::LegacySessions::default()),
         relay: None,
+        peers: None,
     }
 }
 

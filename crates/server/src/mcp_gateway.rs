@@ -32,6 +32,7 @@ use litellm_app::config::SnapshotHandle;
 use litellm_app::guardrails::mcp_hooks::GuardrailMcpHooks;
 use litellm_app::identity::api_auth::ProviderSecrets;
 use litellm_app::identity::sessions::LogoutHook;
+use litellm_app::inference::models::ModelListing;
 use litellm_app::mcp::authz::{ManagementMode, McpAuthorizer, McpAuthzConfig};
 use litellm_app::mcp::call::ToolCallPipeline;
 use litellm_app::mcp::catalog::{CatalogConfig, CatalogService};
@@ -43,7 +44,10 @@ use litellm_app::mcp::credentials::{
 };
 use litellm_app::mcp::draft_oauth::{DraftCallbacks, DraftOAuth, DraftOAuthConfig, OpsDrafts};
 use litellm_app::mcp::embedded_catalog::EmbeddedCatalogs;
-use litellm_app::mcp::features::{ProxyIds, ToolSearch};
+use litellm_app::mcp::features::{
+    CallServices, ElicitationRelay, ListedSamplingModels, PeerRegistry, ProxyIds, RootsRelay,
+    SamplingChat, SamplingService, ToolSearch,
+};
 use litellm_app::mcp::me::CredentialAdminService;
 use litellm_app::mcp::openapi_specs::OpenApiSpecService;
 use litellm_app::mcp::public_registry::PublicRegistryService;
@@ -101,6 +105,7 @@ use litellm_infra_redis::{
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys, Resolver};
 use litellm_ports::mcp::{LoginCaptureSink, LoginIdpKinds, SessionEndHook, UpstreamConnector};
 use litellm_ports::secrets::{SecretResolver, SubkeyPurpose, SubkeySource};
+use litellm_ports::telemetry::McpMetrics;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -152,6 +157,10 @@ const OAUTH_MAX_BODY_BYTES: usize = 1 << 20;
 const VARIABLE_TTL: Duration = Duration::from_secs(60);
 const VARIABLE_CAPACITY: u64 = 10_000;
 /// The catalog caches and cursor lifetime.
+/// How long a sampling request, an elicitation (a person answers) and a roots request may take.
+const SAMPLING_TIMEOUT: Duration = Duration::from_secs(120);
+const ELICITATION_TIMEOUT: Duration = Duration::from_secs(300);
+const ROOTS_TIMEOUT: Duration = Duration::from_secs(10);
 const CATALOG_TTL: Duration = Duration::from_secs(60);
 const CATALOG_CAPACITY: u64 = 10_000;
 const SCAN_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -308,6 +317,11 @@ pub(crate) struct GatewayParts<'a> {
     pub(crate) admission: Arc<PgAdmission>,
     pub(crate) guardrails: GuardrailMcpHooks,
     pub(crate) auth_headers: Arc<dyn AuthHeaderNames>,
+    pub(crate) metrics: Arc<dyn McpMetrics>,
+    /// The inference pipeline a sampling request of an upstream server runs through.
+    pub(crate) chat: Arc<dyn SamplingChat>,
+    /// The listing of the models a caller may use, for the model a sampling request names.
+    pub(crate) models: Arc<dyn ModelListing>,
 }
 
 /// The MCP routes and what shutdown needs of them.
@@ -564,6 +578,9 @@ pub(crate) async fn gateway(
         admission,
         guardrails,
         auth_headers,
+        metrics,
+        chat,
+        models,
     } = parts;
     let mcp = &cfg.mcp;
     let Tasks { stop, set } = tasks;
@@ -614,15 +631,30 @@ pub(crate) async fn gateway(
             cursor_ttl: CURSOR_TTL,
         },
     ));
-    let pipeline = Arc::new(ToolCallPipeline::new(
-        Arc::clone(&catalog),
-        admission,
-        connector,
-        McpUsageOutbox::new(pools),
-        snapshot.clone(),
-        Arc::clone(&clock),
-        Arc::clone(&ids),
-    ));
+    let peers = Arc::new(PeerRegistry::default());
+    let server_requests = CallServices::new(
+        Arc::new(SamplingService::new(
+            Arc::new(ListedSamplingModels::new(models, snapshot.clone())),
+            chat,
+            SAMPLING_TIMEOUT,
+        )),
+        Arc::new(ElicitationRelay::new(ELICITATION_TIMEOUT)),
+        Arc::new(RootsRelay::new(ROOTS_TIMEOUT)),
+        Arc::clone(&peers),
+    );
+    let pipeline = Arc::new(
+        ToolCallPipeline::new(
+            Arc::clone(&catalog),
+            admission,
+            connector,
+            McpUsageOutbox::new(pools),
+            snapshot.clone(),
+            Arc::clone(&clock),
+            Arc::clone(&ids),
+        )
+        .with_metrics(Arc::clone(&metrics))
+        .with_server_requests(Arc::new(server_requests)),
+    );
     let proxy_ids = ProxyIds::from_source(subkeys.as_ref())
         .ok_or_else(|| startup_failure("mcp_proxy_key_unavailable")(String::new()))?;
     let search = Arc::new(ToolSearch::new(
@@ -665,12 +697,10 @@ pub(crate) async fn gateway(
         keys.clone(),
         session_config,
     ));
-    let events = Arc::new(RedisMcpEvents::new(
-        redis.clone(),
-        keys.clone(),
-        session_config,
-        tag_key,
-    ));
+    let events = Arc::new(
+        RedisMcpEvents::new(redis.clone(), keys.clone(), session_config, tag_key)
+            .with_metrics(Arc::clone(&metrics)),
+    );
     let channel = InstanceChannel::new(instance);
     let manager = GatewaySessionManager::new(
         Arc::clone(&sessions),
@@ -687,6 +717,7 @@ pub(crate) async fn gateway(
             },
         },
     );
+    let manager = manager.with_metrics(Arc::clone(&metrics));
     let manager = Arc::new(match session_end {
         Some(hook) => manager.with_session_end(hook),
         None => manager,
@@ -783,6 +814,7 @@ pub(crate) async fn gateway(
             session_store: Some(Arc::new(GatewaySessionStore::new(sessions))),
             legacy,
             relay: Some(relay),
+            peers: Some(peers),
         },
     );
     let router = router.layer(middleware::from_fn_with_state(

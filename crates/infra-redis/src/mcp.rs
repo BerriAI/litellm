@@ -1069,6 +1069,7 @@ pub struct RedisMcpEvents {
     config: McpRedisConfig,
     tag_key: [u8; 32],
     scripts: Arc<EventScripts>,
+    metrics: Arc<dyn litellm_ports::telemetry::McpMetrics>,
 }
 
 impl fmt::Debug for RedisMcpEvents {
@@ -1270,7 +1271,17 @@ impl RedisMcpEvents {
                 bind: Script::new(include_str!("lua/mcp_bind.lua")),
                 epoch: Script::new(include_str!("lua/mcp_epoch.lua")),
             }),
+            metrics: Arc::new(litellm_ports::telemetry::NoopMcpMetrics),
         }
+    }
+
+    /// Counts the replays that could not return what a client missed.
+    pub fn with_metrics(
+        mut self,
+        metrics: Arc<dyn litellm_ports::telemetry::McpMetrics>,
+    ) -> RedisMcpEvents {
+        self.metrics = metrics;
+        self
     }
 
     async fn session_epoch(&self, sid: &SessionId) -> Result<Option<u64>, McpStoreError> {
@@ -1339,21 +1350,24 @@ impl RedisMcpEvents {
                 }
                 (Some(stream), Some(id.stream_seq.clone()), None)
             }
-            None => (
-                None,
-                None,
-                Some((
-                    id.clone(),
-                    ServerEvent {
-                        method: "notifications/message".to_owned(),
-                        params: json!({
-                            "level": "warning",
-                            "logger": LOGGER_NAME,
-                            "data": REPLAY_WINDOW_WARNING,
-                        }),
-                    },
-                )),
-            ),
+            None => {
+                self.metrics.replay_gap();
+                (
+                    None,
+                    None,
+                    Some((
+                        id.clone(),
+                        ServerEvent {
+                            method: "notifications/message".to_owned(),
+                            params: json!({
+                                "level": "warning",
+                                "logger": LOGGER_NAME,
+                                "data": REPLAY_WINDOW_WARNING,
+                            }),
+                        },
+                    )),
+                )
+            }
         };
         Ok(ReplayCursor {
             events: self.clone(),

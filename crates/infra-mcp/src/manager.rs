@@ -22,6 +22,7 @@ use litellm_ports::mcp::{
     CapOutcome, InstanceMsg, Lease, McpEventBus, McpSessionStore, McpStoreError, ReplayError,
     SessionEndHook,
 };
+use litellm_ports::telemetry::{McpMetrics, NoopMcpMetrics};
 use rmcp::model::{
     ClientJsonRpcMessage, ClientRequest, GetExtensions, InitializeRequestParams,
     ServerJsonRpcMessage,
@@ -118,6 +119,7 @@ pub struct GatewaySessionManager<S, B> {
     config: GatewaySessionConfig,
     locals: RwLock<HashMap<RmcpSessionId, Arc<LocalSessionManager>>>,
     on_end: Option<Arc<dyn SessionEndHook>>,
+    metrics: Arc<dyn McpMetrics>,
 }
 
 impl<S, B> GatewaySessionManager<S, B> {
@@ -152,7 +154,14 @@ where
             config,
             locals: RwLock::new(HashMap::new()),
             on_end: None,
+            metrics: Arc::new(NoopMcpMetrics),
         }
+    }
+
+    /// Counts the sessions this instance holds and the streams that moved to it.
+    pub fn with_metrics(mut self, metrics: Arc<dyn McpMetrics>) -> GatewaySessionManager<S, B> {
+        self.metrics = metrics;
+        self
     }
 
     pub fn with_session_end(
@@ -199,6 +208,9 @@ where
     pub async fn close_local(&self, sid: &SessionId) {
         let removed = self.locals.write().await.remove(sid.as_str());
         self.channel.release_session(sid);
+        if removed.is_some() {
+            self.metrics.session_closed();
+        }
         if removed.is_some()
             && let Some(hook) = &self.on_end
         {
@@ -225,6 +237,7 @@ where
             .previous_owner
             .filter(|p| p != self.channel.instance())
         {
+            self.metrics.stream_handoff();
             let revoke = InstanceMsg::Revoke {
                 sid: sid.clone(),
                 epoch: claim.epoch,
@@ -461,6 +474,7 @@ where
         };
         scope.bind(sid);
         self.locals.write().await.insert(id.clone(), local);
+        self.metrics.session_opened();
         Ok((id, transport))
     }
 
@@ -576,6 +590,7 @@ where
         let local = self.new_local(SessionScope::bound(sid));
         let outcome = local.restore_session(id.clone()).await?;
         locals.insert(id, local);
+        self.metrics.session_opened();
         Ok(outcome)
     }
 }
