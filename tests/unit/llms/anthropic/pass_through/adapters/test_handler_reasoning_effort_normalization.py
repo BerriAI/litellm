@@ -1201,6 +1201,53 @@ class TestTheEffortBesideThinkingReachesTheTarget:
         assert _reasoning_in(body) is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model", ["openai/gpt-5-mini", "openai/claude-sonnet-4-5"], ids=["gpt-5-mini", "claude-named-model"]
+    )
+    @pytest.mark.parametrize(
+        "messages_params",
+        [
+            {"thinking": {"type": "adaptive", "display": "summarized"}},
+            {"thinking": {"type": "between_tools"}, "messages": TOOL_RESULT_TURN, "tools": [MULTIPLY_TOOL]},
+        ],
+        ids=["adaptive-summarized", "between-tools-after-a-tool-result"],
+    )
+    @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+    async def test_a_deployment_default_reasoning_effort_withholds_only_the_effort_on_the_responses_bridge(
+        self,
+        respx_mock: respx.MockRouter,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        messages_params: Mapping[str, object],
+        drop_params: bool,
+    ) -> None:
+        monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", False)
+
+        async def reasoning_sent(deployment_effort: str) -> Mapping[str, object]:
+            body: Final = await _body_sent_upstream(
+                respx_mock,
+                {
+                    "model": model,
+                    "api_key": "fake-key",
+                    "reasoning_effort": deployment_effort,
+                    "drop_params": drop_params,
+                },
+                {},
+                r"https://api\.openai\.com/v1/responses",
+                _RESPONSE,
+                **messages_params,
+            )
+            reasoning: Final = body.get("reasoning")
+            return reasoning if isinstance(reasoning, Mapping) else {}
+
+        with_a_level: Final = await reasoning_sent("low")
+        at_its_own_default: Final = await reasoning_sent("default")
+
+        assert with_a_level["effort"] == "low"
+        assert at_its_own_default == {key: value for key, value in with_a_level.items() if key != "effort"}
+        assert at_its_own_default["summary"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("litellm_params, model_info, upstream_url, upstream_body", _EFFORT_TARGETS)
     async def test_a_request_effort_beside_adaptive_thinking_beats_the_deployment_reasoning_effort(
         self,

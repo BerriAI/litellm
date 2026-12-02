@@ -55,7 +55,6 @@ from ..adapters.handler import (
     request_safeguards_evaluator,
     resent_without_rejected_reasoning,
 )
-from ..adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from ..deferred_tools import native_tool_search_name, usable_deferred_tools_mode
 from ..safeguards import with_safeguard_results
 from ..utils import (
@@ -509,12 +508,11 @@ def _build_responses_kwargs(
     provider_hint: Final = forwarded_kwargs.get("custom_llm_provider")
     provider: Final = provider_hint if isinstance(provider_hint, str) else None
     bridged_reasoning: Final[object] = responses_kwargs.pop("reasoning", None)
-    deployment_model_info: Final = model_info_with_request_base_model(forwarded_kwargs)
     for_target: Final = partial(
         _reasoning_for_target,
         model=model,
         custom_llm_provider=provider,
-        deployment_model_info=deployment_model_info,
+        deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
         drop_params=drop_params,
         off_switch=thinking_off_switch(anthropic_request),
     )
@@ -532,13 +530,8 @@ def _build_responses_kwargs(
         else requested_reasoning
     )
     client_effort_dropped: Final = target_reasoning is ClientEffort.DROPPED
-    drops_deployment_effort: Final = LiteLLMAnthropicMessagesAdapter.drops_deployment_effort(
-        anthropic_request,
-        model,
-        custom_llm_provider=provider,
-        deployment_model_info=deployment_model_info,
-        drop_params=drop_params,
-        default_effort=deployment_effort,
+    withholds_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.withholds_deployment_effort(
+        anthropic_request, deployment_effort
     )
     if target_reasoning is not None and not client_effort_dropped:
         responses_kwargs["reasoning"] = target_reasoning
@@ -550,7 +543,7 @@ def _build_responses_kwargs(
     excluded: Final = (
         CONVERTED_STREAM_KEYS
         | {"anthropic_messages", "background", "mcp_servers", "cache_control", "inference_geo"}
-        | (frozenset({"reasoning_effort"}) if client_effort_dropped or drops_deployment_effort else frozenset())
+        | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
     )
     for key, value in forwarded_kwargs.items():
         if key == "litellm_logging_obj" and value is not None:
