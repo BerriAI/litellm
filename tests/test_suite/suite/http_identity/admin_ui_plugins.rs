@@ -10,6 +10,7 @@ use http::{Method, StatusCode};
 use litellm_api_http::admin::extract::AdminAuthority;
 use litellm_api_http::admin::ui_plugins as ui_plugin_admin;
 use litellm_api_http::session::PublicEdge;
+use litellm_app::admin::throttle::AdminThrottleConfig;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::platform::ui_plugins::{UiPluginSettings, UiPlugins};
 use litellm_app::{SystemClock, UlidGen};
@@ -505,4 +506,50 @@ async fn bad_tokens_from_one_address_end_in_a_refusal_of_the_next_attempt() {
         .send(&rig.app)
         .await;
     assert_eq!(other.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_write_authorized_by_a_claim_keeps_its_method_and_counts_in_the_write_class() {
+    let limits = AdminThrottleConfig {
+        read_per_min: 1000,
+        write_per_min: 3,
+        expensive_per_min: 1000,
+    };
+    let rig = AdminRig::with_throttle("ui_plugins_write_throttle", limits).await;
+    let admin = rig
+        .browser_with("admin@example.test", Some(Role::PlatformAdmin), false)
+        .await;
+    // The create is the first write of the minute.
+    make(&rig, &admin, "one", None).await;
+    let claim = body_json(
+        admin
+            .get("/api/plugins/auth-token?plugin_name=one")
+            .send(&rig.app)
+            .await,
+    )
+    .await["session_claim"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let write = || {
+        admin
+            .write_without_csrf(Method::POST, "/plugin-proxy/one/save")
+            .header("x-litellm-plugin-claim", &claim)
+            .json(&json!({"a": 1}))
+    };
+    for _ in 0..2 {
+        assert_eq!(write().send(&rig.app).await.status(), StatusCode::OK);
+    }
+    let sent = rig.plugins.upstream.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter().all(|call| call.method == "POST"),
+        "the authentication never rewrites the method: {sent:?}"
+    );
+    let third = write().send(&rig.app).await;
+    assert_eq!(
+        third.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a claim-authorized write is counted as a write"
+    );
+    assert_eq!(rig.plugins.upstream.sent.lock().unwrap().len(), 2);
 }
