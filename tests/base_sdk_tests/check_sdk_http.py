@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
 from threading import Event, Thread
 from typing import Final, cast
-from unittest import SkipTest, skipIf
+from unittest import SkipTest
 from unittest.mock import patch
 
 from pydantic import BaseModel, JsonValue, TypeAdapter
@@ -202,7 +202,6 @@ def check_messages_tools(base: str) -> None:
     assert (sent["model"], sent["messages"], sent["tools"]) == ("claude-sonnet-5-5", MESSAGES, tools), sent
 
 
-@skipIf(importlib.util.find_spec("fastapi") is None, "BUG: LIT-9333 cache hits import proxy-only fastapi")
 def check_cache_hit(base: str) -> None:
     from litellm.caching.caching import Cache
     from litellm.types.caching import LiteLLMCacheType
@@ -231,7 +230,6 @@ def check_cache_hit(base: str) -> None:
         assert REQUESTS.empty(), "the second SDK call missed the response cache"
 
 
-@skipIf(importlib.util.find_spec("fastapi") is None, "BUG: LIT-9333 Messages streaming imports proxy-only fastapi")
 def check_messages_stream_and_callback(base: str) -> None:
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -429,6 +427,67 @@ def check_http(base: str) -> None:
     print("PASS installed HTTP: sync/async, streaming, usage, error mapping, retries, cancellation, Bedrock auth")
 
 
+def check_python_served_messages_stream_cost(base: str) -> None:
+    frames: Final[tuple[Mapping[str, JsonValue], ...]] = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg-stream-cost-check",
+                "type": "message",
+                "role": "assistant",
+                "model": "qwen-plus",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 3, "output_tokens": 0},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "pong"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"input_tokens": 3, "output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    )
+    RESPONSES.put(
+        (200, b"".join(f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n".encode() for frame in frames))
+    )
+    prompt_cost, completion_cost = litellm.cost_per_token(
+        model="dashscope/qwen-plus", prompt_tokens=3, completion_tokens=2
+    )
+    assert prompt_cost + completion_cost > 0, "the bundled cost map has no price for the model this check streams"
+
+    async def check_async() -> None:
+        with patch.object(litellm, "include_cost_in_streaming_usage", True):
+            create: Final = cast(  # cast-ok: SDK facade exposes untyped kwargs and iterator items
+                Callable[..., Awaitable[object]], litellm.anthropic.messages.acreate
+            )
+            stream: Final = await create(
+                model="dashscope/qwen-plus",
+                messages=MESSAGES,
+                api_key="test-key",
+                api_base=f"{base}/apps/anthropic",
+                max_tokens=16,
+                stream=True,
+            )
+            assert isinstance(stream, AsyncIterable), stream
+            iterator: Final = cast(AsyncIterable[object], stream)  # cast-ok: SDK returns an unparameterized iterator
+            received: Final = b"".join([frame async for frame in iterator if isinstance(frame, bytes)])
+        events: Final = tuple(json.loads(line[6:]) for line in received.splitlines() if line.startswith(b"data: "))
+        usage_event: Final = frames[4]
+        assert events == (
+            *frames[:4],
+            {**usage_event, "usage": {"input_tokens": 3, "output_tokens": 2, "cost": prompt_cost + completion_cost}},
+            frames[5],
+        ), events
+
+    asyncio.run(check_async())
+    assert REQUESTS.get(timeout=10)[0] == "/apps/anthropic/v1/messages"
+
+
 def main() -> None:
     with ThreadingHTTPServer(("127.0.0.1", 0), RecordingUpstream) as server:
         worker: Final = Thread(target=server.serve_forever, daemon=True)
@@ -443,6 +502,7 @@ def main() -> None:
                 check_messages_tools,
                 check_cache_hit,
                 check_messages_stream_and_callback,
+                check_python_served_messages_stream_cost,
             ):
                 try:
                     check(f"http://127.0.0.1:{server.server_port}")
