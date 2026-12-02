@@ -1938,6 +1938,7 @@
         "supports_tool_schema_defs": true
     },
     "anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "supports_adaptive_thinking": true,
         "supports_mid_conversation_system": true,
@@ -2028,6 +2029,7 @@
         "supports_tool_schema_defs": true
     },
     "global.anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "supports_adaptive_thinking": true,
         "supports_mid_conversation_system": true,
@@ -2118,6 +2120,7 @@
         "supports_tool_schema_defs": true
     },
     "us.anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "supports_adaptive_thinking": true,
         "supports_mid_conversation_system": true,
@@ -2208,6 +2211,7 @@
         "supports_tool_schema_defs": true
     },
     "eu.anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "supports_adaptive_thinking": true,
         "supports_mid_conversation_system": true,
@@ -2293,6 +2297,7 @@
         "supports_tool_schema_defs": true
     },
     "au.anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "supports_adaptive_thinking": true,
         "supports_mid_conversation_system": true,
@@ -2383,6 +2388,7 @@
         "supports_tool_schema_defs": true
     },
     "jp.anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "supports_adaptive_thinking": true,
         "supports_mid_conversation_system": true,
@@ -2782,6 +2788,7 @@
         "supports_tool_schema_defs": true
     },
     "anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -2828,6 +2835,7 @@
         "supports_tool_schema_defs": true
     },
     "global.anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -2874,6 +2882,7 @@
         "supports_tool_schema_defs": true
     },
     "us.anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -2920,6 +2929,7 @@
         "supports_tool_schema_defs": true
     },
     "eu.anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -2966,6 +2976,7 @@
         "supports_tool_schema_defs": true
     },
     "au.anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -3012,6 +3023,7 @@
         "supports_tool_schema_defs": true
     },
     "jp.anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -3925,6 +3937,7 @@
         "deprecation_date": "2027-12-05"
     },
     "azure_ai/claude-opus-5": {
+        "thinking_on_by_default": true,
         "deprecation_date": "2027-07-08",
         "supports_mid_conversation_system": true,
         "supports_adaptive_thinking": true,
@@ -4052,6 +4065,7 @@
         "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
     },
     "azure_ai/claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "deprecation_date": "2027-06-30",
         "supports_mid_conversation_system": true,
         "cache_creation_input_token_cost": 2.5e-06,
@@ -16044,6 +16058,7 @@
         "source": "https://docs.anthropic.com/en/docs/about-claude/pricing"
     },
     "claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "supports_web_search": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 2.5e-06,
@@ -16594,6 +16609,7 @@
         "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "claude-opus-5": {
+        "thinking_on_by_default": true,
         "supports_web_search": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 6.25e-06,
@@ -21700,6 +21716,7 @@
         "supports_vision": true
     },
     "databricks/databricks-claude-opus-5": {
+        "thinking_on_by_default": true,
         "cache_creation_input_token_cost": 6.25002e-06,
         "cache_read_input_token_cost": 5.0001e-07,
         "input_cost_per_token": 5.00003e-06,
@@ -21860,6 +21877,7 @@
         "prompt_cache_min_tokens": 1024
     },
     "databricks/databricks-claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "cache_creation_input_token_cost": 3.74997e-06,
         "cache_read_input_token_cost": 3.0002e-07,
         "input_cost_per_token": 2.99999e-06,
@@ -49990,6 +50008,7 @@
         "supports_tool_schema_defs": true
     },
     "us-gov.anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 3e-06,
@@ -50072,6 +50091,7 @@
         "supports_tool_schema_defs": true
     },
     "us-gov.anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 7.5e-06,
         "cache_creation_input_token_cost_above_1hr": 1.2e-05,
@@ -52706,6 +52726,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
     },
     "vertex_ai/claude-opus-5": {
+        "thinking_on_by_default": true,
         "deprecation_date": "2027-01-24",
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_mid_conversation_system": true,
@@ -52745,6 +52766,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
     },
     "vertex_ai/claude-opus-5@default": {
+        "thinking_on_by_default": true,
         "deprecation_date": "2027-01-24",
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_mid_conversation_system": true,
@@ -52978,6 +53000,7 @@
         "cache_creation_input_token_cost_batches": 1.88e-06
     },
     "vertex_ai/claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "deprecation_date": "2026-12-24",
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_mid_conversation_system": true,
@@ -60949,6 +60972,7 @@
         }
     },
     "vertex_ai/claude-sonnet-5@default": {
+        "thinking_on_by_default": true,
         "deprecation_date": "2026-12-24",
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_mid_conversation_system": true,
@@ -64914,6 +64938,14 @@
                 "description": "Any Claude Fable or Mythos id, under any provider namespace and any version. These families always think and reject thinking.type=disabled with a 400; the Anthropic transformations omit the param instead, so the model falls back to its default adaptive thinking.",
                 "model_info": {
                     "thinking_always_on": true
+                }
+            },
+            {
+                "name": "claude-thinking-on-by-default",
+                "pattern": "claude-[a-z]+-[5-9](?!\\d)",
+                "description": "Claude at major 5 or higher, in any id shape that contains claude-<family>-<major>. Anthropic's thinking docs list every Claude 5+ model as thinking by default (on or always on) when the request sends no thinking param, and every 4.x as off. Two-digit majors are deliberately not matched so ids like claude-opus-41 (4.1) are not read as major 41.",
+                "model_info": {
+                    "thinking_on_by_default": true
                 }
             },
             {
@@ -69346,6 +69378,7 @@
         "supports_tool_choice": true
     },
     "bedrock/us-gov-west-1/anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 3e-06,
@@ -69426,6 +69459,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/us-gov-west-1/anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 7.5e-06,
         "cache_creation_input_token_cost_above_1hr": 1.2e-05,
@@ -69648,6 +69682,7 @@
         "supports_tool_choice": true
     },
     "bedrock/us-gov-east-1/anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 3e-06,
@@ -69718,6 +69753,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/us-gov-east-1/anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 7.5e-06,
         "cache_creation_input_token_cost_above_1hr": 1.2e-05,
@@ -75195,6 +75231,7 @@
         "supports_tool_schema_defs": true
     },
     "apac.anthropic.claude-opus-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "supports_adaptive_thinking": true,
         "supports_mid_conversation_system": true,
@@ -75310,6 +75347,7 @@
         "supports_tool_schema_defs": true
     },
     "apac.anthropic.claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "bedrock_converse_supports_strict_tools": false,
         "litellm_provider": "bedrock_converse",
         "supports_tool_search": true,
@@ -78168,6 +78206,7 @@
         "supports_vision": true
     },
     "claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens_batches": 2.5e-07,
         "output_cost_per_token_above_100k_tokens_batches": 1.25e-06,
         "cache_creation_input_token_cost_above_100k_tokens_batches": 3.125e-07,
@@ -78223,6 +78262,7 @@
         "cache_read_input_token_cost_above_100k_tokens": 5e-08
     },
     "bedrock_mantle/anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5.5e-07,
         "output_cost_per_token_above_100k_tokens": 2.75e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.875e-07,
@@ -78269,6 +78309,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html"
     },
     "bedrock_mantle/us-gov-west-1/anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 6e-07,
         "output_cost_per_token_above_100k_tokens": 3e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 7.5e-07,
@@ -78310,6 +78351,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html"
     },
     "anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5e-07,
         "output_cost_per_token_above_100k_tokens": 2.5e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
@@ -78363,6 +78405,7 @@
         "supports_tool_schema_defs": true
     },
     "apac.anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5.5e-07,
         "output_cost_per_token_above_100k_tokens": 2.75e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.875e-07,
@@ -78406,6 +78449,7 @@
         "supports_tool_schema_defs": true
     },
     "au.anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "token_count_model": {
             "model": "au.anthropic.claude-opus-5-5",
             "litellm_provider": "bedrock_mantle",
@@ -78459,6 +78503,7 @@
         "supports_tool_schema_defs": true
     },
     "azure_ai/claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5e-07,
         "output_cost_per_token_above_100k_tokens": 2.5e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
@@ -78500,6 +78545,7 @@
         "source": "https://platform.claude.com/docs/en/models/haiku-5-5/migration-guide"
     },
     "bedrock/us-gov-east-1/anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 6e-07,
         "output_cost_per_token_above_100k_tokens": 3e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 7.5e-07,
@@ -78543,6 +78589,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/us-gov-west-1/anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 6e-07,
         "output_cost_per_token_above_100k_tokens": 3e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 7.5e-07,
@@ -78591,6 +78638,7 @@
         "supports_tool_schema_defs": true
     },
     "eu.anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5.5e-07,
         "output_cost_per_token_above_100k_tokens": 2.75e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.875e-07,
@@ -78639,6 +78687,7 @@
         "supports_tool_schema_defs": true
     },
     "global.anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5e-07,
         "output_cost_per_token_above_100k_tokens": 2.5e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
@@ -78692,6 +78741,7 @@
         "supports_tool_schema_defs": true
     },
     "jp.anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5.5e-07,
         "output_cost_per_token_above_100k_tokens": 2.75e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.875e-07,
@@ -78751,6 +78801,7 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "us-gov.anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 6e-07,
         "output_cost_per_token_above_100k_tokens": 3e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 7.5e-07,
@@ -78799,6 +78850,7 @@
         "supports_tool_schema_defs": true
     },
     "us.anthropic.claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5.5e-07,
         "output_cost_per_token_above_100k_tokens": 2.75e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.875e-07,
@@ -78852,6 +78904,7 @@
         "supports_tool_schema_defs": true
     },
     "vertex_ai/claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5e-07,
         "output_cost_per_token_above_100k_tokens": 2.5e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
@@ -78897,6 +78950,7 @@
         "source": "https://cloud.google.com/vertex-ai/generative-ai/pricing"
     },
     "vertex_ai/claude-haiku-5-5@default": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens": 5e-07,
         "output_cost_per_token_above_100k_tokens": 2.5e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
@@ -80150,6 +80204,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/claude_platform/claude-haiku-5-5": {
+        "thinking_on_by_default": true,
         "input_cost_per_token_above_100k_tokens_batches": 2.5e-07,
         "output_cost_per_token_above_100k_tokens_batches": 1.25e-06,
         "cache_creation_input_token_cost_above_100k_tokens_batches": 3.125e-07,
@@ -80377,6 +80432,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/claude_platform/claude-opus-5": {
+        "thinking_on_by_default": true,
         "supports_web_search": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 6.25e-06,
@@ -80549,6 +80605,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/claude_platform/claude-sonnet-5": {
+        "thinking_on_by_default": true,
         "supports_web_search": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 2.5e-06,
