@@ -151,6 +151,7 @@ FROM deferred
 WHERE delivery.delivery_id = deferred.delivery_id"""
 _CONTENDED_GROUP_LIMIT: Final = 2
 _SPLIT_SECONDS: Final = 5.0
+_SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
 _Claimer = TypeAliasType(
@@ -307,7 +308,7 @@ class AccountingDeliveryRepository:
         contended = 0  # rebind-ok: a lock wider than one group would cost every remaining group another lock wait
         for group in groups:
             if contended >= _CONTENDED_GROUP_LIMIT or self._clock() >= deadline:
-                yield DeliveryBatchResult(deferred=len(group))
+                yield DeliveryBatchResult(deferred=len(group), error=_SPLIT_LIMIT_REACHED)
                 continue
             result = await self._apply_group(group, apply, max_attempts)
             contended += int(result.deferred > 0)

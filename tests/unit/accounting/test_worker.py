@@ -429,7 +429,7 @@ async def test_a_split_that_runs_out_of_time_leaves_the_untried_teams_due_at_the
 
     result: Final = await repository.apply_pending(_lock_teams, retry_only=False, lock_group=_team_of)
 
-    assert (result.applied, result.deferred, result.failed) == (1, 2, 0)
+    assert (result.applied, result.deferred, result.failed, result.error) == (1, 2, 0, "SplitLimitReached")
     assert ledger.pending == {"held-1", "late-1"}
     assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
 
