@@ -34,6 +34,13 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    /// Every reason; the label values of `litellm_request_log_dropped_total`.
+    pub const ALL: [DropReason; 3] = [
+        DropReason::QueueFull,
+        DropReason::WriteFailed,
+        DropReason::Shutdown,
+    ];
+
     /// The `reason` label of `litellm_request_log_dropped_total`.
     pub fn name(self) -> &'static str {
         match self {

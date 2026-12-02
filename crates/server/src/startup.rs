@@ -977,6 +977,7 @@ async fn start(
         kek_ids: secrets.keyring.kek_ids(),
         credential_service: Arc::clone(&credential_service),
         team_sealer: ops_sealer,
+        metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
     })?;
     let model_routes = models_wiring::routes(models_wiring::ModelsParts {
         cfg,
@@ -995,6 +996,16 @@ async fn start(
             &inference.edge,
             search_providers,
         )
+        .merge(p9_wiring::trace_routes(
+            &pools,
+            &inference.services,
+            &inference.edge,
+            litellm_app::platform::traces::TraceConfig {
+                retention_days: cfg.retention.request_log_days,
+                max_spans: cfg.request_log.trace_max_spans,
+            },
+            cfg.request_log.query_statement_timeout,
+        ))
     });
     let loops = Loops {
         heartbeat,
@@ -3211,11 +3222,26 @@ fn request_log_routes(
         UlidGen,
         SystemClock,
     ));
+    let tools = Arc::new(litellm_app::mcp::tool_registry::ToolRegistryService::new(
+        litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo::new(pools),
+        litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo::new(pools),
+        UlidGen,
+    ));
     let analytics = Arc::new(AnalyticsAdmin::new(PgAnalytics::new(pools, timeout)));
-    litellm_api_http::admin::request_logs::router(identity.admin_auth(), admin, identity.edge())
-        .merge(litellm_api_http::admin::analytics::router(
-            identity.admin_auth(),
-            analytics,
-            identity.edge(),
-        ))
+    litellm_api_http::admin::tools::logs_router(
+        identity.admin_auth(),
+        tools,
+        Arc::clone(&admin),
+        identity.edge(),
+    )
+    .merge(litellm_api_http::admin::request_logs::router(
+        identity.admin_auth(),
+        admin,
+        identity.edge(),
+    ))
+    .merge(litellm_api_http::admin::analytics::router(
+        identity.admin_auth(),
+        analytics,
+        identity.edge(),
+    ))
 }

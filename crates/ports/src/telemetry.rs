@@ -269,6 +269,12 @@ pub trait ServiceMetrics: Send + Sync {
     /// Request log records that were dropped (`litellm_request_log_dropped_total{reason}`, §8.26.3).
     fn request_log_dropped(&self, _reason: &'static str, _records: u64) {}
 
+    /// Records dropped since start, over every reason, read back from the same counter; `0` for a
+    /// sink that keeps none (the system warning of §8.26.6 reads it).
+    fn request_log_dropped_total(&self) -> u64 {
+        0
+    }
+
     /// Request log rows the writer stored.
     fn request_log_written(&self, _rows: u64) {}
 

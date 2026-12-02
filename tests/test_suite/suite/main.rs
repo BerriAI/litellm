@@ -19,6 +19,8 @@ mod xtask;
 
 mod util;
 
+mod p10_closure;
+
 mod domain;
 
 mod deploy;

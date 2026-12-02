@@ -397,6 +397,12 @@ query_statement_timeout = "10s"
 # Days the rollup tables and the deployment health checks are kept.
 rollup_days = 400
 health_check_days = 90
+# The system warning "request logs are being dropped" fires when more than drop_warning_threshold
+# records were dropped within the last drop_warning_window.
+drop_warning_window = "5m"
+drop_warning_threshold = 0
+# Most spans one GET /v1/traces/{trace_id} returns.
+trace_max_spans = 1000
 
 [telemetry.metrics]
 # The dedicated metrics port: GET /metrics, plus /health/live and /health/ready over the same
