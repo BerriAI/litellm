@@ -712,7 +712,7 @@ pub(crate) async fn build(
         &admin_auth,
         &public_edge,
         &gate,
-        &subkeys,
+        (&subkeys, &api),
     ))
     .merge(ui_config_routes);
     Ok(Identity {

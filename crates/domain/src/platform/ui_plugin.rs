@@ -7,18 +7,17 @@ use url::Url;
 
 use crate::passthrough::headers::INBOUND_CREDENTIAL_HEADERS;
 
-/// How long an identity claim of `GET /api/plugins/auth-token` is good.
-pub const CLAIM_TTL_SECONDS: i64 = 30;
-
-/// The most a proxied request body or answer body may carry.
-pub const MAX_PROXY_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// The header a plugin's own script sends a proxied write's identity claim in. A write through
+/// the session cookie carries either the CSRF header or this claim, and it never goes on to the
+/// plugin.
+pub const PLUGIN_CLAIM_HEADER: &str = "x-litellm-plugin-claim";
 
 const NAME_MAX: usize = 64;
 
 /// Request headers the proxy never sends on: hop-by-hop, the caller's cookies and the gateway
 /// credentials of the caller, whichever header they travel in (the old list), and the MCP routing
 /// headers (added by the design, §8.23.21).
-const REQUEST_STRIPPED: [&str; 17] = [
+const REQUEST_STRIPPED: [&str; 18] = [
     "host",
     "connection",
     "transfer-encoding",
@@ -33,6 +32,7 @@ const REQUEST_STRIPPED: [&str; 17] = [
     "x-mcp-access-groups",
     "x-litellm-user-id",
     "x-litellm-user-role",
+    PLUGIN_CLAIM_HEADER,
     "content-length",
     "proxy-authorization",
     "keep-alive",
@@ -194,8 +194,9 @@ pub struct IdentityClaim {
 }
 
 impl IdentityClaim {
-    /// Whether the claim is for `plugin` and not yet expired at `now` (Unix seconds).
-    pub fn holds_for(&self, plugin: &str, now: i64) -> bool {
-        self.plugin == plugin && now < self.exp && self.exp - now <= CLAIM_TTL_SECONDS
+    /// Whether the claim is for `plugin` and not yet expired at `now` (Unix seconds), with an
+    /// expiry no further away than the configured `lifetime_seconds`.
+    pub fn holds_for(&self, plugin: &str, now: i64, lifetime_seconds: i64) -> bool {
+        self.plugin == plugin && now < self.exp && self.exp - now <= lifetime_seconds
     }
 }

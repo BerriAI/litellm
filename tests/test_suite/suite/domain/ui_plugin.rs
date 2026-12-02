@@ -2,10 +2,12 @@
 //! proxied path lands and when a claim holds.
 
 use litellm_domain::platform::ui_plugin::{
-    CLAIM_TTL_SECONDS, IdentityClaim, TargetRefusal, UrlRefusal, check_plugin_url, proxy_target,
+    IdentityClaim, PLUGIN_CLAIM_HEADER, TargetRefusal, UrlRefusal, check_plugin_url, proxy_target,
     rewrite_response_headers, strip_request_headers, valid_name,
 };
 use url::Url;
+
+const LIFETIME: i64 = 30;
 
 fn url(text: &str) -> Url {
     Url::parse(text).unwrap()
@@ -101,6 +103,7 @@ fn the_request_strip_list_covers_every_gateway_credential_header_and_the_mcp_rou
         "x-mcp-access-groups",
         "x-litellm-user-id",
         "x-litellm-user-role",
+        "X-Litellm-Plugin-Claim",
         "X-Deployment-Key",
         "accept",
         "x-plugin-trace",
@@ -190,14 +193,33 @@ fn a_claim_holds_for_its_plugin_until_it_expires_and_never_for_a_longer_lifetime
         plugin: "pl".to_owned(),
         user_id: "u".to_owned(),
         user_role: "platform_admin".to_owned(),
-        exp: 1_000 + CLAIM_TTL_SECONDS,
+        exp: 1_000 + LIFETIME,
     };
-    assert!(claim.holds_for("pl", 1_000));
-    assert!(claim.holds_for("pl", 1_000 + CLAIM_TTL_SECONDS - 1));
-    assert!(!claim.holds_for("pl", 1_000 + CLAIM_TTL_SECONDS));
-    assert!(!claim.holds_for("other", 1_000));
+    assert!(claim.holds_for("pl", 1_000, LIFETIME));
+    assert!(claim.holds_for("pl", 1_000 + LIFETIME - 1, LIFETIME));
+    assert!(!claim.holds_for("pl", 1_000 + LIFETIME, LIFETIME));
+    assert!(!claim.holds_for("other", 1_000, LIFETIME));
     assert!(
-        !claim.holds_for("pl", 1_000 - 1),
+        !claim.holds_for("pl", 1_000 - 1, LIFETIME),
         "an expiry further away than the lifetime is not one the gateway issues"
     );
+}
+
+#[test]
+fn a_shorter_configured_lifetime_refuses_a_claim_with_a_longer_expiry() {
+    let claim = IdentityClaim {
+        plugin: "pl".to_owned(),
+        user_id: "u".to_owned(),
+        user_role: String::new(),
+        exp: 1_000 + 30,
+    };
+    assert!(claim.holds_for("pl", 1_000, 30));
+    assert!(!claim.holds_for("pl", 1_000, 10));
+}
+
+#[test]
+fn the_claim_header_is_never_sent_on() {
+    assert_eq!(PLUGIN_CLAIM_HEADER, "x-litellm-plugin-claim");
+    let kept = strip_request_headers(&pairs(&[PLUGIN_CLAIM_HEADER, "accept"]), &[]);
+    assert_eq!(names(&kept), ["accept"]);
 }

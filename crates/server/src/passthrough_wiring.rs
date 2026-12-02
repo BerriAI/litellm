@@ -13,7 +13,6 @@ use litellm_app::admin::plugins::PluginsAdmin;
 use litellm_app::admin::provider_specs::ProviderSpecsAdmin;
 use litellm_app::platform::ui_plugins::{CredentialPluginKeys, UiPluginSettings, UiPlugins};
 use litellm_app::{SystemClock, UlidGen};
-use litellm_domain::platform::ui_plugin::MAX_PROXY_BODY_BYTES;
 use litellm_infra_http::ClientTimeouts;
 use litellm_infra_http::UrlPolicy;
 use litellm_infra_http::ui_plugin::HttpPluginUpstream;
@@ -26,7 +25,7 @@ use litellm_infra_postgres::ui_plugins::PgUiPluginRepo;
 use litellm_infra_providers_compat::spec_source::CatalogActiveSpecs;
 use litellm_infra_secrets::KeyRingSubkeys;
 
-use crate::identity_wiring::{IdentityParts, PgAdminAuth, PgGate};
+use crate::identity_wiring::{Api, IdentityParts, PgAdminAuth, PgGate};
 use crate::p4_wiring::builtin_routes;
 
 fn check(policy: UrlPolicy) -> TargetCheck {
@@ -38,7 +37,7 @@ pub(crate) fn routes(
     auth: &PgAdminAuth,
     edge: &PublicEdge,
     _gate: &PgGate,
-    subkeys: &Arc<KeyRingSubkeys>,
+    (subkeys, api): (&Arc<KeyRingSubkeys>, &Arc<Api>),
 ) -> Router {
     let specs = Arc::new(ProviderSpecsAdmin::new(
         CatalogActiveSpecs::new(PgCatalogStore::new(parts.pools, Arc::new(UlidGen))),
@@ -64,14 +63,16 @@ pub(crate) fn routes(
                     connect: parts.cfg.http.connect_timeout(),
                     total: Some(parts.cfg.http.request_timeout()),
                 },
-                MAX_PROXY_BODY_BYTES,
+                parts.cfg.ui_plugins.max_body_bytes(),
             ),
         ),
         (Arc::clone(subkeys), SystemClock, UlidGen),
         UiPluginSettings {
             console_origin: parts.cfg.server.public_base_url().cloned(),
             target_check: check(parts.cfg.http.global_url_policy()),
-            custom_key_headers: Vec::new(),
+            custom_key_headers: parts.cfg.ui_plugins.custom_key_headers(),
+            claim_lifetime_seconds: parts.cfg.ui_plugins.claim_lifetime_seconds(),
+            max_body_bytes: parts.cfg.ui_plugins.max_body_bytes(),
         },
     ));
     let rest = provider_specs::router(auth.clone(), specs, edge.clone())
@@ -85,6 +86,7 @@ pub(crate) fn routes(
             auth.clone(),
             plugin_registry,
             edge.clone(),
+            Arc::clone(api),
         ));
     // Without the table of the routes the gateway serves itself, an endpoint cannot be checked
     // against it: the endpoint routes are left out (fail closed).

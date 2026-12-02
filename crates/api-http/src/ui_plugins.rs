@@ -1,5 +1,5 @@
 //! The runtime routes of UI plugins (design §8.23.21): `GET /api/plugins`, `GET
-//! /api/plugins/auth-token`, `POST /api/plugins/verify-token` and `ANY /plugin-proxy/{plugin}/…`.
+//! /api/plugins/auth-token`, `POST /api/plugins/verify-token` and `/plugin-proxy/{plugin}/…`.
 //!
 //! The first two and the proxy belong to a signed-in caller (a console session or a key); the
 //! proxy then needs the platform administrator, which the use case checks before it looks the
@@ -11,37 +11,74 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::response::Response;
-use axum::routing::{any, get, post};
+use axum::routing::{get, post};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
-use http::{HeaderMap, StatusCode};
+use http::request::Parts;
+use http::{HeaderMap, Method, StatusCode};
+use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::platform::ui_plugins::{PluginError, ProxyRequest, UiPluginFlows};
-use litellm_domain::platform::ui_plugin::{MAX_PROXY_BODY_BYTES, valid_name};
+use litellm_domain::platform::ui_plugin::{PLUGIN_CLAIM_HEADER, valid_name};
 use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Serialize};
 
 use crate::admin::error::AdminError;
 use crate::admin::extract::{AdminAuthority, AdminCaller, Group};
 use crate::admin::{ok, shape};
-use crate::session::PublicEdge;
+use crate::session::{PublicEdge, public_context};
 
-pub fn router<Au, P>(auth: Au, service: Arc<P>, edge: PublicEdge) -> Router
+/// The failures `verify-token` counts against the caller's IP, on the throttle every credential
+/// check of the gateway shares.
+const VERIFY_DENIED: &str = "ui_plugin_token_denied";
+
+/// The state of `verify-token`: the plugin use cases and the IP failure throttle of the gateway's
+/// authentication, which a plugin's key guesses count against like any other credential's.
+struct PluginSide<P, A> {
+    service: Arc<P>,
+    ip_gate: Arc<A>,
+    edge: PublicEdge,
+}
+
+impl<P, A> Clone for PluginSide<P, A> {
+    fn clone(&self) -> Self {
+        PluginSide {
+            service: Arc::clone(&self.service),
+            ip_gate: Arc::clone(&self.ip_gate),
+            edge: self.edge.clone(),
+        }
+    }
+}
+
+pub fn router<Au, P, A>(auth: Au, service: Arc<P>, edge: PublicEdge, ip_gate: Arc<A>) -> Router
 where
     Au: AdminAuthority,
     P: UiPluginFlows,
+    A: ApiAuthentication,
 {
+    // The methods a plugin's own routes can use; HEAD rides on GET.
+    let proxied = || {
+        get(proxy::<Au, P>)
+            .post(proxy::<Au, P>)
+            .put(proxy::<Au, P>)
+            .patch(proxy::<Au, P>)
+            .delete(proxy::<Au, P>)
+    };
     let signed_in = Router::new()
         .route("/api/plugins", get(list_public::<Au, P>))
         .route("/api/plugins/auth-token", get(auth_token::<Au, P>))
-        .route("/plugin-proxy/{plugin}", any(proxy::<Au, P>))
-        .route("/plugin-proxy/{plugin}/{*path}", any(proxy::<Au, P>))
+        .route("/plugin-proxy/{plugin}", proxied())
+        .route("/plugin-proxy/{plugin}/{*path}", proxied())
         .with_state(Group {
             auth,
             service: Arc::clone(&service),
-            edge,
+            edge: edge.clone(),
         });
     let plugin_side = Router::new()
-        .route("/api/plugins/verify-token", post(verify_token::<P>))
-        .with_state(service);
+        .route("/api/plugins/verify-token", post(verify_token::<P, A>))
+        .with_state(PluginSide {
+            service,
+            ip_gate,
+            edge,
+        });
     signed_in.merge(plugin_side)
 }
 
@@ -141,23 +178,41 @@ fn bearer(headers: &HeaderMap) -> Option<SecretValue> {
     (!key.is_empty()).then(|| SecretValue::new(key.to_owned()))
 }
 
-#[utoipa::path(post, path = "/api/plugins/verify-token", tag = "ui-plugins", operation_id = "api_plugins_verify_token", request_body = VerifyTokenBody, responses((status = 200, body = IdentityClaimReply), (status = 401, body = crate::admin::openapi::ErrorEnvelope)))]
-pub(crate) async fn verify_token<P: UiPluginFlows>(
-    State(service): State<Arc<P>>,
+#[utoipa::path(post, path = "/api/plugins/verify-token", tag = "ui-plugins", operation_id = "api_plugins_verify_token", request_body = VerifyTokenBody, responses((status = 200, body = IdentityClaimReply), (status = 401, body = crate::admin::openapi::ErrorEnvelope), (status = 429, body = crate::admin::openapi::ErrorEnvelope)))]
+pub(crate) async fn verify_token<P: UiPluginFlows, A: ApiAuthentication>(
+    State(st): State<PluginSide<P, A>>,
     req: Request,
 ) -> Result<Response, AdminError> {
     let (parts, body) = req.into_parts();
-    let key = bearer(&parts.headers).ok_or(PluginError::Unauthorized)?;
+    let ctx = public_context(&parts, &st.edge, parts.uri.path())
+        .map_err(|_| AdminError::internal(&"the request carries no peer address"))?;
+    st.ip_gate.check_ip_refused(ctx.client_ip).await?;
+    let Some(key) = bearer(&parts.headers) else {
+        st.ip_gate
+            .count_ip_failure(ctx.client_ip, VERIFY_DENIED)
+            .await;
+        return Err(PluginError::Unauthorized.into());
+    };
     let body: VerifyTokenBody = crate::admin::extract::json_body(&parts.headers, body).await?;
-    let claim = service
+    match st
+        .service
         .verify_token(&body.plugin_name, &key, &body.token)
-        .await?;
-    Ok(ok(&shape(&IdentityClaimReply {
-        plugin: claim.plugin,
-        user_id: claim.user_id,
-        user_role: claim.user_role,
-        exp: claim.exp,
-    })))
+        .await
+    {
+        Ok(claim) => Ok(ok(&shape(&IdentityClaimReply {
+            plugin: claim.plugin,
+            user_id: claim.user_id,
+            user_role: claim.user_role,
+            exp: claim.exp,
+        }))),
+        Err(error @ (PluginError::Unauthorized | PluginError::InvalidToken)) => {
+            st.ip_gate
+                .count_ip_failure(ctx.client_ip, VERIFY_DENIED)
+                .await;
+            Err(error.into())
+        }
+        Err(other) => Err(other.into()),
+    }
 }
 
 /// The plugin name and the still-encoded path after it of `/plugin-proxy/{plugin}/{path}`.
@@ -176,24 +231,61 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-#[utoipa::path(get, path = "/plugin-proxy/{plugin}/{path}", tag = "ui-plugins", operation_id = "plugin_proxy", params(("plugin" = String, Path), ("path" = String, Path, description = "the rest of the path, appended to the plugin's root; every method is carried")), responses((status = 200, description = "The plugin's answer, with its cookies and encodings removed and a sandbox policy forced"), (status = 403, body = crate::admin::openapi::ErrorEnvelope), (status = 502, body = crate::admin::openapi::ErrorEnvelope)))]
+/// Whether a request changes state: anything but a read.
+fn is_write(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// The caller of a proxied request. A write the session cookie authenticates needs the CSRF
+/// header like every other cookie-authenticated write, or else the caller's own identity claim for
+/// this plugin in `x-litellm-plugin-claim` (never in the URL): the plugin's script cannot read the
+/// CSRF cookie of the console, but it was handed a claim. A write with neither is refused, and a
+/// cookie alone never authorizes one.
+async fn proxy_caller<Au: AdminAuthority, P: UiPluginFlows>(
+    st: &Group<Au, P>,
+    parts: &mut Parts,
+    plugin: &str,
+) -> Result<AdminCaller, AdminError> {
+    let claim = parts
+        .headers
+        .get(PLUGIN_CLAIM_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let Some(claim) = claim.filter(|_| is_write(&parts.method)) else {
+        return st.auth.authenticate(parts).await;
+    };
+    // The claim stands in for the CSRF check, so the session is authenticated as a read.
+    let real = std::mem::replace(&mut parts.method, Method::GET);
+    let authenticated = st.auth.authenticate(parts).await;
+    parts.method = real;
+    let caller = authenticated?;
+    st.service
+        .authorize_write(&caller.actor, plugin, &claim)
+        .await
+        .map_err(|_| AdminError::forbidden())?;
+    Ok(caller)
+}
+
 pub(crate) async fn proxy<Au: AdminAuthority, P: UiPluginFlows>(
     State(st): State<Group<Au, P>>,
-    caller: AdminCaller,
     req: Request,
 ) -> Result<Response, AdminError> {
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let (plugin, path) = split_proxy_path(parts.uri.path()).ok_or_else(AdminError::not_found)?;
-    let body = to_bytes(body, MAX_PROXY_BODY_BYTES).await.map_err(|_| {
-        AdminError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            "the body is too large",
-        )
-    })?;
+    let (plugin, path) = (plugin.to_owned(), path.to_owned());
+    let caller = proxy_caller(&st, &mut parts, &plugin).await?;
+    let body = to_bytes(body, st.service.max_body_bytes())
+        .await
+        .map_err(|_| {
+            AdminError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "the body is too large",
+            )
+        })?;
     let request = ProxyRequest {
-        plugin: plugin.to_owned(),
-        path: path.to_owned(),
+        plugin,
+        path,
         query: parts.uri.query().map(str::to_owned),
         method: parts.method.as_str().to_owned(),
         headers: header_pairs(&parts.headers),
