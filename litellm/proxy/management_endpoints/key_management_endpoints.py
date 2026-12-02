@@ -528,6 +528,7 @@ _KEY_METADATA_REQUEST_FIELDS: Final = frozenset(
 _DECODED_JSON: Final = TypeAdapter(object)
 _ROLLOVER_CAP_VALUE: Final[TypeAdapter[BudgetRolloverCap]] = TypeAdapter(BudgetRolloverCap)
 _METADATA_OBJECT: Final = TypeAdapter(Mapping[str, object])
+_ALLOWED_SCOPE: Final[TypeAdapter[Literal["personal"] | None]] = TypeAdapter(Literal["personal"] | None)
 _HASHED_TOKEN: Final = re.compile(r"[0-9a-f]{64}")
 
 
@@ -6105,7 +6106,7 @@ def metadata_json_with_limits(
 async def generate_key_helper_fn(
     request_type: Literal["user", "key"],  # identifies if this request is from /user/new or /key/generate
     duration: str | None = None,
-    models: list = [],
+    models: Sequence[str] = [],
     aliases: Mapping[str, object] = {},
     config: Mapping[str, object] = {},
     spend: float = 0.0,
@@ -6133,7 +6134,7 @@ async def generate_key_helper_fn(
     query_type: Literal["insert_data", "update_data"] = "insert_data",
     update_key_values: Mapping[str, object] | None = None,
     key_alias: str | None = None,
-    allowed_cache_controls: list | None = [],
+    allowed_cache_controls: Sequence[str] | None = [],
     permissions: Mapping[str, object] | None = {},
     model_max_budget: dict[str, object] | None = {},
     budget_fallbacks: Mapping[str, object] | None = None,
@@ -6144,14 +6145,14 @@ async def generate_key_helper_fn(
     guardrails: Sequence[str] | None = None,
     policies: Sequence[str] | None = None,
     prompts: Sequence[str] | None = None,
-    teams: list | None = None,
+    teams: Sequence[str] | None = None,
     organization_id: str | None = None,
     project_id: str | None = None,
     table_name: Literal["key", "user"] | None = None,
     send_invite_email: bool | None = None,
     created_by: str | None = None,
     updated_by: str | None = None,
-    allowed_routes: list | None = None,
+    allowed_routes: Sequence[str] | None = None,
     key_type: str | None = None,
     allowed_scope: object = None,
     sso_user_id: str | None = None,
@@ -6240,7 +6241,7 @@ async def generate_key_helper_fn(
     try:
         # Create a new verification token (you may want to enhance this logic based on your needs)
 
-        user_data: Final[dict[str, object]] = {
+        user_data: Final = {
             "max_budget": max_budget,
             "user_email": user_email,
             "user_id": user_id,
@@ -6270,7 +6271,7 @@ async def generate_key_helper_fn(
             # Only when supplied: the SSO and default-key callers reach this with the
             # empty default, and writing that would clear an existing user's budgets.
             user_data["model_max_budget"] = model_max_budget_json
-        key_data: Final[dict[str, object]] = {
+        key_data: Final = {
             "token": token,
             "key_alias": key_alias,
             "expires": expires,
@@ -6302,7 +6303,7 @@ async def generate_key_helper_fn(
             "updated_by": updated_by,
             "allowed_routes": allowed_routes or [],
             "key_type": key_type,
-            "allowed_scope": allowed_scope,
+            "allowed_scope": _ALLOWED_SCOPE.validate_python(allowed_scope),
             "object_permission_id": object_permission_id,
             "router_settings": router_settings_json,
             "access_group_ids": access_group_ids or [],
