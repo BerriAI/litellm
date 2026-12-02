@@ -2769,7 +2769,7 @@ _GET_WEATHER: Final = {"type": "function", "name": "get_weather", "parameters": 
         ("claude-sonnet-4-5", "azure_ai", {}, _ONE_ITEM_PER_RUN),
         ("anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock", {}, _COLLAPSED_RUNS),
         ("my-claude-deployment", None, {}, _COLLAPSED_RUNS),
-        ("claude-sonnet-5-5", "anthropic", {"tools": [{"type": "web_search"}, _GET_WEATHER]}, _COLLAPSED_RUNS),
+        ("claude-sonnet-5-5", "anthropic", {"tools": [{"type": "web_search"}, _GET_WEATHER]}, _ONE_ITEM_PER_RUN),
         ("claude-sonnet-5-5", "anthropic", {"text": {"format": {"type": "json_object"}}}, _COLLAPSED_RUNS),
     ],
     ids=[

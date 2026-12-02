@@ -179,20 +179,6 @@ def _delta_carries_reasoning_and_answer(delta: ChatCompletionDelta) -> bool:
     return _delta_opens_reasoning(delta) and bool(delta.content or delta.tool_calls)
 
 
-_CLIENT_TOOL_TYPES: Final = frozenset({"function", "custom", "namespace"})
-
-
-def _is_client_tool(tool: object) -> bool:
-    fields: Final = as_str_mapping(tool)
-    return fields is not None and fields.get("type") in _CLIENT_TOOL_TYPES
-
-
-def _streams_replayable_runs(responses_api_request: Mapping[str, object]) -> bool:
-    return all(map(_is_client_tool, parts_of(responses_api_request.get("tools")))) and not asks_for_structured_output(
-        responses_api_request
-    )
-
-
 def _builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
     try:
         return provider_builds_anthropic_request(model, custom_llm_provider)
@@ -293,7 +279,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
-        self._splits_interleaved_runs: Final = compaction_summary is None and _streams_replayable_runs(
+        self._splits_interleaved_runs: Final = compaction_summary is None and not asks_for_structured_output(
             responses_api_request
         )
         self._route_builds_anthropic_request: bool | None = None

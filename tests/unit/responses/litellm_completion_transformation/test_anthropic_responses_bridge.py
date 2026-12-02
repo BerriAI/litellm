@@ -15,6 +15,7 @@ from litellm import CustomLLM
 from litellm.constants import REDACTED_BY_LITELLM
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.litellm_core_utils.thinking_text_layout import THINKING_TEXT_LAYOUT_KEY
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
@@ -3179,7 +3180,8 @@ def test_streamed_interleaved_thinking_that_stays_merged_completes_with_the_item
         litellm.responses(
             model=_MODEL,
             input=list(_STORY_REQUEST),
-            tools=[{"type": "web_search"}, _STORY_WEATHER_TOOL],
+            tools=[_STORY_WEATHER_TOOL],
+            text={"format": {"type": "json_object"}},
             stream=True,
             api_key="mock_api_key",
         )
@@ -3191,6 +3193,27 @@ def test_streamed_interleaved_thinking_that_stays_merged_completes_with_the_item
     ]
     assert added[0][0] == "reasoning"
     assert [(item.type, item.id) for item in events[-1].response.output] == added
+
+
+@pytest.mark.parametrize(
+    ("turn_off_message_logging", "logs_part_lengths"),
+    [(False, True), (True, False)],
+    ids=["message_logging_on", "message_logging_off"],
+)
+def test_a_logged_interleaved_turn_shows_its_part_lengths_only_while_message_logging_is_on(
+    respx_mock: respx.MockRouter, turn_off_message_logging: bool, logs_part_lengths: bool
+) -> None:
+    _story_output(respx_mock, _INTERLEAVED_SUMMARIZED, stream=False)
+    completion: Final = litellm.completion(model=_MODEL, messages=list(_STORY_REQUEST), api_key="mock_api_key")
+
+    logged: Final = StandardLoggingPayloadSetup.get_final_response_obj(
+        response_obj=completion.model_dump(),
+        init_response_obj=completion,
+        kwargs={"standard_callback_dynamic_params": {"turn_off_message_logging": turn_off_message_logging}},
+    )
+
+    logged_fields: Final = logged["choices"][0]["message"]["provider_specific_fields"]
+    assert (logged_fields.get(THINKING_TEXT_LAYOUT_KEY) is not None) is logs_part_lengths
 
 
 def test_logging_a_responses_api_turn_with_interleaved_thinking_keeps_its_output_items(
