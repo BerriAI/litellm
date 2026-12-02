@@ -28,6 +28,7 @@ pub mod script;
 pub mod session_summary;
 pub mod sessions;
 pub mod sidecar_claims;
+pub mod smart_breaker;
 pub mod token_lock;
 
 pub use alert_windows::RedisAlertWindows;
@@ -54,4 +55,5 @@ pub use script::Script;
 pub use session_summary::RedisSessionSummaries;
 pub use sessions::RedisSessionStore;
 pub use sidecar_claims::RedisSidecarClaims;
+pub use smart_breaker::{BreakerKey, RedisSmartBreaker};
 pub use token_lock::RedisTokenLock;
