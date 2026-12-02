@@ -83,8 +83,9 @@ use crate::resources::ResourceRefSet;
 
 pub use assistants_runs::{AssistantsRunCreate, DONE_FRAME, RunMeta, RunShown, RunStart};
 pub use attached::{
-    AttachedCall, AttachedCarry, AttachedDraft, AttachedError, AttachedFailure, AttachedItem, AttachedPlan,
-    AttachedReject, AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, RequestEdge, expand,
+    AttachedCall, AttachedCarry, AttachedDraft, AttachedError, AttachedFailure, AttachedItem,
+    AttachedPlan, AttachedReject, AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs,
+    RequestEdge, expand,
 };
 pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
 pub use call_scope::CallScope;
@@ -124,9 +125,7 @@ pub use stream::{
 
 pub(crate) use interactions::reject_foreign_pointers as reject_interaction_pointers;
 pub(crate) use media_gate::unique_keys;
-pub(crate) use pipeline::{
-    charge_of, check_wildcard, deployment_url, price_version, zero_bound,
-};
+pub(crate) use pipeline::{charge_of, check_wildcard, deployment_url, price_version, zero_bound};
 pub(crate) use settle::{OwnedPricing, completed, failed, settle_with_retries};
 
 /// Settings of the call pipeline.

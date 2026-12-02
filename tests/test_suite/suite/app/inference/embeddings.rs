@@ -11,19 +11,17 @@
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 
+use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
-use litellm_app::integrations::RequestEventControls;
 use litellm_app::inference::{
     CallResponse, EmbeddingsEndpoint, ResponseBody, convert_encoding, effective_batch,
     merge_embeddings, split_embeddings,
 };
+use litellm_app::integrations::RequestEventControls;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::BillingEvent;
-use litellm_app::auth::Principal;
-use litellm_domain::controls::RequestControls;
 use litellm_domain::controls::ControlError;
-use litellm_domain::usage::event::EventControls;
-use litellm_ports::billing::AdmitEffect;
+use litellm_domain::controls::RequestControls;
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -34,6 +32,8 @@ use litellm_domain::router::policy::{
     ClientCredentials, ClientCredentialsMode, DeploymentParams, RoutingPolicy,
 };
 use litellm_domain::usage::Usage;
+use litellm_domain::usage::event::EventControls;
+use litellm_ports::billing::AdmitEffect;
 use litellm_ports::provider::{Capabilities, ParamMatrix, UpstreamError};
 use litellm_protocol::embeddings::{Embedding, EncodingFormat, Response, Vector};
 use litellm_test_suite::faults::{Fault, FaultProxy};
@@ -431,7 +431,8 @@ async fn a_fanned_out_call_is_admitted_with_what_the_request_asked_of_the_destin
             mask_input: true,
             ..EventControls::default()
         };
-        rig.event_controls.install(std::sync::Arc::new(Asks(asked.clone())));
+        rig.event_controls
+            .install(std::sync::Arc::new(Asks(asked.clone())));
         let (_, outcome) = embed(&rig, body("embedder", &texts(3))).await;
         outcome.unwrap();
         let plans = rig.plans.lock().unwrap().clone();

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use axum::Router;
 use http::{Method, StatusCode};
 use litellm_api_http::admin::extract::AdminAuthority;
-use litellm_api_http::admin::{agent_identity, router_insight, router_profiles, subscription_accounts};
+use litellm_api_http::admin::{
+    agent_identity, router_insight, router_profiles, subscription_accounts,
+};
 use litellm_api_http::session::PublicEdge;
 use litellm_app::UlidGen;
 use litellm_app::agents::identity::{AgentIdentityAdmin, TrustedProviders};
@@ -24,11 +26,11 @@ use litellm_domain::identity::provider::{
 use litellm_domain::ids::{OrgId, RouterProfileId, UserId};
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
-use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::license::PgLicenseRepo;
+use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
 use litellm_ports::identity::ProviderRow;
 use litellm_ports::tenancy::{NewMembership, NewOrg};
@@ -1633,7 +1635,10 @@ async fn adaptive_state_shows_cells_only_of_readable_adaptive_profiles() {
     assert_eq!(state["cells"][0]["total_samples"], 4);
     assert_eq!(state["sessions"], json!([]));
     assert!(state["instance"]["pending_updates"].is_number());
-    assert!(!state.to_string().contains("content"), "counters only: {state}");
+    assert!(
+        !state.to_string().contains("content"),
+        "counters only: {state}"
+    );
 
     for hidden in [theirs, global, quality] {
         let (status, _, _) = get(&rig, &oa, &format!("{PROFILES}/{hidden}/adaptive-state")).await;
@@ -1669,19 +1674,37 @@ async fn availability_lists_the_gated_capabilities_and_needs_a_writer() {
     let (status, reply) = post_plain(&rig, &admin, &uri, &json!({})).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     let allowances = reply["allowances"].as_array().unwrap();
-    let keys: Vec<&str> = allowances.iter().map(|a| a["key"].as_str().unwrap()).collect();
-    assert_eq!(keys, ["heuristic_v2", "capability", "llm_v2", "customization"]);
-    assert!(allowances.iter().all(|a| a["limit"] == 1), "unlicensed: one each");
+    let keys: Vec<&str> = allowances
+        .iter()
+        .map(|a| a["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        ["heuristic_v2", "capability", "llm_v2", "customization"]
+    );
+    assert!(
+        allowances.iter().all(|a| a["limit"] == 1),
+        "unlicensed: one each"
+    );
     assert!(allowances.iter().all(|a| a["used_by_this_router"] == false));
     assert_eq!(reply["error"], Value::Null);
 
     let (status, _) = post_plain(&rig, &oa, &uri, &json!({"org_id": other.to_string()})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) =
-        post_plain(&rig, &oa, &uri, &json!({"org_id": rig.base.org.to_string()})).await;
+    let (status, _) = post_plain(
+        &rig,
+        &oa,
+        &uri,
+        &json!({"org_id": rig.base.org.to_string()}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = post_plain(&rig, &oa, &uri, &json!({})).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "a gateway-wide check is the platform's");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a gateway-wide check is the platform's"
+    );
     let anonymous = super::Req::new(Method::POST, &uri)
         .json(&json!({}))
         .send(&rig.app)
@@ -1753,12 +1776,14 @@ async fn benchmarks_sum_the_days_of_the_window_per_router_group() {
     }
 
     let window = "start_date=2026-11-01&end_date=2026-11-30";
-    let (status, all, _) =
-        get(&rig, &oa, &format!("{PROFILES}/{mine}/benchmarks?{window}")).await;
+    let (status, all, _) = get(&rig, &oa, &format!("{PROFILES}/{mine}/benchmarks?{window}")).await;
     assert_eq!(status, StatusCode::OK, "{all}");
     assert_eq!(all["routers"].as_array().unwrap().len(), 1, "{all}");
     assert_eq!(all["routers"][0]["router"], "auto");
-    assert_eq!(all["routers"][0]["turns"], 9, "October is outside the window");
+    assert_eq!(
+        all["routers"][0]["turns"], 9,
+        "October is outside the window"
+    );
     assert_eq!(all["routers"][0]["total_tokens"], 90);
 
     let (_, one, _) = get(
@@ -1783,11 +1808,23 @@ async fn benchmarks_sum_the_days_of_the_window_per_router_group() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, _) =
-        get(&rig, &oa, &format!("{PROFILES}/{theirs}/benchmarks?{window}")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "another organization's profile");
-    let (status, empty, _) =
-        get(&rig, &admin, &format!("{PROFILES}/{theirs}/benchmarks?{window}")).await;
+    let (status, _, _) = get(
+        &rig,
+        &oa,
+        &format!("{PROFILES}/{theirs}/benchmarks?{window}"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "another organization's profile"
+    );
+    let (status, empty, _) = get(
+        &rig,
+        &admin,
+        &format!("{PROFILES}/{theirs}/benchmarks?{window}"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{empty}");
     assert_eq!(empty["routers"], json!([]));
     let anonymous = super::Req::new(Method::GET, &format!("{PROFILES}/{mine}/benchmarks"))

@@ -39,7 +39,10 @@ fn backend(url: &str, network: NetworkScope) -> AgentBackend {
     AgentBackend {
         url: Url::parse(url).unwrap(),
         network,
-        headers: vec![("authorization".to_owned(), SecretValue::new(format!("Bearer {SECRET}")))],
+        headers: vec![(
+            "authorization".to_owned(),
+            SecretValue::new(format!("Bearer {SECRET}")),
+        )],
         timeout: Duration::from_secs(5),
         binding: "agent-1".to_owned(),
     }
@@ -62,7 +65,10 @@ fn card() -> Value {
 }
 
 fn rpc_ok() -> Reply {
-    Reply::json(200, &json!({"jsonrpc": "2.0", "id": 7, "result": {"kind": "message"}}))
+    Reply::json(
+        200,
+        &json!({"jsonrpc": "2.0", "id": 7, "result": {"kind": "message"}}),
+    )
 }
 
 #[tokio::test]
@@ -73,7 +79,10 @@ async fn card_url_to_a_metadata_address_or_private_range_is_refused() {
         ("http://169.254.169.254/", NetworkScope::PublicOnly),
         ("http://10.0.0.5/", NetworkScope::PublicOnly),
         ("http://127.0.0.1:9/", NetworkScope::PublicOnly),
-        ("http://metadata.google.internal/", NetworkScope::PrivateAllowed),
+        (
+            "http://metadata.google.internal/",
+            NetworkScope::PrivateAllowed,
+        ),
     ] {
         let result = client.fetch_card(&backend(url, network)).await;
         assert_eq!(result, Err(A2aError::Refused), "{url}");
@@ -85,13 +94,16 @@ async fn redirect_to_an_internal_host_is_not_followed() {
     let internal = RecordingServer::start().await.unwrap();
     let origin = RecordingServer::start().await.unwrap();
     origin.queue(
-        Reply::json(302, &json!({})).with_header("location", &format!("{}/steal", internal.base_url())),
+        Reply::json(302, &json!({}))
+            .with_header("location", &format!("{}/steal", internal.base_url())),
     );
     let client = client();
     let result = client.fetch_card(&local(&origin)).await;
     assert_eq!(result, Err(A2aError::Status { status: 302 }));
     let endpoint = Url::parse(&origin.base_url()).unwrap();
-    let result = client.send(&local(&origin), &endpoint, &call("message/send")).await;
+    let result = client
+        .send(&local(&origin), &endpoint, &call("message/send"))
+        .await;
     assert_eq!(result, Err(A2aError::Status { status: 302 }));
     assert!(internal.requests().is_empty());
 }
@@ -126,7 +138,10 @@ async fn dns_rebinding_between_card_fetch_and_call_is_refused() {
     )
     .unwrap();
     let client = HttpA2aClient::new(Arc::new(clients), loopback(), A2aLimits::default());
-    let agent = backend(&format!("http://agent.test:{port}/"), NetworkScope::PrivateAllowed);
+    let agent = backend(
+        &format!("http://agent.test:{port}/"),
+        NetworkScope::PrivateAllowed,
+    );
     assert!(client.fetch_card(&agent).await.is_ok());
     internal.store(true, Ordering::SeqCst);
     let result = client.send(&agent, &agent.url, &call("message/send")).await;
@@ -142,12 +157,23 @@ async fn an_endpoint_outside_the_registered_origin_is_refused_before_any_connect
     let endpoint = Url::parse(&format!("{}/rpc", other.base_url())).unwrap();
     let agent = local(&server);
     for result in [
-        client.send(&agent, &endpoint, &call("message/send")).await.map(|_| ()),
         client
-            .forward(&agent, &endpoint, &call("tasks/get"), Duration::from_secs(5))
+            .send(&agent, &endpoint, &call("message/send"))
             .await
             .map(|_| ()),
-        client.stream(&agent, &endpoint, &call("message/stream")).await.map(|_| ()),
+        client
+            .forward(
+                &agent,
+                &endpoint,
+                &call("tasks/get"),
+                Duration::from_secs(5),
+            )
+            .await
+            .map(|_| ()),
+        client
+            .stream(&agent, &endpoint, &call("message/stream"))
+            .await
+            .map(|_| ()),
     ] {
         assert_eq!(result, Err(A2aError::Refused));
     }
@@ -249,7 +275,9 @@ async fn stream_with_a_non_success_status_fails_before_any_event() {
     server.queue(Reply::json(500, &json!({})));
     let client = client();
     let agent = local(&server);
-    let result = client.stream(&agent, &agent.url, &call("message/stream")).await;
+    let result = client
+        .stream(&agent, &agent.url, &call("message/stream"))
+        .await;
     assert_eq!(result.err(), Some(A2aError::Status { status: 500 }));
 }
 
@@ -260,7 +288,10 @@ async fn foundry_card_path_is_tried_after_the_standard_paths() {
     server.queue(Reply::json(404, &json!({})));
     server.queue(Reply::json(200, &card()));
     let client = client();
-    let agent = backend(&format!("{}/a2a/x/", server.base_url()), NetworkScope::PrivateAllowed);
+    let agent = backend(
+        &format!("{}/a2a/x/", server.base_url()),
+        NetworkScope::PrivateAllowed,
+    );
     assert_eq!(client.fetch_card(&agent).await, Ok(card()));
     let paths: Vec<_> = server.requests().into_iter().map(|r| r.path).collect();
     assert_eq!(
@@ -309,14 +340,22 @@ async fn default_timeout_is_6000s_and_per_agent_override_applies() {
         }
     });
     let client = client();
-    let mut agent = backend(&format!("http://127.0.0.1:{port}/"), NetworkScope::PrivateAllowed);
+    let mut agent = backend(
+        &format!("http://127.0.0.1:{port}/"),
+        NetworkScope::PrivateAllowed,
+    );
     agent.timeout = Duration::from_millis(300);
     let started = std::time::Instant::now();
     let result = client.send(&agent, &agent.url, &call("message/send")).await;
     assert_eq!(result, Err(A2aError::Timeout));
     assert!(started.elapsed() < Duration::from_secs(5));
     let forwarded = client
-        .forward(&agent, &agent.url, &call("tasks/get"), Duration::from_millis(200))
+        .forward(
+            &agent,
+            &agent.url,
+            &call("tasks/get"),
+            Duration::from_millis(200),
+        )
         .await;
     assert_eq!(forwarded, Err(A2aError::Timeout));
 }
@@ -332,10 +371,18 @@ async fn forward_uses_its_own_timeout_not_the_agents() {
         }
     });
     let client = client();
-    let agent = backend(&format!("http://127.0.0.1:{port}/"), NetworkScope::PrivateAllowed);
+    let agent = backend(
+        &format!("http://127.0.0.1:{port}/"),
+        NetworkScope::PrivateAllowed,
+    );
     let started = std::time::Instant::now();
     let result = client
-        .forward(&agent, &agent.url, &call("tasks/get"), Duration::from_millis(300))
+        .forward(
+            &agent,
+            &agent.url,
+            &call("tasks/get"),
+            Duration::from_millis(300),
+        )
         .await;
     assert_eq!(result, Err(A2aError::Timeout));
     assert!(started.elapsed() < Duration::from_secs(4));
@@ -352,7 +399,10 @@ async fn outbound_requests_never_carry_the_callers_authorization_or_cookies() {
         passthrough_headers: vec!["x-tenant".to_owned()],
     };
     let client_headers = vec![
-        ("Authorization".to_owned(), "Bearer caller-key-sk-123".to_owned()),
+        (
+            "Authorization".to_owned(),
+            "Bearer caller-key-sk-123".to_owned(),
+        ),
         ("Cookie".to_owned(), "session=caller-cookie".to_owned()),
         ("x-tenant".to_owned(), "acme".to_owned()),
     ];
@@ -363,9 +413,15 @@ async fn outbound_requests_never_carry_the_callers_authorization_or_cookies() {
         .map(|(name, value)| (name, SecretValue::new(value)))
         .collect();
     let client = client();
-    client.send(&agent, &agent.url, &call("message/send")).await.unwrap();
+    client
+        .send(&agent, &agent.url, &call("message/send"))
+        .await
+        .unwrap();
     let sent = &server.requests()[0];
-    assert_eq!(sent.header("authorization"), Some(format!("Bearer {SECRET}").as_str()));
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
     assert_eq!(sent.header("cookie"), None);
     assert_eq!(sent.header("x-tenant"), Some("acme"));
     let everything = format!("{:?}", sent.headers);
@@ -382,7 +438,10 @@ async fn a_jsonrpc_error_object_is_an_answer_and_a_non_rpc_body_is_malformed() {
     server.queue(Reply::bytes("application/json", b"nope"));
     let client = client();
     let agent = local(&server);
-    assert_eq!(client.send(&agent, &agent.url, &call("tasks/get")).await, Ok(error));
+    assert_eq!(
+        client.send(&agent, &agent.url, &call("tasks/get")).await,
+        Ok(error)
+    );
     for _ in 0..2 {
         assert_eq!(
             client.send(&agent, &agent.url, &call("tasks/get")).await,
@@ -409,7 +468,10 @@ async fn token_and_static_header_secrets_never_appear_in_errors() {
     let shown = format!("{error} {error:?}");
     assert!(!shown.contains(SECRET));
     let refused = client
-        .fetch_card(&backend("http://169.254.169.254/", NetworkScope::PrivateAllowed))
+        .fetch_card(&backend(
+            "http://169.254.169.254/",
+            NetworkScope::PrivateAllowed,
+        ))
         .await
         .unwrap_err();
     assert!(!format!("{refused} {refused:?}").contains("169.254"));

@@ -138,9 +138,7 @@ impl QueueModel {
         Some(
             self.entries
                 .iter()
-                .filter(|(other, entry)| {
-                    (entry.score, other.as_str()) < (own.score, member)
-                })
+                .filter(|(other, entry)| (entry.score, other.as_str()) < (own.score, member))
                 .count(),
         )
     }

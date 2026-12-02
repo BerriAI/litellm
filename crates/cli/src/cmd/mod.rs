@@ -35,7 +35,11 @@ use crate::store::{
 /// The `litellm` command line. No option takes a secret value: credentials come from the
 /// credential store, `LITELLM_API_KEY`, or standard input (`--api-key-stdin`).
 #[derive(Debug, Parser)]
-#[command(name = "litellm", version, about = "Command line for the LiteLLM gateway")]
+#[command(
+    name = "litellm",
+    version,
+    about = "Command line for the LiteLLM gateway"
+)]
 pub struct Cli {
     /// The profile to use (default: `default_profile` of the config file, else `default`).
     #[arg(long, global = true)]
@@ -172,7 +176,9 @@ impl Ctx {
 
     pub fn base(&self) -> Result<&Url, CliError> {
         self.base_url.as_ref().ok_or_else(|| {
-            CliError::usage("no gateway URL; run `litellm config set base_url <url>` or pass --base-url")
+            CliError::usage(
+                "no gateway URL; run `litellm config set base_url <url>` or pass --base-url",
+            )
         })
     }
 

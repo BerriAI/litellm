@@ -33,8 +33,8 @@ use super::catalog::CatalogTool;
 use super::features::{FeatureError, ToolCatalog, ToolInvoker};
 use crate::admission::AdmissionFailure;
 use crate::auth::{Principal, RequestContext, resolve_requested_model};
-use crate::guardrails::binder::EarlyBindCtx;
 use crate::error::AppError;
+use crate::guardrails::binder::EarlyBindCtx;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
     CallEndpoint, CallPipeline, CallResponse, ChatEndpoint, ClientStream, Inbound, InternalCall,
@@ -244,8 +244,7 @@ fn count_of(value: &Value, pointer: &str) -> u64 {
 }
 
 impl LoopWire for ChatEndpoint {
-    const OWNED: &'static [&'static str] =
-        &["messages", "tools", "stream", "stream_options", "n"];
+    const OWNED: &'static [&'static str] = &["messages", "tools", "stream", "stream_options", "n"];
     const ID_PREFIX: &'static str = "chatcmpl-";
 
     fn messages_of(body: &Map<String, Value>) -> Result<Vec<Value>, AppError> {
@@ -350,7 +349,8 @@ impl LoopWire for ResponsesEndpoint {
     const ID_PREFIX: &'static str = "resp_";
 
     fn messages_of(body: &Map<String, Value>) -> Result<Vec<Value>, AppError> {
-        let unsupported = || invalid("an input item of the request cannot take part in a tool loop");
+        let unsupported =
+            || invalid("an input item of the request cannot take part in a tool loop");
         match body.get("input") {
             Some(Value::String(text)) => Ok(vec![serde_json::json!({
                 "role": "user", "content": text,
@@ -391,11 +391,11 @@ impl LoopWire for ResponsesEndpoint {
     fn shape(body: &mut Map<String, Value>, messages: &[Value], tools: &[Value]) {
         let mut input = Vec::new();
         for message in messages {
-            let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
-            let text = message
-                .get("content")
-                .and_then(text_of)
+            let role = message
+                .get("role")
+                .and_then(Value::as_str)
                 .unwrap_or_default();
+            let text = message.get("content").and_then(text_of).unwrap_or_default();
             match role {
                 "tool" => input.push(serde_json::json!({
                     "type": "function_call_output",
@@ -439,7 +439,9 @@ impl LoopWire for ResponsesEndpoint {
                 Some(function) => {
                     let mut flat = serde_json::json!({ "type": "function" });
                     for key in ["name", "description", "parameters"] {
-                        if let (Some(value), Some(object)) = (function.get(key), flat.as_object_mut()) {
+                        if let (Some(value), Some(object)) =
+                            (function.get(key), flat.as_object_mut())
+                        {
                             object.insert(key.to_owned(), value.clone());
                         }
                     }
@@ -470,7 +472,9 @@ impl LoopWire for ResponsesEndpoint {
                         .flatten()
                     {
                         if part.get("type").and_then(Value::as_str) == Some("output_text") {
-                            text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
+                            text.push_str(
+                                part.get("text").and_then(Value::as_str).unwrap_or_default(),
+                            );
                         }
                     }
                 }
@@ -524,7 +528,8 @@ impl LoopWire for ResponsesEndpoint {
 
     fn closing(finished: &Finished, ident: &Ident, _include_usage: bool) -> Vec<Bytes> {
         let response = Self::complete(finished, ident);
-        let named = |name: &str, value: Value| sse::encode_event(Some(name), &value.to_string()).ok();
+        let named =
+            |name: &str, value: Value| sse::encode_event(Some(name), &value.to_string()).ok();
         let mut frames: Vec<Option<Bytes>> = output_items(&finished.message)
             .into_iter()
             .enumerate()
@@ -556,10 +561,7 @@ impl LoopWire for ResponsesEndpoint {
 /// The output items of a Responses answer for an assistant message of the loop.
 fn output_items(message: &Value) -> Vec<Value> {
     let mut items = Vec::new();
-    let text = message
-        .get("content")
-        .and_then(text_of)
-        .unwrap_or_default();
+    let text = message.get("content").and_then(text_of).unwrap_or_default();
     if !text.is_empty() {
         items.push(serde_json::json!({
             "type": "message",

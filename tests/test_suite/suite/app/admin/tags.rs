@@ -257,5 +257,8 @@ async fn a_tag_may_carry_a_routing_budget_and_no_other_scope_may() {
             1,
         )
         .await;
-    assert!(matches!(refused, Err(TenancyError::Validation(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(TenancyError::Validation(_))),
+        "{refused:?}"
+    );
 }

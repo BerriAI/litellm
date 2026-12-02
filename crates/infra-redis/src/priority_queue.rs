@@ -70,13 +70,17 @@ impl RedisPriorityQueue {
     }
 
     fn wake_channel(&self, group: ModelGroupId) -> String {
-        self.keys.scoped("pq_wake", "group", &group.to_string(), &[])
+        self.keys
+            .scoped("pq_wake", "group", &group.to_string(), &[])
     }
 
     /// The broadcast sender of `group`, and whether this call created it, in which case the
     /// caller starts the task that feeds it from Redis.
     fn sender(&self, group: ModelGroupId) -> (broadcast::Sender<()>, bool) {
-        let mut listeners = self.listeners.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match listeners.get(&group) {
             Some(sender) => (sender.clone(), false),
             None => {

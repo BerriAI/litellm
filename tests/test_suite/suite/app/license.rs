@@ -3126,7 +3126,11 @@ async fn enterprise_capability_rows_are_refused_or_skipped_unlicensed_and_served
     bounded(async {
         let env = setup("license_enterprise_rows").await;
         let deny: [(&str, FeatureId, GatedConfig); 5] = [
-            ("projects and project model quota", FeatureId::Projects, GatedConfig::Count(5)),
+            (
+                "projects and project model quota",
+                FeatureId::Projects,
+                GatedConfig::Count(5),
+            ),
             (
                 "internal user / key enhancement: enforced params",
                 FeatureId::EnforcedParams,
@@ -3150,10 +3154,16 @@ async fn enterprise_capability_rows_are_refused_or_skipped_unlicensed_and_served
         ];
         let skip: [(&str, FeatureId); 5] = [
             ("email event settings: branding", FeatureId::EmailBranding),
-            ("email event settings: sendgrid", FeatureId::AlertEmailSendgrid),
+            (
+                "email event settings: sendgrid",
+                FeatureId::AlertEmailSendgrid,
+            ),
             ("email event settings: resend", FeatureId::AlertEmailResend),
             ("UI CRUD: ui customization", FeatureId::UiCustomization),
-            ("route checks: custom public routes", FeatureId::CustomPublicRoutes),
+            (
+                "route checks: custom public routes",
+                FeatureId::CustomPublicRoutes,
+            ),
         ];
         for (row, feature, config) in &deny {
             let refused = env
@@ -3167,7 +3177,11 @@ async fn enterprise_capability_rows_are_refused_or_skipped_unlicensed_and_served
             );
         }
         for (row, feature) in &skip {
-            assert_eq!(env.gate.runtime(*feature, row), RuntimeDecision::Skip, "{row}");
+            assert_eq!(
+                env.gate.runtime(*feature, row),
+                RuntimeDecision::Skip,
+                "{row}"
+            );
         }
 
         let mut spec = env.spec(env.pg_now().await + DAY * 100).await;
@@ -3193,7 +3207,11 @@ async fn enterprise_capability_rows_are_refused_or_skipped_unlicensed_and_served
             assert_eq!(created, Ok(WriteClass::Create), "{row}");
         }
         for (row, feature) in &skip {
-            assert_eq!(env.gate.runtime(*feature, row), RuntimeDecision::Allowed, "{row}");
+            assert_eq!(
+                env.gate.runtime(*feature, row),
+                RuntimeDecision::Allowed,
+                "{row}"
+            );
         }
         env.close().await;
     })

@@ -154,7 +154,10 @@ async fn beta_header_schedule_is_set_read_and_cleared_by_platform_admins_only() 
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (_, still) = send(&rig, &admin, Method::GET, &status_uri, None).await;
-    assert_eq!(still["interval_hours"], 6, "a refused write changes nothing");
+    assert_eq!(
+        still["interval_hours"], 6,
+        "a refused write changes nothing"
+    );
 
     // A viewer reads the status and writes nothing; an organization administrator and a plain
     // user read nothing and write nothing.
@@ -185,7 +188,10 @@ async fn beta_header_schedule_is_set_read_and_cleared_by_platform_admins_only() 
     let anonymous = Req::get(&status_uri).send(&rig.app).await;
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
     let (_, kept) = send(&rig, &admin, Method::GET, &status_uri, None).await;
-    assert_eq!(kept["interval_hours"], 6, "a refused caller changes nothing");
+    assert_eq!(
+        kept["interval_hours"], 6,
+        "a refused caller changes nothing"
+    );
 
     // POST /reload/anthropic_beta_headers: an unreachable source fails the reload and activates
     // no catalog version.
@@ -283,6 +289,9 @@ async fn complexity_validation_itemizes_rules_stores_nothing_and_needs_a_writer(
     // A gateway-wide document is the platform's: an organization administrator is refused.
     let (status, _) = send(&rig, &org_admin, Method::POST, &uri, Some(&body)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let anonymous = Req::new(Method::POST, &uri).json(&body).send(&rig.app).await;
+    let anonymous = Req::new(Method::POST, &uri)
+        .json(&body)
+        .send(&rig.app)
+        .await;
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }

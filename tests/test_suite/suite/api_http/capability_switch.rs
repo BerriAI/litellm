@@ -210,7 +210,10 @@ const NOT_FAMILIES: &[(&str, &str)] = &[
     ("harness", "no switch ruled (register open item)"),
     ("guardrails", "own switch: [guardrails] enabled"),
     ("sessions", "no switch ruled (register open item)"),
-    ("claude-code-gateway", "no switch ruled (register open item)"),
+    (
+        "claude-code-gateway",
+        "no switch ruled (register open item)",
+    ),
     ("compliance", "no switch ruled (register open item)"),
 ];
 

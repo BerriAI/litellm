@@ -24,10 +24,17 @@ fn disallowed_methods(rel: &str) -> Vec<(String, String)> {
 fn tls_bans_survive_the_crate_override() {
     let root = disallowed_methods("clippy.toml");
     let client = disallowed_methods("crates/client/clippy.toml");
-    let tls: Vec<&(String, String)> = root.iter().filter(|(_, r)| r.contains(TLS_REASON)).collect();
+    let tls: Vec<&(String, String)> = root
+        .iter()
+        .filter(|(_, r)| r.contains(TLS_REASON))
+        .collect();
     assert!(tls.len() >= 3, "the root config lost its TLS bans");
     for entry in tls {
-        assert!(client.contains(entry), "crates/client/clippy.toml lost `{}`", entry.0);
+        assert!(
+            client.contains(entry),
+            "crates/client/clippy.toml lost `{}`",
+            entry.0
+        );
     }
 }
 

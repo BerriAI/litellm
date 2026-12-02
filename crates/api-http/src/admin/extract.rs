@@ -225,10 +225,7 @@ where
                     .authenticate_admin(Some(&creds), &ctx)
                     .await?
             }
-            None => {
-                self.authenticate_ambient(parts, &ctx, substitute)
-                    .await?
-            }
+            None => self.authenticate_ambient(parts, &ctx, substitute).await?,
         };
         if let Some(gate) = &self.throttle {
             gate.check(

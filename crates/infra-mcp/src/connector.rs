@@ -13,16 +13,17 @@ use litellm_ports::mcp::{
     ServerRequestHandler, ToolPage, ToolResume, UpstreamClient, UpstreamConnector, UpstreamError,
     UpstreamNotice, UpstreamNoticeSink, UpstreamServerRef,
 };
+use rmcp::model::{
+    ClientConfig, ElicitRequestParams, ElicitResult, ErrorCode, ProgressNotificationParam,
+    ResourceUpdatedNotificationParam,
+};
 #[allow(
     deprecated,
     reason = "sampling, roots and logging are deprecated in the newest protocol, older servers still send them"
 )]
 use rmcp::model::{
-    CreateMessageRequestParams, CreateMessageResult, ListRootsResult, LoggingMessageNotificationParam,
-};
-use rmcp::model::{
-    ClientConfig, ElicitRequestParams, ElicitResult, ErrorCode, ProgressNotificationParam,
-    ResourceUpdatedNotificationParam,
+    CreateMessageRequestParams, CreateMessageResult, ListRootsResult,
+    LoggingMessageNotificationParam,
 };
 use rmcp::service::{
     NotificationContext, RequestContext, RoleClient, RunningService, ServiceError,

@@ -175,11 +175,7 @@ impl FileStore {
         mode::write(&self.path, text.as_bytes())
     }
 
-    fn change(
-        &self,
-        profile: &str,
-        edit: impl FnOnce(&mut ProfileData),
-    ) -> Result<(), StoreError> {
+    fn change(&self, profile: &str, edit: impl FnOnce(&mut ProfileData)) -> Result<(), StoreError> {
         let mut data = self.read()?;
         edit(data.profiles.entry(profile.to_owned()).or_default());
         self.write(&data)
@@ -230,7 +226,8 @@ impl CredentialStore for FileStore {
 
     fn save_key(&self, profile: &str, name: &str, key: &SavedKey) -> Result<(), StoreError> {
         self.change(profile, |p| {
-            p.keys.insert(name.to_owned(), key.secret.expose().to_owned());
+            p.keys
+                .insert(name.to_owned(), key.secret.expose().to_owned());
             match key.expires_at {
                 Some(at) => p.key_expiry.insert(name.to_owned(), at),
                 None => p.key_expiry.remove(name),

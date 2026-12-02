@@ -18,14 +18,17 @@ use litellm_domain::mcp::session::SessionId;
 use litellm_domain::usage::event::TraceRef;
 use rmcp::ErrorData;
 use rmcp::handler::server::ServerHandler;
+#[allow(
+    deprecated,
+    reason = "logging is deprecated in the newest protocol, older clients still set a level"
+)]
+use rmcp::model::SetLevelRequestParams;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
     ErrorCode, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
     SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
 };
-#[allow(deprecated, reason = "logging is deprecated in the newest protocol, older clients still set a level")]
-use rmcp::model::SetLevelRequestParams;
 use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use serde_json::{Map, Value, json};
 

@@ -8,8 +8,8 @@ use tokio_util::codec::Decoder as _;
 use super::DataClient;
 use crate::error::ClientError;
 use crate::request::{decode, describe};
-use http::Method;
 use crate::write::WriteOptions;
+use http::Method;
 
 const DONE: &str = "[DONE]";
 const CHAT_PATH: &str = "/v1/chat/completions";
@@ -26,8 +26,8 @@ struct StreamState {
 impl DataClient<'_> {
     /// `POST /v1/chat/completions` without streaming.
     pub async fn chat(&self, request: &Request) -> Result<Response, ClientError> {
-        let mut body = serde_json::to_value(request)
-            .map_err(|_| ClientError::Decode { path: ".".into() })?;
+        let mut body =
+            serde_json::to_value(request).map_err(|_| ClientError::Decode { path: ".".into() })?;
         if let Some(object) = body.as_object_mut() {
             object.insert("stream".into(), Value::Bool(false));
         }
@@ -46,13 +46,13 @@ impl DataClient<'_> {
     /// JSON, or one over the size cap of the SSE codec, is a `Decode` error; a connection that
     /// breaks is `Transport`.
     pub async fn chat_stream(&self, request: &Request) -> Result<ChatStream, ClientError> {
-        let mut body = serde_json::to_value(request)
-            .map_err(|_| ClientError::Decode { path: ".".into() })?;
+        let mut body =
+            serde_json::to_value(request).map_err(|_| ClientError::Decode { path: ".".into() })?;
         if let Some(object) = body.as_object_mut() {
             object.insert("stream".into(), Value::Bool(true));
         }
-        let bytes = serde_json::to_vec(&body)
-            .map_err(|_| ClientError::Decode { path: ".".into() })?;
+        let bytes =
+            serde_json::to_vec(&body).map_err(|_| ClientError::Decode { path: ".".into() })?;
         let response = self.client.post_stream(CHAT_PATH, bytes.into()).await?;
         let state = StreamState {
             response,
@@ -60,10 +60,7 @@ impl DataClient<'_> {
             buffer: BytesMut::new(),
             finished: false,
         };
-        Ok(Box::pin(futures_util::stream::unfold(
-            state,
-            next_chunk,
-        )))
+        Ok(Box::pin(futures_util::stream::unfold(state, next_chunk)))
     }
 }
 

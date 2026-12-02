@@ -19,7 +19,10 @@ fn home_with_key(case: &str) -> Home {
         .save_key(
             "default",
             &integration_key_name("claude"),
-            &SavedKey { secret: SecretValue::new(KEY), expires_at: None },
+            &SavedKey {
+                secret: SecretValue::new(KEY),
+                expires_at: None,
+            },
         )
         .unwrap();
     home
@@ -41,15 +44,29 @@ async fn cache_holds_only_the_gateway_answer_and_one_request_per_ttl() {
     let args = ["statusline", "--claude"];
     let first = run_cli(&home, script.url().as_str(), &[], Some(input), &args).await;
     let second = run_cli(&home, script.url().as_str(), &[], Some(input), &args).await;
-    assert!(first.status.success() && second.status.success(), "{}", stderr(&first));
+    assert!(
+        first.status.success() && second.status.success(),
+        "{}",
+        stderr(&first)
+    );
     assert_eq!(stdout(&first), "model-a | 3 req | $0.0123\n");
     assert_eq!(stdout(&second), stdout(&first));
-    assert_eq!(script.seen().len(), 1, "the second call must be served from the cache");
-    assert_eq!(script.seen()[0].headers["authorization"], format!("Bearer {KEY}"));
+    assert_eq!(
+        script.seen().len(),
+        1,
+        "the second call must be served from the cache"
+    );
+    assert_eq!(
+        script.seen()[0].headers["authorization"],
+        format!("Bearer {KEY}")
+    );
     let cache = home.config_dir().join("statusline/s1.json");
     let text = std::fs::read_to_string(&cache).unwrap();
     assert!(!text.contains(KEY));
-    assert_eq!(std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }
 
 #[tokio::test]
@@ -71,8 +88,20 @@ async fn gateway_down_prints_degraded_text_and_exits_0() {
 #[tokio::test]
 async fn malformed_stdin_does_not_panic() {
     let home = home_with_key("cli_statusline_bad_input");
-    for input in ["", "not json", "{\"session_id\": 5}", "{\"session_id\":\"../etc\"}"] {
-        let output = run_cli(&home, "http://127.0.0.1:1", &[], Some(input), &["statusline"]).await;
+    for input in [
+        "",
+        "not json",
+        "{\"session_id\": 5}",
+        "{\"session_id\":\"../etc\"}",
+    ] {
+        let output = run_cli(
+            &home,
+            "http://127.0.0.1:1",
+            &[],
+            Some(input),
+            &["statusline"],
+        )
+        .await;
         assert_eq!(output.status.code(), Some(0), "{input}");
         assert!(stdout(&output).contains("unavailable"));
     }
@@ -83,12 +112,30 @@ async fn cold_start_prints_within_300ms_with_a_warm_cache() {
     let script = Script::start(|_| Reply::json(200, SUMMARY)).await;
     let home = home_with_key("cli_statusline_cold");
     let args = ["statusline"];
-    let warm = run_cli(&home, script.url().as_str(), &[], Some(r#"{"session_id":"s1"}"#), &args).await;
+    let warm = run_cli(
+        &home,
+        script.url().as_str(),
+        &[],
+        Some(r#"{"session_id":"s1"}"#),
+        &args,
+    )
+    .await;
     assert!(warm.status.success());
     let started = Instant::now();
-    let output = run_cli(&home, script.url().as_str(), &[], Some(r#"{"session_id":"s1"}"#), &args).await;
+    let output = run_cli(
+        &home,
+        script.url().as_str(),
+        &[],
+        Some(r#"{"session_id":"s1"}"#),
+        &args,
+    )
+    .await;
     assert!(output.status.success());
-    assert!(started.elapsed().as_millis() < 300, "took {:?}", started.elapsed());
+    assert!(
+        started.elapsed().as_millis() < 300,
+        "took {:?}",
+        started.elapsed()
+    );
 }
 
 // The Codex Stop hook input is assumed to carry `session_id` like Claude Code's does. That shape

@@ -1,5 +1,6 @@
 use crate::support::bounded;
 
+mod adaptive;
 mod alerting;
 pub(crate) mod billing;
 mod blobs;
@@ -12,7 +13,6 @@ mod identity;
 mod ids;
 mod instances;
 mod integrations;
-mod adaptive;
 mod jobs;
 mod license;
 mod mcp;

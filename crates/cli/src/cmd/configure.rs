@@ -34,7 +34,9 @@ fn home_file(ctx: &Ctx, parts: &[&str]) -> Result<PathBuf, CliError> {
         .env
         .var(HOME_VAR)
         .ok_or_else(|| CliError::usage("HOME is not set"))?;
-    Ok(parts.iter().fold(PathBuf::from(home), |p, part| p.join(part)))
+    Ok(parts
+        .iter()
+        .fold(PathBuf::from(home), |p, part| p.join(part)))
 }
 
 pub fn claude_settings_path(ctx: &Ctx) -> Result<PathBuf, CliError> {
@@ -49,7 +51,11 @@ fn read_or_empty(path: &Path) -> Result<String, CliError> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(CliError::other(format!("cannot read {}: {}", path.display(), e.kind()))),
+        Err(e) => Err(CliError::other(format!(
+            "cannot read {}: {}",
+            path.display(),
+            e.kind()
+        ))),
     }
 }
 
@@ -92,7 +98,8 @@ pub fn apply_claude(ctx: &Ctx, record: &str, patch: &ClaudePatch) -> Result<(), 
     let existing = read_or_empty(&file)?;
     // Parsing and merging come first: a settings file that is not valid JSON aborts here, with
     // nothing written and no backup made.
-    let (text, touched) = merge(&file, &existing, earlier.as_ref(), patch).map_err(settings_error)?;
+    let (text, touched) =
+        merge(&file, &existing, earlier.as_ref(), patch).map_err(settings_error)?;
     let now = now_seconds();
     undo::backup(&file, now).map_err(settings_error)?;
     let original = keep_original(dir, record, &file, earlier.as_ref())?;
@@ -121,7 +128,8 @@ pub fn restore_claude(ctx: &Ctx, record_name: &str) -> Result<Vec<String>, CliEr
         Some(path) => read_or_empty(path)?,
         None => String::new(),
     };
-    let (text, kept) = unmerge(&record.file, &current, &record, &backup_text).map_err(settings_error)?;
+    let (text, kept) =
+        unmerge(&record.file, &current, &record, &backup_text).map_err(settings_error)?;
     undo::write_settings(&record.file, &text).map_err(settings_error)?;
     undo::delete(dir, record_name).map_err(settings_error)?;
     if let Some(path) = &record.backup {
@@ -160,7 +168,8 @@ pub async fn configure(ctx: &Ctx, args: &ConfigureArgs) -> Result<(), CliError> 
                 base_url: format!("{}/v1", ctx.base()?.as_str().trim_end_matches('/')),
                 env_key: CODEX_ENV_KEY.to_owned(),
             };
-            let (text, touched) = edit(&existing, earlier.as_ref(), &patch).map_err(settings_error)?;
+            let (text, touched) =
+                edit(&existing, earlier.as_ref(), &patch).map_err(settings_error)?;
             let now = now_seconds();
             undo::backup(&file, now).map_err(settings_error)?;
             let original = keep_original(dir, "codex", &file, earlier.as_ref())?;

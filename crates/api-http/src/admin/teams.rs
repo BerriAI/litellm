@@ -177,7 +177,10 @@ fn detail_json(detail: &TeamDetail) -> Value {
             .iter()
             .map(ToString::to_string)
             .collect(),
-        allowed_agents: detail.allowed_agents.as_ref().map(|ids| ids.iter().map(ToString::to_string).collect()),
+        allowed_agents: detail
+            .allowed_agents
+            .as_ref()
+            .map(|ids| ids.iter().map(ToString::to_string).collect()),
     })
 }
 

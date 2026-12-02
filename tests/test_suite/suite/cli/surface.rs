@@ -42,8 +42,17 @@ fn no_insecure_option_exists() {
     all_args(&Cli::command(), &mut args);
     for (id, long, _) in &args {
         let name = format!("{id} {long}");
-        for word in ["insecure", "no-verify", "no_verify", "skip-verify", "skip_verify"] {
-            assert!(!name.contains(word), "`{name}` looks like a way to turn TLS off");
+        for word in [
+            "insecure",
+            "no-verify",
+            "no_verify",
+            "skip-verify",
+            "skip_verify",
+        ] {
+            assert!(
+                !name.contains(word),
+                "`{name}` looks like a way to turn TLS off"
+            );
         }
     }
 }
@@ -51,7 +60,12 @@ fn no_insecure_option_exists() {
 #[test]
 fn argv0_lite_behaves_like_litellm() {
     use clap::Parser as _;
-    let parse = |program: &str| format!("{:?}", Cli::try_parse_from([program, "whoami"]).unwrap().command);
+    let parse = |program: &str| {
+        format!(
+            "{:?}",
+            Cli::try_parse_from([program, "whoami"]).unwrap().command
+        )
+    };
     let as_lite = parse("lite");
     let as_litellm = parse("litellm");
     assert_eq!(as_lite, as_litellm);
@@ -61,17 +75,46 @@ fn argv0_lite_behaves_like_litellm() {
 // The design's command tree (8.27.1) minus the commands that wait on something the gateway or the
 // dependency lock does not have yet. Changing either list fails this test.
 const DESIGN_COMMANDS: [&str; 27] = [
-    "login", "logout", "whoami", "auth", "config", "keys", "models", "model-groups", "teams",
-    "users", "orgs", "credentials", "http", "chat", "claude", "codex", "opencode", "pi",
-    "configure", "reconfigure", "unconfigure", "up", "down", "statusline", "debug", "admin",
+    "login",
+    "logout",
+    "whoami",
+    "auth",
+    "config",
+    "keys",
+    "models",
+    "model-groups",
+    "teams",
+    "users",
+    "orgs",
+    "credentials",
+    "http",
+    "chat",
+    "claude",
+    "codex",
+    "opencode",
+    "pi",
+    "configure",
+    "reconfigure",
+    "unconfigure",
+    "up",
+    "down",
+    "statusline",
+    "debug",
+    "admin",
     "autoroute",
 ];
 // Design 8.27.1 lists these commands but gives no configuration contract for them (where the tool
 // reads its provider settings, in what shape). They stay out until the design says, recorded as
 // DESIGN-GAP P11-DG1 in the P11 plan.
 const EXCLUDED_WITH_REASON: [(&str, &str); 2] = [
-    ("opencode", "DESIGN-GAP P11-DG1: no provider configuration contract for OpenCode"),
-    ("pi", "DESIGN-GAP P11-DG1: no models.json location or shape contract for pi"),
+    (
+        "opencode",
+        "DESIGN-GAP P11-DG1: no provider configuration contract for OpenCode",
+    ),
+    (
+        "pi",
+        "DESIGN-GAP P11-DG1: no models.json location or shape contract for pi",
+    ),
 ];
 
 #[test]
@@ -92,7 +135,10 @@ fn command_tree_matches_design_8_27_1() {
         .map(|(name, _)| (*name).to_owned())
         .collect();
     assert_eq!(missing, expected_missing);
-    assert!(implemented.is_subset(&design), "a command is not in the design tree");
+    assert!(
+        implemented.is_subset(&design),
+        "a command is not in the design tree"
+    );
 }
 
 #[test]
@@ -112,11 +158,25 @@ fn cli_dependency_graph_has_no_aws_lc() {
 #[test]
 fn scripts_are_generated_for_every_supported_shell_and_contain_registered_commands() {
     use clap_complete::Shell;
-    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell, Shell::Elvish] {
+    for shell in [
+        Shell::Bash,
+        Shell::Zsh,
+        Shell::Fish,
+        Shell::PowerShell,
+        Shell::Elvish,
+    ] {
         let mut out = Vec::new();
         litellm_cli::cmd::completion::write(shell, &mut out);
         let script = String::from_utf8(out).unwrap();
-        for command in ["login", "keys", "model-groups", "statusline", "autoroute", "completion", "chat"] {
+        for command in [
+            "login",
+            "keys",
+            "model-groups",
+            "statusline",
+            "autoroute",
+            "completion",
+            "chat",
+        ] {
             assert!(script.contains(command), "{shell} script lacks `{command}`");
         }
     }

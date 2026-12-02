@@ -6,9 +6,7 @@
 
 use futures_util::future::BoxFuture;
 use litellm_domain::billing::UsageOrigin;
-use litellm_domain::integrations::{
-    DeliveryError, EventBody, EventKind, IntegrationEvent,
-};
+use litellm_domain::integrations::{DeliveryError, EventBody, EventKind, IntegrationEvent};
 use litellm_domain::smart_routing::rollup::{bounded_session_id, cache_facts};
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};

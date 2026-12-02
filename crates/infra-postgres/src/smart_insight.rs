@@ -190,7 +190,10 @@ impl SmartBenchmarkRepo for PgSmartInsightRepo {
             .map(|row| {
                 let mut tier_turns = serde_json::Map::new();
                 for tier in tiers.iter().filter(|tier| tier.group_id == row.group_id) {
-                    tier_turns.insert(tier.tier.clone(), Value::from(big(tier.turns, "tier_turns")?));
+                    tier_turns.insert(
+                        tier.tier.clone(),
+                        Value::from(big(tier.turns, "tier_turns")?),
+                    );
                 }
                 Ok(GroupBenchmark {
                     router: row.router,

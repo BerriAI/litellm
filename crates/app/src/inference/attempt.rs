@@ -448,7 +448,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 Some(UpstreamErrorClass::RateLimited)
             }
             RouterError::Unavailable(_) => Some(UpstreamErrorClass::Server),
-            RouterError::NoDeploymentsWithProviderBudgetRouting => Some(UpstreamErrorClass::RateLimited),
+            RouterError::NoDeploymentsWithProviderBudgetRouting => {
+                Some(UpstreamErrorClass::RateLimited)
+            }
             RouterError::PinnedTargetUnavailable
             | RouterError::NoAuthorizedCandidate
             | RouterError::NoDeploymentsWithTagRouting

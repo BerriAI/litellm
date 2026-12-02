@@ -10,7 +10,10 @@ use litellm_app::mcp::features::{
     ClientCaps, DownstreamPeer, ELICITATION_METHOD, MESSAGE_NOTIFICATION, PROGRESS_NOTIFICATION,
     PeerError, RESOURCE_UPDATED, ROOTS_METHOD, SAMPLING_METHOD,
 };
-#[allow(deprecated, reason = "sampling and logging are deprecated in the newest protocol, older clients still use them")]
+#[allow(
+    deprecated,
+    reason = "sampling and logging are deprecated in the newest protocol, older clients still use them"
+)]
 use rmcp::model::{CreateMessageRequestParams, LoggingMessageNotificationParam};
 use rmcp::model::{
     ElicitRequestParams, ProgressNotificationParam, ResourceUpdatedNotificationParam,

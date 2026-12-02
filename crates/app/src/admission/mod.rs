@@ -47,7 +47,8 @@ use litellm_domain::admission::scopes::{
 use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
 use litellm_domain::billing::{
-    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin, evidence_basis,
+    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin,
+    evidence_basis,
 };
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
@@ -64,13 +65,13 @@ use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::alerting::SettlementObserver;
-use litellm_ports::budget_window::{DeploymentSpend, SettledSpend};
 use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{
     AdmissionBatch, AdmitEffect, AdmitEffectResult, AdmitError, Admitted, AdmittedOp, BillingError,
     BillingRepo, Dispatched, EffectError, Lease, OperationKey, OperationSpec, SettleEffect,
     SettleItem, Settled, SettledItem, SettlementBatch,
 };
+use litellm_ports::budget_window::{DeploymentSpend, SettledSpend};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::{DeploymentRow, McpServerRow, OrgConfig, OrgRow, TeamRow};
 use litellm_ports::end_users::{EndUserError, EndUserRepo, EndUserRow};

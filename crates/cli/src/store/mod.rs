@@ -27,7 +27,9 @@ pub const CONFIG_KEYS: [&str; 4] = ["base_url", "ca_bundle", "default_model", "t
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("{path} has mode {mode:o}, which is wider than 0600 (0700 for a directory); fix it with chmod and retry")]
+    #[error(
+        "{path} has mode {mode:o}, which is wider than 0600 (0700 for a directory); fix it with chmod and retry"
+    )]
     InsecurePermissions { path: PathBuf, mode: u32 },
     #[error("cannot write under {path}; set LITELLM_CONFIG_DIR to a writable directory")]
     Unwritable { path: PathBuf },

@@ -95,7 +95,10 @@ impl Script {
                     body: body.to_vec(),
                 };
                 let reply = handler(&entry);
-                record.lock().unwrap_or_else(PoisonError::into_inner).push(entry);
+                record
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(entry);
                 let mut response = axum::http::Response::builder().status(reply.status);
                 for (name, value) in reply.headers {
                     response = response.header(name, value);
@@ -190,7 +193,9 @@ impl TlsServer {
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    if tls.write_all(reply.as_bytes()).await.is_ok() && tls.shutdown().await.is_err() {
+                    if tls.write_all(reply.as_bytes()).await.is_ok()
+                        && tls.shutdown().await.is_err()
+                    {
                         eprintln!("tls fixture: shutdown failed");
                     }
                 });

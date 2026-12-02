@@ -134,7 +134,11 @@ impl BudgetWindows {
             .flat_map(|config| config.tags.iter())
             .filter(|tag| row.tags.contains(&tag.name));
         for tag in tags {
-            if let Some(budget) = tag.limit_policy.as_ref().and_then(|policy| policy.routing_budget.as_ref()) {
+            if let Some(budget) = tag
+                .limit_policy
+                .as_ref()
+                .and_then(|policy| policy.routing_budget.as_ref())
+            {
                 push(
                     BudgetKind::Tag,
                     tag.id.to_string(),
@@ -222,15 +226,18 @@ impl SettledSpend for BudgetWindows {
             let state = windows.inner.state.load_full();
             let now = windows.now();
             for item in spend {
-                let Some(row) = find_deployment(&snapshot, item.deployment)
-                else {
+                let Some(row) = find_deployment(&snapshot, item.deployment) else {
                     continue;
                 };
                 for counter in Self::applicable(&snapshot, &state.budgets, row, now) {
                     let ttl = Duration::from_secs(
                         u64::try_from(counter.period.max_secs()).unwrap_or(u64::MAX),
                     );
-                    if let Err(error) = windows.inner.store.add(&counter.key, item.amount, ttl).await
+                    if let Err(error) = windows
+                        .inner
+                        .store
+                        .add(&counter.key, item.amount, ttl)
+                        .await
                     {
                         tracing::warn!(%error, deployment = %item.deployment, "window counter not added");
                     }

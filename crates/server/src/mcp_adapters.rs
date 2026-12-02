@@ -903,7 +903,12 @@ impl McpServerSource for SnapshotServers {
             .mcp
             .servers
             .iter()
-            .chain(snapshot.orgs.values().flat_map(|org| org.mcp.servers.iter()))
+            .chain(
+                snapshot
+                    .orgs
+                    .values()
+                    .flat_map(|org| org.mcp.servers.iter()),
+            )
             .cloned()
             .collect()
     }

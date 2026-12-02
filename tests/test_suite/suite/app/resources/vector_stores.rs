@@ -2408,5 +2408,5 @@ async fn a_file_id_or_another_kind_of_resource_is_not_a_vector_store_to_the_mana
     .await;
 }
 
-mod rag_retrieval;
 mod rag_ingest;
+mod rag_retrieval;

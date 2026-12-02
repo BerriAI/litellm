@@ -4,13 +4,13 @@
 
 pub mod a2a;
 pub mod adaptive;
-pub mod agent_identity;
 pub mod admin;
+pub mod agent_identity;
 pub mod alerting;
 pub mod async_jobs;
 pub mod audit;
-pub mod autorouter_baseline;
 pub mod auth;
+pub mod autorouter_baseline;
 pub mod billing;
 pub mod billing_import;
 pub mod billing_ops;
@@ -53,8 +53,8 @@ pub mod passthrough;
 pub mod platform;
 pub mod plugin;
 pub mod pricing_admin;
-pub mod prompt_cache;
 pub mod priority_queue;
+pub mod prompt_cache;
 pub mod provider;
 pub mod provider_connections;
 pub mod request_log;

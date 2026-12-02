@@ -1,10 +1,10 @@
-pub(in crate::app) mod plugin;
 mod apply;
 mod billing;
-mod logging_only;
 pub(in crate::app) mod binder;
+mod logging_only;
 mod mcp_hooks;
 mod model_caller;
+pub(in crate::app) mod plugin;
 mod resolver;
 mod runner;
 mod stream;

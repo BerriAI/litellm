@@ -163,7 +163,11 @@ pub fn select(cands: &[TagFacts], req: &TagRequest, cfg: &TagCfg) -> Result<Vec<
     let defaults = |facts: &TagFacts| carries(facts, DEFAULT_TAG);
     if wanted.is_empty() {
         let pool = pick(&defaults);
-        return Ok(if pool.is_empty() { pick(&|_| true) } else { pool });
+        return Ok(if pool.is_empty() {
+            pick(&|_| true)
+        } else {
+            pool
+        });
     }
     let allowed = |facts: &TagFacts| !wanted.exclude.iter().any(|tag| carries(facts, tag));
     let required = |facts: &TagFacts| wanted.require.iter().all(|tag| carries(facts, tag));

@@ -87,7 +87,9 @@ impl From<StoreError> for CliError {
 impl From<AuthError> for CliError {
     fn from(error: AuthError) -> CliError {
         match error {
-            AuthError::NotLoggedIn => CliError::new(CliExit::NotLoggedIn, "not logged in; run `litellm login`"),
+            AuthError::NotLoggedIn => {
+                CliError::new(CliExit::NotLoggedIn, "not logged in; run `litellm login`")
+            }
             AuthError::Client(client) => client.into(),
             other => CliError::other(other.to_string()),
         }

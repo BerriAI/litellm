@@ -3,8 +3,8 @@
 //! the rule that nothing but a hit is ever visible to the caller (design §8.5, plan Task 36).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;

@@ -193,7 +193,11 @@ async fn a_streamed_delta_is_the_text_of_the_chunk() {
 
 #[tokio::test]
 async fn parameters_the_endpoint_does_not_take_are_refused_before_anything_is_sent() {
-    for extra in [json!({"n": 2}), json!({"best_of": 2}), json!({"logprobs": 1})] {
+    for extra in [
+        json!({"n": 2}),
+        json!({"best_of": 2}),
+        json!({"logprobs": 1}),
+    ] {
         let server = RecordingServer::start().await.unwrap();
         let error = complete(&server, extra.clone()).await.err().unwrap();
         assert_eq!(error.class, UpstreamErrorClass::BadRequest, "{extra}");

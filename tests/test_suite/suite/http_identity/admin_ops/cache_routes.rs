@@ -70,7 +70,12 @@ async fn cache_ping_and_info_answer_a_platform_administrator_and_refuse_everyone
     let info = admin.get("/admin/v1/cache/info").send(&rig.app).await;
     assert_eq!(info.status(), StatusCode::OK);
     let info = body_json(info).await;
-    let mut fields: Vec<&str> = info.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut fields: Vec<&str> = info
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     fields.sort_unstable();
     assert_eq!(
         fields,
@@ -120,11 +125,7 @@ async fn cache_key_delete_removes_exactly_the_named_entry() {
         format!("{}:{}", rig.base.team, "ab".repeat(31)),
     ] {
         let refused = delete(bad.clone()).send(&rig.app).await;
-        assert_eq!(
-            refused.status(),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{bad}"
-        );
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
     }
     let unknown_field = admin
         .write(Method::POST, "/admin/v1/cache/keys:delete")
@@ -175,7 +176,9 @@ async fn cache_flush_retires_one_namespace_and_replays_under_the_same_idempotenc
             .header("idempotency-key", idem)
             .json(&json!({"namespace": namespace}))
     };
-    let bad = flush("not-a-team".to_owned(), "flush-bad").send(&rig.app).await;
+    let bad = flush("not-a-team".to_owned(), "flush-bad")
+        .send(&rig.app)
+        .await;
     assert!(bad.status().is_client_error());
 
     let first = flush(rig.base.team.to_string(), "flush-routes-1")

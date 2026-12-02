@@ -83,10 +83,7 @@ pub(in crate::http_identity) fn health_routes<Au: AdminAuthority>(
         ),
         idempotency: PgIdempotencyRepo::new(&base.pools),
         pods: FixedPods,
-        limiter: RedisManualCheckGate::new(
-            base.client.clone(),
-            KeySpace::new(base.redis.prefix()),
-        ),
+        limiter: RedisManualCheckGate::new(base.client.clone(), KeySpace::new(base.redis.prefix())),
         redactor: SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap(),
     });
     litellm_api_http::admin::health::router(auth, Arc::new(service), edge)
@@ -169,7 +166,11 @@ async fn organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licens
         let version = created.body["version"].as_u64().unwrap();
         // GET /credentials/by_model/{model_id}: the deployment names its credential.
         let read = get(&rig, &c.org_admin, &uri).await;
-        assert_eq!(read.body["credential_id"], json!(credential_id), "{setup:?}");
+        assert_eq!(
+            read.body["credential_id"],
+            json!(credential_id),
+            "{setup:?}"
+        );
         // POST /model/update
         let updated = call(
             &rig,
@@ -207,7 +208,11 @@ async fn organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licens
             None,
         )
         .await;
-        assert_eq!(missing.status, StatusCode::PRECONDITION_REQUIRED, "{setup:?}");
+        assert_eq!(
+            missing.status,
+            StatusCode::PRECONDITION_REQUIRED,
+            "{setup:?}"
+        );
         let tagged = call(
             &rig,
             &c.org_admin,
@@ -239,7 +244,11 @@ async fn organization_model_lifecycle_answers_alike_unlicensed_lapsed_and_licens
                 None,
             )
             .await;
-            assert_eq!(denied.status, StatusCode::FORBIDDEN, "{setup:?} {method} {suffix}");
+            assert_eq!(
+                denied.status,
+                StatusCode::FORBIDDEN,
+                "{setup:?} {method} {suffix}"
+            );
         }
         // POST /model_group/make_public: the platform publishes the group; a member cannot.
         let group_uri = format!("/admin/v1/model-groups/{group_id}/visibility");
@@ -360,7 +369,11 @@ async fn access_group_rename_and_delete_serve_every_legacy_family() {
                 None,
             )
             .await;
-            assert_eq!(missing.status, StatusCode::PRECONDITION_REQUIRED, "{family}");
+            assert_eq!(
+                missing.status,
+                StatusCode::PRECONDITION_REQUIRED,
+                "{family}"
+            );
             let unknown = call(
                 &rig,
                 &c.platform,
@@ -443,7 +456,10 @@ async fn hub_useful_links_are_https_only_and_platform_written() {
     .await;
     assert_eq!(written.status, StatusCode::OK);
     let read = get(&rig, &c.platform, "/admin/v1/hub-settings").await;
-    assert_eq!(read.body["value"]["useful_links"], json!(["https://docs.example.com"]));
+    assert_eq!(
+        read.body["value"]["useful_links"],
+        json!(["https://docs.example.com"])
+    );
     let plain = json!({"public_catalog": true, "introduction": null,
                        "useful_links": ["http://docs.example.com"]});
     let refused = call(
@@ -504,7 +520,12 @@ async fn model_group_reads_carry_the_catalog_deprecation_date() {
         );
         ids.push(group);
     }
-    let one = get(&rig, &c.platform, &format!("/admin/v1/model-groups/{}", ids[0])).await;
+    let one = get(
+        &rig,
+        &c.platform,
+        &format!("/admin/v1/model-groups/{}", ids[0]),
+    )
+    .await;
     assert_eq!(one.body["info"]["deprecation_date"], "2026-06-30");
     let listed = get(&rig, &c.platform, "/admin/v1/model-groups").await;
     let items = listed.body["items"].as_array().unwrap();
@@ -551,22 +572,41 @@ async fn fallback_chains_are_set_read_cleared_and_bounded() {
         let chains = json!({"general": ["backup0"], "context_window": ["backup1"],
                             "content_policy": ["backup2"]});
         let missing = call(&rig, &c.platform, Method::PUT, &uri, Some(&chains), None).await;
-        assert_eq!(missing.status, StatusCode::PRECONDITION_REQUIRED, "{setup:?}");
+        assert_eq!(
+            missing.status,
+            StatusCode::PRECONDITION_REQUIRED,
+            "{setup:?}"
+        );
         // POST /fallback
-        let set = call(&rig, &c.platform, Method::PUT, &uri, Some(&chains), Some(&etag(1))).await;
+        let set = call(
+            &rig,
+            &c.platform,
+            Method::PUT,
+            &uri,
+            Some(&chains),
+            Some(&etag(1)),
+        )
+        .await;
         assert_eq!(set.status, StatusCode::OK, "{setup:?}");
         assert_eq!(set.body["general"], json!([backups[0]]));
         assert_eq!(set.body["context_window"], json!([backups[1]]));
         assert_eq!(set.body["content_policy"], json!([backups[2]]));
         // GET /fallback/{model}
         let read = get(&rig, &c.platform, &uri).await;
-        assert_eq!(read.body["context_window"], json!([backups[1]]), "{setup:?}");
+        assert_eq!(
+            read.body["context_window"],
+            json!([backups[1]]),
+            "{setup:?}"
+        );
         assert_eq!(read.etag.as_deref(), Some("\"2\""));
         // A chain over the limit of `GET /router/fields` is refused and changes nothing.
         let fields = get(&rig, &c.member, "/admin/v1/meta/routing-fields").await;
-        let limit = usize::try_from(fields.body["fallbacks"]["max_chain_len"].as_u64().unwrap())
-            .unwrap();
-        assert!(limit < backups.len(), "the rig has more groups than the limit");
+        let limit =
+            usize::try_from(fields.body["fallbacks"]["max_chain_len"].as_u64().unwrap()).unwrap();
+        assert!(
+            limit < backups.len(),
+            "the rig has more groups than the limit"
+        );
         let names: Vec<String> = (0..=limit).map(|n| format!("backup{n}")).collect();
         let long = call(
             &rig,
@@ -592,8 +632,15 @@ async fn fallback_chains_are_set_read_cleared_and_bounded() {
             assert_eq!(denied.status, StatusCode::FORBIDDEN, "{setup:?}");
         }
         // DELETE /fallback/{model}: an empty write clears all three chains.
-        let cleared = call(&rig, &c.platform, Method::PUT, &uri, Some(&json!({})), Some(&etag(2)))
-            .await;
+        let cleared = call(
+            &rig,
+            &c.platform,
+            Method::PUT,
+            &uri,
+            Some(&json!({})),
+            Some(&etag(2)),
+        )
+        .await;
         assert_eq!(cleared.status, StatusCode::OK, "{setup:?}");
         for chain in ["general", "context_window", "content_policy"] {
             assert_eq!(
@@ -607,7 +654,9 @@ async fn fallback_chains_are_set_read_cleared_and_bounded() {
         assert_eq!(defaults.status, StatusCode::OK, "{setup:?}");
         assert_eq!(defaults.body["namespace"], "routing-defaults");
         assert_eq!(
-            get(&rig, &c.org_admin, "/admin/v1/routing-defaults").await.status,
+            get(&rig, &c.org_admin, "/admin/v1/routing-defaults")
+                .await
+                .status,
             StatusCode::FORBIDDEN
         );
     })

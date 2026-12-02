@@ -36,7 +36,9 @@ fn instructions(rel: &str) -> Vec<Instruction> {
     joined
         .into_iter()
         .map(|line| {
-            let (keyword, args) = line.split_once(char::is_whitespace).unwrap_or((line.as_str(), ""));
+            let (keyword, args) = line
+                .split_once(char::is_whitespace)
+                .unwrap_or((line.as_str(), ""));
             Instruction {
                 keyword: keyword.to_uppercase(),
                 args: args.trim().to_owned(),
@@ -63,7 +65,9 @@ fn assert_final_user_is_nonroot(stage: &[Instruction]) {
         .rfind(|i| i.keyword == "USER")
         .expect("final stage sets USER");
     let uid = user.args.split(':').next().unwrap();
-    let uid: u32 = uid.parse().unwrap_or_else(|_| panic!("USER `{}` is not numeric", user.args));
+    let uid: u32 = uid
+        .parse()
+        .unwrap_or_else(|_| panic!("USER `{}` is not numeric", user.args));
     assert_ne!(uid, 0, "final stage runs as root");
 }
 
@@ -77,7 +81,9 @@ fn final_stage_is_nonroot_distroless_without_shell() {
         stage[0].args
     );
     assert!(
-        stage.iter().all(|i| i.keyword != "RUN" && i.keyword != "SHELL"),
+        stage
+            .iter()
+            .all(|i| i.keyword != "RUN" && i.keyword != "SHELL"),
         "the final stage runs a command or sets a shell"
     );
     assert_final_user_is_nonroot(stage);
@@ -190,7 +196,10 @@ fn cli_image_is_nonroot_and_static() {
     let entrypoint = stage.iter().find(|i| i.keyword == "ENTRYPOINT").unwrap();
     assert_eq!(exec_form(&entrypoint.args), ["/litellm"]);
     let build = &cargo_build_lines(CLI)[0];
-    assert!(build.contains("-unknown-linux-musl"), "CLI is not built for musl");
+    assert!(
+        build.contains("-unknown-linux-musl"),
+        "CLI is not built for musl"
+    );
     assert!(build.contains("-p litellm-cli"));
 }
 
@@ -220,7 +229,16 @@ fn real_image_build_and_run_is_skipped_without_docker() {
     let base = format!("BASE_DIGEST={}", vars["LITELLM_TEST_BASE_DIGEST"]);
     let runtime = format!("RUNTIME_DIGEST={}", vars["LITELLM_TEST_RUNTIME_DIGEST"]);
     let build = run_docker(&[
-        "build", "--file", SERVER, "--build-arg", &base, "--build-arg", &runtime, "--tag", tag, ".",
+        "build",
+        "--file",
+        SERVER,
+        "--build-arg",
+        &base,
+        "--build-arg",
+        &runtime,
+        "--tag",
+        tag,
+        ".",
     ]);
     assert!(
         build.status.success(),

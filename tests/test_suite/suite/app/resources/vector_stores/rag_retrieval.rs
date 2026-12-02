@@ -907,7 +907,8 @@ async fn the_private_retrieval_state_never_reaches_the_upstream_the_request_log_
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn a_client_supplied_retrieval_state_is_refused_with_or_without_a_retrieval_and_never_goes_upstream() {
+async fn a_client_supplied_retrieval_state_is_refused_with_or_without_a_retrieval_and_never_goes_upstream()
+ {
     bounded(async {
         let w = reranking_world("rag_state_forged").await;
         let rig = &w.v.w.rig;

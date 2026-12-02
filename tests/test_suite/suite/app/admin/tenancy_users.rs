@@ -577,5 +577,8 @@ async fn creating_a_user_audits_it_once_and_a_refused_duplicate_audits_nothing()
     .fetch_one(&rig.pool)
     .await
     .unwrap();
-    assert_eq!(after, before, "the audit row is written in the failed insert's transaction");
+    assert_eq!(
+        after, before,
+        "the audit row is written in the failed insert's transaction"
+    );
 }

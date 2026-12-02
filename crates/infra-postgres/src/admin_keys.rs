@@ -70,9 +70,11 @@ fn row(raw: Raw) -> Result<KeyRow, KeyError> {
         allowed_models: raw.allowed_models,
         allowed_tags: raw.allowed_tags,
         default_tags: raw.default_tags,
-        allowed_agents: raw
-            .allowed_agents
-            .map(|ids| ids.into_iter().map(|id| AgentId::new(from_uuid(id))).collect()),
+        allowed_agents: raw.allowed_agents.map(|ids| {
+            ids.into_iter()
+                .map(|id| AgentId::new(from_uuid(id)))
+                .collect()
+        }),
         expires_at: raw
             .expires_us
             .map(ts_from_micros)

@@ -106,7 +106,11 @@ impl ProviderBudgetRepo for Budgets {
         Err(ProviderBudgetRepoError::Db("read only".to_owned()))
     }
 
-    async fn delete(&self, _: &AuditEntry, _: ProviderBudgetId) -> Result<(), ProviderBudgetRepoError> {
+    async fn delete(
+        &self,
+        _: &AuditEntry,
+        _: ProviderBudgetId,
+    ) -> Result<(), ProviderBudgetRepoError> {
         Err(ProviderBudgetRepoError::Db("read only".to_owned()))
     }
 }
@@ -321,9 +325,18 @@ async fn counters_are_added_after_settlement_success_only() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let values = r.counters.values.lock().unwrap();
-        assert_eq!(values.get(&deployment_key(global)), Some(&Decimal::new(25, 1)));
-        assert_eq!(values.get(&provider_key(None, "openai")), Some(&Decimal::new(25, 1)));
-        assert_eq!(values.get(&provider_key(Some(org), "openai")), Some(&Decimal::new(4, 0)));
+        assert_eq!(
+            values.get(&deployment_key(global)),
+            Some(&Decimal::new(25, 1))
+        );
+        assert_eq!(
+            values.get(&provider_key(None, "openai")),
+            Some(&Decimal::new(25, 1))
+        );
+        assert_eq!(
+            values.get(&provider_key(Some(org), "openai")),
+            Some(&Decimal::new(4, 0))
+        );
         assert_eq!(values.len(), 3);
     })
     .await;

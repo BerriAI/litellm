@@ -14,10 +14,10 @@ mod request;
 mod write;
 
 pub use admin::AdminClient;
-pub use litellm_protocol as protocol;
 pub use auth::Auth;
 pub use builder::{Client, ClientBuilder, check_base_url, is_loopback};
 pub use error::{ApiError, ClientError};
+pub use litellm_protocol as protocol;
 pub use page::{Page, paginate};
 pub use request::{ResponseMeta, encode_path};
 pub use write::{IdempotencyKey, WriteOptions};

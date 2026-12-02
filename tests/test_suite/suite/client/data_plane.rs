@@ -36,21 +36,37 @@ async fn models_decode_x_litellm_extension_and_ignore_unknown_fields() {
     let info = list.data[0].x_litellm.as_ref().unwrap();
     assert_eq!(info.mode.as_deref(), Some("chat"));
     assert_eq!(info.max_input_tokens, Some(8000));
-    assert_eq!(info.input_cost_per_mtok.as_ref().unwrap().to_string(), "2.5");
+    assert_eq!(
+        info.input_cost_per_mtok.as_ref().unwrap().to_string(),
+        "2.5"
+    );
 }
 
 #[tokio::test]
 async fn model_id_is_one_path_segment_and_expand_is_a_query() {
     let script = Script::start(|_| Reply::json(200, r#"{"id":"a/b","object":"model"}"#)).await;
     script.client().data().model("a/b", true).await.unwrap();
-    assert_eq!(script.seen()[0].target, "/v1/models/a%2Fb?expand=model_info");
+    assert_eq!(
+        script.seen()[0].target,
+        "/v1/models/a%2Fb?expand=model_info"
+    );
 }
 
 #[tokio::test]
 async fn chat_stream_yields_chunks_then_ends_on_done() {
-    let body = format!("{}{}data: [DONE]\n\n{}", chunk_event("he"), chunk_event("llo"), chunk_event("after"));
+    let body = format!(
+        "{}{}data: [DONE]\n\n{}",
+        chunk_event("he"),
+        chunk_event("llo"),
+        chunk_event("after")
+    );
     let script = Script::start(move |_| Reply::event_stream(body.clone())).await;
-    let stream = script.client().data().chat_stream(&chat_request()).await.unwrap();
+    let stream = script
+        .client()
+        .data()
+        .chat_stream(&chat_request())
+        .await
+        .unwrap();
     let chunks: Vec<_> = stream.collect().await;
     assert_eq!(chunks.len(), 2);
     let sent: serde_json::Value = serde_json::from_slice(&script.seen()[0].body).unwrap();
@@ -61,7 +77,12 @@ async fn chat_stream_yields_chunks_then_ends_on_done() {
 async fn sse_event_over_limit_is_a_decode_error_not_an_allocation() {
     let body = format!("data: {}", "x".repeat(17 * 1024 * 1024));
     let script = Script::start(move |_| Reply::event_stream(body.clone())).await;
-    let mut stream = script.client().data().chat_stream(&chat_request()).await.unwrap();
+    let mut stream = script
+        .client()
+        .data()
+        .chat_stream(&chat_request())
+        .await
+        .unwrap();
     let first = stream.next().await.unwrap();
     assert!(matches!(first, Err(ClientError::Decode { .. })));
     assert!(stream.next().await.is_none());
@@ -70,8 +91,16 @@ async fn sse_event_over_limit_is_a_decode_error_not_an_allocation() {
 #[tokio::test]
 async fn non_json_event_is_a_decode_error() {
     let script = Script::start(|_| Reply::event_stream("data: not json\n\n".to_owned())).await;
-    let mut stream = script.client().data().chat_stream(&chat_request()).await.unwrap();
-    assert!(matches!(stream.next().await.unwrap(), Err(ClientError::Decode { .. })));
+    let mut stream = script
+        .client()
+        .data()
+        .chat_stream(&chat_request())
+        .await
+        .unwrap();
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Err(ClientError::Decode { .. })
+    ));
 }
 
 // A raw TCP server sends the head of an event stream and one chunk, then waits for the peer to

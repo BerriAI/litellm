@@ -42,7 +42,11 @@ fn replacement_table_equals_the_design_table() {
     let mut ours: Vec<&str> = replaced.iter().chain(&skipped).copied().collect();
     ours.sort_unstable();
     let unique: BTreeSet<&str> = ours.iter().copied().collect();
-    assert_eq!(unique.len(), ours.len(), "a row sits in both tables or twice");
+    assert_eq!(
+        unique.len(),
+        ours.len(),
+        "a row sits in both tables or twice"
+    );
     let ours: BTreeSet<String> = unique.into_iter().map(str::to_owned).collect();
     assert_eq!(ours, design);
 }
@@ -55,7 +59,10 @@ fn not_applicable_rows_carry_the_design_reason_text() {
             .iter()
             .find(|(row_name, _)| row_name == name)
             .unwrap_or_else(|| panic!("`{name}` is not a design row"));
-        assert!(row.contains(&format!("不适用（{reason}）")), "`{name}` reason differs from the design");
+        assert!(
+            row.contains(&format!("不适用（{reason}）")),
+            "`{name}` reason differs from the design"
+        );
     }
 }
 
@@ -93,9 +100,18 @@ async fn every_a41_replacement_endpoint_is_reachable_through_the_client() {
     data.models().await.unwrap();
     data.model("m", true).await.unwrap();
     utils.token_counter(&counter).await.unwrap();
-    utils.tokenize(&json!({"model": "m", "text": "x"})).await.unwrap();
-    utils.detokenize(&json!({"model": "m", "tokens": [1]})).await.unwrap();
-    utils.cost(&json!({"model": "m", "usage": {}})).await.unwrap();
+    utils
+        .tokenize(&json!({"model": "m", "text": "x"}))
+        .await
+        .unwrap();
+    utils
+        .detokenize(&json!({"model": "m", "tokens": [1]}))
+        .await
+        .unwrap();
+    utils
+        .cost(&json!({"model": "m", "usage": {}}))
+        .await
+        .unwrap();
     utils.supported_params("m", None).await.unwrap();
     utils.transform_request(&transform).await.unwrap();
     let count: litellm_protocol::messages::CountTokensRequest =
@@ -109,12 +125,11 @@ async fn every_a41_replacement_endpoint_is_reachable_through_the_client() {
         .collect();
     for (name, endpoints) in SDK_REPLACEMENTS {
         for endpoint in endpoints.iter().filter(|e| e.contains(" /v1/")) {
-            let wanted = endpoint
-                .split('?')
-                .next()
-                .unwrap()
-                .replace("{id}", "m");
-            assert!(reached.contains(&wanted), "`{name}`: no client call reached `{endpoint}`");
+            let wanted = endpoint.split('?').next().unwrap().replace("{id}", "m");
+            assert!(
+                reached.contains(&wanted),
+                "`{name}`: no client call reached `{endpoint}`"
+            );
         }
     }
 }
@@ -133,7 +148,12 @@ async fn management_endpoints_of_the_table_are_callable_through_the_admin_client
             let path = path.replace("{id}", "x1");
             client
                 .admin()
-                .send(method, &path, None, &litellm_client::WriteOptions::default())
+                .send(
+                    method,
+                    &path,
+                    None,
+                    &litellm_client::WriteOptions::default(),
+                )
                 .await
                 .unwrap();
         }

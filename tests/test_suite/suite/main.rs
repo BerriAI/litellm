@@ -45,8 +45,8 @@ mod infra_identity;
 mod infra_integrations;
 mod infra_mcp;
 
-mod mcp_interop;
 mod infra_providers;
+mod mcp_interop;
 
 mod infra_cloud_auth;
 

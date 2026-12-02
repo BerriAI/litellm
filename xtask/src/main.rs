@@ -588,7 +588,9 @@ fn print_versions(root: &std::path::Path) -> Result<(), XtaskError> {
     let versions = collect_versions(root)?;
     check_versions(&versions)?;
     if let Some(client) = &versions.client {
-        let api = api_path_major(&std::fs::read_to_string(root.join(xtask::openapi_client::DEFAULT_SPEC))?)?;
+        let api = api_path_major(&std::fs::read_to_string(
+            root.join(xtask::openapi_client::DEFAULT_SPEC),
+        )?)?;
         if check_client_major(client, api)? == ClientMajor::PreRelease {
             println!(
                 "note: litellm-client {client} is a 0.y.z pre-release, its major is bound to /admin/v{api} from 1.0.0 on"
@@ -1114,6 +1116,9 @@ fn run_client_check() -> Result<(), XtaskError> {
     let spec: serde_json::Value = serde_json::from_slice(&std::fs::read(
         root.join(xtask::openapi_client::DEFAULT_SPEC),
     )?)?;
-    println!("{}", xtask::release_check::check_client_release(&metadata, &spec)?);
+    println!(
+        "{}",
+        xtask::release_check::check_client_release(&metadata, &spec)?
+    );
     xtask::release_check::check_client_closure(&metadata)
 }

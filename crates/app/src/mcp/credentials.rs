@@ -450,9 +450,7 @@ pub enum StoreOutcome {
 fn assertion_store_failure(error: UserCredentialError) -> AssertionError {
     match error {
         UserCredentialError::Unreadable => AssertionError::Missing,
-        UserCredentialError::StaleKek | UserCredentialError::Db(_) => {
-            AssertionError::Unavailable
-        }
+        UserCredentialError::StaleKek | UserCredentialError::Db(_) => AssertionError::Unavailable,
     }
 }
 

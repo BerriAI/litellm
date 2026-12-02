@@ -1099,7 +1099,10 @@ async fn invitations_are_rate_limited_per_actor() {
             .invite(&other, Some(rig.team()), "not-an-address", Role::Member)
             .await
             .unwrap_err();
-        assert!(matches!(invalid, OnboardingError::InvalidEmail(_)), "{invalid:?}");
+        assert!(
+            matches!(invalid, OnboardingError::InvalidEmail(_)),
+            "{invalid:?}"
+        );
         rig.invite(&other, Some(rig.team()), "r5@example.test", Role::Member)
             .await
             .expect("a malformed request does not use up the limit");

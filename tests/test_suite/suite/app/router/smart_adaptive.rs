@@ -28,7 +28,8 @@ impl AdaptiveStore for Recording {
         if self.0.fail_next.swap(false, Ordering::SeqCst) {
             return Err(AdaptiveStoreError::Db("down".to_owned()));
         }
-        self.0.flushed
+        self.0
+            .flushed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(deltas.iter().cloned());
@@ -70,7 +71,11 @@ fn only_signals_that_teach_quality_are_recorded() {
     let id = profile();
     acc.record(id, RequestType::Writing, "fast", &Signals::default());
     acc.record(id, RequestType::Writing, "fast", &signal(0, 0, 0, 1));
-    assert_eq!(acc.counters().pending, 0, "no signal and exhaustion teach nothing");
+    assert_eq!(
+        acc.counters().pending,
+        0,
+        "no signal and exhaustion teach nothing"
+    );
     acc.record(id, RequestType::Writing, "fast", &signal(1, 0, 0, 0));
     acc.record(id, RequestType::Writing, "fast", &signal(0, 1, 0, 0));
     acc.record(id, RequestType::Writing, "fast", &signal(0, 0, 1, 0));
@@ -84,10 +89,20 @@ async fn a_flush_hands_over_the_updates_in_order_with_their_increments() {
     let id = profile();
     acc.record(id, RequestType::Writing, "fast", &signal(1, 0, 0, 0));
     acc.record(id, RequestType::Writing, "fast", &signal(0, 0, 1, 0));
-    AdaptiveFlusher::new(Arc::clone(&acc), store.clone()).flush_once().await;
-    let flushed = store.0.flushed.lock().unwrap_or_else(PoisonError::into_inner);
+    AdaptiveFlusher::new(Arc::clone(&acc), store.clone())
+        .flush_once()
+        .await;
+    let flushed = store
+        .0
+        .flushed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     assert_eq!((flushed[0].alpha, flushed[0].beta), (1.0, 0.0));
-    assert_eq!((flushed[1].alpha, flushed[1].beta), (0.0, 0.5), "a loop is half a failure");
+    assert_eq!(
+        (flushed[1].alpha, flushed[1].beta),
+        (0.0, 0.5),
+        "a loop is half a failure"
+    );
     assert_eq!(acc.counters().pending, 0);
     assert_eq!(acc.counters().flushed, 2);
 }
@@ -105,7 +120,11 @@ async fn a_failed_flush_keeps_its_updates_ahead_of_newer_ones() {
     assert_eq!(acc.counters().pending, 1, "the update is kept");
     acc.record(id, RequestType::Writing, "new", &signal(1, 0, 0, 0));
     flusher.flush_once().await;
-    let flushed = store.0.flushed.lock().unwrap_or_else(PoisonError::into_inner);
+    let flushed = store
+        .0
+        .flushed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let order: Vec<&str> = flushed.iter().map(|d| d.model.as_str()).collect();
     assert_eq!(order, ["old", "new"]);
 }

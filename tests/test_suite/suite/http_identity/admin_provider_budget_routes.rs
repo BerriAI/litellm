@@ -164,10 +164,7 @@ async fn provider_budget_validation_refuses_bad_provider_limit_period_and_unknow
     ] {
         let (status, refused) = call(&rig, &admin, Method::POST, BUDGETS, None, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(
-            refused.to_string().contains(expected),
-            "{body}: {refused}"
-        );
+        assert!(refused.to_string().contains(expected), "{body}: {refused}");
     }
     let (status, list) = read(&rig, &admin, BUDGETS).await;
     assert_eq!(status, StatusCode::OK);
@@ -215,9 +212,15 @@ async fn org_admin_manages_only_its_own_budgets_and_members_see_none() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (_, listed) = read(&rig, &org_admin, BUDGETS).await;
-    assert_eq!(ids(&listed), vec![own.clone()], "only its own organization's rows");
     assert_eq!(
-        read(&rig, &org_admin, &format!("{BUDGETS}/{global}")).await.0,
+        ids(&listed),
+        vec![own.clone()],
+        "only its own organization's rows"
+    );
+    assert_eq!(
+        read(&rig, &org_admin, &format!("{BUDGETS}/{global}"))
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
     // A caller with no role over budgets creates nothing and lists nothing.

@@ -216,12 +216,23 @@ mod client {
     #[test]
     fn package_list_succeeds_for_the_client() {
         let out = std::process::Command::new("cargo")
-            .args(["package", "--list", "--offline", "--allow-dirty", "-p", "litellm-client"])
+            .args([
+                "package",
+                "--list",
+                "--offline",
+                "--allow-dirty",
+                "-p",
+                "litellm-client",
+            ])
             .current_dir(workspace_root())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "{}\n{stdout}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}\n{stdout}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         for file in stdout.lines() {
             let allowed = file.starts_with("src/")
                 || ["Cargo.toml", "Cargo.toml.orig", "Cargo.lock", "clippy.toml"].contains(&file);

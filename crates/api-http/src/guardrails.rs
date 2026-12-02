@@ -9,6 +9,7 @@ use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::admin::extract::AdminAuthority;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
@@ -22,7 +23,6 @@ use litellm_app::guardrails::admin::{
     Actor, DriverInfo, GuardrailAdmin, GuardrailAdminError, GuardrailAdminRepo, GuardrailConfigRow,
     GuardrailPatch, MountScope, NewGuardrail, TrialOutcome,
 };
-use crate::admin::extract::AdminAuthority;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, GuardrailId, ModelGroupId, OrgId, ProjectId, TeamId,
 };
@@ -139,11 +139,7 @@ pub(crate) fn admin_error(error: &GuardrailAdminError) -> Response {
     }
 }
 
-async fn run<A, S, F, Fut>(
-    api: &GuardrailsApi<A, S>,
-    req: Request,
-    work: F,
-) -> Response
+async fn run<A, S, F, Fut>(api: &GuardrailsApi<A, S>, req: Request, work: F) -> Response
 where
     A: AdminAuthority,
     F: FnOnce(Call<S>) -> Fut,
@@ -668,17 +664,13 @@ where
     A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let row = call
-                .admin
-                .review(&call.actor, parse_id::<GuardrailId>(&id)?, approve)
-                .await?;
-            Ok(row_response(StatusCode::OK, &row))
-        },
-    )
+    run(&api, req, |call| async move {
+        let row = call
+            .admin
+            .review(&call.actor, parse_id::<GuardrailId>(&id)?, approve)
+            .await?;
+        Ok(row_response(StatusCode::OK, &row))
+    })
     .await
 }
 
@@ -715,17 +707,13 @@ where
     A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let scopes = call
-                .admin
-                .mounts(&call.actor, parse_id::<GuardrailId>(&id)?)
-                .await?;
-            Ok(mounts_response(&scopes))
-        },
-    )
+    run(&api, req, |call| async move {
+        let scopes = call
+            .admin
+            .mounts(&call.actor, parse_id::<GuardrailId>(&id)?)
+            .await?;
+        Ok(mounts_response(&scopes))
+    })
     .await
 }
 
@@ -738,21 +726,17 @@ where
     A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            let id = parse_id::<GuardrailId>(&id)?;
-            let body: MountBody = read_json(call.body).await?;
-            let scopes = body
-                .scopes
-                .into_iter()
-                .map(MountItem::into_scope)
-                .collect::<Result<Vec<_>, _>>()?;
-            let stored = call.admin.replace_mounts(&call.actor, id, scopes).await?;
-            Ok(mounts_response(&stored))
-        },
-    )
+    run(&api, req, |call| async move {
+        let id = parse_id::<GuardrailId>(&id)?;
+        let body: MountBody = read_json(call.body).await?;
+        let scopes = body
+            .scopes
+            .into_iter()
+            .map(MountItem::into_scope)
+            .collect::<Result<Vec<_>, _>>()?;
+        let stored = call.admin.replace_mounts(&call.actor, id, scopes).await?;
+        Ok(mounts_response(&stored))
+    })
     .await
 }
 
@@ -784,19 +768,15 @@ where
     A: AdminAuthority,
     S: GuardrailAdminRepo + 'static,
 {
-    run(
-        &api,
-        req,
-        |call| async move {
-            Ok(json_response(
-                StatusCode::OK,
-                &shape(&GuardrailDriversReply {
-                    data: call.admin.drivers().iter().map(driver_view).collect(),
-                    decision_model_providers: Vec::new(),
-                }),
-            ))
-        },
-    )
+    run(&api, req, |call| async move {
+        Ok(json_response(
+            StatusCode::OK,
+            &shape(&GuardrailDriversReply {
+                data: call.admin.drivers().iter().map(driver_view).collect(),
+                decision_model_providers: Vec::new(),
+            }),
+        ))
+    })
     .await
 }
 

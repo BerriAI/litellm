@@ -824,9 +824,9 @@ async fn jwks_endpoint_publishes_the_upstream_signing_keys_beside_the_gateway_ke
     let shadowing =
         json!({"kty": "RSA", "n": "AQAB", "e": "AQAB", "kid": "k1", "alg": "RS256", "use": "sig"});
     let service = Arc::new(
-        bare_server(&rig, config(BASE), None, Vec::new()).with_upstream_signing_keys(Arc::new(SigningKeys(
-            vec![upstream_key.clone(), shadowing],
-        ))),
+        bare_server(&rig, config(BASE), None, Vec::new()).with_upstream_signing_keys(Arc::new(
+            SigningKeys(vec![upstream_key.clone(), shadowing]),
+        )),
     );
     let (app, rig) = app_around(service, rig, 100, &[], NoSessions);
     let reply = get(&app, "/.well-known/jwks.json").await;

@@ -247,7 +247,11 @@ impl LimitPolicy {
 
     /// [`LimitPolicy::validate`] for the policy of a tag, which may carry a routing budget.
     pub fn validate_for_tag(&self) -> Result<(), LimitPolicyError> {
-        if self.routing_budget.as_ref().is_some_and(|budget| !budget.is_valid()) {
+        if self
+            .routing_budget
+            .as_ref()
+            .is_some_and(|budget| !budget.is_valid())
+        {
             return Err(LimitPolicyError::RoutingBudget);
         }
         self.validate_limits()

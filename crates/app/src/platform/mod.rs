@@ -1,8 +1,8 @@
 //! Platform features of design §8.23 and §8.24 (P9).
 
+pub mod beta_headers;
 pub mod claude_code_marketplace;
 pub mod compliance;
-pub mod beta_headers;
 pub mod compression;
 pub mod decisions;
 pub mod error;

@@ -28,11 +28,11 @@ use litellm_domain::router::cooldown::AllowedFails;
 use litellm_domain::router::fallback::{FallbackPolicy, fallback_chain};
 use litellm_domain::router::health::{Admission, admission};
 use litellm_domain::router::lar1::{Lar1Meta, Thresholds, target_type};
-use litellm_domain::router::strategy::Strategy;
 use litellm_domain::router::policy::{AffinityPolicy, RoutingPolicy};
 use litellm_domain::router::select::{
     CandidateFacts, FilterReason, Selection, SelectionInput, select,
 };
+use litellm_domain::router::strategy::Strategy;
 use litellm_domain::router::timeouts::RequestBudget;
 use litellm_domain::router::unavailable::{Unavailable, all_unavailable};
 use litellm_ports::clock::{Clock, RandomDraw};
@@ -45,13 +45,13 @@ use crate::bridge::Bridge;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::resources::ResourceRefSet;
 use budget_window::BudgetWindows;
-use litellm_domain::router::tag_filter::{self, TagCfg, TagFacts, TagRequest};
-use queue::{QueueRuntime, Turn};
 use candidates::{Candidate, authorized, build, credential_owner_allows, find_group};
 use health::{Failure, HealthView, Outcome};
+use litellm_domain::router::tag_filter::{self, TagCfg, TagFacts, TagRequest};
 use litellm_domain::usage::detail::EndpointFamily;
 pub use load::InFlight;
 use load::Load;
+use queue::{QueueRuntime, Turn};
 
 /// The shortest sleep of a continuity wait, so that a deployment whose probe right another
 /// caller holds (recovery "now") is polled instead of spun on (E-T6-1).

@@ -121,8 +121,6 @@ pub fn session_json(session_id: &str, row: &SessionRollup) -> Value {
     })
 }
 
-
-
 /// `part / whole` in percent with two decimals; unknown when there is no whole.
 fn percent(part: u64, whole: u64) -> Option<Value> {
     if whole == 0 {
@@ -142,12 +140,19 @@ fn average(total: Decimal, count: u64) -> Option<Value> {
 
 /// One router group's benchmark as the API shows it.
 pub fn benchmark_json(group: &GroupBenchmark) -> Value {
-    let compared = savings_cohort(group.turns, group.estimated_turns, &group.cost, &group.saved_cost);
+    let compared = savings_cohort(
+        group.turns,
+        group.estimated_turns,
+        &group.cost,
+        &group.saved_cost,
+    );
     let saved_percent = compared.as_ref().and_then(|(saved, baseline)| {
         if baseline.is_zero() {
             None
         } else {
-            Some(number(&(*saved * Decimal::ONE_HUNDRED / *baseline).round_dp(2)))
+            Some(number(
+                &(*saved * Decimal::ONE_HUNDRED / *baseline).round_dp(2),
+            ))
         }
     });
     let classifier_complete = group.classifier_cost_recorded_turns >= group.turns;
@@ -283,7 +288,11 @@ where
     }
 
     async fn state_of(&self, row: &ProfileRow) -> Result<Value, AdminFailure> {
-        let cells = self.adaptive.cells(row.id).await.map_err(adaptive_failure)?;
+        let cells = self
+            .adaptive
+            .cells(row.id)
+            .await
+            .map_err(adaptive_failure)?;
         let sessions = self
             .adaptive
             .session_totals(row.id)
@@ -462,18 +471,19 @@ where
         }
         let claimed = match query.config {
             None => BTreeSet::new(),
-            Some(config) => match RouterProfileConfig::from_stored(RouterKind::Complexity, config)
-            {
-                Ok(parsed) => parsed.licensed_capabilities(),
-                Err(issue) => {
-                    return Err(AdminFailure::Validation {
-                        fields: vec![FieldError {
-                            path: issue.path,
-                            reason: issue.code.name().to_owned(),
-                        }],
-                    });
+            Some(config) => {
+                match RouterProfileConfig::from_stored(RouterKind::Complexity, config) {
+                    Ok(parsed) => parsed.licensed_capabilities(),
+                    Err(issue) => {
+                        return Err(AdminFailure::Validation {
+                            fields: vec![FieldError {
+                                path: issue.path,
+                                reason: issue.code.name().to_owned(),
+                            }],
+                        });
+                    }
                 }
-            },
+            }
         };
         let published = self.license.published();
         let entitled_now = matches!(

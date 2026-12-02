@@ -389,4 +389,3 @@ where
         "the trace query language is not defined",
     )
 }
-

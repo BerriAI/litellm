@@ -190,12 +190,12 @@ fn platform_error_codes_are_unique_and_disjoint_from_existing_app_error_codes() 
         + 1;
     assert_eq!(codes.len(), distinct);
     let taken: BTreeSet<&str> = [
-            "not_found",
-            "internal_error",
-            "invalid_request",
-            "rate_limited",
-            "guardrail_pipeline_blocked",
-            "shutting_down",
+        "not_found",
+        "internal_error",
+        "invalid_request",
+        "rate_limited",
+        "guardrail_pipeline_blocked",
+        "shutting_down",
     ]
     .into_iter()
     .collect();
@@ -204,8 +204,14 @@ fn platform_error_codes_are_unique_and_disjoint_from_existing_app_error_codes() 
         "{:?}",
         codes.intersection(&taken)
     );
-    let unreserved: Vec<&&str> = codes.iter().filter(|c| !RESERVED_CODES.contains(c)).collect();
-    assert!(unreserved.is_empty(), "plugins could pose as {unreserved:?}");
+    let unreserved: Vec<&&str> = codes
+        .iter()
+        .filter(|c| !RESERVED_CODES.contains(c))
+        .collect();
+    assert!(
+        unreserved.is_empty(),
+        "plugins could pose as {unreserved:?}"
+    );
 }
 
 #[test]

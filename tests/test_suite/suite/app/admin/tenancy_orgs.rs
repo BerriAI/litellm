@@ -1080,7 +1080,11 @@ async fn blocked_end_users_are_a_platform_setting_that_reaches_the_snapshot() {
     );
 }
 
-async fn insert_agent(pool: &PgPool, owner: Option<OrgId>, name: &str) -> litellm_domain::ids::AgentId {
+async fn insert_agent(
+    pool: &PgPool,
+    owner: Option<OrgId>,
+    name: &str,
+) -> litellm_domain::ids::AgentId {
     let id = litellm_domain::ids::AgentId::new(Ulid::new());
     sqlx::query!(
         "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)
@@ -1129,7 +1133,12 @@ async fn team_allowed_agents_round_trip_and_refuse_agents_of_another_organizatio
     );
 
     rig.admin
-        .update_team(&rig.root, rig.team_a, v, with(Some(Some(vec![own, global]))))
+        .update_team(
+            &rig.root,
+            rig.team_a,
+            v,
+            with(Some(Some(vec![own, global]))),
+        )
         .await
         .unwrap();
     let mut got = rig

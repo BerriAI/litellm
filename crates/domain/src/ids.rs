@@ -179,9 +179,7 @@ define_ulid_id!(
     PluginId,
     ClaudeCodePluginId,
     UiPluginId,
-
     SubscriptionAccountId,
-
     ProviderBudgetId,
 );
 

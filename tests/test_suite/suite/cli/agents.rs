@@ -22,7 +22,11 @@ fn fake_agent(home: &Home, name: &str, exit_code: i32) -> String {
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
 }
 
 #[tokio::test]
@@ -33,7 +37,10 @@ async fn injected_env_has_base_url_and_token_but_args_do_not() {
         .save_key(
             "default",
             &integration_key_name("claude"),
-            &SavedKey { secret: SecretValue::new(KEY), expires_at: None },
+            &SavedKey {
+                secret: SecretValue::new(KEY),
+                expires_at: None,
+            },
         )
         .unwrap();
     let path = fake_agent(&home, "claude", 3);
@@ -46,12 +53,20 @@ async fn injected_env_has_base_url_and_token_but_args_do_not() {
     )
     .await;
     let text = stdout(&output);
-    assert!(text.contains(&format!("BASE={}", script.url().as_str().trim_end_matches('/'))));
+    assert!(text.contains(&format!(
+        "BASE={}",
+        script.url().as_str().trim_end_matches('/')
+    )));
     assert!(text.contains(&format!("TOKEN={KEY}")));
     let args: Vec<&str> = text.lines().filter(|l| l.starts_with("ARG=")).collect();
     assert_eq!(args, ["ARG=--print", "ARG=hello"]);
     assert!(!args.iter().any(|a| a.contains(KEY)));
-    assert_eq!(output.status.code(), Some(3), "the child's status is propagated: {}", stderr(&output));
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "the child's status is propagated: {}",
+        stderr(&output)
+    );
 }
 
 #[tokio::test]
@@ -74,12 +89,25 @@ async fn reuses_the_integration_key_instead_of_creating_a_new_one_each_run() {
         assert!(output.status.success(), "{}", stderr(&output));
         assert!(stdout(&output).contains(&format!("TOKEN={KEY}")));
     }
-    let posts: Vec<_> = script.seen().into_iter().filter(|s| s.method == "POST").collect();
-    assert_eq!(posts.len(), 1, "the second run uses the key saved by the first");
+    let posts: Vec<_> = script
+        .seen()
+        .into_iter()
+        .filter(|s| s.method == "POST")
+        .collect();
+    assert_eq!(
+        posts.len(),
+        1,
+        "the second run uses the key saved by the first"
+    );
     assert_eq!(posts[0].target, "/admin/v1/me/cli-keys");
     let body: serde_json::Value = serde_json::from_slice(&posts[0].body).unwrap();
     assert_eq!(body["team_id"], "t1");
-    assert!(body["name"].as_str().unwrap().starts_with("integration:claude:"));
+    assert!(
+        body["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("integration:claude:")
+    );
     // Integration keys are never made through the generic key route (that makes `manual` keys).
     assert!(script.seen().iter().all(|s| s.target != "/admin/v1/keys"));
 }
@@ -99,7 +127,10 @@ async fn a_saved_key_near_expiry_is_issued_again_through_the_cli_key_route() {
         .save_key(
             "default",
             &integration_key_name("claude"),
-            &SavedKey { secret: SecretValue::new("sk-old"), expires_at: Some(1) },
+            &SavedKey {
+                secret: SecretValue::new("sk-old"),
+                expires_at: Some(1),
+            },
         )
         .unwrap();
     let path = fake_agent(&home, "claude", 0);
@@ -113,6 +144,11 @@ async fn a_saved_key_near_expiry_is_issued_again_through_the_cli_key_route() {
     .await;
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains(&format!("TOKEN={KEY}")));
-    let posts: Vec<String> = script.seen().iter().filter(|s| s.method == "POST").map(|s| s.target.clone()).collect();
+    let posts: Vec<String> = script
+        .seen()
+        .iter()
+        .filter(|s| s.method == "POST")
+        .map(|s| s.target.clone())
+        .collect();
     assert_eq!(posts, ["/admin/v1/me/cli-keys"]);
 }

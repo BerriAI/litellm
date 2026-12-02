@@ -26,7 +26,11 @@ async fn alerting_settings_read_is_scoped_and_not_gated_by_the_license() {
             let (status, channels) = s.get(ORG_A, "/admin/v1/alert-channels").await;
             assert_eq!(status, StatusCode::OK, "{label}: {channels}");
             let rows = channels["data"].as_array().unwrap();
-            assert_eq!(rows.len(), 1, "{label}: only the organization's own channel");
+            assert_eq!(
+                rows.len(),
+                1,
+                "{label}: only the organization's own channel"
+            );
             assert_eq!(rows[0]["id"], own, "{label}");
             let (status, other) = s.get(ORG_B, "/admin/v1/alert-channels").await;
             assert_eq!(status, StatusCode::OK, "{label}");

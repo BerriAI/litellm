@@ -58,7 +58,11 @@ pub(super) enum Turn {
 }
 
 impl QueueRuntime {
-    pub fn new(queue: Arc<dyn PriorityQueue>, limits: QueueLimits, instance: String) -> QueueRuntime {
+    pub fn new(
+        queue: Arc<dyn PriorityQueue>,
+        limits: QueueLimits,
+        instance: String,
+    ) -> QueueRuntime {
         QueueRuntime {
             queue,
             limits,

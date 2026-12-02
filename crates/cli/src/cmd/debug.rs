@@ -16,7 +16,8 @@ use crate::store::write_private;
 pub const RECENT_TURNS: usize = 3;
 const COMMAND_FILE: &str = "litellm-debug.md";
 const COMMAND_TEXT: &str = "Run `litellm debug claude $ARGUMENTS` in the shell, then read the report it writes and explain what went wrong in that session.\n";
-const METADATA_ONLY: &str = "Bodies are not included: you do not have the request_logs:read_body permission.";
+const METADATA_ONLY: &str =
+    "Bodies are not included: you do not have the request_logs:read_body permission.";
 
 #[derive(Debug, Subcommand)]
 pub enum DebugCommand {
@@ -32,8 +33,14 @@ pub enum DebugCommand {
 }
 
 fn is_failed(turn: &Value) -> bool {
-    let status = turn.get("http_status").and_then(Value::as_u64).unwrap_or(200);
-    let outcome = turn.get("outcome").and_then(Value::as_str).unwrap_or("success");
+    let status = turn
+        .get("http_status")
+        .and_then(Value::as_u64)
+        .unwrap_or(200);
+    let outcome = turn
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("success");
     status >= 400 || !matches!(outcome, "success" | "ok")
 }
 
@@ -71,7 +78,10 @@ async fn claude(ctx: &Ctx, session_id: &str, out: Option<PathBuf>) -> Result<(),
     let expand = turns_to_expand(&turns);
     let mut sections = String::new();
     for (index, turn) in turns.iter().enumerate() {
-        let id = turn.get("request_id").and_then(Value::as_str).unwrap_or("?");
+        let id = turn
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
         sections.push_str(&format!(
             "## Turn {} ({id})\n\n```json\n{}\n```\n\n",
             index + 1,
@@ -85,7 +95,9 @@ async fn claude(ctx: &Ctx, session_id: &str, out: Option<PathBuf>) -> Result<(),
                     serde_json::to_string_pretty(&body).unwrap_or_default()
                 )),
                 Err(ClientError::Forbidden(_)) => bodies_allowed = false,
-                Err(ClientError::NotFound(_)) => sections.push_str("Body: expired or not stored.\n\n"),
+                Err(ClientError::NotFound(_)) => {
+                    sections.push_str("Body: expired or not stored.\n\n")
+                }
                 Err(other) => return Err(other.into()),
             }
         }

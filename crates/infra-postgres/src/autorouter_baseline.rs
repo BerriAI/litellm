@@ -1,8 +1,7 @@
 //! The autorouter baseline comparisons and observations (design §8.24.7).
 
 use litellm_ports::autorouter_baseline::{
-    AutorouterBaselineStore, BaselineStoreError, NewObservation, Observation, Purged,
-    RecordOutcome,
+    AutorouterBaselineStore, BaselineStoreError, NewObservation, Observation, Purged, RecordOutcome,
 };
 use sqlx::PgPool;
 
@@ -124,10 +123,7 @@ impl AutorouterBaselineStore for PgAutorouterBaselineStore {
         .collect()
     }
 
-    async fn purge_before(
-        &self,
-        cutoff: jiff::Timestamp,
-    ) -> Result<Purged, BaselineStoreError> {
+    async fn purge_before(&self, cutoff: jiff::Timestamp) -> Result<Purged, BaselineStoreError> {
         let micros = ts_to_micros(cutoff);
         let mut tx = self.pool.begin().await.map_err(db)?;
         let observations = sqlx::query!(

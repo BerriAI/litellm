@@ -62,7 +62,10 @@ impl PdfExtractor for StubPdf {
         Box::pin(async move {
             while body.next().await.is_some() {}
             self.seen.fetch_add(1, Ordering::SeqCst);
-            self.answer.lock().unwrap_or_else(PoisonError::into_inner).clone()
+            self.answer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         })
     }
 }

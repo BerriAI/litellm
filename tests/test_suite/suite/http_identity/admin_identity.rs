@@ -656,8 +656,16 @@ impl AdminRig {
             admin_auth.clone(),
             public_edge.clone(),
         );
-        let beta_header_routes = super::admin_branch_dependent_routes::beta_header_routes(&base, admin_auth.clone(), public_edge.clone());
-        let provider_budget_routes = super::admin_provider_budget_routes::routes(&base, admin_auth.clone(), public_edge.clone());
+        let beta_header_routes = super::admin_branch_dependent_routes::beta_header_routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
+        let provider_budget_routes = super::admin_provider_budget_routes::routes(
+            &base,
+            admin_auth.clone(),
+            public_edge.clone(),
+        );
         let app = admin_router(state)
             .merge(workflow_routes)
             .merge(compliance_routes)

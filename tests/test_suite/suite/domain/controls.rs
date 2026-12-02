@@ -1894,7 +1894,10 @@ fn cache_control_s_maxage_header_is_the_cache_max_age_control() {
         &headers(&[("cache-control", "s-maxage=5")]),
         Some(&json!({ "cache": { "max_age": 5 } })),
     );
-    assert_eq!(same.map(|c| c.cache.max_age), Ok(Some(Duration::from_secs(5))));
+    assert_eq!(
+        same.map(|c| c.cache.max_age),
+        Ok(Some(Duration::from_secs(5)))
+    );
     let different = parse_controls(
         &headers(&[("cache-control", "s-maxage=5")]),
         Some(&json!({ "cache": { "max_age": 6 } })),

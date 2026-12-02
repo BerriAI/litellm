@@ -214,7 +214,9 @@ fn api_major(spec: &serde_json::Value) -> Result<u64, XtaskError> {
     let mut majors = majors.into_iter();
     match (majors.next(), majors.next()) {
         (Some(major), None) => Ok(major),
-        (None, _) => Err(release_error("no `/admin/v<N>` path in the OpenAPI document")),
+        (None, _) => Err(release_error(
+            "no `/admin/v<N>` path in the OpenAPI document",
+        )),
         (Some(_), Some(_)) => Err(release_error("the OpenAPI document mixes admin API majors")),
     }
 }
@@ -246,9 +248,9 @@ pub fn check_client_release(
         .ok_or_else(|| release_error("litellm-client has no version"))?;
     let api = api_major(spec)?;
     Ok(match check_client_major(version, api)? {
-        ClientMajor::PreRelease => format!(
-            "litellm-client {version} is a 0.y.z pre-release; 1.0.0 is due with API v{api}"
-        ),
+        ClientMajor::PreRelease => {
+            format!("litellm-client {version} is a 0.y.z pre-release; 1.0.0 is due with API v{api}")
+        }
         ClientMajor::Agrees => format!("litellm-client {version} follows API v{api}"),
     })
 }
