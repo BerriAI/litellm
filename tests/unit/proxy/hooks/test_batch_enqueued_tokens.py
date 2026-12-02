@@ -417,6 +417,48 @@ def test_a_team_allocation_lifts_the_per_minute_counters_when_a_model_routed_upl
     assert plan.lifts_all is True
 
 
+@pytest.mark.parametrize(
+    ("named_pools", "lifts_all"),
+    [({}, False), ({"openai/gpt-5.5-2026-04-23": 3000}, True)],
+    ids=["named entry without a pool", "named entry with its own pool"],
+)
+def test_a_team_allocation_on_a_short_name_lifts_limits_only_when_the_named_snapshot_entry_serving_it_has_a_pool(
+    named_pools, lifts_all
+):
+    plan: Final = plan_batch_enqueued_tokens(
+        _team_user("team-1", {"openai/gpt-5.5": 1500}),
+        BatchEnqueuedTokenLimits((), MappingProxyType({"openai/*": 2000, **named_pools})),
+        row_tokens_by_model={"openai/gpt-5.5-2026-04-23": 30},
+        row_tokens_by_serving_model={"openai/gpt-5.5-2026-04-23": 30},
+        routing_model="openai/gpt-5.5-2026-04-23",
+        batch_tokens=30,
+        model_group_of=str,
+        pool_group_of=_named_snapshot_beside_openai_wildcard,
+    )
+    assert plan.lifts_all is lifts_all
+
+
+@pytest.mark.parametrize(
+    ("row_tokens_by_model", "project_covers_batch"),
+    [({"batch-pool-gpt": 30}, True), ({"gpt-5.4-mini": 30}, False)],
+    ids=["rows name the model group", "a model-routed upload rewrote the rows to the deployment's model"],
+)
+def test_a_project_allocation_covers_a_batch_only_when_it_covers_the_models_its_rows_name(
+    row_tokens_by_model, project_covers_batch
+):
+    plan: Final = plan_batch_enqueued_tokens(
+        _project_user({"batch-pool-gpt": 1000}),
+        BatchEnqueuedTokenLimits((), MappingProxyType({})),
+        row_tokens_by_model=row_tokens_by_model,
+        row_tokens_by_serving_model={"batch-pool-gpt": 30},
+        routing_model="batch-pool-gpt",
+        batch_tokens=30,
+        model_group_of=str,
+        pool_group_of=str,
+    )
+    assert plan.project_covers_batch is project_covers_batch
+
+
 def test_a_model_pool_alone_never_lifts_the_per_minute_counters():
     plan: Final = plan_batch_enqueued_tokens(
         UserAPIKeyAuth(api_key="k"),

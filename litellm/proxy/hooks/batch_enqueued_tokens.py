@@ -442,8 +442,8 @@ def plan_batch_enqueued_tokens(
 
     A key or team limit, or a team allocation on every model serving the batch where each of those models has a
     pool, replaces every per-minute counter, so an allocation stored on a model without a pool only ever caps the
-    team. A project allocation on every model serving the batch replaces the per-minute ones but keeps the daily
-    ones, and a model group's pool replaces nothing, since it is shared by every caller of the group. Rows draw from
+    team. A project allocation on the routing model and every model the rows name replaces the per-minute ones but
+    keeps the daily ones, and a model group's pool replaces nothing, since it is shared by every caller of the group. Rows draw from
     the pool of the model that serves them, which differs from the model a row names once a model-routed upload
     rewrote it to the deployment's model, and a model only a wildcard route serves draws from that route's pool. A
     row draws only from the pool of the one group serving it, never from a pool its date-stripped or latest-alias
@@ -455,8 +455,11 @@ def plan_batch_enqueued_tokens(
         {model: limit for model, limit in team_limits.items() if pool_group_of(model) in pooled_groups}
     )
     models: Final = () if routing_model is None else (routing_model, *row_tokens_by_serving_model)
+    project_models: Final = () if routing_model is None else (routing_model, *row_tokens_by_model)
     lifts_all: Final = bool(limits.key_and_team_scopes) or (
-        bool(models) and _limits_every_model(pooled_team_limits, models, model_group_of)
+        bool(models)
+        and all(pool_group_of(model) in pooled_groups for model in models)
+        and _limits_every_model(pooled_team_limits, models, model_group_of)
     )
     return BatchEnqueuedTokenPlan(
         scopes=(
@@ -491,8 +494,8 @@ def plan_batch_enqueued_tokens(
         ),
         lifts_all=lifts_all,
         project_covers_batch=not lifts_all
-        and bool(models)
-        and project_limits_every_model(user_api_key_dict, models, model_group_of),
+        and bool(project_models)
+        and project_limits_every_model(user_api_key_dict, project_models, model_group_of),
     )
 
 
