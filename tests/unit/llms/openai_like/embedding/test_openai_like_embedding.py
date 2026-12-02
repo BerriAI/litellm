@@ -3,6 +3,7 @@ Test cases for OpenAI-like embedding handler
 """
 
 import json
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import MagicMock, Mock, patch
 
@@ -387,3 +388,84 @@ async def test_lm_studio_embedding_posts_to_the_env_api_base(
     assert route.call_count == 1
     assert json.loads(route.calls.last.request.content) == {"model": "jina-embeddings-v3", "input": ["Hello world"]}
     assert response.data[0]["embedding"] == [0.5, 0.25]
+
+
+def _embed_with_extra_headers(extra_headers: Mapping[str, object], drop_params: bool = False) -> None:
+    OpenAILikeEmbeddingHandler().embedding(
+        model="jina-embeddings-v3",
+        input=["Hello world"],
+        timeout=60.0,
+        logging_obj=MagicMock(),
+        api_key="test-key",
+        api_base="http://openai-like.test/v1",
+        optional_params={"extra_headers": extra_headers},
+        drop_params=drop_params,
+        extra_headers_as_request_headers=True,
+    )
+
+
+def test_openai_like_embedding_can_send_extra_headers_as_http_headers(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("http://openai-like.test/v1/embeddings").respond(json=_OPENAI_LIKE_EMBEDDING_BODY)
+
+    _embed_with_extra_headers({"X-Trace-Id": "trace-1", "X-Org-Id": 12345, "authorization": "Bearer caller-key"})
+
+    request: Final = route.calls.last.request
+    assert json.loads(request.content) == {"model": "jina-embeddings-v3", "input": ["Hello world"]}
+    assert request.headers.get_list("x-trace-id") == ["trace-1"]
+    assert request.headers.get_list("x-org-id") == ["12345"]
+    assert request.headers.get_list("authorization") == ["Bearer caller-key"]
+    assert request.headers.get_list("content-type") == ["application/json"]
+
+
+def test_openai_like_embedding_refuses_non_text_extra_headers(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("http://openai-like.test/v1/embeddings").respond(json=_OPENAI_LIKE_EMBEDDING_BODY)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="X-Debug"):
+        _embed_with_extra_headers({"X-Debug": None, "X-Trace-Id": "trace-1"})
+
+    assert route.call_count == 0
+
+
+def test_openai_like_embedding_drops_non_text_extra_headers_under_drop_params(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("http://openai-like.test/v1/embeddings").respond(json=_OPENAI_LIKE_EMBEDDING_BODY)
+
+    _embed_with_extra_headers({"X-Debug": None, "X-Trace-Id": "trace-1"}, drop_params=True)
+
+    request: Final = route.calls.last.request
+    assert "x-debug" not in request.headers
+    assert request.headers.get_list("x-trace-id") == ["trace-1"]
+
+
+def test_openai_like_embedding_keeps_extra_headers_in_its_request_body(respx_mock: respx.MockRouter) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {
+                    "model": "openai_like/jina-embeddings-v3",
+                    "api_base": "http://openai-like.test/v1",
+                    "api_key": "test-key",
+                    "headers": {"X-Org-Id": "org-1"},
+                },
+            }
+        ]
+    )
+    route: Final = respx_mock.post("http://openai-like.test/v1/embeddings").respond(json=_OPENAI_LIKE_EMBEDDING_BODY)
+
+    router.embedding(model="shared", input=["first"], extra_headers={"X-Req": "a"})
+
+    request: Final = route.calls.last.request
+    assert json.loads(request.content)["extra_headers"] == {"X-Org-Id": "org-1", "X-Req": "a"}
+    assert "x-req" not in request.headers
+
+
+def test_json_provider_without_embeddings_is_not_sent_to_the_openai_like_handler(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PUBLICAI_API_KEY", "publicai-key")
+    route: Final = respx_mock.post("https://api.publicai.co/v1/embeddings").respond(json=_OPENAI_LIKE_EMBEDDING_BODY)
+
+    with pytest.raises(litellm.BadRequestError, match="publicai"):
+        litellm.embedding(model="publicai/any-embedding-model", input=["Hello world"])
+
+    assert route.call_count == 0

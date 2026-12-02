@@ -3,7 +3,7 @@ JSON-based provider configuration loader for OpenAI-compatible providers.
 """
 
 import json
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Final, TypeAlias
@@ -75,7 +75,7 @@ class SimpleProviderConfig:
             if "model_special_handling" in data
             else MappingProxyType({})
         )
-        self.supported_endpoints = data.get("supported_endpoints", [])
+        self.supported_endpoints: Sequence[str] = data.get("supported_endpoints", [])
         self.provider_info: ProviderSpecificModelInfo = (
             _PROVIDER_INFO_ADAPTER.validate_python(data["provider_info"]) if "provider_info" in data else {}
         )
@@ -152,6 +152,13 @@ class JSONProviderRegistry:
         if provider is None:
             return False
         return "/v1/responses" in provider.supported_endpoints
+
+    @classmethod
+    def supports_embeddings(cls, slug: str) -> bool:
+        provider: Final = cls._providers.get(slug)
+        if provider is None:
+            return False
+        return "/v1/embeddings" in provider.supported_endpoints
 
     @classmethod
     def list_providers(cls) -> list:
