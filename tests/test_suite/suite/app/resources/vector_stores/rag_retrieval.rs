@@ -849,3 +849,56 @@ async fn a_principal_without_the_store_is_refused_before_any_search_and_a_rate_l
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_private_retrieval_state_never_reaches_the_upstream_the_request_log_or_the_response() {
+    bounded(async {
+        const STATE: &str = "litellm_rag_state";
+        let w = reranking_world("rag_state_escape").await;
+        let rig = &w.v.w.rig;
+        *locked(&rig.stub_media.rerank_response) = Some(json!({"results": [
+            {"index": 1, "relevance_score": 0.9}
+        ]}));
+        let sink = Arc::new(BodyRecorder::default());
+        let log = logging(&sink).begin(
+            [10, 1, 1, 1].into(),
+            None,
+            litellm_domain::request_log::Surface::Inference,
+            litellm_domain::request_log::RouteFamily::new("chat").unwrap(),
+        );
+        log.set_principal(&w.owner);
+        let (request, outcome) = log
+            .scope(call(rig, query(&w.store.id, rerank_ask(1))))
+            .await;
+        let response = outcome.unwrap();
+        assert!(log.finish(litellm_app::request_log::ResponseEnd {
+            request_id: Some(request),
+            http_status: 200,
+            ended_at: jiff::Timestamp::now(),
+            cancelled_by_client: false,
+            ttft_ms: None,
+        }));
+        let upstream = serde_json::to_string(&*rig.stub.seen.lock().unwrap()).unwrap();
+        assert!(!upstream.contains(STATE), "not sent upstream: {upstream}");
+        assert!(
+            !upstream.contains("\"rerank\""),
+            "the rerank section does not travel on either: {upstream}"
+        );
+        let stored = sink.request_body().expect("the policy keeps the body");
+        assert!(!stored.contains(STATE), "not in the stored body: {stored}");
+        assert!(
+            stored.contains("fact two"),
+            "the stored body is the one with the context"
+        );
+        let litellm_app::inference::ResponseBody::Complete(answer) = response.body else {
+            panic!("a complete answer");
+        };
+        assert!(
+            !serde_json::to_string(&answer).unwrap().contains(STATE),
+            "not in the response"
+        );
+        w.v.close().await;
+    })
+    .await;
+}
