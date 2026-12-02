@@ -175,6 +175,25 @@ def test_chat_request_stamps_root_observation_input_and_output():
     assert [(turn["role"], turn["content"]) for turn in output] == [("assistant", "pong")]
 
 
+@pytest.mark.parametrize(
+    ("excluded", "kept", "dropped"),
+    [(["messages"], OUTPUT_ATTR, INPUT_ATTR), (["response"], INPUT_ATTR, OUTPUT_ATTR)],
+    ids=["messages", "response"],
+)
+def test_root_observation_leaves_out_logging_fields_the_admin_excluded(
+    monkeypatch: pytest.MonkeyPatch, excluded: list[str], kept: str, dropped: str
+) -> None:
+    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", excluded)
+    logger, exporter = _logger()
+    response: Final = ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))])
+
+    _run_request(logger, CHAT_DATA, "acompletion", response)
+
+    attrs: Final = _root_attrs(exporter)
+    assert dropped not in attrs
+    assert kept in attrs
+
+
 def test_content_on_destination_stamps_langfuse_root_io_when_global_capture_is_off() -> None:
     logger, exporter = _logger(capture="no_content")
     destination: Final = OtelDestination(

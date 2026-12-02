@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Final
 
 from opentelemetry.sdk.trace import ReadableSpan
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel.emitter import attribute_budget, carried_keys
@@ -135,12 +136,14 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
         if root is None or not root.is_recording():
             return
         masks: Final = caller_trace_controls(_call_details(data))
+        excluded: Final = frozenset(litellm.standard_logging_payload_excluded_fields or ())
         try:
             output: Final = render_output()
             if output is None:
                 return
-            root.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, REDACTED_BY_LITELLM if masks.mask_output else output)
-            rendered_input: Final = request_input(data)
+            if "response" not in excluded:
+                root.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, REDACTED_BY_LITELLM if masks.mask_output else output)
+            rendered_input: Final = None if "messages" in excluded else request_input(data)
         except Exception:  # noqa: BLE001  # telemetry must never fail the request it describes
             verbose_logger.debug(
                 "otel v2 langfuse: could not render the root observation input or output", exc_info=True
