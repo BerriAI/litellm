@@ -4513,19 +4513,19 @@ class LiteLLMCompletionResponsesConfig:
                 total_tokens=0,
             )
 
-        response_usage: Final = ResponseAPIUsage(
-            input_tokens=usage.prompt_tokens,
-            output_tokens=usage.completion_tokens,
-            total_tokens=usage.total_tokens,
+        speed: Final[object] = getattr(usage, "speed", None)
+        response_usage: Final = ResponseAPIUsage.model_validate(
+            {
+                "input_tokens": usage.prompt_tokens,
+                "output_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+                **({} if speed is None else {"speed": speed}),
+            }
         )
 
         # Preserve cost field if it exists (for streaming usage with cost calculation)
         if hasattr(usage, "cost") and usage.cost is not None:
             setattr(response_usage, "cost", usage.cost)
-
-        speed: Final[object] = getattr(usage, "speed", None)
-        if speed is not None:
-            setattr(response_usage, "speed", speed)
 
         # Translate prompt_tokens_details to input_tokens_details
         if hasattr(usage, "prompt_tokens_details") and usage.prompt_tokens_details is not None:
