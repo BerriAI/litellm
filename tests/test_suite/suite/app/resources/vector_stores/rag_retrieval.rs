@@ -902,3 +902,61 @@ async fn the_private_retrieval_state_never_reaches_the_upstream_the_request_log_
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_principal_at_its_rerank_group_rpm_limit_is_refused_before_any_search() {
+    bounded(async {
+        let mut w = reranking_world("rag_rerank_rate").await;
+        let owner = w.v.w.owner().await;
+        let snapshot = w.v.w.rig.svc.snapshot.load();
+        let litellm_domain::admission::models::Resolution::Resolved(resolved) =
+            litellm_app::auth::resolve_requested_model(&snapshot, &owner, "rerank")
+        else {
+            panic!("the rerank group resolves for the owner");
+        };
+        let limited = LimitPolicy {
+            resource_rates: BTreeMap::from([(
+                ResourceRef::ModelGroup(resolved.group),
+                litellm_domain::limits::RateLimits {
+                    rpm: Some(1),
+                    ..Default::default()
+                },
+            )]),
+            ..LimitPolicy::default()
+        };
+        sqlx::query!(
+            "UPDATE api_keys SET limit_policy = $2 WHERE id = $1",
+            to_uuid(w.v.w.rig.stack.key.key.ulid()),
+            serde_json::to_value(&limited).unwrap()
+        )
+        .execute(w.v.w.rig.pg())
+        .await
+        .unwrap();
+        w.v.w.rig.publish().await;
+        let rig = &w.v.w.rig;
+        *locked(&rig.stub_media.rerank_response) = Some(json!({"results": [
+            {"index": 0, "relevance_score": 0.9}
+        ]}));
+        let (_, first) = call(rig, query(&w.store.id, rerank_ask(1))).await;
+        first.unwrap();
+        assert_eq!(locked(&w.v.stub.searches).len(), 1);
+        let (refused, second) = call(rig, query(&w.store.id, rerank_ask(1))).await;
+        assert!(
+            matches!(
+                second,
+                Err(AppError::Admission(AdmissionFailure::RateLimited(_)))
+            ),
+            "{:?}",
+            second.err()
+        );
+        assert_eq!(
+            locked(&w.v.stub.searches).len(),
+            1,
+            "the second query ran no search"
+        );
+        assert!(ops(rig, refused).await.is_empty());
+        w.v.close().await;
+    })
+    .await;
+}

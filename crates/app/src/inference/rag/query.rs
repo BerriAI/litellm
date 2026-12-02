@@ -12,11 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use crate::admission::{AdmissionFailure, AdmissionShape};
+use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan};
 use crate::auth::resolve_requested_model;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
-use crate::inference::count_tokens::counted_in_rate;
+use crate::inference::count_tokens::{counted_in_rate, counted_under, plan as count_plan};
 use crate::inference::rerank::settled_usage;
 use crate::inference::{
     AttachedCall, AttachedDraft, AttachedItem, AttachedPlan, AttachedReject, AttachedRun,
@@ -33,6 +33,7 @@ use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{Unboundable, price_upper_bound};
 use litellm_domain::ids::ModelGroupId;
 use litellm_domain::money::Quantity;
+use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::{ResourceRef, TargetRef};
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
@@ -509,7 +510,7 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
     /// The rerank reserved with the completion: at most `top_k` documents (one search unit per
     /// started hundred) and at most `rerank_max_bytes` of text, the dearest deployment of the
     /// group pricing it. A group the catalog cannot price for it is refused at admission.
-    fn rerank_draft(
+    async fn rerank_draft(
         &self,
         call: &AttachedCall<'_>,
         parsed: &ParsedQuery,
@@ -521,6 +522,24 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
             .query
             .len()
             .saturating_add(self.limits.rerank_max_bytes);
+        // The rerank counts in the rates of its group exactly as a standalone rerank does (the
+        // shape of every model call, with the tokens it can come to), before the plan is accepted:
+        // a principal at its limit is refused before any search runs.
+        let svc = self.services()?;
+        counted_under(
+            &*svc,
+            call.principal,
+            AdmissionShape::CALL,
+            CallPlan {
+                input: InputTokens {
+                    uncached: u64::try_from(bytes).unwrap_or(u64::MAX),
+                    cache_read: 0,
+                },
+                ..count_plan(group)
+            },
+            std::future::ready(Ok(())),
+        )
+        .await?;
         let usage = Usage {
             input_uncached: u64::try_from(bytes).unwrap_or(u64::MAX),
             service: BTreeMap::from([(
@@ -795,7 +814,7 @@ impl<A: ApiAuthentication + 'static> AttachedRuntime for RagAttached<A> {
             };
             let mut drafts = vec![self.search_draft(call, &parsed).await?];
             if let Some(ask) = &parsed.rerank {
-                drafts.push(self.rerank_draft(call, &parsed, ask)?);
+                drafts.push(self.rerank_draft(call, &parsed, ask).await?);
             }
             held.with(drafts)
                 .map_err(|_| AppError::Internal("the attached plan cannot take the retrieval"))
