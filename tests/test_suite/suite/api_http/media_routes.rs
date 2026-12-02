@@ -328,3 +328,48 @@ async fn an_ocr_document_is_fetched_for_the_callers_organization_only() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn deployment_image_edit_and_variation_routes_take_the_model_from_the_path() {
+    bounded(async {
+        let (site, app) = media_site("media_http_deployment_images", &[("img", IMAGE_MODEL)]).await;
+        let key = site.key().to_owned();
+        let image = png(16, 16);
+        let edit = multipart(
+            "B",
+            &[("prompt", "paint")],
+            &[("image", "a.png", "image/png", &image)],
+        );
+        let variation = multipart("B", &[], &[("image", "a.png", "image/png", &image)]);
+
+        for (path, body) in [
+            ("/openai/deployments/img/images/edits", &edit),
+            ("/openai/deployments/img/images/variations", &variation),
+        ] {
+            let (status, _, _) = send(&app, upload_post(path, None, body.clone())).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            let (status, _, bytes) = send(&app, upload_post(path, Some(&key), body.clone())).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+
+        let lying = multipart(
+            "B",
+            &[("prompt", "p")],
+            &[("image", "a.png", "image/png", b"not a png")],
+        );
+        let (status, _, _) = send(
+            &app,
+            upload_post("/openai/deployments/img/images/edits", Some(&key), lying),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        site.close().await;
+    })
+    .await;
+}
