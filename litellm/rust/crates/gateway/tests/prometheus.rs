@@ -44,7 +44,7 @@ async fn standalone(config: &Config, request: Request<Body>) -> Response {
         config,
         &state,
         StoredConfig::Unused,
-        litellm_gateway::Companion::Python,
+        litellm_gateway::Companion::Alone,
     ));
     match admit.admit(request).await {
         Ok(admitted) => litellm_gateway::router(state, config)

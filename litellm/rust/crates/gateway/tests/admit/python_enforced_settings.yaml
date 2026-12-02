@@ -1,5 +1,5 @@
-# The spend log retention and the audit logs are enforced by the Python proxy, its cleanup job and
-# its management endpoints, which run beside the gateway in front of it, so a request stays native.
+# The spend log retention is enforced by the Python proxy's cleanup job and the audit logs by its
+# management endpoints, which run beside the gateway in front of it, so a request stays native.
 config:
   model_list:
     - model_name: claude

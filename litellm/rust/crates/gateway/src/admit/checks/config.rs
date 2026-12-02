@@ -37,7 +37,7 @@ const HONORED_GENERAL_SETTINGS: [&str; 3] = [
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
 /// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
 /// is here.
-const LAYERED: [&str; 12] = [
+const LAYERED: [&str; 11] = [
     "litellm_settings.drop_params",
     "litellm_settings.modify_params",
     "litellm_settings.enable_anthropic_prompt_caching",
@@ -49,7 +49,6 @@ const LAYERED: [&str; 12] = [
     "litellm_settings.blog_posts_url",
     "litellm_settings.anthropic_beta_headers_url",
     "litellm_settings.autorouter_presets_url",
-    "litellm_settings.store_audit_logs",
 ];
 
 pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
@@ -240,8 +239,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
-/// cannot resolve as Python does. The settings only Python's background jobs read are
-/// [`unenforced`].
+/// cannot resolve as Python does. The spend log retention period is [`unenforced`], and its
+/// interval only times the cleanup the period starts.
 fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
@@ -447,8 +446,8 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
-/// unless [`s3_log::python_hosted`] names them. `store_audit_logs` is [`unenforced`]. The others
-/// the Rust app does not read only shape another route or the UI.
+/// unless [`s3_log::python_hosted`] names them. The others the Rust app does not read only shape
+/// another route or the UI.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
         ssl_verify: _,
@@ -916,30 +915,33 @@ mod tests {
         assert_eq!(found(&config), named);
     }
 
+    const PYTHON_ENFORCED: &str = "general_settings:\n  maximum_spend_logs_retention_period: 0\n  \
+                                   maximum_spend_logs_retention_interval: 1d\n";
+
+    const NOTHING_TO_ENFORCE: &str = "general_settings:\n  maximum_spend_logs_retention_interval: 1d\n\
+                                      litellm_settings:\n  store_audit_logs: true\n";
+
     #[rstest]
-    #[case::beside_python(Companion::Python, vec![])]
+    #[case::beside_python(Companion::Python, PYTHON_ENFORCED, vec![])]
     #[case::alone(
         Companion::Alone,
-        vec![
-            "general_settings.maximum_spend_logs_retention_period",
-            "general_settings.maximum_spend_logs_retention_interval",
-            "litellm_settings.store_audit_logs",
-        ]
+        PYTHON_ENFORCED,
+        vec!["general_settings.maximum_spend_logs_retention_period"]
     )]
+    #[case::alone_with_nothing_to_enforce(Companion::Alone, NOTHING_TO_ENFORCE, vec![])]
     fn settings_python_enforces_are_named_only_without_python_to_enforce_them(
         #[case] companion: Companion,
+        #[case] yaml: &str,
         #[case] named: Vec<&str>,
     ) {
-        let config = Config::from_yaml(
-            "general_settings:\n  maximum_spend_logs_retention_period: 0\n  \
-             maximum_spend_logs_retention_interval: 1d\nlitellm_settings:\n  store_audit_logs: true\n",
-        )
-        .unwrap();
-
         assert_eq!(
-            unhonored_settings(&config, &Environment::default(), companion)
-                .map(String::from)
-                .collect::<Vec<_>>(),
+            unhonored_settings(
+                &Config::from_yaml(yaml).unwrap(),
+                &Environment::default(),
+                companion
+            )
+            .map(String::from)
+            .collect::<Vec<_>>(),
             named
         );
     }

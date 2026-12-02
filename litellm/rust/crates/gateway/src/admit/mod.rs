@@ -197,6 +197,10 @@ impl Admit {
         }
     }
 
+    pub const fn companion(&self) -> Companion {
+        self.companion
+    }
+
     #[cfg(test)]
     pub(crate) fn over(config: &Config, deployed: Vec<Deployed>) -> Self {
         Self::with_defaults(config, crate::boot::router_without_host(config), deployed)
