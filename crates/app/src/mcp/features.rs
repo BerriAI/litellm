@@ -1,22 +1,28 @@
-//! Tool discovery helpers (design §8.10.11): the `mcp_tool_search` and `mcp_tool_call` virtual
-//! tools, keyword ranking and the proxy mode with opaque tool ids. A call through either surface
-//! goes through the one `ToolCallPipeline`, so no access is decided here.
+//! MCP server features: tool discovery helpers (design §8.10.11: the `mcp_tool_search` and
+//! `mcp_tool_call` virtual tools, keyword ranking and the proxy mode with opaque tool ids, whose
+//! calls go through the one `ToolCallPipeline`, so no access is decided here), and the requests an
+//! upstream server makes of the gateway and its callers (§8.10.10: sampling, elicitation, roots,
+//! progress, subscriptions, `list_changed` and logging).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
 use hmac::{Hmac, Mac};
 use litellm_domain::admission::end_user::RequestIdentities;
-use litellm_domain::ids::McpServerId;
+use litellm_domain::billing::UsageOrigin;
+use litellm_domain::ids::{McpServerId, ModelGroupId, RequestId};
 use litellm_domain::mcp::permission::TriState;
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::session::RouteScope;
+use litellm_ports::config::ServerFeatures;
 use litellm_ports::secrets::SubkeyPurpose;
 use litellm_ports::secrets::SubkeySource;
 use serde_json::{Map, Value, json};
+use rust_decimal::prelude::ToPrimitive;
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -24,6 +30,11 @@ use zeroize::Zeroizing;
 use super::McpPrincipal;
 use super::call::{CallSource, McpCallError, ToolCallOutcome, ToolCallRequest};
 use super::catalog::{CatalogError, CatalogTool};
+use crate::admission::AdmissionFailure;
+use crate::config::SnapshotHandle;
+use crate::identity::api_auth::ApiAuthentication;
+use crate::inference::models::{ModelListing, XLitellm};
+use crate::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner, SubCallShape};
 
 pub const SEARCH_TOOL: &str = "mcp_tool_search";
 pub const CALL_TOOL: &str = "mcp_tool_call";
@@ -120,6 +131,7 @@ pub fn virtual_tools() -> Vec<ToolDef> {
                 },
                 "required": ["query"],
             }),
+            read_only: false,
         },
         ToolDef {
             name: CALL_TOOL.to_owned(),
@@ -132,6 +144,7 @@ pub fn virtual_tools() -> Vec<ToolDef> {
                 },
                 "required": ["name"],
             }),
+            read_only: false,
         },
     ]
 }
@@ -149,6 +162,7 @@ pub fn proxy_tools() -> Vec<ToolDef> {
                 },
                 "required": ["query"],
             }),
+            read_only: false,
         },
         ToolDef {
             name: PROXY_SCHEMA_TOOL.to_owned(),
@@ -158,6 +172,7 @@ pub fn proxy_tools() -> Vec<ToolDef> {
                 "properties": { "tool_id": { "type": "string" } },
                 "required": ["tool_id"],
             }),
+            read_only: false,
         },
         ToolDef {
             name: PROXY_CALL_TOOL.to_owned(),
@@ -170,6 +185,7 @@ pub fn proxy_tools() -> Vec<ToolDef> {
                 },
                 "required": ["tool_id"],
             }),
+            read_only: false,
         },
     ]
 }
@@ -603,5 +619,857 @@ where
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<ToolCallOutcome, McpCallError>> {
         Box::pin(self.call(principal, scope, request, cancel))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests an upstream server makes during a call (design §8.10.10): sampling, elicitation, roots,
+// progress and cancellation. The downstream client is reached through `DownstreamPeer`, a model
+// through the full inference pipeline, and nothing here decides access beyond the server's own
+// `allow_*` settings: the caller's authorization, budgets and guardrails are the pipeline's.
+// ---------------------------------------------------------------------------------------------
+
+/// Why a request to the downstream client gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerError {
+    /// The client has no connection of this kind (a stateless request, or no open stream).
+    Unsupported,
+    Disconnected,
+    Timeout,
+    /// The client answered with a JSON-RPC error, passed on as it came.
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+}
+
+/// What the downstream client declared in `initialize`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientCaps {
+    pub sampling: bool,
+    pub elicitation_form: bool,
+    pub elicitation_url: bool,
+    pub roots: bool,
+}
+
+impl ClientCaps {
+    /// The capabilities of an `initialize` request's `capabilities` object. A bare
+    /// `elicitation: {}` means form mode (the 2025-11-25 rule), and a declared `url` alone does not.
+    pub fn from_json(capabilities: &Value) -> ClientCaps {
+        let elicitation = capabilities.get("elicitation").and_then(Value::as_object);
+        ClientCaps {
+            sampling: capabilities.get("sampling").is_some_and(Value::is_object),
+            elicitation_form: elicitation
+                .is_some_and(|e| e.contains_key("form") || !e.contains_key("url")),
+            elicitation_url: elicitation.is_some_and(|e| e.contains_key("url")),
+            roots: capabilities.get("roots").is_some_and(Value::is_object),
+        }
+    }
+}
+
+/// The downstream client of one session, as an upstream request is relayed to it.
+pub trait DownstreamPeer: Send + Sync {
+    fn caps(&self) -> ClientCaps;
+
+    /// A server-to-client request; the answer is the client's `result` as it came.
+    fn request<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+        timeout: Duration,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, PeerError>>;
+
+    fn notify<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<(), PeerError>>;
+}
+
+pub const SAMPLING_METHOD: &str = "sampling/createMessage";
+pub const ELICITATION_METHOD: &str = "elicitation/create";
+pub const ROOTS_METHOD: &str = "roots/list";
+const RPC_METHOD_NOT_FOUND: i64 = -32601;
+const RPC_INVALID_PARAMS: i64 = -32602;
+const RPC_INTERNAL: i64 = -32603;
+const RPC_REFUSED: i64 = -32000;
+const RPC_UNAUTHENTICATED: i64 = -32001;
+const RPC_CANCELLED: i64 = -32800;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SamplingError {
+    #[error("sampling is not available for this server")]
+    MethodNotFound,
+    #[error("sampling needs an authenticated caller")]
+    NoAuthenticatedCaller,
+    #[error("the sampling request is not valid: {0}")]
+    InvalidParams(&'static str),
+    #[error("no model could be chosen for the caller")]
+    NoModel,
+    #[error("the sampling call was refused")]
+    Refused(AdmissionFailure),
+    #[error("the model failed")]
+    Model,
+    #[error("the model answered with something sampling cannot carry")]
+    UnreadableReply,
+    #[error("the sampling call timed out")]
+    Timeout,
+    #[error("the sampling call was cancelled")]
+    Cancelled,
+    #[error("the client refused the sampling request")]
+    Client { code: i64, message: String },
+}
+
+impl SamplingError {
+    pub fn rpc_code(&self) -> i64 {
+        match self {
+            SamplingError::MethodNotFound => RPC_METHOD_NOT_FOUND,
+            SamplingError::NoAuthenticatedCaller => RPC_UNAUTHENTICATED,
+            SamplingError::InvalidParams(_) => RPC_INVALID_PARAMS,
+            SamplingError::NoModel
+            | SamplingError::Refused(_)
+            | SamplingError::Timeout => RPC_REFUSED,
+            SamplingError::Model | SamplingError::UnreadableReply => RPC_INTERNAL,
+            SamplingError::Cancelled => RPC_CANCELLED,
+            SamplingError::Client { code, .. } => *code,
+        }
+    }
+
+    /// The HTTP status a refused admission has on the data plane (a spent hard budget is 402).
+    pub fn admission_status(&self) -> Option<u16> {
+        match self {
+            SamplingError::Refused(AdmissionFailure::BudgetExceeded { .. }) => Some(402),
+            SamplingError::Refused(AdmissionFailure::RateLimited(_)) => Some(429),
+            SamplingError::Refused(_) => Some(403),
+            _ => None,
+        }
+    }
+}
+
+fn peer_failure(error: PeerError) -> SamplingError {
+    match error {
+        PeerError::Unsupported => SamplingError::MethodNotFound,
+        PeerError::Disconnected | PeerError::Timeout => SamplingError::Timeout,
+        PeerError::Rpc { code, message, .. } => SamplingError::Client { code, message },
+    }
+}
+
+/// A model the caller may use, with what the catalog says of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelCandidate {
+    pub name: String,
+    /// Input plus output price per million tokens; `None` for a model the catalog does not price.
+    pub cost_per_mtok: Option<f64>,
+    pub max_output_tokens: Option<u64>,
+}
+
+/// The models the caller may use, never a wider set.
+pub trait SamplingModels: Send + Sync {
+    fn candidates<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+    ) -> BoxFuture<'a, Result<Vec<ModelCandidate>, SamplingError>>;
+
+    /// The name of `group` when the caller may use it.
+    fn group_name<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        group: ModelGroupId,
+    ) -> BoxFuture<'a, Option<String>>;
+}
+
+/// One inference call of a sampling request: it runs as the caller, as a child of the tool call.
+pub struct SamplingChatCall<'a> {
+    pub principal: &'a McpPrincipal,
+    pub parent: RequestId,
+    pub request: Value,
+    pub cancel: CancellationToken,
+    pub deadline: std::time::Instant,
+    pub timeout: Duration,
+}
+
+/// The full inference pipeline for one non-streamed chat completion (authorization, budgets,
+/// guardrails and billing are its own).
+pub trait SamplingChat: Send + Sync {
+    fn chat<'a>(
+        &'a self,
+        call: SamplingChatCall<'a>,
+    ) -> BoxFuture<'a, Result<Value, SamplingError>>;
+}
+
+fn sampling_failure(error: SubCallError) -> SamplingError {
+    match error {
+        SubCallError::BudgetDenied(failure) => SamplingError::Refused(failure),
+        SubCallError::Timeout => SamplingError::Timeout,
+        SubCallError::Cancelled => SamplingError::Cancelled,
+        SubCallError::Upstream(_) | SubCallError::Internal(_) => SamplingError::Model,
+    }
+}
+
+impl<A: ApiAuthentication + 'static> SamplingChat for SubCallRunner<A> {
+    fn chat<'a>(
+        &'a self,
+        call: SamplingChatCall<'a>,
+    ) -> BoxFuture<'a, Result<Value, SamplingError>> {
+        Box::pin(async move {
+            let request: litellm_protocol::chat::Request = serde_json::from_value(call.request)
+                .map_err(|_| SamplingError::InvalidParams("messages"))?;
+            let parent = SubCallParent {
+                principal: Arc::clone(&call.principal.principal),
+                request_id: Some(call.parent),
+                origin: UsageOrigin::User,
+                cancel: call.cancel,
+                deadline: call.deadline,
+            };
+            let opts = SubCallOpts {
+                timeout: call.timeout,
+                shape: SubCallShape::Independent,
+            };
+            let response = self
+                .chat_completion(&parent, request, opts)
+                .await
+                .map_err(sampling_failure)?;
+            serde_json::to_value(response).map_err(|_| SamplingError::UnreadableReply)
+        })
+    }
+}
+
+/// The models of the caller's own listing, and the groups of the snapshot for the default.
+pub struct ListedSamplingModels {
+    listing: Arc<dyn ModelListing>,
+    snapshot: SnapshotHandle,
+}
+
+impl ListedSamplingModels {
+    pub fn new(listing: Arc<dyn ModelListing>, snapshot: SnapshotHandle) -> ListedSamplingModels {
+        ListedSamplingModels { listing, snapshot }
+    }
+}
+
+fn per_mtok_total(entry: &XLitellm) -> Option<f64> {
+    let input = entry.input_cost_per_mtok?.to_f64()?;
+    let output = entry.output_cost_per_mtok?.to_f64()?;
+    Some(input + output)
+}
+
+impl SamplingModels for ListedSamplingModels {
+    fn candidates<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+    ) -> BoxFuture<'a, Result<Vec<ModelCandidate>, SamplingError>> {
+        Box::pin(async move {
+            let list = self
+                .listing
+                .list(&principal.principal, true)
+                .await
+                .map_err(|_| SamplingError::NoModel)?;
+            Ok(list
+                .data
+                .into_iter()
+                .filter(|model| {
+                    model
+                        .x_litellm
+                        .mode
+                        .as_deref()
+                        .is_none_or(|mode| mode == "chat")
+                })
+                .map(|model| ModelCandidate {
+                    cost_per_mtok: per_mtok_total(&model.x_litellm),
+                    max_output_tokens: model.x_litellm.max_output_tokens,
+                    name: model.id,
+                })
+                .collect())
+        })
+    }
+
+    fn group_name<'a>(
+        &'a self,
+        principal: &'a McpPrincipal,
+        group: ModelGroupId,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let snapshot = self.snapshot.load();
+            let own = snapshot
+                .orgs
+                .get(&principal.principal.org)
+                .map(|org| org.model_groups.as_slice())
+                .unwrap_or_default();
+            snapshot
+                .global
+                .model_groups
+                .iter()
+                .chain(own)
+                .find(|row| row.id == group)
+                .map(|row| row.name.clone())
+        })
+    }
+}
+
+fn priority(preferences: &Value, key: &str) -> f64 {
+    preferences
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|weight| weight.is_finite() && *weight > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn normalised(values: &[f64], invert: bool) -> Vec<f64> {
+    let low = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if high == low {
+        return vec![0.5; values.len()];
+    }
+    values
+        .iter()
+        .map(|value| {
+            let scaled = (value - low) / (high - low);
+            if invert { 1.0 - scaled } else { scaled }
+        })
+        .collect()
+}
+
+/// The model a sampling request's `modelPreferences` name among the models the caller may use:
+/// a hint (exact, then as a substring of a model name), else the best by the cost, speed and
+/// intelligence weights (min-max normalised: cheaper, and larger `max_output_tokens`, score
+/// higher; no model has a speed figure, so speed is neutral), else `default`. A model the catalog
+/// does not price is never chosen by weights, because it would be refused at admission.
+pub fn resolve_model(
+    preferences: Option<&Value>,
+    candidates: &[ModelCandidate],
+    default: Option<&str>,
+) -> Option<String> {
+    if let Some(hints) = preferences
+        .and_then(|p| p.get("hints"))
+        .and_then(Value::as_array)
+    {
+        for hint in hints
+            .iter()
+            .filter_map(|hint| hint.get("name").and_then(Value::as_str))
+            .filter(|name| !name.is_empty())
+        {
+            if let Some(found) = candidates.iter().find(|c| c.name == hint) {
+                return Some(found.name.clone());
+            }
+            let lower = hint.to_lowercase();
+            if let Some(found) = candidates
+                .iter()
+                .find(|c| c.name.to_lowercase().contains(&lower))
+            {
+                return Some(found.name.clone());
+            }
+        }
+    }
+    if let Some(preferences) = preferences {
+        let (cost, speed, intelligence) = (
+            priority(preferences, "costPriority"),
+            priority(preferences, "speedPriority"),
+            priority(preferences, "intelligencePriority"),
+        );
+        if cost + speed + intelligence > 0.0 {
+            let mut priced: Vec<&ModelCandidate> = candidates
+                .iter()
+                .filter(|c| c.cost_per_mtok.is_some())
+                .collect();
+            priced.sort_by(|a, b| a.name.cmp(&b.name));
+            let costs: Vec<f64> = priced.iter().filter_map(|c| c.cost_per_mtok).collect();
+            let outputs: Vec<f64> = priced
+                .iter()
+                .map(|c| c.max_output_tokens.unwrap_or_default() as f64)
+                .collect();
+            let cost_scores = normalised(&costs, true);
+            let intelligence_scores = normalised(&outputs, false);
+            let mut best: Option<(f64, &str)> = None;
+            for (index, candidate) in priced.iter().enumerate() {
+                let score = cost * cost_scores[index]
+                    + speed * 0.5
+                    + intelligence * intelligence_scores[index];
+                if best.is_none_or(|(top, _)| score > top) {
+                    best = Some((score, candidate.name.as_str()));
+                }
+            }
+            if let Some((_, name)) = best {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    default
+        .and_then(|name| candidates.iter().find(|c| c.name == name))
+        .map(|c| c.name.clone())
+}
+
+fn blocks_of(content: &Value) -> Result<Vec<&Value>, SamplingError> {
+    match content {
+        Value::Array(blocks) => Ok(blocks.iter().collect()),
+        Value::Object(_) => Ok(vec![content]),
+        _ => Err(SamplingError::InvalidParams("content")),
+    }
+}
+
+fn text_of_block(block: &Value) -> Result<&str, SamplingError> {
+    match (block.get("type").and_then(Value::as_str), block.get("text")) {
+        (Some("text"), Some(Value::String(text))) => Ok(text),
+        _ => Err(SamplingError::InvalidParams("tool_result_content")),
+    }
+}
+
+fn user_messages(content: &Value) -> Result<Vec<Value>, SamplingError> {
+    let mut tools = Vec::new();
+    let mut parts = Vec::new();
+    for block in blocks_of(content)? {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let text = block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or(SamplingError::InvalidParams("text"))?;
+                parts.push(json!({ "type": "text", "text": text }));
+            }
+            Some("image") => {
+                let (data, mime) = (
+                    block.get("data").and_then(Value::as_str),
+                    block.get("mimeType").and_then(Value::as_str),
+                );
+                let (Some(data), Some(mime)) = (data, mime) else {
+                    return Err(SamplingError::InvalidParams("image"));
+                };
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{mime};base64,{data}") },
+                }));
+            }
+            Some("audio") => {
+                let (data, mime) = (
+                    block.get("data").and_then(Value::as_str),
+                    block.get("mimeType").and_then(Value::as_str),
+                );
+                let (Some(data), Some(format)) = (data, mime.and_then(|m| m.strip_prefix("audio/")))
+                else {
+                    return Err(SamplingError::InvalidParams("audio"));
+                };
+                parts.push(json!({
+                    "type": "input_audio",
+                    "input_audio": { "data": data, "format": format },
+                }));
+            }
+            Some("tool_result") => {
+                let id = block
+                    .get("toolUseId")
+                    .and_then(Value::as_str)
+                    .ok_or(SamplingError::InvalidParams("toolUseId"))?;
+                let mut text = String::new();
+                for inner in block
+                    .get("content")
+                    .map(blocks_of)
+                    .transpose()?
+                    .unwrap_or_default()
+                {
+                    text.push_str(text_of_block(inner)?);
+                }
+                if block.get("isError").and_then(Value::as_bool) == Some(true) {
+                    text.insert_str(0, "Error: ");
+                }
+                tools.push(json!({ "role": "tool", "tool_call_id": id, "content": text }));
+            }
+            _ => return Err(SamplingError::InvalidParams("content_type")),
+        }
+    }
+    if !parts.is_empty() {
+        tools.push(json!({ "role": "user", "content": parts }));
+    }
+    Ok(tools)
+}
+
+fn assistant_message(content: &Value) -> Result<Value, SamplingError> {
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    for block in blocks_of(content)? {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => text.push_str(
+                block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or(SamplingError::InvalidParams("text"))?,
+            ),
+            Some("tool_use") => {
+                let (id, name) = (
+                    block.get("id").and_then(Value::as_str),
+                    block.get("name").and_then(Value::as_str),
+                );
+                let (Some(id), Some(name)) = (id, name) else {
+                    return Err(SamplingError::InvalidParams("tool_use"));
+                };
+                let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                calls.push(json!({
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": input.to_string() },
+                }));
+            }
+            _ => return Err(SamplingError::InvalidParams("content_type")),
+        }
+    }
+    let mut message = Map::new();
+    message.insert("role".to_owned(), json!("assistant"));
+    message.insert(
+        "content".to_owned(),
+        if text.is_empty() { Value::Null } else { json!(text) },
+    );
+    if !calls.is_empty() {
+        message.insert("tool_calls".to_owned(), Value::Array(calls));
+    }
+    Ok(Value::Object(message))
+}
+
+fn chat_tools(tools: &Value) -> Result<Value, SamplingError> {
+    let tools = tools
+        .as_array()
+        .ok_or(SamplingError::InvalidParams("tools"))?;
+    tools
+        .iter()
+        .map(|tool| {
+            let name = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or(SamplingError::InvalidParams("tools"))?;
+            Ok(json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": tool.get("description"),
+                    "parameters": tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
+                },
+            }))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
+}
+
+/// The OpenAI chat request a `sampling/createMessage` request stands for (the conversion table of
+/// the old gateway, with `tool_use` and `tool_result`). Content this table does not cover is
+/// refused, never dropped.
+pub fn sampling_to_chat(params: &Value, model: &str) -> Result<Value, SamplingError> {
+    let messages = params
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|messages| !messages.is_empty())
+        .ok_or(SamplingError::InvalidParams("messages"))?;
+    let max_tokens = params
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or(SamplingError::InvalidParams("maxTokens"))?;
+    let mut chat = Vec::new();
+    if let Some(system) = params.get("systemPrompt").and_then(Value::as_str)
+        && !system.is_empty()
+    {
+        chat.push(json!({ "role": "system", "content": system }));
+    }
+    for message in messages {
+        let content = message
+            .get("content")
+            .ok_or(SamplingError::InvalidParams("content"))?;
+        match message.get("role").and_then(Value::as_str) {
+            Some("user") => chat.extend(user_messages(content)?),
+            Some("assistant") => chat.push(assistant_message(content)?),
+            _ => return Err(SamplingError::InvalidParams("role")),
+        }
+    }
+    let mut request = Map::new();
+    request.insert("model".to_owned(), json!(model));
+    request.insert("messages".to_owned(), Value::Array(chat));
+    request.insert("max_tokens".to_owned(), json!(max_tokens));
+    request.insert("stream".to_owned(), json!(false));
+    if let Some(temperature) = params.get("temperature").and_then(Value::as_f64) {
+        request.insert("temperature".to_owned(), json!(temperature));
+    }
+    if let Some(stop) = params.get("stopSequences").filter(|s| s.is_array()) {
+        request.insert("stop".to_owned(), stop.clone());
+    }
+    if let Some(tools) = params.get("tools") {
+        request.insert("tools".to_owned(), chat_tools(tools)?);
+    }
+    if let Some(mode) = params
+        .pointer("/toolChoice/mode")
+        .and_then(Value::as_str)
+        .filter(|mode| ["auto", "required", "none"].contains(mode))
+    {
+        request.insert("tool_choice".to_owned(), json!(mode));
+    }
+    Ok(Value::Object(request))
+}
+
+fn stop_reason(finish: Option<&str>) -> &str {
+    match finish {
+        None | Some("stop") => "endTurn",
+        Some("length") => "maxTokens",
+        Some("tool_calls" | "function_call") => "toolUse",
+        Some(other) => other,
+    }
+}
+
+/// The `CreateMessageResult` of a chat completion: text and `tool_use` blocks, the model that
+/// answered and the stop reason.
+pub fn chat_to_sampling(response: &Value) -> Result<Value, SamplingError> {
+    let choice = response
+        .pointer("/choices/0")
+        .ok_or(SamplingError::UnreadableReply)?;
+    let message = choice
+        .get("message")
+        .ok_or(SamplingError::UnreadableReply)?;
+    let mut blocks = Vec::new();
+    for text in [message.get("content"), message.get("refusal")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    for call in message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (id, name, arguments) = (
+            call.get("id").and_then(Value::as_str),
+            call.pointer("/function/name").and_then(Value::as_str),
+            call.pointer("/function/arguments").and_then(Value::as_str),
+        );
+        let (Some(id), Some(name), Some(arguments)) = (id, name, arguments) else {
+            return Err(SamplingError::UnreadableReply);
+        };
+        let input: Value = serde_json::from_str(if arguments.is_empty() { "{}" } else { arguments })
+            .map_err(|_| SamplingError::UnreadableReply)?;
+        if !input.is_object() {
+            return Err(SamplingError::UnreadableReply);
+        }
+        blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
+    }
+    let content = match blocks.len() {
+        0 => return Err(SamplingError::UnreadableReply),
+        1 => blocks.remove(0),
+        _ => Value::Array(blocks),
+    };
+    Ok(json!({
+        "role": "assistant",
+        "content": content,
+        "model": response.get("model"),
+        "stopReason": stop_reason(choice.get("finish_reason").and_then(Value::as_str)),
+    }))
+}
+
+/// What a sampling request needs of the call it belongs to.
+pub struct SamplingCall<'a> {
+    /// `None` for work no caller started (a health check): sampling is refused.
+    pub principal: Option<&'a McpPrincipal>,
+    pub features: &'a ServerFeatures,
+    /// The tool call the server is working for; the sampling usage is booked as its child.
+    pub parent: RequestId,
+    pub peer: Option<&'a dyn DownstreamPeer>,
+    pub cancel: CancellationToken,
+    pub deadline: std::time::Instant,
+}
+
+pub struct SamplingService<M, C> {
+    models: Arc<M>,
+    chat: Arc<C>,
+    timeout: Duration,
+}
+
+impl<M: SamplingModels, C: SamplingChat> SamplingService<M, C> {
+    pub fn new(models: Arc<M>, chat: Arc<C>, timeout: Duration) -> SamplingService<M, C> {
+        SamplingService {
+            models,
+            chat,
+            timeout,
+        }
+    }
+
+    /// `sampling/createMessage` from an upstream server. A server that may not sample is relayed
+    /// to the downstream client when the client declared the capability, and refused with
+    /// `-32601` otherwise; the gateway never spends the caller's budget for it.
+    pub async fn handle(&self, call: SamplingCall<'_>, params: Value) -> Result<Value, SamplingError> {
+        if !call.features.allow_sampling {
+            let peer = call
+                .peer
+                .filter(|peer| peer.caps().sampling)
+                .ok_or(SamplingError::MethodNotFound)?;
+            return peer
+                .request(SAMPLING_METHOD, params, self.timeout, &call.cancel)
+                .await
+                .map_err(peer_failure);
+        }
+        let principal = call
+            .principal
+            .ok_or(SamplingError::NoAuthenticatedCaller)?;
+        let candidates = self.models.candidates(principal).await?;
+        let default = match call.features.sampling_default_model_group {
+            Some(group) => self.models.group_name(principal, group).await,
+            None => None,
+        };
+        let model = resolve_model(
+            params.get("modelPreferences"),
+            &candidates,
+            default.as_deref(),
+        )
+        .ok_or(SamplingError::NoModel)?;
+        let request = sampling_to_chat(&params, &model)?;
+        let response = self
+            .chat
+            .chat(SamplingChatCall {
+                principal,
+                parent: call.parent,
+                request,
+                cancel: call.cancel,
+                deadline: call.deadline,
+                timeout: self.timeout,
+            })
+            .await?;
+        chat_to_sampling(&response)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ElicitationError {
+    #[error("elicitation is not available for this server")]
+    NotAllowed,
+    #[error("the elicitation mode is not supported by the client")]
+    UnsupportedMode,
+    #[error("the client disconnected")]
+    Disconnected,
+    #[error("the client did not answer in time")]
+    Timeout,
+    #[error("the client answered with an error")]
+    Client { code: i64, message: String },
+}
+
+impl ElicitationError {
+    pub fn rpc_code(&self) -> i64 {
+        match self {
+            ElicitationError::NotAllowed => RPC_METHOD_NOT_FOUND,
+            ElicitationError::UnsupportedMode => RPC_INVALID_PARAMS,
+            ElicitationError::Disconnected | ElicitationError::Timeout => RPC_REFUSED,
+            ElicitationError::Client { code, .. } => *code,
+        }
+    }
+}
+
+/// Relays `elicitation/create` to the downstream client. The user's accept, decline and cancel
+/// come back exactly as the client sent them; a mode the client did not declare, a client that is
+/// gone and a client that does not answer are errors, never a made-up "decline".
+pub struct ElicitationRelay {
+    timeout: Duration,
+}
+
+impl ElicitationRelay {
+    pub fn new(timeout: Duration) -> ElicitationRelay {
+        ElicitationRelay { timeout }
+    }
+
+    pub async fn handle(
+        &self,
+        features: &ServerFeatures,
+        peer: Option<&dyn DownstreamPeer>,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ElicitationError> {
+        if !features.allow_elicitation {
+            return Err(ElicitationError::NotAllowed);
+        }
+        let peer = peer.ok_or(ElicitationError::Disconnected)?;
+        let caps = peer.caps();
+        let supported = match params.get("mode").and_then(Value::as_str).unwrap_or("form") {
+            "form" => caps.elicitation_form,
+            "url" => caps.elicitation_url,
+            _ => false,
+        };
+        if !supported {
+            return Err(ElicitationError::UnsupportedMode);
+        }
+        peer.request(ELICITATION_METHOD, params, self.timeout, cancel)
+            .await
+            .map_err(|error| match error {
+                PeerError::Unsupported => ElicitationError::UnsupportedMode,
+                PeerError::Disconnected => ElicitationError::Disconnected,
+                PeerError::Timeout => ElicitationError::Timeout,
+                PeerError::Rpc { code, message, .. } => ElicitationError::Client { code, message },
+            })
+    }
+}
+
+/// Relays `roots/list` to a client that declared roots.
+pub struct RootsRelay {
+    timeout: Duration,
+}
+
+impl RootsRelay {
+    pub fn new(timeout: Duration) -> RootsRelay {
+        RootsRelay { timeout }
+    }
+
+    pub async fn list(
+        &self,
+        peer: Option<&dyn DownstreamPeer>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, PeerError> {
+        let peer = peer.ok_or(PeerError::Disconnected)?;
+        if !peer.caps().roots {
+            return Err(PeerError::Unsupported);
+        }
+        peer.request(ROOTS_METHOD, json!({}), self.timeout, cancel)
+            .await
+    }
+}
+
+/// The progress tokens of one downstream call. The upstream request carries a token the gateway
+/// chose; its progress notifications are rewritten to the token the downstream client sent. A
+/// token the map did not issue is dropped, so one call never receives another's progress.
+#[derive(Default)]
+pub struct ProgressMap {
+    issued: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl ProgressMap {
+    /// The token to send upstream for a request that carried `downstream`.
+    pub fn issue(&self, downstream: Value) -> Value {
+        let upstream = format!(
+            "gw-{}",
+            self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        self.issued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(upstream.clone(), downstream);
+        Value::String(upstream)
+    }
+
+    /// The params of a `notifications/progress` for the downstream client, `None` when the token
+    /// is not one this map issued.
+    pub fn remap(&self, params: &Value) -> Option<Value> {
+        let token = params.get("progressToken")?.as_str()?;
+        let downstream = self
+            .issued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(token)
+            .cloned()?;
+        let mut remapped = params.clone();
+        remapped
+            .as_object_mut()?
+            .insert("progressToken".to_owned(), downstream);
+        Some(remapped)
+    }
+
+    pub fn release(&self, upstream: &Value) {
+        if let Some(token) = upstream.as_str() {
+            self.issued
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(token);
+        }
     }
 }

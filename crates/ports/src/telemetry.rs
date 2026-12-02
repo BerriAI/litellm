@@ -473,3 +473,57 @@ impl PlatformMetrics for NoopPlatformMetrics {
 
     fn config_listen_reconnect(&self) {}
 }
+
+/// The `server` label value of every MCP series of an organization's private server: the name of
+/// a private server is tenant text and never becomes a label (design §8.9, §8.10.18).
+pub const MCP_ORG_PRIVATE: &str = "org_private";
+
+/// MCP gateway and sandbox metrics (design §8.10.18). `server` is a global server's name or
+/// [`MCP_ORG_PRIVATE`]; `outcome`, `result` and `state` come from closed sets.
+pub trait McpMetrics: Send + Sync {
+    /// One finished tool call, by the outcome the model sees.
+    fn tool_call(&self, server: &str, outcome: &'static str);
+
+    /// The time one tool call spent with its upstream, connect included.
+    fn upstream_latency(&self, server: &str, took: Duration);
+
+    /// A downstream session was opened.
+    fn session_opened(&self);
+
+    /// A downstream session ended, for whatever reason.
+    fn session_closed(&self);
+
+    /// The server-to-client stream of a session moved to another instance.
+    fn stream_handoff(&self);
+
+    /// A replay could not return events the client missed.
+    fn replay_gap(&self);
+
+    /// An upstream OAuth token refresh finished with `result` (`ok`, `failed`, `rejected`).
+    fn oauth_refresh(&self, result: &'static str);
+
+    /// The sandbox instances the runner reports in `state`.
+    fn sandbox_instances(&self, state: &'static str, count: u64);
+}
+
+/// Discards every measurement.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopMcpMetrics;
+
+impl McpMetrics for NoopMcpMetrics {
+    fn tool_call(&self, _server: &str, _outcome: &'static str) {}
+
+    fn upstream_latency(&self, _server: &str, _took: Duration) {}
+
+    fn session_opened(&self) {}
+
+    fn session_closed(&self) {}
+
+    fn stream_handoff(&self) {}
+
+    fn replay_gap(&self) {}
+
+    fn oauth_refresh(&self, _result: &'static str) {}
+
+    fn sandbox_instances(&self, _state: &'static str, _count: u64) {}
+}

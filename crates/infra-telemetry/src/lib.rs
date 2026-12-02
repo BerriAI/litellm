@@ -9,6 +9,7 @@ pub mod ledger_sources;
 pub mod listener;
 mod logging;
 pub mod mapping;
+mod mcp;
 pub mod metrics;
 pub mod otlp;
 mod platform;

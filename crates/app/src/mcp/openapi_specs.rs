@@ -308,6 +308,7 @@ pub fn tools_from_document(content: &str) -> Result<Vec<ToolDef>, OpenApiSpecErr
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 input_schema: input_schema(&root, item, operation),
+                read_only: false,
             });
         }
     }

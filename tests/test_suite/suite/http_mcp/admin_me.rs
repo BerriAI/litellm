@@ -379,6 +379,7 @@ fn server_row(name: &str, tweak: impl FnOnce(&mut McpServerRow)) -> McpServerRow
         timeout: Duration::from_secs(5),
         rpm: None,
         max_concurrent_requests: None,
+        features: Default::default(),
         version: 1,
     };
     tweak(&mut row);

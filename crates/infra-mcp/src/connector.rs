@@ -406,17 +406,6 @@ fn next_cursor(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn tool_of(value: &Value) -> Option<ToolDef> {
-    Some(ToolDef {
-        name: value.get("name")?.as_str()?.to_owned(),
-        description: value
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        input_schema: value.get("inputSchema").cloned().unwrap_or(Value::Null),
-    })
-}
-
 fn items_of(value: &Value, key: &str) -> Vec<Value> {
     value
         .get(key)
@@ -446,7 +435,7 @@ impl UpstreamClient for Pooled {
             Ok(ToolPage {
                 tools: items_of(&value, "tools")
                     .iter()
-                    .filter_map(tool_of)
+                    .filter_map(ToolDef::from_wire)
                     .collect(),
                 next_cursor: next_cursor(&value),
             })

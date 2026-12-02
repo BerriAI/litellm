@@ -894,6 +894,7 @@ fn tool(name: &str, description: &str, schema: Value) -> ToolDef {
         name: name.to_owned(),
         description: Some(description.to_owned()),
         input_schema: schema,
+        read_only: false,
     }
 }
 
