@@ -12,7 +12,7 @@ use litellm_ports::tenancy::{Actor, TenancyRepo};
 pub use litellm_ports::keys::KeyError;
 use litellm_ports::keys::KeyRepo;
 
-use super::keys::{Keys, PlaygroundKey};
+use super::keys::{CliLoginKey, Keys, PlaygroundKey};
 
 /// What the HTTP layer needs from playground key issuing.
 pub trait PlaygroundFlows: Send + Sync + 'static {
@@ -22,6 +22,16 @@ pub trait PlaygroundFlows: Send + Sync + 'static {
         actor: &Actor,
         team: TeamId,
     ) -> impl Future<Output = Result<PlaygroundKey, KeyError>> + Send;
+
+    /// Mints the actor's CLI login key for `team` under `name`, revoking their earlier key of
+    /// that name.
+    fn issue_cli_login_key(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+        name: &str,
+        admin_read: bool,
+    ) -> impl Future<Output = Result<CliLoginKey, KeyError>> + Send;
 }
 
 impl<R, I, T, S, C, G, L> PlaygroundFlows for Keys<R, I, T, S, C, G, L>
@@ -40,6 +50,16 @@ where
         team: TeamId,
     ) -> Result<PlaygroundKey, KeyError> {
         self.issue_playground(actor, team).await
+    }
+
+    async fn issue_cli_login_key(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+        name: &str,
+        admin_read: bool,
+    ) -> Result<CliLoginKey, KeyError> {
+        self.issue_cli_login(actor, team, name, admin_read).await
     }
 }
 

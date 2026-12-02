@@ -599,3 +599,53 @@ async fn body_retention_cap_is_configurable_and_at_least_one_day() {
         "{stderr}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn check_config_bounds_the_cli_login_key_lifetime() {
+    let fx = Fixture::new("server_check_config_cli_ttl");
+    let case = |name: &str, value: Option<&str>| {
+        let mut config = fx.config();
+        if let Some(value) = value {
+            set(
+                &mut config,
+                "keys.cli_login_ttl",
+                toml::Value::String(value.to_owned()),
+            );
+        }
+        check_config(
+            &format!("server_check_config_cli_ttl_{name}"),
+            &toml::to_string(&config).unwrap(),
+        )
+    };
+    assert_eq!(case("default", None).0, Some(0));
+    assert_eq!(case("one_day", Some("1d")).0, Some(0));
+    assert_eq!(case("one_year", Some("365d")).0, Some(0));
+    for (name, value) in [("zero", "0s"), ("too_long", "366d"), ("forever", "100y")] {
+        let (code, stderr) = case(name, Some(value));
+        assert_eq!(code, Some(2), "{value}: {stderr}");
+        assert!(stderr.contains("keys.cli_login_ttl"), "{stderr}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn check_config_accepts_only_supervised_task_names_for_the_fault_hook() {
+    let fx = Fixture::new("server_check_config_fault_hook");
+    let case = |name: &str, value: &str| {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "server.fault_end_task",
+            toml::Value::String(value.to_owned()),
+        );
+        check_config(
+            &format!("server_check_config_fault_hook_{name}"),
+            &toml::to_string(&config).unwrap(),
+        )
+    };
+    assert_eq!(case("known", "config_watcher").0, Some(0));
+    let (code, stderr) = case("unknown", "no_such_loop");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("server.fault_end_task"), "{stderr}");
+}

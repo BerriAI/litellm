@@ -18,6 +18,7 @@ use jiff::SignedDuration;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{BodyLimitExemption, InboundConfig};
 use litellm_api_http::session::CookieConfig;
+use litellm_app::admin::keys::{CLI_LOGIN_DEFAULT_TTL, CLI_LOGIN_MAX_TTL};
 use litellm_app::admission::backlog::BacklogConfig;
 use litellm_app::agents::AgentCallConfig;
 use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
@@ -1472,7 +1473,8 @@ impl Default for RetentionSection {
     }
 }
 
-/// `[keys]` (D27): the rotation grace and the claim window of a pending key.
+/// `[keys]` (D27): the rotation grace and the claim window of a pending key, and the lifetime of
+/// the keys the CLI login issues.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct KeysSection {
@@ -1480,6 +1482,9 @@ pub(crate) struct KeysSection {
     rotation_grace: SignedDuration,
     #[serde(deserialize_with = "de_signed_duration")]
     claim_window: SignedDuration,
+    /// Lifetime of a CLI login key: positive, at most 365 days, never unlimited.
+    #[serde(deserialize_with = "de_cli_login_ttl")]
+    pub(crate) cli_login_ttl: Duration,
 }
 
 impl Default for KeysSection {
@@ -1488,8 +1493,17 @@ impl Default for KeysSection {
         KeysSection {
             rotation_grace: defaults.grace,
             claim_window: defaults.claim_window,
+            cli_login_ttl: CLI_LOGIN_DEFAULT_TTL,
         }
     }
+}
+
+fn de_cli_login_ttl<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let ttl = de_duration(d)?;
+    if ttl.is_zero() || ttl > CLI_LOGIN_MAX_TTL {
+        return Err(de::Error::custom("must be positive and at most 365 days"));
+    }
+    Ok(ttl)
 }
 
 impl KeysSection {
