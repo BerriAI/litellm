@@ -867,7 +867,7 @@ def _chunks_cut_at_whitespace(text: str, chunk_size: int) -> Iterator[str]:
 
 
 def _whitespace_cut(window: str) -> int:
-    last_whitespace: Final = max(window.rfind(" "), window.rfind("\n"), window.rfind("\t"))
+    last_whitespace: Final = max(window.rfind(" "), window.rfind("\n"), window.rfind("\r"), window.rfind("\t"))
     run_start: Final = len(window[: last_whitespace + 1].rstrip())
     line_breaks: Final = len(window) - run_start - len(window[run_start:].lstrip("\r\n"))
     return run_start + line_breaks or len(window)

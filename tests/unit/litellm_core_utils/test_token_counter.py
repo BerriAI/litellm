@@ -171,7 +171,7 @@ def test_token_counter_text_over_chunk_boundary_stays_close_to_tiktoken():
 @pytest.mark.parametrize("model", ["gpt-4", "chat-latest"])
 @pytest.mark.parametrize(
     "separator",
-    [" ", "\n", "\t", "  ", ". ", ".\n", ":\r\n", " \n ", "\n\n    "],
+    [" ", "\n", "\t", "  ", ". ", ".\n", ":\r\n", "\r", ".\r", " \n ", "\n\n    "],
 )
 def test_token_counter_long_text_with_whitespace_counts_the_same_as_the_whole_text(model: str, separator: str):
     words: Final = ("tokenization", "boundary", "MAX_INPUT_TOKENS", "x", "provider's", "42", "naïve", "日本語")
