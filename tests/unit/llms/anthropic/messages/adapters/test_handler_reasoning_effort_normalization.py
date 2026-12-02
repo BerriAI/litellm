@@ -1215,6 +1215,54 @@ def test_a_custom_named_deployment_gets_the_effort_its_base_model_gets_beside_a_
     assert sent_effort("azure/my-pro-deployment", base_model_kwargs) == sent_effort("azure/gpt-5.4-pro", {})
 
 
+@pytest.mark.parametrize(
+    "base_model_kwargs",
+    [{"base_model": "azure/o4-mini"}, {"model_info": {"base_model": "azure/o4-mini"}}],
+    ids=["litellm_params", "model_info"],
+)
+def test_a_custom_named_deployment_gets_a_bare_effort_when_its_base_model_reasons(
+    base_model_kwargs: dict[str, object],
+) -> None:
+    def sent_effort(model: str, deployment_kwargs: Mapping[str, object]) -> object:
+        completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+            max_tokens=6000,
+            messages=MESSAGES,
+            model=model,
+            extra_kwargs={"custom_llm_provider": "azure", "output_config": {"effort": "high"}, **deployment_kwargs},
+        )
+        return completion_kwargs.get("reasoning_effort")
+
+    effort_for_the_base_model: Final = sent_effort("azure/o4-mini", {})
+
+    assert effort_for_the_base_model is not None
+    assert sent_effort("azure/my-o4-deployment", base_model_kwargs) == effort_for_the_base_model
+
+
+@pytest.mark.parametrize(
+    "base_model_kwargs",
+    [
+        {"base_model": "databricks/databricks-claude-opus-5-5"},
+        {"model_info": {"base_model": "databricks/databricks-claude-opus-5-5"}},
+    ],
+    ids=["litellm_params", "model_info"],
+)
+def test_a_custom_named_deployment_gets_its_base_models_declared_default_for_effortless_adaptive_thinking(
+    base_model_kwargs: dict[str, object],
+) -> None:
+    completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+        max_tokens=6000,
+        messages=MESSAGES,
+        model="databricks/my-serving-endpoint",
+        thinking={"type": "adaptive"},
+        extra_kwargs={"custom_llm_provider": "databricks", **base_model_kwargs},
+    )
+
+    assert (
+        completion_kwargs.get("reasoning_effort")
+        == litellm.get_model_info("databricks/databricks-claude-opus-5-5")["default_reasoning_effort"]
+    )
+
+
 _GEMINI_RESPONSE: Final = {
     "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
     "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
