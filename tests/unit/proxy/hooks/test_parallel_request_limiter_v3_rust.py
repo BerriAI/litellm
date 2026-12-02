@@ -4,13 +4,14 @@ Unit Tests for the max parallel request limiter v3 for the proxy
 
 import asyncio
 import contextvars
+import json
 import logging
 import socket
 import threading
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Final
@@ -63,8 +64,10 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     fallback_target_allowed,
     get_or_create_request_stash,
     increment_reservation_aware_tokens,
+    limiter_post_call,
     no_max_tokens_output_floor,
     raise_if_over_limit_before_body,
+    release_parallel_request_slots,
     request_capacity,
     should_rate_limit,
 )
@@ -6931,6 +6934,34 @@ def test_default_hash_tag_grouping_resolver_uses_litellm_setting(monkeypatch: py
 
     monkeypatch.setattr(litellm, "force_redis_hash_tag_grouping", False)
     assert slot_groups() == ((0, 1, 2),)
+
+
+@dataclass
+class _RecordedSlotReleases:
+    policies: list[Mapping[str, object]]
+
+    async def release_slots(self, slot_id: str, gauges: Sequence[tuple[str, str]], policy: str) -> None:
+        self.policies.append(json.loads(policy))
+
+
+@pytest.mark.parametrize("forced", [True, False])
+@pytest.mark.asyncio
+async def test_post_call_release_groups_by_hash_tag_when_the_setting_forces_it(forced: bool):
+    handler: Final = PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), force_hash_tag_grouping_resolver=lambda: forced
+    )
+    releases: Final = _RecordedSlotReleases(policies=[])
+    post_call: Final = replace(
+        limiter_post_call(handler),
+        native=releases,  # pyright: ignore[reportArgumentType]  # records the release the Rust limiter would run
+    )
+
+    await release_parallel_request_slots(
+        post_call,
+        ParallelSlotAcquisition(slot_id="s", gauges=(RateLimitScope("api_key", "k"), RateLimitScope("team", "t"))),
+    )
+
+    assert [policy["force_grouping"] for policy in releases.policies] == [forced]
 
 
 @pytest.mark.parametrize(

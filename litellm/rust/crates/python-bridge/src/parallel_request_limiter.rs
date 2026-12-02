@@ -10,7 +10,7 @@ use litellm_callbacks::{
 use litellm_callbacks_parallel_request_limiter::{
     Backend, CapSettings, Ctx, Descriptor, Engine, EnqueuedReservation, EnqueuedScope,
     EstimateRequest, IoReservation, LimiterState, LoggedCall, Op, Outcome, ParallelRequestLimiter,
-    Policy, PolicyFacts, REQUEST_KEYS, Response, Scoped, ScopedInputs, Settings, SlotAcquisition,
+    PolicyFacts, REQUEST_KEYS, Response, Scoped, ScopedInputs, Settings, SlotAcquisition,
     SocketClose, Stash, TokenRateLimitType, Unverifiable, WindowIdentity, input_and_output_tokens,
     process_monotonic, tokens_for_request,
 };
@@ -637,7 +637,9 @@ impl PyParallelRequestLimiter {
         py: Python<'py>,
         slot_id: String,
         gauges: Vec<(String, String)>,
+        policy: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let policy: PolicyFacts = decoded(py, policy)?;
         let acquisition = SlotAcquisition {
             slot_id,
             gauges: gauges
@@ -650,7 +652,7 @@ impl PyParallelRequestLimiter {
         limiter_admission(py, in_memory, async move {
             limiter
                 .engine()
-                .release_slots(&acquisition, Policy::default())
+                .release_slots(&acquisition, policy.into())
                 .await;
             Ok(())
         })
