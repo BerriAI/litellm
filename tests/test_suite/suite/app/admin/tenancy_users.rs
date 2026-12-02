@@ -540,3 +540,42 @@ async fn deleting_a_service_account_revokes_its_keys() {
         Err(TenancyError::NotFound)
     );
 }
+
+#[tokio::test]
+async fn creating_a_user_audits_it_once_and_a_refused_duplicate_audits_nothing() {
+    let rig = rig("users_create_audit").await;
+    let user = rig
+        .tenancy
+        .create_user(&rig.root, plain("fresh@example.test"))
+        .await
+        .unwrap();
+    let audits = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'user.create' AND target_id = $1"#,
+        user.to_string()
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+
+    let before = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'user.create'"#
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert!(
+        rig.tenancy
+            .create_user(&rig.root, plain("fresh@example.test"))
+            .await
+            .is_err(),
+        "an email that is already registered is refused"
+    );
+    let after = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'user.create'"#
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before, "the audit row is written in the failed insert's transaction");
+}
