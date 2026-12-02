@@ -11,7 +11,7 @@ from typing import (
 from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions
-from litellm.accounting.metrics import record_backlog, record_storage
+from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -73,6 +73,7 @@ async def flush_accounting_deliveries(
                 windows=applied.windows,
             )
         if result.deferred:
+            record_deferred(result.deferred)
             verbose_proxy_logger.info(
                 "Accounting delivery left %d requests for the next flush after a lock timeout", result.deferred
             )

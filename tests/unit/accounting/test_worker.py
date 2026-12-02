@@ -16,6 +16,7 @@ from prisma.errors import DataError
 from pydantic import TypeAdapter
 
 from litellm import in_memory_llm_clients_cache
+from litellm.accounting import metrics
 from litellm.accounting.application import apply_deliveries
 from litellm.accounting.worker import flush_accounting_deliveries
 from litellm.caching.redis_cache import RedisCache
@@ -79,6 +80,13 @@ class _Ledger:
         self.spend += _INCREMENTS.validate_python({"spend": _FIELDS.validate_python(data)["spend"]})["spend"][
             "increment"
         ]
+
+
+def _deferred_total() -> float:
+    instruments: Final = metrics._instruments()
+    assert instruments is not None
+    family: Final = instruments.deferred.collect()[0]
+    return next(sample.value for sample in family.samples if sample.name == family.name + "_total")
 
 
 def _database_over(ledger: _Ledger) -> PrismaClient:
@@ -255,14 +263,17 @@ async def test_a_lock_timeout_leaves_the_delivery_for_the_next_flush_instead_of_
     database: Final = _database_over(ledger)
     writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
     logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    deferred_before: Final = _deferred_total()
 
     await flush_accounting_deliveries(writer, database, logger)
 
     assert (ledger.pending, ledger.attempts, ledger.spend) == (True, 0, 0.0)
+    assert _deferred_total() == deferred_before + 1
 
     await flush_accounting_deliveries(writer, database, logger)
 
     assert (ledger.pending, ledger.attempts, ledger.spend) == (False, 0, 0.25)
+    assert _deferred_total() == deferred_before + 1
 
 
 @pytest.mark.asyncio
