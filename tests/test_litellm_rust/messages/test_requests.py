@@ -186,3 +186,80 @@ async def test_the_secret_behind_an_admin_oidc_env_api_key_reaches_the_provider(
 
     _, headers = sent(server)
     assert headers["x-api-key"] == "env-token"
+
+
+FALLBACKS: Final = [{"model": "claude-fallback"}]
+
+
+@pytest.mark.asyncio
+async def test_extra_body_fields_reach_the_wire_at_the_top_level_over_request_fields(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    await call(server, stop_sequences=["request"], extra_body={"fallbacks": FALLBACKS, "stop_sequences": ["extra"]})
+
+    body, _ = sent(server)
+    assert (body["fallbacks"], body["stop_sequences"], "extra_body" in body) == (FALLBACKS, ["extra"], False)
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        pytest.param({"model": "anthropic/other"}, id="model"),
+        pytest.param({"messages": [{"role": "user", "content": "other"}]}, id="messages"),
+        pytest.param({"system": "other"}, id="system"),
+        pytest.param({"max_tokens": 65}, id="max-tokens-above-the-request"),
+        pytest.param([], id="not-an-object"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_extra_body_litellm_cannot_send_is_refused_before_io_without_drop_params(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, extra_body: object
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    server.expected_requests = 0
+
+    with pytest.raises(litellm.BadRequestError, match="extra_body"):
+        await call(server, extra_body=extra_body)
+
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+async def test_drop_params_drops_guarded_extra_body_keys_and_caps_its_max_tokens(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    await call(
+        server,
+        extra_body={"model": "anthropic/other", "system": "other", "max_tokens": 65, "stop_sequences": ["extra"]},
+    )
+
+    body, _ = sent(server)
+    assert (body["model"], "system" in body, body["max_tokens"], body["stop_sequences"]) == (
+        "claude-sonnet-5",
+        False,
+        64,
+        ["extra"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("headers", "kept"),
+    [
+        pytest.param({}, False, id="without-a-fallback-beta"),
+        pytest.param({"anthropic-beta": "server-side-fallback-2026-07-01"}, True, id="with-a-fallback-beta"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_drop_params_drops_extra_body_fallbacks_only_where_no_fallback_beta_is_sent(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], kept: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    await call(server, extra_headers=headers, extra_body={"fallbacks": FALLBACKS})
+
+    body, _ = sent(server)
+    assert ("fallbacks" in body) == kept
