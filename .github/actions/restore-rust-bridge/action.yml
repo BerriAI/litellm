@@ -23,9 +23,15 @@ outputs:
   key:
     description: "Cache key for the bridge built from this checkout"
     value: ${{ steps.key.outputs.key }}
+  builder-image:
+    description: "Pinned manylinux builder image for the bridge artifact"
+    value: ${{ steps.key.outputs.builder_image }}
   cache-hit:
     description: "'true' when the bridge for this exact key was restored"
     value: ${{ steps.restore.outputs.cache-hit }}
+  cache-matched-key:
+    description: "The exact content key restored from the GitHub Actions cache"
+    value: ${{ steps.restore.outputs.cache-matched-key }}
   restored:
     description: "'true' when a bridge was restored, by exact key or by the stale cost map fallback"
     value: ${{ steps.restore.outputs.cache-matched-key != '' }}
@@ -37,13 +43,12 @@ runs:
       id: key
       shell: bash
       env:
-        RUST_INPUTS: ${{ runner.os }}-rust-bridge-editable-${{ hashFiles('litellm/rust/Cargo.lock', 'litellm/rust/Cargo.toml', 'litellm/rust/crates/**', 'pyproject.toml', 'litellm/packaging/litellm-proxy/pyproject.toml') }}
-        COST_MAP: ${{ hashFiles('model_prices_and_context_window.json') }}
         STALE_COST_MAP: ${{ inputs.stale-cost-map }}
       run: |
-        echo "key=${RUST_INPUTS}-${COST_MAP}" >> "$GITHUB_OUTPUT"
+        python3 .github/scripts/ensure_rust_bridge.py fingerprint --github-output "$GITHUB_OUTPUT"
         if [ "${STALE_COST_MAP}" = true ]; then
-          echo "fallback=${RUST_INPUTS}-" >> "$GITHUB_OUTPUT"
+          restore_prefix=$(sed -n 's/^restore_prefix=//p' "$GITHUB_OUTPUT")
+          echo "fallback=${restore_prefix}" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Restore the Rust bridge

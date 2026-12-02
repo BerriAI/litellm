@@ -31,51 +31,86 @@ runs:
       with:
         stale-cost-map: ${{ inputs.stale-cost-map }}
 
-    - name: Set up Python
-      if: steps.cache.outputs.restored != 'true'
-      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-      with:
-        python-version: "3.12"
-
-    - name: Set up uv
-      if: steps.cache.outputs.restored != 'true'
-      uses: ./.github/actions/setup-uv-with-retries
-      with:
-        version: "0.10.9"
-
     - name: Cache the Rust build
       if: steps.cache.outputs.restored != 'true'
       uses: ./.github/actions/cache-cargo-build
+      with:
+        target-platform: manylinux2014-x86_64
 
-    - name: Build editable Rust bridge
-      if: steps.cache.outputs.restored != 'true'
+    - name: Validate and attest a restored Rust bridge
+      id: validate-cache
+      if: steps.cache.outputs.restored == 'true'
       shell: bash
       env:
-        CARGO_INCREMENTAL: "0"
-        UV_PYTHON: "3.12"
+        MATCHED_KEY: ${{ steps.cache.outputs.cache-matched-key }}
       run: |
-        mkdir -p rust-bridge-dist
-        uv run --no-project --with maturin==1.15.0 python .github/packaging/build_backend.py rust-bridge-dist
-        strip --strip-debug litellm/rust_bridge/_rust.abi3.so
-        mkdir -p rust-bridge-dist/litellm/rust_bridge
-        cp litellm/rust_bridge/_rust.abi3.so rust-bridge-dist/litellm/rust_bridge/_rust.abi3.so
+        if python3 .github/scripts/ensure_rust_bridge.py write-manifest \
+          --directory rust-bridge-dist --restored-key "$MATCHED_KEY"; then
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+        else
+          rm -rf rust-bridge-dist
+          echo "valid=false" >> "$GITHUB_OUTPUT"
+        fi
 
-    - name: Build the gateway wheel
-      if: steps.cache.outputs.restored != 'true' && inputs.gateway == 'true'
+    - name: Build Rust bridge in the pinned manylinux image
+      if: steps.validate-cache.outputs.valid != 'true'
       shell: bash
-      working-directory: litellm/packaging/litellm-proxy
       env:
-        CARGO_INCREMENTAL: "0"
-        UV_PYTHON: "3.12"
-      run: uv run --no-project --with maturin==1.15.0 maturin build --profile dev --strip --out ../../../rust-bridge-dist
+        BUILDER_IMAGE: ${{ steps.cache.outputs.builder-image }}
+        GATEWAY: ${{ inputs.gateway }}
+      run: |
+        mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
+        docker run --rm \
+          --volume "$GITHUB_WORKSPACE:/io" \
+          --volume "$HOME/.cargo/registry:/root/.cargo/registry" \
+          --volume "$HOME/.cargo/git:/root/.cargo/git" \
+          --workdir /io \
+          --env CARGO_INCREMENTAL=0 \
+          --env CARGO_PROFILE_DEV_DEBUG=0 \
+          --env CARGO_TARGET_DIR=/io/litellm/rust/target \
+          --env GATEWAY="$GATEWAY" \
+          --env HOST_UID="$(id -u)" \
+          --env HOST_GID="$(id -g)" \
+          --entrypoint /bin/bash "$BUILDER_IMAGE" -euo pipefail -c '
+            toolchain=$(sed -n "s/^[[:space:]]*channel[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" litellm/rust/rust-toolchain.toml)
+            test -n "$toolchain"
+            rustup toolchain install "$toolchain" --profile minimal --no-self-update
+            export RUSTUP_TOOLCHAIN="$toolchain"
+            python_bin=/opt/python/cp312-cp312/bin/python
+            export PATH="$(dirname "$python_bin"):$PATH"
+            "$python_bin" -m pip install --no-cache-dir "maturin==1.15.0"
+            mkdir -p rust-bridge-dist
+            "$python_bin" .github/packaging/build_backend.py rust-bridge-dist
+            strip --strip-debug litellm/rust_bridge/_rust.abi3.so
+            mkdir -p rust-bridge-dist/litellm/rust_bridge
+            cp litellm/rust_bridge/_rust.abi3.so rust-bridge-dist/litellm/rust_bridge/_rust.abi3.so
+            if [ "$GATEWAY" = true ]; then
+              (cd litellm/packaging/litellm-proxy && maturin build --profile dev --strip --out ../../../rust-bridge-dist)
+            fi
+            for path in litellm/rust/target litellm/packaging/litellm-proxy/target rust-bridge-dist litellm/rust_bridge/_rust.abi3.so; do
+              if [ -e "$path" ]; then chown -R "${HOST_UID}:${HOST_GID}" "$path"; fi
+            done
+          '
+
+    - name: Write the Rust bridge manifest
+      if: steps.validate-cache.outputs.valid != 'true'
+      shell: bash
+      env:
+        GATEWAY: ${{ inputs.gateway }}
+      run: |
+        arguments=()
+        if [ "$GATEWAY" = true ]; then arguments+=(--gateway); fi
+        python3 .github/scripts/ensure_rust_bridge.py write-manifest \
+          --directory rust-bridge-dist "${arguments[@]}"
 
     - name: Name the Rust bridge artifact
       id: name
       shell: bash
       env:
+        CACHE_KEY: ${{ steps.cache.outputs.key }}
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
-      run: echo "artifact=rust-bridge-${RUN_ID}-${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      run: echo "artifact=${CACHE_KEY}-${RUN_ID}-${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
     - name: Upload Rust bridge artifact
       uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
