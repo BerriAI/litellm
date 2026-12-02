@@ -732,3 +732,270 @@ async fn debug_header_without_permission_is_ignored_not_an_error_leak() {
     );
     assert!(!without.debug && !without_header.debug);
 }
+
+mod session_features {
+    //! `resources/subscribe`, `logging/setLevel` and a pushed update through the real handler, the
+    //! real rmcp services and the real streamable HTTP routes. The use case behind the three is a
+    //! recording `SessionFlows`: what is under test is that the handler advertises the
+    //! capabilities only when the flows are wired, hands them the session, the route and the
+    //! client of the request, and that a notification sent through that client reaches the
+    //! client's stream.
+
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use futures_util::future::BoxFuture;
+    use http_body_util::BodyExt;
+    use litellm_app::mcp::features::{
+        DownstreamPeer, RESOURCE_UPDATED, SessionCtx, SessionFeatureError, SessionFlows,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+    use tower::layer::util::Identity;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct Recording {
+        subscribed: Mutex<Vec<(String, String)>>,
+        levels: Mutex<Vec<String>>,
+        peer: Mutex<Option<Arc<dyn DownstreamPeer>>>,
+    }
+
+    fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl SessionFlows for Recording {
+        fn subscribe<'a>(
+            &'a self,
+            session: SessionCtx,
+            uri: &'a str,
+        ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+            Box::pin(async move {
+                held(&self.subscribed).push((session.sid.as_str().to_owned(), uri.to_owned()));
+                *held(&self.peer) = Some(session.peer);
+                Ok(())
+            })
+        }
+
+        fn unsubscribe<'a>(
+            &'a self,
+            _session: SessionCtx,
+            _uri: &'a str,
+        ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn set_level<'a>(
+            &'a self,
+            _session: SessionCtx,
+            level: &'a str,
+        ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+            Box::pin(async move {
+                held(&self.levels).push(level.to_owned());
+                Ok(())
+            })
+        }
+
+        fn listen<'a>(
+            &'a self,
+            _session: SessionCtx,
+            _uris: Vec<String>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Ok(())
+            })
+        }
+    }
+
+    fn rig_with_sessions(flows: &Arc<Recording>) -> super::super::Rig {
+        let mut config = config();
+        config.sessions = Some(flows.clone());
+        rig_with(config, Identity::new())
+    }
+
+    async fn initialized(rig: &super::super::Rig) -> (String, Value) {
+        let reply = send(
+            rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &[],
+                Some(&initialize_body("2025-06-18")),
+            ),
+        )
+        .await;
+        let sid = reply
+            .headers
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let capabilities = reply.result()["capabilities"].clone();
+        let acknowledged = send(
+            rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &[
+                    ("mcp-session-id", &sid),
+                    ("mcp-protocol-version", "2025-06-18"),
+                ],
+                Some(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+            ),
+        )
+        .await;
+        assert_eq!(acknowledged.status, StatusCode::ACCEPTED);
+        (sid, capabilities)
+    }
+
+    #[tokio::test]
+    async fn the_methods_exist_and_are_advertised_only_when_the_flows_are_wired() {
+        let rig = rig();
+        let (sid, capabilities) = initialized(&rig).await;
+        assert!(capabilities.get("logging").is_none());
+        assert!(capabilities["resources"].get("subscribe").is_none());
+        let headers = [
+            ("mcp-session-id", sid.as_str()),
+            ("mcp-protocol-version", "2025-06-18"),
+        ];
+        for (id, method, params) in [
+            (2, "resources/subscribe", json!({"uri": "file:///a"})),
+            (3, "logging/setLevel", json!({"level": "warning"})),
+        ] {
+            let reply = send(
+                &rig,
+                request(
+                    "POST",
+                    "/mcp",
+                    Some("good-a"),
+                    &headers,
+                    Some(&rpc_body(id, method, params)),
+                ),
+            )
+            .await;
+            assert_eq!(reply.error_code(), Some(-32601), "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_set_level_and_a_pushed_update_reach_the_use_case_and_the_clients_stream() {
+        let flows = Arc::new(Recording::default());
+        let rig = rig_with_sessions(&flows);
+        let (sid, capabilities) = initialized(&rig).await;
+        assert_eq!(capabilities["resources"]["subscribe"], true);
+        assert!(capabilities.get("logging").is_some());
+        let headers = [
+            ("mcp-session-id", sid.as_str()),
+            ("mcp-protocol-version", "2025-06-18"),
+        ];
+        // The client's stream is open before anything is pushed.
+        let stream = rig
+            .router
+            .clone()
+            .oneshot(request("GET", "/mcp", Some("good-a"), &headers, None))
+            .await
+            .unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        let mut body = stream.into_body();
+
+        let subscribed = send(
+            &rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &headers,
+                Some(&rpc_body(
+                    2,
+                    "resources/subscribe",
+                    json!({"uri": "file:///a"}),
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(
+            subscribed.status,
+            StatusCode::OK,
+            "{:?}",
+            subscribed.messages
+        );
+        assert_eq!(subscribed.error_code(), None);
+        let level = send(
+            &rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &headers,
+                Some(&rpc_body(
+                    3,
+                    "logging/setLevel",
+                    json!({"level": "warning"}),
+                )),
+            ),
+        )
+        .await;
+        assert_eq!(level.error_code(), None, "{:?}", level.messages);
+        assert_eq!(
+            *held(&flows.subscribed),
+            vec![(sid.clone(), "file:///a".to_owned())]
+        );
+        assert_eq!(*held(&flows.levels), vec!["warning".to_owned()]);
+
+        // An update pushed through the client the handler gave the use case arrives on the stream.
+        let peer = held(&flows.peer)
+            .clone()
+            .expect("the subscribe carried the client");
+        peer.notify(RESOURCE_UPDATED, json!({"uri": "file:///a"}))
+            .await
+            .unwrap();
+        let mut seen = String::new();
+        let arrived = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                if let Some(data) = frame.unwrap().data_ref() {
+                    seen.push_str(&String::from_utf8_lossy(data));
+                    if seen.contains("notifications/resources/updated") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(arrived, "{seen}");
+        assert!(seen.contains("file:///a"));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_log_level_is_refused_before_the_use_case() {
+        let flows = Arc::new(Recording::default());
+        let rig = rig_with_sessions(&flows);
+        let (sid, _) = initialized(&rig).await;
+        let headers = [
+            ("mcp-session-id", sid.as_str()),
+            ("mcp-protocol-version", "2025-06-18"),
+        ];
+        let reply = send(
+            &rig,
+            request(
+                "POST",
+                "/mcp",
+                Some("good-a"),
+                &headers,
+                Some(&rpc_body(2, "logging/setLevel", json!({"level": "loud"}))),
+            ),
+        )
+        .await;
+        assert!(reply.error_code().is_some());
+        assert!(held(&flows.levels).is_empty());
+    }
+}
