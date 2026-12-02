@@ -53,12 +53,18 @@ impl Reply {
 }
 
 async fn post(addr: SocketAddr, path: &str, body: &str) -> Reply {
+    send(addr, hyper::Method::POST, path, body).await
+}
+
+async fn send(addr: SocketAddr, method: hyper::Method, path: &str, body: &str) -> Reply {
     let stream = TcpStream::connect(addr).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .unwrap();
     tokio::spawn(conn);
-    let request = Request::post(path)
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
         .header("host", addr.to_string())
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body.to_owned())))
@@ -809,5 +815,143 @@ fn k6_scenario_scripts_parse_under_k6_inspect() {
             "{script}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+}
+
+mod upstream_behaviors {
+    use std::time::{Duration, Instant};
+
+    use futures_util::{SinkExt, StreamExt};
+    use hyper::Method;
+    use serde_json::{Value, json};
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{post, send, start_upstream};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bench_upstream_background_responses_stream_32_events_every_10_ms() {
+        let addr = start_upstream().await;
+        let reply = post(
+            addr,
+            "/v1/responses",
+            r#"{"model":"bench","stream":true,"background":true}"#,
+        )
+        .await;
+        assert_eq!(reply.status, 200);
+        let body = reply.body();
+        let events: Vec<&str> = body.split("\n\n").filter(|e| !e.is_empty()).collect();
+        assert_eq!(events.len(), 32);
+        let last: Value = serde_json::from_str(events[31].split("data: ").nth(1).unwrap()).unwrap();
+        assert_eq!(last["type"], "response.completed");
+        assert_eq!(last["response"]["usage"]["output_tokens"], 128);
+        let first = reply.chunks.first().unwrap().0;
+        let end = reply.chunks.last().unwrap().0;
+        assert!(
+            first >= Duration::from_millis(10),
+            "first event after {first:?}"
+        );
+        assert!(
+            end >= Duration::from_millis(320),
+            "stream ended after {end:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bench_upstream_refuses_a_background_response_that_is_not_streamed() {
+        let addr = start_upstream().await;
+        assert_eq!(
+            post(addr, "/v1/responses", r#"{"model":"bench"}"#)
+                .await
+                .status,
+            501
+        );
+        assert_eq!(post(addr, "/v1/responses", "not json").await.status, 400);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bench_upstream_file_upload_answers_after_20_ms_with_its_own_time() {
+        let addr = start_upstream().await;
+        let body = "x".repeat(64 * 1024);
+        let reply = post(addr, "/v1/files", &body).await;
+        assert!(reply.sent_at.elapsed() >= Duration::from_millis(20));
+        assert_eq!(reply.status, 200);
+        let upstream_us: u64 = reply.headers["x-bench-upstream-us"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(upstream_us >= 20_000, "{upstream_us}");
+        let file: Value = serde_json::from_str(&reply.body()).unwrap();
+        assert_eq!(file["bytes"], 64 * 1024);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bench_upstream_batch_submit_answers_after_50_ms() {
+        let addr = start_upstream().await;
+        let reply = post(addr, "/v1/batches", r#"{"input_file_id":"file-bench"}"#).await;
+        assert!(reply.sent_at.elapsed() >= Duration::from_millis(50));
+        assert_eq!(reply.status, 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bench_upstream_batch_poll_answers_after_100_ms_and_stays_in_progress() {
+        let addr = start_upstream().await;
+        for _ in 0..2 {
+            let reply = send(addr, Method::GET, "/v1/batches/batch_bench", "").await;
+            assert!(reply.sent_at.elapsed() >= Duration::from_millis(100));
+            let batch: Value = serde_json::from_str(&reply.body()).unwrap();
+            assert_eq!(batch["status"], "in_progress");
+        }
+        assert_eq!(
+            send(addr, Method::GET, "/v1/batches/batch_bench/cancel", "")
+                .await
+                .status,
+            404
+        );
+        assert_eq!(
+            post(addr, "/v1/batches/batch_bench", "{}").await.status,
+            405
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bench_upstream_webhook_destination_answers_200_after_5_ms() {
+        let addr = start_upstream().await;
+        let reply = post(addr, "/webhook", r#"{"event":"usage"}"#).await;
+        assert_eq!(reply.status, 200);
+        assert!(reply.sent_at.elapsed() >= Duration::from_millis(5));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bench_upstream_realtime_turn_produces_response_done_two_seconds_after_create() {
+        let addr = start_upstream().await;
+        let (mut socket, response) = connect_async(format!("ws://{addr}/v1/realtime?model=bench"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 101);
+        let sent = Instant::now();
+        socket
+            .send(Message::text(
+                json!({"type": "response.create"}).to_string(),
+            ))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("no response.done")
+            .unwrap()
+            .unwrap();
+        assert!(
+            sent.elapsed() >= Duration::from_secs(2),
+            "{:?}",
+            sent.elapsed()
+        );
+        let Message::Text(text) = reply else {
+            panic!("not a text message: {reply:?}")
+        };
+        let done: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(done["type"], "response.done");
+        assert_eq!(done["response"]["usage"]["output_tokens"], 128);
     }
 }
