@@ -656,3 +656,131 @@ fn refusals(live: &Live, reason: &str) -> usize {
         })
         .count()
 }
+
+const KEPT_CHUNK: &str = r#"{"id":"chatcmpl-bg","object":"chat.completion.chunk","created":1,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"role":"assistant","content":"kept"},"finish_reason":null}]}"#;
+const STOP_CHUNK: &str = r#"{"id":"chatcmpl-bg","object":"chat.completion.chunk","created":1,"model":"mistral-small-latest","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+
+/// An OpenAI-compatible streaming endpoint (the Responses bridge reaches the deployment through
+/// it): it sends one text chunk and the stop chunk, then holds the stream open for ever, so a
+/// background response is mid-run, with output, until the gateway cancels it.
+struct StallingUpstream {
+    base: String,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StallingUpstream {
+    async fn start() -> StallingUpstream {
+        use futures_util::StreamExt;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let counted = std::sync::Arc::clone(&counted);
+                async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let sent = futures_util::stream::iter([KEPT_CHUNK, STOP_CHUNK].map(|chunk| {
+                        Ok::<_, std::convert::Infallible>(bytes::Bytes::from(format!(
+                            "data: {chunk}\n\n"
+                        )))
+                    }));
+                    let held = sent.chain(futures_util::stream::pending());
+                    (
+                        [(http::header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from_stream(held),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        StallingUpstream { base, calls, task }
+    }
+
+    async fn wait_for_call(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the upstream was never called");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Drop for StallingUpstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn sigterm_cancels_background_after_grace_and_settles_partial() {
+    let upstream = StallingUpstream::start().await;
+    let mut gateway = super::p3_wiring::Gateway::open(
+        "server_p4_sigterm_background",
+        &upstream.base,
+        None,
+        |config| set(config, "server.shutdown_grace", text("2s")),
+    )
+    .await;
+    let port = gateway.server.port();
+    let key = gateway.key().to_owned();
+    let created = send(
+        port,
+        &post_request(
+            "/v1/responses",
+            Some(&key),
+            &[],
+            r#"{"model":"chat-main","input":"hi","background":true,"store":true}"#,
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    let id = serde_json::from_str::<serde_json::Value>(&created.body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    upstream.wait_for_call().await;
+    // The run is mid-stream with its first output when the gateway is told to stop; the events
+    // are flushed to the store within 250 ms.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let started = Instant::now();
+    gateway.server.sigterm().unwrap();
+    let status = gateway
+        .server
+        .wait_exit(Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "{}", gateway.server.output_text());
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "the run was cancelled before the grace ended: {:?}",
+        started.elapsed()
+    );
+
+    let row = sqlx::query!("SELECT status, background FROM responses WHERE id = $1", id)
+        .fetch_one(&gateway.pool)
+        .await
+        .unwrap();
+    assert!(row.background);
+    assert_eq!(
+        row.status, "failed",
+        "a run that outlasts the grace ends failed, not lost"
+    );
+    let bases = sqlx::query_scalar!(
+        r#"SELECT settlement_basis AS "basis!" FROM billing_operations
+            WHERE settlement_basis IS NOT NULL ORDER BY created_at"#
+    )
+    .fetch_all(&gateway.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        bases,
+        vec!["partial_evidence".to_owned()],
+        "the operation settles on the partial evidence of what streamed"
+    );
+}
