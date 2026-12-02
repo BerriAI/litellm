@@ -224,6 +224,39 @@ async def test_a_custom_auth_request_for_a_latest_alias_is_served_as_the_version
     assert get_model_from_request(await request.json(), "/v1/chat/completions", request=request) == "a"
 
 
+class _BudgetSpentOn:
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    async def is_key_within_model_budget(self, user_api_key_dict: UserAPIKeyAuth, model: str) -> bool:
+        if model == self.model:
+            raise litellm.BudgetExceededError(current_cost=1.0, max_budget=0.5)
+        return True
+
+    async def get_fallback_model_within_budget(self, user_api_key_dict: UserAPIKeyAuth, model: str) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_custom_auth_request_for_a_latest_alias_is_refused_on_the_versioned_config_models_spent_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def custom_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, model_max_budget={"a": {"budget_limit": 0.5, "time_period": "1d"}})
+
+    server = litellm.proxy.proxy_server
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", True, raising=False)
+    monkeypatch.setattr(server, "user_custom_auth", custom_auth)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", None)
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "model_max_budget_limiter", _BudgetSpentOn("a"))
+    monkeypatch.setattr(server, "llm_router", _router(("flash-latest", ALIAS), ("a", VERSIONED)))
+    request, _ = _chat_request("flash-latest")
+    with pytest.raises(Exception, match="(?i)budget"):
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+
+
 @pytest.mark.asyncio
 async def test_a_latest_alias_with_no_versioned_config_model_is_authorized_as_itself(
     monkeypatch: pytest.MonkeyPatch,

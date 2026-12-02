@@ -4091,6 +4091,8 @@ async def _run_post_custom_auth_checks(
     if general_settings.get("custom_auth_run_common_checks", False):
         await normalize_model_for_auth(request_data, valid_token, request, route)
         request.state.requires_key_model_check = True  # rebind-ok: defer until central grants
+    else:
+        await _resolve_latest_alias_model(request_data, valid_token, request, route)
 
     current_model = get_model_from_request_context(
         request_data=request_data,
