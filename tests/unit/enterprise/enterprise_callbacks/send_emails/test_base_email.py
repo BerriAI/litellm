@@ -1630,3 +1630,72 @@ async def test_team_percentage_emails_survive_mixed_webhook_routing_at_hard_limi
         "LiteLLM: Team Budget Alert - 90% of Team Budget Reached",
     }
     assert sorted(delivered[0]["to_email"]) == ["finance@co.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["INVITATION", "KEY_CREATED", "KEY_ROTATED"])
+@pytest.mark.parametrize(
+    ("message", "instructions", "premium"),
+    [
+        ("Welcome <PMI> {key_token}", None, True),
+        (None, "First step\nhttps://docs.example/guide", True),
+        ("Welcome <PMI> {key_token}", "First step\nhttps://docs.example/guide", True),
+        ("  ", "", True),
+        ("Enterprise message", "Enterprise instructions", False),
+    ],
+)
+async def test_event_email_copy(
+    base_email_logger, mock_send_email, monkeypatch, suffix, message, instructions, premium
+):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", premium)
+    monkeypatch.setenv("EMAIL_INCLUDE_API_KEY", "False")
+    common = dict(
+        user_id="recipient",
+        user_email="recipient@example.com",
+        spend=0,
+        event_group=Litellm_EntityType.USER,
+        event_message="Test event",
+    )
+    if suffix == "INVITATION":
+        send = base_email_logger.send_user_invitation_email
+        event = WebhookEvent(**common, event="internal_user_created")
+        default_intro = "LiteLLM allows you"
+        monkeypatch.setattr(
+            base_email_logger, "_get_invitation_link", mock.AsyncMock(return_value="https://proxy.example/invite")
+        )
+    elif suffix == "KEY_CREATED":
+        send = base_email_logger.send_key_created_email
+        event = SendKeyCreatedEmailEvent(**common, event="key_created", virtual_key="private-key", max_budget=10)
+        default_intro = "Great news!"
+    else:
+        send = base_email_logger.send_key_rotated_email
+        event = SendKeyRotatedEmailEvent(**common, event="key_rotated", virtual_key="private-key", max_budget=10)
+        default_intro = "Your LiteLLM API key has been rotated"
+
+    for other in ("INVITATION", "KEY_CREATED", "KEY_ROTATED"):
+        for field, value in (("MESSAGE", message), ("INSTRUCTIONS", instructions)):
+            name = f"EMAIL_{field}_{other}"
+            if other != suffix:
+                monkeypatch.setenv(name, "different event's copy")
+            elif value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+
+    await send(event)
+    body = mock_send_email.call_args.kwargs["html_body"]
+    custom_message = premium and bool(message and message.strip())
+    custom_instructions = premium and bool(instructions and instructions.strip())
+    assert (default_intro in body) == (not custom_message)
+    assert ("https://docs.litellm.ai/docs/proxy/user_keys" in body) == (not custom_instructions)
+    assert ("Welcome &lt;PMI&gt; {key_token}" in body) == custom_message
+    assert ("First step<br>https://docs.example/guide" in body) == custom_instructions
+    assert "different event" not in body
+    assert "Enterprise message" not in body and "Enterprise instructions" not in body
+    if suffix == "INVITATION":
+        assert 'href="https://proxy.example/invite"' in body
+    else:
+        assert "private-key" not in body
+        assert "[Key hidden for security" in body and "$10" in body
+    if suffix == "KEY_ROTATED":
+        assert "Your previous API key has been deactivated" in body
