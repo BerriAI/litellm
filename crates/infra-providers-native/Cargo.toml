@@ -22,6 +22,7 @@ bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
 jiff.workspace = true
+rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

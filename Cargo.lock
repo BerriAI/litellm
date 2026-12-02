@@ -4498,6 +4498,7 @@ dependencies = [
  "litellm-ports",
  "litellm-protocol",
  "litellm-util",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tokio",

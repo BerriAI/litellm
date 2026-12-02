@@ -32,5 +32,6 @@ pub(crate) mod p5_services;
 mod p5_services_media;
 mod p5_services_text;
 mod p5_spec_loader;
+mod reducto;
 mod spec;
 pub(crate) mod wire;
