@@ -47,6 +47,8 @@ const FIELD_MAX_BYTES: u64 = 64 * 1024;
 const BODY_MARGIN: u64 = 1024 * 1024;
 const PUBLIC_MAX_AGE: &str = "max-age=3600";
 const WELL_KNOWN: &str = "/.well-known/skills";
+/// The second public discovery path of the legacy gateway; it lists the same index.
+const AGENT_SKILLS_INDEX: &str = "/.well-known/agent-skills/index.json";
 
 /// Makes `edge` serve the local skill routes of `router`.
 pub fn attach(router: Router, edge: Arc<dyn SkillEdge>) -> Router {
@@ -535,6 +537,7 @@ pub struct PublicSkillsApi {
 pub fn public_router(api: PublicSkillsApi) -> Router {
     Router::new()
         .route(&format!("{WELL_KNOWN}/index.json"), get(public_index))
+        .route(AGENT_SKILLS_INDEX, get(public_index))
         .route(&format!("{WELL_KNOWN}/{{file}}"), get(public_archive))
         .with_state(Arc::new(api))
 }
