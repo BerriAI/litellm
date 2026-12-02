@@ -394,9 +394,11 @@ class _MessageCountParams:
         self,
         model: str,
         custom_tokenizer: dict | SelectTokenizerResponse | None,
+        unreadable_block_tokens: int | None = None,
     ):
         from litellm.utils import print_verbose
 
+        self.unreadable_block_tokens = unreadable_block_tokens
         actual_model: Final = _fix_model_name(model)
         if uses_legacy_message_accounting(model):
             self.tokens_per_message = 4  # every message follows <|start|>{role/name}\n{content}<|end|>\n
@@ -486,14 +488,14 @@ def messages_reach_token_count(
     threshold: int,
     tools: list[ChatCompletionToolParam] | None = None,
     use_default_image_token_count: bool = False,
-    default_token_count: int | None = None,
+    unreadable_block_tokens: int | None = None,
 ) -> bool:
     """Whether ``messages`` plus ``tools`` hold at least ``threshold`` prompt tokens for ``model``.
 
     Same arithmetic as ``token_counter(messages=..., tools=...) >= threshold``, counted one message
     at a time and stopped at the first message that crosses the threshold, so a prompt far above it
-    costs the tokenizer a few messages rather than the whole conversation. ``default_token_count`` works
-    as in ``token_counter``.
+    costs the tokenizer a few messages rather than the whole conversation. ``unreadable_block_tokens``,
+    when set, is what each top-level content block the counter cannot read adds instead of raising.
     """
     from litellm.utils import convert_list_message_to_dict
 
@@ -502,11 +504,10 @@ def messages_reach_token_count(
     new_messages: Final = cast(  # cast-ok: convert_list_message_to_dict is untyped, same as token_counter
         list[AllMessageValues], convert_list_message_to_dict(messages)
     )
-    params: Final = _MessageCountParams(model, None)
+    params: Final = _MessageCountParams(model, None, unreadable_block_tokens)
     includes_system_message: Final = any(message.get("role", None) == "system" for message in new_messages)
     per_message_counts: Final = (
-        _count_messages(params, [message], use_default_image_token_count, default_token_count)
-        for message in new_messages
+        _count_messages(params, [message], use_default_image_token_count, None) for message in new_messages
     )
     running_totals: Final = accumulate(
         per_message_counts, initial=_count_extra(params.count_function, tools, None, includes_system_message)
@@ -580,6 +581,7 @@ def _count_messages(
                     value,
                     use_default_image_token_count,
                     default_token_count,
+                    unreadable_block_tokens=params.unreadable_block_tokens,
                 )
             elif key == "search_results" and isinstance(value, list):
                 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -979,11 +981,15 @@ def _count_content_list(
     ],
     use_default_image_token_count: bool,
     default_token_count: int | None,
+    *,
+    unreadable_block_tokens: int | None = None,
 ) -> int:
     """Recursively count tokens from a list of content blocks."""
     try:
         return sum(
-            _content_block_tokens_or_default(count_function, c, use_default_image_token_count, default_token_count)
+            _content_block_tokens_or_unreadable(
+                count_function, c, use_default_image_token_count, default_token_count, unreadable_block_tokens
+            )
             for c in content_list
         )
     except Exception as e:
@@ -995,18 +1001,19 @@ def _count_content_list(
         )
 
 
-def _content_block_tokens_or_default(
+def _content_block_tokens_or_unreadable(
     count_function: TokenCounterFunction,
     c: _ContentBlock,
     use_default_image_token_count: bool,
     default_token_count: int | None,
+    unreadable_block_tokens: int | None,
 ) -> int:
     try:
         return _content_block_tokens(count_function, c, use_default_image_token_count, default_token_count)
     except Exception:
-        if default_token_count is None:
+        if unreadable_block_tokens is None:
             raise
-        return default_token_count
+        return unreadable_block_tokens
 
 
 def _content_block_tokens(

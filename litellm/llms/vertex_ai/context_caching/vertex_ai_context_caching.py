@@ -113,6 +113,7 @@ def _clears_the_cache_floor(
         messages=list(messages),
         tools=None if tools is None else list(tools),
         custom_llm_provider=custom_llm_provider,
+        unreadable_block_tokens=0,
     )
 
 
