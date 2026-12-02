@@ -39,7 +39,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::attached::AttachedPlan;
+use super::attached::{AttachedPlan, RequestEdge};
 use super::attempt::Produced;
 use super::continuity::unwrap_request;
 use super::controls::{
@@ -126,6 +126,10 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) deadline: Instant,
     /// When the request reached the gateway, for the usage event's timeline.
     pub(super) received: jiff::Timestamp,
+    /// Where the request came from, for what a pre-call operation needs of the caller.
+    pub(super) edge: Option<Arc<RequestEdge>>,
+    /// The headers the attached operations of the request add to its response.
+    pub(super) response_headers: Vec<(String, String)>,
     pub(super) trace: Option<TraceRef>,
     pub(super) streaming: bool,
     /// Whether the client asked for usage in the stream; when it did not, the usage the gateway
@@ -277,6 +281,7 @@ pub(super) type FreezeOrigin<'a> = (
     Option<TraceRef>,
     Option<InternalCall>,
     &'a [(String, String)],
+    Option<Arc<RequestEdge>>,
 );
 
 /// A call the gateway makes for another request (a guardrail, a classifier, an embedding, a
@@ -465,6 +470,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     inbound.trace,
                     internal,
                     inbound.headers.as_slice(),
+                    Some(Arc::new(RequestEdge {
+                        ctx: inbound.ctx.clone(),
+                        headers: inbound.headers.clone(),
+                    })),
                 ),
                 started,
                 principal,
@@ -715,6 +724,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 requested.group,
                 &value,
                 &guardrails,
+                &controls,
+                (origin.1, deadline, origin.6.as_deref()),
                 (&snapshot, price, max_output, priced_at),
             )
             .await?;
@@ -746,6 +757,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .checked_sub(started.elapsed())
                 .unwrap_or_else(|_| svc.clock.now()),
             trace: origin.3,
+            edge: origin.6,
+            response_headers: Vec::new(),
             streaming: E::stream(&req),
             client_usage: E::requested_usage(&req),
             keepalive: controls.keepalive_seconds,
@@ -1688,6 +1701,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             policies: f.guardrails.policies.clone(),
             response_cost: Some(Money::ZERO),
             ratelimit: ticket.headers().clone(),
+            extra: f.response_headers.clone(),
         }
     }
 }

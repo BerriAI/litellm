@@ -1273,3 +1273,15 @@ Compliance: the golden inputs are built from the rule's own branches, not taken 
 A confidential client registered at a real authorization server through the draft relay and then saved (`POST /admin/v1/mcp-server-drafts/{id}/save`) is covered only against `FakeOAuthServer`, in-memory fakes and a real PostgreSQL credential store (`http_mcp::admin_servers::a_confidential_clients_secret_is_saved_as_a_credential_of_the_server_owner`). Not run: a live DCR server that returns a `client_secret` and then accepts the saved server's per-user authorization with that secret (`client_secret_basic`, and `client_secret_post` which the gateway currently cannot select, see the ledger), and the `client_secret_expires_at` of such a client (the client row expires, the credential row does not). Needs a DCR capable authorization server (Keycloak with open registration, or a vendor MCP server).
 
 | `infra_mcp::fault_injection::adr008_s1_to_s8_on_redis_cluster` | 需要 `LITELLM_TEST_REDIS_CLUSTER_URLS`（G7）。两个 `litellm-server` 进程配置 `redis.mode = "cluster"`，跑 adr_008 S1 至 S8（持有流、未知会话 404、他实例服务并回放、他主体 404 无事件、第二条流使第一条结束）。local 模式 skip 并写 `skipped.tsv`，release 与 record 模式失败。进程写入的集群键靠 TTL 过期（单点前缀清理够不到集群） |
+
+## (number at merge) Semantic tool filter (2026-12-02, not compiled)
+
+The filter is covered only against a scripted embedding model, an in-memory index and a scripted tool source; the Redis index has its own test. Not run: a real embedding model group (context-overflow wording of each provider, which error maps to `EmbedFailure::ContextOverflow`), the Redis index under a real tool catalog, and the production tool source and embedder, which do not exist yet (see the P7 ledger).
+
+## (number at merge) Semantic tool filter production path (2026-12-02, not compiled)
+
+`SubCallRunner::embed_unbooked` and the `CatalogToolSource` classification run only against fakes: not run against a real embedding adapter (which upstream error class an over-long embedding input maps to, usage reporting of each adapter) nor against the real catalog and authorizer with a caller whose access differs from the platform's. The response headers `x-litellm-semantic-filter(-tools)` are covered by the typed pipeline only, not through a real proxy in front.
+
+## (number at merge) Semantic tool filter overflow alert (2026-12-02), accepted design gap
+
+The embedding-context-overflow alert of the semantic tool filter goes to `LogAlerts` (a structured `mcp_semantic_filter_context_overflow` warning), not to the alert router: the design defines no `AlertType` for it, so there is nothing to route. Accepted by the coordinator; an `AlertType` and its detector settings need a design decision first (design §8.10.11 asks for "退回不过滤并告警" without naming the alert).

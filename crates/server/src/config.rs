@@ -2474,7 +2474,7 @@ fn de_capabilities<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<Capabilit
         .collect::<Result<_, _>>()
         .map_err(|_| {
             de::Error::custom(
-                "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out, transform_debug)",
+                "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out, transform_debug, semantic_filter_opt_out)",
             )
         })
 }
@@ -4521,6 +4521,15 @@ pub(crate) struct McpSection {
     /// How often the stored OpenAPI documents are fetched again from their addresses.
     #[serde(deserialize_with = "de_duration")]
     pub(crate) openapi_refresh_interval: Duration,
+
+    /// How long a tool vector of the semantic tool filter stays in the embedding index after its
+    /// last write.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) semantic_filter_index_ttl: Duration,
+    /// How many vectors of one organization and embedding group a query reads back from the index.
+    pub(crate) semantic_filter_fetch_limit: usize,
+    /// The longest `x-litellm-semantic-filter-tools` response header value.
+    pub(crate) semantic_filter_tools_header_max: usize,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4551,6 +4560,9 @@ impl Default for McpSection {
             bridge_max_rounds: 10,
             health_check_interval: Duration::from_secs(5 * 60),
             openapi_refresh_interval: Duration::from_secs(60 * 60),
+            semantic_filter_index_ttl: Duration::from_secs(24 * 60 * 60),
+            semantic_filter_fetch_limit: 1000,
+            semantic_filter_tools_header_max: 150,
         }
     }
 }
@@ -4604,6 +4616,24 @@ impl McpSection {
             60,
             604_800,
         )?;
+        within(
+            "mcp.semantic_filter_fetch_limit",
+            self.semantic_filter_fetch_limit,
+            1,
+            100_000,
+        )?;
+        within(
+            "mcp.semantic_filter_tools_header_max",
+            self.semantic_filter_tools_header_max,
+            1,
+            8192,
+        )?;
+        if self.semantic_filter_index_ttl.is_zero() {
+            return Err(invalid(
+                "mcp.semantic_filter_index_ttl",
+                "must be greater than zero",
+            ));
+        }
         for (key, list) in [
             ("mcp.allowed_hosts", &self.allowed_hosts),
             ("mcp.allowed_origins", &self.allowed_origins),

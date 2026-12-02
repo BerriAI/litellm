@@ -229,6 +229,7 @@ pub(super) fn settled(
         priced_as: Some(priced_as(metering)),
         rewrite: None,
         reject: None,
+        response_headers: Vec::new(),
     }
 }
 
