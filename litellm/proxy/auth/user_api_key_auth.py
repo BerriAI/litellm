@@ -579,7 +579,9 @@ def _raise_if_jwt_may_not_call_resolved_model(model: str, valid_token: UserAPIKe
     """
     claims: Final = valid_token.jwt_claims
     agent: Final = valid_token.managed_agent_context
-    if claims is None or valid_token.token is not None or (agent is not None and agent.mode == "autonomous"):
+    if claims is None or valid_token.token is not None:
+        return
+    if agent is not None and agent.mode == "autonomous":
         return
     denial: Final = RustAuth.jwt_resolved_model_denial(claims, model, core.proxy_settings())
     if denial is not None:
