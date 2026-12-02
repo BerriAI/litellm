@@ -17,7 +17,9 @@ from litellm.types.utils import Message
 
 THINKING_TEXT_LAYOUT_KEY: Final = "thinking_text_layout"
 
-_PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset({"thinking_blocks", "citation", "input_transformations"})
+_PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset(
+    {"thinking_blocks", "citation", "input_transformations", "stop_reason", "stop_details"}
+)
 
 
 @dataclass(frozen=True, slots=True)
