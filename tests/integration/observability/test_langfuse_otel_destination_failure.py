@@ -1,6 +1,6 @@
 """The operator's collector records a failed request the same way whether or not the key or team has its own
-``langfuse_otel`` destination, and that destination's server span carries the same error stamps, when ``otel`` and
-``langfuse_otel`` are both listed and the operator has no Langfuse keys. The server span of a request whose destination
+``langfuse_otel`` destination, and that destination's server span carries the same error stamps less the operator's
+stack trace, when ``otel`` and ``langfuse_otel`` are both listed and the operator has no Langfuse keys. The server span of a request whose destination
 gets the whole trace also carries the response status, which is stamped when the response goes out"""
 
 from __future__ import annotations
@@ -222,7 +222,10 @@ def _assert_destination_reads_like_plain(
 
     assert str(operator[2]) == str(FAILURE_STATUS[failure]), operator
     assert FAILURE_SPAN not in {span["name"] for span in tenant}, [span["name"] for span in tenant]
-    assert _error_stamps(server) == operator[0], (server["attributes"], operator[0])
+    assert _error_stamps(server) == {**operator[0], STACK_TRACE: False}, (server["attributes"], operator[0])
+    assert [span["name"] for span in tenant if STACK_TRACE in span["attributes"]] == [], [
+        span["name"] for span in tenant
+    ]
 
 
 @pytest.mark.parametrize("failure", ["upstream_500", "unknown_model"])
@@ -340,6 +343,35 @@ def test_a_successful_destination_request_records_no_failure(
     ]
 
 
+@pytest.mark.parametrize("failure", ["upstream_500", "unknown_model"])
+def test_an_arize_destination_gets_the_failure_without_the_operators_stack_trace(
+    failure: Failure,
+    rig: Rig,
+    audit_sinks: SpanSinks,
+) -> None:
+    logging: Final[list[JsonValue]] = [
+        {
+            "callback_name": "arize",
+            "callback_type": "success",
+            "callback_vars": {"arize_api_key": "arize-test-key", "arize_space_id": "arize-test-space"},
+        }
+    ]
+    with rig.proxy.scenario() as scenario:
+        model: Final = _failing_model(scenario.model, failure, rig.failing_provider)
+        key: Final = scenario.key(
+            key_alias=f"arize-destination-failure-{uuid.uuid4().hex}", metadata={"logging": logging}
+        )
+        since: Final = recorded_spans(audit_sinks.arize)[0]
+
+        trace_id: Final = _expect_status(rig.proxy, key, model, FAILURE_STATUS[failure])
+        held(lambda: _trace(audit_sinks.arize, since, trace_id), _has_server_span, holding=3, seconds=40)
+        spans: Final = _trace(audit_sinks.arize, since, trace_id)
+
+    server: Final = next(span for span in spans if span["kind"] == SERVER_SPAN_KIND)
+    assert "error.type" in server["attributes"], server["attributes"]
+    assert [span["name"] for span in spans if STACK_TRACE in span["attributes"]] == [], [span["name"] for span in spans]
+
+
 def test_a_destination_outage_and_a_worker_kill_mid_burst_keep_one_failure_record_per_request(
     rig: Rig, audit_sinks: SpanSinks
 ) -> None:
@@ -429,7 +461,11 @@ def test_a_destination_outage_and_a_worker_kill_mid_burst_keep_one_failure_recor
         assert server["attributes"].get("metadata.user_api_key_team_id") == teams[side], server["attributes"]
         assert None not in (server["attributes"].get(name) for name in ERROR_ATTRIBUTES), server["attributes"]
     traces: Final = {trace for trace, _, _ in every}
-    leaked: Final = [span["name"] for span in tenant if span["trace_id"] in traces and span["name"] == FAILURE_SPAN]
+    leaked: Final = [
+        span["name"]
+        for span in tenant
+        if span["trace_id"] in traces and (span["name"] == FAILURE_SPAN or STACK_TRACE in span["attributes"])
+    ]
     assert leaked == [], leaked
     tenant_servers: Final = Counter(span["trace_id"] for span in tenant if span["kind"] == SERVER_SPAN_KIND)
     assert [trace for trace, side, _ in after if side and tenant_servers[trace] != 1] == [], tenant_servers
