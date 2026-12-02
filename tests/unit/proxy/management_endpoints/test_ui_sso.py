@@ -6,13 +6,14 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Final
+from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import email_validator
 import httpx
 import pytest
 import respx
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from pydantic import SecretStr, ValidationError
 
 import litellm
@@ -11342,25 +11343,30 @@ async def test_cli_login_on_a_password_login_proxy_returns_to_the_cli_login_afte
     """Regression: on a proxy with username/password login, a Claude Code gateway or `lite login`
     sign-in sent the browser to the login form with nothing to bring it back, so it landed on the
     dashboard and the CLI waited until it timed out."""
-    from litellm.proxy.management_endpoints.ui_sso import read_return_to_cookie
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=_cli_flow_cache(),
+        cookies={},
+        general_settings={"allow_cli_sso_verification_uri_complete": verification_uri_complete},
+        user_code=_CLI_USER_CODE,
+    )
 
-    with patch("litellm.proxy.proxy_server.master_key", MASTER_KEY):
-        response = await _cli_sign_in_on_a_proxy_without_sso(
-            cli_cache=_cli_flow_cache(),
-            cookies={},
-            general_settings={"allow_cli_sso_verification_uri_complete": verification_uri_complete},
-            user_code=_CLI_USER_CODE,
-        )
-        assert response.status_code == 303
-        assert response.headers["location"] == "http://localhost:4000/ui/login"
-        sealed = next(
-            cookie.split("litellm_cp_return_to=", 1)[1].split(";", 1)[0]
-            for cookie in response.headers.getlist("set-cookie")
-            if cookie.startswith("litellm_cp_return_to=")
-        )
-        resumed_request = MagicMock(spec=Request)
-        resumed_request.cookies = {"litellm_cp_return_to": sealed}
-        assert read_return_to_cookie(resumed_request) == expected_return_to
+    assert response.status_code == 303
+    assert _login_form_return_path(response) == expected_return_to
+
+
+@pytest.mark.asyncio
+async def test_abandoned_cli_login_on_a_password_login_proxy_leaves_nothing_for_the_next_dashboard_sign_in():
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(cli_cache=_cli_flow_cache(), cookies={})
+
+    assert not [
+        cookie for cookie in response.headers.getlist("set-cookie") if cookie.startswith("litellm_cp_return_to=")
+    ]
+
+
+def _login_form_return_path(response: Response) -> str:
+    location: Final = urlparse(response.headers["location"])
+    assert f"{location.scheme}://{location.netloc}{location.path}" == "http://localhost:4000/ui/login"
+    return parse_qs(location.query)["redirect_to"][0]
 
 
 @pytest.mark.asyncio
@@ -11450,22 +11456,22 @@ async def test_cli_login_on_a_password_login_proxy_signs_a_user_with_no_role_in_
 
 
 @pytest.mark.asyncio
-async def test_cli_login_on_a_password_login_proxy_refuses_a_session_that_must_reset_its_password():
+async def test_cli_login_on_a_password_login_proxy_sends_a_session_that_must_reset_its_password_to_change_it():
     cli_cache: Final = _cli_flow_cache()
 
-    with pytest.raises(HTTPException) as exc:
-        await _cli_sign_in_on_a_proxy_without_sso(
-            cli_cache=cli_cache,
-            cookies={"token": _dashboard_session_cookie("u-invited")},
-            session_key=UserAPIKeyAuth(
-                user_id="u-invited",
-                expires="2099-01-01T00:00:00+00:00",
-                metadata={"password_reset_required": True},
-            ),
-            users=UserTable(user_row("u-invited", "invited@example.com")),
-        )
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": _dashboard_session_cookie("u-invited")},
+        session_key=UserAPIKeyAuth(
+            user_id="u-invited",
+            expires="2099-01-01T00:00:00+00:00",
+            metadata={"password_reset_required": True},
+        ),
+        users=UserTable(user_row("u-invited", "invited@example.com")),
+    )
 
-    assert exc.value.status_code == 403
+    assert response.status_code == 303
+    assert response.headers["location"] == "http://localhost:4000/ui/change-password/"
     assert _stored_cli_flow(cli_cache)["sso_complete"] is False
 
 
@@ -11481,7 +11487,7 @@ async def test_cli_login_on_a_password_login_proxy_sends_an_expired_session_back
     )
 
     assert response.status_code == 303
-    assert response.headers["location"] == "http://localhost:4000/ui/login"
+    assert _login_form_return_path(response) == f"/sso/key/generate?source=litellm-cli&key={_CLI_LOGIN_ID}"
     assert _stored_cli_flow(cli_cache)["sso_complete"] is False
 
 

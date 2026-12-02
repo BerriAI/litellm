@@ -1315,21 +1315,28 @@ async def google_login(
             prisma_client=prisma_client,
             cli_sso_session_cache=cli_sso_session_cache,
         )
-    resume_to: Final = (
-        return_to
-        if cli_login is None
-        else _cli_sso_sign_in_return_path(request=request, key=cli_login[0], prefill_user_code=prefill_user_code)
-    )
+    if cli_login is not None:
+        cli_return_path: Final = _cli_sso_sign_in_return_path(
+            request=request, key=cli_login[0], prefill_user_code=prefill_user_code
+        )
+        return _login_form_redirect(
+            f"{base_url}/ui/login?{urlencode({'redirect_to': cli_return_path})}", clear_session=session is None
+        )
     signed_in: Final = session is not None and session[0] == session[1].user_id
-    login_response: Final = RedirectResponse(
-        url=f"{base_url}/login/resume" if signed_in and resume_to is not None else f"{base_url}/ui/login",
-        status_code=303,
+    login_response: Final = _login_form_redirect(
+        f"{base_url}/login/resume" if signed_in and return_to is not None else f"{base_url}/ui/login",
+        clear_session=return_to is not None and session is None,
     )
-    if resume_to is not None and session is None:
-        login_response.delete_cookie("token")
-        login_response.delete_cookie("token", path=f"{get_server_root_path().rstrip('/')}/ui")
-    _persist_return_to_cookie(login_response, resume_to, request)
+    _persist_return_to_cookie(login_response, return_to, request)
     return login_response
+
+
+def _login_form_redirect(url: str, *, clear_session: bool) -> RedirectResponse:
+    response: Final = RedirectResponse(url=url, status_code=303)
+    if clear_session:
+        response.delete_cookie("token")
+        response.delete_cookie("token", path=f"{get_server_root_path().rstrip('/')}/ui")
+    return response
 
 
 def _cli_sso_sign_in_return_path(*, request: Request, key: str, prefill_user_code: str | None) -> str:
@@ -2796,11 +2803,10 @@ async def _complete_cli_sso_from_browser_session(
     prefill_user_code: str | None,
     prisma_client: PrismaClient,
     cli_sso_session_cache: DualCache,
-) -> HTMLResponse:
+) -> HTMLResponse | RedirectResponse:
     if RouteChecks.password_reset_required(session_key):
-        raise HTTPException(
-            status_code=403,
-            detail="This account must change its password first. Change it in the Admin UI, then run the CLI login again",
+        return RedirectResponse(
+            url=f"{get_custom_url(str(request.base_url)).rstrip('/')}/ui/change-password/", status_code=303
         )
     user_row: Final = await UserRepository(prisma_client).table.find_unique(
         where={"user_id": _require_sso_user_id(session_key.user_id)}
