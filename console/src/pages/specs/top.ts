@@ -91,10 +91,7 @@ export const topSpecs: Readonly<Record<string, PageSpec>> = {
         ],
       }),
     ],
-    client_config: unavailable('/admin/v1/me/mcp-servers/{id}/client-config'),
-  },
-  'mcp-oauth-callback': {
-    exchange_and_close: unavailable('/admin/v1/mcp-oauth/callback'),
+    client_config: widget('client_config'),
   },
   model_hub: {
     public_catalog_cards: unavailable('/public/model_hub'),

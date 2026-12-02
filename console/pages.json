@@ -188,20 +188,6 @@
       ]
     },
     {
-      "id": "mcp-oauth-callback",
-      "path": "/mcp/oauth/callback",
-      "group": "top",
-      "requires": [],
-      "gated": [],
-      "functions": [
-        "exchange_and_close"
-      ],
-      "api": [],
-      "depends": [
-        "P7"
-      ]
-    },
-    {
       "id": "model_hub",
       "path": "/model_hub",
       "group": "top",

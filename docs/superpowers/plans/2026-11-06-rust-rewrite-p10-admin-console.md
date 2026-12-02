@@ -1349,7 +1349,7 @@
 
 ### Task 37: 顶层页面与 change-password（设计 §8.25.2 A，14 个页面加 `change-password`）
 
-**拆分（修订）。** 37a（login、onboarding、change-password、connect、mcp/oauth/callback、model_hub、model_hub_table、moyai，8 页）与 37b（chat 与 chat/api-keys、usage、models、integrations、logs、credentials，7 页），各自 `pages_top_{a,b}.rs`、一个提交。
+**拆分（修订）。** 37a（login、onboarding、change-password、connect、model_hub、model_hub_table、moyai，7 页）与 37b（chat 与 chat/api-keys、usage、models、integrations、logs、credentials，7 页），各自 `pages_top_{a,b}.rs`、一个提交。
 
 **Files:** `console/src/pages/{login, onboarding, chat, chat_api_keys, chat_usage, chat_models, chat_integrations, chat_logs, chat_credentials, connect, mcp_oauth_callback, model_hub, model_hub_table, moyai, change-password}/`、`console/e2e/*`、`tests/test_suite/suite/console/pages_top.rs`
 
@@ -1368,7 +1368,6 @@
 | `chat/logs` | `my_request_logs` | `request_logs:read` 自己 | 无 | 无 |
 | `chat/credentials` | `list_connections`、`start_device_flow`、`poll_states`、`disconnect` | 自己 | 无 | P5 |
 | `connect` | `pick_server`、`per_server_oauth_or_byok`、`client_config` | 自己 | 无 | P7 |
-| `mcp/oauth/callback` | `exchange_and_close` | 无 | 无 | P7 |
 | `model_hub`、`model_hub_table` | `public_catalog_cards`、`table_view`、`works_without_login_when_enabled` | 无 | 无 | P9 |
 | `moyai` | `flag_gated_connect_code`（OD-14，默认只显示未启用） | 无 | 无 | A.4 |
 | `change-password` | `change_password` | 已登录 | 无 | P6 |
@@ -1641,7 +1640,7 @@
   - `p10_closure::every_admin_route_requires_authentication_except_the_public_list`、`p10_closure::every_admin_route_uses_admin_caller`（静态读取 `crates/api-http/src/admin` 源码，除 P6 公共面外无自建凭证提取）。
   - `p10_closure::every_list_route_clamps_limit_and_uses_opaque_cursors`。
   - `p10_closure::money_comes_only_from_spend_tables`（静态）。
-  - `p10_closure::console_pages_matrix_is_complete`（`pages.json` 的 53 个页面各有 vitest 文件、e2e spec 文件，功能键与测试名一一对应，页面名集合等于设计 A.3.11）。
+  - `p10_closure::console_pages_matrix_is_complete`（`pages.json` 的 52 个页面各有 vitest 文件、e2e spec 文件，功能键与测试名一一对应，页面名集合等于设计 A.3.11）。
   - `p10_closure::single_api_authenticator_still_holds`（P6 R-9 扫描覆盖 `crates/api-http/src/admin`）。
   - `p10_closure::no_python_in_console_build_or_tests`。
 
@@ -1762,7 +1761,7 @@
 | 34 至 45 | §8.25.1 至 §8.25.3，A.3.11，A.2-g48、g50 |
 | 46、47、48 | §8.12、§4.1、路线图"阶段收尾"，设计 ADR-040 |
 
-**页面到任务（A.3.11 与 §8.25.2，每页一项验收）。** 顶层：`/login`、`/onboarding`、`/chat`、`/chat/api-keys`、`/chat/usage`、`/chat/models`、`/chat/integrations`、`/chat/logs`、`/chat/credentials`、`/connect`、`/mcp/oauth/callback`、`/model_hub`、`/model_hub_table`、`/moyai` 在 Task 37，A.3.11 列出的 `dashboard` 是 `(dashboard)` 路由组的外壳，在 Task 36。控制台 39 页：`change-password` 在 37，`api-keys`、`access-groups`、`budgets`、`organizations`、`projects`、`tag-management`、`teams`、`users` 在 38，`admin-panel` 在 39，`models-and-endpoints`、`router-settings`、`cost-tracking`、`caching`、`api-reference`、`transform-request` 在 40，`home`、`usage`、`model-insights`、`logs`、`cost-optimization`、`guardrails-monitor`、`tool-policies`、`lens` 在 41，`logging-and-alerts`、`guardrails`、`policies`、`prompts`、`mcp-servers`、`vector-stores` 在 42，`agents`、`memory`、`skills`、`workflows`、`search-tools`、`model-hub-table`、`telemetry`、`ui-theme`、`playground` 在 43。合计 1 + 8 + 1 + 6 + 8 + 6 + 9 = 39。
+**页面到任务（A.3.11 与 §8.25.2，每页一项验收）。** 顶层：`/login`、`/onboarding`、`/chat`、`/chat/api-keys`、`/chat/usage`、`/chat/models`、`/chat/integrations`、`/chat/logs`、`/chat/credentials`、`/connect`、`/model_hub`、`/model_hub_table`、`/moyai` 在 Task 37，A.3.11 列出的 `dashboard` 是 `(dashboard)` 路由组的外壳，在 Task 36。控制台 39 页：`change-password` 在 37，`api-keys`、`access-groups`、`budgets`、`organizations`、`projects`、`tag-management`、`teams`、`users` 在 38，`admin-panel` 在 39，`models-and-endpoints`、`router-settings`、`cost-tracking`、`caching`、`api-reference`、`transform-request` 在 40，`home`、`usage`、`model-insights`、`logs`、`cost-optimization`、`guardrails-monitor`、`tool-policies`、`lens` 在 41，`logging-and-alerts`、`guardrails`、`policies`、`prompts`、`mcp-servers`、`vector-stores` 在 42，`agents`、`memory`、`skills`、`workflows`、`search-tools`、`model-hub-table`、`telemetry`、`ui-theme`、`playground` 在 43。合计 1 + 8 + 1 + 6 + 8 + 6 + 9 = 39。
 
 **核对范围与结论。** 范围：路线图 P10 节全部条目（覆盖项、Aria、Phase 0 Task 19 转来的两条安全约束、P2 转来的五项、入口与退出条件）、设计 §6.2、§8.7.1、§8.11 与 §8.11.1 至 §8.11.9 的每个资源行、§8.23.18、§8.25.1 至 §8.25.3、§8.26.1 至 §8.26.7、§8.16 中 P10 的五个任务、§9 管理面与请求日志表、附录 A.2 的 g26、g27、g28、g29、g32、g33、g34、g35、g38、g42、g48 全组与 g49、g50 中归 P10 的行、A.3.11 的 14 个顶层页面与 39 个控制台页面，以及 P3 至 P8 计划中写明"归 P10"的转来项。结论：正向与反向两个方向均无未处理项，没有凭空任务。有显式拆出的项：`mcp-openapi-specs` 与全部 `mcp-*`、`tools`、`oauth-clients`（P7 已含，路线图把 `mcp-openapi-specs` 登记给 P7，与任务说明不同，以 P7 计划与路线图为准）、集成与告警与 guardrail 资源（P8）、prompts、policies、agents 等平台资源（P9）。修订后仍待设计方决定的开放决策 14 个（见开放决策表的状态段），其中 OD-1（Playwright 与 Chromium 安装）影响全部页面任务的验收口径，其余只改单个任务。
 
@@ -1845,7 +1844,7 @@
 | 33 | done | org 覆盖仅 `request-logging`（只收紧）；从未写入的设置 404（D21） |
 | 34、35 | done | rust-embed 已加；`console/dist` 缺省 `allow_missing` |
 | 36 | done | 导航由 `/me` 的 `permissions` 与 `features` 驱动 |
-| 37 | partial | 见下表"控制台未提供的功能键"（`connect` 的 `client_config`、`mcp-oauth-callback` 的 `exchange_and_close`、`model_hub` 与 `model_hub_table` 三键、`chat` 的 `mcp_attach`、`moyai`） |
+| 37 | partial | 见下表"控制台未提供的功能键"（`model_hub` 与 `model_hub_table` 三键、`moyai`） |
 | 38 | partial | `access-groups` 的 `group_budget`、`budgets` 的 `referrers_update_together`、`organizations` 的 `teams_under_org`、`projects` 的 `model_quota`、`teams` 的 `team_keys` |
 | 39 | partial | `admin-panel` 的 `plugin_list_and_enable`（`/ui-plugins` 无路由；`/plugins` 是请求插件） |
 | 40 | partial | `models-and-endpoints` 的 `smart_router_config_test_validate`（`router-profiles` 归 P9）；`api-reference` 读捆绑的两份文档，不读 `GET /admin/v1/openapi.json`（无此路由） |
