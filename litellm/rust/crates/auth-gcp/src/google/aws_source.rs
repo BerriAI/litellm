@@ -7,7 +7,10 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::SystemTime};
 
-use google_cloud_auth::credentials::subject_token::{self, SubjectToken, SubjectTokenProvider};
+use google_cloud_auth::credentials::{
+    impersonated,
+    subject_token::{self, SubjectToken, SubjectTokenProvider},
+};
 use http::{
     HeaderMap, HeaderName, HeaderValue,
     header::{AUTHORIZATION, HOST},
@@ -17,13 +20,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    builders::{build_sts_exchange, programmatic},
-    credentials::ExternalAccountInfo,
+    builders::{build, build_sts_exchange, programmatic},
+    credentials::{ExternalAccountInfo, target_principal},
     environment::{GoogleEnvironment, SystemGoogleEnvironment},
-    failure::{GoogleLoginFailure, PythonException, REFRESH_FAILED},
+    failure::{GoogleLoginFailure, PythonException, REFRESH_FAILED, UNLOADABLE_CREDENTIALS},
     legacy,
 };
-use crate::{GcpTokenSource, identity::SdkJson};
+use crate::{
+    GcpTokenSource,
+    constants::CLOUD_PLATFORM_SCOPE,
+    identity::{SdkCredentials, SdkJson},
+};
 
 const DEFAULT_VERIFICATION_URL: &str =
     "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15";
@@ -162,15 +169,51 @@ pub(crate) fn load_shared(
     }
     let impersonated = ImpersonatedAccount::deserialize(configured).ok()?;
     let account = AwsAccount::parse_typed(&impersonated.source_credentials)?;
-    Some(login(account).map(|source| {
-        legacy::impersonated_at(
-            source,
-            &impersonated.service_account_impersonation_url,
-            impersonated.delegates,
-            None,
-            environment.clone(),
-        )
-    }))
+    let url = impersonated.service_account_impersonation_url.as_str();
+    let principal = target_principal(url).filter(|_| legacy::sdk_impersonates_at(url));
+    Some(
+        match (principal, &account.service_account_impersonation_url) {
+            (Some(principal), None) => {
+                impersonated_by_sdk(account, principal, impersonated.delegates, &environment)
+            }
+            _ => login(account).map(|source| {
+                legacy::impersonated_at(
+                    source,
+                    url,
+                    impersonated.delegates,
+                    None,
+                    environment.clone(),
+                )
+            }),
+        },
+    )
+}
+
+/// `account` impersonating `principal` through `delegates`, by Google's Rust SDK as it
+/// impersonates from a credentials file on its own host.
+fn impersonated_by_sdk(
+    account: AwsAccount,
+    principal: &str,
+    delegates: Option<Vec<String>>,
+    environment: &Arc<dyn GoogleEnvironment>,
+) -> Result<Arc<dyn GcpTokenSource>, GoogleLoginFailure> {
+    let unusable = PythonException::DefaultCredentials;
+    let info = account.to_info();
+    let subject = SignedCallerIdentity {
+        source: account.credential_source,
+        audience: account.audience,
+        environment: environment.clone(),
+    };
+    let source = programmatic(&info, subject, unusable)?
+        .with_scopes([CLOUD_PLATFORM_SCOPE])
+        .build()
+        .map_err(|_| GoogleLoginFailure::new(unusable, UNLOADABLE_CREDENTIALS))?;
+    let builder =
+        impersonated::Builder::from_source_credentials(source).with_target_principal(principal);
+    let builder = delegates.into_iter().fold(builder, |builder, delegates| {
+        builder.with_delegates(delegates)
+    });
+    build(SdkCredentials::ImpersonatedFrom(builder), unusable)
 }
 
 /// The subject token of an AWS source: a GetCallerIdentity request signed with the credentials
