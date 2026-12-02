@@ -6183,7 +6183,6 @@ def _azure_case_from_gpt_6_1_sol(
     base: CostTrackingTestCase, name: str, model: str, response_model: str, expected: ExactExpected
 ) -> CostTrackingTestCase:
     old: Final = "gpt-6.1-sol-2026-09-29"
-    new: Final = "gpt-6.2-sol-2026-11-17"
     response: Final = (
         base.response.model_copy(
             update={"frames": tuple(frame.replace(old, response_model) for frame in base.response.frames)}
@@ -6340,9 +6339,41 @@ AZURE_GPT_6_1_TERRA_RESPONSES_STREAM: Final = _responses_stream_case(
     14,
     include_content_filters=True,
 )
+_AZURE_GPT_6_SOL_TOOL_CALL_REQUEST_WITHOUT_EFFORT: Final[dict[str, JsonValue]] = {
+    **{key: value for key, value in AZURE_GPT_6_SOL_TOOL_CALL.request.items() if key != "reasoning_effort"},
+    "allowed_openai_params": ["tool_choice"],
+}
+AZURE_GPT_6_2_SOL_TOOL_CALL: Final = AZURE_GPT_6_SOL_TOOL_CALL.model_copy(
+    update={
+        "name": "azure-gpt-6.2-sol-tool_call",
+        "model": "azure/gpt-6.2-sol",
+        "request": _AZURE_GPT_6_SOL_TOOL_CALL_REQUEST_WITHOUT_EFFORT,
+        "response": _response_for_model(
+            cast(JsonResponse, AZURE_GPT_6_SOL_TOOL_CALL.response), "gpt-6.2-sol-2026-11-17"
+        ),
+        "expected": ExactExpected(
+            spend=0.01053, input_cost=0.004968, output_cost=0.005562, prompt_tokens=1840, completion_tokens=412
+        ),
+    }
+)
+AZURE_GPT_6_1_TERRA_TOOL_CALL: Final = AZURE_GPT_6_SOL_TOOL_CALL.model_copy(
+    update={
+        "name": "azure-gpt-6.1-terra-tool_call",
+        "model": "azure/gpt-6.1-terra",
+        "request": _AZURE_GPT_6_SOL_TOOL_CALL_REQUEST_WITHOUT_EFFORT,
+        "response": _response_for_model(
+            cast(JsonResponse, AZURE_GPT_6_SOL_TOOL_CALL.response), "gpt-6.1-terra-2026-10-26"
+        ),
+        "expected": ExactExpected(
+            spend=0.00741, input_cost=0.003496, output_cost=0.003914, prompt_tokens=1840, completion_tokens=412
+        ),
+    }
+)
 
 CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     AZURE_GPT_6_1_TERRA_INPUT_TEXT,
+    AZURE_GPT_6_1_TERRA_TOOL_CALL,
+    AZURE_GPT_6_2_SOL_TOOL_CALL,
     AZURE_GPT_6_1_TERRA_STREAM,
     AZURE_GPT_6_1_TERRA_REASONING,
     AZURE_GPT_6_1_TERRA_CACHE_READ,
