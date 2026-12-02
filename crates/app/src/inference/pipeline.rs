@@ -46,6 +46,7 @@ use super::attempt::Produced;
 use super::continuity::unwrap_request;
 use super::controls::{
     CallPolicy, bypass, cache_controls, call_policy, control_context, keyed_controls,
+    with_agentic_cli_default,
 };
 use super::prompt::ExpandedPrompt;
 use super::services::PipelineServices;
@@ -607,6 +608,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
+        let controls = with_agentic_cli_default(controls, &settings, origin.5);
         let guardrails = if origin.4.is_some() {
             BoundGuardrails::none()
         } else {

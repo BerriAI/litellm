@@ -305,3 +305,55 @@ async fn request_fallbacks_are_honoured_only_in_a_group_that_opted_in() {
     })
     .await;
 }
+
+fn user_agent(value: &str) -> Vec<(String, String)> {
+    vec![("User-Agent".to_owned(), value.to_owned())]
+}
+
+#[test]
+fn agentic_cli_requests_drop_unsupported_parameters_unless_the_group_or_the_client_says_otherwise()
+{
+    use litellm_app::inference::controls::with_agentic_cli_default;
+    use litellm_domain::router::policy::RoutingPolicy;
+
+    use crate::app::router::fixture::settings;
+
+    let on = settings(RoutingPolicy::default());
+    let off = settings(RoutingPolicy {
+        agentic_cli_drop_params: false,
+        ..RoutingPolicy::default()
+    });
+    let plain = parse_controls(&[], None).unwrap();
+    for (client, agent) in [
+        ("claude code", "claude-code/2.0.1"),
+        ("claude cli", "claude-cli/1.0"),
+        ("codex", "codex_cli_rs/0.5"),
+    ] {
+        let served = with_agentic_cli_default(plain.clone(), &on, &user_agent(agent));
+        assert_eq!(
+            served.drop_params,
+            Some(true),
+            "{client}: dropping is the default"
+        );
+        let kept = with_agentic_cli_default(plain.clone(), &off, &user_agent(agent));
+        assert_eq!(kept.drop_params, None, "{client}: the group turned it off");
+    }
+    for agent in ["curl/8.0", "Mozilla/5.0", "openai-python/1.0", "cursor/0.4"] {
+        let other = with_agentic_cli_default(plain.clone(), &on, &user_agent(agent));
+        assert_eq!(
+            other.drop_params, None,
+            "{agent} is not an agentic CLI of the row"
+        );
+    }
+    assert_eq!(
+        with_agentic_cli_default(plain.clone(), &on, &[]).drop_params,
+        None
+    );
+    let explicit = parsed(json!({"drop_params": false}));
+    let refused = with_agentic_cli_default(explicit, &on, &user_agent("codex_cli_rs/0.5"));
+    assert_eq!(
+        refused.drop_params,
+        Some(false),
+        "the client's own value wins"
+    );
+}
