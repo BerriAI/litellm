@@ -271,20 +271,11 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
                 )
         return response
 
-    async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> str | None:
-        try:
-            if response.strip():
-                await self.async_make_request(
-                    text=response,
-                )
-            return None
-        except HTTPException as e:
-            import json
-
-            from litellm.proxy.common_request_processing import sse_error_payload
-
-            error_returned: Final = json.dumps({"error": sse_error_payload(e)[1]})
-            return f"data: {error_returned}\n\n"
+    async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        if response.strip():
+            await self.async_make_request(
+                text=response,
+            )
 
 
 def _message_content_to_text(content: object) -> str:
