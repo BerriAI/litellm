@@ -119,6 +119,19 @@ pub const RESERVED_CODES: &[&str] = &[
     "conversation_not_supported",
     "cache_control_forbidden",
     "pdf_too_large_for_inline_extraction",
+    "prompt_render_error",
+    "prompt_source_unavailable",
+    "policy_unresolvable",
+    "smart_route_target_forbidden",
+    "session_state_lost",
+    "sandbox_unavailable",
+    "harness_install_failed",
+    "turn_in_progress",
+    "sandbox_budget_exceeded",
+    "streaming_not_supported",
+    "queue_full",
+    "no_deployments_with_tag_routing",
+    "no_deployments_with_provider_budget_routing",
 ];
 
 /// The error dialect of the endpoint that was called.
