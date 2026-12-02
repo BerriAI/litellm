@@ -461,6 +461,10 @@ def cost_map_backend_model(deployment: Deployment) -> str:
     params_base_model: Final = base_model_for_pricing(params.get("base_model"))
     if params_base_model:
         return params_base_model
+    return _invoked_cost_map_model(deployment, params)
+
+
+def _invoked_cost_map_model(deployment: Deployment, params: Mapping[str, object]) -> str:
     model: Final = deployment.litellm_params.model
     invoked_model: Final = params.get("model_id")
     if isinstance(invoked_model, str) and invoked_model and _bedrock_profile(params, model):
@@ -475,10 +479,28 @@ def cost_map_backend_model(deployment: Deployment) -> str:
 
 def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str | None:
     model: Final = deployment.litellm_params.model
-    if not is_bedrock_application_inference_profile_arn(model):
+    extra_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_extra or {})
+    profile_arn: Final = next(
+        (
+            candidate
+            for candidate in (model, extra_params.get("model_id"))
+            if isinstance(candidate, str) and is_bedrock_application_inference_profile_arn(candidate)
+        ),
+        None,
+    )
+    if profile_arn is None:
         return None
     params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
-    if not _bedrock_profile(params, model) or base_model_declares_rates(cost_map_backend_model(deployment), "bedrock"):
+    if not _bedrock_profile(params, model):
+        return None
+    params_base_model: Final = params.get("base_model")
+    base_model_field, billed_base_model = (
+        ("litellm_params.base_model", params_base_model)
+        if isinstance(params_base_model, str)
+        else ("model_info.base_model", deployment.model_info.base_model)
+    )
+    billed_model: Final = base_model_for_pricing(billed_base_model) or _invoked_cost_map_model(deployment, params)
+    if base_model_declares_rates(billed_model, "bedrock"):
         return None
     custom_pricing: Final = {
         field: value
@@ -489,9 +511,9 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
         return None
     model_name: Final = deployment.model_info.team_public_model_name or deployment.model_name
     warning: Final = (
-        f"Deployment '{model_name}' calls the Bedrock application inference profile '{model}' with no "
-        "model_info.base_model that litellm can price. The profile ARN does not name a model, so litellm records $0 "
-        "spend for these calls. Set model_info.base_model to the cost map id of the model the profile was copied "
+        f"Deployment '{model_name}' calls the Bedrock application inference profile '{profile_arn}' with no "
+        f"{base_model_field} that litellm can price. The profile ARN does not name a model, so litellm records $0 "
+        f"spend for these calls. Set {base_model_field} to the cost map id of the model the profile was copied "
         "from, such as us.<model id> for a copy of a cross-region inference profile, to track their cost. "
         "base_model also decides which request params litellm sends for that model."
     )

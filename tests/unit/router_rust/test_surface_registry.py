@@ -9,7 +9,7 @@ from litellm.types.router import Deployment
 
 PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a5md7k8bk571"
 SYSTEM_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-haiku-5-5"
-UNPRICED_HINT: Final = "model_info.base_model"
+UNPRICED_HINT: Final = "records $0 spend"
 
 
 def _unpriced_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -106,6 +106,70 @@ def test_a_deployment_litellm_can_price_loads_without_the_warning(
         Router(model_list=[_profile_deployment("claude-arn", litellm_params, model_info)])
 
     assert _unpriced_warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("litellm_params_base_model", "model_info_base_model", "named_field"),
+    [
+        ("anthropic.claude-haiku-5-5-typo", "us.anthropic.claude-haiku-5-5", "litellm_params.base_model"),
+        (PROFILE_ARN, "us.anthropic.claude-haiku-5-5", "litellm_params.base_model"),
+        ("us.anthropic.claude-haiku-5-5", "anthropic.claude-haiku-5-5-typo", None),
+        (None, "us.anthropic.claude-haiku-5-5", None),
+        (None, "anthropic.claude-haiku-5-5-typo", "model_info.base_model"),
+    ],
+    ids=[
+        "unpriced-litellm_params-over-priced-model_info",
+        "profile-arn-litellm_params-over-priced-model_info",
+        "priced-litellm_params-over-unpriced-model_info",
+        "priced-model_info-only",
+        "unpriced-model_info-only",
+    ],
+)
+def test_the_warning_fires_exactly_when_calls_log_zero_spend_and_names_the_base_model_that_wins(
+    litellm_params_base_model: str | None,
+    model_info_base_model: str,
+    named_field: str | None,
+    caplog: pytest.LogCaptureFixture,
+):
+    base_model_param: Final = {} if litellm_params_base_model is None else {"base_model": litellm_params_base_model}
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router: Final = Router(
+            model_list=[
+                _profile_deployment(
+                    "claude-arn",
+                    {"model": f"bedrock/converse/{PROFILE_ARN}", **base_model_param},
+                    {"base_model": model_info_base_model},
+                )
+            ]
+        )
+    warnings: Final = _unpriced_warnings(caplog)
+
+    response: Final = router.completion(
+        model="claude-arn", messages=[{"role": "user", "content": "hi"}], mock_response="hello there"
+    )
+
+    assert (response._hidden_params["response_cost"] == 0.0) == (named_field is not None)
+    assert [named_field in warning for warning in warnings] == ([] if named_field is None else [True])
+
+
+def test_a_profile_arn_reached_through_model_id_under_a_label_the_cost_map_lacks_warns_and_logs_zero_spend(
+    caplog: pytest.LogCaptureFixture,
+):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router: Final = Router(
+            model_list=[
+                _profile_deployment("claude-label", {"model": "bedrock/converse/my-claude", "model_id": PROFILE_ARN})
+            ]
+        )
+    warnings: Final = _unpriced_warnings(caplog)
+
+    response: Final = router.completion(
+        model="claude-label", messages=[{"role": "user", "content": "hi"}], mock_response="hello there"
+    )
+
+    assert response._hidden_params["response_cost"] == 0.0
+    assert len(warnings) == 1
+    assert f"'{PROFILE_ARN}'" in warnings[0]
 
 
 def test_an_application_profile_arn_priced_through_register_model_loads_without_the_warning(
