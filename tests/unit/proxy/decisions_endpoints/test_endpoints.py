@@ -2382,6 +2382,36 @@ def test_a_multipart_systemone_request_typesafe_would_reject_is_refused_before_c
     assert not upstream.called
 
 
+
+def test_two_asset_parts_sharing_a_name_are_refused_before_any_pre_call_hook_runs(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _PreCallRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+    request: Final = {
+        **_IMAGE_REQUEST,
+        "assets": {"a": {"type": "image", "part": "asset-0"}, "b": {"type": "image", "part": "asset-0"}},
+    }
+
+    response: Final = client.post(
+        "/v1/systemone",
+        files=[
+            ("request", (None, json.dumps(request).encode(), "application/json")),
+            ("asset-0", ("a.png", _PNG, "image/png")),
+            ("asset-0", ("b.jpg", _JPEG, "image/jpeg")),
+        ],
+        headers=_IMAGES_HEADER,
+    )
+
+    assert response.status_code == 400, response.text
+    assert "asset-0" in response.text
+    assert recorder.calls == 0
+    assert not upstream.called
+
 def test_a_multipart_body_naming_a_model_outside_the_key_is_refused_by_auth(
     client: TestClient,
     typesafe_router: None,
@@ -2543,6 +2573,50 @@ def test_a_key_allowed_the_versioned_model_reaches_it_through_its_latest_alias(
         "model": versioned.removeprefix("perplexity/"),
     }
 
+
+
+class _RequesterMetadataRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requester_tags: object = None
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
+    ) -> dict:
+        self.requester_tags = next(
+            metadata["requester_metadata"].get("tags")
+            for metadata in (data.get("metadata"), data.get("litellm_metadata"))
+            if isinstance(metadata, dict) and "requester_metadata" in metadata
+        )
+        return data
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_requester_metadata_keeps_only_the_tags_the_caller_sent(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    recorder: Final = _RequesterMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    user_key: Final = "sk-jev-tagged"
+    _serve_cached_key(
+        monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), metadata={"tags": ["key-tag"]})
+    )
+    respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    request: Final = {**_IMAGE_REQUEST, "metadata": {"tags": ["request-tag"]}}
+    headers: Final = {**_IMAGES_HEADER, "authorization": f"Bearer {user_key}", "x-litellm-tags": "header-tag"}
+
+    response: Final = (
+        client.post("/v1/systemone", files=_multipart(request, ("asset-0", _PNG, "image/png")), headers=headers)
+        if body_kind == "multipart"
+        else client.post("/v1/systemone", json=_inline_image_request(request), headers=headers)
+    )
+
+    assert response.status_code == 200, response.text
+    assert recorder.requester_tags == ["request-tag"]
 
 async def _status_and_whether_the_body_was_read(multipart: httpx.Request, user_key: str) -> tuple[int, bool]:
     body_read: Final = asyncio.Event()

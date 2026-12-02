@@ -1,4 +1,5 @@
 import base64
+import copy
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -249,6 +250,9 @@ async def _inlined_form_data(data: Mapping[str, JsonValue], files: Mapping[str, 
 def _paired_form_body(
     body: Mapping[str, JsonValue], parts: tuple[tuple[str, UploadFile | str], ...]
 ) -> _FormBody | _InvalidFormBody:
+    repeated: Final = sorted(name for name, count in Counter(name for name, _ in parts).items() if count > 1)
+    if len(repeated) > 0:
+        return _InvalidFormBody(f"every part after `{_FORM_REQUEST_PART}` needs its own name, but {repeated} repeat")
     assets: Final = _form_assets(body.get("assets"))
     claimed: Final = tuple(part for asset in assets.values() if (part := _claimed_part(asset)) is not None)
     if Counter(claimed) != Counter(name for name, _ in parts):
@@ -288,7 +292,7 @@ async def _systemone_form_body(
         return _InvalidFormBody(unreadable.message)
     form_body: Final = await _form_body(await request.form())
     if isinstance(form_body, _FormBody):
-        cache_form_as_served_body(request, form_body.data)
+        cache_form_as_served_body(request, copy.deepcopy(form_body.data))
     return form_body
 
 
@@ -305,13 +309,21 @@ async def _json_request_data(
         raise await _invalid_request(raw_data={}, error=error, user_api_key_dict=user_api_key_dict, api_name=api_name)
 
 
+def _with_authorized_model(
+    sent: Mapping[str, JsonValue], authorized: Mapping[str, JsonValue]
+) -> Mapping[str, JsonValue]:
+    if "model" not in authorized:
+        return sent
+    return {**sent, "model": authorized["model"]}
+
+
 async def _request_body(
     request: Request, form_body: _SystemOneFormBody, user_api_key_dict: UserAPIKeyAuth, api_name: _ApiName
 ) -> Mapping[str, JsonValue]:
     match form_body:
-        case _FormBody(files=files):
+        case _FormBody(data=data, files=files):
             authorized_data: Final = _REQUEST_DATA_ADAPTER.validate_python(await read_request_body(request))
-            return await _inlined_form_data(authorized_data, files)
+            return await _inlined_form_data(_with_authorized_model(data, authorized_data), files)
         case _InvalidFormBody(message=message):
             raise await _invalid_request(
                 raw_data={}, error=message, user_api_key_dict=user_api_key_dict, api_name=api_name
