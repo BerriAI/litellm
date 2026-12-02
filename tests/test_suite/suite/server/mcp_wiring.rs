@@ -213,6 +213,8 @@ async fn public_catalog_limits_are_checked_offline() {
         ("public_catalog.remote_timeout", "0s".into()),
         ("public_catalog.remote_timeout", "61s".into()),
         ("public_catalog.remote_max_bytes", 10.into()),
+        ("public_catalog.cost_map_max_bytes", 10.into()),
+        ("public_catalog.cost_map_max_bytes", 300_000_000.into()),
         (
             "public_catalog.blog_posts_url",
             "http://docs.example.test/rss.xml".into(),

@@ -503,3 +503,188 @@ async fn remote_documents_go_through_the_url_policy() {
         assert!(!error.0.is_empty(), "{url}");
     }
 }
+
+/// The price table's source, counting how often each kind of read happens; `delay` holds a read
+/// open so that concurrent requests overlap it.
+struct CountingCostMap {
+    inner: PgPublicCostMap,
+    version_reads: Arc<AtomicUsize>,
+    document_reads: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+impl litellm_ports::admin::PublicCostMapSource for CountingCostMap {
+    async fn versions(
+        &self,
+    ) -> Result<Option<litellm_ports::admin::CostMapVersions>, litellm_ports::admin::ModelRepoError>
+    {
+        self.version_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.versions().await
+    }
+
+    async fn documents(
+        &self,
+    ) -> Result<Option<litellm_ports::admin::CostMapDocuments>, litellm_ports::admin::ModelRepoError>
+    {
+        self.document_reads.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        self.inner.documents().await
+    }
+}
+
+use litellm_ports::admin::PublicCostMapSource;
+
+fn counted_cost_map(
+    rig: &AdminRig,
+    delay: Duration,
+    max_bytes: usize,
+) -> (Router, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let version_reads = Arc::new(AtomicUsize::new(0));
+    let document_reads = Arc::new(AtomicUsize::new(0));
+    let app = litellm_api_http::public_catalog::router(
+        Arc::new(
+            PublicCatalog::<_, _, FakeDocument>::new(
+                PgSettingsRepo::new(&rig.base.pools),
+                Arc::new(Directory),
+                CountingCostMap {
+                    inner: PgPublicCostMap::new(&rig.base.pools),
+                    version_reads: Arc::clone(&version_reads),
+                    document_reads: Arc::clone(&document_reads),
+                    delay,
+                },
+                None,
+                None,
+                BLOG_POSTS_TTL,
+            )
+            .with_cost_map_limit(max_bytes),
+        ),
+        Arc::new(IpLimiter::new(
+            PublicRateLimit {
+                requests: 1000,
+                window: Duration::from_secs(60),
+            },
+            16,
+        )),
+        edge(&[], true, None),
+    );
+    (app, version_reads, document_reads)
+}
+
+#[tokio::test]
+async fn cost_map_is_built_once_per_versions_and_rebuilt_when_a_version_changes() {
+    let rig = AdminRig::new("public_catalog_cost_map_cache").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    set_catalog(&rig, &admin, true, None).await;
+    price_rows(&rig, &rig.base.org.to_string()).await;
+    let (app, version_reads, document_reads) = counted_cost_map(&rig, Duration::ZERO, 16 << 20);
+    for uri in [
+        "/public/litellm_model_cost_map",
+        "/public/litellm_model_cost_map",
+        "/public/litellm_model_cost_map?catalog_only=true",
+    ] {
+        let (status, _) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+    }
+    // Each request asks for the versions (a small read); the documents were read and merged once,
+    // and both forms of the table come from that one build.
+    assert_eq!(version_reads.load(Ordering::SeqCst), 3);
+    assert_eq!(document_reads.load(Ordering::SeqCst), 1);
+    // A new override version: the next request rebuilds and shows the new price, the one after
+    // that does not.
+    sqlx::query!(
+        "INSERT INTO price_override_versions (revision, content) VALUES (2, $1)",
+        json!({"model_price_overrides": {"m-a": {"input_cost_per_token": 9e-6}}})
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    let (_, merged) = get(&app, "/public/litellm_model_cost_map").await;
+    assert_eq!(merged["m-a"]["input_cost_per_token"], 9e-6);
+    assert_eq!(document_reads.load(Ordering::SeqCst), 2);
+    get(&app, "/public/litellm_model_cost_map").await;
+    assert_eq!(document_reads.load(Ordering::SeqCst), 2);
+    // A different active catalog version rebuilds as well.
+    let doc = json!({"m-c": {"mode": "chat"}});
+    let gz = litellm_util::compress::gzip(doc.to_string().as_bytes()).unwrap();
+    sqlx::query!("UPDATE catalog_versions SET is_active = false WHERE doc_kind = 'price_catalog'")
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
+    sqlx::query!(
+        "INSERT INTO catalog_versions (id, doc_kind, content_sha256, content_gz, specs_sha256,
+                                       entry_count, load_report, source, is_active)
+         VALUES ($1, 'price_catalog', $2, $3, $2, 1, '{}', 'embedded', true)",
+        litellm_infra_postgres::ids::to_uuid(ulid::Ulid::new()),
+        "b".repeat(64),
+        gz
+    )
+    .execute(&rig.base.pool)
+    .await
+    .unwrap();
+    let (_, replaced) = get(&app, "/public/litellm_model_cost_map?catalog_only=true").await;
+    assert_eq!(replaced, doc);
+    assert_eq!(document_reads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn concurrent_cost_map_misses_do_one_rebuild() {
+    let rig = AdminRig::new("public_catalog_cost_map_flight").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    set_catalog(&rig, &admin, true, None).await;
+    price_rows(&rig, &rig.base.org.to_string()).await;
+    // The read is held open long enough for every request to arrive while it runs.
+    let (app, _, document_reads) = counted_cost_map(&rig, Duration::from_millis(300), 16 << 20);
+    let requests: Vec<_> = (0..8)
+        .map(|n| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let uri = if n % 2 == 0 {
+                    "/public/litellm_model_cost_map"
+                } else {
+                    "/public/litellm_model_cost_map?catalog_only=true"
+                };
+                Req::get(uri).send(&app).await.status()
+            })
+        })
+        .collect();
+    for request in requests {
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(document_reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cost_map_over_the_size_limit_is_unavailable_never_cut_and_is_not_rebuilt_per_request() {
+    let rig = AdminRig::new("public_catalog_cost_map_limit").await;
+    rig.bootstrap().await;
+    let admin = rig.admin_browser().await;
+    set_catalog(&rig, &admin, true, None).await;
+    price_rows(&rig, &rig.base.org.to_string()).await;
+    // The test table is about a hundred bytes: a limit of ten refuses both forms.
+    let (app, _, document_reads) = counted_cost_map(&rig, Duration::ZERO, 10);
+    for uri in [
+        "/public/litellm_model_cost_map",
+        "/public/litellm_model_cost_map?catalog_only=true",
+        "/public/litellm_model_cost_map",
+    ] {
+        let resp = Req::get(uri).send(&app).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        let body = body_json(resp).await;
+        assert!(
+            body.get("m-a").is_none(),
+            "no part of the table is served: {body}"
+        );
+    }
+    assert_eq!(
+        document_reads.load(Ordering::SeqCst),
+        1,
+        "the refusal is kept for the versions"
+    );
+    // A limit that fits serves the whole table.
+    let (roomy, _, _) = counted_cost_map(&rig, Duration::ZERO, 16 << 20);
+    let (status, table) = get(&roomy, "/public/litellm_model_cost_map").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(table["m-a"]["input_cost_per_token"], 5e-6);
+}

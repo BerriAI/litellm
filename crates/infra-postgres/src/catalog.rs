@@ -431,11 +431,31 @@ fn cost_map_db(error: impl std::fmt::Display) -> litellm_ports::admin::ModelRepo
 }
 
 impl litellm_ports::admin::PublicCostMapSource for PgPublicCostMap {
-    async fn active_price_catalog(
+    async fn versions(
         &self,
-    ) -> Result<Option<serde_json::Value>, litellm_ports::admin::ModelRepoError> {
+    ) -> Result<Option<litellm_ports::admin::CostMapVersions>, litellm_ports::admin::ModelRepoError>
+    {
+        let row = sqlx::query!(
+            r#"SELECT (SELECT id FROM catalog_versions
+                        WHERE doc_kind = 'price_catalog' AND is_active) AS "catalog?",
+                      (SELECT max(revision) FROM price_override_versions) AS "overrides?""#
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(cost_map_db)?;
+        Ok(row.catalog.map(|id| litellm_ports::admin::CostMapVersions {
+            catalog: id.to_string(),
+            overrides: row.overrides.unwrap_or(0),
+        }))
+    }
+
+    async fn documents(
+        &self,
+    ) -> Result<Option<litellm_ports::admin::CostMapDocuments>, litellm_ports::admin::ModelRepoError>
+    {
         let Some(row) = sqlx::query!(
-            "SELECT content_gz FROM catalog_versions WHERE doc_kind = 'price_catalog' AND is_active"
+            "SELECT id, content_gz FROM catalog_versions
+              WHERE doc_kind = 'price_catalog' AND is_active"
         )
         .fetch_optional(&self.pool)
         .await
@@ -444,24 +464,30 @@ impl litellm_ports::admin::PublicCostMapSource for PgPublicCostMap {
             return Ok(None);
         };
         let bytes = gunzip_limited(&row.content_gz, MAX_CATALOG_BYTES).map_err(cost_map_db)?;
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(cost_map_db)
-    }
-
-    async fn global_price_overrides(
-        &self,
-    ) -> Result<serde_json::Map<String, serde_json::Value>, litellm_ports::admin::ModelRepoError>
-    {
-        let content = sqlx::query_scalar!(
-            "SELECT content FROM price_override_versions ORDER BY revision DESC LIMIT 1"
+        let catalog = serde_json::from_slice(&bytes).map_err(cost_map_db)?;
+        let overrides = sqlx::query!(
+            "SELECT revision, content FROM price_override_versions ORDER BY revision DESC LIMIT 1"
         )
         .fetch_optional(&self.pool)
         .await
         .map_err(cost_map_db)?;
-        Ok(match content.as_ref().and_then(|c| c.get(OVERRIDES_KEY)) {
-            Some(serde_json::Value::Object(entries)) => entries.clone(),
-            _ => serde_json::Map::new(),
-        })
+        let (revision, global_overrides) = match overrides {
+            Some(row) => (
+                row.revision,
+                match row.content.get(OVERRIDES_KEY) {
+                    Some(serde_json::Value::Object(entries)) => entries.clone(),
+                    _ => serde_json::Map::new(),
+                },
+            ),
+            None => (0, serde_json::Map::new()),
+        };
+        Ok(Some(litellm_ports::admin::CostMapDocuments {
+            versions: litellm_ports::admin::CostMapVersions {
+                catalog: row.id.to_string(),
+                overrides: revision,
+            },
+            catalog,
+            global_overrides,
+        }))
     }
 }

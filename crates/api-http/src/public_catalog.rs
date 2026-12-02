@@ -134,5 +134,9 @@ async fn cost_map<S: PublicCatalogFlows>(State(st): State<HubState<S>>, parts: P
         ([(name, _)], Some("false")) if name == "catalog_only" => false,
         _ => return error_reply(StatusCode::BAD_REQUEST, "invalid_query"),
     };
-    document(Ok(()), st.service.cost_map(catalog_only).await)
+    // The shared document is serialized as it is; it is several megabytes and is not copied.
+    match st.service.cost_map(catalog_only).await {
+        Ok(table) => cacheable(json_reply(StatusCode::OK, &table)),
+        Err(error) => failure(error),
+    }
 }
