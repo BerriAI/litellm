@@ -341,7 +341,15 @@ pub struct Settled<'a> {
     pub queued: &'a [ReservationOp],
 }
 
-fn queued_tokens(queued: &[ReservationOp], counter: &Counter) -> i64 {
+/// Where a counter value came from. This worker's copy already holds a queued plain increment, Redis holds no
+/// queued write until the request's post-call batch is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFrom {
+    Redis,
+    WorkerCopy,
+}
+
+fn queued_tokens(queued: &[ReservationOp], counter: &Counter, source: ReadFrom) -> i64 {
     queued
         .iter()
         .filter_map(|operation| match operation {
@@ -349,8 +357,8 @@ fn queued_tokens(queued: &[ReservationOp], counter: &Counter) -> i64 {
                 counter: queued,
                 amount,
                 ..
-            }
-            | ReservationOp::Guarded {
+            } => (queued == counter && source == ReadFrom::Redis).then_some(*amount),
+            ReservationOp::Guarded {
                 counter: queued,
                 amount,
                 ..
@@ -589,17 +597,31 @@ impl Engine {
         counter: &Counter,
         ttl: &Value,
     ) -> Result<Option<Value>, CapacityError> {
-        let value = match self.limiter.read_counter(counter, ttl).await {
-            Ok(value) => value,
+        Ok(self.sourced_counter_value(counter, ttl).await?.0)
+    }
+
+    async fn sourced_counter_value(
+        &self,
+        counter: &Counter,
+        ttl: &Value,
+    ) -> Result<(Option<Value>, ReadFrom), CapacityError> {
+        let (value, source) = match self.limiter.read_counter(counter, ttl).await {
+            Ok(value) => (value, ReadFrom::Redis),
             Err(error) => {
                 tracing::warn!(
                     "Saturation read failed in Redis, using this worker's copy: {}",
                     error.python_message()
                 );
-                self.limiter.read_local_counter(counter)?
+                (
+                    self.limiter.read_local_counter(counter)?,
+                    ReadFrom::WorkerCopy,
+                )
             }
         };
-        Ok(value.filter(|value| !value.is_null() && !value.is_object()))
+        Ok((
+            value.filter(|value| !value.is_null() && !value.is_object()),
+            source,
+        ))
     }
 
     fn model_wide(settings: &Settings, model: &str, group: &GroupInfo) -> Descriptor {
@@ -1611,14 +1633,15 @@ impl Engine {
         };
         for (holder, (descriptor, share_tokens)) in shares {
             let counter = descriptor.counter(CounterKind::Tokens);
-            let used = self
-                .counter_value(&counter, &settings.saturation_check_cache_ttl)
+            let (used, source) = self
+                .sourced_counter_value(&counter, &settings.saturation_check_cache_ttl)
                 .await?;
             let stored_tokens = match used {
                 None => 0,
                 Some(value) => number::float_of(&value)? as i64,
             };
-            let used_tokens = stored_tokens.saturating_add(queued_tokens(settled.queued, &counter));
+            let used_tokens =
+                stored_tokens.saturating_add(queued_tokens(settled.queued, &counter, source));
             let gauge = crate::host::ShareGauge {
                 model_group: model_group.to_owned(),
                 holder_kind: holder.kind,
@@ -2301,19 +2324,30 @@ mod tests {
     }
 
     #[rstest]
-    #[case::nothing_queued(Vec::new(), 0)]
-    #[case::the_settled_request(vec![refund(Some(&tokens("team", Some(100))), 60)], 60)]
+    #[case::nothing_queued(Vec::new(), ReadFrom::Redis, 0)]
+    #[case::the_settled_request(vec![refund(Some(&tokens("team", Some(100))), 60)], ReadFrom::Redis, 60)]
     #[case::a_guarded_refund_nets_against_the_charge(
         vec![refund(Some(&tokens("team", Some(100))), 60), guarded(&tokens("team", Some(100)), -15)],
+        ReadFrom::Redis,
         45
     )]
-    #[case::another_holders_counter_is_left_out(vec![refund(Some(&tokens("key", Some(100))), 60)], 0)]
+    #[case::another_holders_counter_is_left_out(
+        vec![refund(Some(&tokens("key", Some(100))), 60)],
+        ReadFrom::Redis,
+        0
+    )]
+    #[case::the_workers_copy_already_holds_the_plain_increment(
+        vec![refund(Some(&tokens("team", Some(100))), 60), guarded(&tokens("team", Some(100)), -15)],
+        ReadFrom::WorkerCopy,
+        -15
+    )]
     fn the_share_gauge_counts_what_is_still_queued_on_its_own_counter(
         #[case] queued: Vec<ReservationOp>,
+        #[case] source: ReadFrom,
         #[case] expected: i64,
     ) {
         let counter = tokens("team", Some(100)).counter(CounterKind::Tokens);
-        assert_eq!(queued_tokens(&queued, &counter), expected);
+        assert_eq!(queued_tokens(&queued, &counter, source), expected);
     }
 
     #[rstest]
