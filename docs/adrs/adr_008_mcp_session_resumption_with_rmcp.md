@@ -190,7 +190,7 @@ Tests live in `tests/test_suite/suite/infra_mcp/sessions.rs`, run on a real Redi
 |---|---|---|
 | 1 (single node) | `s1_to_s6_cross_instance_restore_and_replay`, `foreign_event_id_is_rejected_not_empty_200` (S7), `get_resume_stream_has_exactly_one_owner_across_instances` (S8) | covered (`6b8bc1278d`, `e67687532c`) |
 | 1 (cluster) | `s1_to_s8_on_redis_cluster`, plus `infra_redis::mcp::cluster_*` for the Lua scripts | skipped without `LITELLM_TEST_REDIS_CLUSTER_URLS` (live register G7, section 47). **Open** |
-| 2 | `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere` (plan Task 42, real processes) | written on `feature/mcp-interop-tests` commit `22fde9a734` (UNMERGED, real `litellm-server` processes). **Not yet run on `main`**: counts as covered only after that branch merges and the case passes |
+| 2 | `infra_mcp::fault_injection::sigkill_owner_then_resume_elsewhere` (plan Task 42, real processes) | written on `feature/mcp-interop-tests` commit `22fde9a734`, which is in the merged tree (`989c3bd317`; the case is at `tests/test_suite/suite/infra_mcp/fault_injection.rs:319`, real `litellm-server` processes). **Not yet run on the merged tree** (2026-12-02: nothing has been built or tested there): counts as covered only after the case passes |
 | 3 | `infra_mcp::fault_injection::sigterm_drain_writes_retry_and_replays` (Task 42) | written in the same commit `22fde9a734` (UNMERGED). The SIGTERM drain code itself is merged (E-ASM-40b). Same condition as test 2 |
 | 4 | `concurrent_restore_leaves_one_stream_owner` | covered in process |
 | 5 | `resume_outside_window_replays_whole_window_with_warning` | covered |
