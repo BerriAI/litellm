@@ -40,6 +40,7 @@ from litellm.llms.bedrock.common_utils import (
     BedrockError,
     apply_bedrock_invoke_structured_output,
     bedrock_capability_model,
+    bedrock_supports_per_message_output_config,
     bedrock_supports_per_turn_control,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
@@ -54,6 +55,7 @@ from litellm.llms.bedrock.common_utils import (
 from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,
+    ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA_HEADER,
     ANTHROPIC_TOOL_SEARCH_BETA_HEADER,
 )
 from litellm.types.llms.bedrock import BedrockInvokeAnthropicMessagesRequest
@@ -542,8 +544,11 @@ class AmazonAnthropicClaudeMessagesConfig(
             list[AllMessageValues],
             anthropic_messages_request["messages"],
         )
-        is_mid_conversation_output_config_used: Final = anthropic_model_info.is_mid_conversation_output_config_used(
-            outgoing_messages_typed
+        deployment_model_info: Final = _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
+        supports_per_message_output_config: Final = bedrock_supports_per_message_output_config(model, deployment_model_info)
+        is_mid_conversation_output_config_used: Final = (
+            supports_per_message_output_config
+            and anthropic_model_info.is_mid_conversation_output_config_used(outgoing_messages_typed)
         )
         user_beta_set: Final = set(get_anthropic_beta_from_headers(headers))
         beta_set: Final = set(user_beta_set)
@@ -824,11 +829,26 @@ class AmazonAnthropicClaudeMessagesConfig(
             del anthropic_messages_request["compaction"]
 
         final_request: Final = OBJECT_MAPPING_ADAPTER.validate_python(anthropic_messages_request)  # pyright: ignore[reportUnknownArgumentType]  # built from the base signature's bare dict
+        strip_body_betas: Final = (
+            filtered_betas
+            if bedrock_supports_per_message_output_config(
+                model, _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
+            )
+            else [
+                b
+                for b in filtered_betas
+                if b
+                not in {
+                    ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value,
+                    ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA_HEADER,
+                }
+            ]
+        )
         gated: Final = strip_beta_gated_native_request(
             {},
             final_request,
             final_request.get("messages"),
-            body_betas=filtered_betas,
+            body_betas=strip_body_betas,
             drop_params=getattr(litellm_params, "drop_params", None),
         )
         log_beta_gated_strips(gated.stripped, model=model, provider="bedrock_invoke")

@@ -1853,6 +1853,20 @@ def bedrock_supports_per_turn_control(model: str, model_info: Mapping[str, objec
     return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_control", "bedrock")
 
 
+_BEDROCK_NO_PER_MESSAGE_OUTPUT_CONFIG_RE: Final = re.compile(
+    r"claude-(?:opus|sonnet)-5(?!\d|[-._]\d)",
+    re.IGNORECASE,
+)
+
+
+def bedrock_supports_per_message_output_config(model: str, model_info: Mapping[str, object] | None) -> bool:
+    """Whether Bedrock accepts per-message ``messages[].output_config`` on ``model``."""
+    deployment_flag: Final = (model_info or {}).get("supports_per_turn_control")
+    if isinstance(deployment_flag, bool):
+        return deployment_flag
+    return _BEDROCK_NO_PER_MESSAGE_OUTPUT_CONFIG_RE.search(model) is None
+
+
 def supports_bedrock_prompt_cache_ttl(model: str) -> bool:
     """
     Whether Bedrock accepts a ``ttl`` ("5m"/"1h") on prompt ``cache_control``

@@ -3592,3 +3592,79 @@ async def test_bedrock_chat_fallback_to_anthropic_sends_the_tool_bedrock_cleaned
 
     (body,) = upstream.anthropic_bodies
     assert body["tools"] == [{"name": "get_weather", "input_schema": schema, **sent_extras}]
+
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/eu.anthropic.claude-opus-5",
+        "eu.anthropic.claude-opus-5",
+        "bedrock/eu.anthropic.claude-sonnet-5",
+        "us.anthropic.claude-sonnet-5",
+    ],
+)
+def test_bedrock_claude_5_strips_per_message_output_config_under_drop_params(model: str) -> None:
+    """Regression for #55737: Opus 5 / Sonnet 5 reject per-message output_config on Bedrock
+    even when per-turn-control-2026-07-01 is forwarded. Under drop_params=True, strip
+    messages[].output_config (and drop system turns emptied by the strip) via copy-on-write
+    while preserving top-level output_config."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    original_messages: Final = [
+        {"role": "user", "content": "Reply with exactly: OK"},
+        {"role": "system", "content": "Answer as briefly as possible.", "output_config": {"effort": "low"}},
+        {"role": "assistant", "content": "Hi."},
+        {"role": "system", "content": [], "output_config": {"effort": "low"}},
+        {"role": "user", "content": "Continue"},
+    ]
+    messages_snapshot: Final = copy.deepcopy(original_messages)
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=original_messages,
+        anthropic_messages_optional_request_params={
+            "max_tokens": 32,
+            "output_config": {"effort": "high"},
+        },
+        litellm_params=GenericLiteLLMParams(drop_params=True),
+        headers={"anthropic-beta": "per-turn-control-2026-07-01"},
+    )
+
+    assert result["output_config"] == {"effort": "high"}
+    assert result["messages"] == [
+        {"role": "user", "content": "Reply with exactly: OK"},
+        {"role": "system", "content": "Answer as briefly as possible."},
+        {"role": "assistant", "content": "Hi."},
+        {"role": "user", "content": "Continue"},
+    ]
+    assert original_messages == messages_snapshot
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/eu.anthropic.claude-opus-5-5",
+        "bedrock/eu.anthropic.claude-sonnet-5-5",
+    ],
+)
+def test_bedrock_claude_5_5_keeps_per_message_output_config(model: str) -> None:
+    """Claude 5.5 siblings support per-message output_config and must keep it intact."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    messages: Final = [
+        {"role": "user", "content": "Reply with exactly: OK"},
+        {"role": "system", "content": "Answer as briefly as possible.", "output_config": {"effort": "low"}},
+    ]
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 32},
+        litellm_params=GenericLiteLLMParams(drop_params=True),
+        headers={"anthropic-beta": "per-turn-control-2026-07-01"},
+    )
+
+    assert result["messages"] == messages
