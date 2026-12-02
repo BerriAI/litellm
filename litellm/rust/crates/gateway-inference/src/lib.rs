@@ -42,6 +42,7 @@ use litellm_llms::base_llm::ocr::{handler::OcrClient, settings::OcrSettings};
 use litellm_model_catalog::CostMap;
 use litellm_secrets::source::SecretSource;
 
+pub use caching::ResponseCaching;
 pub use checked::{BodyCheck, Checked};
 pub use error::{BodyError, Ended, Error};
 pub use group_usage::{GroupLimits, group_limits};
@@ -57,7 +58,7 @@ pub use routing_cache::RoutingCache;
 
 pub struct Gateway<H> {
     host: H,
-    cache: Option<Arc<dyn litellm_cache_response::ResponseCacheService>>,
+    cache: Option<ResponseCaching>,
     routing: Arc<RoutingCache>,
     /// The cost map every request reads. It starts as the bundled one.
     cost_map: Arc<ArcSwap<CostMap>>,
@@ -114,7 +115,7 @@ impl<H: Host> Gateway<H> {
         }
     }
 
-    pub fn with_cache(self, cache: Arc<dyn litellm_cache_response::ResponseCacheService>) -> Self {
+    pub fn with_cache(self, cache: ResponseCaching) -> Self {
         Self {
             cache: Some(cache),
             ..self
