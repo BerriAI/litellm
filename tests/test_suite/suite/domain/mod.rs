@@ -50,6 +50,7 @@ mod p5_training_override;
 mod passthrough;
 mod permissions;
 mod persist;
+mod marketplace;
 mod platform;
 mod policy;
 mod policy_templates;

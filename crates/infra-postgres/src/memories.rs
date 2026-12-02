@@ -3,8 +3,8 @@
 
 use litellm_domain::ids::{MemoryId, OrgId, TeamId, UserId};
 use litellm_ports::platform::{
-    MemoryChange, MemoryKeyFilter, MemoryPage, MemoryQuery, MemoryReach, MemoryRepo,
-    MemoryRepoError, NewMemory, StoredMemory,
+    AdminReach, MemoryAdminFilter, MemoryAdminRepo, MemoryChange, MemoryKeyFilter, MemoryPage,
+    MemoryQuery, MemoryReach, MemoryRepo, MemoryRepoError, NewMemory, StoredMemory,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
@@ -369,5 +369,117 @@ impl MemoryRepo for PgMemoryRepo {
         .fetch_one(&self.pool)
         .await
         .map_err(db)
+    }
+}
+
+/// The organizations of an administrator's reach as the pair every admin listing binds.
+fn reach_params(reach: &AdminReach) -> (bool, Vec<Uuid>) {
+    match reach {
+        AdminReach::All => (true, Vec::new()),
+        AdminReach::Orgs(orgs) => (false, orgs.iter().map(|org| to_uuid(org.ulid())).collect()),
+    }
+}
+
+impl MemoryAdminRepo for PgMemoryRepo {
+    async fn list_in(
+        &self,
+        reach: &AdminReach,
+        filter: &MemoryAdminFilter,
+        after: Option<MemoryId>,
+        limit: u64,
+    ) -> Result<Vec<StoredMemory>, MemoryRepoError> {
+        let (all, orgs) = reach_params(reach);
+        let prefix = filter.key_prefix.as_deref().map(like_prefix);
+        let rows = sqlx::query_as!(
+            MemoryDbRow,
+            r#"SELECT id, org_id, team_id, user_id, key, value_ciphertext, dek_team_id, metadata,
+                      created_by_user_id,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
+                      version
+                 FROM memories
+                WHERE ($1::bool OR org_id = ANY($2::uuid[]))
+                  AND ($3::uuid IS NULL OR org_id = $3)
+                  AND ($4::uuid IS NULL OR user_id = $4)
+                  AND ($5::uuid IS NULL OR team_id = $5)
+                  AND ($6::text IS NULL OR key LIKE $6 ESCAPE '\')
+                  AND ($7::uuid IS NULL OR id > $7)
+                ORDER BY id
+                LIMIT $8"#,
+            all,
+            &orgs,
+            filter.org.map(|org| to_uuid(org.ulid())),
+            filter.user.map(|user| to_uuid(user.ulid())),
+            filter.team.map(|team| to_uuid(team.ulid())),
+            prefix,
+            after.map(|id| to_uuid(id.ulid())),
+            i64::try_from(limit).map_err(db)?
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter().map(MemoryDbRow::into_memory).collect()
+    }
+
+    async fn get_by_id(&self, id: MemoryId) -> Result<Option<StoredMemory>, MemoryRepoError> {
+        let row = sqlx::query_as!(
+            MemoryDbRow,
+            r#"SELECT id, org_id, team_id, user_id, key, value_ciphertext, dek_team_id, metadata,
+                      created_by_user_id,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
+                      version
+                 FROM memories WHERE id = $1"#,
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.map(MemoryDbRow::into_memory).transpose()
+    }
+
+    async fn update_at_version(
+        &self,
+        entry: &AuditEntry,
+        id: MemoryId,
+        expected: u64,
+        change: &MemoryChange<'_>,
+    ) -> Result<Option<StoredMemory>, MemoryRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let row = sqlx::query_as!(
+            MemoryDbRow,
+            r#"UPDATE memories
+                  SET value_ciphertext = COALESCE($3, value_ciphertext),
+                      metadata = COALESCE($4, metadata),
+                      updated_at = now(), version = version + 1
+                WHERE id = $1 AND version = $2
+            RETURNING id, org_id, team_id, user_id, key, value_ciphertext, dek_team_id, metadata,
+                      created_by_user_id,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
+                      version"#,
+            to_uuid(id.ulid()),
+            i64::try_from(expected).map_err(db)?,
+            change.value_ciphertext,
+            change.metadata
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let Some(row) = row else { return Ok(None) };
+        let org = OrgId::new(from_uuid(row.org_id));
+        let team = row.team_id.map(|team| TeamId::new(from_uuid(team)));
+        audit(&mut tx, entry, "memory.update", (id, org, team)).await?;
+        tx.commit().await.map_err(db)?;
+        row.into_memory().map(Some)
+    }
+
+    async fn delete_row(
+        &self,
+        entry: &AuditEntry,
+        org: OrgId,
+        id: MemoryId,
+    ) -> Result<(), MemoryRepoError> {
+        MemoryRepo::delete(self, entry, org, id).await
     }
 }

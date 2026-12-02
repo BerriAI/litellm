@@ -5534,6 +5534,7 @@ pipeline 执行器：
   - 读：本人行，加上本人所属 team 的团队行；team_admin 可读本团队全部行；org_admin 可读本组织全部行。
   - 写：规则同旧 handler；PROXY_ADMIN 映射为 org_admin（本组织）和 platform_admin。
   - 创建时不能指定他人的 `user_id`，或自己不属于的 `team_id`（403）。
+  - **[用户裁定，管理视图的范围收窄]** 上面的 member、team_admin 读写规则只适用于数据面 `/v1/memory`（凭 virtual key，行的可见性由 key 的 org、team、user 决定）。管理 API 的 `/admin/v1/memories`（管理视图）不把这些规则带进来：它只由管理权限 `memories:read`/`memories:write` 与 `visible_scope` 决定，即平台管理员、组织管理员与平台只读角色；team_admin、project_admin、member、viewer 在管理视图一律拒绝（列表 403，单行 404，写 404）。理由：① 管理 API 的调用者是控制台会话，没有 key 的 team，§8.23.5 的"本人所属 team 行"在会话里没有唯一定义，另造一套会话作用域会形成并行的可见性规则（违反 `visible_scope` 唯一来源）；② 收窄是 fail closed，不会放宽任何访问，team_admin 与 member 仍可经数据面读写自己的行；③ 平台只读角色只读元数据，不解密 value。授权矩阵 `authz_matrix.toml` 的 Memories、Skills、ClaudeCodePlugins 行固定了这一结果。
 - 不参与推理请求，与旧系统一致。
 
 **实现回写（P9 Task 18，与代码一致）**
@@ -5543,6 +5544,8 @@ pipeline 执行器：
 - 写权限：管理员任意行，行的用户本人，纯团队行（无 `user_id`）的 team_admin。可见但不可写返回 403，不可见返回 404，PUT 一个存在但不可见的 key 返回 409。服务账号 key 创建的行只有 team，只能由 team_admin 或 org_admin 修改。
 - 创建：`user_id` 与 `team_id` 缺省为调用者的 user 与 key 的 team。非管理员指定他人 `user_id` 或不属于自己的 `team_id` 返回 403。管理员可指定本组织内的 user（有成员关系或 `home_org_id` 为本组织）与 team，否则 400 `invalid_scope`。
 - 偏差：响应没有 `updated_by`（DDL 只由 Task 1 至 3 修改，表里没有该列）。`metadata` 省略时存 JSON null 并读回 null，PUT 带 `metadata: null` 清空，省略则保持。key 最长 1024 字符且不含控制字符，value 最大 1 MiB，metadata 最大 64 KiB（设计未给数值），超限 413 `memory_too_large`，非法 key 400。`page_size` 不在 1 到 500、`page` 小于 1 或偏移溢出返回 400（旧系统为 422）。错误体不回显 key、value 与 metadata，重复 key 为 409 `memory_key_taken`。
+- **管理视图回写（`/admin/v1/memories`，§8.23.26 `memories`）**：管理 API 的读写权限就是 `memories:read` / `memories:write`（平台管理员、组织管理员、平台只读角色只读），可见范围由 `visible_scope` 决定（平台全部行，组织管理员本组织行），不另设规则；team_admin 与 member 通过数据面 `/v1/memory` 访问自己的行，管理视图对其 fail closed（列表 403，单行 404）。提供列表（`org_id`、`user_id`、`team_id`、`key_prefix` 过滤，按 id 游标分页）、单行读取、`PUT`（`If-Match`，`value` 与 `metadata`，`metadata: null` 清空）与 `DELETE`；不提供创建（创建走数据面）。列表不含 value；单行只对有写权限的角色解密 value，只读角色只见元数据。
+- **skills 与 claude-code-plugins 管理视图回写**：`/admin/v1/skills` 提供列表、读取、删除与 `PUT .../visibility`（公共索引开关，只有平台管理员，与数据面一致），上传与下载留在数据面 `/v1/skills`；回复不含 skill 正文与归档内容。`/admin/v1/claude-code-plugins` 提供 CRUD、`enable`、`disable`（替换与启停带 `If-Match`），全局插件只有 platform_admin，私有插件属其组织的 org_admin；回复里插件自身版本字段名为 `plugin_version`，`version` 是行版本。`/public/skill_hub` 只列 enabled 的全局插件的 name、版本、说明与 source，默认关闭（沿用公共模型目录的 hub 开关），经共用的 `admit_public` 按 IP 限流。
 
 ---
 
@@ -6003,6 +6006,14 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - `auth_required` 为平台级与组织级开关，语义对等（401 带 `WWW-Authenticate: Bearer`；DB 不可用时返回 503，在新系统中对应配置快照不可用）。
   - **[设计方决定]** 组织私有插件从不匿名暴露。
 - 写操作：全局插件需 platform_admin，私有插件需 org_admin。
+- **实现回写（P9 Task 49 余项，`GET /claude-code/marketplace.json`）**：
+  - **可见集合**：匿名读者只得 enabled 的全局插件。带 key 的读者（`Authorization` 等凭证头优先，否则 `?key=`）得到：enabled 的全局插件、其组织 enabled 的私有插件，以及 `grants.claude_code_plugin_id` 以该 key 的组织、team 或 project 为被授权者的 disabled 插件（所有者只能是全局或该组织）。别的组织的插件永远不在其中。
+  - **allowed 列表**：key、project、team 三层的 `allowed_plugins`，空列表不限制，非空的每一层都必须列出该插件（取交集，`domain::platform::marketplace::allowed_by_layers`）。找不到读者所属的某一层（key 与 team 不匹配、项目不属于该 team 等）时返回空目录，不是不受限。
+  - **`auth_required`**：类型化设置命名空间 `claude-code-marketplace`（`{auth_required: bool}`，不新增表；`settings.namespace` 的 CHECK 增加该值）。平台行对所有读者生效；组织行只对本组织的 key 生效，组织只能打开、不能在平台已打开时关闭（与请求日志策略的"只收紧"覆盖同一规则，`put_override`）。生效时匿名读者与放在 URL 里的 key 返回 401 带 `WWW-Authenticate: Bearer`，放在头里的有效 key 通过。设置读不出或值非法时返回 503（不猜）。
+  - **偏差一（列表的加载位置）**：`allowed_plugins` 在读取时由 `MarketplaceRepo::allowed_lists` 从 PostgreSQL 读（key、project、team 三层各一列），不放进 `Principal`。理由：目录是低频读取，`Principal` 加字段要改 key 记录、团队与项目配置快照和全部构造点，收益只是少一次查询；读不到即空目录（fail closed）。
+  - **访问组**：`access_group_members` 增加 `claude_code_plugin_id` 列（与 model_group、mcp_server、agent 四选一，CHECK 与唯一约束同步），访问组成员管理 `PUT /admin/v1/access-groups/{id}/members` 增加 `claude_code_plugin_ids`，授权不变（写访问组的权限）；全局组只能放全局插件，组织的组可放全局插件与本组织插件。目录候选在直接授权之外，还包含 disabled 插件经访问组被授予读者的组织、team 或 project 的情形，访问组的所有者必须是全局或读者的组织，插件所有者的限制与直接授权相同。
+  - **偏差三（配置读取）**：设计把"配置不可用"对应到配置快照不可用的 503；这里设置与 allowed 列表直接读 PostgreSQL（不进快照，`affects_requests` 为假），读失败同样 503。
+  - **`/public/skill_hub`**：开关就是公共模型目录的 `hub` 设置的 `public_catalog`（`HubSettingsSwitch`，同一设置源），默认关；只列 enabled 的全局插件，平台级 `auth_required` 打开时返回空列表（设计 §8.23.17 表）；经共用的 `admit_public` 按 IP 限流。
 
 ---
 

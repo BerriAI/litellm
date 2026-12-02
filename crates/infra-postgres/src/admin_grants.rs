@@ -375,7 +375,7 @@ impl GrantAdminRepo for PgGrantAdminRepo {
         id: AccessGroupId,
     ) -> Result<Vec<AccessGroupMember>, TenancyError> {
         let rows = sqlx::query!(
-            "SELECT model_group_id, mcp_server_id, agent_id FROM access_group_members
+            "SELECT model_group_id, mcp_server_id, agent_id, claude_code_plugin_id FROM access_group_members
               WHERE access_group_id = $1 ORDER BY id",
             to_uuid(id.ulid())
         )
@@ -392,6 +392,9 @@ impl GrantAdminRepo for PgGrantAdminRepo {
                 agent: r
                     .agent_id
                     .map(|a| litellm_domain::ids::AgentId::new(from_uuid(a))),
+                claude_code_plugin: r
+                    .claude_code_plugin_id
+                    .map(|p| litellm_domain::ids::ClaudeCodePluginId::new(from_uuid(p))),
             })
             .collect())
     }
@@ -466,6 +469,25 @@ impl GrantAdminRepo for PgGrantAdminRepo {
             .await
             .map_err(write_error)?;
         }
+        if let Some(plugins) = &members.claude_code_plugins {
+            let wanted: Vec<Uuid> = plugins.iter().map(|p| to_uuid(p.ulid())).collect();
+            sqlx::query!(
+                "DELETE FROM access_group_members WHERE access_group_id = $1 AND claude_code_plugin_id IS NOT NULL",
+                raw
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+            sqlx::query!(
+                "INSERT INTO access_group_members (id, access_group_id, claude_code_plugin_id)
+                 SELECT gen_random_uuid(), $1, p FROM unnest($2::uuid[]) AS p",
+                raw,
+                &wanted
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(write_error)?;
+        }
         let (owner, orgs) = owner_orgs(row.owner_org);
         record(
             &mut tx,
@@ -502,6 +524,29 @@ impl GrantAdminRepo for PgGrantAdminRepo {
             .map(|r| {
                 (
                     litellm_domain::ids::McpServerId::new(from_uuid(r.id)),
+                    r.owner_org.map(org_id),
+                )
+            })
+            .collect())
+    }
+
+    async fn claude_code_plugin_owners(
+        &self,
+        ids: &[litellm_domain::ids::ClaudeCodePluginId],
+    ) -> Result<Vec<(litellm_domain::ids::ClaudeCodePluginId, Option<OrgId>)>, TenancyError> {
+        let raw: Vec<Uuid> = ids.iter().map(|p| to_uuid(p.ulid())).collect();
+        let rows = sqlx::query!(
+            "SELECT id, owner_org FROM claude_code_plugins WHERE id = ANY($1) AND deleted_at IS NULL",
+            &raw
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    litellm_domain::ids::ClaudeCodePluginId::new(from_uuid(r.id)),
                     r.owner_org.map(org_id),
                 )
             })

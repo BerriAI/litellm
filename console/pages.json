@@ -1118,7 +1118,10 @@
       "functions": [
         "list_edit_delete_by_user_and_team"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/memories",
+        "/admin/v1/memories/{id}"
+      ],
       "depends": [
         "P9"
       ]
@@ -1135,7 +1138,15 @@
         "plugin_marketplace_register_toggle_delete",
         "hosted_skills"
       ],
-      "api": [],
+      "api": [
+        "/admin/v1/claude-code-plugins",
+        "/admin/v1/claude-code-plugins/{id}",
+        "/admin/v1/claude-code-plugins/{id}/enable",
+        "/admin/v1/claude-code-plugins/{id}/disable",
+        "/admin/v1/skills",
+        "/admin/v1/skills/{id}",
+        "/admin/v1/skills/{id}/visibility"
+      ],
       "depends": [
         "P9"
       ]
@@ -1193,7 +1204,10 @@
       "api": [
         "/admin/v1/hub-settings",
         "/admin/v1/model-groups",
-        "/admin/v1/model-groups/{id}/visibility"
+        "/admin/v1/model-groups/{id}/visibility",
+        "/admin/v1/claude-code-plugins",
+        "/admin/v1/claude-code-plugins/{id}/enable",
+        "/admin/v1/claude-code-plugins/{id}/disable"
       ],
       "depends": [
         "P9"

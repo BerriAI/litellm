@@ -35,6 +35,7 @@ bytes.workspace = true
 litellm-infra-http.workspace = true
 litellm-infra-secrets.workspace = true
 litellm-infra-redis.workspace = true
+litellm-infra-documents.workspace = true
 litellm-infra-telemetry.workspace = true
 litellm-infra-cache-memory.workspace = true
 litellm-infra-cache-semantic.workspace = true

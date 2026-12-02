@@ -15,7 +15,8 @@ use litellm_app::admin::types::{
 };
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{
-    AccessGroupId, GrantId, LimitTemplateId, McpServerId, ModelGroupId, OrgId, ProjectId, TeamId,
+    AccessGroupId, ClaudeCodePluginId, GrantId, LimitTemplateId, McpServerId, ModelGroupId, OrgId,
+    ProjectId, TeamId,
 };
 use litellm_domain::limits::LimitPolicy;
 use serde::Deserialize;
@@ -408,6 +409,11 @@ async fn read_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
             .filter_map(|m| m.mcp_server)
             .map(|id| id.to_string())
             .collect(),
+        claude_code_plugin_ids: members
+            .iter()
+            .filter_map(|m| m.claude_code_plugin)
+            .map(|id| id.to_string())
+            .collect(),
         agent_ids: members
             .iter()
             .filter_map(|m| m.agent)
@@ -471,6 +477,7 @@ async fn delete_group<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
 pub(crate) struct MembersBody {
     model_group_ids: Option<Vec<String>>,
     mcp_server_ids: Option<Vec<String>>,
+    claude_code_plugin_ids: Option<Vec<String>>,
 }
 
 async fn set_members<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
@@ -483,9 +490,12 @@ async fn set_members<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
     let version = if_match.require()?;
     let (parts, body) = req.into_parts();
     let body: MembersBody = json_body(&parts.headers, body).await?;
-    if body.model_group_ids.is_none() && body.mcp_server_ids.is_none() {
+    if body.model_group_ids.is_none()
+        && body.mcp_server_ids.is_none()
+        && body.claude_code_plugin_ids.is_none()
+    {
         return Err(AdminError::bad_request(
-            "name model_group_ids, mcp_server_ids or both",
+            "name model_group_ids, mcp_server_ids, claude_code_plugin_ids or any of them",
         ));
     }
     let members = MemberSet {
@@ -502,6 +512,14 @@ async fn set_members<Au: AdminAuthority, T: LimitTemplateFlows, G: GrantFlows>(
             .map(|ids| {
                 ids.iter()
                     .map(|m| parsed::<McpServerId>(m, "mcp_server_ids"))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?,
+        claude_code_plugins: body
+            .claude_code_plugin_ids
+            .map(|ids| {
+                ids.iter()
+                    .map(|p| parsed::<ClaudeCodePluginId>(p, "claude_code_plugin_ids"))
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?,
@@ -686,6 +704,7 @@ pub struct AccessGroupDetailView {
     pub group: AccessGroupView,
     pub model_group_ids: Vec<String>,
     pub mcp_server_ids: Vec<String>,
+    pub claude_code_plugin_ids: Vec<String>,
     pub agent_ids: Vec<String>,
 }
 

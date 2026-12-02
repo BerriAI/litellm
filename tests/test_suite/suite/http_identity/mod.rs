@@ -27,6 +27,7 @@ mod admin_request_logs;
 mod admin_samples;
 mod admin_sandbox;
 mod admin_scim;
+mod admin_platform_resources;
 mod admin_search_tools;
 mod admin_settings;
 mod admin_spend;
