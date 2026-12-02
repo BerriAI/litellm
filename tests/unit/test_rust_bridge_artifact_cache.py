@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -41,6 +43,7 @@ class CacheTools(Protocol):
     VERIFIED_RUN_NAME: str
     ARTIFACT_REQUIRED: str
     BUILD_PLATFORM: Mapping[str, str]
+    subprocess: ModuleType
 
     def fingerprint_from_hashes(
         self, input_hashes: Mapping[str, str], build_platform: Mapping[str, str] | None = None
@@ -72,6 +75,8 @@ class CacheTools(Protocol):
     ) -> tuple[tuple[Mapping[str, object], str], ...]: ...
 
     def _run_json(self, command: Sequence[str]) -> object | None: ...
+
+    def _install_directory(self, directory: Path, repository: Path) -> None: ...
 
 
 class WheelTools(Protocol):
@@ -137,6 +142,66 @@ def _assert_local_fallback(
     selected = cache.resolve_artifact(artifact, fingerprint, run, local, cache.host_platform(), _fallback_builder)
     assert selected == local
     assert (local / "local-build-used").read_text() == "built"
+
+
+def test_install_uses_uv_project_environment_before_active_virtualenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_tools: CacheTools
+) -> None:
+    repository: Final = tmp_path / "repo"
+    package_helper: Final = repository / ".github/packaging/cli_package.py"
+    package_helper.parent.mkdir(parents=True)
+    shutil.copy2(REPOSITORY / ".github/packaging/cli_package.py", package_helper)
+    (repository / "litellm/rust_bridge").mkdir(parents=True)
+
+    project_environment: Final = tmp_path / "project-environment"
+    project_python: Final = project_environment / "bin/python"
+    project_python.parent.mkdir(parents=True)
+    project_python.touch()
+    active_environment: Final = tmp_path / "active-environment"
+    active_python: Final = active_environment / "bin/python"
+    active_python.parent.mkdir(parents=True)
+    active_python.touch()
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(project_environment))
+    monkeypatch.setenv("VIRTUAL_ENV", str(active_environment))
+
+    artifact: Final = tmp_path / "artifact"
+    artifact.mkdir()
+    root_wheel: Final = artifact / "litellm-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(root_wheel, "w") as archive:
+        archive.writestr("litellm/cli/__init__.py", b"")
+        archive.writestr("litellm-1.0.dist-info/RECORD", b"")
+    (artifact / "litellm_proxy-1.0-py3-none-any.whl").write_bytes(b"gateway wheel")
+    native: Final = artifact / cache_tools.ARTIFACT_REQUIRED
+    native.parent.mkdir(parents=True)
+    native.write_bytes(b"native extension")
+
+    installs: list[tuple[str, ...]] = []
+    imports: list[tuple[str, ...]] = []
+
+    def record_install(
+        command: Sequence[str], *, cwd: Path, environment: Mapping[str, str] | None = None
+    ) -> None:
+        installs.append(tuple(command))
+
+    def record_import(
+        command: Sequence[str],
+        *,
+        cwd: Path,
+        capture_output: bool,
+        text: bool,
+        check: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        imports.append(tuple(command))
+        return subprocess.CompletedProcess(command, 0, stdout="imported.so\n", stderr="")
+
+    monkeypatch.setattr(cache_tools, "_run", record_install)
+    monkeypatch.setattr(cache_tools.subprocess, "run", record_import)
+    cache_tools._install_directory(artifact, repository)
+
+    install = next(command for command in installs if command[1:3] == ("pip", "install"))
+    python_option = install.index("--python")
+    assert install[python_option + 1] == str(project_python)
+    assert imports[0][0] == str(project_python)
 
 
 def test_rust_source_model_map_and_builder_platform_invalidate_the_key(cache_tools: CacheTools) -> None:

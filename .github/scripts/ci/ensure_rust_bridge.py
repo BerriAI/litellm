@@ -696,7 +696,13 @@ def _build_local(repository: Path, output: Path) -> None:
 
 
 def _install_directory(directory: Path, repository: Path) -> None:
-    environment: Final = Path(os.environ.get("VIRTUAL_ENV", repository / ".venv"))
+    project_environment: Final = os.environ.get("UV_PROJECT_ENVIRONMENT")
+    active_environment: Final = os.environ.get("VIRTUAL_ENV")
+    environment: Final = Path(
+        project_environment or active_environment or str(repository / ".venv")
+    )
+    if not environment.is_absolute():
+        environment = repository / environment
     python: Final = environment / "bin" / "python"
     if not python.is_file():
         raise FileNotFoundError(f"The project environment is missing {python}")
