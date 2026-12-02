@@ -1256,7 +1256,15 @@ impl Rig {
                 tasks.clone(),
             )),
             tasks,
-            prompt_cache: None,
+            prompt_cache: Some(Arc::new(
+                litellm_app::inference::PromptCacheObservations::with_keys(
+                    Arc::new(litellm_infra_redis::prompt_cache::RedisPromptCache::new(
+                        connect(&health_redis).await,
+                        KeySpace::new(health_redis.prefix()),
+                    )),
+                    vec![zeroize::Zeroizing::new(PROMPT_CACHE_KEY)],
+                ),
+            )),
         };
         let svc = Arc::new(svc);
         Rig {
@@ -1647,6 +1655,9 @@ pub(in crate::app) fn binding(edit: Edit) -> PluginBinding {
 
 /// The provider id of [`StubChat`].
 pub(crate) const STUB: &str = "stubchat";
+
+/// The key the rig fingerprints prompt-cache prefixes under.
+pub(in crate::app) const PROMPT_CACHE_KEY: [u8; 32] = [5; 32];
 
 /// The provider ids a request-shaping gate keys on, answered by a chat stub.
 pub(in crate::app) const ANTHROPIC_STUB: &str = "anthropic";

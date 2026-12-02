@@ -1887,4 +1887,54 @@ mod cache_prediction {
         assert_eq!(estimate.cache_prediction, None);
         assert_eq!(total(&estimate), dec(COLD));
     }
+
+    #[tokio::test]
+    async fn a_team_scoped_caller_never_reads_another_teams_observation() {
+        let w = world("cache_prediction_team_scope").await;
+        w.settle_write(1_000).await;
+        let admin = w.admin();
+        let team_a = TeamId::new(Ulid::new());
+        let team_admin_of_a = actor(vec![RoleGrant {
+            role: Role::TeamAdmin,
+            scope: RoleScope::Team(team_a),
+        }]);
+        let member_of_a = actor(vec![RoleGrant {
+            role: Role::Member,
+            scope: RoleScope::Team(team_a),
+        }]);
+        // The observation belongs to the team of `w.scope`, not to team A of the caller.
+        for caller in [team_admin_of_a, member_of_a] {
+            assert_eq!(
+                admin
+                    .estimate(&caller, w.ask(w.scope.team))
+                    .await
+                    .unwrap_err(),
+                AdminFailure::NotFound
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn expected_cached_tokens_never_exceed_the_input_and_the_price_is_never_negative() {
+        let w = world("cache_prediction_cap").await;
+        // 800 cached tokens are observed; the request has only 500 input tokens.
+        w.settle_write(1_000).await;
+        let mut small = w.ask(w.scope.team);
+        small.usage = Usage {
+            input_uncached: 500,
+            ..Usage::default()
+        };
+        let estimate = w
+            .admin()
+            .estimate(&org_admin_of(w.scope.org), small)
+            .await
+            .unwrap();
+        assert_eq!(
+            estimate.cache_prediction.unwrap().cached_tokens_expected,
+            500
+        );
+        // 500 cache reads at 3e-7, nothing left uncached.
+        assert_eq!(total(&estimate), dec("0.00015"));
+        assert!(total(&estimate) > Decimal::ZERO);
+    }
 }
