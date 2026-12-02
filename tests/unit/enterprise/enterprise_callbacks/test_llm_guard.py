@@ -1,9 +1,13 @@
+import json
+from collections.abc import AsyncIterator
 from typing import Final, Literal
 from unittest.mock import patch
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from litellm_enterprise.enterprise_callbacks.llm_guard import _ENTERPRISE_LLMGuard
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 from starlette.exceptions import HTTPException
 
 import litellm
@@ -276,3 +280,44 @@ async def test_streamed_chat_chunk_raises_when_llm_guard_blocks() -> None:
         await _stream_chunk_through_proxy_hooks(is_valid=False)
 
     assert exc_info.value.status_code == 400
+
+
+_PROMPT_REQUEST: Final = TypeAdapter(dict[str, str])
+
+
+def _llm_guard_api_banning(word: str) -> web.Application:
+    async def analyze_prompt(request: web.Request) -> web.Response:
+        prompt: Final = _PROMPT_REQUEST.validate_json(await request.read())["prompt"]
+        return web.json_response({"sanitized_prompt": prompt, "is_valid": word not in prompt, "scanners": {}})
+
+    app: Final = web.Application()
+    app.router.add_post("/analyze/prompt", analyze_prompt)
+    return app
+
+
+async def _served_frames(llm_guard: _ENTERPRISE_LLMGuard, *contents: str) -> tuple[str, ...]:
+    from litellm.proxy.proxy_server import async_data_generator
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        for content in contents:
+            yield ModelResponseStream(
+                id="chatcmpl-stream",
+                model="claude-haiku-5-5",
+                choices=[StreamingChoices(index=0, delta=Delta(content=content, role="assistant"))],
+            )
+
+    with patch("litellm.callbacks", [llm_guard]):
+        served: Final = async_data_generator(upstream(), UserAPIKeyAuth(api_key=hash_token("sk-98765")), {})
+        return tuple([frame.decode() if isinstance(frame, bytes) else str(frame) async for frame in served])
+
+
+@pytest.mark.asyncio
+async def test_banned_word_split_across_streamed_chunks_ends_the_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with TestServer(_llm_guard_api_banning("banana")) as server:
+        monkeypatch.setenv("LLM_GUARD_API_BASE", str(server.make_url("/")))
+        frames: Final = await _served_frames(_ENTERPRISE_LLMGuard(), "ban", "ana")
+
+    events: Final = [json.loads(frame.removeprefix("data: ")) for frame in frames if frame.startswith("data: {")]
+    assert events[0]["choices"][0]["delta"]["content"] == "ban"
+    assert events[-1]["error"]["message"] == "Violated content safety policy"
+    assert frames[-1] == "data: [DONE]\n\n"

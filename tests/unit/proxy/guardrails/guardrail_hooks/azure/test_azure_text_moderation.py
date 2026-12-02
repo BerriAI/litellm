@@ -1,5 +1,6 @@
 import json
 import logging
+from collections.abc import AsyncIterator
 from typing import Final, cast
 from unittest.mock import Mock, patch
 
@@ -447,7 +448,41 @@ async def test_streamed_chat_chunk_becomes_error_frame_when_text_moderation_bloc
     sent, _ = await _stream_chunk_through_proxy_hooks(severity=6)
 
     assert isinstance(sent, str) and sent.startswith("data: ") and sent.endswith("\n\n")
-    assert "Hate" in json.loads(sent.removeprefix("data: "))["error"]["error"]
+    assert "Hate" in json.loads(sent.removeprefix("data: "))["error"]["message"]
+
+
+async def _served_frames(guardrail: AzureContentSafetyTextModerationGuardrail, *contents: str) -> tuple[str, ...]:
+    from litellm.proxy.proxy_server import async_data_generator
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        for content in contents:
+            yield ModelResponseStream(
+                id="chatcmpl-stream",
+                model="claude-haiku-5-5",
+                choices=[StreamingChoices(index=0, delta=Delta(content=content, role="assistant"))],
+            )
+
+    with patch("litellm.callbacks", [guardrail]):
+        served: Final = async_data_generator(upstream(), UserAPIKeyAuth(api_key="azure_text_moderation_api_key"), {})
+        return tuple([frame.decode() if isinstance(frame, bytes) else str(frame) async for frame in served])
+
+
+@pytest.mark.asyncio
+async def test_banned_word_split_across_streamed_chunks_ends_the_stream_with_a_readable_error() -> None:
+    guardrail: Final = AzureContentSafetyTextModerationGuardrail(
+        guardrail_name="azure_text_moderation",
+        api_key="azure_text_moderation_api_key",
+        api_base="azure_text_moderation_api_base",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+    )
+    with patch.object(guardrail.async_handler, "post", side_effect=_moderation_flagging("banana")):
+        frames: Final = await _served_frames(guardrail, "ban", "ana")
+
+    events: Final = [json.loads(frame.removeprefix("data: ")) for frame in frames if frame.startswith("data: {")]
+    assert events[0]["choices"][0]["delta"]["content"] == "ban"
+    assert "Hate" in events[-1]["error"]["message"]
+    assert frames[-1] == "data: [DONE]\n\n"
 
 
 def test_split_text_by_words():

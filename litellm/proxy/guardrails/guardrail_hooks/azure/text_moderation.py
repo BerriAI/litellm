@@ -281,7 +281,9 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
         except HTTPException as e:
             import json
 
-            error_returned: Final = json.dumps({"error": e.detail})
+            from litellm.proxy.common_request_processing import sse_error_payload
+
+            error_returned: Final = json.dumps({"error": sse_error_payload(e)[1]})
             return f"data: {error_returned}\n\n"
 
 
