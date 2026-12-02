@@ -47,8 +47,8 @@ use tracing::Instrument;
 
 use super::catalog::{AccessIssue, CatalogCredentials, CatalogService, ResolveError, ResolvedTool};
 use super::{
-    DuringVerdict, FrozenMcpHooks, HookCall, HookGuardrails, HookRefusal, McpCallHooks, McpPrincipal, PostVerdict,
-    PreVerdict,
+    DuringVerdict, FrozenMcpHooks, HookCall, HookGuardrails, HookRefusal, McpCallHooks,
+    McpPrincipal, PostVerdict, PreVerdict,
 };
 use crate::admission::{
     AdmissionFailure, AdmissionService, AdmissionShape, PlannedOp, SettleError, SettleRetry,
@@ -400,7 +400,8 @@ impl ToolCallLog {
             Ok(outcome) if !outcome.is_error => {
                 self.context.set_settlement(outcome.usage.cost);
                 if let Ok(bytes) = serde_json::to_vec(&outcome.content) {
-                    self.context.set_bodies(None, Some(bytes::Bytes::from(bytes)));
+                    self.context
+                        .set_bodies(None, Some(bytes::Bytes::from(bytes)));
                 }
                 200
             }
@@ -413,7 +414,8 @@ impl ToolCallLog {
                 } else {
                     (502, "upstream_tool_error")
                 };
-                self.context.set_error(code, "the tool call returned an error result");
+                self.context
+                    .set_error(code, "the tool call returned an error result");
                 status
             }
             Err(error) => {

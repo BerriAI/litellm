@@ -214,7 +214,14 @@ async fn connectivity_tests_ignore_a_url_in_the_body_and_status_has_fixed_fields
     names.sort_unstable();
     assert_eq!(
         names,
-        ["basis", "configured", "error_class", "latency_ms", "name", "reachable"]
+        [
+            "basis",
+            "configured",
+            "error_class",
+            "latency_ms",
+            "name",
+            "reachable"
+        ]
     );
     let plain = rig.browser_with("plain@example.test", None, false).await;
     let egress = body_json(

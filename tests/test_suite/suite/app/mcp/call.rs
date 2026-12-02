@@ -1328,9 +1328,9 @@ mod tool_policy {
     use litellm_app::request_log::{PolicyCache, RequestLogHook};
     use litellm_domain::admin::settings::BodyMode;
     use litellm_domain::request_log::{RequestLogRecord, RetentionPolicy};
-    use litellm_ports::request_log::{BodyPayload, PolicyRows, RequestLogSink};
     use litellm_infra_postgres::revision::bump;
     use litellm_ports::config::ConfigScope;
+    use litellm_ports::request_log::{BodyPayload, PolicyRows, RequestLogSink};
 
     impl Rig {
         /// Publishes a revision of `scope` and waits until the snapshot carries it.
@@ -1654,8 +1654,8 @@ mod tool_policy {
     /// The rig's pipeline with the request log hook added, and a caller that has a client address.
     fn logged(rig: &Rig, hook: Arc<RequestLogHook>) -> (Pipeline, McpPrincipal) {
         let admission = Arc::new(rig.stack.service_with(rig.stack.cfg));
-        let pipeline = Rig::pipeline(&rig.stack, &rig.up, &rig.catalog, admission)
-            .with_request_log(hook);
+        let pipeline =
+            Rig::pipeline(&rig.stack, &rig.up, &rig.catalog, admission).with_request_log(hook);
         let principal = McpPrincipal {
             client_ip: Some(std::net::IpAddr::from([10, 1, 1, 1])),
             ..rig.principal.clone()
@@ -1679,7 +1679,7 @@ mod tool_policy {
     #[tokio::test]
     #[serial_test::serial(pg_heavy)]
     async fn a_tool_call_is_recorded_with_its_tool_server_principal_cost_and_the_billing_request_id()
-    {
+     {
         bounded(async {
             let rig = Rig::open("mcp_log_one", e2e::Setup::default(), priced()).await;
             let sink = Arc::new(LogSink::default());
@@ -1704,7 +1704,10 @@ mod tool_policy {
             let (record, body) = &seen[0];
             assert_eq!(record.surface, litellm_domain::request_log::Surface::Mcp);
             assert_eq!(record.route_family.as_str(), "mcp");
-            assert_eq!(record.outcome, litellm_domain::request_log::Outcome::Success);
+            assert_eq!(
+                record.outcome,
+                litellm_domain::request_log::Outcome::Success
+            );
             // The columns `GET /admin/v1/tools/{id}/logs` filters on.
             assert_eq!(record.mcp_server_id, Some(rig.stack.server));
             assert_eq!(record.tool_name.as_deref(), Some("echo"));
@@ -1715,7 +1718,10 @@ mod tool_policy {
                 record.cost_display.map(|c| c.to_string()),
                 Some("0.25".to_owned())
             );
-            assert_eq!(record.client_ip, Some(std::net::IpAddr::from([10, 1, 1, 1])));
+            assert_eq!(
+                record.client_ip,
+                Some(std::net::IpAddr::from([10, 1, 1, 1]))
+            );
             // The record carries the id the ledger booked the call under.
             let booked = sqlx::query_scalar!(
                 r#"SELECT request_id AS "request_id!" FROM billing_operations"#
@@ -1758,7 +1764,10 @@ mod tool_policy {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(sink.0.lock().unwrap().len(), 2);
             assert_ne!(seen[0].0.request_id, seen[1].0.request_id);
-            assert!(seen.iter().all(|(r, _)| r.tool_name.as_deref() == Some("echo")));
+            assert!(
+                seen.iter()
+                    .all(|(r, _)| r.tool_name.as_deref() == Some("echo"))
+            );
             rig.close().await;
         })
         .await;

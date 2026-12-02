@@ -633,5 +633,8 @@ async fn a_health_reference_must_belong_to_the_backend_of_its_section() {
         &with_vault("secret://aws-sm/some-secret"),
     );
     assert_eq!(code, Some(2), "{stderr}");
-    assert!(stderr.contains("secrets.vault.health_reference"), "{stderr}");
+    assert!(
+        stderr.contains("secrets.vault.health_reference"),
+        "{stderr}"
+    );
 }

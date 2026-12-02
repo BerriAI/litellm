@@ -33,8 +33,8 @@ use super::resolver::Disclosure;
 use super::runner::{GuardrailInstance, RequestModels, RunCtx, RunOutcome};
 use crate::config::SnapshotHandle;
 use crate::mcp::{
-    DuringVerdict, FrozenMcpHooks, HookCall, HookGuardrails, HookRefusal, McpCallHooks, McpPrincipal, PostVerdict,
-    PreVerdict, ScanUnavailable,
+    DuringVerdict, FrozenMcpHooks, HookCall, HookGuardrails, HookRefusal, McpCallHooks,
+    McpPrincipal, PostVerdict, PreVerdict, ScanUnavailable,
 };
 
 const MCP_MODES: [Mode; 3] = [Mode::PreMcpCall, Mode::DuringMcpCall, Mode::PostMcpCall];

@@ -657,10 +657,20 @@ mod secret_backend_probe {
         assert_eq!(statuses.len(), 1);
         let s = &statuses[0];
         assert_eq!(
-            (s.name, s.configured, s.reachable, s.latency_ms, s.error_class, s.basis),
+            (
+                s.name,
+                s.configured,
+                s.reachable,
+                s.latency_ms,
+                s.error_class,
+                s.basis
+            ),
             ("gcp", true, None, None, None, "configuration_only")
         );
-        assert!(backends.asked.lock().unwrap().is_empty(), "nothing was asked of the backend");
+        assert!(
+            backends.asked.lock().unwrap().is_empty(),
+            "nothing was asked of the backend"
+        );
     }
 
     #[tokio::test]
@@ -674,7 +684,10 @@ mod secret_backend_probe {
         let statuses = probe_secret_backends(&backends, &targets, true).await;
         let by_name = |name: &str| statuses.iter().find(|s| s.name == name).unwrap();
         let vault = by_name("vault");
-        assert_eq!((vault.reachable, vault.error_class, vault.basis), (Some(true), None, "canary"));
+        assert_eq!(
+            (vault.reachable, vault.error_class, vault.basis),
+            (Some(true), None, "canary")
+        );
         assert!(vault.latency_ms.is_some());
         let cyberark = by_name("cyberark");
         assert_eq!(
@@ -682,12 +695,19 @@ mod secret_backend_probe {
             (Some(false), Some("denied"), "canary")
         );
         let aws = by_name("aws");
-        assert_eq!((aws.reachable, aws.error_class), (Some(false), Some("transport")));
+        assert_eq!(
+            (aws.reachable, aws.error_class),
+            (Some(false), Some("transport"))
+        );
         assert!(
             !format!("{statuses:?}").contains("RESOLVED-VALUE-424242"),
             "no backend text is part of the answer"
         );
-        assert_eq!(backends.asked.lock().unwrap().len(), 3, "each canary was asked once");
+        assert_eq!(
+            backends.asked.lock().unwrap().len(),
+            3,
+            "each canary was asked once"
+        );
     }
 
     #[tokio::test]
@@ -701,7 +721,10 @@ mod secret_backend_probe {
                 .iter()
                 .map(|s| (s.name, s.reachable, s.basis))
                 .collect::<Vec<_>>(),
-            [("vault", None, "canary"), ("gcp", None, "configuration_only")]
+            [
+                ("vault", None, "canary"),
+                ("gcp", None, "configuration_only")
+            ]
         );
     }
 }
