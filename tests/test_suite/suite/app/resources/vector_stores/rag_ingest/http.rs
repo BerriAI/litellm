@@ -83,6 +83,7 @@ fn app_of(w: &Ingesting) -> Router {
             xff_hops: 1,
         },
         auth_headers: Arc::new(NoAuthHeaders),
+        tool_loop: Default::default(),
         max_body_bytes: 33_554_432,
         body_idle_timeout: Duration::from_secs(30),
         body_read_timeout: Duration::from_secs(120),

@@ -17,9 +17,9 @@ use jiff::Timestamp;
 use litellm_app::agents::identity::{ManagedIdentityVerifier, TrustedProviders};
 use litellm_app::agents::managed_auth::ManagedAuth;
 use litellm_app::auth::{
-    ApiCredentials, AuthError, Credentials, McpAuthenticated, Principal, RequestContext,
+    ApiCredentials, AuthError, Credentials, Principal, RequestContext,
 };
-use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::identity::api_auth::{ApiAuthentication, McpAuthenticated};
 use litellm_app::identity::directory::LoadedProvider;
 use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::identity::jwt::JwtRejection;
@@ -94,7 +94,18 @@ struct Repo {
     row: Mutex<ManagedAgentRow>,
 }
 
-impl AgentIdentityRepo for Arc<Repo> {
+/// The repository the verifier owns while the test keeps its own handle on the same state.
+struct SharedRepo(Arc<Repo>);
+
+impl std::ops::Deref for SharedRepo {
+    type Target = Repo;
+
+    fn deref(&self) -> &Repo {
+        &self.0
+    }
+}
+
+impl AgentIdentityRepo for SharedRepo {
     async fn agent(&self, _: AgentId) -> Result<Option<ManagedAgentRow>, AgentIdentityError> {
         Ok(Some(self.row.lock().unwrap().clone()))
     }
@@ -130,7 +141,7 @@ struct Inner {
     mcp: AtomicU32,
 }
 
-impl ApiAuthentication for Arc<Inner> {
+impl ApiAuthentication for Inner {
     async fn authenticate_inference(
         &self,
         _: Option<&Credentials>,
@@ -244,7 +255,7 @@ fn row(owner: Option<OrgId>) -> ManagedAgentRow {
 struct Chain {
     rig: Rig,
     org: OrgId,
-    auth: ManagedAuth<Arc<Inner>, Providers, Claims, Arc<Repo>>,
+    auth: ManagedAuth<Arc<Inner>, Providers, Claims, SharedRepo>,
     inner: Arc<Inner>,
     repo: Arc<Repo>,
 }
@@ -264,7 +275,7 @@ async fn chain(case: &str, global: bool) -> Chain {
     let verifier = ManagedIdentityVerifier::new(
         Providers(owner, vec![provider(owner)]),
         Claims,
-        Arc::clone(&repo),
+        SharedRepo(Arc::clone(&repo)),
     );
     let auth = ManagedAuth::new(
         Arc::clone(&inner),

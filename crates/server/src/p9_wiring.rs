@@ -111,9 +111,8 @@ use litellm_app::jobs::DynJob;
 use litellm_app::license::RuntimeGate;
 use litellm_app::mcp::settings::SettingsService;
 use litellm_app::policy::admin::{PolicyAdmin, PolicyBindings};
-use litellm_app::prompts::sources::PromptSourceError;
 use litellm_app::prompts::{
-    ExternalVersions, ON_DEMAND_LIMITS, PromptService, PromptSources, PromptSyncJob,
+    ON_DEMAND_LIMITS, PromptService, PromptSources, PromptSyncJob,
     PromptSyncStatusService, RepoPromptExpander,
 };
 use litellm_app::policy::preview::{self as policy_preview, SnapshotPipelineDryRun};
@@ -1281,7 +1280,6 @@ impl litellm_ports::cache_admin::TeamFlush for L2Store {
         &'a self,
         team: litellm_domain::ids::TeamId,
     ) -> BoxFuture<'a, Result<u64, litellm_ports::cache::CacheError>> {
-        use litellm_ports::cache_admin::TeamFlush;
         match self {
             L2Store::Redis(_) => Box::pin(std::future::ready(Ok(0))),
             L2Store::S3(store) => store.flush_team(team),
@@ -1313,7 +1311,6 @@ impl litellm_ports::cache_admin::KeyDelete for L2Store {
         &'a self,
         k: &'a litellm_ports::cache::CacheKey,
     ) -> BoxFuture<'a, Result<(), litellm_ports::cache::CacheError>> {
-        use litellm_ports::cache_admin::KeyDelete;
         match self {
             L2Store::Redis(_) => Box::pin(std::future::ready(Ok(()))),
             L2Store::S3(store) => store.delete_key(k),
@@ -1538,8 +1535,7 @@ pub(crate) fn policy_assist_without_pipeline(
     tasks: Tasks<'_>,
 ) -> Router {
     policy_assist_routes(parts, NoPipelineAssist, tasks)
-} 
-use std::time::Duration;
+}
 
 use litellm_app::cache::retention::{RetentionDefaults, SnapshotRetention};
 use litellm_app::inference::Tokenizers;
@@ -1556,13 +1552,10 @@ use litellm_app::plugins::runtime::{
 use litellm_app::sandbox::code_exec::{
     CodeExecLoop, ExecutionMeter, SandboxExecutionMeter, SharedRunner,
 };
-use litellm_infra_documents::ZipInspector;
-use litellm_infra_postgres::blobs::PgBlobStore;
-use litellm_infra_postgres::skills::PgSkillRepo;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisOriginals, RedisSandboxCache};
 
 const PLUGIN_STEP: &str = "gateway_plugins";
-const SKILL_EMBED_TIMEOUT: Duration = Duration::from_secs(10);
+const SKILL_INJECTION_EMBED_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The sealer of team data keys behind a handle, for the stores that take one by value.
 struct ArcSealer(Arc<dyn ChunkSealer>);
@@ -1640,7 +1633,7 @@ impl GatewayPlugins {
                     ids: UlidGen,
                 },
                 services.snapshot.clone(),
-                SKILL_EMBED_TIMEOUT,
+                SKILL_INJECTION_EMBED_TIMEOUT,
             ));
             self.skills.bind(Arc::new(ServiceSkills::new(
                 service,
@@ -1781,7 +1774,6 @@ pub(crate) fn gateway_plugins(parts: PluginParts<'_>) -> Result<GatewayPlugins, 
     })
 }
 
-use litellm_app::platform::skills::{SkillDeps, SkillService};
 
 /// The runner connection code execution uses: the one of `[sandbox_client]`, built only when a
 /// plugin that runs code is on.

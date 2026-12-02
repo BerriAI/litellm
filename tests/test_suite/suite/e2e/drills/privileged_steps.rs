@@ -81,6 +81,7 @@ async fn audited(
 #[serial(pg_heavy)]
 async fn rehearsal_privileged_steps_leave_audit_rows() {
     let fx = Fixture::new("e2e_drills_audit");
+    let uncertain = uncertain_operation(&fx).await;
     let server = fx.spawn(
         "e2e_drills_audit",
         &with_master_key(&fx),

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
 use litellm_app::guardrails::logging::{
-    Billee, LOGGING_ONLY_CONSUMER, LoggedBody, LoggedContent, LoggedPrincipals, LoggingBilling,
+    Billee, LOGGING_ONLY_CONSUMER, LedgerPrincipals, LoggedBody, LoggedContent, LoggedPrincipals,
+    LoggingBilling,
     LoggingOnlyChecks, LoggingOnlyServices, protocol_of,
 };
 use litellm_app::guardrails::resolver::{DriverFacts, DriverRule, NoPolicySource};
@@ -87,6 +88,7 @@ impl GuardrailDriver for Scripted {
             }],
             in_spend: true,
             free_on_failure: false,
+            unit_prices: BTreeMap::new(),
         })
     }
 

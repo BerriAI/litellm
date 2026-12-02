@@ -232,7 +232,7 @@ impl ModelFixture {
             kind.name(),
             serde_json::to_value(&policy.admission)?,
             serde_json::to_value(&policy.routing)?,
-            serde_json::to_value(policy.cache)?,
+            serde_json::to_value(&policy.cache)?,
             policy
                 .wildcard
                 .as_ref()

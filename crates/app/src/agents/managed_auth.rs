@@ -21,12 +21,9 @@ use litellm_ports::tenancy::Actor;
 use super::identity::{
     ManagedCaller, ManagedIdentityError, ManagedIdentityVerifier, TrustedProviders,
 };
-use crate::auth::{
-    ApiCredentials, AuthError, Credentials, McpAuthenticated, Principal, RequestContext,
-    system_principal,
-};
+use crate::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext, system_principal};
 use crate::config::SnapshotHandle;
-use crate::identity::api_auth::{ApiAuthentication, GrantedMcp};
+use crate::identity::api_auth::{ApiAuthentication, GrantedMcp, McpAuthenticated};
 
 pub struct ManagedAuth<A, P, J, R> {
     inner: A,
@@ -51,6 +48,11 @@ where
             verifier,
             snapshot,
         }
+    }
+
+    /// The authentication chain this wraps.
+    pub fn inner(&self) -> &A {
+        &self.inner
     }
 
     /// The principal a managed token stands for, `None` when the token names no bound

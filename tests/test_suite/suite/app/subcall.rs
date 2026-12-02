@@ -730,6 +730,7 @@ mod sampling {
             upstream_credential: None,
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
+            client_ip: None,
         }
     }
 

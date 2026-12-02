@@ -6,9 +6,9 @@
 use litellm_domain::authz::{Action, AdminResource};
 use litellm_domain::ids::{EventId, OrgId, ProviderBudgetId};
 use litellm_domain::router::budget_window::BudgetPeriod;
+pub use litellm_ports::budget_window::StoredProviderBudget;
 use litellm_ports::budget_window::{
     NewProviderBudget, ProviderBudgetRepo, ProviderBudgetRepoError, ProviderBudgetSettings,
-    StoredProviderBudget,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::tenancy::{Actor, AuditEntry};

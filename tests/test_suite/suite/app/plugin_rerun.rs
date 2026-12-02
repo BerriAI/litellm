@@ -23,7 +23,7 @@ use litellm_app::plugins::{DuringScope, FailureMode, PluginBinding, PluginMode};
 use litellm_app::subcall::{SubCallOpts, SubCallShape};
 use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::{ApiKeyId, RequestId};
-use litellm_ports::guardrail::{ModelCallRequest, ModelCaller};
+use litellm_ports::guardrail::ModelCallRequest;
 use litellm_ports::plugin::{
     CallContextView, HookSet, Plugin, PluginResult, PrincipalSummary, ResponseView,
 };

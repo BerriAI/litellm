@@ -379,7 +379,6 @@ fn validate(patch: &KeyPatch) -> Result<(), KeyError> {
         .allowed_agents
         .iter()
         .flatten()
-        .flatten()
         .any(|agents| agents.len() > MAX_ALLOWED_AGENTS)
     {
         return Err(invalid("`allowed_agents` holds too many agents"));

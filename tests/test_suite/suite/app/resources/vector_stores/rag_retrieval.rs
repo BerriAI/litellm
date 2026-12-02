@@ -707,7 +707,7 @@ async fn a_mask_plugin_masks_the_retrieved_context_and_the_stored_body_is_the_ma
         *locked(&w.v.stub.answer) = Some(answer(&["the key is SECRET-42", "plain fact"]));
         let sink = Arc::new(BodyRecorder::default());
         let log = logging(&sink).begin(
-            [10, 1, 1, 1].into(),
+            Some(std::net::IpAddr::from([10, 1, 1, 1])),
             None,
             litellm_domain::request_log::Surface::Inference,
             litellm_domain::request_log::RouteFamily::new("chat").unwrap(),
@@ -863,7 +863,7 @@ async fn the_private_retrieval_state_never_reaches_the_upstream_the_request_log_
         ]}));
         let sink = Arc::new(BodyRecorder::default());
         let log = logging(&sink).begin(
-            [10, 1, 1, 1].into(),
+            Some(std::net::IpAddr::from([10, 1, 1, 1])),
             None,
             litellm_domain::request_log::Surface::Inference,
             litellm_domain::request_log::RouteFamily::new("chat").unwrap(),

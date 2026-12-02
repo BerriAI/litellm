@@ -13,7 +13,7 @@ use litellm_app::admin::provider_budgets::{
     CreateProviderBudget, ProviderBudgetError, ProviderBudgetFlows, ProviderBudgetUpdate,
 };
 use litellm_domain::ids::{OrgId, ProviderBudgetId};
-use litellm_ports::budget_window::StoredProviderBudget;
+use litellm_app::admin::provider_budgets::StoredProviderBudget;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;

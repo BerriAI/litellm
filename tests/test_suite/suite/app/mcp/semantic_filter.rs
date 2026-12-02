@@ -124,6 +124,7 @@ impl ToolEmbedder for Embedder {
                 priced_as: PricedAs {
                     provider: STUB_EMBED.to_owned(),
                     model: self.model.to_owned(),
+                    unit_prices: Default::default(),
                 },
             })
         };

@@ -11,10 +11,12 @@ use litellm_domain::ids::ModelGroupId;
 use litellm_domain::router::FallbackPolicy;
 use litellm_domain::router::Timeouts;
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::router::budget_window::{BudgetPeriod, RoutingBudget};
 use litellm_domain::router::affinity::AffinityMode;
 use litellm_domain::router::continuity::ContinuityPolicy;
 use litellm_domain::router::policy::{
     AffinityPolicy, ClientCredentials, ClientCredentialsMode, CooldownPolicy, DeploymentParams,
+    DeploymentTagRouting,
     Endpoint, FailedJobBilling, Hedge, K8sEndpoint, K8sScheme, PodSelection, PolicyError,
     PromptTemplate, RoleAffixes, RoutingPolicy, TimeoutPolicy, UnsupportedPolicy,
     validate_deployment_tags, validate_upstream_model,
@@ -139,6 +141,15 @@ pub(crate) fn full_deployment_params() -> DeploymentParams {
         max_response_output_tokens: Some(nz(2048)),
         agent_max_cost: Some(rust_decimal::Decimal::new(25, 1)),
         failed_job_billing: Some(FailedJobBilling::Charged),
+        tag_routing: DeploymentTagRouting {
+            enable_tag_filtering: true,
+            tag_regex: vec!["^claude-code".to_owned()],
+            allow_fail_open: true,
+        },
+        budget: Some(RoutingBudget {
+            max_budget: rust_decimal::Decimal::new(100, 0),
+            period: BudgetPeriod::from_str("1d").unwrap(),
+        }),
     }
 }
 

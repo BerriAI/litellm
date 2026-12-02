@@ -42,7 +42,9 @@ async fn query<A: ApiAuthentication + 'static>(
     path: &'static str,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    traced(&http, &parts.headers, path, |entry| async {
+    let (http_ref, parts_ref) = (&http, &parts);
+    traced(&http, &parts.headers, path, |entry| async move {
+        let (http, parts) = (http_ref, parts_ref);
         if let Err(error) = http.authenticate(&parts, path).await {
             return fail(&error, ErrorProtocol::OpenAi);
         }
@@ -109,7 +111,9 @@ async fn ingest_document<A: ApiAuthentication + 'static>(
     path: &'static str,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    traced(&http, &parts.headers, path, |entry| async {
+    let (http_ref, parts_ref) = (&http, &parts);
+    traced(&http, &parts.headers, path, |entry| async move {
+        let (http, parts) = (http_ref, parts_ref);
         let Some(in_flight) = http.edge.drain.enter() else {
             return fail(&AppError::ShuttingDown, ErrorProtocol::OpenAi);
         };

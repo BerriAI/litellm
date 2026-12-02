@@ -393,7 +393,7 @@ impl SandboxCache for Cache {
         &'a self,
         _identity: &'a str,
         _session: &'a str,
-        fresh: Ulid,
+        _fresh: Ulid,
         _policy: SandboxCachePolicy,
     ) -> BoxFuture<'a, Result<Ulid, SandboxCacheError>> {
         Box::pin(async move {

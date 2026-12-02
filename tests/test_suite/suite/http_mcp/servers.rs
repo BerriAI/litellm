@@ -783,14 +783,16 @@ async fn server_settings_are_written_by_an_update_and_the_default_group_must_be_
         body["settings"] = settings;
         body
     };
-    let put = |version: &Value, body: Value| {
+    let put = async |version: &Value, body: Value| {
+        let if_match = [("if-match", version.as_u64().unwrap().to_string())];
         w.call(
             "PUT",
             &path,
             &admin,
-            &[("if-match", version.as_u64().unwrap().to_string())],
+            &if_match,
             Some(body),
         )
+        .await
     };
 
     let (status, row) = put(

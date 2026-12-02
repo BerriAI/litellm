@@ -15,9 +15,9 @@ use litellm_domain::platform::marketplace::{
     ManifestIssue, allowed_by_layers, validate_manifest, validate_name,
 };
 use litellm_ports::clock::IdGen;
+pub use litellm_ports::platform::{ClaudeCodePlugin, MarketplaceReader};
 use litellm_ports::platform::{
-    ClaudeCodePlugin, ClaudeCodePluginRepo, ClaudeCodePluginRepoError, ClaudeCodePluginSpec,
-    MarketplaceReader, MarketplaceRepo,
+    ClaudeCodePluginRepo, ClaudeCodePluginRepoError, ClaudeCodePluginSpec, MarketplaceRepo,
 };
 use litellm_ports::settings::SettingsRepo;
 use litellm_ports::tenancy::Actor;

@@ -371,6 +371,7 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             current.def.owner_org,
         )?;
         let by = acting_user(actor).ok_or(ServerAdminError::Forbidden)?;
+        let settings = patch.apply(&current.settings())?;
         let merged = McpServerDef {
             alias: def.alias,
             short_prefix: def.short_prefix,
@@ -383,7 +384,6 @@ impl<R: McpServerRepo + 'static, G: IdGen + 'static> ServerFlows for ServerServi
             network_exposure: def.network_exposure,
             ..current.def
         };
-        let settings = patch.apply(&current.settings())?;
         validate(actor, &merged)?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self

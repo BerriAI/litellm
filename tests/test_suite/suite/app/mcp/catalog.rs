@@ -655,6 +655,7 @@ impl Rig {
             upstream_credential: None,
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
+            client_ip: None,
         };
         Rig {
             svc,
@@ -685,6 +686,7 @@ impl Rig {
             upstream_credential: None,
             consumed: HashSet::new(),
             headers: HeaderMap::new(),
+            client_ip: None,
         }
     }
 
@@ -1726,6 +1728,7 @@ async fn semantic_filter_tool_source_only_names_tools_the_caller_reaches() {
             rpm: None,
             max_concurrent_requests: None,
             version: 1,
+            features: Default::default(),
         });
     }
     world.mcp_global.servers = rows;

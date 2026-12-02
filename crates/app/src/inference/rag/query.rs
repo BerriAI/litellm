@@ -41,7 +41,7 @@ use litellm_ports::provider::upstream_model_of;
 use litellm_protocol::Extra;
 use litellm_protocol::rerank;
 use litellm_protocol::vector_stores::SearchRequest;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// The prefix of the context message, as the reference system writes it.
 const CONTEXT_PREFIX: &str = "Context:\n\n";
@@ -633,7 +633,8 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
             end: CallEnd::CompletedEstimated,
             priced_as: Some(PricedAs {
                 provider: deployment.provider.clone(),
-                model: upstream_model_of(&deployment, None),
+                model: upstream_model_of(&deployment, None).into_owned(),
+                unit_prices: BTreeMap::new(),
             }),
             detail: UsageDetail::Service {
                 family: EndpointFamily::VectorStoreSearch,
@@ -752,6 +753,7 @@ impl<A: ApiAuthentication + 'static> RagAttached<A> {
             priced_as: Some(PricedAs {
                 provider: reply.provider.clone(),
                 model: reply.model,
+                unit_prices: BTreeMap::new(),
             }),
             detail: UsageDetail::Service {
                 family: EndpointFamily::Rerank,

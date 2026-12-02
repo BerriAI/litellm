@@ -65,7 +65,7 @@ use super::resolver::{
     DriverFacts, GuardrailResolver, ResolveRequest, ResolveStage, ResolvedGuardrails,
 };
 use super::runner::{GuardrailResult, GuardrailRunner, RequestModels, RunCtx};
-use super::view::{GuardrailView, view_for};
+use super::view::view_for;
 use crate::admission::{AdmissionFailure, AdmissionShape, PlannedOp, Ticket};
 use crate::auth::{Principal, billed_principal};
 use crate::config::SnapshotHandle;

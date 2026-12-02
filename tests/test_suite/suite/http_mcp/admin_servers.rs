@@ -114,7 +114,9 @@ impl ServerProbe for FakeProbe {
             let saved = matches!(target, ProbeTarget::Saved { .. });
             let url = match target {
                 ProbeTarget::Unsaved(def) => def.url.as_ref().map(Url::to_string),
-                ProbeTarget::Saved { row, .. } => row.def.url.as_ref().map(Url::to_string),
+                ProbeTarget::Saved { row, .. } | ProbeTarget::Service(row) => {
+                    row.def.url.as_ref().map(Url::to_string)
+                }
             };
             lock(&self.0.calls).push((saved, url));
             lock(&self.0.answer).clone()

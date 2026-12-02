@@ -254,6 +254,7 @@ fn agent_fields_append_the_inherited_providers_credential_fields_and_drop_the_ma
     );
 }
 
+#[test]
 fn the_endpoint_matrix_lists_each_key_once_with_its_supporting_providers() {
     let matrix = endpoints().expect("the bundled matrix parses");
     let keys: Vec<&str> = matrix["endpoints"]
@@ -531,8 +532,6 @@ impl litellm_ports::admin::PublicCostMapSource for CountingCostMap {
         self.inner.documents().await
     }
 }
-
-use litellm_ports::admin::PublicCostMapSource;
 
 fn counted_cost_map(
     rig: &AdminRig,

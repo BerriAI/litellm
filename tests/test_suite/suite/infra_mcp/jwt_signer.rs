@@ -441,6 +441,7 @@ async fn the_upstream_receives_a_jwt_that_verifies_against_the_published_jwks() 
         deadline: Duration::from_secs(5),
         cancel: CancellationToken::new(),
         caller: CallerScope::default(),
+        server_requests: None,
     };
     let client = connector()
         .connect(&def, &credential, None, &ctx)

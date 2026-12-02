@@ -693,7 +693,7 @@ pub(crate) async fn gateway(
     let server_requests = CallServices::new(
         Arc::new(SamplingService::new(
             Arc::new(ListedSamplingModels::new(models, snapshot.clone())),
-            chat,
+            Arc::new(chat),
             SAMPLING_TIMEOUT,
         )),
         Arc::new(ElicitationRelay::new(ELICITATION_TIMEOUT)),
@@ -1118,7 +1118,7 @@ pub(crate) async fn admin(
         redis,
         keys,
         instance,
-        probe: Arc::clone(&probe),
+        probe: probe.clone(),
     });
     let server_ops = Arc::new(ServerOps::new(
         PgMcpServerRepo::new(pools),
@@ -1617,7 +1617,7 @@ pub(crate) async fn attach_admin_tokens(
     identity: &Identity,
 ) -> Result<(), StartupError> {
     if let Some(admission) = gateway_admission(cfg, pools, resolver, identity).await?
-        && !identity.api.attach_admin_tokens(admission)
+        && !identity.api.inner().attach_admin_tokens(admission)
     {
         tracing::error!("admin_tokens_attached_twice");
     }

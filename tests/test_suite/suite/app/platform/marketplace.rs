@@ -202,8 +202,8 @@ async fn a_key_outside_its_teams_allowed_list_sees_nothing() {
                 .unwrap();
             }
         };
-        let seen = |catalog: &Marketplace<PgClaudeCodePluginRepo, PgSettingsRepo>| {
-            catalog.keyed(reader, KeySource::Header)
+        let seen = async |catalog: &Marketplace<PgClaudeCodePluginRepo, PgSettingsRepo>| {
+            catalog.keyed(reader, KeySource::Header).await
         };
         // an empty list does not restrict
         assert_eq!(

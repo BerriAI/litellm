@@ -13,7 +13,7 @@ pub const MAX_USAGE_DAYS: i32 = 3660;
 
 const MAX_TEXT_CHARS: usize = 256;
 /// A monthly fee above this cannot be a real fee; the bound keeps `fee × periods` inside `Decimal`.
-const MAX_MONTHLY_FEE: Decimal = Decimal::new(1_000_000_000_000, 0);
+const MAX_MONTHLY_FEE: Decimal = Decimal::from_parts(3_567_587_328, 232, 0, false, 0);
 
 /// One monthly period of an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

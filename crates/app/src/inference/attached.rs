@@ -806,7 +806,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .cloned()
             .ok_or(AppError::ModelNotFound)?;
         let (chain, view) = self
-            .run_pre_call(&f.principal, &row, &mut req, &f.controls, &f.guardrails)
+            .run_pre_call(
+                &f.principal,
+                &row,
+                &mut req,
+                &f.controls,
+                (
+                    &*f.guardrails,
+                    f.internal.as_ref().is_none_or(|call| call.run_gateway_plugins),
+                ),
+            )
             .await?;
         let input = self.estimate_input(&req).await;
         let value =

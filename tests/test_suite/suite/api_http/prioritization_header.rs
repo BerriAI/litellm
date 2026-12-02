@@ -18,6 +18,7 @@ fn headers(prioritized: bool) -> ResponseHeaders {
         policies: Vec::new(),
         response_cost: None,
         ratelimit: RateLimitHeaders::default(),
+        extra: Vec::new(),
     }
 }
 

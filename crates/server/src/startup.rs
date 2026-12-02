@@ -175,7 +175,7 @@ use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
 use litellm_ports::admin::ModelAdminRepo;
 use litellm_ports::alerting::{DbFailureClass, OpsAlertWriter};
-use litellm_ports::audit::{AuditActorKind, AuditEntry};
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_ports::billing_import::BillingImportRepo;
 use litellm_ports::blob::SealFailure;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
@@ -4005,11 +4005,6 @@ async fn revoke_key(
                     id: EventId::new(ulid::Ulid::new()),
                     actor_kind: AuditActorKind::User,
                     actor_id: actor_id.to_owned(),
-                    action: "key.revoke",
-                    target_kind: "key",
-                    target_id: key.to_string(),
-                    org: None,
-                    details: serde_json::json!({ "source": "restore_gate" }),
                 },
                 event: EventId::new(ulid::Ulid::new()),
                 now: jiff::Timestamp::now(),
@@ -4076,11 +4071,6 @@ fn gate_audit(actor_id: &str) -> AuditEntry {
         id: EventId::new(ulid::Ulid::new()),
         actor_kind: AuditActorKind::User,
         actor_id: actor_id.to_owned(),
-        action: "restore_gate.reapply",
-        target_kind: "restore_gate",
-        target_id: String::new(),
-        org: None,
-        details: serde_json::json!({ "source": "restore_gate" }),
     }
 }
 

@@ -542,6 +542,7 @@ fn embedding_run(group: ModelGroupId, deployment: DeploymentId, tokens: u64) -> 
         priced_as: Some(PricedAs {
             provider: STUB_EMBED.to_owned(),
             model: EMBED_MODEL.to_owned(),
+            unit_prices: Default::default(),
         }),
         rewrite: None,
         reject: None,

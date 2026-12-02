@@ -29,7 +29,7 @@ use crate::exit::CliError;
 use crate::oauth::{self, AuthError};
 use crate::output::{OutputFormat, render};
 use crate::store::{
-    API_KEY_VAR, ConfigStore, CredentialStore, EnvSource, FileStore, Profile, config_dir,
+    API_KEY_VAR, ConfigStore, CredentialStore, EnvSource, Profile, config_dir, open_store,
 };
 
 /// The `litellm` command line. No option takes a secret value: credentials come from the

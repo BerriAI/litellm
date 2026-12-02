@@ -8,7 +8,7 @@ use super::Ctx;
 use super::keys::resolve_team;
 use crate::exit::CliError;
 use crate::oauth::now_seconds;
-use crate::store::{CredentialStore, SavedKey};
+use crate::store::SavedKey;
 
 const CLI_KEYS: &str = "/admin/v1/me/cli-keys";
 const CODEX_KEY_VARIABLE: &str = "LITELLM_API_KEY";

@@ -55,7 +55,18 @@ struct Repo {
     touched: Mutex<u32>,
 }
 
-impl AgentIdentityRepo for Arc<Repo> {
+/// The repository the verifier owns while the test keeps its own handle on the same state.
+struct SharedRepo(Arc<Repo>);
+
+impl std::ops::Deref for SharedRepo {
+    type Target = Repo;
+
+    fn deref(&self) -> &Repo {
+        &self.0
+    }
+}
+
+impl AgentIdentityRepo for SharedRepo {
     async fn agent(&self, _: AgentId) -> Result<Option<ManagedAgentRow>, AgentIdentityError> {
         let mut reads = self.reads.lock().unwrap();
         let row = if reads.len() > 1 {
@@ -151,7 +162,7 @@ fn row(owner: Option<OrgId>, issuer: &str, mode: ExecutionMode, revision: i64) -
 
 struct Env {
     idp: FakeIdp,
-    verifier: ManagedIdentityVerifier<Providers, JwtVerifier, Arc<Repo>>,
+    verifier: ManagedIdentityVerifier<Providers, JwtVerifier, SharedRepo>,
     repo: Arc<Repo>,
     agent: AgentId,
 }
@@ -202,7 +213,7 @@ async fn env(
     );
     let providers = Providers(scopes(&idp));
     Env {
-        verifier: ManagedIdentityVerifier::new(providers, jwt, Arc::clone(&repo)),
+        verifier: ManagedIdentityVerifier::new(providers, jwt, SharedRepo(Arc::clone(&repo))),
         idp,
         repo,
         agent,
