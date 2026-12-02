@@ -376,7 +376,11 @@ describe('top', () => {
     };
     renderApp('/connect');
     const section = await sectionOf('connect', 'client_config');
-    const shown = await within(section).findByLabelText(say('widgets.client_config'));
+    // The widget's group and its snippet share one label; the snippet is the `pre` that appears once loaded.
+    const shown = await waitFor(() => {
+      const snippet = within(section).getByLabelText(say('widgets.client_config'), { selector: 'pre' });
+      return snippet;
+    });
     const config = JSON.parse(shown.textContent ?? '') as {
       mcpServers: Record<string, { url: string; headers: { Authorization: string } }>;
     };

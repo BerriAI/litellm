@@ -132,6 +132,8 @@ describe('admin-panel', () => {
       }
       return live(input, init);
     };
+    cleanup();
+    renderApp('/admin-panel');
     const section = await sectionOf('admin-panel', 'plugin_list_and_enable');
     const user = userEvent.setup();
     await user.click(await within(section).findByRole('button', { name: say('actions.disable') }));
