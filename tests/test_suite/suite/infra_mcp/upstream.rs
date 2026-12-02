@@ -39,7 +39,7 @@ use url::Url;
 
 const SECRET: &str = "Bearer very-secret-token-4711";
 
-fn loopback() -> UrlPolicy {
+pub(crate) fn loopback() -> UrlPolicy {
     let net: IpNet = "127.0.0.0/8".parse().unwrap();
     UrlPolicy::with_allowed(vec![net])
 }
@@ -53,7 +53,7 @@ fn limits() -> BackendLimits {
     }
 }
 
-fn config(global: UrlPolicy) -> ConnectorConfig {
+pub(crate) fn config(global: UrlPolicy) -> ConnectorConfig {
     ConnectorConfig {
         global_policy: global,
         org_policy: UrlPolicy::public_only(),
@@ -63,14 +63,14 @@ fn config(global: UrlPolicy) -> ConnectorConfig {
     }
 }
 
-fn connector(global: UrlPolicy) -> McpUpstreamConnector {
+pub(crate) fn connector(global: UrlPolicy) -> McpUpstreamConnector {
     McpUpstreamConnector::new(
         HttpClients::new(HttpConfig::default()).unwrap(),
         config(global),
     )
 }
 
-fn def(url: &str, transport: UpstreamTransport, protocol: ProtocolPin) -> McpServerDef {
+pub(crate) fn def(url: &str, transport: UpstreamTransport, protocol: ProtocolPin) -> McpServerDef {
     McpServerDef {
         owner_org: None,
         name: "fake".to_owned(),
@@ -90,11 +90,11 @@ fn def(url: &str, transport: UpstreamTransport, protocol: ProtocolPin) -> McpSer
     }
 }
 
-fn pinned() -> ProtocolPin {
+pub(crate) fn pinned() -> ProtocolPin {
     ProtocolPin::Fixed(ProtocolVersion::V2025_11_25)
 }
 
-fn bearer(token: &str, kind: CredentialSource) -> ResolvedCredential {
+pub(crate) fn bearer(token: &str, kind: CredentialSource) -> ResolvedCredential {
     ResolvedCredential {
         headers: OutboundHeaders::new(BTreeMap::from([(
             "authorization".to_owned(),
@@ -105,7 +105,7 @@ fn bearer(token: &str, kind: CredentialSource) -> ResolvedCredential {
     }
 }
 
-fn anonymous() -> ResolvedCredential {
+pub(crate) fn anonymous() -> ResolvedCredential {
     ResolvedCredential {
         headers: OutboundHeaders::default(),
         kind: CredentialSource::None,
@@ -113,7 +113,7 @@ fn anonymous() -> ResolvedCredential {
     }
 }
 
-fn ctx() -> CallContext {
+pub(crate) fn ctx() -> CallContext {
     CallContext {
         request_id: "r1".to_owned(),
         principal_ref: None,
@@ -145,7 +145,7 @@ fn upstream_ref(session: &str, cred: &ResolvedCredential) -> UpstreamRef {
     }
 }
 
-async fn counting_router() -> (
+pub(crate) async fn counting_router() -> (
     ServedRouter,
     Arc<AtomicUsize>,
     Arc<std::sync::Mutex<Vec<String>>>,

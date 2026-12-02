@@ -1,4 +1,5 @@
 mod auth;
+mod fault_injection;
 mod oauth;
 mod sessions;
-mod upstream;
+pub(crate) mod upstream;
