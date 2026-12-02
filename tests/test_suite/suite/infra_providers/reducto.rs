@@ -23,11 +23,8 @@ use litellm_test_suite::recording_server::{Recorded, RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
-use super::azure_ai::{
-    FixedClock, RealCatalog, base_of, call, deployment_row, deployment_view, loopback,
-    with_provider_params,
-};
-use super::wire::price;
+use super::azure_ai::{base_of, call, deployment_row, deployment_view, with_provider_params};
+use super::wire::{FixedClock, RealCatalog, loopback, price};
 
 const KEY: &str = "rd-test-key";
 const PDF: &[u8] = b"%PDF-1.7 test document";
