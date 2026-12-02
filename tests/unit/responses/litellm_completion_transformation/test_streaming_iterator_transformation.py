@@ -2669,7 +2669,9 @@ async def test_streamed_refusal_deltas_become_one_refusal_part_of_the_message(sy
     assert [item.model_dump()["content"] for item in finished.response.output] == [expected_content]
 
 
-def _logprobs_chunk(content: str, logprob: float, finish_reason: str | None = None) -> ModelResponseStream:
+def _logprobs_chunk(
+    content: str, logprob: float, finish_reason: str | None = None, token: str | None = None
+) -> ModelResponseStream:
     return ModelResponseStream(
         id=CHAT_COMPLETION_ID,
         created=1748575031,
@@ -2680,7 +2682,9 @@ def _logprobs_chunk(content: str, logprob: float, finish_reason: str | None = No
                 index=0,
                 delta=Delta(role="assistant", content=content),
                 finish_reason=finish_reason,
-                logprobs=ChoiceLogprobs(content=[ChatCompletionTokenLogprob(token=content, logprob=logprob)]),
+                logprobs=ChoiceLogprobs(
+                    content=[ChatCompletionTokenLogprob(token=content if token is None else token, logprob=logprob)]
+                ),
             )
         ],
     )
@@ -2709,6 +2713,28 @@ def test_streamed_chat_logprobs_reach_the_text_delta_and_done_events() -> None:
     assert item_done["item"]["content"][0]["logprobs"] == [hello, period]
     completed: Final = next(event for event in events if event["type"] == "response.completed")
     assert completed["response"]["output"][0]["content"][0]["logprobs"] == [hello, period]
+
+
+def test_streamed_logprobs_on_a_chunk_without_text_still_reach_the_done_events() -> None:
+    events: Final = [
+        event.model_dump(mode="json")
+        for event in _build_iterator(
+            [
+                _logprobs_chunk("Caf", -0.25),
+                _logprobs_chunk("", -0.75, token="bytes:\\xc3"),
+                _logprobs_chunk("\u00e9", -0.5, finish_reason="stop"),
+            ]
+        )
+    ]
+    tokens: Final = ["Caf", "bytes:\\xc3", "\u00e9"]
+
+    done: Final = next(event for event in events if event["type"] == "response.output_text.done")
+    part_done: Final = next(event for event in events if event["type"] == "response.content_part.done")
+    completed: Final = next(event for event in events if event["type"] == "response.completed")
+
+    assert [logprob["token"] for logprob in done["logprobs"]] == tokens
+    assert [logprob["token"] for logprob in part_done["part"]["logprobs"]] == tokens
+    assert [logprob["token"] for logprob in completed["response"]["output"][0]["content"][0]["logprobs"]] == tokens
 
 
 def test_streamed_answer_logprobs_stay_off_the_reasoning_item_in_the_completed_snapshot() -> None:
