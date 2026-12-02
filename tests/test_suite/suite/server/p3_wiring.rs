@@ -39,7 +39,7 @@ use super::{Fixture, STARTUP, is_step, set, str_field};
 
 const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
-const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
+pub(crate) const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
 const NATIVE_PROVIDERS: [&str; 24] = [
     "a2a",
@@ -96,7 +96,7 @@ struct Answering {
 /// A local OpenAI-compatible endpoint: it records the headers of every call, then answers after
 /// `delay`.
 pub(crate) struct Upstream {
-    base: String,
+    pub(crate) base: String,
     answering: Arc<Answering>,
     task: JoinHandle<()>,
 }
@@ -112,7 +112,7 @@ async fn answer(State(state): State<Arc<Answering>>, headers: HeaderMap, _body: 
 }
 
 impl Upstream {
-    async fn start(delay: Duration) -> Upstream {
+    pub(crate) async fn start(delay: Duration) -> Upstream {
         let answering = Arc::new(Answering {
             seen: Mutex::new(Vec::new()),
             delay,
@@ -435,6 +435,39 @@ impl Gateway {
         self.server.port()
     }
 
+    /// Starts another server over the same database and Redis namespace (a second instance of the
+    /// deployment) with `configure` applied to the configuration. The grant is in the database, so
+    /// it serves the same group once `wait_for_group` sees it.
+    pub(crate) fn spawn_peer(
+        &self,
+        case: &str,
+        configure: impl FnOnce(&mut toml::Table),
+    ) -> ServerProcess {
+        self.fx.spawn(case, &self.peer_config(configure), &[])
+    }
+
+    fn peer_config(&self, configure: impl FnOnce(&mut toml::Table)) -> toml::Table {
+        let mut config = self.fx.config();
+        set(
+            &mut config,
+            "http.egress.allow_private_cidrs",
+            toml::Value::Array(vec![text("127.0.0.0/8")]),
+        );
+        configure(&mut config);
+        config
+    }
+
+    /// As [`Gateway::spawn_peer`], with the given server binary (a previous release).
+    pub(crate) fn spawn_peer_binary(
+        &self,
+        binary: &std::path::Path,
+        case: &str,
+        configure: impl FnOnce(&mut toml::Table),
+    ) -> ServerProcess {
+        self.fx
+            .spawn_binary(binary, case, &self.peer_config(configure), &[])
+    }
+
     pub(crate) fn key(&self) -> &str {
         &self.key
     }
@@ -445,6 +478,11 @@ impl Gateway {
 
     pub(crate) fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// The per-case database the server runs on.
+    pub(crate) fn db(&self) -> &litellm_test_suite::pg::TestDb {
+        &self.fx.db
     }
 
     pub(crate) fn server(&self) -> &ServerProcess {
@@ -541,7 +579,7 @@ impl Gateway {
         }
     }
 
-    async fn wait_for_group(&self, server: &ServerProcess) {
+    pub(crate) async fn wait_for_group(&self, server: &ServerProcess) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let reply = send(

@@ -1,0 +1,136 @@
+//! Rolling release of two instances over one PostgreSQL and one Redis (design §13 "长连接与发布").
+//! Each instance in turn is drained through `/health/drain`, signalled with SIGTERM and replaced,
+//! while the other keeps serving. The ordinary call class is covered here: the call in flight
+//! when the drain starts completes, new work is refused by the draining instance, the process
+//! leaves within the worst shutdown time and every acknowledged call is in the ledger. Realtime
+//! and Responses WebSockets, MCP resumption, background Responses and async jobs are covered by
+//! their own app-level cases and are listed in the live acceptance register as open for a
+//! process-level drill.
+
+use std::time::{Duration, Instant};
+
+use litellm_test_suite::server::ServerProcess;
+use litellm_test_suite::sql_checks::backlog;
+use serial_test::serial;
+
+use super::support::{chat, ledger_totals};
+use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
+use crate::server::{STARTUP, set};
+
+/// `[server] shutdown_grace` of the test fixture.
+const GRACE: Duration = Duration::from_secs(5);
+/// Worst shutdown time: two graces and a margin (P3 E-T26-3).
+const WORST_SHUTDOWN: Duration = Duration::from_secs(2 * GRACE.as_secs() + 5);
+const UPSTREAM_DELAY: Duration = Duration::from_secs(2);
+const DRAIN_TOKEN: &str = "drain-token-for-the-rolling-drill";
+
+fn with_drain_token(config: &mut toml::Table) {
+    set(
+        config,
+        "server.drain_token",
+        toml::Value::String(DRAIN_TOKEN.to_owned()),
+    );
+}
+
+async fn drain(server: &ServerProcess) -> serde_json::Value {
+    let reply = reqwest::Client::new()
+        .get(format!("{}/health/drain", server.base_url()))
+        .header("X-Drain-Token", DRAIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status().as_u16(), 200);
+    reply.json().await.unwrap()
+}
+
+/// Rolls `server` while `other_port` keeps serving: a call is in flight, the drain waits for it,
+/// the draining instance refuses new work, and the process exits within the worst shutdown time.
+/// Returns how many calls were acknowledged (status 200).
+async fn roll(
+    server: &mut ServerProcess,
+    other_port: u16,
+    key: &str,
+    upstream: &Upstream,
+    calls_before: usize,
+) -> i64 {
+    let port = server.port();
+    let in_flight = tokio::spawn({
+        let key = key.to_owned();
+        async move { chat(port, &key).await }
+    });
+    upstream.wait_for_calls(calls_before + 1).await;
+    let drained = drain(server).await;
+    assert_eq!(drained["status"], "drained", "{drained}");
+    let (status, _, body) = in_flight.await.unwrap();
+    assert_eq!(
+        status, 200,
+        "the call in flight when the drain began: {body}"
+    );
+    let (refused, _, body) = chat(port, key).await;
+    assert_ne!(
+        refused, 200,
+        "a draining instance admitted new work: {body}"
+    );
+    assert_eq!(
+        upstream.calls(),
+        calls_before + 1,
+        "a refused call reached the upstream"
+    );
+    let (status, _, body) = chat(other_port, key).await;
+    assert_eq!(status, 200, "the other instance stopped serving: {body}");
+    let began = Instant::now();
+    server.sigterm().unwrap();
+    let exit = server.wait_exit(WORST_SHUTDOWN).await.unwrap();
+    assert_eq!(exit.code(), Some(0), "{}", server.output_text());
+    assert!(began.elapsed() <= WORST_SHUTDOWN);
+    2
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn rolling_restart_drains_ordinary_calls_within_the_grace() {
+    let upstream = Upstream::start(UPSTREAM_DELAY).await;
+    let mut gateway = Gateway::open_configured(
+        "e2e_drills_rolling",
+        &upstream.base,
+        DEFAULT_UPSTREAM_MODEL,
+        None,
+        |_, config| with_drain_token(config),
+    )
+    .await;
+    let key = gateway.key().to_owned();
+    let mut second = gateway.spawn_peer("e2e_drills_rolling_second", with_drain_token);
+    second.wait_ready(STARTUP).await.unwrap();
+    gateway.wait_for_group(&second).await;
+
+    let mut acknowledged = 0;
+    // First the original instance, with the second one serving.
+    let other = second.port();
+    acknowledged += roll(&mut gateway.server, other, &key, &upstream, 0).await;
+    let replacement = gateway.spawn_peer("e2e_drills_rolling_replacement", with_drain_token);
+    replacement.wait_ready(STARTUP).await.unwrap();
+    gateway.wait_for_group(&replacement).await;
+    // Then the second instance, with the replacement serving.
+    acknowledged += roll(&mut second, replacement.port(), &key, &upstream, 2).await;
+
+    // Everything that was acknowledged is in the ledger, settled, and nothing is uncertain.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let expected = acknowledged;
+    loop {
+        let settled = ledger_totals(gateway.pool()).await.spend_events;
+        if settled == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{settled} settled operations for {expected} acknowledged calls"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let counts = backlog(gateway.pool()).await.unwrap();
+    assert_eq!((counts.uncertain, counts.old_non_terminal), (0, 0));
+    assert_eq!(
+        ledger_totals(gateway.pool()).await.reserved,
+        rust_decimal::Decimal::ZERO
+    );
+}

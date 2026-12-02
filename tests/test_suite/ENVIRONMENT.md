@@ -160,3 +160,20 @@ process that serves `console/dist`. They need `LITELLM_TEST_BROWSER=1`, `LITELLM
 into `~/Library/Caches/ms-playwright`). Without them `LITELLM_TEST_MODE=local` skips the cases
 and records `missing: LITELLM_TEST_BROWSER,playwright_browsers` in `skipped.tsv`; `release` and
 `record` fail them.
+
+## Disaster recovery drill variables
+
+The live drills in `e2e::drills` (runbook: `docs/release/dr-drills.md`) skip in `local` mode and fail in
+`release` mode when their variables are missing. Files hold the secrets, never the variables.
+
+| Variable | Meaning |
+|---|---|
+| `LITELLM_TEST_DRILL_GATEWAY_URL`, `LITELLM_TEST_DRILL_CANARY_BODY`, `LITELLM_TEST_DRILL_CANARY_KEY_FILE` | The drill gateway and its billed canary request (key read from a file). |
+| `LITELLM_TEST_DRILL_DB_URL`, `LITELLM_TEST_DRILL_ATTESTATION`, `LITELLM_TEST_DRILL_CONFIRM` | The drill database (`litellm_drill_<suffix>`), the attestation file and the database name again. |
+| `LITELLM_TEST_DRILL_GATEWAY_CONFIG` | Bootstrap configuration of the drill gateway, checked with `check-config`. |
+| `LITELLM_TEST_DRILL_LOAD_CMD`, `LITELLM_TEST_DRILL_RTO_SECS`, `LITELLM_TEST_DRILL_SETTLE_SECS` | Optional: background load command (must `exec`), frozen RTO in seconds, settle window in seconds. |
+| `LITELLM_TEST_REDIS_CLUSTER_URLS`, `LITELLM_TEST_REDIS_FAILOVER_CMD` | The Redis Cluster drill (disposable cluster only). |
+| `LITELLM_TEST_PREVIOUS_SERVER_BIN` | Absolute path of the `litellm-server` binary of the previous release, for the binary swap drill. |
+
+The local drills need `redis-server`, `pg_dump` and `pg_restore` on `PATH`. A missing binary is a recorded skip in
+`local` mode and a failure in `release` mode.

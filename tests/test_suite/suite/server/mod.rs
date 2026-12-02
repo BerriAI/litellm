@@ -142,6 +142,20 @@ probe_interval = "1s"
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         ServerProcess::spawn(case, &toml::to_string(config).unwrap(), args, &env).unwrap()
     }
+
+    /// As [`Fixture::spawn`], with the given server binary (a previous release).
+    pub(crate) fn spawn_binary(
+        &self,
+        binary: &std::path::Path,
+        case: &str,
+        config: &toml::Table,
+        args: &[&str],
+    ) -> ServerProcess {
+        let env = self.env();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        ServerProcess::spawn_binary(binary, case, &toml::to_string(config).unwrap(), args, &env)
+            .unwrap()
+    }
 }
 
 /// Sets `table.path = value` (creating intermediate tables).
