@@ -3805,7 +3805,7 @@
     },
     "panel": {
       "title": "Budgets",
-      "description": "Spend, TPM and RPM limits you can assign to customers.",
+      "description": "Spend, TPM and RPM limits you can assign to keys, customers, organizations, projects and tags.",
       "createButton": "Create Budget",
       "tabs": {
         "budgets": "Budgets",
