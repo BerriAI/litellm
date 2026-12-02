@@ -314,6 +314,104 @@ async def test_post_call_stream_guardrail_blocks_anthropic_messages_stream(monke
     assert delivered == []
 
 
+def _a2a_v03_sdk_stream_event(text: str) -> object:
+    from a2a.compat.v0_3 import types as a2a_v03
+
+    return a2a_v03.SendStreamingMessageResponse(
+        root=a2a_v03.SendStreamingMessageSuccessResponse(
+            id="req-9",
+            result=a2a_v03.TaskArtifactUpdateEvent(
+                task_id="t1",
+                context_id="c1",
+                artifact=a2a_v03.Artifact(artifact_id="a1", parts=[a2a_v03.Part(root=a2a_v03.TextPart(text=text))]),
+                append=True,
+            ),
+        )
+    )
+
+
+def _a2a_v03_stream_event(text: str) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": "req-9",
+        "result": {
+            "kind": "artifact-update",
+            "taskId": "t1",
+            "contextId": "c1",
+            "artifact": {"artifactId": "a1", "parts": [{"kind": "text", "text": text}]},
+            "append": True,
+        },
+    }
+
+
+def _a2a_v1_stream_event(text: str) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": "req-9",
+        "result": {
+            "artifactUpdate": {
+                "taskId": "t1",
+                "contextId": "c1",
+                "artifact": {"artifactId": "a1", "parts": [{"text": text}]},
+                "append": True,
+            }
+        },
+    }
+
+
+async def _served_a2a_stream(monkeypatch, events: list) -> list:
+    from litellm.caching.caching import DualCache
+
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter_guardrail("BLOCK")])
+
+    async def agent_stream():
+        for event in events:
+            yield event
+
+    return [
+        chunk
+        async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=agent_stream(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/a2a/agent-1"),
+            request_data={"jsonrpc": "2.0", "id": "req-9", "method": "message/stream", "params": {}, "metadata": {}},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event", [_a2a_v03_sdk_stream_event, _a2a_v1_stream_event], ids=["v0.3-sdk-model", "v1.0-dict"]
+)
+async def test_post_call_stream_guardrail_blocks_a2a_stream(monkeypatch, event):
+    served = await _served_a2a_stream(monkeypatch, [event("the "), event("zebra runs")])
+
+    assert served == [
+        {
+            "jsonrpc": "2.0",
+            "id": "req-9",
+            "error": {
+                "code": -32603,
+                "message": "Content blocked: keyword 'zebra' detected",
+                "data": {"description": None, "keyword": "zebra"},
+            },
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event",
+    [_a2a_v03_sdk_stream_event, _a2a_v03_stream_event, _a2a_v1_stream_event],
+    ids=["v0.3-sdk-model", "v0.3-dict", "v1.0-dict"],
+)
+async def test_post_call_stream_guardrail_serves_a_clean_a2a_stream_as_the_agent_sent_it(monkeypatch, event):
+    sent = [event("hello "), event("world")]
+
+    served = await _served_a2a_stream(monkeypatch, [event("hello "), event("world")])
+
+    assert served == sent
+
+
 @pytest.mark.asyncio
 async def test_post_call_stream_guardrail_keeps_own_iterator_on_chat_completions(monkeypatch):
     """

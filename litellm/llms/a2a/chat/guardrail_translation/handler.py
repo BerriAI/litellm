@@ -10,16 +10,22 @@ A2A Protocol Format:
 - Output: JSON-RPC 2.0 with result containing message/artifact parts
 """
 
-import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from functools import reduce
-from typing import TYPE_CHECKING, Any, Final, Optional, Protocol, runtime_checkable
-
-from pydantic import ConfigDict, TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, TypedDict
+from itertools import chain
+from typing import TYPE_CHECKING, Final, Optional, Protocol, runtime_checkable
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes, require_get, subscript
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    has_attributes,
+    loads_json_object,
+    require_attributes,
+    subscript,
+)
+from litellm.llms.a2a.common_utils import extract_text_from_a2a_response, is_a2a_text_part, unwrap_a2a_v1_envelope
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
@@ -31,7 +37,6 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
-_JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True, hide_input_in_errors=True))
 _UNSUPPORTED_RESPONSE: Final = object()
 
 
@@ -66,11 +71,52 @@ def _path_step(current: object, key: str) -> object:
     return subscript(current, int(key) if key.isdigit() else key)
 
 
-class _A2ATextPart(TypedDict, total=False):
-    """The subset of an A2A message part this handler reads text from."""
+@dataclass(frozen=True, slots=True)
+class _TextPart:
+    text: str
+    parts_path: tuple[str, ...]
+    index: int
 
-    kind: ReadOnly[str]
-    text: ReadOnly[str]
+
+def _part_text(part: object) -> str:
+    fields: Final = as_str_mapping(part)
+    if fields is None or not is_a2a_text_part(fields):
+        return ""
+    text: Final = fields.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def _text_parts(container: object, parts_path: tuple[str, ...]) -> tuple[_TextPart, ...]:
+    fields: Final = as_str_mapping(container)
+    parts: Final = as_object_list(fields.get("parts")) if fields is not None else None
+    texts: Final = tuple(_part_text(part) for part in parts or ())
+    return tuple(_TextPart(text=text, parts_path=parts_path, index=index) for index, text in enumerate(texts) if text)
+
+
+def _result_text_parts(result: Mapping[str, object]) -> tuple[_TextPart, ...]:
+    prefix, body = unwrap_a2a_v1_envelope(result)
+    status: Final = as_str_mapping(body.get("status"))
+    artifacts: Final = as_object_list(body.get("artifacts")) or ()
+    return (
+        *_text_parts(body, (*prefix, "parts")),
+        *_text_parts(body.get("message"), (*prefix, "message", "parts")),
+        *_text_parts(body.get("artifact"), (*prefix, "artifact", "parts")),
+        *_text_parts(None if status is None else status.get("message"), (*prefix, "status", "message", "parts")),
+        *chain.from_iterable(
+            _text_parts(artifact, (*prefix, "artifacts", str(index), "parts"))
+            for index, artifact in enumerate(artifacts)
+        ),
+    )
+
+
+def _streamed_event(item: object) -> Mapping[str, object] | None:
+    event: Final = loads_json_object(item) if isinstance(item, str) else as_str_mapping(_response_payload(item))
+    return event if event is not None and isinstance(event.get("result"), dict) else None
+
+
+def _streamed_text(responses_so_far: Sequence[object]) -> str:
+    events: Final = (_streamed_event(item) for item in responses_so_far)
+    return "".join(extract_text_from_a2a_response(event) for event in events if event is not None)
 
 
 class A2AGuardrailHandler(BaseTranslation):
@@ -82,7 +128,7 @@ class A2AGuardrailHandler(BaseTranslation):
     2. Process output responses (post-call hook) - extracts text from A2A response parts
 
     A2A Message Format:
-    - Input: params.message.parts[].text (where kind == "text")
+    - Input: params.message.parts[].text (kind == "text" in A2A 0.3, a kindless text part in 1.0)
     - Output: result.message.parts[].text or result.artifacts[].parts[].text
     """
 
@@ -119,7 +165,7 @@ class A2AGuardrailHandler(BaseTranslation):
 
         # Step 1: Extract text from all text parts
         for part_idx, part in enumerate(parts):
-            if part.get("kind") == "text":
+            if is_a2a_text_part(part):
                 text = part.get("text", "")
                 if text:
                     texts_to_check.append(text)
@@ -192,20 +238,9 @@ class A2AGuardrailHandler(BaseTranslation):
             verbose_proxy_logger.debug("A2A: No result in response, skipping guardrail")
             return response
 
-        # Find all text-containing parts in the response
-        texts_to_check: Final[list[str]] = []
-        # Each mapping is (path_to_parts_list, part_index)
-        # path_to_parts_list is a tuple of keys to navigate to the parts list
-        task_mappings: Final[list[tuple[tuple[str, ...], int]]] = []
+        text_parts: Final = _result_text_parts(result)
 
-        # Extract texts from all possible locations
-        self._extract_texts_from_result(
-            result=result,
-            texts_to_check=texts_to_check,
-            task_mappings=task_mappings,
-        )
-
-        if not texts_to_check:
+        if not text_parts:
             verbose_proxy_logger.debug("A2A: No text content in response")
             return response
 
@@ -224,7 +259,7 @@ class A2AGuardrailHandler(BaseTranslation):
             if user_metadata:
                 request_data["litellm_metadata"] = user_metadata
 
-        inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
+        inputs: Final = GenericGuardrailAPIInputs(texts=[text_part.text for text_part in text_parts])
 
         guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
             inputs=inputs,
@@ -236,13 +271,13 @@ class A2AGuardrailHandler(BaseTranslation):
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
 
         # Step 3: Apply guardrailed text back to original response
-        if guardrailed_texts and len(guardrailed_texts) == len(task_mappings):
-            for task_idx, (path, part_idx) in enumerate(task_mappings):
+        if guardrailed_texts and len(guardrailed_texts) == len(text_parts):
+            for text_part, guardrailed_text in zip(text_parts, guardrailed_texts):
                 self._apply_text_to_path(
                     result=result,
-                    path=path,
-                    part_idx=part_idx,
-                    text=guardrailed_texts[task_idx],
+                    path=text_part.parts_path,
+                    part_idx=text_part.index,
+                    text=guardrailed_text,
                 )
 
         verbose_proxy_logger.debug("A2A: Processed output response")
@@ -258,21 +293,7 @@ class A2AGuardrailHandler(BaseTranslation):
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
         request_data: dict[str, object] | None = None,
     ) -> list[object]:
-        """
-        Process A2A streaming output by applying guardrails to accumulated text.
-
-        responses_so_far can be a list of JSON-RPC 2.0 objects (dict or NDJSON str), e.g.:
-        - task with history, status-update, artifact-update (with result.artifact.parts),
-        - then status-update (final). Text is extracted from result.artifact.parts,
-        result.message.parts, result.parts, etc., concatenated in order, guardrailed once,
-        then the combined guardrailed text is written into the first chunk that had text
-        and all other text parts in other chunks are cleared (in-place).
-        """
-        parsed, valid_parsed = self._parse_streaming_responses(responses_so_far)
-        if not valid_parsed:
-            return responses_so_far
-
-        combined_text, chunk_indices_with_text = self._collect_text_from_parsed_chunks(valid_parsed)
+        combined_text: Final = _streamed_text(responses_so_far)
         if not combined_text:
             return responses_so_far
 
@@ -287,187 +308,16 @@ class A2AGuardrailHandler(BaseTranslation):
             if user_metadata:
                 request_data["litellm_metadata"] = user_metadata
 
-        inputs: Final = GenericGuardrailAPIInputs(texts=[combined_text])
-        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-            inputs=inputs,
+        await guardrail_to_apply.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(texts=[combined_text]),
             request_data=request_data,
             input_type="response",
             logging_obj=litellm_logging_obj,
         )
-        guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-        if not guardrailed_texts:
-            return responses_so_far
-        guardrailed_text: Final = guardrailed_texts[0]
-
-        # Find first chunk (by original index) that has text; put full guardrailed text there and clear rest
-        first_chunk_with_text: Final[int | None] = chunk_indices_with_text[0] if chunk_indices_with_text else None
-
-        for orig_i, obj in valid_parsed:
-            result = obj.get("result", {})
-            if not isinstance(result, dict):
-                continue
-            texts_in_chunk: list[str] = []
-            mappings: list[tuple[tuple[str, ...], int]] = []
-            self._extract_texts_from_result(
-                result=result,
-                texts_to_check=texts_in_chunk,
-                task_mappings=mappings,
-            )
-            if not mappings:
-                continue
-            if orig_i == first_chunk_with_text:
-                # Put full guardrailed text in first text part; clear others
-                for task_idx, (path, part_idx) in enumerate(mappings):
-                    text = guardrailed_text if task_idx == 0 else ""
-                    self._apply_text_to_path(
-                        result=result,
-                        path=path,
-                        part_idx=part_idx,
-                        text=text,
-                    )
-            else:
-                for path, part_idx in mappings:
-                    self._apply_text_to_path(
-                        result=result,
-                        path=path,
-                        part_idx=part_idx,
-                        text="",
-                    )
-
-        # Write back to responses_so_far where we had NDJSON strings
-        for i, item in enumerate(responses_so_far):
-            if isinstance(item, str) and parsed[i] is not None:
-                responses_so_far[i] = json.dumps(parsed[i]) + "\n"
-
         return responses_so_far
 
     def get_streaming_scan_key(self, responses_so_far: Sequence[object]) -> StreamingScanKey | None:
-        _, valid_parsed = self._parse_streaming_responses(responses_so_far)
-        combined_text, _ = self._collect_text_from_parsed_chunks(valid_parsed)
-        return StreamingScanKey(texts=(combined_text,))
-
-    def _parse_streaming_responses(
-        self,
-        responses_so_far: Sequence[object],
-    ) -> tuple[list[dict[str, object] | None], list[tuple[int, dict[str, object]]]]:
-        """Parse JSON-RPC items, returning aligned parsed list and valid entries."""
-        parsed: Final[list[dict[str, object] | None]] = [None] * len(responses_so_far)
-        for i, item in enumerate(responses_so_far):
-            obj: dict[str, object]
-            if isinstance(item, dict):
-                obj = item
-            elif isinstance(item, str):
-                try:
-                    obj = _JSON_OBJECT.validate_python(json.loads(item.strip()))
-                except (json.JSONDecodeError, TypeError, ValidationError):
-                    continue
-            else:
-                continue
-            if isinstance(obj.get("result"), dict):
-                parsed[i] = obj
-        valid_parsed: Final = [(i, obj) for i, obj in enumerate(parsed) if obj is not None]
-        return parsed, valid_parsed
-
-    def _collect_text_from_parsed_chunks(
-        self,
-        valid_parsed: list[tuple[int, dict[str, object]]],
-    ) -> tuple[str, list[int]]:
-        """Collect text from parsed chunks, returning combined text and indices."""
-        from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
-
-        text_parts: Final[list[str]] = []
-        chunk_indices_with_text: Final[list[int]] = []
-        for _idx, (orig_i, obj) in enumerate(valid_parsed):
-            t = extract_text_from_a2a_response(obj)
-            if t:
-                text_parts.append(t)
-                chunk_indices_with_text.append(orig_i)
-        return "".join(text_parts), chunk_indices_with_text
-
-    def _extract_texts_from_result(
-        self,
-        result: dict[str, Any],
-        texts_to_check: list[str],
-        task_mappings: list[tuple[tuple[str, ...], int]],
-    ) -> None:
-        """
-        Extract text from all possible locations in an A2A result.
-
-        Handles multiple response formats:
-        1. Direct message with parts: {"parts": [...]}
-        2. Nested message: {"message": {"parts": [...]}}
-        3. Task with artifacts: {"artifacts": [{"parts": [...]}]}
-        4. Task with status message: {"status": {"message": {"parts": [...]}}}
-        5. Streaming artifact-update: {"artifact": {"parts": [...]}}
-        """
-        # Case 1: Direct parts in result (direct message)
-        if "parts" in result:
-            self._extract_texts_from_parts(
-                parts=result["parts"],
-                path=("parts",),
-                texts_to_check=texts_to_check,
-                task_mappings=task_mappings,
-            )
-
-        result_fields: Final = require_get(result)
-        # Case 2: Nested message
-        message: Final = result_fields.get("message")
-        if message and isinstance(message, dict) and "parts" in message:
-            self._extract_texts_from_parts(
-                parts=message["parts"],
-                path=("message", "parts"),
-                texts_to_check=texts_to_check,
-                task_mappings=task_mappings,
-            )
-
-        # Case 3: Streaming artifact-update (singular artifact)
-        artifact: Final = result_fields.get("artifact")
-        if artifact and isinstance(artifact, dict) and "parts" in artifact:
-            self._extract_texts_from_parts(
-                parts=artifact["parts"],
-                path=("artifact", "parts"),
-                texts_to_check=texts_to_check,
-                task_mappings=task_mappings,
-            )
-
-        # Case 4: Task with status message
-        status: Final = result_fields.get("status", {})
-        if isinstance(status, dict):
-            status_message: Final = status.get("message")
-            if status_message and isinstance(status_message, dict) and "parts" in status_message:
-                self._extract_texts_from_parts(
-                    parts=status_message["parts"],
-                    path=("status", "message", "parts"),
-                    texts_to_check=texts_to_check,
-                    task_mappings=task_mappings,
-                )
-
-        # Case 5: Task with artifacts (plural, array)
-        artifacts: Final = result_fields.get("artifacts", [])
-        if artifacts and isinstance(artifacts, list):
-            for artifact_idx, art in enumerate(artifacts):
-                if isinstance(art, dict) and "parts" in art:
-                    self._extract_texts_from_parts(
-                        parts=art["parts"],
-                        path=("artifacts", str(artifact_idx), "parts"),
-                        texts_to_check=texts_to_check,
-                        task_mappings=task_mappings,
-                    )
-
-    def _extract_texts_from_parts(
-        self,
-        parts: Sequence[_A2ATextPart],
-        path: tuple[str, ...],
-        texts_to_check: list[str],
-        task_mappings: list[tuple[tuple[str, ...], int]],
-    ) -> None:
-        """Extract text from message parts."""
-        for part_idx, part in enumerate(parts):
-            if part.get("kind") == "text":
-                text = part.get("text", "")
-                if text:
-                    texts_to_check.append(text)
-                    task_mappings.append((path, part_idx))
+        return StreamingScanKey(texts=(_streamed_text(responses_so_far),))
 
     def _apply_text_to_path(
         self,

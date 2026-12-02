@@ -23,7 +23,7 @@ from litellm.cost_calculator import infer_call_type
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
-from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_or_create_metadata_bucket
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
@@ -211,7 +211,7 @@ class _StreamTerminated(Exception):
     its terminal chunks (block message or in-stream error) and must stop."""
 
 
-def _get_a2a_request_id(responses_so_far: Sequence[object], request_data: Mapping[str, object]) -> str | None:
+def _get_a2a_request_id(responses_so_far: Sequence[object], request_data: Mapping[str, object]) -> str | int | None:
     """Get JSON-RPC request id from first A2A chunk or request body for in-stream error reporting."""
     for item in responses_so_far:
         if isinstance(item, dict) and "id" in item:
@@ -223,13 +223,12 @@ def _get_a2a_request_id(responses_so_far: Sequence[object], request_data: Mappin
                     return obj.get("id")
             except (json.JSONDecodeError, TypeError):
                 continue
-    body: Final = request_data.get("body") or request_data.get("data") or {}
-    if isinstance(body, dict):
-        return body.get("id")
-    return None
+    body: Final = as_str_mapping(request_data.get("body") or request_data.get("data")) or request_data
+    request_id: Final = body.get("id")
+    return request_id if isinstance(request_id, (str, int)) else None
 
 
-def _a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | None) -> Mapping[str, object]:
+def _a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) -> Mapping[str, object]:
     """Build the in-stream JSON-RPC error object for a mid-stream A2A failure.
 
     Returned as an object, not a serialized string: the A2A endpoint owns wire

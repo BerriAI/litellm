@@ -1,9 +1,11 @@
 """Tests for litellm/llms/a2a/chat/guardrail_translation/handler.py."""
 
 import json
+from collections.abc import Callable, Mapping
 from typing import Final, Literal
 
 import pytest
+from a2a.compat.v0_3 import types as a2a_v03
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -94,3 +96,180 @@ class TestA2AGuardrailHandlerOutputResponse:
         )
 
         assert processed == "SSN 123-45-6789"
+
+
+def _v1_task(text: str) -> dict[str, object]:
+    return {
+        "id": "t1",
+        "contextId": "c1",
+        "status": {
+            "state": "TASK_STATE_COMPLETED",
+            "message": {"messageId": "m1", "role": "ROLE_AGENT", "parts": [{"text": f"status {text}"}]},
+        },
+        "artifacts": [{"artifactId": "a1", "parts": [{"data": {"ssn": "123-45-6789"}}, {"text": text}]}],
+    }
+
+
+class TestA2AGuardrailHandlerOutputResponseVersions:
+    @pytest.mark.parametrize(
+        "result",
+        [SSN_REPLY, _v1_task("SSN 123-45-6789")],
+        ids=["v0.3-message", "v1.0-task"],
+    )
+    async def test_send_response_text_reaches_the_guardrail(self, result: Mapping[str, object]):
+        response: Final = LiteLLMSendMessageResponse(id="req-1", result=json.loads(json.dumps(result)))
+
+        with pytest.raises(ValueError, match=r"blocked \[.*'SSN 123-45-6789'\]"):
+            await A2AGuardrailHandler().process_output_response(response, _BlockingGuardrail(guardrail_name="block"))
+
+    @pytest.mark.parametrize(
+        ("result", "task_path"),
+        [(_v1_task("SSN 123-45-6789"), ()), ({"task": _v1_task("SSN 123-45-6789")}, ("task",))],
+        ids=["bare-task", "task-envelope"],
+    )
+    async def test_v1_task_masking_rewrites_only_its_text_parts(
+        self, result: dict[str, object], task_path: tuple[str, ...]
+    ):
+        response: Final = {"jsonrpc": "2.0", "id": "req-1", "result": result}
+
+        await A2AGuardrailHandler().process_output_response(response, _MaskingGuardrail(guardrail_name="mask-ssn"))
+
+        task: Final = result[task_path[0]] if task_path else result
+        assert task["status"]["message"]["parts"] == [{"text": "status SSN [SSN]"}]
+        assert task["artifacts"][0]["parts"] == [{"data": {"ssn": "123-45-6789"}}, {"text": "SSN [SSN]"}]
+
+
+def _send_request(*parts: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "method": "message/send",
+        "params": {"message": {"messageId": "m1", "role": "user", "parts": [dict(part) for part in parts]}},
+    }
+
+
+class TestA2AGuardrailHandlerInputMessages:
+    @pytest.mark.parametrize(
+        "text_part",
+        [{"kind": "text", "text": "SSN 123-45-6789"}, {"text": "SSN 123-45-6789"}],
+        ids=["v0.3", "v1.0"],
+    )
+    async def test_text_part_is_the_only_part_that_reaches_the_guardrail(self, text_part: Mapping[str, object]):
+        request: Final = _send_request(
+            {"data": {"ssn": "000-00-0000"}}, text_part, {"url": "https://example.com/a.pdf"}
+        )
+
+        with pytest.raises(ValueError, match=r"^blocked \['SSN 123-45-6789'\]$"):
+            await A2AGuardrailHandler().process_input_messages(request, _BlockingGuardrail(guardrail_name="block"))
+
+    async def test_v1_masking_rewrites_only_the_text_part(self):
+        request: Final = _send_request(
+            {"data": {"ssn": "123-45-6789"}},
+            {"text": "SSN 123-45-6789"},
+            {"url": "https://example.com/123-45-6789.pdf", "mediaType": "application/pdf"},
+        )
+
+        processed: Final = await A2AGuardrailHandler().process_input_messages(
+            request, _MaskingGuardrail(guardrail_name="mask-ssn")
+        )
+
+        assert processed["params"]["message"]["parts"] == [
+            {"data": {"ssn": "123-45-6789"}},
+            {"text": "SSN [SSN]"},
+            {"url": "https://example.com/123-45-6789.pdf", "mediaType": "application/pdf"},
+        ]
+
+
+def _v03_sdk_artifact_event(text: str) -> a2a_v03.SendStreamingMessageResponse:
+    return a2a_v03.SendStreamingMessageResponse(
+        root=a2a_v03.SendStreamingMessageSuccessResponse(
+            id="req-1",
+            result=a2a_v03.TaskArtifactUpdateEvent(
+                task_id="t1",
+                context_id="c1",
+                artifact=a2a_v03.Artifact(artifact_id="a1", parts=[a2a_v03.Part(root=a2a_v03.TextPart(text=text))]),
+                append=True,
+            ),
+        )
+    )
+
+
+def _v03_artifact_event(text: str) -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "result": {
+            "kind": "artifact-update",
+            "taskId": "t1",
+            "contextId": "c1",
+            "artifact": {"artifactId": "a1", "parts": [{"kind": "text", "text": text}]},
+            "append": True,
+        },
+    }
+
+
+def _v1_artifact_event(text: str) -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "result": {
+            "artifactUpdate": {
+                "taskId": "t1",
+                "contextId": "c1",
+                "artifact": {"artifactId": "a1", "parts": [{"text": text}]},
+                "append": True,
+            }
+        },
+    }
+
+
+def _v1_status_event(text: str) -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "result": {
+            "statusUpdate": {
+                "taskId": "t1",
+                "contextId": "c1",
+                "status": {
+                    "state": "TASK_STATE_WORKING",
+                    "message": {"messageId": "m1", "role": "ROLE_AGENT", "parts": [{"text": text}]},
+                },
+            }
+        },
+    }
+
+
+def _v1_artifact_event_json(text: str) -> str:
+    return json.dumps(_v1_artifact_event(text))
+
+
+_STREAM_EVENT_SHAPES: Final = pytest.mark.parametrize(
+    "event",
+    [_v03_sdk_artifact_event, _v03_artifact_event, _v1_artifact_event, _v1_status_event, _v1_artifact_event_json],
+    ids=["v0.3-sdk-model", "v0.3-dict", "v1.0-artifactUpdate", "v1.0-statusUpdate", "v1.0-json-string"],
+)
+
+
+class TestA2AGuardrailHandlerStreamingOutput:
+    @_STREAM_EVENT_SHAPES
+    async def test_the_whole_streamed_text_reaches_the_guardrail(self, event: Callable[[str], object]):
+        with pytest.raises(ValueError, match=r"^blocked \['SSN 123-45-6789'\]$"):
+            await A2AGuardrailHandler().process_output_streaming_response(
+                [event("SSN "), event("123-45-6789")], _BlockingGuardrail(guardrail_name="block")
+            )
+
+    @_STREAM_EVENT_SHAPES
+    def test_scan_key_holds_the_whole_streamed_text(self, event: Callable[[str], object]):
+        key: Final = A2AGuardrailHandler().get_streaming_scan_key([event("SSN "), event("123-45-6789")])
+        assert key == StreamingScanKey(texts=("SSN 123-45-6789",))
+
+    async def test_a_stream_the_guardrail_passes_is_released_as_the_agent_sent_it(self):
+        sent: Final = [_v03_artifact_event("hello "), _v03_artifact_event("world")]
+        events: Final = json.loads(json.dumps(sent))
+
+        released: Final = await A2AGuardrailHandler().process_output_streaming_response(
+            events, _MaskingGuardrail(guardrail_name="mask-ssn")
+        )
+
+        assert released == sent
