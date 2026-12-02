@@ -1,0 +1,7 @@
+# Legacy CLI SSO routes (appendix A.2 g24) and where they went: the authorization server shared
+# with MCP clients serves the CLI login (design §8.10.12, §8.27.1).
+rows = [
+  ["POST", "/sso/cli/start", "other_phase", "POST /oauth/device_authorization of the authorization server (data plane router, not the management document)"],
+  ["POST", "/sso/cli/complete/{login_id}", "other_phase", "POST /authorize/device of the authorization server: the signed-in user approves the typed code"],
+  ["GET", "/sso/cli/poll/{key_id}", "other_phase", "POST /token with the device_code grant of the authorization server"],
+]
