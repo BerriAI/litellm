@@ -3,17 +3,20 @@
 //! the fence of the lease, so a deposed leader fails instead of writing.
 
 use jiff::Timestamp;
-use litellm_domain::ids::{McpOpenapiSpecId, McpServerId};
+use litellm_domain::ids::{EventId, McpOpenapiSpecId, McpServerId, OrgId};
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::mcp_server_ops::{
     HealthErrorClass, HealthStatus, McpJobStore, McpJobStoreError, OauthPurge, StoredOpenApiSpec,
 };
-use sqlx::PgPool;
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
+use sqlx::{Acquire, PgPool};
+use ulid::Ulid;
 
 use crate::ids::{from_uuid, to_uuid};
 use crate::jobs::fence;
 use crate::mcp_openapi_specs::fetch;
 use crate::pools::PgPools;
+use crate::tenancy::{Audited, write_audit_details};
 
 #[derive(Debug, Clone)]
 pub struct PgMcpJobStore {
@@ -147,22 +150,93 @@ impl McpJobStore for PgMcpJobStore {
         .await
         .map_err(db)?
         .rows_affected();
-        let upstream_clients = sqlx::query!(
-            "DELETE FROM mcp_oauth_clients c
-              WHERE c.expires_at IS NOT NULL
-                AND c.expires_at < to_timestamp($1::bigint::double precision / 1000000.0)
-                AND NOT EXISTS (SELECT 1 FROM mcp_servers s WHERE s.oauth_client_id = c.id)",
-            grants_expired_before.as_microsecond()
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?
-        .rows_affected();
+        let (upstream_clients, credentials) =
+            purge_upstream_clients(&mut tx, lease, grants_expired_before).await?;
         tx.commit().await.map_err(db)?;
         Ok(OauthPurge {
             grants,
             clients,
             upstream_clients,
+            credentials,
         })
     }
+}
+
+/// Deletes the registered upstream clients that expired before `expired_before` and that no
+/// server uses, then the sealed credential row each of them held, but only when nothing else
+/// refers to that row (a credential another server, client or integration still uses stays: the
+/// delete runs in a savepoint and a foreign key violation skips it). Each deleted credential
+/// leaves an audit row. Returns the number of clients and of credentials deleted.
+async fn purge_upstream_clients(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    lease: &LeaderLease,
+    expired_before: Timestamp,
+) -> Result<(u64, u64), McpJobStoreError> {
+    let expired = sqlx::query!(
+        r#"SELECT c.id AS "id!", c.credential_id, cr.owner_org
+             FROM mcp_oauth_clients c LEFT JOIN credentials cr ON cr.id = c.credential_id
+            WHERE c.expires_at IS NOT NULL
+              AND c.expires_at < to_timestamp($1::bigint::double precision / 1000000.0)
+              AND NOT EXISTS (SELECT 1 FROM mcp_servers s WHERE s.oauth_client_id = c.id)
+            FOR UPDATE OF c"#,
+        expired_before.as_microsecond()
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
+    let (mut clients, mut credentials) = (0_u64, 0_u64);
+    for row in expired {
+        clients += sqlx::query!("DELETE FROM mcp_oauth_clients WHERE id = $1", row.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?
+            .rows_affected();
+        let Some(credential) = row.credential_id else {
+            continue;
+        };
+        let mut savepoint = tx.begin().await.map_err(db)?;
+        let deleted = sqlx::query!(
+            "DELETE FROM credentials WHERE id = $1 AND credential_kind = 'oauth_client_credentials'",
+            credential
+        )
+        .execute(&mut *savepoint)
+        .await;
+        match deleted {
+            Ok(done) if done.rows_affected() == 1 => {
+                savepoint.commit().await.map_err(db)?;
+                credentials += 1;
+                let audit = AuditEntry {
+                    id: EventId::new(Ulid::new()),
+                    actor_kind: AuditActorKind::System,
+                    actor_id: lease.job.0.to_owned(),
+                };
+                write_audit_details(
+                    &mut **tx,
+                    &audit,
+                    Audited {
+                        action: "mcp_oauth_client.expire",
+                        target_kind: "credential",
+                        target_id: from_uuid(credential).to_string(),
+                        org: row.owner_org.map(|org| OrgId::new(from_uuid(org))),
+                        team: None,
+                    },
+                    &serde_json::json!({"client": from_uuid(row.id).to_string()}),
+                )
+                .await
+                .map_err(db)?;
+            }
+            Ok(_) => savepoint.rollback().await.map_err(db)?,
+            Err(error) if is_foreign_key_violation(&error) => {
+                savepoint.rollback().await.map_err(db)?;
+            }
+            Err(error) => return Err(db(error)),
+        }
+    }
+    Ok((clients, credentials))
+}
+
+fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|d| d.code().as_deref() == Some("23503"))
 }

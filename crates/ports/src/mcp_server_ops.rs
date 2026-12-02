@@ -365,6 +365,8 @@ pub struct OauthPurge {
     pub grants: u64,
     pub clients: u64,
     pub upstream_clients: u64,
+    /// Sealed credential rows of the removed upstream clients that nothing else referred to.
+    pub credentials: u64,
 }
 
 /// The writes of the leader-elected MCP jobs (design §8.16). Every write starts with the fence of
