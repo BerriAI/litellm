@@ -194,3 +194,115 @@ pub fn verify_formula(
     }
     Ok(())
 }
+
+/// The workspace crates a published client may depend on (design 8.27.1).
+const CLIENT_CLOSURE: [&str; 2] = ["litellm-protocol", "litellm-util"];
+const CLIENT_PACKAGE: &str = "litellm-client";
+
+/// The `N` of the `/admin/vN` prefixes in the OpenAPI document; the prefixes must agree.
+fn api_major(spec: &serde_json::Value) -> Result<u64, XtaskError> {
+    let paths = spec
+        .get("paths")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| release_error("the OpenAPI document has no `paths`"))?;
+    let majors: std::collections::BTreeSet<u64> = paths
+        .keys()
+        .filter_map(|path| path.strip_prefix("/admin/v"))
+        .filter_map(|rest| rest.split('/').next())
+        .filter_map(|digits| digits.parse().ok())
+        .collect();
+    let mut majors = majors.into_iter();
+    match (majors.next(), majors.next()) {
+        (Some(major), None) => Ok(major),
+        (None, _) => Err(release_error("no `/admin/v<N>` path in the OpenAPI document")),
+        (Some(_), Some(_)) => Err(release_error("the OpenAPI document mixes admin API majors")),
+    }
+}
+
+fn package_of<'a>(
+    metadata: &'a serde_json::Value,
+    name: &str,
+) -> Result<&'a serde_json::Value, XtaskError> {
+    metadata
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|p| p.get("name").and_then(serde_json::Value::as_str) == Some(name))
+        })
+        .ok_or_else(|| release_error(format!("`{name}` is not in the cargo metadata")))
+}
+
+/// The client's major version must equal the major of the HTTP API it speaks. A `0.y.z` client is
+/// a pre-release and passes (plan OD-12); the result says so.
+pub fn check_client_major(
+    metadata: &serde_json::Value,
+    spec: &serde_json::Value,
+) -> Result<String, XtaskError> {
+    let version = package_of(metadata, CLIENT_PACKAGE)?
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| release_error("litellm-client has no version"))?;
+    let major: u64 = version
+        .split('.')
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(|| release_error(format!("`{version}` is not a version")))?;
+    let api = api_major(spec)?;
+    if major == 0 {
+        return Ok(format!(
+            "litellm-client {version} is a 0.y.z pre-release; 1.0.0 is due with API v{api}"
+        ));
+    }
+    if major == api {
+        Ok(format!("litellm-client {version} follows API v{api}"))
+    } else {
+        Err(release_error(format!(
+            "litellm-client {version} has major {major} but the API is v{api}"
+        )))
+    }
+}
+
+/// The workspace crates in the normal dependency closure of the client, read from the declared
+/// dependencies of the workspace members.
+pub fn client_closure(metadata: &serde_json::Value) -> Result<Vec<String>, XtaskError> {
+    let mut closure: Vec<String> = Vec::new();
+    let mut queue = vec![CLIENT_PACKAGE.to_owned()];
+    while let Some(name) = queue.pop() {
+        let package = package_of(metadata, &name)?;
+        let declared = package
+            .get("dependencies")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| release_error(format!("`{name}` lacks `dependencies`")))?;
+        for dependency in declared {
+            let normal = dependency
+                .get("kind")
+                .is_none_or(serde_json::Value::is_null);
+            let dep_name = dependency.get("name").and_then(serde_json::Value::as_str);
+            let Some(dep_name) = dep_name.filter(|n| n.starts_with("litellm-")) else {
+                continue;
+            };
+            if normal && !closure.iter().any(|seen| seen == dep_name) {
+                closure.push(dep_name.to_owned());
+                queue.push(dep_name.to_owned());
+            }
+        }
+    }
+    closure.sort();
+    Ok(closure)
+}
+
+/// Fails when the client's closure holds a workspace crate other than protocol and util.
+pub fn check_client_closure(metadata: &serde_json::Value) -> Result<(), XtaskError> {
+    let closure = client_closure(metadata)?;
+    match closure
+        .iter()
+        .find(|name| !CLIENT_CLOSURE.contains(&name.as_str()))
+    {
+        Some(extra) => Err(release_error(format!(
+            "litellm-client depends on `{extra}`; only litellm-protocol and litellm-util are allowed"
+        ))),
+        None => Ok(()),
+    }
+}

@@ -16,6 +16,7 @@ pub mod host_probe;
 pub mod k6_quantiles;
 pub mod license_keys;
 pub mod p8_guards;
+pub mod openapi_client;
 pub mod parity;
 pub mod release;
 pub mod release_check;
