@@ -1264,6 +1264,7 @@ mod tests {
                             low: 2000,
                             ..ThinkingBudgets::default()
                         },
+                        drop_params: true,
                     },
                     drop_params: true,
                     claude_base_model: false,
