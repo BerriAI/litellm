@@ -330,3 +330,7 @@ async fn a_response_with_a_code_call_but_no_skill_in_the_request_is_not_executed
     assert_eq!(outcome.action, PluginAction::Continue);
     assert!(rig.executions.lock().unwrap().is_empty());
 }
+
+pub(crate) fn assembly_source() -> Arc<dyn SkillSource> {
+    rig().source
+}

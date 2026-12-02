@@ -286,6 +286,14 @@ impl<R: CodeExecRunner> SkillsInjectionPlugin<R> {
         if wire == Wire::Responses {
             return Ok(PluginOutcome::CONTINUE);
         }
+        if ctx.request.get("stream").and_then(Value::as_bool) == Some(true) {
+            return Ok(PluginOutcome::reject(
+                400,
+                "skills_stream_unsupported".to_owned(),
+                "skills run code and answer its calls on the whole response, so the request cannot be streamed".to_owned(),
+                None,
+            ));
+        }
         let (bundles, native) = self
             .resolve(&ctx.principal, &listed)
             .await

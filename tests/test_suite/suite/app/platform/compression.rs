@@ -481,3 +481,25 @@ async fn stubs_in_the_request_never_contain_the_dropped_content() {
     assert!(!stubs.is_empty());
     assert!(stubs.iter().all(|stub| !stub.contains("build system")));
 }
+
+/// The collaborators of the plugin as the chain assembly takes them.
+pub(crate) fn assembly_parts() -> litellm_app::plugins::assemble::CompressionParts {
+    litellm_app::plugins::assemble::CompressionParts {
+        deps: CompressionDeps {
+            store: Arc::new(Store::default()),
+            sealer: Arc::new(Sealer),
+            retention: Arc::new(Retention(RetentionLimits::default())),
+            tokenizer: Arc::new(Words),
+            embedder: None,
+            rerun: Arc::new(Rerun::default()),
+            savings: Arc::new(Savings::default()),
+            ids: Arc::new(UlidGen),
+        },
+        config: CompressionConfig::new(1_000, None, Duration::from_secs(15 * 60), 3).unwrap(),
+        timeout: Duration::from_secs(30),
+    }
+}
+
+pub(crate) fn assembly_request() -> Value {
+    big_request()
+}

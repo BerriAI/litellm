@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use super::messages::{self, content_to_text};
 use super::{
-    CompressionConfig, ScoreEmbedder, SavingsSink, is_retrieval_tool, retrieval_call,
+    CompressionConfig, SavingsSink, ScoreEmbedder, is_retrieval_tool, retrieval_call,
     retrieval_tool,
 };
 use crate::plugins::rerun::{RerunFailure, RerunModel, Shape, proven_shape};
@@ -58,7 +58,12 @@ impl CompressionPlugin {
         format!("lgw:cmp:{team}:{}:{call}", ctx.principal.key_id).into_bytes()
     }
 
-    async fn embedding_scores(&self, ctx: &CallContextView, query: &str, msgs: &[Msg]) -> Option<Vec<f64>> {
+    async fn embedding_scores(
+        &self,
+        ctx: &CallContextView,
+        query: &str,
+        msgs: &[Msg],
+    ) -> Option<Vec<f64>> {
         let embedder = self.deps.embedder.as_ref()?;
         let clip = |text: &str| text.chars().take(EMBED_TEXT_MAX_CHARS).collect::<String>();
         let texts: Vec<String> = std::iter::once(clip(query))
@@ -84,6 +89,10 @@ impl CompressionPlugin {
     }
 
     async fn compress(&self, ctx: &mut CallContextView) -> PluginOutcome {
+        // The retrieval rerun needs the whole response, which a stream does not have.
+        if ctx.request.get("stream").and_then(Value::as_bool) == Some(true) {
+            return PluginOutcome::CONTINUE;
+        }
         if proven_shape(&ctx.request) != Some(Shape::Messages) {
             return PluginOutcome::CONTINUE;
         }
@@ -129,8 +138,13 @@ impl CompressionPlugin {
             None => Scores(lexical),
         };
         let protected = Protected::of(&msgs);
-        let Ok(chosen) = plan(&msgs, self.config.trigger(), self.config.target(), &protected, &scores)
-        else {
+        let Ok(chosen) = plan(
+            &msgs,
+            self.config.trigger(),
+            self.config.target(),
+            &protected,
+            &scores,
+        ) else {
             return PluginOutcome::CONTINUE;
         };
         if chosen.stubs.is_empty() && chosen.dropped.is_empty() && chosen.truncate.is_empty() {
@@ -175,7 +189,9 @@ impl CompressionPlugin {
             }
         }
         if let Some(after) = after {
-            self.deps.savings.record(ctx, &call, before.saturating_sub(after));
+            self.deps
+                .savings
+                .record(ctx, &call, before.saturating_sub(after));
         }
         PluginOutcome::MODIFY
     }
@@ -249,7 +265,11 @@ impl CompressionPlugin {
         Ok(Some(map))
     }
 
-    async fn answer_retrievals(&self, ctx: &CallContextView, out: &mut ResponseView) -> PluginOutcome {
+    async fn answer_retrievals(
+        &self,
+        ctx: &CallContextView,
+        out: &mut ResponseView,
+    ) -> PluginOutcome {
         let Some(call) = retrieval_call(&ctx.request) else {
             return PluginOutcome::CONTINUE;
         };
@@ -261,7 +281,11 @@ impl CompressionPlugin {
         let mut changed = false;
         for part in 1..=self.config.max_reruns() {
             let Some(asked) = retrievals_of(&out.body) else {
-                return if changed { PluginOutcome::MODIFY } else { PluginOutcome::CONTINUE };
+                return if changed {
+                    PluginOutcome::MODIFY
+                } else {
+                    PluginOutcome::CONTINUE
+                };
             };
             if originals.is_none() {
                 match self.load_originals(ctx, team, &call).await {
@@ -321,7 +345,10 @@ fn retrievals_of(body: &Value) -> Option<Vec<(String, String)>> {
         uses.iter()
             .map(|b| {
                 (
-                    b.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    b.get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
                     b.pointer("/input/key")
                         .and_then(Value::as_str)
                         .unwrap_or_default()

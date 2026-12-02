@@ -1,7 +1,7 @@
-mod compression;
+pub(crate) mod compression;
 mod decisions;
 mod memory;
 mod skills;
-mod skills_injection;
+pub(crate) mod skills_injection;
 mod traces;
 mod workflows;

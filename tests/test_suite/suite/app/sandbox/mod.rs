@@ -1,5 +1,5 @@
 mod billing;
-mod code_exec;
+pub(crate) mod code_exec;
 mod profiles;
 mod session;
 mod turns;

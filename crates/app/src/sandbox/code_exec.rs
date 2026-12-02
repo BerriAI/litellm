@@ -10,6 +10,7 @@
 //! same request, booked by the rerun path.
 
 use std::any::Any;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -802,5 +803,23 @@ pub async fn sandbox_for(
     match cache.acquire(identity, session, fresh, SANDBOX_CACHE).await {
         Ok(id) => id,
         Err(SandboxCacheError::Unavailable) => fresh,
+    }
+}
+
+/// One runner connection shared by the plugins that run code.
+pub struct SharedRunner<R>(pub Arc<R>);
+
+impl<R> Clone for SharedRunner<R> {
+    fn clone(&self) -> SharedRunner<R> {
+        SharedRunner(Arc::clone(&self.0))
+    }
+}
+
+impl<R: CodeExecRunner> CodeExecRunner for SharedRunner<R> {
+    fn execute(
+        &self,
+        request: &CodeExecBody,
+    ) -> impl Future<Output = Result<CodeExecReply, RunnerError>> + Send {
+        self.0.execute(request)
     }
 }
