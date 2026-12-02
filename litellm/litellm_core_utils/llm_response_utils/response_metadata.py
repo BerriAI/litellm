@@ -308,16 +308,11 @@ def _stamp_responses_usage_cost(result: object) -> None:
     the streamed terminal event does."""
     if not isinstance(result, ResponsesAPIResponse) or UPSTREAM_USAGE_COST in result.hidden_params:
         return
-    reported: Final[object] = result.usage
-    try:
-        usage: Final = ResponseAPIUsage.model_validate(reported) if isinstance(reported, dict) else reported
-    except ValidationError:
-        return
-    bill: Final = result.hidden_params.get("response_cost")
+    usage: Final = result.usage
+    bill: Final[object] = result.hidden_params.get("response_cost")
     if not isinstance(usage, ResponseAPIUsage) or isinstance(bill, bool) or not isinstance(bill, (int, float)):
         return
     if bill > 0 or isinstance(usage.cost, (int, float)):
-        result.usage = usage
         stamp_litellm_bill_on_usage(result, usage, float(bill))
 
 

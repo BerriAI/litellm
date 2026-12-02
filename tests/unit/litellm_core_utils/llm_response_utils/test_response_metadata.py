@@ -742,8 +742,7 @@ def test_update_response_metadata_keeps_the_provider_model_after_the_proxy_rewri
     )
 
 
-@pytest.mark.parametrize("usage_as_dict", [False, True])
-def test_update_response_metadata_writes_the_bill_to_non_streaming_responses_usage_cost(usage_as_dict: bool):
+def test_update_response_metadata_writes_the_bill_to_non_streaming_responses_usage_cost():
     start_time: Final = datetime.datetime(2026, 9, 21, 12, 0, 0)
     logging_obj: Final = Logging(
         model="gpt-6-luna",
@@ -757,12 +756,14 @@ def test_update_response_metadata_writes_the_bill_to_non_streaming_responses_usa
     logging_obj.update_environment_variables(
         model="gpt-6-luna", litellm_params={}, optional_params={}, custom_llm_provider="openai"
     )
-    usage: Final = {"input_tokens": 9, "output_tokens": 30, "total_tokens": 39}
     result: Final = ResponsesAPIResponse(
-        id="resp_1", created_at=0, model="gpt-6-luna", object="response", output=[], usage=usage
+        id="resp_1",
+        created_at=0,
+        model="gpt-6-luna",
+        object="response",
+        output=[],
+        usage={"input_tokens": 9, "output_tokens": 30, "total_tokens": 39},
     )
-    if usage_as_dict:
-        result.usage = usage
 
     update_response_metadata(
         result=result,
