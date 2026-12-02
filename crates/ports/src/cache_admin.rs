@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use litellm_domain::ids::TeamId;
 
 use crate::cache::{CacheError, CacheKey};
@@ -37,4 +38,20 @@ pub trait CacheAdmin: Send + Sync {
         &self,
         ns: &CacheNamespace,
     ) -> impl Future<Output = Result<u64, CacheError>> + Send;
+}
+
+/// A cache layer behind the L2 response cache that holds entries of a team in a store the L2
+/// admin does not reach (an object store, the semantic vectors). A flush of a team namespace
+/// must clear every layer, or a flushed team keeps serving its old answers.
+pub trait TeamFlush: Send + Sync {
+    /// Removes every entry of `team` from this layer and returns how many went. Entries of other
+    /// teams are untouched. A flush that could not finish is an error, so the caller can repeat it.
+    fn flush_team<'a>(&'a self, team: TeamId) -> BoxFuture<'a, Result<u64, CacheError>>;
+}
+
+/// The L2 that holds exact entries outside Redis (an object store): removal of one entry by key,
+/// so that `delete_key` reaches the L2 the gateway is configured with and not only Redis.
+pub trait KeyDelete: Send + Sync {
+    /// Removes the entry at `k`; absent is not an error.
+    fn delete_key<'a>(&'a self, k: &'a CacheKey) -> BoxFuture<'a, Result<(), CacheError>>;
 }

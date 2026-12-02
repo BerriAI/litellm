@@ -637,6 +637,64 @@ async fn continued_response_is_not_cached() {
     .await;
 }
 
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn continuation_stitched_responses_are_not_written() {
+    bounded(async {
+        let mut rig = Rig::open("cont_semantic", Setup::default()).await;
+        let embedding = rig.semantic_embedder().await;
+        let mut policy = continuing(|_| {});
+        policy.cache = super::semantic::semantic_cache_policy(embedding);
+        stub_group(&rig, "uncached", policy, 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        let store = Arc::new(litellm_test_suite::semantic_store::MemStore::default());
+        rig.install_semantic(
+            Arc::clone(&store) as Arc<dyn litellm_ports::semantic_cache::SemanticStore>
+        );
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+        let stitched = rig
+            .call(super::semantic::ask("uncached", "5", true), &[])
+            .await
+            .unwrap();
+        let frames = all_frames(body_of(stitched)).await;
+        assert!(
+            text_of(&payloads(&frames)).contains("Hello world"),
+            "{frames:?}"
+        );
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            2,
+            "the call was continued"
+        );
+        assert_eq!(store.count(), 0, "the stitched result is not written");
+        assert_eq!(
+            rig.stub_embed.calls.load(Ordering::SeqCst),
+            0,
+            "a streamed call is never embedded"
+        );
+
+        let plain = rig
+            .call(super::semantic::ask("uncached", "5", false), &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            plain.body,
+            litellm_app::inference::ResponseBody::Complete(_)
+        ));
+        assert_eq!(
+            store.count(),
+            1,
+            "the same group does write the result of a call that was not stitched"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
 fn text_block_start() -> Scripted {
     Scripted::Chunk(json!({
         "type": "content_block_start", "index": 0,

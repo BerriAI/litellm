@@ -62,6 +62,10 @@ mod infra_alerting;
 
 mod infra_cache;
 
+mod infra_cache_object;
+
+mod infra_cache_semantic;
+
 mod infra_license;
 
 mod e2e;
