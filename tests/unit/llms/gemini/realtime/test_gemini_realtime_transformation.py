@@ -1,6 +1,6 @@
 import json
 from collections.abc import Mapping
-from typing import cast
+from typing import Final, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -2213,3 +2213,55 @@ def test_gemini_realtime_response_done_reports_no_grounding_when_none_ran():
 
     assert input_details.get("web_search_requests") is None
     assert input_details.get("google_maps_grounding_requests") is None
+
+
+_THINKING_LIVE_MODEL: Final = "gemini-synthetic-thinking-live"
+
+
+@pytest.fixture
+def thinking_live_cost_map_entry(monkeypatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"gemini/{_THINKING_LIVE_MODEL}",
+        {"litellm_provider": "gemini", "mode": "realtime", "reasoning_effort_levels": ["minimal", "low", "high"]},
+    )
+
+
+def _setup_generation_config(model: str, session: dict[str, object]) -> Mapping[str, object]:
+    messages: Final = GeminiRealtimeConfig().transform_realtime_request(
+        json.dumps({"type": "session.update", "session": session}), model, session_configuration_request=None
+    )
+    return json.loads(messages[0])["setup"]["generationConfig"]
+
+
+@pytest.mark.parametrize(("effort", "thinking_level"), [("minimal", "MINIMAL"), ("low", "LOW"), ("high", "HIGH")])
+def test_gemini_live_sends_a_declared_reasoning_effort_as_the_thinking_level(
+    effort, thinking_level, thinking_live_cost_map_entry
+):
+    generation_config: Final = _setup_generation_config(
+        _THINKING_LIVE_MODEL, {"type": "realtime", "output_modalities": ["audio"], "reasoning": {"effort": effort}}
+    )
+
+    assert generation_config["thinkingConfig"] == {"thinkingLevel": thinking_level}
+    assert generation_config["responseModalities"] == ["AUDIO"]
+
+
+@pytest.mark.parametrize("effort", ["medium", "xhigh"])
+def test_gemini_live_drops_a_reasoning_effort_the_model_does_not_declare(effort, thinking_live_cost_map_entry):
+    generation_config: Final = _setup_generation_config(_THINKING_LIVE_MODEL, {"reasoning": {"effort": effort}})
+
+    assert "thinkingConfig" not in generation_config
+
+
+def test_gemini_live_drops_every_reasoning_effort_when_the_model_declares_none(monkeypatch):
+    monkeypatch.setitem(
+        litellm.model_cost, f"gemini/{_THINKING_LIVE_MODEL}", {"mode": "realtime", "reasoning_effort_levels": []}
+    )
+
+    assert "thinkingConfig" not in _setup_generation_config(_THINKING_LIVE_MODEL, {"reasoning": {"effort": "low"}})
+
+
+def test_gemini_live_leaves_reasoning_unsent_when_the_cost_map_declares_no_levels(monkeypatch):
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{_THINKING_LIVE_MODEL}", {"mode": "realtime"})
+
+    assert "thinkingConfig" not in _setup_generation_config(_THINKING_LIVE_MODEL, {"reasoning": {"effort": "high"}})

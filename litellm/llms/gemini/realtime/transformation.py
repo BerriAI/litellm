@@ -23,6 +23,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
+from litellm.router_utils.reasoning_effort_capability import declared_reasoning_efforts
 from litellm.types.llms.gemini import (
     AutomaticActivityDetection,
     BidiGenerateContentRealtimeInput,
@@ -312,6 +313,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "input_audio_transcription",
             "turn_detection",
             "voice",
+            "reasoning",
         ]
 
     def map_openai_params(self, optional_params: dict, non_default_params: dict) -> dict:
@@ -483,13 +485,30 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return normalized
 
     @classmethod
-    def _finalize_gemini_live_setup(cls, model: str, setup: dict[str, object]) -> dict[str, object]:
+    def _thinking_level(cls, model: str, reasoning: object) -> str | None:
+        effort: Final = (as_str_mapping(reasoning) or {}).get("effort")
+        levels: Final = declared_reasoning_efforts(cls._model_cost_entry(model))
+        if not isinstance(effort, str) or levels is None or effort not in levels:
+            return None
+        return effort.upper()
+
+    @classmethod
+    def _finalize_gemini_live_setup(cls, model: str, setup: dict[str, object], reasoning: object) -> dict[str, object]:
         generation_config: Final = setup.get("generationConfig")
         if isinstance(generation_config, dict):
             modalities: Final = generation_config.get("responseModalities")
             if isinstance(modalities, list):
                 generation_config["responseModalities"] = cls._coerce_response_modalities(model, modalities)
-        return setup
+        thinking_level: Final = cls._thinking_level(model, reasoning)
+        if thinking_level is None:
+            return setup
+        return {
+            **setup,
+            "generationConfig": {
+                **(as_str_mapping(setup.get("generationConfig")) or {}),
+                "thinkingConfig": {"thinkingLevel": thinking_level},
+            },
+        }
 
     def _handle_session_update(
         self,
@@ -525,7 +544,15 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             new_overrides.setdefault("inputAudioTranscription", {})
             new_overrides["model"] = f"models/{model}"
             verbose_logger.debug("Gemini Realtime: Sending initial setup with tools to backend")
-            return [json.dumps({"setup": self._finalize_gemini_live_setup(model, new_overrides)})]
+            return [
+                json.dumps(
+                    {
+                        "setup": self._finalize_gemini_live_setup(
+                            model, new_overrides, (json_message.get("session") or empty_session).get("reasoning")
+                        )
+                    }
+                )
+            ]
 
         # Gemini Live accepts exactly one ``setup`` message: the first and only
         # client message. A second ``setup`` closes the socket with
