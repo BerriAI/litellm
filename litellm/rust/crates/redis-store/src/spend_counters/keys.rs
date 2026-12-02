@@ -20,7 +20,9 @@ pub enum CustomerScope {
     AppGroupOrganization,
 }
 
-/// One budget's spend counter. `parse` and `key` round-trip `main`'s `spend:*` keys exactly.
+const FLOOR_PREFIX: &str = "spend_db_floor:";
+
+/// One budget's spend counter. `parse` and `key` round-trip Python's `spend:*` keys exactly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SpendCounter {
     /// The charges-only twin of a key, team, user, org or end user lifetime counter, which budget
@@ -38,6 +40,8 @@ pub enum SpendCounter {
         user_id: String,
         team_id: String,
     },
+    TeamAiTool(String),
+    TeamMemberAiTool(String),
     CustomerWindow {
         scope: CustomerScope,
         entity_id: String,
@@ -83,6 +87,8 @@ impl SpendCounter {
             Self::TeamMember { user_id, team_id } => {
                 format!("spend:team_member:{user_id}:{team_id}")
             }
+            Self::TeamAiTool(id) => format!("spend:team_ai_tool:{id}"),
+            Self::TeamMemberAiTool(id) => format!("spend:team_member_ai_tool:{id}"),
             Self::CustomerWindow {
                 scope,
                 entity_id,
@@ -111,7 +117,7 @@ impl SpendCounter {
 
     /// The charges-only twin of a key, team, user, org or end user lifetime counter; `None` for any
     /// other counter, which has no twin.
-    pub fn committed(self) -> Option<Self> {
+    pub fn committed_twin(self) -> Option<Self> {
         matches!(
             self,
             Self::Key { window: None, .. }
@@ -123,13 +129,26 @@ impl SpendCounter {
         .then(|| Self::Committed(Box::new(self)))
     }
 
+    /// `spend_db_floor:{key}`, where a process keeps the spend it last read from the counter's
+    /// row for a few seconds.
+    pub fn floor_key(&self) -> String {
+        format!("{FLOOR_PREFIX}{}", self.key())
+    }
+
+    /// The counter a `spend_db_floor:` key keeps the row's spend for.
+    pub fn parse_floor(key: &str) -> Result<Self, NotASpendCounter> {
+        key.strip_prefix(FLOOR_PREFIX)
+            .ok_or_else(|| NotASpendCounter(key.to_owned()))
+            .and_then(Self::parse)
+    }
+
     pub fn parse(key: &str) -> Result<Self, NotASpendCounter> {
         let invalid = || NotASpendCounter(key.to_owned());
         let rest = key.strip_prefix("spend:").ok_or_else(invalid)?;
         if let Some(twin) = rest.strip_prefix("committed:") {
             return Self::parse(&format!("spend:{twin}"))
                 .ok()
-                .and_then(Self::committed)
+                .and_then(Self::committed_twin)
                 .ok_or_else(invalid);
         }
         let (scope, id) = rest.split_once(':').ok_or_else(invalid)?;
@@ -175,6 +194,8 @@ impl SpendCounter {
                     team_id: team_id.to_owned(),
                 }
             }
+            "team_ai_tool" => Self::TeamAiTool(id.to_owned()),
+            "team_member_ai_tool" => Self::TeamMemberAiTool(id.to_owned()),
             "user" => Self::User(id.to_owned()),
             "user_window" => match id.rsplit_once(':') {
                 Some((user_id, window)) if !user_id.is_empty() && !window.is_empty() => {
@@ -240,11 +261,18 @@ mod tests {
     #[case::user_window("spend:user_window:u:1d", None)]
     #[case::tag("spend:tag:t", None)]
     #[case::team_member("spend:team_member:u:t", None)]
+    #[case::team_ai_tool(r#"spend:team_ai_tool:["team:a",null,"user-agent:custom"]"#, None)]
+    #[case::team_member_ai_tool(
+        r#"spend:team_member_ai_tool:["team:a","user:b","user-agent:custom"]"#,
+        None
+    )]
     fn committed_twins_exist_only_for_lifetime_entity_counters(
         #[case] key: &str,
         #[case] twin: Option<&str>,
     ) {
-        let committed = SpendCounter::parse(key).unwrap().committed();
+        let counter = SpendCounter::parse(key).unwrap();
+        assert_eq!(counter.key(), key);
+        let committed = counter.committed_twin();
         assert_eq!(committed.as_ref().map(SpendCounter::key).as_deref(), twin);
         if let Some(twin) = twin {
             assert_eq!(SpendCounter::parse(twin).ok(), committed);

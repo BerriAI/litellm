@@ -1,5 +1,5 @@
 """
-``RustCore``: the router core served by litellm/rust/crates/router-core through ``_native``.
+``RustCore``: the router core served by litellm/rust/crates/router-core through ``_rust``.
 
 The Rust core owns the registry, selection, retries, fallbacks and cooldowns. It reaches outside
 itself only through its host, and the host never calls back into a Python router:
@@ -37,6 +37,7 @@ from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, SEMANTIC_CACHE_POLICY_KEY
+from litellm.exceptions import UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -119,6 +120,7 @@ from litellm.router_rust.invoke.endpoints import (
     pinned_video_deployment,
     plan_for,
     python_handler_name,
+    realtime_session_refusal,
     reports_own_success,
     scoped_fallback_fields,
     selection_endpoint,
@@ -315,7 +317,7 @@ if TYPE_CHECKING:
     from litellm.router_api import UntypedDict
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.health_state_cache import DeploymentHealthCache
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         AttemptShape,
         RouterCall,
         RouterCoreHandle,
@@ -348,7 +350,10 @@ _FAILURE_KINDS: Final = (
     "CallerCredentialAuthenticationError",
     "CallerCredentialRateLimitError",
 )
-_DECLINED: Final = frozenset({"MalformedRequestFieldError", "UnsupportedEndpointError"})
+_IMAGE_ANSWERS_WITHOUT_AN_IMAGE: Final = frozenset({"ImageRefusalError", "UnservedImageError"})
+_DECLINED: Final = frozenset(
+    {"MalformedRequestFieldError", "UnsupportedEndpointError", "DocumentFetchError", *_IMAGE_ANSWERS_WITHOUT_AN_IMAGE}
+)
 _BATCH_API_KINDS: Final = frozenset({"batch", "cancel_batch", "create_file"})
 _BATCH_API_HANDLERS: Final = frozenset(
     {
@@ -577,6 +582,10 @@ class RustCoreUnsupported(AttributeError):
 
 
 # --- failures -----------------------------------------------------------------------------------
+
+
+def _answered_without_an_image(error: BaseException) -> bool:
+    return not _IMAGE_ANSWERS_WITHOUT_AN_IMAGE.isdisjoint(cls.__name__ for cls in type(error).__mro__)
 
 
 def failure_kind(error: BaseException) -> str:
@@ -1656,7 +1665,15 @@ class RustCore(
         self._rebuild()
         self._join_callback_holders()
         self._checks: Final = OptionalChecks(
-            self, host, self._cache, self._usage, self._session_pins, self._hosted, ctx, config.arguments
+            self,
+            host,
+            self._cache,
+            self._usage,
+            self._session_pins,
+            self._hosted,
+            ctx,
+            config.arguments,
+            self._prefetch_strategy_and_selector,
         )
         self._hosted.checks = self._checks
         strategies.ensure_affinity = self._checks.ensure_deployment_affinity_callback
@@ -1691,7 +1708,7 @@ class RustCore(
 
     @classmethod
     def build(cls, config: RouterConfig, host: PythonHost) -> "RustCore":
-        from litellm.rust_bridge._native import RustBridgeDeclined
+        from litellm.rust_bridge._rust import RustBridgeDeclined
 
         extra: Final = unsupported_arguments(config)
         if extra:
@@ -1783,7 +1800,7 @@ class RustCore(
     # -- building --------------------------------------------------------------------------------
 
     def _new_handle(self, model_list: Sequence[object]) -> "RouterCoreHandle":
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         names: Final = [
             str(name)
@@ -2045,7 +2062,7 @@ class RustCore(
 
     def _live_handle(self) -> "RouterCoreHandle | None":
         """The handle the live model_list reads, once the constructor made one."""
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         handle: Final[object] = self.__dict__.get("_handle")
         return handle if isinstance(handle, RouterCoreHandle) else None
@@ -2058,7 +2075,7 @@ class RustCore(
     def _sync_registry(self) -> None:
         """After a host registry write: router-core already holds it (the build installed what it
         added, a removal came as a changeset), so only the settings it feeds move."""
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         self._tag_filtering_models = None
         handle: Final[object] = self.__dict__.get("_handle")
@@ -3368,7 +3385,9 @@ class RustCore(
         try:
             await await_all(driver.outcomes.take_pending())
             if step["kind"] == "failed":
-                return driver.last_error if driver.last_error is not None else failure
+                return (
+                    driver.last_error if driver.last_error is not None and not driver.raises_stream_origin else failure
+                )
             attempted: Final = step.get("attempted_retries")
             budget: Final = step.get("max_retries")
             return (
@@ -4404,7 +4423,7 @@ class _Selection:
                     outcome = await core._answer_cache(step)  # pyright: ignore[reportPrivateUsage]  # see above
                 case "select" if step.get("stage") == "callback_filters":
                     outcome, self._filter_error = await core._answer_callback_filters(  # pyright: ignore[reportPrivateUsage]  # see above
-                        step, self._request, self._messages
+                        step, self._request, self._messages, self._input
                     )
                 case "select":
                     outcome = await core._answer_select(  # pyright: ignore[reportPrivateUsage]  # see above
@@ -4715,7 +4734,10 @@ class _Driver:
         self._level_errors: Final[dict[int, BaseException]] = dict(  # mutable-ok: filled as the call runs
             (stream_failure,) if stream_failure else ()
         )
-        self._queue_rejection: QueueRejectedError | None = None
+        self._ending_error: BaseException | None = None
+        self._answer_without_an_image: BaseException | None = None
+        self._attempt_errors: Final[dict[tuple[int, str], BaseException]] = {}  # mutable-ok: filled as the call runs
+        self._raises_stream_origin: bool = False
         # The retry counts an exhausted retry loop stamps on the pick error its level then raises.
         self._pending_stamps: Final[dict[int, tuple[object, object]]] = {}  # mutable-ok: filled as the call runs
         # Each level's current hop's first failure, once it retries: the error its retry loop raises
@@ -4756,9 +4778,12 @@ class _Driver:
 
     def clear_errors(self) -> None:
         self._last_error = None
-        self._queue_rejection = None
+        self._ending_error = None
+        self._answer_without_an_image = None
         self._level_errors.clear()
         self._hop_first.clear()
+        self._attempt_errors.clear()
+        self._raises_stream_origin = False
         self._level_picks.clear()
 
     def _blocked(self, response: object, endpoint_name: str) -> str | None:
@@ -4838,6 +4863,17 @@ class _Driver:
         self._last_error = raised
         self._level_errors[level if isinstance(level, int) else 0] = raised
 
+    def _context_window_raised(self, event: Mapping[str, object]) -> None:
+        if event.get("stream_origin") is True:
+            self._raises_stream_origin = True
+            return
+        level: Final = event.get("level")
+        at: Final = level if isinstance(level, int) else 0
+        refused: Final = self._attempt_errors.get((at, str(event.get("deployment_id"))))
+        if refused is not None:
+            self._last_error = refused
+            self._level_errors[at] = refused
+
     def _cause_error(self, event: Mapping[str, object]) -> BaseException | None:
         """The error the ``cause`` of a ``retry_logged`` or ``retry_policy_raised`` event names."""
         match event.get("cause"):
@@ -4865,7 +4901,7 @@ class _Driver:
         if isinstance(error, RustCoreUnsupported):
             raise error
         if isinstance(error, QueueRejectedError):
-            self._queue_rejection = error
+            self._ending_error = error
         if logged:
             self._log_pick_failure(error)
         else:
@@ -5123,6 +5159,9 @@ class _Driver:
             if event.get("kind") == "retry_count_raised":
                 self._count_raised(event)
                 continue
+            if event.get("kind") == "context_window_raised":
+                self._context_window_raised(event)
+                continue
             if event.get("kind") == "level_failed":
                 self._level_failed(event)
                 continue
@@ -5213,7 +5252,7 @@ class _Driver:
         deployment = _with_live_params(self._core, deployment)
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline's api_call_start_time
-        from litellm.rust_bridge._native import AttemptShape
+        from litellm.rust_bridge._rust import AttemptShape
 
         shape: Final = step.get("shape")
         if not isinstance(shape, AttemptShape):
@@ -5297,6 +5336,10 @@ class _Driver:
     def last_error(self) -> BaseException | None:
         return self._last_error
 
+    @property
+    def raises_stream_origin(self) -> bool:
+        return self._raises_stream_origin
+
     def _stream_attempt(
         self, step: Mapping[str, object], kwargs: Mapping[str, object], slot: "contextlib.ExitStack | None" = None
     ) -> StreamAttempt:
@@ -5319,6 +5362,8 @@ class _Driver:
             deployment_id=deployment_id if isinstance(deployment_id, str) else None,
             attempted_retries=number("retry"),
             routed=routed if isinstance(routed, str) else None,
+            refused_ids=_strings(step.get("refused_ids")),
+            provider_refused_window=step.get("provider_refused_window") is True,
             slot=slot,
             explain_failure=self._hop_failure_explainer(step),
             caller_key_origin=self._caller_key_origin,
@@ -5352,11 +5397,18 @@ class _Driver:
         stamp_error(self._plan, error, deployment, served)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
         self._core._endpoints.attempt_failed(self._plan, error, deployment, call, str(step.get("model")))  # pyright: ignore[reportPrivateUsage]  # see above
         self._last_error = error
+        if isinstance(error, UnknownPreviousResponseError):
+            self._ending_error = error
+        if _answered_without_an_image(error) and self._answer_without_an_image is None:
+            self._answer_without_an_image = error
         level: Final = step.get("fallback_level")
         retry: Final = step.get("retry")
         if isinstance(retry, int) and retry > 0:
             self._chain_to_hop_first(error, level if isinstance(level, int) else 0)
         self._level_errors[level if isinstance(level, int) else 0] = error
+        attempted_on: Final = step.get("deployment_id")
+        if isinstance(attempted_on, str):
+            self._attempt_errors[(level if isinstance(level, int) else 0, attempted_on)] = error
         logged: Final = logged_call(
             call.host_op if call is not None else self._plan.host_op,
             served or self._request,  # pyright: ignore[reportUnknownArgumentType]  # see above
@@ -5378,7 +5430,14 @@ class _Driver:
             "uncounted_request": self._plan.sync
             or is_batch_retrieve_call_type(logged.get("call_type"))
             or _raised_before_provider(error),
+            "billed_response_tokens": self._billed_response_tokens(call, error),
         }
+
+    def _billed_response_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
+        billed_answer: Final[object] = getattr(error, "billed_answer", None)
+        if call is None or billed_answer is None or not self._tracks_usage(call, billed_answer, False):
+            return 0
+        return total_tokens(billed_answer)
 
     def _records_blocked(
         self, failed: Mapping[str, object], call: "AttemptCall | None", error: BaseException, in_call: bool
@@ -5388,7 +5447,9 @@ class _Driver:
             _failure_callbacks_blocked_logging_object,  # pyright: ignore[reportPrivateUsage]  # the fallback path's own rule
         )
 
-        if not in_call or call is None or failed.get("outside_deployment") is True:
+        if not in_call or call is None:
+            return False
+        if failed.get("outside_deployment") is True and not _answered_without_an_image(error):
             return False
         if self._plan.sync:
             if not failure_already_logged(call.kwargs, "sync_failure"):
@@ -5693,7 +5754,7 @@ class _Driver:
     ) -> Mapping[str, object]:
         terminal: Final = await self._queue_terminal(admission, error)
         if terminal is not None:
-            self._queue_rejection = terminal
+            self._ending_error = terminal
             return {**self._failed(step, deployment, call, terminal), "recorded": True}
         failed: Final = self._failed(step, deployment, call, error)
         if reading_stream is None or not logs_failure:
@@ -5801,10 +5862,20 @@ class _Driver:
         # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
         if not served.get("deferred") and self._core.outcome_callbacks(call.kwargs, sync=False).get("success", True):
             await self._core.repin_after_success(stream.logged(), response)
+        await self._count_realtime_session(call, stream)
+        return served
+
+    async def _count_realtime_session(self, call: AttemptCall, stream: StreamAttempt) -> None:
         session_deployment: Final = clean_realtime_session_deployment(call)
         if session_deployment is not None:
             await self._core.count_realtime_session_success(session_deployment)
-        return served
+        refusal: Final = realtime_session_refusal(call)
+        if refusal is not None:
+            await self._core.count_realtime_session_refusal(
+                stream.failure_logged(refusal),
+                self._core.outcome_callbacks(call.kwargs, sync=False),
+                sent=stream.request,
+            )
 
     def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object]:
         step = self._resolve_pods_sync(step)  # rebind-ok: see attempt
@@ -5857,7 +5928,7 @@ class _Driver:
         request: Final = self._request
         messages, input = self._plan.pick_input(request)
         if step.get("stage") == "callback_filters":
-            answer, error = await self._core._answer_callback_filters(step, request, messages)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)
@@ -6027,10 +6098,10 @@ class _Driver:
             self.clear_errors()
 
     def _failure(self, step: Mapping[str, object]) -> BaseException:
-        if self._queue_rejection is not None:
-            return self._queue_rejection
+        if self._ending_error is not None:
+            return self._ending_error
         model: Final = str(self._request.get("model"))
-        primary: Final = self._level_errors.get(self._base_level)
+        primary: Final = self._error_the_client_gets()
         if primary is None:
             return self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
                 step, model, self._last_error, request=self._request, has_input=self._has_input(), tags=not self._sync
@@ -6043,6 +6114,13 @@ class _Driver:
         ):
             primary.message += self._explanation(primary, model)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # checked above
         return primary
+
+    def _error_the_client_gets(self) -> BaseException | None:
+        primary: Final = self._level_errors.get(self._base_level)
+        billed_answer: Final = self._answer_without_an_image
+        if primary is None or billed_answer is None or _answered_without_an_image(primary):
+            return primary
+        return billed_answer
 
     def _hop_failure_explainer(
         self, step: Mapping[str, object]
@@ -6088,6 +6166,8 @@ class _Driver:
 
     def _kind_hint(self, error: BaseException, model: str, fallbacks: object) -> str:
         """The hint a context-window or content-policy error gets when its own list is unset."""
+        if _answered_without_an_image(error):
+            return ""
         import litellm.exceptions as litellm_exceptions
 
         walked: Final = self._core._walked_fallbacks  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
@@ -6107,6 +6187,8 @@ class _Driver:
     def _explanation(self, primary: BaseException, model: str, failed_hop: BaseException | None = None) -> str:
         """What ``async_function_with_fallbacks_common_utils`` appends to the error it re-raises
         under ``expose_router_debug_in_errors``, from the resolved settings and what the call did."""
+        if _answered_without_an_image(primary):
+            return ""
         import litellm.exceptions as litellm_exceptions
         from litellm.router_utils.fallback_event_handlers import (
             check_non_standard_fallback_format,

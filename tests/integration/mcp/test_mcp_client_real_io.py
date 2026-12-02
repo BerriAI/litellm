@@ -4,7 +4,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -1525,3 +1525,83 @@ async def test_cancelling_persistent_operation_stops_work_and_keeps_session_usab
             session.close()
             await asyncio.wait_for(session.wait_closed(), 5)
             await asyncio.gather(waiter, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "sse"])
+async def test_upstream_tool_call_propagates_its_own_send_span(
+    transport: Literal["http", "sse"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from integration._support.mcp import mcp_peer, tool_calls
+    from mcp.shared import _otel
+    from opentelemetry import baggage, trace
+    from opentelemetry.context import Context as OtelContext
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+    from litellm.integrations.otel.plumbing.context import (
+        reset_mcp_message_transport_span,
+        set_mcp_message_transport_span,
+    )
+
+    provider: Final = TracerProvider()
+    exporter: Final = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer: Final = provider.get_tracer("mcp-test")
+    monkeypatch.setattr(_otel, "_tracer", tracer)
+
+    with mcp_peer(transport) as peer, tracer.start_as_current_span("distributed trace", context=OtelContext()) as root:
+        client: Final = MCPClient(peer.url, transport_type=MCPTransport(transport), protocol_version="2025-11-25")
+        root_context: Final = trace.set_span_in_context(root)
+        expected: Final[dict[int, trace.SpanContext | None]] = {}
+
+        async def call(a: int, session: PersistentMCPSession | None) -> None:
+            with tracer.start_as_current_span("message transport", context=root_context) as incoming:
+                token: Final = set_mcp_message_transport_span(incoming)
+                try:
+                    # A stale sibling can share the trace ID while belonging to a different message.
+                    ambient_parent: Final = root_context if session else trace.set_span_in_context(incoming)
+                    ambient_context: Final = baggage.set_baggage("private-key", "private-value", context=ambient_parent)
+                    with tracer.start_as_current_span("ambient", context=ambient_context) as ambient:
+                        expected[a] = (incoming if session else ambient).get_span_context()
+                        await client.call_tool(
+                            CallToolRequestParams(name="add", arguments={"a": a, "b": 1}),
+                            raise_on_error=True,
+                            persistent_session=session,
+                        )
+                finally:
+                    reset_mcp_message_transport_span(token)
+
+        await asyncio.create_task(call(1, None))
+        session: Final = client.open_persistent_session()
+        try:
+            await asyncio.gather(call(2, session), call(3, session))
+            with trace.use_span(trace.INVALID_SPAN):
+                expected[4] = None
+                await client.call_tool(
+                    CallToolRequestParams(name="add", arguments={"a": 4, "b": 1}),
+                    raise_on_error=True,
+                    persistent_session=session,
+                )
+        finally:
+            session.close()
+            await session.wait_closed()
+
+        calls: Final = tool_calls(peer.drain())
+        assert len(calls) == 4
+        finished: Final = {span.context.span_id: span for span in exporter.get_finished_spans()}
+        for observed in calls:
+            headers: Final = httpx2.Headers(observed["headers"])
+            params: Final = observed["body"]["params"]
+            assert headers["traceparent"] == params["_meta"]["traceparent"]
+            assert "baggage" not in headers
+            remote: Final = trace.get_current_span(TraceContextTextMapPropagator().extract(headers)).get_span_context()
+            argument: Final = params["arguments"]["a"]
+            parent: Final = expected.pop(argument)
+            if argument != 1:
+                assert "baggage" not in params["_meta"]
+            if parent is not None:
+                assert remote.trace_id == parent.trace_id
+            assert finished[remote.span_id].parent == parent
