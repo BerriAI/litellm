@@ -255,11 +255,11 @@ const useDeployments = <TSelected>(
   const queryClient = useQueryClient();
   return useQuery<AutoRouterDeployment[], Error, TSelected>({
     queryKey: autoRouterListKey(userId, userRole),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const fetched = await fetchAllModelDeployments(accessToken!, userId!, userRole!);
       const confirmedKey = confirmedAutoRoutersKey(userId, userRole);
       const previous = queryClient.getQueryData<ConfirmedAutoRouter[]>(confirmedKey);
-      if (previous === undefined) return fetched;
+      if (previous === undefined || signal.aborted) return fetched;
       const confirmed = reconcileConfirmed(previous, fetched, Date.now());
       queryClient.setQueryData(confirmedKey, confirmed);
       const listed = new Set(fetched.map(deploymentId));

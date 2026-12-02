@@ -1186,6 +1186,14 @@ describe("selectPlainChatModelGroups", () => {
   });
 });
 
+const deploymentsPage = (data: AutoRouterDeployment[]): PaginatedModelInfoResponse => ({
+  data,
+  total_count: data.length,
+  current_page: 1,
+  total_pages: 1,
+  size: 1000,
+});
+
 describe("useAutoRouterModelGroups", () => {
   let queryClient: QueryClient;
 
@@ -1357,13 +1365,41 @@ describe("useAutoRouterModelGroups", () => {
     });
   });
 
+  it("does not let a cancelled read replace a newer copy of a router this client created", async () => {
+    const created: AutoRouterDeployment = {
+      model_name: "old-name",
+      litellm_params: { model: "auto_router/complexity_router" },
+      model_info: { id: "fresh-1", db_model: true },
+    };
+    const renamed = { ...created, model_name: "renamed" };
+    vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([]));
+    const { result } = renderHook(() => ({ list: useAutoRouters(), cache: useAutoRouterListCache() }), { wrapper });
+    await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
+    act(() => result.current.cache.confirmCreated(created));
+
+    const cancelledRead = Promise.withResolvers<PaginatedModelInfoResponse>();
+    vi.mocked(modelInfoCall).mockReturnValueOnce(cancelledRead.promise);
+    act(() => void queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
+    vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([renamed]));
+    await act(() => queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
+
+    await act(async () => {
+      cancelledRead.resolve(deploymentsPage([created]));
+      await new Promise((drained) => setImmediate(drained));
+    });
+    vi.mocked(modelInfoCall).mockResolvedValueOnce(deploymentsPage([]));
+    await act(() => queryClient.invalidateQueries({ queryKey: ["models", "list"] }));
+
+    expect(result.current.list.data?.map((deployment) => deployment.model_name)).toEqual(["renamed"]);
+  });
+
   it("keeps a router one user just created out of another user's list", async () => {
     const created: AutoRouterDeployment = {
       model_name: "fresh-router",
       litellm_params: { model: "auto_router/complexity_router" },
       model_info: { id: "fresh-1", db_model: true },
     };
-    (modelInfoCall as any).mockResolvedValue({ data: [], total_count: 0, current_page: 1, total_pages: 1, size: 1000 });
+    vi.mocked(modelInfoCall).mockResolvedValue(deploymentsPage([]));
     const creator = renderHook(() => useAutoRouterListCache(), { wrapper });
     act(() => creator.result.current.confirmCreated(created));
 
