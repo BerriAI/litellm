@@ -23,6 +23,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_UserTable,
+    LitellmUserRoles,
     NewUserResponse,
     ProxyException,
     SSOUserDefinedValues,
@@ -3847,6 +3848,7 @@ class TestCLIKeyRegenerationFlow:
         html = _render_cli_sso_verification_page(
             verify_url="https://proxy.example.com/sso/cli/complete/cli-abc123",
             browser_complete_token="browser-token",
+            account="owner@example.com",
             prefill_user_code='WXYZ-2345"><script>',
         )
 
@@ -3865,6 +3867,7 @@ class TestCLIKeyRegenerationFlow:
         html = _render_cli_sso_verification_page(
             verify_url="https://proxy.example.com/sso/cli/complete/cli-abc123",
             browser_complete_token="browser-token",
+            account="owner@example.com",
         )
 
         input_line = next(
@@ -3872,6 +3875,20 @@ class TestCLIKeyRegenerationFlow:
         )
         assert "value=" not in input_line
         assert "shown in your terminal" in html
+
+    def test_render_cli_sso_verification_page_names_the_signing_in_account_escaped(self):
+        from litellm.proxy.management_endpoints.ui_sso import (
+            _render_cli_sso_verification_page,
+        )
+
+        html = _render_cli_sso_verification_page(
+            verify_url="https://proxy.example.com/sso/cli/complete/cli-abc123",
+            browser_complete_token="browser-token",
+            account='u-1"><script>',
+        )
+
+        assert "Signing in as <strong>u-1&quot;&gt;&lt;script&gt;</strong>" in html
+        assert '"><script>' not in html
 
     @pytest.mark.asyncio
     async def test_cli_sso_callback_prefills_user_code_on_verify_page(self):
@@ -11368,7 +11385,9 @@ async def test_cli_login_on_a_password_login_proxy_completes_from_the_dashboard_
     )
 
     assert response.status_code == 200
-    assert "Complete CLI Login" in response.body.decode()
+    page: Final = response.body.decode()
+    assert "Complete CLI Login" in page
+    assert "Signing in as <strong>owner@example.com</strong>" in page
     stored: Final = _stored_cli_flow(cli_cache)
     assert stored["sso_complete"] is True
     assert stored["user_code_verified"] is False
@@ -11379,6 +11398,24 @@ async def test_cli_login_on_a_password_login_proxy_completes_from_the_dashboard_
         "proxy_admin",
     )
     assert (session_data["teams"], session_data["models"]) == (["team-a"], ["claude-sonnet-4-6"])
+
+
+@pytest.mark.asyncio
+async def test_cli_login_on_a_password_login_proxy_signs_a_user_with_no_role_in_as_a_viewer():
+    """A password user created through the API can have no role in the DB, and the CLI token needs one,
+    so the CLI login takes the viewer role SSO sign-in already assumes for such a user."""
+    cli_cache: Final = _cli_flow_cache()
+    roleless_row: Final = user_row("u-api-created", "api@example.com").model_copy(update={"user_role": None})
+
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": _dashboard_session_cookie("u-api-created")},
+        session_key=UserAPIKeyAuth(user_id="u-api-created", expires="2099-01-01T00:00:00+00:00"),
+        users=UserTable(roleless_row),
+    )
+
+    assert response.status_code == 200
+    assert _stored_cli_flow(cli_cache)["session_data"]["user_role"] == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
 
 
 @pytest.mark.asyncio
@@ -11465,6 +11502,27 @@ async def test_cli_login_with_a_custom_ui_sso_handler_reaches_the_cli_code_check
     stored: Final = _stored_cli_flow(cli_cache)
     assert stored["sso_complete"] is True
     assert stored["session_data"]["user_id"] == "header-user"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "general_settings",
+    [{}, {"trusted_proxy_ranges": ["10.0.0.0/8"]}],
+    ids=["no_trusted_ranges", "peer_outside_trusted_ranges"],
+)
+async def test_cli_login_with_a_custom_ui_sso_handler_refuses_an_untrusted_peer(general_settings):
+    """The custom handler reads identity headers, so a CLI login from a peer that is not a trusted
+    reverse proxy must never reach it."""
+    cli_cache: Final = _cli_flow_cache()
+    handler: Final = _HeaderSSOHandler()
+
+    with pytest.raises(ValueError, match="trusted"):
+        await _cli_sign_in_on_a_proxy_without_sso(
+            cli_cache=cli_cache, cookies={}, general_settings=general_settings, custom_ui_sso_handler=handler
+        )
+
+    assert handler.calls == 0
+    assert _stored_cli_flow(cli_cache)["sso_complete"] is False
 
 
 @pytest.mark.asyncio

@@ -711,6 +711,7 @@ def _cli_poll_attribution_metadata_from_session(
 def _render_cli_sso_verification_page(
     verify_url: str,
     browser_complete_token: str,
+    account: str,
     prefill_user_code: str | None = None,
     team_choices: Sequence[tuple[str, str]] = (),
 ) -> str:
@@ -784,6 +785,7 @@ def _render_cli_sso_verification_page(
       <body>
         <main>
           <h1>Complete CLI Login</h1>
+          <p>Signing in as <strong>{escape(account, quote=True)}</strong></p>
           <p>{instructions}</p>
           <form method="post" action="{escaped_verify_url}">
             <input type="hidden" name="browser_complete_token" value="{escaped_browser_complete_token}" />
@@ -2811,7 +2813,7 @@ async def _complete_cli_sso_from_browser_session(
         key=key,
         flow=flow,
         user_id=user_row.user_id,
-        user_role=user_row.user_role,
+        user_role=user_row.user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
         models=user_row.models,
         user_email=user_row.user_email,
         team_details=team_details,
@@ -2871,6 +2873,7 @@ def _store_cli_sso_session(
         content=_render_cli_sso_verification_page(
             verify_url=verify_url,
             browser_complete_token=browser_complete_token,
+            account=user_email or user_id,
             prefill_user_code=prefill_user_code,
             team_choices=team_choices,
         ),
