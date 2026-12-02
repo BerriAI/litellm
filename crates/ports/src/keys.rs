@@ -23,7 +23,7 @@ use std::time::Duration;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::authz::{KeyScope, Role, Target};
-use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
 use litellm_domain::keys::{KeyHash, KeyPrefix, KeyTimes};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::LimitPolicy;
@@ -385,6 +385,8 @@ pub struct KeyRow {
     pub allowed_models: Vec<String>,
     pub allowed_tags: Vec<String>,
     pub default_tags: Vec<String>,
+    /// The agents the key may reach; `None` is unrestricted.
+    pub allowed_agents: Option<Vec<AgentId>>,
     pub expires_at: Option<Timestamp>,
     pub origin: String,
     pub version: u64,
@@ -418,6 +420,9 @@ pub struct KeyPatch {
     /// `None` clears it back to the default (no ACL). A licensed feature to set or widen.
     pub allowed_passthrough_routes: Option<Option<Vec<String>>>,
     pub denied_passthrough_routes: Option<Option<Vec<String>>>,
+    /// The agents the key may reach: the outer `Option` says whether to change the list, the inner
+    /// `None` lifts the restriction (every agent the team allows). An empty list reaches none.
+    pub allowed_agents: Option<Option<Vec<AgentId>>>,
 }
 
 /// Listing, reading and editing keys for the management API (design §8.11.3).

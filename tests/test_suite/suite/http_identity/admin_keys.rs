@@ -493,3 +493,85 @@ async fn team_filter_narrows_the_key_list_and_never_widens_the_visible_scope() {
     let (status, bad) = get_json(&rig, &alice.browser, "/admin/v1/keys?team_id=nope").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
 }
+
+#[tokio::test]
+async fn allowed_agents_are_written_read_back_cleared_and_refuse_another_organizations_agent() {
+    let rig = AdminRig::new("keys_allowed_agents").await;
+    let alice = member(&rig, "alice@example.test").await;
+    let (_, made) = create(&rig, &alice, "a-1", &create_body(rig.base.team)).await;
+    let id = made["key_id"].as_str().unwrap().to_owned();
+    let other_org = rig
+        .base
+        .tenancy
+        .create_org(
+            &rig.base.root,
+            litellm_ports::tenancy::NewOrg {
+                name: "other-org".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let agent = |owner: Option<litellm_domain::ids::OrgId>, name: &'static str| {
+        let pool = rig.base.pool.clone();
+        async move {
+            let agent = ulid::Ulid::new();
+            sqlx::query!(
+                "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)
+                 VALUES ($1, $2, $3, '{}'::jsonb, '0.3', 'a2a')",
+                to_uuid(agent),
+                owner.map(|org| to_uuid(org.ulid())),
+                name
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            agent.to_string()
+        }
+    };
+    let own = agent(Some(rig.base.org), "own").await;
+    let foreign = agent(Some(other_org), "foreign").await;
+    let patch = |version: &str, body: Value| {
+        alice
+            .browser
+            .write(Method::PATCH, &format!("/admin/v1/keys/{id}"))
+            .header("if-match", version)
+            .json(&body)
+    };
+    let read = || async {
+        let (status, got) =
+            get_json(&rig, &alice.browser, &format!("/admin/v1/keys/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        got
+    };
+    assert_eq!(read().await["allowed_agents"], Value::Null);
+
+    let refused = patch("\"1\"", json!({"allowed_agents": [foreign]}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let malformed = patch("\"1\"", json!({"allowed_agents": ["not-an-agent"]}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(read().await["version"], 1, "a refused write changes nothing");
+
+    let set = patch("\"1\"", json!({"allowed_agents": [own]}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(set.status(), StatusCode::OK);
+    assert_eq!(read().await["allowed_agents"], json!([own]));
+
+    let cleared = patch("\"2\"", json!({"allowed_agents": null}))
+        .send(&rig.app)
+        .await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert_eq!(read().await["allowed_agents"], Value::Null);
+
+    let audited = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'key.update'"#
+    )
+    .fetch_one(&rig.base.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 2);
+}
