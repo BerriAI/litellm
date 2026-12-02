@@ -2989,6 +2989,7 @@ def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_the
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
     )
+    from litellm.types.utils import ChatCompletionDeltaCustomToolCall
 
     iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
     chunks: Final = [iterator.chunk_parser(event) for event in events]
@@ -2997,7 +2998,13 @@ def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_the
     )
 
     assembled: Final = {
-        index: "".join(tc.function.arguments or "" for tc in tool_call_deltas if tc.index == index)
+        index: "".join(
+            (tc.custom.input or "")
+            if isinstance(tc, ChatCompletionDeltaCustomToolCall)
+            else (tc.function.arguments or "")
+            for tc in tool_call_deltas
+            if tc.index == index
+        )
         for index in {tc.index for tc in tool_call_deltas}
     }
     assert assembled == expected_arguments
@@ -5142,9 +5149,9 @@ async def test_acompletion_bridge_normalizes_stream_options_on_the_wire(stream_o
 def test_chunk_parser_custom_tool_call_stream_sequence():
     """Cursor agent mode drives grammar/freeform ``custom_tool_call`` items (e.g. its
     ApplyPatch tool). The stream converter must surface them as chat-completions
-    tool_call deltas: the added event opens the call (id from ``call_id``, name, empty
-    arguments), each ``custom_tool_call_input.delta`` streams arguments, the done event
-    must NOT finish the stream, and ``response.completed`` must report
+    custom tool_call deltas: the added event opens the call (id from ``call_id``,
+    name, empty input), each ``custom_tool_call_input.delta`` streams input, the done
+    event must NOT finish the stream, and ``response.completed`` must report
     finish_reason="tool_calls". Before the fix every one of these events fell through
     to an empty-content chunk and the completed event said "stop", so Cursor never saw
     the tool call and agent mode stalled."""
@@ -5169,9 +5176,9 @@ def test_chunk_parser_custom_tool_call_stream_sequence():
     )
     tool_call = added.choices[0].delta.tool_calls[0]
     assert tool_call.id == "call_patch1"
-    assert tool_call.type == "function"
-    assert tool_call.function.name == "ApplyPatch"
-    assert tool_call.function.arguments == ""
+    assert tool_call.type == "custom"
+    assert tool_call.custom.name == "ApplyPatch"
+    assert tool_call.custom.input == ""
     assert tool_call.index == 0
     assert added.choices[0].finish_reason is None
 
@@ -5183,7 +5190,8 @@ def test_chunk_parser_custom_tool_call_stream_sequence():
         }
     )
     delta_tool_call = delta.choices[0].delta.tool_calls[0]
-    assert delta_tool_call.function.arguments == "*** Begin Patch"
+    assert delta_tool_call.type == "custom"
+    assert delta_tool_call.custom.input == "*** Begin Patch"
     assert delta_tool_call.index == 0
     assert delta.choices[0].finish_reason is None
 
@@ -5283,9 +5291,10 @@ def test_chunk_parser_remaps_tool_call_indices_sequentially():
 
 def test_convert_response_output_custom_tool_call_to_tool_calls_choice():
     """Non-streaming twin of the custom_tool_call fix: a typed ResponseCustomToolCall
-    output item must become a chat tool_call (arguments = the raw custom input string,
-    id = call_id) in a finish_reason="tool_calls" choice instead of being silently
-    dropped, which left Cursor agent mode with an empty assistant message."""
+    output item must become a chat custom tool_call (custom.input = the raw custom
+    input string, id = call_id) in a finish_reason="tool_calls" choice instead of
+    being silently dropped, which left Cursor agent mode with an empty assistant
+    message."""
     from openai.types.responses import ResponseCustomToolCall
 
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
@@ -5307,8 +5316,9 @@ def test_convert_response_output_custom_tool_call_to_tool_calls_choice():
     assert choice.finish_reason == "tool_calls"
     tool_call = choice.message.tool_calls[0]
     assert tool_call.id == "call_custom9"
-    assert tool_call.function.name == "ApplyPatch"
-    assert tool_call.function.arguments == "*** Begin Patch\n*** End Patch"
+    assert tool_call.type == "custom"
+    assert tool_call.custom.name == "ApplyPatch"
+    assert tool_call.custom.input == "*** Begin Patch\n*** End Patch"
 
 
 def test_convert_response_output_accumulates_raw_tool_calls_into_one_choice():
@@ -5350,11 +5360,124 @@ def test_convert_response_output_accumulates_raw_tool_calls_into_one_choice():
     tool_calls = choice.message.tool_calls
     assert len(tool_calls) == 2
     assert tool_calls[0].id == "call_read42"
+    assert tool_calls[0].type == "function"
     assert tool_calls[0].function.name == "read_file"
     assert tool_calls[0].function.arguments == '{"path": "a.py"}'
     assert tool_calls[1].id == "call_patch42"
-    assert tool_calls[1].function.name == "ApplyPatch"
-    assert tool_calls[1].function.arguments == "*** Begin Patch"
+    assert tool_calls[1].type == "custom"
+    assert tool_calls[1].custom.name == "ApplyPatch"
+    assert tool_calls[1].custom.input == "*** Begin Patch"
+
+
+def test_mixed_function_and_custom_tool_calls_preserve_custom_shape():
+    """A Responses output mixing a function call with a custom tool call must keep
+    the custom call a chat custom tool_call (type "custom", custom.input = the raw
+    input string) instead of flattening it to function.arguments. A request that
+    carries a function tool beside the custom tool is what bridges chat
+    completions through Responses, so the custom call only survives when the
+    conversion preserves its shape beside a function call."""
+    from openai.types.responses import ResponseCustomToolCall, ResponseFunctionToolCall
+
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    items = [
+        ResponseFunctionToolCall(
+            type="function_call",
+            id="fc_1",
+            call_id="call_other1",
+            name="other",
+            arguments="{}",
+        ),
+        ResponseCustomToolCall(
+            type="custom_tool_call",
+            id="ctc_1",
+            call_id="call_probe1",
+            name="probe",
+            input="hello\n",
+        ),
+    ]
+
+    choices = LiteLLMResponsesTransformationHandler._convert_response_output_to_choices(items)
+
+    assert len(choices) == 1
+    choice = choices[0]
+    assert choice.finish_reason == "tool_calls"
+    tool_calls = choice.message.tool_calls
+    assert len(tool_calls) == 2
+    assert tool_calls[0].type == "function"
+    assert tool_calls[0].function.name == "other"
+    assert tool_calls[0].function.arguments == "{}"
+    assert tool_calls[1].type == "custom"
+    assert tool_calls[1].custom.name == "probe"
+    assert tool_calls[1].custom.input == "hello\n"
+
+
+def test_mixed_function_and_custom_tool_calls_stream_preserves_custom_shape():
+    """Streaming twin of the mixed-tools regression: a function call and a custom
+    tool call in one Responses stream must surface the custom call as custom
+    tool_call deltas (custom.input) while the function call keeps streaming
+    function.arguments deltas."""
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+
+    function_added = iterator.chunk_parser(
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_other1",
+                "name": "other",
+                "arguments": "",
+            },
+        }
+    )
+    function_call = function_added.choices[0].delta.tool_calls[0]
+    assert function_call.type == "function"
+    assert function_call.function.name == "other"
+    assert function_call.index == 0
+
+    function_delta = iterator.chunk_parser(
+        {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": "{}"}
+    )
+    function_delta_call = function_delta.choices[0].delta.tool_calls[0]
+    assert function_delta_call.type == "function"
+    assert function_delta_call.function.arguments == "{}"
+    assert function_delta_call.index == 0
+
+    custom_added = iterator.chunk_parser(
+        {
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "call_probe1",
+                "name": "probe",
+                "input": "",
+            },
+        }
+    )
+    custom_call = custom_added.choices[0].delta.tool_calls[0]
+    assert custom_call.id == "call_probe1"
+    assert custom_call.type == "custom"
+    assert custom_call.custom.name == "probe"
+    assert custom_call.custom.input == ""
+    assert custom_call.index == 1
+
+    custom_delta = iterator.chunk_parser(
+        {"type": "response.custom_tool_call_input.delta", "output_index": 1, "delta": "hello\n"}
+    )
+    custom_delta_call = custom_delta.choices[0].delta.tool_calls[0]
+    assert custom_delta_call.type == "custom"
+    assert custom_delta_call.custom.input == "hello\n"
+    assert custom_delta_call.index == 1
 
 
 def test_convert_response_output_generic_pydantic_message_item():
@@ -5665,16 +5788,18 @@ def test_output_item_done_stateless_emits_complete_tool_call():
         OpenAiResponsesToChatCompletionStreamIterator,
     )
 
-    for item, expected_name, expected_args in (
+    for item, expected_name, expected_args, expected_type in (
         (
             {"type": "function_call", "call_id": "call_f", "name": "shell", "arguments": '{"cmd": "ls"}'},
             "shell",
             '{"cmd": "ls"}',
+            "function",
         ),
         (
             {"type": "custom_tool_call", "call_id": "call_c", "name": "ApplyPatch", "input": "*** Begin Patch"},
             "ApplyPatch",
             "*** Begin Patch",
+            "custom",
         ),
     ):
         chunk = OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
@@ -5683,8 +5808,13 @@ def test_output_item_done_stateless_emits_complete_tool_call():
         tool_calls = chunk.choices[0].delta.tool_calls
         assert tool_calls is not None and len(tool_calls) == 1
         assert tool_calls[0].id == item["call_id"]
-        assert tool_calls[0].function.name == expected_name
-        assert tool_calls[0].function.arguments == expected_args
+        assert tool_calls[0].type == expected_type
+        if expected_type == "custom":
+            assert tool_calls[0].custom.name == expected_name
+            assert tool_calls[0].custom.input == expected_args
+        else:
+            assert tool_calls[0].function.name == expected_name
+            assert tool_calls[0].function.arguments == expected_args
         assert tool_calls[0].index == 2
         assert chunk.choices[0].finish_reason is None
 
