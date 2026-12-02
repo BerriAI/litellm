@@ -313,3 +313,55 @@ async fn a_group_with_no_injection_policy_is_left_unmarked_on_both_providers() {
     })
     .await;
 }
+
+/// One /v1/messages call to a group served by `provider`; the chat messages the chat-only stub
+/// received (the request is marked first, then bridged to chat).
+async fn sent_for_messages_call(
+    name: &str,
+    provider: &str,
+    stub_of: impl FnOnce(&Rig) -> &std::sync::Arc<StubChat>,
+) -> Vec<Value> {
+    let mut rig = Rig::open(name, Setup::default()).await;
+    let group = rig
+        .group("marked", ModelGroupKind::Exact, marking_group(true))
+        .await;
+    rig.deployment(group, provider, closed_base(), CLAUDE).await;
+    rig.publish().await;
+    rig.pipeline::<MessagesEndpoint>()
+        .run(rig.inbound(
+            json!({"model": "marked", "max_tokens": 5,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            &[],
+        ))
+        .await
+        .unwrap();
+    let seen = stub_of(&rig).seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "one call reached the provider");
+    let messages = wire(&seen[0])["messages"].as_array().unwrap().clone();
+    rig.close().await;
+    messages
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_messages_request_served_by_anthropic_carries_the_groups_cache_control() {
+    bounded(async {
+        let sent =
+            sent_for_messages_call("cc_msg_anthropic", ANTHROPIC_STUB, |r| &r.stub_anthropic).await;
+        assert_eq!(
+            sent[0]["content"],
+            json!([{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_same_messages_request_through_another_provider_id_stays_unmarked() {
+    bounded(async {
+        let sent = sent_for_messages_call("cc_msg_other", STUB, |r| &r.stub).await;
+        assert!(!is_marked(&sent), "{sent:?}");
+    })
+    .await;
+}
