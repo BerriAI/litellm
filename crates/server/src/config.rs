@@ -2026,6 +2026,9 @@ pub(crate) struct InferenceSection {
     #[serde(deserialize_with = "de_duration")]
     stream_write_timeout: Duration,
     /// Platform switch of the `fault_injection` control.
+    /// Most body bytes the Claude Code gateway telemetry sinks (`/claude_code_gateway/v1/{traces,logs,metrics}`)
+    /// read before they answer 413; the body is discarded, never kept.
+    claude_code_telemetry_max_bytes: NonZeroUsize,
     allow_fault_injection: bool,
     /// The platform table of capabilities every principal holds (per key and team ones are decided
     /// with plan OD-17); none by default, so the `Capability` controls are refused.
@@ -2043,12 +2046,17 @@ impl Default for InferenceSection {
             part_buffer: size(256),
             stream_write_timeout: Duration::from_secs(30),
             allow_fault_injection: false,
+            claude_code_telemetry_max_bytes: size(4_194_304),
             capabilities: BTreeSet::new(),
         }
     }
 }
 
 impl InferenceSection {
+    pub(crate) fn claude_code_telemetry_max_bytes(&self) -> usize {
+        self.claude_code_telemetry_max_bytes.get()
+    }
+
     pub(crate) fn capabilities(&self) -> BTreeSet<Capability> {
         self.capabilities.clone()
     }

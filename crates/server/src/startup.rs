@@ -19,6 +19,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
+use litellm_api_http::claude_code_gateway;
 use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::inference::{self as inference_http, AuthHeaderNames, Edge};
 use litellm_api_http::metrics as metrics_http;
@@ -1005,6 +1006,11 @@ async fn start(
                 max_spans: cfg.request_log.trace_max_spans,
             },
             cfg.request_log.query_statement_timeout,
+        ))
+        .merge(p9_wiring::telemetry_routes(
+            &inference.services,
+            &inference.edge,
+            cfg.inference.claude_code_telemetry_max_bytes(),
         ))
     });
     let loops = Loops {
@@ -2630,6 +2636,7 @@ async fn http_listen(
         Role::Admin => Plane::Admin,
     };
     let mut inbound_config = cfg.server.inbound.inbound_config();
+    let serves_inference = inference.is_some();
     let (routes, agents_admin) = match inference {
         Some(Inference {
             services,
@@ -2676,6 +2683,13 @@ async fn http_listen(
             .merge(console_assets::routes(&cfg.console, &cfg.session.cookies()))
             .merge(routes),
         Role::DataPlane => routes,
+    };
+    // The Claude Code gateway aliases hand their requests to this whole router, so the canonical
+    // authentication, admission and billing run; only an instance that serves inference has them.
+    let routes = if serves_inference {
+        claude_code_gateway::alias_router(&routes).merge(routes)
+    } else {
+        routes
     };
     let router = inbound::apply(routes, ops::router(readiness), &inbound_config, plane);
     let stop = CancellationToken::new();

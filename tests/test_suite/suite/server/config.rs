@@ -599,3 +599,31 @@ async fn body_retention_cap_is_configurable_and_at_least_one_day() {
         "{stderr}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn claude_code_telemetry_cap_is_configurable_and_never_zero() {
+    let fx = Fixture::new("server_claude_code_telemetry_cap");
+    let (code, stderr) = check_config(
+        "server_claude_code_telemetry_cap_ok",
+        &with(
+            &fx,
+            "inference.claude_code_telemetry_max_bytes",
+            toml::Value::Integer(1_048_576),
+        ),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = check_config(
+        "server_claude_code_telemetry_cap_zero",
+        &with(
+            &fx,
+            "inference.claude_code_telemetry_max_bytes",
+            toml::Value::Integer(0),
+        ),
+    );
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("inference.claude_code_telemetry_max_bytes"),
+        "{stderr}"
+    );
+}

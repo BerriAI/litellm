@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::claude_code_gateway::{self, TelemetryApi};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
@@ -176,6 +177,25 @@ where
         trusted_proxies: edge.trusted_proxies.clone(),
         identity_header_names: edge.auth_headers.identity(),
         webhook_header_names: edge.auth_headers.webhook(),
+    })
+}
+
+/// `POST /v1/traces` and `POST /v1/logs` (410) and the Claude Code gateway telemetry sinks, which
+/// authenticate like every data-plane route and discard what they read (design §8.23.12).
+pub(crate) fn telemetry_routes<A>(
+    services: &PipelineServices<A>,
+    edge: &Edge,
+    max_body_bytes: usize,
+) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    claude_code_gateway::telemetry_router(TelemetryApi {
+        auth: Arc::new(services.auth.clone()),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+        max_body_bytes,
     })
 }
 

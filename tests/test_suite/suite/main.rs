@@ -21,6 +21,8 @@ mod util;
 
 mod p10_closure;
 
+mod not_applicable_features;
+
 mod domain;
 
 mod deploy;
