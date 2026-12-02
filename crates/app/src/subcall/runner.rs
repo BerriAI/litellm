@@ -175,7 +175,7 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
             origin: parent.origin,
             single_attempt: true,
             part_index,
-            skip_plugins: false,
+            run_gateway_plugins: false,
         }
     }
 
