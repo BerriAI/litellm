@@ -1879,3 +1879,5 @@
 3. 已写：`p10_closure.rs`、`suite/main.rs` 挂接、`fixtures/admin/samples/audit.toml`、`http_identity::admin_samples`。
 4. `AdminResource::McpAccessGroups`：集成笔记写它无使用者，核对当前树（`git grep McpAccessGroups -- crates tests` 无命中）该变体已不存在，无需处理。
 5. 设计与代码对照：agent 管理路由挂在 `Role::All` 与 `Role::Admin`（`crates/server/src/startup.rs:923-933`、`1033`、`2655-2665`），不是只有 `Role::All`；设计与 D22 已按代码写。若要收紧到只有 `Role::All`，需改 `startup.rs`。
+
+**订正（2026-12-02，收尾文档批）**：第 1872 行"`docs/parity/ledger.toml`（现仅 31 字节）"已过期。树 `989c3bd317` 里该文件为 148,737 字节，`xtask parity` 的工具层也已在树里（`xtask/src/parity/`），所以"工具层落地后补做"的前提已满足；该顺延项现在只差在合并后的树上运行 `xtask parity --profile rc`（尚未运行，整棵合并树尚未编译）。台账行与 A.2 状态的对应关系见 P12 账本"2026-12-02 status correction"一节。上文原句保留，不回改。
