@@ -211,6 +211,8 @@ pub struct KeyAdmission {
     pub priority_class: Option<String>,
     /// The key lineage's own logging policy (§8.19.8).
     pub logging_policy: Option<LoggingPolicy>,
+    /// The key opts out of every `default_on` global guardrail (license `guardrail_opt_out`).
+    pub disable_global_guardrails: bool,
 }
 
 /// `[auth]` of the bootstrap configuration (plan Task 23).
@@ -1107,6 +1109,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
             end_user_sources: key.end_user_sources.clone(),
             priority_class: key.priority_class.clone(),
             logging_policy: key.logging_policy.clone(),
+            disable_global_guardrails: key.disable_global_guardrails,
         },
         network: key_network(key),
         facts,

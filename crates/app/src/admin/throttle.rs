@@ -18,6 +18,7 @@ pub struct AdminThrottleConfig {
     pub read_per_min: u64,
     pub write_per_min: u64,
     pub expensive_per_min: u64,
+    pub invitation_per_min: u64,
 }
 
 impl Default for AdminThrottleConfig {
@@ -26,6 +27,7 @@ impl Default for AdminThrottleConfig {
             read_per_min: 600,
             write_per_min: 120,
             expensive_per_min: 10,
+            invitation_per_min: 30,
         }
     }
 }
@@ -36,6 +38,7 @@ impl AdminThrottleConfig {
             AdminCallClass::Read => self.read_per_min,
             AdminCallClass::Write => self.write_per_min,
             AdminCallClass::Expensive => self.expensive_per_min,
+            AdminCallClass::Invitation => self.invitation_per_min,
         }
     }
 }

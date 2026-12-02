@@ -3980,6 +3980,10 @@ impl AdminSection {
                 "admin.rate_limit.expensive_per_min",
                 self.rate_limit.expensive_per_min,
             ),
+            (
+                "admin.rate_limit.invitation_per_min",
+                self.rate_limit.invitation_per_min,
+            ),
         ] {
             if value == 0 {
                 return Err(invalid(key, "must be at least 1"));
@@ -4005,6 +4009,7 @@ pub(crate) struct AdminRateLimitSection {
     pub(crate) read_per_min: u64,
     pub(crate) write_per_min: u64,
     pub(crate) expensive_per_min: u64,
+    pub(crate) invitation_per_min: u64,
 }
 
 impl Default for AdminRateLimitSection {
@@ -4013,6 +4018,7 @@ impl Default for AdminRateLimitSection {
             read_per_min: 600,
             write_per_min: 120,
             expensive_per_min: 10,
+            invitation_per_min: 30,
         }
     }
 }

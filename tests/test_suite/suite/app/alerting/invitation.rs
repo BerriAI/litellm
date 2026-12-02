@@ -105,6 +105,7 @@ async fn invite(
         clock: rig.fx.clock.clone(),
         ids: UlidGen,
         license: rig.license.clone(),
+        invite_throttle: Arc::clone(&rig.invite_throttle),
         public_base_url: Url::parse(BASE).unwrap(),
     };
     onboarding

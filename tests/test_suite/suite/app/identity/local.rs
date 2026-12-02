@@ -838,6 +838,83 @@ async fn sessions_can_be_listed_and_revoked_by_their_owner_only() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
+async fn org_admin_reaches_sessions_of_users_inside_the_organization_only() {
+    bounded(async {
+        let rig = Rig::new("local_session_org_admin").await;
+        let org_a = rig.fx.org;
+        let org_b = rig.fx.h.org("other-org").await;
+        let admin = rig.user("oa-sess@example.test", None, PASSWORD).await;
+        let oa = rig.fx.h.member(admin, org_a, None, Role::OrgAdmin).await;
+
+        let inside = rig.user("in-a@example.test", None, PASSWORD).await;
+        rig.fx.h.member(inside, org_a, None, Role::Member).await;
+        let outside = rig.user("in-b@example.test", None, PASSWORD).await;
+        rig.fx.h.member(outside, org_b, None, Role::Member).await;
+        let both = rig.user("in-ab@example.test", None, PASSWORD).await;
+        rig.fx.h.member(both, org_a, None, Role::Member).await;
+        rig.fx.h.member(both, org_b, None, Role::Member).await;
+        let platform = rig
+            .user(
+                "platform-sess@example.test",
+                Some(Role::PlatformAdmin),
+                PASSWORD,
+            )
+            .await;
+        rig.fx.h.member(platform, org_a, None, Role::Member).await;
+
+        let s_inside = rig.session("in-a@example.test", PASSWORD).await;
+        let s_outside = rig.session("in-b@example.test", PASSWORD).await;
+        let s_both = rig.session("in-ab@example.test", PASSWORD).await;
+        let s_platform = rig.session("platform-sess@example.test", PASSWORD).await;
+
+        assert_eq!(rig.sessions.list(&oa, inside).await.unwrap().len(), 1);
+        assert_eq!(
+            rig.sessions.list(&oa, outside).await,
+            Err(SessionError::Forbidden),
+            "a user of another organization"
+        );
+        assert_eq!(
+            rig.sessions.list(&oa, both).await.unwrap().len(),
+            1,
+            "a user of this and another organization may be read"
+        );
+        assert_eq!(
+            rig.sessions.list(&oa, platform).await,
+            Err(SessionError::Forbidden),
+            "a platform admin is out of reach"
+        );
+        assert_eq!(
+            rig.sessions.list(&oa, UserId::new(Ulid::new())).await,
+            Err(SessionError::Forbidden),
+            "an unknown user looks like a user outside the organization"
+        );
+
+        for (session, why) in [
+            (&s_outside, "another organization"),
+            (&s_both, "a user who also holds roles elsewhere"),
+            (&s_platform, "a platform admin"),
+        ] {
+            assert_eq!(
+                rig.sessions.revoke(&oa, &session_hash(session)).await,
+                Err(SessionError::Forbidden),
+                "{why}"
+            );
+            assert!(rig.authenticate(session).await.is_ok(), "{why}");
+        }
+        rig.sessions
+            .revoke(&oa, &session_hash(&s_inside))
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.authenticate(&s_inside).await,
+            Err(AuthError::Unauthenticated)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn hibp_rejects_breached_password() {
     bounded(async {
         let Some(_) = litellm_test_suite::live::require(

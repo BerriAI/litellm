@@ -25,6 +25,7 @@ use litellm_domain::guardrails::input::{
     Direction, GuardrailInput, McpCall, McpPayload, Message, Role, TextPath, TextRef,
 };
 use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, FrozenMember, MountSource};
+use litellm_domain::guardrails::price_override;
 use litellm_domain::guardrails::verdict::{Detection, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId, RequestId};
 use litellm_domain::ratelimit::InputTokens;
@@ -339,6 +340,8 @@ impl GuardrailApplier {
         (request_id, instance, input): (RequestId, &GuardrailInstance, &GuardrailInput),
     ) -> Result<Books, AppError> {
         let group = ModelGroupId::new(named.row.id.ulid());
+        let unit_prices = price_override(&named.row.params)
+            .map_err(|_| AppError::Internal("the guardrail price override is invalid"))?;
         let Some(metering) = self.p.runner.metering(instance) else {
             let ticket = self
                 .p
@@ -353,6 +356,10 @@ impl GuardrailApplier {
                 ticket,
                 metered: None,
             });
+        };
+        let metering = Metering {
+            unit_prices,
+            ..metering
         };
         let snapshot = self.p.snapshot.load();
         let price = price_version(&snapshot)?;
@@ -438,18 +445,10 @@ impl GuardrailApplier {
             &settlement_of(&outcome.results),
         );
         let snapshot = self.p.snapshot.load();
-        let entry = run.priced_as.as_ref().and_then(|priced| {
-            let markup =
-                snapshot.adjustment_for(&priced.provider, None, admitted.pricing_instant());
-            snapshot.entry_for(None, &priced.provider, &priced.model, markup)
-        });
-        let prices = entry
+        let (prices, adjustments) = run
+            .priced_as
             .as_ref()
-            .map(|e| e.lowered.prices.clone())
-            .unwrap_or_default();
-        let adjustments = entry
-            .as_ref()
-            .map(|e| e.lowered.adjustments.clone())
+            .and_then(|priced| priced.rates(&snapshot, admitted.pricing_instant()))
             .unwrap_or_default();
         let pricing = Pricing {
             prices: &prices,

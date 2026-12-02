@@ -133,6 +133,7 @@ impl GuardrailDriver for AzurePromptShieldDriver {
             },
             in_spend: false,
             free_on_failure: false,
+            unit_prices: Default::default(),
         })
     }
 

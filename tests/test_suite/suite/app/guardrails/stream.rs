@@ -1611,6 +1611,94 @@ async fn a_stream_stopped_by_a_guardrail_reports_the_units_of_every_check_that_r
     assert_eq!(settlement.vendor, VendorCall::Completed);
 }
 
+#[derive(Default)]
+struct StreamVerdictLog {
+    verdicts: Mutex<Vec<litellm_ports::guardrail::GuardrailVerdict>>,
+}
+
+impl litellm_ports::guardrail::GuardrailVerdictWriter for StreamVerdictLog {
+    fn write<'a>(
+        &'a self,
+        verdict: &'a litellm_ports::guardrail::GuardrailVerdict,
+    ) -> BoxFuture<'a, Result<(), litellm_ports::guardrail::VerdictWriteError>> {
+        Box::pin(async move {
+            self.verdicts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(verdict.clone());
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_stream_records_what_its_checks_ended_with_once_it_is_over() {
+    use litellm_app::guardrails::stream::StreamRecording;
+    use litellm_app::guardrails::verdicts::VerdictSink;
+    use litellm_domain::ids::{OrgId, RequestId, TeamId};
+
+    let rig = rig(Probe::BilledBlockSecret(BlockStatus::Forbidden));
+    let Built { guard, .. } = guard_for(&rig, Protocol::Chat, StreamPolicy::BufferUntilModerated);
+    let log = Arc::new(StreamVerdictLog::default());
+    let sink = VerdictSink {
+        writer: Arc::clone(&log) as Arc<dyn litellm_ports::guardrail::GuardrailVerdictWriter>,
+        metrics: Arc::new(NoopServiceMetrics),
+    };
+    let (request, org, team) = (
+        RequestId::from_ulid(Ulid::new()),
+        OrgId::new(Ulid::new()),
+        TeamId::new(Ulid::new()),
+    );
+    let mut guard = guard.with_recording(StreamRecording {
+        recorder: sink.recorder(request, org, team),
+        sources: BTreeMap::from([(gid(1), vec![MountSource::Team])]),
+    });
+    guard.push(chat_text("fine so far")).await.unwrap();
+    guard
+        .push(chat_text(&format!("then {SECRET}")))
+        .await
+        .unwrap_err();
+    assert!(
+        log.verdicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "nothing is written while the stream can still go on"
+    );
+    drop(guard);
+    for _ in 0..100 {
+        if !log
+            .verdicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let verdicts = log
+        .verdicts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let [verdict] = verdicts.as_slice() else {
+        panic!("one verdict per guardrail that checked: {verdicts:?}");
+    };
+    assert_eq!(
+        (verdict.request, verdict.guardrail, verdict.mode),
+        (request, gid(1), Mode::PostCall)
+    );
+    assert_eq!(verdict.status, GuardrailStatus::Intervened);
+    assert_eq!(
+        verdict.units,
+        BTreeMap::from([(BILLED_UNIT.to_owned(), 2)]),
+        "the units of every check that ran"
+    );
+    assert_eq!(verdict.sources, vec![MountSource::Team]);
+    assert_eq!((verdict.org, verdict.team), (org, team));
+}
+
 #[tokio::test]
 async fn a_stream_that_was_never_checked_reports_no_vendor_call() {
     let rig = rig(Probe::BilledBlockSecret(BlockStatus::Forbidden));

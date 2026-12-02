@@ -90,7 +90,7 @@ requires_content = "optional"
 scopes = ["global", "org", "team", "key"]
 feature = "callback.azure_blob"
 config_schema = "AzureBlobConfig"
-secrets = ["client_secret"]
+secrets = ["client_secret", "account_key"]
 batch = { max_events = 64, max_bytes = "4MiB", max_linger = "5s" }
 legacy_names = ["azure_storage"]
 legacy_source = "litellm/integrations/azure_storage/"
@@ -109,6 +109,9 @@ type = "string"
 type = "string"
 
 [integration.schema.properties.client_id]
+type = "string"
+
+[integration.schema.properties.account_name]
 type = "string"
 
 [integration.schema.properties.prefix]

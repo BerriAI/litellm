@@ -12,6 +12,8 @@ use litellm_domain::billing::{
     AttachedRole, CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::meter::Meter;
+use litellm_domain::cost::price::{Adjustments, Prices};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::guardrails::block::GuardrailBlocked;
 use litellm_domain::guardrails::failure::GuardrailUnavailable;
@@ -248,6 +250,43 @@ pub struct AttachedCall<'a> {
 pub struct PricedAs {
     pub provider: String,
     pub model: String,
+    /// Unit prices that replace the entry's own for those units (a guardrail instance's
+    /// `price_override`, design §8.20.5).
+    pub unit_prices: std::collections::BTreeMap<
+        litellm_domain::usage::GuardrailUnitName,
+        litellm_domain::money::UnitPrice,
+    >,
+}
+
+impl PricedAs {
+    /// The rates and adjustments that price this call as of `at`: the catalog entry with the
+    /// cost adjustment, the unit prices laid over it. The one function the admission bound, the
+    /// settlement and the direct apply route price a guardrail check from. An override prices a
+    /// unit the catalog does not know too.
+    pub fn rates(&self, snapshot: &Snapshot, at: jiff::Timestamp) -> Option<(Prices, Adjustments)> {
+        let markup = snapshot.adjustment_for(&self.provider, None, at);
+        let entry = snapshot.entry_for(None, &self.provider, &self.model, markup.clone());
+        if self.unit_prices.is_empty() {
+            return entry.map(|e| (e.lowered.prices, e.lowered.adjustments));
+        }
+        let (prices, adjustments) = entry.map_or_else(
+            || {
+                let adjustments = match markup {
+                    Some(markup) => Adjustments::default().with_markup(markup),
+                    None => Adjustments::default(),
+                };
+                (Prices::default(), adjustments)
+            },
+            |e| (e.lowered.prices, e.lowered.adjustments),
+        );
+        let prices = self
+            .unit_prices
+            .iter()
+            .fold(prices, |prices, (unit, rate)| {
+                prices.with_rate(Meter::Guardrail(unit.clone()), *rate)
+            });
+        Some((prices, adjustments))
+    }
 }
 
 /// How an attached operation that ran ended.
@@ -500,14 +539,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         run: AttachedRun,
     ) -> Result<SettleItem, AppError> {
         let admitted = Admitted::of(ticket, &key)?;
-        let entry = run.priced_as.as_ref().and_then(|priced| {
-            let markup = f
-                .snapshot
-                .adjustment_for(&priced.provider, None, f.frozen.priced_at);
-            f.snapshot
-                .entry_for(None, &priced.provider, &priced.model, markup)
-        });
-        let pricing = OwnedPricing::new(entry.as_ref(), admitted.event_at, f.price);
+        let rates = run
+            .priced_as
+            .as_ref()
+            .and_then(|priced| priced.rates(&f.snapshot, f.frozen.priced_at));
+        let pricing = OwnedPricing::from_rates(rates, admitted.event_at, f.price);
         let mut settle =
             settle_item_for_end(admitted.op, run.end, run.detail.clone(), &pricing.view())
                 .or_else(|_| {

@@ -49,6 +49,7 @@ use crate::resources::ManagedResourceService;
 use crate::responses::ResponsesService;
 use crate::router::Router;
 use crate::session_summary::SessionSummaries;
+use litellm_ports::integration::RequestEndWriter;
 
 /// Public tokenizers by `Capabilities::tokenizer` name.
 pub type Tokenizers = BTreeMap<&'static str, Arc<dyn Tokenizer>>;
@@ -414,6 +415,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub sealer: Arc<dyn ProvenanceSealer>,
     pub metrics: Arc<dyn Metrics>,
     pub service_metrics: Arc<dyn ServiceMetrics>,
+    /// Records the end of a request whose attempts all failed upstream (design §8.19.4).
+    pub request_end: Arc<dyn RequestEndWriter>,
     pub clock: Arc<dyn Clock>,
     pub ids: Arc<dyn IdGen>,
     pub rng: Arc<dyn RandomDraw>,

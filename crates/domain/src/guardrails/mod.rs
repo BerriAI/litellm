@@ -74,3 +74,55 @@ pub const RETIRED_DRIVERS: [RetiredDriver; 2] = [
 pub fn retired_driver(name: &str) -> Option<&'static RetiredDriver> {
     RETIRED_DRIVERS.iter().find(|retired| retired.name == name)
 }
+
+/// The unit prices an instance sets in its config as `price_override` (design §8.20.5): an
+/// object from the guardrail's own unit name to USD per unit, each at least 0. Absent is no
+/// override. A value that is not a number or is negative is refused, so the instance cannot be
+/// saved or bound.
+pub fn price_override(
+    params: &serde_json::Value,
+) -> Result<
+    std::collections::BTreeMap<crate::usage::GuardrailUnitName, crate::money::UnitPrice>,
+    PriceOverrideError,
+> {
+    let Some(value) = params.get("price_override") else {
+        return Ok(Default::default());
+    };
+    let object = value.as_object().ok_or(PriceOverrideError::NotAnObject)?;
+    object
+        .iter()
+        .map(|(unit, price)| {
+            let text = price
+                .as_number()
+                .ok_or(PriceOverrideError::NotANumber)?
+                .to_string();
+            let number = text
+                .parse::<rust_decimal::Decimal>()
+                .or_else(|_| rust_decimal::Decimal::from_scientific(&text))
+                .map_err(|_| PriceOverrideError::NotANumber)?;
+            let price =
+                crate::money::UnitPrice::new(number).map_err(|_| PriceOverrideError::Negative)?;
+            Ok((crate::usage::GuardrailUnitName::new(unit), price))
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PriceOverrideError {
+    #[error("`price_override` must be an object of unit prices")]
+    NotAnObject,
+    #[error("a unit price must be a number")]
+    NotANumber,
+    #[error("a unit price must not be negative")]
+    Negative,
+}
+
+/// `params` as a driver reads them: `price_override` belongs to billing, not to the driver, whose
+/// config rejects unknown keys.
+pub fn driver_params(params: &serde_json::Value) -> serde_json::Value {
+    let mut params = params.clone();
+    if let Some(object) = params.as_object_mut() {
+        object.remove("price_override");
+    }
+    params
+}

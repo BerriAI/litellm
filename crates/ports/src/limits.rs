@@ -194,6 +194,8 @@ pub enum AdminCallClass {
     Write,
     /// Bulk, export, erasure and manual-check routes.
     Expensive,
+    /// Invitation creation: each one sends an e-mail, so it has a counter of its own.
+    Invitation,
 }
 
 impl AdminCallClass {
@@ -202,6 +204,7 @@ impl AdminCallClass {
             AdminCallClass::Read => "read",
             AdminCallClass::Write => "write",
             AdminCallClass::Expensive => "expensive",
+            AdminCallClass::Invitation => "invitation",
         }
     }
 }

@@ -281,6 +281,7 @@ pub fn outbox_dedup_window(kind: EventKind, metadata: &Value) -> Duration {
         | EventKind::AdminAudit
         | EventKind::GuardrailVerdict
         | EventKind::UncertainBacklog
+        | EventKind::RequestEnd
         | EventKind::ContractOverage => Duration::ZERO,
     }
 }

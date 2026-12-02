@@ -61,6 +61,8 @@ pub struct KeyRecord {
     /// The lineage root's logging policy (§8.19.8), shared by every key of the lineage like the
     /// limit.
     pub logging_policy: Option<LoggingPolicy>,
+    /// The key opts out of every `default_on` global guardrail (`api_keys.disable_global_guardrails`).
+    pub disable_global_guardrails: bool,
     pub expires_at: Option<Timestamp>,
     /// Set while `rotating`: the predecessor authenticates until then (D27).
     pub grace_until: Option<Timestamp>,

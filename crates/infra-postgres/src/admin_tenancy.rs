@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use litellm_domain::admin::VisibleScope;
 use litellm_domain::authz::Role;
-use litellm_domain::ids::{MembershipId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{GuardrailId, MembershipId, OrgId, ProjectId, TeamId, UserId};
 use litellm_ports::idempotency::{IdemOutcome, IdempotencyKey};
 use litellm_ports::tenancy::{
     AuditEntry, BulkFailure, BulkMembersOutcome, BulkNewMember, MemberRow, OrgPatch, OrgRow,
@@ -122,6 +122,7 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                       end_user_auto_create = COALESCE($5, end_user_auto_create),
                       end_user_cap = COALESCE($6, end_user_cap),
                       end_user_default_policy = CASE WHEN $7 THEN $8::jsonb ELSE end_user_default_policy END,
+                      blocked_end_users = COALESCE($9::text[], blocked_end_users),
                       version = version + 1, updated_at = now()
                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
             RETURNING version AS "version!""#,
@@ -132,7 +133,8 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             patch.end_user_auto_create,
             patch.end_user_cap,
             policy_set,
-            policy
+            policy,
+            patch.blocked_end_users.as_deref()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -188,6 +190,10 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             .map(serde_json::to_value)
             .transpose()
             .map_err(persistence)?;
+        let opted_out: Option<Vec<Uuid>> = patch
+            .opted_out_global_guardrails
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| to_uuid(id.ulid())).collect());
         let priority_set = patch.priority_class.is_some();
         let priority = patch.priority_class.clone().flatten();
         let raw = to_uuid(id.ulid());
@@ -210,6 +216,9 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
                       allowed_plugins = COALESCE($19::text[], allowed_plugins),
                       allowed_search_tools = COALESCE($20::text[], allowed_search_tools),
                       allowed_harnesses = COALESCE($21::text[], allowed_harnesses),
+                      allow_request_modification = COALESCE($22, allow_request_modification),
+                      disable_global_guardrails = COALESCE($23, disable_global_guardrails),
+                      opted_out_global_guardrails = COALESCE($24::uuid[], opted_out_global_guardrails),
                       version = version + 1, updated_at = now()
                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
             RETURNING org_id, version"#,
@@ -233,7 +242,10 @@ impl TenancyAdminRepo for PgTenancyAdminRepo {
             patch.allowed_prompts.as_deref(),
             patch.allowed_plugins.as_deref(),
             patch.allowed_search_tools.as_deref(),
-            patch.allowed_harnesses.as_deref()
+            patch.allowed_harnesses.as_deref(),
+            patch.allow_request_modification,
+            patch.disable_global_guardrails,
+            opted_out.as_deref()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -508,7 +520,7 @@ pub(crate) fn nonneg(v: i64) -> Result<u64, TenancyError> {
 impl TenancyReadRepo for PgTenancyAdminRepo {
     async fn get_org(&self, id: OrgId) -> Result<OrgRow, TenancyError> {
         let r = sqlx::query!(
-            r#"SELECT name, version, allowed_models, end_user_auto_create, end_user_cap
+            r#"SELECT name, version, allowed_models, end_user_auto_create, end_user_cap, blocked_end_users
                  FROM organizations WHERE id = $1 AND deleted_at IS NULL"#,
             to_uuid(id.ulid())
         )
@@ -523,6 +535,7 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
             allowed_models: r.allowed_models,
             end_user_auto_create: r.end_user_auto_create,
             end_user_cap: r.end_user_cap,
+            blocked_end_users: r.blocked_end_users,
         })
     }
 
@@ -532,7 +545,8 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
                       allowed_models, model_aliases, allowed_tags, default_tags, end_user_sources,
                       priority_class, ptu_share::text AS ptu_share, store_policy, joinable,
                       policies, allowed_prompts, allowed_plugins, allowed_search_tools,
-                      allowed_harnesses
+                      allowed_harnesses, allow_request_modification, disable_global_guardrails,
+                      opted_out_global_guardrails
                  FROM teams WHERE id = $1"#,
             to_uuid(id.ulid())
         )
@@ -563,6 +577,13 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
             allowed_plugins: r.allowed_plugins,
             allowed_search_tools: r.allowed_search_tools,
             allowed_harnesses: r.allowed_harnesses,
+            allow_request_modification: r.allow_request_modification,
+            disable_global_guardrails: r.disable_global_guardrails,
+            opted_out_global_guardrails: r
+                .opted_out_global_guardrails
+                .into_iter()
+                .map(|id| GuardrailId::new(from_uuid(id)))
+                .collect(),
         })
     }
 
@@ -649,7 +670,7 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
             return Ok(Vec::new());
         };
         let rows = sqlx::query!(
-            "SELECT id, name, version, allowed_models, end_user_auto_create, end_user_cap
+            "SELECT id, name, version, allowed_models, end_user_auto_create, end_user_cap, blocked_end_users
                FROM organizations
               WHERE ($1 OR id = ANY($2) OR id IN (SELECT org_id FROM teams WHERE id = ANY($3)))
                 AND deleted_at IS NULL AND ($4::uuid IS NULL OR id > $4)
@@ -672,6 +693,7 @@ impl TenancyReadRepo for PgTenancyAdminRepo {
                     allowed_models: r.allowed_models,
                     end_user_auto_create: r.end_user_auto_create,
                     end_user_cap: r.end_user_cap,
+                    blocked_end_users: r.blocked_end_users,
                 })
             })
             .collect()

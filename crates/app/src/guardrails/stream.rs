@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::input::{Direction, OnOversize, ScanScope};
-use litellm_domain::guardrails::mounts::FrozenGuardrailSet;
+use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, MountSource};
 use litellm_domain::guardrails::stream::{StreamPolicy, StreamPolicyError};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
 use litellm_ports::guardrail::{MAX_TOKEN_CHARS, PiiVault};
@@ -28,6 +29,7 @@ use super::plugin::settlement_of;
 use super::runner::{GuardrailInstance, GuardrailResult, GuardrailRunner};
 pub use super::stage::{AbortCause, LATE_EDIT_REASON, TOOL_EDIT_REASON};
 use super::stage::{Checker, Edge, Plan, Results, Stage, refused};
+use super::verdicts::VerdictRecorder;
 use super::view::{
     AssembledToolCall, ChunkText, GuardrailProtocolUnsupported, GuardrailView, require_view,
     tool_calls_input,
@@ -203,6 +205,38 @@ pub struct StreamGuard {
     upstream: CancellationToken,
     emitted: bool,
     ended: bool,
+    recording: Option<StreamRecording>,
+}
+
+/// Where a stream guard writes what its checks ended with, once the stream is over (a finished,
+/// stopped or abandoned stream alike): the request's verdict recorder and the sources each checked
+/// guardrail was mounted from.
+#[derive(Clone)]
+pub struct StreamRecording {
+    pub recorder: VerdictRecorder,
+    pub sources: BTreeMap<GuardrailId, Vec<MountSource>>,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let Some(recording) = &self.recording else {
+            return;
+        };
+        let verdicts = self
+            .results
+            .all()
+            .iter()
+            .map(|result| {
+                let sources = recording
+                    .sources
+                    .get(&result.guardrail)
+                    .cloned()
+                    .unwrap_or_default();
+                recording.recorder.verdict(Mode::PostCall, result, sources)
+            })
+            .collect();
+        recording.recorder.spawn(verdicts);
+    }
 }
 
 struct Env {
@@ -363,7 +397,14 @@ impl StreamGuard {
             upstream: config.upstream,
             emitted: false,
             ended: false,
+            recording: None,
         })
+    }
+
+    /// Records the results of the stream's checks as verdicts when the guard is dropped.
+    pub fn with_recording(mut self, recording: StreamRecording) -> StreamGuard {
+        self.recording = Some(recording);
+        self
     }
 
     /// The most severe result each guardrail reached over the whole stream.

@@ -1023,6 +1023,9 @@ impl Rig {
             sealer: Arc::clone(&sealer) as Arc<_>,
             metrics: metrics.clone(),
             service_metrics: metrics.clone(),
+            request_end: Arc::new(litellm_infra_postgres::integrations::PgRequestEndWriter::new(
+                &stack.pools,
+            )),
             clock,
             ids: Arc::new(UlidGen),
             rng: Arc::new(Zero),

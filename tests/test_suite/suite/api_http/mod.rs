@@ -38,6 +38,7 @@ use ulid::Ulid;
 use crate::support::{LogBuf, bounded};
 
 mod a2a_routes;
+mod admin_header_auth;
 mod admission_http;
 mod agents_list_routes;
 mod alerting;

@@ -387,6 +387,8 @@ pub struct KeyRow {
     pub default_tags: Vec<String>,
     pub expires_at: Option<Timestamp>,
     pub origin: String,
+    /// The key opts out of every `default_on` global guardrail (license `guardrail_opt_out`).
+    pub disable_global_guardrails: bool,
     pub version: u64,
     pub deleted: bool,
 }
@@ -418,6 +420,9 @@ pub struct KeyPatch {
     /// `None` clears it back to the default (no ACL). A licensed feature to set or widen.
     pub allowed_passthrough_routes: Option<Option<Vec<String>>>,
     pub denied_passthrough_routes: Option<Option<Vec<String>>>,
+    /// Opts the key out of the `default_on` global guardrails. Guardrail governance: only an actor
+    /// who may write teams of the key's organization may change it.
+    pub disable_global_guardrails: Option<bool>,
 }
 
 /// Listing, reading and editing keys for the management API (design §8.11.3).
