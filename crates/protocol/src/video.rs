@@ -76,3 +76,16 @@ pub struct ExtensionRequest {
     #[serde(flatten)]
     pub extra: Extra,
 }
+
+/// A character made from an uploaded clip (`POST /v1/videos/characters`,
+/// `GET /v1/videos/characters/{id}`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Character {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    pub created_at: u64,
+    pub name: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}

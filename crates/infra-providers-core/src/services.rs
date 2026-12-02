@@ -1590,6 +1590,9 @@ impl VideoProvider for CompatAdapter {
                         self.service_body(SpecService::VideoCreate, &request)?,
                     )
                 }
+                VideoRequest::CreateFromReference { .. } | VideoRequest::Character { .. } => {
+                    return Err(refusal(UpstreamErrorClass::BadRequest));
+                }
                 VideoRequest::Remix { source, request } => (
                     vec![source.expose().to_owned(), "remix".to_owned()],
                     json_body(&request)?,

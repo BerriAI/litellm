@@ -27,12 +27,14 @@ use litellm_domain::usage::{ServiceUnit, Usage, UsageSource, VideoResolution};
 use litellm_ports::async_jobs::AsyncJobRow;
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
+use litellm_ports::media::StagedFile;
 use litellm_ports::provider::{
     Call, CancelAck, JobPoll, ProviderId, ProviderJobRef, ProviderRegistry, ProviderResourceRef,
     UpstreamError, VideoRequest, upstream_model_of,
 };
-use litellm_ports::upload::{BodyStream, TEXT_FIELDS_BYTES, UploadParser};
+use litellm_ports::upload::{BodyStream, TEXT_FIELDS_BYTES, TextFields, UploadParser};
 use litellm_protocol::{Extra, Nullable, video};
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -44,13 +46,23 @@ use crate::auth::Principal;
 use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::error::AppError;
+use crate::inference::audio::container_duration;
+use crate::inference::media::read_whole;
 use crate::resources::ManagedResourceService;
 use crate::resources::files::{base_url, gateway_fault, view_of};
 use crate::router::group_deployments;
-use crate::uploads::{BodyLimits, UploadRoute};
+use crate::uploads::{BodyLimits, FileCheck, FileKind, UploadRoute};
 
 const LIST_MAX: u32 = 100;
 const COMPLETED: &str = "completed";
+const CHARACTER: &str = "character";
+const NOT_FOUND: u16 = 404;
+const MAX_NAME_CHARS: usize = 256;
+
+const CREATE_TEXT: &[&str] = &["model", "prompt", "seconds", "size"];
+const CREATE_FILE: &str = "input_reference";
+const CHARACTER_TEXT: &[&str] = &["model", "name"];
+const CHARACTER_FILE: &str = "video";
 
 /// The provider calls of video jobs.
 pub struct VideoEndpoint {
@@ -110,6 +122,43 @@ fn creation_usage(metadata: &Value) -> Option<Usage> {
     Some(clip(seconds, resolution))
 }
 
+/// The unit a clip of `resolution` is metered in.
+fn out_seconds(resolution: &str) -> ServiceUnit {
+    ServiceUnit::VideoOutSeconds {
+        resolution: VideoResolution::new(resolution),
+    }
+}
+
+fn is_character(metadata: &Value) -> bool {
+    metadata.get("operation").and_then(Value::as_str) == Some(CHARACTER)
+}
+
+/// What a character is charged: the seconds of the clip it was made from, which the creation
+/// recorded from the clip's own header.
+fn character_usage(metadata: &Value) -> Option<Usage> {
+    let seconds = metadata.get("seconds")?.as_u64()?;
+    Some(Usage {
+        service: BTreeMap::from([(ServiceUnit::VideoInSeconds, Quantity::from_u64(seconds))]),
+        usage_source: UsageSource::Upstream,
+        ..Usage::estimated()
+    })
+}
+
+/// A character as the job poller sees it: the clip is complete the moment the upstream has it.
+fn finished(character: video::Character) -> video::Video {
+    video::Video {
+        id: character.id,
+        status: COMPLETED.to_owned(),
+        object: character.object,
+        model: None,
+        size: None,
+        seconds: None,
+        progress: None,
+        completed_at: Nullable::Absent,
+        extra: character.extra,
+    }
+}
+
 impl JobEndpoint for VideoEndpoint {
     type Create = VideoRequest;
     type Status = video::Video;
@@ -156,6 +205,16 @@ impl JobEndpoint for VideoEndpoint {
             };
             let base = base_url(target.deployment)?;
             let view = view_of(target.deployment, &base);
+            if is_character(target.metadata) {
+                return match port.character_on(&view, target.credentials, job).await {
+                    Ok(character) => Ok(JobPoll::Terminal(
+                        finished(character),
+                        JobTerminal::Completed,
+                    )),
+                    Err(error) if error.status == Some(NOT_FOUND) => Ok(JobPoll::NotFound),
+                    Err(error) => Err(error),
+                };
+            }
             port.poll(&view, target.credentials, job).await
         })
     }
@@ -189,6 +248,11 @@ impl JobEndpoint for VideoEndpoint {
                 gateway_fault(UpstreamErrorClass::Server)
             };
             let (usage, basis) = match terminal {
+                JobTerminal::Completed if is_character(target.metadata) => (
+                    character_usage(target.metadata)
+                        .ok_or_else(|| unprovable("character creation facts missing"))?,
+                    SettlementBasis::Authoritative,
+                ),
                 JobTerminal::Completed => {
                     let Some(port) = self.port(target.deployment) else {
                         return Self::refuse();
@@ -254,11 +318,16 @@ struct NewJob {
     request: VideoRequest,
     model: String,
     upstream_model: String,
+    /// The unit the job is metered in, and how many of it.
+    unit: ServiceUnit,
     seconds: u64,
-    resolution: String,
+    /// The tier of the clip; a character has none.
+    resolution: Option<String>,
     size: Option<String>,
     operation: &'static str,
     source: Option<String>,
+    /// The name of a character.
+    name: Option<String>,
 }
 
 /// A video the caller owns, as a new job builds on it.
@@ -289,6 +358,24 @@ fn invalid(reason: &str) -> AppError {
     }
 }
 
+/// The value of a form field that appears once; a repeated name is refused, since the first and
+/// the last of two equal names would be two different requests.
+fn once(fields: &TextFields, name: &str) -> Result<Option<String>, AppError> {
+    let mut all = fields.all(name);
+    let first = all.next().map(str::to_owned);
+    if all.next().is_some() {
+        return Err(invalid("a field is repeated"));
+    }
+    Ok(first)
+}
+
+/// A character request as the multipart body carries it.
+pub struct CharacterUpload {
+    model: String,
+    name: String,
+    clip: StagedFile,
+}
+
 impl VideoService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -313,33 +400,98 @@ impl VideoService {
         }
     }
 
-    /// The create request of a multipart body that carries text fields only. A file part is
-    /// refused: the reference clip of a new video is not forwarded by this gateway.
+    /// The text fields of a multipart body and its one file, read whole under the route's limits
+    /// and judged by its name, declared type and first bytes. A field or a file part the call
+    /// does not take is refused, and so is a second file.
+    async fn staged(
+        &self,
+        headers: &HeaderMap,
+        body: BodyStream,
+        text: &[&str],
+        file: &str,
+    ) -> Result<(TextFields, Option<(StagedFile, FileKind)>), AppError> {
+        let cap = self.limits.resolve(UploadRoute::Videos, None);
+        let limits = self.limits.upload_limits(UploadRoute::Videos, None);
+        let mut source = self.parser.parse(headers, body, limits).await?;
+        let fields = source.next_text_fields(TEXT_FIELDS_BYTES).await?;
+        if fields.0.iter().any(|f| !text.contains(&f.name.as_str())) {
+            return Err(invalid("the form has a field this call does not take"));
+        }
+        let mut staged = None;
+        while let Some(part) = source.next_file_part().await? {
+            if part.name != file || staged.is_some() {
+                return Err(invalid("the upload has a file this call does not take"));
+            }
+            let check = FileCheck::of(
+                UploadRoute::Videos,
+                part.filename.as_deref(),
+                part.content_type.as_deref(),
+            )?;
+            let mut total = 0_u64;
+            let received = read_whole(
+                part,
+                check,
+                cap.file_bytes,
+                &mut total,
+                cap.total_file_bytes,
+            )
+            .await?;
+            let kind = received.check.kind();
+            staged = Some((
+                StagedFile {
+                    field: received.name,
+                    filename: Some(received.check.filename.as_str().to_owned()),
+                    duration_seconds: container_duration(
+                        received.check.extension(),
+                        &received.data,
+                    ),
+                    content_type: Some(received.check.content_type),
+                    data: received.data,
+                    dimensions: None,
+                },
+                kind,
+            ));
+        }
+        Ok((fields, staged))
+    }
+
+    /// The create request of a multipart body, with the `input_reference` file it carries.
     pub async fn form(
         &self,
         headers: &HeaderMap,
         body: BodyStream,
-    ) -> Result<video::CreateRequest, AppError> {
-        let limits = self.limits.upload_limits(UploadRoute::Videos, None);
-        let mut source = self.parser.parse(headers, body, limits).await?;
-        let fields = source.next_text_fields(TEXT_FIELDS_BYTES).await?;
-        if source.next_file_part().await?.is_some() {
-            return Err(invalid("an input_reference upload is not supported"));
-        }
-        let once = |name: &str| -> Result<Option<String>, AppError> {
-            let mut all = fields.all(name);
-            let first = all.next().map(str::to_owned);
-            if all.next().is_some() {
-                return Err(invalid("a field is repeated"));
-            }
-            Ok(first)
-        };
-        Ok(video::CreateRequest {
-            prompt: once("prompt")?.ok_or_else(|| invalid("prompt is required"))?,
-            model: once("model")?,
-            seconds: once("seconds")?,
-            size: once("size")?,
+    ) -> Result<(video::CreateRequest, Option<StagedFile>), AppError> {
+        let (fields, reference) = self.staged(headers, body, CREATE_TEXT, CREATE_FILE).await?;
+        let request = video::CreateRequest {
+            prompt: once(&fields, "prompt")?.ok_or_else(|| invalid("prompt is required"))?,
+            model: once(&fields, "model")?,
+            seconds: once(&fields, "seconds")?,
+            size: once(&fields, "size")?,
             extra: Extra::new(),
+        };
+        Ok((request, reference.map(|(file, _)| file)))
+    }
+
+    /// The character request of a multipart body: the model that serves it, the name, and the
+    /// clip the character is made from, which must be a video.
+    pub async fn character_form(
+        &self,
+        headers: &HeaderMap,
+        body: BodyStream,
+    ) -> Result<CharacterUpload, AppError> {
+        let (fields, clip) = self
+            .staged(headers, body, CHARACTER_TEXT, CHARACTER_FILE)
+            .await?;
+        let (clip, kind) = clip.ok_or_else(|| invalid("a video file is required"))?;
+        if kind != FileKind::Video {
+            return Err(invalid("the file of a character must be a video"));
+        }
+        Ok(CharacterUpload {
+            model: once(&fields, "model")?
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| invalid("model is required"))?,
+            name: once(&fields, "name")?.ok_or_else(|| invalid("name is required"))?,
+            clip,
         })
     }
 
@@ -375,12 +527,35 @@ impl VideoService {
             .unwrap_or_else(|| "auto".to_owned())
     }
 
-    /// Creates a new clip (`POST /v1/videos`).
+    /// The deployment of the model group `model` names that serves video jobs, and the model
+    /// name the upstream knows it by.
+    fn serving(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        model: &str,
+    ) -> Result<(ModelGroupId, DeploymentRow, String), AppError> {
+        let (group, captured) = resolve_group(snapshot, principal, model)?;
+        let candidates = group_deployments(snapshot, principal, group);
+        if candidates.is_empty() {
+            return Err(AppError::ModelNotFound);
+        }
+        let deployment = candidates
+            .into_iter()
+            .find(|d| self.endpoint.port(d).is_some())
+            .ok_or(AppError::ModelNotFound)?;
+        self.declared(&deployment)?;
+        let upstream_model = upstream_model_of(&deployment, captured.as_deref()).into_owned();
+        Ok((group, deployment, upstream_model))
+    }
+
+    /// Creates a new clip (`POST /v1/videos`), from the `input_reference` file when there is one.
     pub async fn create(
         &self,
         principal: &Principal,
         request_id: RequestId,
         req: video::CreateRequest,
+        reference: Option<StagedFile>,
     ) -> Result<video::Video, AppError> {
         if !req.extra.is_empty() {
             return Err(invalid("the request has a field a video does not take"));
@@ -401,17 +576,7 @@ impl VideoService {
             return Err(invalid("size must be <width>x<height>"));
         }
         let snapshot = self.snapshot.load();
-        let (group, captured) = resolve_group(&snapshot, principal, &model)?;
-        let candidates = group_deployments(&snapshot, principal, group);
-        if candidates.is_empty() {
-            return Err(AppError::ModelNotFound);
-        }
-        let deployment = candidates
-            .into_iter()
-            .find(|d| self.endpoint.port(d).is_some())
-            .ok_or(AppError::ModelNotFound)?;
-        self.declared(&deployment)?;
-        let upstream_model = upstream_model_of(&deployment, captured.as_deref()).into_owned();
+        let (group, deployment, upstream_model) = self.serving(&snapshot, principal, &model)?;
         let resolution = match &req.size {
             Some(size) => video_resolution(size).unwrap_or_default(),
             None => Self::dearest(&snapshot, &deployment, &upstream_model),
@@ -419,23 +584,34 @@ impl VideoService {
         let size = req.size.clone();
         let mut provider = req;
         provider.model = Some(upstream_model.clone());
-        self.dispatch(
-            principal,
-            request_id,
-            NewJob {
-                group,
-                deployment,
-                request: VideoRequest::Create(provider),
-                model,
-                upstream_model,
-                seconds: u64::from(seconds),
-                resolution,
-                size,
-                operation: "create",
-                source: None,
+        let request = match reference {
+            Some(reference) => VideoRequest::CreateFromReference {
+                request: provider,
+                reference,
             },
-        )
-        .await
+            None => VideoRequest::Create(provider),
+        };
+        let row = self
+            .dispatch(
+                principal,
+                request_id,
+                NewJob {
+                    group,
+                    deployment,
+                    request,
+                    model,
+                    upstream_model,
+                    unit: out_seconds(&resolution),
+                    seconds: u64::from(seconds),
+                    resolution: Some(resolution),
+                    size,
+                    operation: "create",
+                    source: None,
+                    name: None,
+                },
+            )
+            .await?;
+        self.view(principal, &row, None).await
     }
 
     /// Remixes a finished clip (`POST /v1/videos/{id}/remix`).
@@ -517,29 +693,36 @@ impl VideoService {
     ) -> Result<video::Video, AppError> {
         let upstream_model = upstream_model_of(&base.deployment, None).into_owned();
         self.declared(&base.deployment)?;
-        self.dispatch(
-            principal,
-            request_id,
-            NewJob {
-                group: base.group,
-                deployment: base.deployment,
-                request,
-                model: base.model,
-                upstream_model,
-                seconds,
-                resolution: base.resolution,
-                size: None,
-                operation,
-                source: Some(base.id),
-            },
-        )
-        .await
+        let row = self
+            .dispatch(
+                principal,
+                request_id,
+                NewJob {
+                    group: base.group,
+                    deployment: base.deployment,
+                    request,
+                    model: base.model,
+                    upstream_model,
+                    unit: out_seconds(&base.resolution),
+                    seconds,
+                    resolution: Some(base.resolution),
+                    size: None,
+                    operation,
+                    source: Some(base.id),
+                    name: None,
+                },
+            )
+            .await?;
+        self.view(principal, &row, None).await
     }
 
     /// The finished clip `raw` names when the caller owns it, with the deployment that holds it.
     /// Every refusal, whoever the owner is, is one `NotFound`.
     async fn source(&self, principal: &Principal, raw: &str) -> Result<Source, AppError> {
         let (row, open) = self.jobs.opened(JobKind::Video, raw, principal).await?;
+        if is_character(&open.metadata) {
+            return Err(AppError::NotFound);
+        }
         if row.state != AsyncJobState::Finished {
             return Err(AppError::ResourceNotReady);
         }
@@ -584,7 +767,7 @@ impl VideoService {
         principal: &Principal,
         request_id: RequestId,
         job: NewJob,
-    ) -> Result<video::Video, AppError> {
+    ) -> Result<AsyncJobRow, AppError> {
         let snapshot = self.snapshot.load();
         let version = current_price_version(&snapshot)?;
         let priced_at = self.clock.now();
@@ -592,12 +775,7 @@ impl VideoService {
             &snapshot,
             &job.deployment,
             &job.upstream_model,
-            BTreeMap::from([(
-                ServiceUnit::VideoOutSeconds {
-                    resolution: VideoResolution::new(&job.resolution),
-                },
-                Quantity::from_u64(job.seconds),
-            )]),
+            BTreeMap::from([(job.unit.clone(), Quantity::from_u64(job.seconds))]),
             version,
             priced_at,
         );
@@ -608,10 +786,10 @@ impl VideoService {
             "resolution": job.resolution,
             "size": job.size,
             "source": job.source,
+            "name": job.name,
         });
         let admission = JobAdmission::for_service(bound, (version, priced_at), metadata);
-        let row = self
-            .jobs
+        self.jobs
             .create(
                 &*self.endpoint,
                 JobCreate {
@@ -623,8 +801,87 @@ impl VideoService {
                     admission,
                 },
             )
+            .await
+    }
+
+    /// Makes a character from a clip (`POST /v1/videos/characters`). It is metered by the seconds
+    /// of the clip its own header declares: a clip whose length cannot be read is refused, and a
+    /// model with no price for input video seconds is refused at admission.
+    pub async fn create_character(
+        &self,
+        principal: &Principal,
+        request_id: RequestId,
+        upload: CharacterUpload,
+    ) -> Result<video::Character, AppError> {
+        let CharacterUpload { model, name, clip } = upload;
+        if name.is_empty()
+            || name.chars().count() > MAX_NAME_CHARS
+            || name.chars().any(char::is_control)
+        {
+            return Err(invalid("name must be 1 to 256 characters without controls"));
+        }
+        let seconds = clip
+            .duration_seconds
+            .and_then(|length| length.ceil().to_u64())
+            .filter(|seconds| *seconds > 0)
+            .ok_or_else(|| invalid("the length of the video cannot be read"))?;
+        let snapshot = self.snapshot.load();
+        let (group, deployment, upstream_model) = self.serving(&snapshot, principal, &model)?;
+        let row = self
+            .dispatch(
+                principal,
+                request_id,
+                NewJob {
+                    group,
+                    deployment,
+                    request: VideoRequest::Character {
+                        name: name.clone(),
+                        clip,
+                    },
+                    model,
+                    upstream_model,
+                    unit: ServiceUnit::VideoInSeconds,
+                    seconds,
+                    resolution: None,
+                    size: None,
+                    operation: CHARACTER,
+                    source: None,
+                    name: Some(name.clone()),
+                },
+            )
             .await?;
-        self.view(principal, &row, None).await
+        Ok(video::Character {
+            id: row.job.to_string(),
+            object: Some(CHARACTER.to_owned()),
+            created_at: u64::try_from(row.created_at.as_second()).unwrap_or_default(),
+            name,
+            extra: Extra::new(),
+        })
+    }
+
+    /// One character (`GET /v1/videos/characters/{id}`), read from the upstream that made it.
+    /// What is not a character the caller owns is one `NotFound`.
+    pub async fn character(
+        &self,
+        principal: &Principal,
+        raw: &str,
+    ) -> Result<video::Character, AppError> {
+        let (row, open) = self.jobs.opened(JobKind::Video, raw, principal).await?;
+        if !is_character(&open.metadata) {
+            return Err(AppError::NotFound);
+        }
+        let port = self
+            .endpoint
+            .port(&open.deployment)
+            .ok_or(AppError::ModelNotFound)?;
+        let base = base_url(&open.deployment).map_err(AppError::Upstream)?;
+        let view = view_of(&open.deployment, &base);
+        let mut character = port
+            .character_on(&view, &open.credentials, &open.reference)
+            .await
+            .map_err(AppError::Upstream)?;
+        character.id = row.job.to_string();
+        Ok(character)
     }
 
     /// One video (`GET /v1/videos/{id}`).
@@ -641,16 +898,22 @@ impl VideoService {
         limit: Option<u32>,
     ) -> Result<video::VideoPage, AppError> {
         let limit = limit.unwrap_or(20).clamp(1, LIST_MAX);
-        let rows = self
-            .resources
-            .list(
-                principal,
-                JobKind::Video.name(),
-                after,
-                limit.saturating_add(1),
-            )
-            .await?;
         let take = usize::try_from(limit).unwrap_or(usize::MAX);
+        let ask = limit.saturating_add(1);
+        let mut rows = Vec::new();
+        let mut cursor = after.map(str::to_owned);
+        loop {
+            let page = self
+                .resources
+                .list(principal, JobKind::Video.name(), cursor.as_deref(), ask)
+                .await?;
+            let exhausted = page.len() < usize::try_from(ask).unwrap_or(usize::MAX);
+            cursor = page.last().map(|row| row.id.as_str().to_owned());
+            rows.extend(page.into_iter().filter(|row| !is_character(&row.metadata)));
+            if exhausted || rows.len() > take {
+                break;
+            }
+        }
         let has_more = rows.len() > take;
         let mut data = Vec::new();
         for row in rows.iter().take(take) {
@@ -682,6 +945,9 @@ impl VideoService {
         raw: &str,
     ) -> Result<BoxStream<'static, Result<Bytes, AppError>>, AppError> {
         let (row, open) = self.jobs.opened(JobKind::Video, raw, principal).await?;
+        if is_character(&open.metadata) {
+            return Err(AppError::NotFound);
+        }
         if row.state != AsyncJobState::Finished || row.provider_status.as_deref() != Some(COMPLETED)
         {
             return Err(AppError::ResourceNotReady);
@@ -706,6 +972,9 @@ impl VideoService {
         live: Option<&video::Video>,
     ) -> Result<video::Video, AppError> {
         let resource = self.resources.get(row.job.as_str(), principal).await?;
+        if is_character(&resource.metadata) {
+            return Err(AppError::NotFound);
+        }
         let text = |key: &str| {
             resource
                 .metadata
