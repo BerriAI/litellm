@@ -1,6 +1,7 @@
 mod a2a;
 mod anthropic;
 mod azure_ai;
+mod azure_ai_doc_intelligence;
 mod bedrock;
 mod cohere;
 mod compat;

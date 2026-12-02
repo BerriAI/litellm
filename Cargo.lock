@@ -4396,6 +4396,8 @@ dependencies = [
 name = "litellm-infra-providers-azure-ai"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "futures-util",
  "http",
  "litellm-domain",
@@ -4405,7 +4407,9 @@ dependencies = [
  "litellm-protocol",
  "litellm-util",
  "phf",
+ "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "url",
 ]
