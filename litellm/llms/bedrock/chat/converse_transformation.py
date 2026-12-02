@@ -21,6 +21,7 @@ from litellm.anthropic_beta_gated_fields import active_beta_values, log_beta_gat
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import (
     BEDROCK_MIN_THINKING_BUDGET_TOKENS,
+    DEFAULT_MAX_RECURSE_DEPTH,
     DROP_UNSUPPORTED_PARAMS_HINT,
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
@@ -197,6 +198,10 @@ _TOOLS_AS_RECEIVED: Final = TypeAdapter(list[object])
 _SCHEMA_PARAMS: Final = frozenset({"tools", "output_config"})
 _SCHEMA_LIST_KEYS: Final = frozenset({"enum", "examples"})
 _SCHEMA_VALUE_KEYS: Final = frozenset({"const", "default"})
+_SCHEMA_NAME_MAP_KEYS: Final = frozenset(
+    {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
+)
+_JSON_LIST: Final = TypeAdapter(list[object])
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -304,13 +309,56 @@ def _params_without_exceptions(optional_params: Mapping[str, object]) -> Mapping
         filter_exceptions_from_params({k: v for k, v in optional_params.items() if k not in _SCHEMA_PARAMS})
     )
     schema_params: Final = _JSON_OBJECT.validate_python(
-        filter_exceptions_from_params(
-            {k: v for k, v in optional_params.items() if k in _SCHEMA_PARAMS},
-            keep_none_under=_SCHEMA_LIST_KEYS,
-            keep_none_at=_SCHEMA_VALUE_KEYS,
+        _without_null_schema_keywords(
+            filter_exceptions_from_params(
+                {k: v for k, v in optional_params.items() if k in _SCHEMA_PARAMS}, keep_none=True
+            ),
+            DEFAULT_MAX_RECURSE_DEPTH,
         )
     )
     return {**params, **schema_params}
+
+
+def _without_null_schema_keywords(value: object, depth: int) -> object:
+    if depth <= 0:
+        return value
+    if isinstance(value, Mapping):
+        return dict(_schema_entries(_JSON_OBJECT.validate_python(value), depth - 1))
+    if isinstance(value, list):
+        return [
+            _without_null_schema_keywords(item, depth - 1)
+            for item in _JSON_LIST.validate_python(value)
+            if item is not None
+        ]
+    return value
+
+
+def _schema_entries(schema: Mapping[str, object], depth: int) -> Iterator[tuple[str, object]]:
+    admits_null: Final = _admits_null(schema)
+    for key, value in schema.items():
+        if value is not None:
+            yield key, _schema_entry(key, value, admits_null, depth)
+        elif key in _SCHEMA_VALUE_KEYS and admits_null:
+            yield key, None
+
+
+def _schema_entry(key: str, value: object, admits_null: bool, depth: int) -> object:
+    if key in _SCHEMA_VALUE_KEYS:
+        return value
+    if key in _SCHEMA_LIST_KEYS and isinstance(value, list):
+        return [item for item in _JSON_LIST.validate_python(value) if item is not None or admits_null]
+    if key in _SCHEMA_NAME_MAP_KEYS and isinstance(value, Mapping):
+        return {
+            name: _without_null_schema_keywords(sub, depth)
+            for name, sub in _JSON_OBJECT.validate_python(value).items()
+            if sub is not None
+        }
+    return _without_null_schema_keywords(value, depth)
+
+
+def _admits_null(schema: Mapping[str, object]) -> bool:
+    declared: Final = schema.get("type")
+    return declared is None or declared == "null" or (isinstance(declared, list) and "null" in declared)
 
 
 def _tools_field(value: object) -> list[Mapping[str, object]]:
