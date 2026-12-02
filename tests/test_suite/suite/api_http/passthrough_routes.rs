@@ -457,3 +457,121 @@ async fn forged_gateway_headers_from_an_upstream_change_nothing_in_the_log_and_n
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn switching_passthrough_off_refuses_registered_and_provider_routes_before_any_upstream_call()
+{
+    bounded(async {
+        let mut s = open("http_pt_switch_off", 100).await;
+        for path in ["/pt/echo", "/engines/custom"] {
+            s.wiring
+                .repo
+                .write(
+                    litellm_domain::ids::PassthroughEndpointId::new(ulid::Ulid::new()),
+                    None,
+                    &draft(path, &s.capture.url()),
+                )
+                .await
+                .unwrap();
+        }
+        let mut open_endpoint = draft("/pt/open", &s.capture.url());
+        open_endpoint.auth = EndpointAuth::None;
+        s.wiring
+            .config
+            .upsert(true, None, open_endpoint)
+            .await
+            .unwrap();
+        s.wiring.config.reload().await.unwrap();
+        let group = s
+            .site
+            .rig
+            .group(
+                "ptp-claude-off",
+                litellm_domain::admission::models::ModelGroupKind::Exact,
+                litellm_test_suite::tenant::GroupPolicy::default(),
+            )
+            .await;
+        let cred = credential(&s.site.rig, None).await;
+        let dep = s
+            .site
+            .rig
+            .deployment(
+                group,
+                "anthropic",
+                url::Url::parse(&s.capture.url()).unwrap(),
+                "claude-x",
+            )
+            .await;
+        equip(&s.site.rig, dep, Some(cred), 1).await;
+        s.site.rig.publish().await;
+        let key = s.site.key().to_owned();
+        for (path, status, _) in sweep(&s.app, &key).await {
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path} is served while the switch is on"
+            );
+        }
+        let before = s.capture.seen().len();
+        assert_eq!(before, 4);
+
+        let off = std::sync::Arc::new(std::collections::BTreeSet::from([
+            litellm_api_http::capability_switch::EndpointFamily::Passthrough,
+        ]));
+        s.app = s.app.clone().layer(axum::middleware::from_fn_with_state(
+            off,
+            litellm_api_http::capability_switch::gate,
+        ));
+        for (path, status, reply) in sweep(&s.app, &key).await {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(parsed["error"]["code"], "capability_disabled", "{path}");
+        }
+        assert_eq!(
+            s.capture.seen().len(),
+            before,
+            "no upstream call after the switch"
+        );
+
+        let (status, _, _) = send(
+            &s.app,
+            request("GET", "/v1/models", Some(&key), Body::empty()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the router's own routes stay served"
+        );
+        s.site.close().await;
+    })
+    .await;
+}
+
+/// One request to each kind of passthrough route: a registered endpoint with a key, an open
+/// registered endpoint without one, a registered path inside a router pattern, and a built-in
+/// provider route.
+async fn sweep(app: &axum::Router, key: &str) -> Vec<(&'static str, StatusCode, bytes::Bytes)> {
+    let messages =
+        r#"{"model":"ptp-claude-off","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+    let headers = [
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let mut replies = Vec::new();
+    for (method, path, key, body) in [
+        ("GET", "/pt/echo/hello", Some(key), ""),
+        ("GET", "/pt/open/x", None, ""),
+        ("POST", "/engines/custom/chat/completions", Some(key), "{}"),
+        ("POST", "/anthropic/v1/messages", Some(key), messages),
+    ] {
+        let (status, _, reply) = send(
+            app,
+            with_headers(request(method, path, key, Body::from(body)), &headers),
+        )
+        .await;
+        replies.push((path, status, reply));
+    }
+    replies
+}
