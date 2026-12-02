@@ -629,6 +629,8 @@ async fn g3_k6_smoke() {
     )
     .await;
     let summary = dist_dir("g3_k6_smoke_out").unwrap().join("summary.json");
+    let background = dist_dir("g3_k6_smoke_out").unwrap().join("background.tsv");
+    std::fs::write(&background, format!("{}\t1.0\n", gateway.key())).unwrap();
     let script = workspace_root().join("xtask/bench/g3_hot_account.js");
     let output = std::process::Command::new("k6")
         .arg("run")
@@ -639,7 +641,7 @@ async fn g3_k6_smoke() {
         )
         .env("DIRECT_URL", format!("http://{upstream}"))
         .env("HOT_API_KEYS", gateway.key())
-        .env("BACKGROUND_API_KEYS", gateway.key())
+        .env("BACKGROUND_KEYS_FILE", &background)
         .env("MODEL", "chat-main")
         .env("RATE", "10")
         .env("WARMUP_S", "1")
@@ -790,18 +792,25 @@ fn k6_scenario_scripts_parse_under_k6_inspect() {
     if !run {
         return;
     }
+    let background = dist_dir("k6_inspect").unwrap().join("background.tsv");
+    std::fs::write(&background, "b\t1.0\n").unwrap();
+    let background_setting = format!("BACKGROUND_KEYS_FILE={}", background.display());
     for (script, settings) in [
         (
             "xtask/bench/mixed.js",
-            [
-                "GATEWAY_URL=http://127.0.0.1:1",
-                "HOT_API_KEYS=a",
-                "BACKGROUND_API_KEYS=b",
+            vec![
+                "GATEWAY_URL=http://127.0.0.1:1".to_owned(),
+                "HOT_API_KEYS=a".to_owned(),
+                background_setting,
             ],
         ),
         (
             "xtask/bench/conditional.js",
-            ["GATEWAY_URL=http://127.0.0.1:1", "API_KEYS=a", "RATE=1"],
+            vec![
+                "GATEWAY_URL=http://127.0.0.1:1".to_owned(),
+                "API_KEYS=a".to_owned(),
+                "RATE=1".to_owned(),
+            ],
         ),
     ] {
         let mut command = std::process::Command::new("k6");
