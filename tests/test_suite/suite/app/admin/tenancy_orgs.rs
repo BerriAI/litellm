@@ -1017,3 +1017,65 @@ async fn guardrail_governance_flags_are_stored_read_and_org_level_only() {
         Err(TenancyError::Validation(_))
     ));
 }
+
+#[tokio::test]
+async fn blocked_end_users_are_a_platform_setting_that_reaches_the_snapshot() {
+    let rig = rig("tenancy_admin_blocked_end_users").await;
+    let blocked = || OrgPatch {
+        blocked_end_users: Some(vec!["mallory".into(), "eve".into()]),
+        ..OrgPatch::default()
+    };
+    let before = org_revision(&rig, rig.org_a).await;
+    let lead = org_admin(UserId::new(Ulid::new()), rig.org_a);
+    assert_eq!(
+        rig.admin.update_org(&lead, rig.org_a, 1, blocked()).await,
+        Err(TenancyError::Forbidden),
+        "an organization administrator edits the profile, not the end-user switches"
+    );
+    assert!(
+        rig.admin
+            .get_org(&rig.root, rig.org_a)
+            .await
+            .unwrap()
+            .blocked_end_users
+            .is_empty()
+    );
+    let v = rig
+        .admin
+        .update_org(&rig.root, rig.org_a, 1, blocked())
+        .await
+        .unwrap();
+    let row = rig.admin.get_org(&rig.root, rig.org_a).await.unwrap();
+    assert_eq!(row.blocked_end_users, ["mallory", "eve"]);
+    assert_eq!(org_revision(&rig, rig.org_a).await, before + 1);
+    for bad in [
+        vec![String::new()],
+        vec!["x".repeat(257)],
+        (0..5_001).map(|n| format!("user-{n}")).collect(),
+    ] {
+        let patch = OrgPatch {
+            blocked_end_users: Some(bad),
+            ..OrgPatch::default()
+        };
+        assert!(matches!(
+            rig.admin.update_org(&rig.root, rig.org_a, v, patch).await,
+            Err(TenancyError::Validation(_))
+        ));
+    }
+    let cleared = OrgPatch {
+        blocked_end_users: Some(Vec::new()),
+        ..OrgPatch::default()
+    };
+    rig.admin
+        .update_org(&rig.root, rig.org_a, v, cleared)
+        .await
+        .unwrap();
+    assert!(
+        rig.admin
+            .get_org(&rig.root, rig.org_a)
+            .await
+            .unwrap()
+            .blocked_end_users
+            .is_empty()
+    );
+}

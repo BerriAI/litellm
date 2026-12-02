@@ -62,6 +62,7 @@ fn org_json(row: &OrgRow) -> Value {
         allowed_models: row.allowed_models.clone(),
         end_user_auto_create: row.end_user_auto_create,
         end_user_cap: row.end_user_cap,
+        blocked_end_users: row.blocked_end_users.clone(),
     })
 }
 
@@ -137,6 +138,7 @@ pub(crate) struct PatchBody {
     #[serde(default, deserialize_with = "present")]
     #[schema(value_type = Option<Object>)]
     end_user_default_policy: Option<Option<LimitPolicy>>,
+    blocked_end_users: Option<Vec<String>>,
 }
 
 async fn update<Au: AdminAuthority, T: TenancyFlows>(
@@ -155,6 +157,7 @@ async fn update<Au: AdminAuthority, T: TenancyFlows>(
         end_user_auto_create: body.end_user_auto_create,
         end_user_cap: body.end_user_cap,
         end_user_default_policy: body.end_user_default_policy,
+        blocked_end_users: body.blocked_end_users,
     };
     let new_version = st
         .service
@@ -214,6 +217,7 @@ pub struct OrgView {
     pub allowed_models: Vec<String>,
     pub end_user_auto_create: bool,
     pub end_user_cap: i32,
+    pub blocked_end_users: Vec<String>,
 }
 
 /// What deleting an organization revoked or disabled.
