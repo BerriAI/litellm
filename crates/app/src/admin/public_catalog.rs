@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use litellm_domain::smart_routing::profile::{
     TierBoundaries, TokenThresholds, default_dimension_weights,
 };
-use litellm_ports::admin::{ProviderDirectory, PublicCostMapSource, RemoteDocument};
+use litellm_ports::admin::{
+    CostMapVersions, ProviderDirectory, PublicCostMapSource, RemoteDocument,
+};
 use litellm_ports::settings::SettingsRepo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -422,13 +424,36 @@ fn valid_presets(value: &Value) -> bool {
         .is_some_and(|presets| !presets.is_empty() && presets.values().all(Value::is_object))
 }
 
+/// The largest the price table may be, serialized, unless the service is given another limit.
+pub const COST_MAP_MAX_BYTES_DEFAULT: usize = 16 << 20;
+
+/// The two forms of the price table, shared by every reader.
+struct CostMapDocuments {
+    catalog: Arc<Value>,
+    merged: Arc<Value>,
+}
+
+/// The price table built at `versions`. `documents` is `None` when a form was over the size limit:
+/// that refusal is kept for the versions too, so an oversize catalog is not rebuilt per request.
+struct CostMapBuilt {
+    versions: CostMapVersions,
+    documents: Option<CostMapDocuments>,
+}
+
+fn serialized_len(document: &Value) -> Option<usize> {
+    serde_json::to_vec(document).ok().map(|bytes| bytes.len())
+}
+
 pub trait PublicCatalogFlows: Send + Sync + 'static {
     fn providers(&self) -> impl Future<Output = Result<Value, HubError>> + Send;
     fn provider_fields(&self) -> impl Future<Output = Result<Value, HubError>> + Send;
     fn endpoints(&self) -> impl Future<Output = Result<Value, HubError>> + Send;
     fn agent_fields(&self) -> impl Future<Output = Result<Value, HubError>> + Send;
     /// The price table; `catalog_only` leaves the overrides out.
-    fn cost_map(&self, catalog_only: bool) -> impl Future<Output = Result<Value, HubError>> + Send;
+    fn cost_map(
+        &self,
+        catalog_only: bool,
+    ) -> impl Future<Output = Result<Arc<Value>, HubError>> + Send;
     fn blog_posts(&self) -> impl Future<Output = Result<Value, HubError>> + Send;
     fn autorouter_presets(&self) -> impl Future<Output = Result<Value, HubError>> + Send;
     fn scorer_defaults(&self) -> impl Future<Output = Result<Value, HubError>> + Send;
@@ -446,6 +471,8 @@ pub struct PublicCatalog<S, C, D> {
     blog_ttl: Duration,
     blog_cache: Mutex<Option<(Instant, Value)>>,
     presets_cache: OnceCell<Value>,
+    cost_cache: Mutex<Option<CostMapBuilt>>,
+    cost_map_max_bytes: usize,
 }
 
 impl<S: SettingsRepo, C: PublicCostMapSource, D: RemoteDocument> PublicCatalog<S, C, D> {
@@ -466,7 +493,41 @@ impl<S: SettingsRepo, C: PublicCostMapSource, D: RemoteDocument> PublicCatalog<S
             blog_ttl,
             blog_cache: Mutex::new(None),
             presets_cache: OnceCell::new(),
+            cost_cache: Mutex::new(None),
+            cost_map_max_bytes: COST_MAP_MAX_BYTES_DEFAULT,
         }
+    }
+
+    /// Bounds the serialized price table; a table over it is answered as unavailable, never cut.
+    pub fn with_cost_map_limit(mut self, max_bytes: usize) -> Self {
+        self.cost_map_max_bytes = max_bytes;
+        self
+    }
+
+    /// Reads the documents and builds both forms of the table. The versions it records are the
+    /// ones the documents were read at, which may be newer than the caller's.
+    async fn rebuilt_cost_map(&self) -> Result<CostMapBuilt, HubError> {
+        let read = self
+            .cost
+            .documents()
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "public_cost_map_read_failed");
+                HubError::Unavailable
+            })?
+            .ok_or_else(|| unavailable("price_catalog"))?;
+        let merged = overlay_prices(read.catalog.clone(), &read.global_overrides);
+        let within = |document: &Value| {
+            serialized_len(document).is_some_and(|len| len <= self.cost_map_max_bytes)
+        };
+        let documents = (within(&read.catalog) && within(&merged)).then(|| CostMapDocuments {
+            catalog: Arc::new(read.catalog),
+            merged: Arc::new(merged),
+        });
+        Ok(CostMapBuilt {
+            versions: read.versions,
+            documents,
+        })
     }
 
     async fn gate(&self) -> Result<(), HubError> {
@@ -544,25 +605,35 @@ where
         agent_fields().ok_or_else(|| unavailable("agent_fields"))
     }
 
-    async fn cost_map(&self, catalog_only: bool) -> Result<Value, HubError> {
+    async fn cost_map(&self, catalog_only: bool) -> Result<Arc<Value>, HubError> {
         self.gate().await?;
-        let catalog = self
+        let current = self
             .cost
-            .active_price_catalog()
+            .versions()
             .await
             .map_err(|error| {
-                tracing::error!(%error, "public_cost_map_read_failed");
+                tracing::error!(%error, "public_cost_map_versions_read_failed");
                 HubError::Unavailable
             })?
             .ok_or_else(|| unavailable("price_catalog"))?;
-        if catalog_only {
-            return Ok(catalog);
+        // One entry, one lock: a miss rebuilds while the others wait, then they find the document.
+        let mut cache = self.cost_cache.lock().await;
+        if !matches!(cache.as_ref(), Some(held) if held.versions == current) {
+            *cache = Some(self.rebuilt_cost_map().await?);
         }
-        let overrides = self.cost.global_price_overrides().await.map_err(|error| {
-            tracing::error!(%error, "public_cost_map_overrides_read_failed");
+        let built = cache.as_ref().ok_or_else(|| unavailable("price_catalog"))?;
+        let documents = built.documents.as_ref().ok_or_else(|| {
+            tracing::error!(
+                limit = self.cost_map_max_bytes,
+                "public_cost_map_over_the_size_limit"
+            );
             HubError::Unavailable
         })?;
-        Ok(overlay_prices(catalog, &overrides))
+        Ok(Arc::clone(if catalog_only {
+            &documents.catalog
+        } else {
+            &documents.merged
+        }))
     }
 
     async fn blog_posts(&self) -> Result<Value, HubError> {

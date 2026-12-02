@@ -1885,6 +1885,8 @@ pub(crate) struct PublicCatalogSection {
     pub(crate) remote_timeout: Duration,
     /// The largest remote document accepted, in bytes.
     pub(crate) remote_max_bytes: usize,
+    /// The largest the public price table may be, serialized; a larger one is answered 503.
+    pub(crate) cost_map_max_bytes: usize,
 }
 
 impl Default for PublicCatalogSection {
@@ -1898,6 +1900,7 @@ impl Default for PublicCatalogSection {
             autorouter_presets_url: "https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/proxy/public_endpoints/autorouter_presets.json".to_owned(),
             remote_timeout: Duration::from_secs(5),
             remote_max_bytes: 4 << 20,
+            cost_map_max_bytes: 16 << 20,
         }
     }
 }
@@ -1933,6 +1936,12 @@ impl PublicCatalogSection {
             self.remote_max_bytes,
             1024,
             64 << 20,
+        )?;
+        within(
+            "public_catalog.cost_map_max_bytes",
+            self.cost_map_max_bytes,
+            1 << 20,
+            256 << 20,
         )?;
         for (key, url) in [
             ("public_catalog.blog_posts_url", &self.blog_posts_url),

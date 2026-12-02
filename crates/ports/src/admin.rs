@@ -397,18 +397,36 @@ pub trait PublicAgents: Send + Sync {
     fn list(&self) -> impl Future<Output = Result<Vec<PublicAgent>, ModelRepoError>> + Send;
 }
 
+/// The versions the public cost map is built from: the active price catalog version and the
+/// revision of the newest override version. The table only changes when one of them does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CostMapVersions {
+    pub catalog: String,
+    pub overrides: i64,
+}
+
+/// The documents the versions name, read together.
+#[derive(Debug, Clone)]
+pub struct CostMapDocuments {
+    pub versions: CostMapVersions,
+    pub catalog: serde_json::Value,
+    /// The gateway-wide entries (`model -> price fields`) only.
+    pub global_overrides: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What the public cost map is made of: the active price catalog document and the gateway-wide
 /// price overrides. An organization's own overrides are not readable through it.
 pub trait PublicCostMapSource: Send + Sync {
-    /// The active price catalog document as stored; `None` while no version is active.
-    fn active_price_catalog(
+    /// The versions in force, read without the documents; `None` while no catalog is active.
+    fn versions(
         &self,
-    ) -> impl Future<Output = Result<Option<serde_json::Value>, ModelRepoError>> + Send;
+    ) -> impl Future<Output = Result<Option<CostMapVersions>, ModelRepoError>> + Send;
 
-    /// The gateway-wide entries (`model -> price fields`) of the newest override version.
-    fn global_price_overrides(
+    /// The active price catalog and the newest global overrides, with the versions each was read
+    /// at; `None` while no catalog is active.
+    fn documents(
         &self,
-    ) -> impl Future<Output = Result<serde_json::Map<String, serde_json::Value>, ModelRepoError>> + Send;
+    ) -> impl Future<Output = Result<Option<CostMapDocuments>, ModelRepoError>> + Send;
 }
 
 /// A remote document that could not be fetched.

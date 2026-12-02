@@ -124,14 +124,17 @@ pub(crate) fn routes(parts: ModelsParts<'_>) -> Result<Router, StartupError> {
         "public_catalog_invalid",
     ))?;
     let public_catalog = litellm_api_http::public_catalog::router(
-        Arc::new(litellm_app::admin::public_catalog::PublicCatalog::new(
-            PgSettingsRepo::new(pools),
-            Arc::clone(&public_directory) as Arc<dyn litellm_ports::admin::ProviderDirectory>,
-            litellm_infra_postgres::catalog::PgPublicCostMap::new(pools),
-            blog,
-            presets,
-            litellm_app::admin::public_catalog::BLOG_POSTS_TTL,
-        )),
+        Arc::new(
+            litellm_app::admin::public_catalog::PublicCatalog::new(
+                PgSettingsRepo::new(pools),
+                Arc::clone(&public_directory) as Arc<dyn litellm_ports::admin::ProviderDirectory>,
+                litellm_infra_postgres::catalog::PgPublicCostMap::new(pools),
+                blog,
+                presets,
+                litellm_app::admin::public_catalog::BLOG_POSTS_TTL,
+            )
+            .with_cost_map_limit(cfg.public_catalog.cost_map_max_bytes),
+        ),
         identity.public_limiter(),
         edge.clone(),
     );
