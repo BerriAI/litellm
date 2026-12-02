@@ -308,3 +308,56 @@ impl AttachedRuntime for GuardrailAttached {
         }
     }
 }
+
+/// The reserved operation of a check that is settled outside a call's own settlement (the apply
+/// endpoint, a `logging_only` check): its key, the bound it was reserved at, how its driver is
+/// metered and the price version it was priced under.
+pub(super) struct Reserved<'a> {
+    pub id: litellm_domain::ids::GuardrailId,
+    pub key: &'a litellm_ports::billing::OperationKey,
+    pub bound: &'a UpperBound,
+    pub metering: &'a Metering,
+    pub price: PriceVersion,
+}
+
+/// The settlement of a reserved check from what its runs reported. A check whose cost cannot be
+/// priced is settled with no evidence instead of being left reserved.
+pub(super) fn settle_reserved(
+    snapshot: &Snapshot,
+    ticket: &crate::admission::Ticket,
+    reserved: &Reserved<'_>,
+    results: &[super::runner::GuardrailResult],
+) -> Option<litellm_ports::billing::SettleItem> {
+    use crate::billing::{Pricing, settle_item_for_end};
+    let op = ticket.operation(reserved.key)?;
+    let admitted = ticket
+        .operations()
+        .iter()
+        .find(|admitted| admitted.key == *reserved.key)?;
+    let run = settled(
+        (ResourceRef::Guardrail(reserved.id), reserved.bound),
+        reserved.id,
+        reserved.metering,
+        &super::plugin::settlement_of(results),
+    );
+    let (prices, adjustments) = run
+        .priced_as
+        .as_ref()
+        .and_then(|priced| priced.rates(snapshot, admitted.pricing_instant()))
+        .unwrap_or_default();
+    let pricing = Pricing {
+        prices: &prices,
+        adjustments: &adjustments,
+        ctx: PricingContext {
+            at: admitted.event_at,
+            explicit_cache: false,
+            price_version: reserved.price,
+        },
+    };
+    settle_item_for_end(op, run.end, run.detail.clone(), &pricing)
+        .or_else(|_| settle_item_for_end(op, CallEnd::NoEvidence, run.detail, &pricing))
+        .map_err(|error| {
+            tracing::error!(event = "guardrail_check_unpriceable", %error);
+        })
+        .ok()
+}

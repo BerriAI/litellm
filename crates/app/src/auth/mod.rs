@@ -1257,6 +1257,85 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
     })
 }
 
+/// The principal of a request that has already run, built from the billing scope its main
+/// operation recorded (§8.20.5): the organization, team and project limits come from `snap`, and
+/// the operation is attributed to the recorded key and user, with the limits of the key's lineage
+/// root the ledger scope carries (assembled by the same `entity` and `principal_facts` as
+/// `assemble`, so the key's budgets and rate limits apply). Nothing is authenticated and no secret
+/// is involved. It holds the `inference` scope only, no roles. Only gateway code builds
+/// it, like [`system_principal`], and it is refused wherever a method is chosen from outside.
+pub fn billed_principal(
+    snap: &Snapshot,
+    scope: &litellm_ports::billing::BillingScope,
+) -> Result<Principal, AuthError> {
+    let org = snap.orgs.get(&scope.org).ok_or(AuthError::NotReady)?;
+    let team = org
+        .teams
+        .iter()
+        .find(|team| team.id == scope.team)
+        .ok_or(AuthError::NotReady)?;
+    let project = scope
+        .project
+        .map(|id| org.projects.iter().find(|project| project.id == id))
+        .map(|found| found.ok_or(AuthError::NotReady))
+        .transpose()?;
+    let models = ModelNames::new(snap, org, scope.team, scope.project);
+    // The key-level accounts and counters belong to the key's lineage, as in `assemble`.
+    let key_facts = match (&scope.key, &scope.key_limits) {
+        (None, None) => None,
+        (Some(_), Some(limits)) => Some(entity(
+            ScopeKind::Key,
+            limits.lineage_root.to_string(),
+            &limits.policy,
+            limits.version,
+            false,
+            AllowedModels::Inherit,
+        )),
+        (Some(_), None) | (None, Some(_)) => return Err(AuthError::NotReady),
+    };
+    let facts = principal_facts(
+        key_facts,
+        &PrincipalScope {
+            org,
+            team,
+            project,
+            membership: None,
+        },
+        &models,
+    );
+    let scopes = BTreeSet::from([KeyScope::Inference]);
+    Ok(Principal {
+        key: scope.key,
+        via: AuthMethod::System,
+        org: scope.org,
+        team: scope.team,
+        project: scope.project,
+        user: scope.user,
+        service_account: None,
+        membership: None,
+        scopes: scopes.clone(),
+        key_admission: KeyAdmission::default(),
+        network: KeyNetwork::default(),
+        facts,
+        subject: Subject {
+            caller: Caller::External {
+                user: scope.user,
+                method: AuthMethod::System,
+                scopes,
+            },
+            grants: Vec::new(),
+        },
+        prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
+        search_tools: SearchToolAllowance::from_layers(
+            [team.allowed_search_tools.clone()],
+            org.org.search_tool_deny_by_default,
+        ),
+        policies: direct_policies([team.policies.as_slice()]),
+        key_alias: None,
+        snapshot_generation: snap.generation,
+    })
+}
+
 /// `found` acting in `team`, which must exist, not be blocked, and be covered by one of the
 /// user's memberships in the team's organization.
 fn member_of(

@@ -28,6 +28,9 @@ use litellm_app::guardrails::apply::{ApplyParts, GuardrailApplier};
 use litellm_app::guardrails::binder::RefusingModels;
 use litellm_app::guardrails::binder::{RequestModelsFactory, SnapshotGuardrailBinder};
 use litellm_app::guardrails::content_lists::ContentFilterLists;
+use litellm_app::guardrails::logging::{
+    LedgerPrincipals, LoggedContent, LoggingBilling, LoggingOnlyChecks, LoggingOnlyServices,
+};
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers, NoPolicySource};
 use litellm_app::guardrails::runner::RequestModels;
@@ -294,6 +297,7 @@ impl Core {
 }
 
 pub(crate) struct P8Parts<'a> {
+    pub(crate) logged_content: Arc<dyn LoggedContent>,
     pub(crate) cfg: &'a BootstrapConfig,
     pub(crate) pools: &'a PgPools,
     pub(crate) redis: &'a RedisClient,
@@ -324,6 +328,7 @@ pub(crate) struct P8 {
     channels: Vec<Arc<dyn AlertChannel>>,
     router: Arc<AlertRouter>,
     guardrail_logging: Arc<GuardrailLogging>,
+    logging_only: Arc<LoggingOnlyChecks>,
     worker: Arc<PgDelivery>,
     integrations: PgIntegrations,
     sidecar: Arc<AlertSidecar>,
@@ -440,9 +445,47 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         ids: Arc::clone(&ids),
     }));
 
+    let registry: Arc<dyn GuardrailRegistry> =
+        Arc::new(guardrail_registry().map_err(startup_failure("guardrail_registry_invalid"))?);
+    let runner = Arc::new(
+        GuardrailRunner::new(
+            Arc::clone(&registry),
+            Arc::clone(&egress_provider),
+            Arc::clone(&ops),
+            Arc::clone(&metrics),
+            Arc::clone(&clock),
+        )
+        .with_secrets(Arc::new(BoundInstanceSecrets::new(Arc::clone(
+            &core.secrets,
+        )))),
+    );
+    let models = Arc::new(PipelineModels::default());
+    let draw: Arc<dyn RandomDraw> = Arc::new(OsRandom);
+    let resolver = Arc::new(GuardrailResolver::new(
+        parts.snapshot.clone(),
+        Arc::clone(&gate),
+        Arc::new(NoPolicySource),
+        Arc::new(ManifestDrivers),
+        draw,
+    ));
     let guardrail_logging = Arc::new(GuardrailLogging::new(Arc::new(PgGuardrailResults::new(
         parts.pools,
     ))));
+    let logging_only = Arc::new(LoggingOnlyChecks::new(LoggingOnlyServices {
+        resolver: Arc::clone(&resolver),
+        runner: Arc::clone(&runner),
+        drivers: Arc::new(ManifestDrivers),
+        content: Arc::clone(&parts.logged_content),
+        writer: Arc::new(PgGuardrailVerdictWriter::new(
+            parts.pools,
+            Arc::clone(&clock),
+        )),
+        routes: Arc::new(litellm_infra_postgres::request_log::PgRequestLogQuery::new(
+            parts.pools,
+            cfg.guardrails.default_timeout,
+        )),
+        default_timeout: cfg.guardrails.default_timeout,
+    }));
     let worker = Arc::new(DeliveryWorker::new(
         PgEventLog::new(parts.pools, Arc::clone(&clock))
             .with_retention(cfg.integrations.event_log_retention),
@@ -454,6 +497,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
             internal: vec![
                 Arc::clone(&router) as Arc<dyn InternalConsumer>,
                 Arc::clone(&guardrail_logging) as Arc<dyn InternalConsumer>,
+                Arc::clone(&logging_only) as Arc<dyn InternalConsumer>,
             ],
             egress: Arc::clone(&egress_provider),
             secrets: Arc::clone(&core.secrets),
@@ -531,29 +575,6 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         SettlementFailureCounter::new(Arc::clone(&sidecar), Arc::clone(&clock)),
     )));
 
-    let registry: Arc<dyn GuardrailRegistry> =
-        Arc::new(guardrail_registry().map_err(startup_failure("guardrail_registry_invalid"))?);
-    let runner = Arc::new(
-        GuardrailRunner::new(
-            Arc::clone(&registry),
-            Arc::clone(&egress_provider),
-            Arc::clone(&ops),
-            Arc::clone(&metrics),
-            Arc::clone(&clock),
-        )
-        .with_secrets(Arc::new(BoundInstanceSecrets::new(Arc::clone(
-            &core.secrets,
-        )))),
-    );
-    let models = Arc::new(PipelineModels::default());
-    let draw: Arc<dyn RandomDraw> = Arc::new(OsRandom);
-    let resolver = Arc::new(GuardrailResolver::new(
-        parts.snapshot.clone(),
-        Arc::clone(&gate),
-        Arc::new(NoPolicySource),
-        Arc::new(ManifestDrivers),
-        draw,
-    ));
     let binder = Arc::new(
         SnapshotGuardrailBinder::new(
             Arc::clone(&resolver),
@@ -643,6 +664,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         channels,
         router,
         guardrail_logging,
+        logging_only,
         worker,
         integrations,
         sidecar,
@@ -690,6 +712,24 @@ impl P8 {
             default_timeout: self.default_timeout,
             settle_retries,
         }))
+    }
+
+    /// Bills the checks of `logging_only` guardrails that cost money to the scope their request's
+    /// main operation recorded in the ledger, through the same admission as every call.
+    pub(crate) fn bill_logging_checks(
+        &self,
+        admission: Arc<dyn litellm_app::inference::CallAdmission>,
+        scopes: Arc<dyn litellm_ports::billing::BillingScopes>,
+        settle_retries: u32,
+    ) {
+        self.logging_only.enable_billing(LoggingBilling {
+            admission,
+            principals: Arc::new(LedgerPrincipals::new(scopes, self.snapshot.clone())),
+            snapshot: self.snapshot.clone(),
+            clock: Arc::clone(&self.clock),
+            ops: self.ops() as Arc<dyn OpsAlertWriter>,
+            settle_retries,
+        });
     }
 
     pub(crate) fn models(&self) -> Arc<PipelineModels<Arc<Api>>> {
@@ -854,7 +894,8 @@ impl P8 {
         if !matches!(role, Role::All | Role::DataPlane) {
             return;
         }
-        let consumers: [&dyn InternalConsumer; 2] = [&*self.router, &*self.guardrail_logging];
+        let consumers: [&dyn InternalConsumer; 3] =
+            [&*self.router, &*self.guardrail_logging, &*self.logging_only];
         for consumer in consumers {
             if let Err(error) = ensure_internal_consumer(&self.integrations, consumer).await {
                 tracing::error!(%error, "internal_consumer_not_registered");

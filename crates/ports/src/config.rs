@@ -439,6 +439,11 @@ pub struct GuardrailConfigRow {
     pub on_error: Option<OnFail>,
     pub timeout_ms: Option<u32>,
     pub num_retries: Option<u8>,
+    /// Whether the instance's fees count toward spend. `None` takes the driver's own default.
+    pub in_spend: Option<bool>,
+    /// The instance runs only after the request, on its logged content, and never in the request
+    /// path (§8.20.2 `logging_only`).
+    pub logging_only: bool,
     /// `None`: a gateway-wide instance, which applies only to consenting organizations.
     pub owner_org: Option<OrgId>,
     pub status: InstanceStatus,

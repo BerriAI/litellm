@@ -471,6 +471,14 @@ fn may_test_policies(principal: &Principal) -> bool {
     ) == Decision::Allow
 }
 
+/// Whether the fees of an instance count toward spend: its own `in_spend` column, then the
+/// `in_spend` parameter, then the driver's default.
+pub(super) fn effective_in_spend(row: &GuardrailConfigRow, params: &Value, default: bool) -> bool {
+    row.in_spend
+        .or_else(|| params.get("in_spend").and_then(Value::as_bool))
+        .unwrap_or(default)
+}
+
 pub(super) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String, Value>>) -> Value {
     let mut params = match &row.params {
         Value::Object(params) => params.clone(),
@@ -653,7 +661,7 @@ impl SnapshotGuardrailBinder {
             .get(&id)
             .ok_or(GuardrailBindError::InvalidInstance { guardrail: id })?;
         let modes: BTreeSet<Mode> = row.modes.iter().copied().collect();
-        if !REQUEST_PATH_MODES.iter().any(|mode| modes.contains(mode)) {
+        if row.logging_only || !REQUEST_PATH_MODES.iter().any(|mode| modes.contains(mode)) {
             return Ok(None);
         }
         let member = resolved
@@ -665,7 +673,6 @@ impl SnapshotGuardrailBinder {
             .ok_or(GuardrailBindError::InvalidInstance { guardrail: id })?;
         let params = params_of(row, resolved.overrides.get(&id));
         let sticky = sticky_of(&params);
-        let in_spend = params.get("in_spend").and_then(Value::as_bool);
         let open = resolved.disclosure.get(&id).copied().unwrap_or_default();
         let facts = facts_of(ctx.principal, (ctx.caller, &ctx.controls.tags), open);
         let instance = instance_of(
@@ -684,7 +691,7 @@ impl SnapshotGuardrailBinder {
         let unit_prices = price_override(&row.params)
             .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: id })?;
         let metering = self.runner.metering(&instance).map(|metering| Metering {
-            in_spend: in_spend.unwrap_or(metering.in_spend),
+            in_spend: effective_in_spend(row, &params, metering.in_spend),
             unit_prices,
             ..metering
         });

@@ -21,7 +21,7 @@ use litellm_domain::ids::{
     ModelGroupId, OperationId, OrgId, ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::account::AccountKey;
-use litellm_domain::limits::{Budget, LimitScope};
+use litellm_domain::limits::{Budget, LimitPolicy, LimitScope};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
@@ -1015,4 +1015,42 @@ pub trait PricingRepo: Send + Sync {
         lease: &LeaderLease,
         revision: u64,
     ) -> impl Future<Output = Result<(), PricingError>> + Send;
+}
+
+/// The limits of the key a request was billed to: the policy and version of its lineage root, which
+/// hold the key's budgets and rate limits (a template's policy when the root has none of its own).
+/// No secret and no key hash is part of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyLimits {
+    pub lineage_root: ApiKeyId,
+    pub policy: Option<LimitPolicy>,
+    pub version: u64,
+}
+
+/// Who a request was billed to, as its main operation recorded it in the ledger. `key` is the
+/// key the operation was attributed to, and `key_limits` the limits of its lineage root; a request
+/// attributed to a key has both or is not a scope at all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BillingScope {
+    pub key_limits: Option<KeyLimits>,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    pub key: Option<ApiKeyId>,
+    pub user: Option<UserId>,
+    pub end_user: Option<EndUserId>,
+    /// The external id of `end_user`, which is what an admission resolves an end user by. An
+    /// attribution to an end user whose row cannot be read is not a scope at all.
+    pub end_user_external: Option<String>,
+}
+
+/// Reads the billing scope of a request from its main operation. This reads stored billing facts
+/// only: it never looks a key up or authenticates anything.
+pub trait BillingScopes: Send + Sync {
+    /// `None` when the request has no main operation in the ledger (it was archived, or never
+    /// admitted).
+    fn scope_of<'a>(
+        &'a self,
+        request: RequestId,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<BillingScope>, BillingError>>;
 }

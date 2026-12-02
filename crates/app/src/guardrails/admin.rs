@@ -180,6 +180,8 @@ fn request_digest(req: &NewGuardrail) -> [u8; 32] {
         "on_error": req.on_error,
         "timeout_ms": req.timeout_ms,
         "num_retries": req.num_retries,
+        "in_spend": req.in_spend,
+        "logging_only": req.logging_only,
     }));
     Sha256::digest(body.to_string().as_bytes()).into()
 }
@@ -223,6 +225,8 @@ pub struct NewGuardrail {
     pub on_error: Option<String>,
     pub timeout_ms: Option<u32>,
     pub num_retries: Option<u8>,
+    pub in_spend: Option<bool>,
+    pub logging_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -244,6 +248,8 @@ pub struct GuardrailPatch {
     pub on_error: Option<Option<String>>,
     pub timeout_ms: Option<Option<u32>>,
     pub num_retries: Option<Option<u8>>,
+    pub in_spend: Option<Option<bool>>,
+    pub logging_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -464,6 +470,8 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             on_error: on_fail("on_error", req.on_error)?,
             timeout_ms: req.timeout_ms,
             num_retries: req.num_retries,
+            in_spend: req.in_spend,
+            logging_only: req.logging_only,
             owner_org: req.owner,
             status,
             version: 1,
@@ -526,6 +534,9 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             .any(|mode| !driver.supported_modes().contains(*mode))
         {
             return Err(invalid("modes", "mode_unsupported"));
+        }
+        if row.logging_only && !driver.supported_modes().contains(Mode::LoggingOnly) {
+            return Err(invalid("logging_only", "mode_unsupported"));
         }
         if !row.params.is_object() {
             return Err(invalid("params", "params"));
@@ -708,6 +719,8 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
             },
             timeout_ms: patch.timeout_ms.unwrap_or(old.timeout_ms),
             num_retries: patch.num_retries.unwrap_or(old.num_retries),
+            in_spend: patch.in_spend.unwrap_or(old.in_spend),
+            logging_only: patch.logging_only.unwrap_or(old.logging_only),
             ..old.clone()
         };
         if !platform_wide(actor) && security_fields_changed(&old, &new) {
