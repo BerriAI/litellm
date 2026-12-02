@@ -16,17 +16,21 @@ use serde::Deserialize;
 use serde_json::json;
 
 use litellm_cost::candidates::{
-    AfterRows, CallIdentity, CandidateRows, RowProvenance, RustRefusal, Tried, candidates,
+    AfterRows, CallIdentity, CandidateRows, PricingTable, RowProvenance, RustRefusal, Tried,
+    candidates,
 };
+use litellm_cost::money::UnitPrice;
+use litellm_cost::price::{Channel, InputUnit, Meter, Price, TokenKind, When};
+use litellm_cost::row::LoweredRow as _;
 use serde_json::Value;
 
-use crate::CostMap;
 use crate::store::Store;
 use crate::test_support::{
     TestRow, TestRows, bundled_rows, context, json_table, names, registered_table,
 };
 use crate::view::{CatalogView, CostLookup, KnownNames, PricingContext};
 use crate::wire::Fields;
+use crate::{CapabilityRules, CostMap, FallbackRule};
 
 /// Python's answers for realistic `/v1/messages` calls, captured once, see `captured_from` in the file
 #[derive(Deserialize)]
@@ -618,5 +622,91 @@ fn a_custom_priced_deployment_priced_per_character_comes_first() {
     assert_eq!(
         distinct_rows(&found.rows).first(),
         Some(&("dep-per-character", RowProvenance::Registered))
+    );
+}
+
+/// A capability rule that fills a rate into an `anthropic` chat row that has none
+fn filled_rate_context() -> PricingContext {
+    let rule: FallbackRule = serde_json::from_value(json!({
+        "name": "fills-a-rate",
+        "pattern": "^claude-filled-9$",
+        "model_info": {"input_cost_per_token": 1e-6},
+        "fill_missing_for_providers": ["anthropic"],
+    }))
+    .expect("the rule parses");
+    PricingContext {
+        rules: CapabilityRules::new(&[rule]),
+        ..context(names(&["anthropic"]))
+    }
+}
+
+/// Python reads the served row with what capability rules fill in (`declared_cost_map_pricing`), so a served row
+/// priced only by a filled rate is still priced first, and bills at that rate
+#[rstest]
+fn a_served_row_priced_by_a_filled_rate_is_priced_first_at_that_rate() {
+    let table = json_table(&[
+        (
+            "claude-filled-9",
+            json!({"litellm_provider": "anthropic", "mode": "chat"}),
+        ),
+        (
+            "claude-requested-9",
+            json!({"litellm_provider": "anthropic", "input_cost_per_token": 1e-6}),
+        ),
+    ]);
+    let context = filled_rate_context();
+
+    let lookup = CostLookup::new(&table, &context);
+
+    let found = candidates(
+        &lookup,
+        &call("anthropic", "claude-requested-9", "claude-filled-9"),
+    );
+    let billed = &found
+        .rows
+        .first()
+        .expect("the served row prices the call")
+        .row;
+    let row = lookup
+        .find_lowered_row(&billed.key, &billed.provider)
+        .expect("the walk's row is in the table");
+
+    assert_eq!(
+        models(&found.rows).first(),
+        Some(&"anthropic/claude-filled-9")
+    );
+    assert_eq!(
+        row.prices()
+            .flat()
+            .get(&Price {
+                meter: Meter::Input(InputUnit::Token(TokenKind::Text)),
+                channel: Channel::Online,
+                when: When::default(),
+            })
+            .map(UnitPrice::get),
+        Some(1e-6)
+    );
+}
+
+/// Python asks a `base_model` row's own fields for a rate (`_declares_rates`), so a rate a rule fills in does not count
+#[rstest]
+fn a_base_model_row_priced_only_by_a_filled_rate_is_deferred() {
+    let table = json_table(&[(
+        "claude-filled-9",
+        json!({"litellm_provider": "anthropic", "mode": "chat"}),
+    )]);
+    let context = filled_rate_context();
+
+    let found = candidates(
+        &CostLookup::new(&table, &context),
+        &CallIdentity {
+            base_model: Some("claude-filled-9".to_owned()),
+            ..call("anthropic", "prod-claude", "prod-claude")
+        },
+    );
+
+    assert_eq!(
+        found.then,
+        AfterRows::Deferred(RustRefusal::BaseModelProvider)
     );
 }

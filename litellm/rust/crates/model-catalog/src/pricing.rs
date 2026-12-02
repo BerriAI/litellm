@@ -17,6 +17,7 @@ use litellm_python_compat::truthy::json_truthy;
 use serde_json::Value;
 
 use crate::lower::BilledPrices;
+use crate::resolve::{CatalogReads, Found, ModelInfoOf};
 use crate::view::{CatalogView, CostLookup, LoweredRow};
 use crate::wire::Fields;
 
@@ -24,7 +25,17 @@ impl<V: CatalogView + ?Sized> PricingTable for CostLookup<'_, V> {
     type Row = LoweredRow;
 
     fn find_lowered_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
-        self.table.lower_row(key, provider)
+        let row = self.table.fields(key)?;
+        let found = ModelInfoOf::Row(Found {
+            key: key.to_owned(),
+            provider: Some(provider.to_owned()),
+            row: Arc::clone(&row),
+        });
+        let filled = CatalogReads::new(self.table, &self.context.rules).fields_of(&found)?;
+        if filled.len() == row.len() {
+            return self.table.lower_row(key, provider);
+        }
+        Some(Arc::new(LoweredRow::lower(Arc::new(filled), provider)))
     }
 
     fn row_at(&self, key: &str) -> Option<RowRef> {
