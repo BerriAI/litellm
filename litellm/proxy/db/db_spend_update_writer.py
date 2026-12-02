@@ -1271,7 +1271,9 @@ class DBSpendUpdateWriter:
         user_id: str | None,
         spend: float | None,
     ) -> None:
-        if prisma_client is None or not agent_id or not spend or spend <= 0:
+        if prisma_client is None or not agent_id:
+            return
+        if not spend or spend <= 0:
             return
         await AgentBudgetStore(prisma_client).record_spend(
             agent_id=agent_id,
