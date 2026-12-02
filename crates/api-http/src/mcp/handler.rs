@@ -195,9 +195,7 @@ fn session_of(
 
 fn session_error(error: &SessionFeatureError) -> ErrorData {
     match error {
-        SessionFeatureError::NeedsServerRoute => {
-            invalid_params("subscriptions need a route that names one server")
-        }
+        SessionFeatureError::UnknownResource => invalid_params("the resource is unknown"),
         SessionFeatureError::Subscribe(SubscribeError::NotVisible) => {
             invalid_params("the server is not available")
         }

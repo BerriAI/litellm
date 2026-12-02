@@ -458,6 +458,56 @@ where
         .await
     }
 
+    /// The server a resource uri belongs to, for the uri of a resource the caller is shown in
+    /// `scope`: only servers the caller reaches are looked at, and a uri that no listing shows, that
+    /// two servers show, or whose server cannot be read is refused alike, so the answer never says
+    /// which servers exist beyond the caller's reach.
+    pub async fn resource_server(
+        &self,
+        principal: &McpPrincipal,
+        scope: &RouteScope,
+        uri: &str,
+    ) -> Result<McpServerId, ResourceUriError> {
+        let sep = self.config.separator;
+        let snapshot = self.snapshot.load();
+        let plan = self
+            .plan(&snapshot, principal, scope)
+            .map_err(|_| ResourceUriError::Refused)?;
+        let kind = Kind::Items(ItemKind::Resources);
+        let views: Vec<&ServerView<'_>> = plan
+            .servers
+            .iter()
+            .filter(|view| kind.enabled(view.row))
+            .collect();
+        let loaded = join_all(
+            views
+                .iter()
+                .map(|view| self.loaded(principal, view.row, kind)),
+        )
+        .await;
+        let mut owners = views
+            .iter()
+            .zip(loaded)
+            .filter_map(|(view, result)| Some((view, result.ok()?)))
+            .filter(|(view, loaded)| {
+                loaded
+                    .pages
+                    .iter()
+                    .filter_map(|page| match &page.entries {
+                        Entries::Items(items) => Some(items),
+                        Entries::Tools(_) => None,
+                    })
+                    .flatten()
+                    .filter_map(|item| rewrite_name(item, view, sep))
+                    .any(|item| item.get("uri").and_then(Value::as_str) == Some(uri))
+            })
+            .map(|(view, _)| view.row.id);
+        match (owners.next(), owners.next()) {
+            (Some(server), None) => Ok(server),
+            _ => Err(ResourceUriError::Refused),
+        }
+    }
+
     /// Decodes a client visible name to its server and the name the server knows, over the
     /// servers the caller can reach in `scope`. Prefixed names win over bare ones.
     pub fn resolve(
@@ -994,3 +1044,10 @@ fn scope_mcp(
 /// A tool policy could not be read from the snapshot.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PolicyUnreadable;
+
+/// Why a resource uri maps to no server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ResourceUriError {
+    #[error("the resource is unknown or ambiguous")]
+    Refused,
+}

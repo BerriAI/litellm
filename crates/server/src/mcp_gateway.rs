@@ -731,6 +731,7 @@ pub(crate) async fn gateway(
         subscriptions,
         logging,
         changes,
+        Arc::clone(&catalog),
     ));
     let events = Arc::new(
         RedisMcpEvents::new(redis.clone(), keys.clone(), session_config, tag_key)
