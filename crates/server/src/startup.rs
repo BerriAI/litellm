@@ -3212,11 +3212,26 @@ fn request_log_routes(
         UlidGen,
         SystemClock,
     ));
+    let tools = Arc::new(litellm_app::mcp::tool_registry::ToolRegistryService::new(
+        litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo::new(pools),
+        litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo::new(pools),
+        UlidGen,
+    ));
     let analytics = Arc::new(AnalyticsAdmin::new(PgAnalytics::new(pools, timeout)));
-    litellm_api_http::admin::request_logs::router(identity.admin_auth(), admin, identity.edge())
-        .merge(litellm_api_http::admin::analytics::router(
-            identity.admin_auth(),
-            analytics,
-            identity.edge(),
-        ))
+    litellm_api_http::admin::tools::logs_router(
+        identity.admin_auth(),
+        tools,
+        Arc::clone(&admin),
+        identity.edge(),
+    )
+    .merge(litellm_api_http::admin::request_logs::router(
+        identity.admin_auth(),
+        admin,
+        identity.edge(),
+    ))
+    .merge(litellm_api_http::admin::analytics::router(
+        identity.admin_auth(),
+        analytics,
+        identity.edge(),
+    ))
 }

@@ -18,13 +18,14 @@ use litellm_api_http::admin::extract::{AdminAuthority, AdminCaller};
 use litellm_api_http::admin::{mcp_catalog, mcp_servers, mcp_toolsets, tools};
 use litellm_api_http::client_ip::{TrustedProxies, request_context};
 use litellm_api_http::session::{CookieConfig, PublicEdge};
-use litellm_app::UlidGen;
 use litellm_app::admin::Actor;
+use litellm_app::admin::request_logs::RequestLogAdmin;
 use litellm_app::mcp::access::GrantService;
 use litellm_app::mcp::permissions::{PermissionService, ToolPriceService};
 use litellm_app::mcp::servers::ServerService;
 use litellm_app::mcp::tool_registry::ToolRegistryService;
 use litellm_app::mcp::toolsets::ToolsetService;
+use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{ApiKeyId, McpServerId, OrgId, TeamId, UserId};
 use litellm_infra_postgres::ids::to_uuid;
@@ -32,6 +33,7 @@ use litellm_infra_postgres::mcp_catalog::PgMcpCatalogRepo;
 use litellm_infra_postgres::mcp_servers::PgMcpServerRepo;
 use litellm_infra_postgres::mcp_toolsets::PgMcpToolsetRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::request_log::PgRequestLogQuery;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_ports::config::{Grantee, McpGrantTarget, SnapshotSource};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -233,8 +235,19 @@ async fn world(case: &str) -> World {
         edge.clone(),
     ))
     .merge(tools::router(
+        auth.clone(),
+        Arc::new(ToolRegistryService::new(repo(), repo(), UlidGen)),
+        edge.clone(),
+    ))
+    .merge(tools::logs_router(
         auth,
         Arc::new(ToolRegistryService::new(repo(), repo(), UlidGen)),
+        Arc::new(RequestLogAdmin::new(
+            PgRequestLogQuery::new(&pools, Duration::from_secs(10)),
+            Arc::new(NoBodies),
+            UlidGen,
+            SystemClock,
+        )),
         edge,
     ));
     World {
@@ -1251,25 +1264,13 @@ async fn tool_management_legacy_route_parity() {
     assert_eq!(status, StatusCode::OK, "{spend}");
     assert_eq!(spend["requests"], 3);
     assert_eq!(spend["cost"].as_str().unwrap().parse::<f64>().unwrap(), 0.5);
-    // logs (`/tool/{name}/logs`) are an empty page until the observability phase supplies them
-    let (status, logs) = w
-        .call(
-            "GET",
-            &format!("/admin/v1/tools/{id}/logs"),
-            "platform",
-            None,
-        )
-        .await;
+    // logs (`/tool/{name}/logs`): a tool nobody called has an empty page, a tool the caller cannot
+    // read has no logs to read
+    let logs_path = format!("/admin/v1/tools/{id}/logs?{}", window());
+    let (status, logs) = w.call("GET", &logs_path, "platform", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(logs["items"], json!([]));
-    let (status, _) = w
-        .call(
-            "GET",
-            &format!("/admin/v1/tools/{id}/logs"),
-            &w.org_admin(w.org_a),
-            None,
-        )
-        .await;
+    let (status, _) = w.call("GET", &logs_path, &w.org_admin(w.org_a), None).await;
     assert_eq!(
         status,
         StatusCode::NOT_FOUND,
@@ -1347,5 +1348,171 @@ async fn toolset_legacy_route_parity() {
     assert_eq!(tools["items"].as_array().unwrap().len(), 1);
     let (status, _) = w.call("DELETE", &path, "platform", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    w.close().await;
+}
+
+fn window() -> String {
+    let now = jiff::Timestamp::now();
+    let from = now
+        .checked_sub(jiff::SignedDuration::from_hours(24))
+        .unwrap();
+    let to = now
+        .checked_add(jiff::SignedDuration::from_hours(24))
+        .unwrap();
+    format!("from={from}&to={to}")
+}
+
+/// Stores nothing readable: the tool log route never opens a body.
+struct NoBodies;
+
+impl litellm_ports::blob::ChunkSealer for NoBodies {
+    fn seal<'a>(
+        &'a self,
+        _: TeamId,
+        _: &'a [u8],
+        plain: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(std::future::ready(Ok(plain.to_vec())))
+    }
+
+    fn open<'a>(
+        &'a self,
+        _: TeamId,
+        _: &'a [u8],
+        sealed: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(std::future::ready(Ok(sealed.to_vec())))
+    }
+}
+
+impl World {
+    async fn tool_call_log(&self, org: OrgId, server: &str, tool: &str) -> String {
+        let request_id = format!("req_{}", Ulid::new());
+        sqlx::query!(
+            "INSERT INTO request_logs (request_id, started_at, surface, route_family, outcome,
+                                       http_status, org_id, mcp_server_id, tool_name)
+             VALUES ($1, now(), 'mcp', 'mcp_tools_call', 'success', 200, $2, $3, $4)",
+            request_id,
+            to_uuid(org.ulid()),
+            to_uuid(server.parse::<Ulid>().unwrap()),
+            tool
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        request_id
+    }
+}
+
+fn request_ids(page: &Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["request_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_logs_return_that_tools_calls_inside_the_visible_scope_and_the_window() {
+    let w = world("http_mcp_catalog_tool_logs").await;
+    let alpha = w.server("alpha_private", Some(w.org_a)).await;
+    let beta = w.server("beta_private", Some(w.org_b)).await;
+    w.seen_tool(&alpha, "search").await;
+    w.seen_tool(&alpha, "other").await;
+    w.seen_tool(&beta, "search").await;
+    let mine = w.tool_call_log(w.org_a, &alpha, "search").await;
+    let _other_tool = w.tool_call_log(w.org_a, &alpha, "other").await;
+    let _foreign = w.tool_call_log(w.org_b, &beta, "search").await;
+    let tool_of = |tools: Value| -> String { tools["items"][0]["id"].as_str().unwrap().to_owned() };
+    let (_, a_tools) = w
+        .call(
+            "GET",
+            "/admin/v1/tools?name=search",
+            &w.org_admin(w.org_a),
+            None,
+        )
+        .await;
+    let a_tool = tool_of(a_tools);
+    let (_, b_tools) = w
+        .call(
+            "GET",
+            "/admin/v1/tools?name=search",
+            &w.org_admin(w.org_b),
+            None,
+        )
+        .await;
+    let b_tool = tool_of(b_tools);
+    // A real row comes back, and only the calls of that tool on that server.
+    let (status, page) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{a_tool}/logs?{}", window()),
+            &w.org_admin(w.org_a),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(request_ids(&page), [mine.clone()]);
+    assert_eq!(page["items"][0]["tool_name"], "search");
+    // Another organization's administrator cannot read the tool, so it has no logs to read, and
+    // its own tool of the same name shows only its own calls.
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{a_tool}/logs?{}", window()),
+            &w.org_admin(w.org_b),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, theirs) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{b_tool}/logs?{}", window()),
+            &w.org_admin(w.org_b),
+            None,
+        )
+        .await;
+    assert_eq!(request_ids(&theirs).len(), 1);
+    assert!(!request_ids(&theirs).contains(&mine));
+    // A team administrator holds no read on the logs of the organization: nothing, never a row.
+    let (status, page) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{a_tool}/logs?{}", window()),
+            &w.team_admin(w.team_a2),
+            None,
+        )
+        .await;
+    assert!(
+        status == StatusCode::NOT_FOUND || request_ids(&page).is_empty(),
+        "{status} {page}"
+    );
+    // The window is required and at most 31 days.
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{a_tool}/logs"),
+            "platform",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let now = jiff::Timestamp::now();
+    let from = now
+        .checked_sub(jiff::SignedDuration::from_hours(24 * 32))
+        .unwrap();
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/tools/{a_tool}/logs?from={from}&to={now}"),
+            "platform",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     w.close().await;
 }

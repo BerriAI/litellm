@@ -59,7 +59,10 @@ fn ulid_text(id: ulid::Ulid) -> String {
     id.to_string()
 }
 
-fn timestamp(query: &Option<String>, name: &str) -> Result<Option<Timestamp>, AdminError> {
+pub(super) fn timestamp(
+    query: &Option<String>,
+    name: &str,
+) -> Result<Option<Timestamp>, AdminError> {
     query_param::<Timestamp>(query, name)
 }
 
@@ -69,7 +72,7 @@ fn cursor_text(c: &LogCursor) -> String {
 
 /// A cursor that does not parse is a bad request; one that parses but was never issued only
 /// moves the position, the visible scope is a predicate of the SQL.
-fn cursor_of(query: &Option<String>) -> Result<Option<LogCursor>, AdminError> {
+pub(super) fn cursor_of(query: &Option<String>) -> Result<Option<LogCursor>, AdminError> {
     let Some(raw) = query_param::<String>(query, "cursor")? else {
         return Ok(None);
     };
@@ -83,7 +86,7 @@ fn cursor_of(query: &Option<String>) -> Result<Option<LogCursor>, AdminError> {
     }))
 }
 
-fn limit_of(query: &Option<String>) -> Result<u32, AdminError> {
+pub(super) fn limit_of(query: &Option<String>) -> Result<u32, AdminError> {
     Ok(query_param::<u32>(query, "limit")?.unwrap_or(DEFAULT_LIMIT))
 }
 
@@ -178,7 +181,7 @@ fn row_json(r: &LogRow, with_cost: bool) -> Value {
     v
 }
 
-fn page_json(page: &LogPage) -> Value {
+pub(super) fn page_json(page: &LogPage) -> Value {
     json!({
         "items": page.rows.iter().map(|r| row_json(r, false)).collect::<Vec<_>>(),
         "next_cursor": page.next.as_ref().map(cursor_text),
