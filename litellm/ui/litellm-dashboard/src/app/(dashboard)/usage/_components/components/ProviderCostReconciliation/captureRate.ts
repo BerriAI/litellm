@@ -34,13 +34,11 @@ export const isUtcDay = (value: string): boolean => {
   return Number.isFinite(date.getTime()) && utcDay(date) === value;
 };
 
-/** The `days` UTC days ending today. */
 export const defaultWindow = (now: Date, days: number = DEFAULT_WINDOW_DAYS): { start: string; end: string } => {
   const end = utcDay(now);
   return { start: shiftDay(end, 1 - days), end };
 };
 
-/** The last UTC day whose provider bill has settled. */
 export const lastFinalDay = (now: Date, settleDays: number): string => shiftDay(utcDay(now), -settleDays);
 
 export const dayStatus = (rate: number | null, threshold: number, upperThreshold: number | null): CaptureRateStatus => {
@@ -63,7 +61,6 @@ export const gapDirection = (difference: number): "billedMore" | "trackedMore" |
 
 const GAP_SIGNS = { billedMore: "+", trackedMore: "-", none: "" } as const;
 
-/** Signed dollars, e.g. `+$12.00` when the provider billed more than LiteLLM tracked; a matched bill has no sign. */
 export const formatSignedUsd = (value: number): string =>
   `${GAP_SIGNS[gapDirection(value)]}${formatUsd(Math.abs(value))}`;
 
