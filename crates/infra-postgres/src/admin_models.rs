@@ -11,7 +11,7 @@ use litellm_domain::router::fallback::FallbackPolicy;
 use litellm_domain::router::policy::RoutingPolicy;
 use litellm_ports::admin::{
     CredentialAdminRepo, CredentialBinding, CredentialMeta, DeploymentRef, GroupRecord, ListScope,
-    ModelAdminRepo, ModelRepoError,
+    ModelAdminRepo, ModelRepoError, PublicGroupHealth, PublicModelGroup, PublicModelGroups,
 };
 use litellm_ports::config::{ConfigScope, DeploymentRow};
 use litellm_ports::tenancy::AuditEntry;
@@ -826,5 +826,63 @@ impl litellm_ports::admin::GlobalGroups for PgModelAdminRepo {
                 .map(|id| ModelGroupId::new(from_uuid(id)))
                 .collect())
         })
+    }
+}
+
+/// The public catalog's groups through the admin pool.
+#[derive(Debug, Clone)]
+pub struct PgPublicModelGroups {
+    pool: PgPool,
+}
+
+impl PgPublicModelGroups {
+    pub fn new(pools: &PgPools) -> PgPublicModelGroups {
+        PgPublicModelGroups {
+            pool: pools.admin().clone(),
+        }
+    }
+}
+
+impl PublicModelGroups for PgPublicModelGroups {
+    async fn list(&self) -> Result<Vec<PublicModelGroup>, ModelRepoError> {
+        let rows = sqlx::query!(
+            r#"SELECT g.name AS "name!",
+                      COALESCE((SELECT array_agg(DISTINCT d.provider ORDER BY d.provider)
+                                  FROM deployments d
+                                 WHERE d.model_group_id = g.id AND d.owner_org IS NULL
+                                   AND d.deleted_at IS NULL AND d.admin_state = 'enabled'),
+                               '{}') AS "providers!: Vec<String>",
+                      h.status AS "health_status?",
+                      (extract(epoch from h.checked_at) * 1000000)::bigint AS "health_checked_us?"
+                 FROM model_groups g
+                 LEFT JOIN LATERAL (
+                      SELECT c.status, c.checked_at
+                        FROM deployment_health_checks c
+                        JOIN deployments d ON d.id = c.deployment_id
+                       WHERE d.model_group_id = g.id AND d.owner_org IS NULL AND d.deleted_at IS NULL
+                       ORDER BY c.checked_at DESC
+                       LIMIT 1) h ON true
+                WHERE g.deleted_at IS NULL AND g.owner_org IS NULL AND g.public
+                ORDER BY g.name"#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|row| -> Result<PublicModelGroup, ModelRepoError> {
+                let health = match (row.health_status, row.health_checked_us) {
+                    (Some(status), Some(us)) => Some(PublicGroupHealth {
+                        status,
+                        checked_at: ts_from_micros(us).map_err(db)?,
+                    }),
+                    _ => None,
+                };
+                Ok(PublicModelGroup {
+                    name: row.name,
+                    providers: row.providers,
+                    health,
+                })
+            })
+            .collect()
     }
 }

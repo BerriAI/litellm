@@ -212,10 +212,11 @@
         "table_view",
         "works_without_login_when_enabled"
       ],
-      "api": [],
-      "depends": [
-        "P9"
-      ]
+      "api": [
+        "/public/model_hub",
+        "/public/model_hub/info"
+      ],
+      "depends": []
     },
     {
       "id": "model_hub_table",
@@ -228,10 +229,11 @@
         "table_view",
         "works_without_login_when_enabled"
       ],
-      "api": [],
-      "depends": [
-        "P9"
-      ]
+      "api": [
+        "/public/model_hub",
+        "/public/model_hub/info"
+      ],
+      "depends": []
     },
     {
       "id": "moyai",
