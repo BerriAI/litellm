@@ -279,6 +279,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) responses: ResponsesSection,
     #[serde(default)]
+    pub(crate) router: RouterSection,
+    #[serde(default)]
     pub(crate) realtime: RealtimeSection,
     #[serde(default)]
     pub(crate) resources: ResourcesSection,
@@ -394,6 +396,7 @@ impl BootstrapConfig {
         self.sandbox_client.check()?;
         self.mcp.check()?;
         self.oauth.check()?;
+        self.router.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -4175,6 +4178,102 @@ impl RequestLogSection {
             backoff_base: self.retry_backoff,
             alert_after: self.alert_after,
             shutdown_grace: self.shutdown_grace,
+        }
+    }
+}
+
+const MAX_QUEUE_LEN: usize = 100_000;
+const MAX_QUEUE_TTL_SECONDS: u64 = 24 * 3600;
+const MAX_QUEUE_POLL_MS: u64 = 60_000;
+const MAX_BUDGET_REFRESH_MS: u64 = 600_000;
+
+/// `[router]` (design §8.24.8): the request priority queue, the refresh of the provider budget
+/// windows and tag routing.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RouterSection {
+    queue_max_len: usize,
+    queue_max_per_principal: usize,
+    queue_member_ttl_seconds: u64,
+    queue_poll_ms: u64,
+    queue_default_priority: u8,
+    budget_window_refresh_ms: u64,
+    tag_routing_enabled: bool,
+    tag_filtering_match_any: bool,
+    tag_routing_prefix: Option<String>,
+}
+
+impl Default for RouterSection {
+    fn default() -> Self {
+        RouterSection {
+            queue_max_len: 1000,
+            queue_max_per_principal: 100,
+            queue_member_ttl_seconds: 900,
+            queue_poll_ms: 50,
+            queue_default_priority: 0,
+            budget_window_refresh_ms: 1000,
+            tag_routing_enabled: false,
+            tag_filtering_match_any: true,
+            tag_routing_prefix: None,
+        }
+    }
+}
+
+impl RouterSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        let within = |key: &str, value: u64, max: u64| {
+            if value == 0 || value > max {
+                Err(invalid(key, format!("must be between 1 and {max}")))
+            } else {
+                Ok(())
+            }
+        };
+        within(
+            "router.queue_max_len",
+            self.queue_max_len as u64,
+            MAX_QUEUE_LEN as u64,
+        )?;
+        within(
+            "router.queue_max_per_principal",
+            self.queue_max_per_principal as u64,
+            self.queue_max_len as u64,
+        )?;
+        within(
+            "router.queue_member_ttl_seconds",
+            self.queue_member_ttl_seconds,
+            MAX_QUEUE_TTL_SECONDS,
+        )?;
+        within("router.queue_poll_ms", self.queue_poll_ms, MAX_QUEUE_POLL_MS)?;
+        within(
+            "router.budget_window_refresh_ms",
+            self.budget_window_refresh_ms,
+            MAX_BUDGET_REFRESH_MS,
+        )?;
+        if self.tag_routing_prefix.as_deref().is_some_and(str::is_empty) {
+            return Err(invalid("router.tag_routing_prefix", "must not be empty"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_limits(&self) -> litellm_domain::router::priority_queue::QueueLimits {
+        litellm_domain::router::priority_queue::QueueLimits {
+            max_len: self.queue_max_len,
+            max_per_principal: self.queue_max_per_principal,
+            member_ttl: Duration::from_secs(self.queue_member_ttl_seconds),
+            poll: Duration::from_millis(self.queue_poll_ms),
+            default_priority: self.queue_default_priority,
+        }
+    }
+
+    pub(crate) fn budget_refresh(&self) -> Duration {
+        Duration::from_millis(self.budget_window_refresh_ms)
+    }
+
+    pub(crate) fn tag_routing(&self) -> litellm_domain::router::tag_filter::TagCfg {
+        litellm_domain::router::tag_filter::TagCfg {
+            router_enabled: self.tag_routing_enabled,
+            match_any: self.tag_filtering_match_any,
+            prefix: self.tag_routing_prefix.clone(),
         }
     }
 }

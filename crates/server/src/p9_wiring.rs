@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
-use litellm_api_http::admin::{agents, mcp_settings, policies, prompts, sandbox, search_tools};
+use litellm_api_http::admin::{
+    agents, mcp_settings, policies, prompts, provider_budgets, sandbox, search_tools,
+};
 use litellm_api_http::inference::AgentChatEntry;
 use litellm_api_http::inference::Edge;
 use litellm_api_http::inference::harness::{self, HarnessApi};
@@ -37,7 +39,9 @@ use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::harness_sessions::PgHarnessSessionRepo;
+use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
+use litellm_app::admin::provider_budgets::ProviderBudgetService;
 use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
@@ -328,6 +332,14 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(PolicyAdmin::new(PgPolicyRepo::new(pools), UlidGen)),
         identity.edge(),
     );
+    let provider_budget_routes = provider_budgets::router(
+        identity.admin_auth(),
+        Arc::new(ProviderBudgetService::new(
+            PgProviderBudgetRepo::new(pools),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
     let mcp_settings_routes = mcp_settings::router(
         identity.admin_auth(),
         Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
@@ -340,6 +352,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(sandbox_routes)
         .merge(policy_routes)
         .merge(mcp_settings_routes)
+        .merge(provider_budget_routes)
 }
 
 /// The harness session service over PostgreSQL, the sandbox runner and the sandbox billing.

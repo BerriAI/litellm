@@ -177,6 +177,7 @@ define_ulid_id!(
     ToolId,
     LimitTemplateId,
     PluginId,
+    ProviderBudgetId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

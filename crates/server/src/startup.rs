@@ -66,6 +66,10 @@ use litellm_app::responses::ResponseStore;
 use litellm_app::responses::background::BackgroundRegistry;
 use litellm_app::responses::{ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
+use litellm_app::router::budget_window::BudgetWindows;
+use litellm_app::router::queue::QueueRuntime;
+use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
+use litellm_infra_redis::{RedisBudgetWindow, RedisPriorityQueue};
 use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
 use litellm_app::router::health::HealthView;
 use litellm_app::sandbox::HarnessReaper;
@@ -1410,14 +1414,29 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         families,
     } = providers;
     let passthrough_credentials = Arc::clone(&credentials) as Arc<dyn PassthroughCredentials>;
-    let router = Arc::new(CallRouter::new(
+    let budget_windows = BudgetWindows::new(
+        Arc::new(RedisBudgetWindow::new(redis.clone(), keys.clone())),
         snapshot.clone(),
-        Arc::clone(&registry),
-        Arc::clone(&health),
-        store,
         Arc::clone(&clock),
-        Arc::clone(&rng),
-    ));
+    );
+    budget_windows.spawn_sync(PgProviderBudgetRepo::new(pools), cfg.router.budget_refresh());
+    let router = Arc::new(
+        CallRouter::new(
+            snapshot.clone(),
+            Arc::clone(&registry),
+            Arc::clone(&health),
+            store,
+            Arc::clone(&clock),
+            Arc::clone(&rng),
+        )
+        .with_tag_routing(cfg.router.tag_routing())
+        .with_budget_windows(budget_windows.clone())
+        .with_priority_queue(QueueRuntime::new(
+            Arc::new(RedisPriorityQueue::new(redis.clone(), keys.clone())),
+            cfg.router.queue_limits(),
+            instance.to_string(),
+        )),
+    );
     let responses_config = cfg.responses.responses_config();
     let responses = ResponsesService {
         store: responses_store,
@@ -1474,7 +1493,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             maintenance: cfg.billing.maintenance,
         },
     )
-    .with_settlement_observer(p8.settlements());
+    .with_settlement_observer(p8.settlements())
+    .with_settled_spend(Arc::new(budget_windows));
     let sealer = KeyRingSealer::new(&secrets.keyring, active_kek).map_err(fail(
         SCHEDULER,
         Exit::Other,
