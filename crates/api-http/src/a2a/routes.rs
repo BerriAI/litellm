@@ -155,7 +155,12 @@ where
     .await;
     drop(client_gone.disarm());
     match finished {
-        Ok(Ok(response)) => render(response, keepalive),
+        Ok(Ok(response)) => {
+            if let Some(log) = parts.extensions.get::<Arc<RequestLogContext>>() {
+                log.set_agent(response.agent);
+            }
+            render(response, keepalive)
+        }
         Ok(Err(AppError::NotFound)) => not_found(),
         Ok(Err(error)) | Err(error) => refused(error),
     }

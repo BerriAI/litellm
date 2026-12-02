@@ -228,6 +228,29 @@ impl Site {
         )
     }
 
+    /// [`Site::app_with_agents`] with `hook` as the request log.
+    pub(super) fn app_with_agents_logged(
+        &self,
+        agents: Arc<dyn AgentChatEntry>,
+        hook: Arc<litellm_app::request_log::RequestLogHook>,
+    ) -> Router {
+        router(
+            self.rig.services(),
+            Edge {
+                agents: Some(agents),
+                request_log: Some(hook),
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
+    }
+
     /// Another router over the same services, with its own draining state.
     pub(super) fn app_with(
         &self,
