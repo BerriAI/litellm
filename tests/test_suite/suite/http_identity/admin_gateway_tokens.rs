@@ -267,7 +267,15 @@ async fn an_admin_write_token_issues_a_cli_login_key_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{reply}");
-    assert_eq!(reply["scopes"], json!(["admin:read", "inference"]));
+    // The reply lists the scopes in no promised order (the design fixes the set, not its order).
+    let mut scopes: Vec<&str> = reply["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|scope| scope.as_str().unwrap())
+        .collect();
+    scopes.sort_unstable();
+    assert_eq!(scopes, ["admin:read", "inference"]);
     let id = ApiKeyId::from_str(reply["key_id"].as_str().unwrap()).unwrap();
     let row = sqlx::query!(
         "SELECT origin, state, owner_user_id FROM api_keys WHERE id = $1",
