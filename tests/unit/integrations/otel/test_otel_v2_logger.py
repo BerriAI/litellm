@@ -1866,6 +1866,76 @@ def test_pre_call_hook_seeds_baggage_onto_server_and_child_spans():
     )
 
 
+_KEY_IDENTITY_ATTRIBUTES: Final = frozenset(
+    {LiteLLM.TEAM_ID, LiteLLM.TEAM_ALIAS, LiteLLM.TEAM_METADATA, LiteLLM.KEY_HASH, LiteLLM.END_USER}
+)
+
+
+def _key_identity_attributes(span) -> frozenset[str]:
+    return frozenset(
+        key
+        for key in span.attributes
+        if key in _KEY_IDENTITY_ATTRIBUTES or key.startswith(f"{LiteLLM.METADATA_PREFIX}user_api_key")
+    )
+
+
+def test_redact_user_api_key_info_keeps_key_identity_off_every_span(monkeypatch):
+    import litellm
+
+    class _EndUserAuth(_Auth):
+        org_id = "o1"
+        end_user_id = "eu1"
+
+    monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(
+            exporter="in_memory",
+            baggage_promoted_keys=[
+                LiteLLM.TEAM_ID,
+                LiteLLM.TEAM_ALIAS,
+                LiteLLM.TEAM_METADATA,
+                LiteLLM.KEY_HASH,
+                LiteLLM.END_USER,
+                GenAI.REQUEST_MODEL,
+            ],
+            baggage_team_metadata_keys=["tier"],
+        )
+    )
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    kwargs: Final = _kwargs(
+        payload=_payload(
+            end_user="eu1",
+            metadata={
+                "user_api_key_team_id": "t1",
+                "user_api_key_team_alias": "team one",
+                "user_api_key_hash": "hash1",
+                "user_api_key_user_id": "u1",
+                "user_api_key_org_id": "o1",
+                "user_api_key_alias": "k1",
+                "user_api_key_end_user_id": "eu1",
+                "user_api_key_team_metadata": {"tier": "gold"},
+            },
+        )
+    )
+
+    async def _flow():
+        await logger.async_pre_call_hook(_EndUserAuth(), None, {"model": "gpt-4o"}, "completion")
+        logger.log_pre_api_call(model="gpt-4o", messages=[], kwargs=kwargs)
+        await logger.async_log_success_event(kwargs, None, None, None)
+        await logger.async_service_success_hook(payload=_ServicePayload("redis", "set"), parent_otel_span=server)
+
+    with trace.use_span(server, end_on_exit=False):
+        asyncio.run(_flow())
+    server.end()
+
+    spans: Final = exporter.get_finished_spans()
+    assert {span.name for span in spans} == {LITELLM_PROXY_REQUEST_SPAN_NAME, "chat gpt-4o", "redis set"}
+    assert {span.name: _key_identity_attributes(span) for span in spans} == dict.fromkeys(
+        (span.name for span in spans), frozenset()
+    )
+    assert all(span.attributes[GenAI.REQUEST_MODEL] == "gpt-4o" for span in spans)
+
+
 @pytest.mark.parametrize("guardrails_only", [False, True])
 def test_proxy_pre_call_hook_seeds_request_metadata_without_a_listed_otel_callback(monkeypatch, guardrails_only):
     """A V2 logger that is registered but not in ``litellm.callbacks`` (a team-only destination) still gets the
