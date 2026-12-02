@@ -123,3 +123,30 @@ pub(crate) fn names(providers: &[&str]) -> KnownNames {
         renamed_models: HashSet::new(),
     }
 }
+
+/// A table of `rows`, each a JSON object, with nothing registered on them
+pub(crate) fn json_table(rows: &[(&str, serde_json::Value)]) -> Store<TestRows> {
+    table_of(rows, |_| BTreeSet::new())
+}
+
+/// A table of `rows`, each a JSON object that `register_model` wrote field by field
+pub(crate) fn registered_table(rows: &[(&str, serde_json::Value)]) -> Store<TestRows> {
+    table_of(rows, |fields| fields.keys().cloned().collect())
+}
+
+fn table_of(
+    rows: &[(&str, serde_json::Value)],
+    registered: impl Fn(&Fields) -> BTreeSet<String>,
+) -> Store<TestRows> {
+    Store::new(TestRows(
+        rows.iter()
+            .map(|(key, fields)| {
+                let serde_json::Value::Object(fields) = fields.clone() else {
+                    panic!("a row is an object")
+                };
+                let written = registered(&fields);
+                ((*key).to_owned(), TestRow::new(fields, written))
+            })
+            .collect(),
+    ))
+}

@@ -7,6 +7,7 @@ mod pricing;
 
 pub use pricing::*;
 
+use std::collections::HashSet;
 use std::str::FromStr;
 
 /// Model names Python prices by another path: an Azure Model Router fee, Together AI categories, Replicate run time
@@ -96,12 +97,19 @@ pub enum RustRefusal {
 /// What a catalog's `get_model_info(model, provider)` walk finds
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelInfoLookup {
-    /// The first name whose row's provider matches, as its key
-    Row(String),
-    /// No name is a key and a capability rule matches, which prices anything or not
-    Rule { prices_anything: bool },
+    /// The first name whose row's provider matches: its key, and what that row declares
+    Row { key: String, rates: Rates },
+    /// No name is a key and a capability rule matches
+    Rule(Rates),
     /// No name is a key and no capability rule matches
     Missing,
+}
+
+/// Whether a row or a capability rule declares a rate (`_cost_map_entry_prices_anything`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rates {
+    Declared,
+    Undeclared,
 }
 
 /// What `register_model` wrote onto a row
@@ -115,32 +123,34 @@ pub enum Registration {
     CacheRatesOnly,
 }
 
-/// The names `get_model_info` derives from a model that the Bedrock registration walk reads
+/// A key `runtime_model_cost_registrations` reads, and what `register_model` wrote onto its row
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registered {
+    pub key: String,
+    pub wrote: Registration,
+}
+
+/// Names only the host knows: every provider name, as `LlmProvidersSet` holds them, and the model names
+/// `get_model_info` renames before a lookup
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NameForms {
-    pub combined_model_name: Option<String>,
-    pub split_model: Option<String>,
-    pub stripped_model_name: Option<String>,
+pub struct KnownNames {
+    pub providers: HashSet<String>,
+    pub renamed_models: HashSet<String>,
 }
 
 /// What the candidate walk asks of a host's catalog
 pub trait CandidateTable {
-    /// The table has exactly `key`, as `key in litellm.model_cost`
-    fn contains(&self, key: &str) -> bool;
+    /// What the row under exactly `key` declares, `None` when the table has no such key (`key in litellm.model_cost`)
+    fn row_rates(&self, key: &str) -> Option<Rates>;
     /// `get_model_info(model, provider)`'s lookup
-    fn lookup(&self, model: &str, provider: &str) -> ModelInfoLookup;
-    /// The row under exactly `key` declares a rate (`_cost_map_entry_prices_anything`)
-    fn prices_anything(&self, key: &str) -> bool;
-    /// What `register_model` wrote onto the row under exactly `key`
-    fn registration(&self, key: &str) -> Registration;
-    fn name_forms(&self, model: &str, provider: &str) -> NameForms;
-    /// `model` names a provider, as `LlmProvidersSet` holds it
-    fn is_provider(&self, name: &str) -> bool;
-    /// `get_model_info` renames `name` before its lookup
-    fn is_renamed_model(&self, name: &str) -> bool;
-    /// `requested` is a cross-region profile, such as `us.anthropic.claude-x`, of `served`
-    /// (`_is_bedrock_cross_region_profile_of`, for a `bedrock` call)
-    fn is_cross_region_profile_of(&self, requested: &str, served: &str, provider: &str) -> bool;
+    fn lookup(&self, model: &str, provider: CostProvider) -> ModelInfoLookup;
+    /// Each key `runtime_model_cost_registrations(model, "bedrock")` reads, in its order, with what `register_model`
+    /// wrote onto it
+    fn bedrock_registrations(&self, model: &str) -> Vec<Registered>;
+    /// `requested` is a Bedrock cross-region profile, such as `us.anthropic.claude-x`, of `served`
+    /// (`_is_bedrock_cross_region_profile_of`)
+    fn is_bedrock_cross_region_profile_of(&self, requested: &str, served: &str) -> bool;
+    fn names(&self) -> &KnownNames;
 }
 
 /// Where a row came from. A `Registered` row is a deployment's row as the router registered it under its id
@@ -168,19 +178,6 @@ enum Step {
 /// The rows Python would try to price `call` with, in its order
 pub fn candidates<T: CandidateTable + ?Sized>(table: &T, call: &CallIdentity) -> CandidateRows {
     Walk { table }.candidates(call)
-}
-
-/// The row the router registered under deployment id `id`, exactly as stored, billed as `provider`
-pub fn deployment_row<T: CandidateTable + ?Sized>(
-    table: &T,
-    id: &str,
-    provider: &str,
-) -> Option<RowRef> {
-    table.contains(id).then(|| RowRef {
-        key: id.to_owned(),
-        provider: provider.to_owned(),
-        provenance: RowProvenance::Registered,
-    })
 }
 
 /// The row `cost_per_token(model, custom_llm_provider=provider, region_name=region)` prices with, for a caller that
@@ -227,10 +224,9 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         {
             return Err(RustRefusal::ModelName);
         }
-        let p = call.provider.as_str();
         if let Some(base_model) = &call.base_model
             && !call.custom_pricing
-            && !self.declares_rates(&self.lookup(base_model, p))
+            && !declares_rates(&self.table.lookup(base_model, provider))
         {
             return Err(RustRefusal::BaseModelProvider);
         }
@@ -248,7 +244,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
             }
             _ => None,
         };
-        let selected = self.selected_model(call, bedrock_registration.as_deref());
+        let selected = self.selected_model(call, provider, bedrock_registration.as_deref());
         let raw: Vec<&str> = [
             selected.as_deref(),
             call.response_model.as_deref(),
@@ -262,7 +258,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
             false => {
                 let (unpriced_rules, others): (Vec<&str>, Vec<&str>) = raw
                     .into_iter()
-                    .partition(|model| self.is_unpriced_rule(model, p));
+                    .partition(|model| self.is_unpriced_rule(model, provider));
                 others.into_iter().chain(unpriced_rules).collect()
             }
         };
@@ -334,9 +330,9 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
     fn selected_model(
         &self,
         call: &CallIdentity,
+        provider: CostProvider,
         bedrock_registration: Option<&str>,
     ) -> Option<String> {
-        let p = call.provider.as_str();
         let explicit = call.custom_pricing || call.base_model.is_some();
         let priced_region = call
             .region
@@ -349,7 +345,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
             (true, _) => call
                 .deployment_id
                 .as_deref()
-                .filter(|id| self.table.prices_anything(id))
+                .filter(|id| self.table.row_rates(id) == Some(Rates::Declared))
                 .or(call.request_model.as_deref()),
             (false, priced) => priced,
         };
@@ -359,13 +355,13 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
             return Some(self.served_or_priced_requested(
                 served,
                 call.request_model.as_deref(),
-                p,
+                provider,
                 priced_region,
             ));
         }
         chosen
             .or(call.request_model.as_deref())
-            .map(|model| self.cost_map_model_name(model, p, priced_region))
+            .map(|model| self.cost_map_model_name(model, provider, priced_region))
     }
 
     /// Port of `_served_or_priced_requested_model`
@@ -373,7 +369,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         &self,
         served_model: &str,
         requested_model: Option<&str>,
-        provider: &str,
+        provider: CostProvider,
         region: Option<&str>,
     ) -> String {
         let served = self.cost_map_model_name(served_model, provider, region);
@@ -385,9 +381,10 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         if served == requested || served == requested_tail {
             return served;
         }
-        let profile_of_served =
-            self.table
-                .is_cross_region_profile_of(requested_model, served_model, provider);
+        let profile_of_served = provider == CostProvider::Bedrock
+            && self
+                .table
+                .is_bedrock_cross_region_profile_of(requested_model, served_model);
         if profile_of_served && self.resolves_to_rates(&requested, provider) {
             return requested;
         }
@@ -401,14 +398,20 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
     }
 
     /// Port of `_cost_map_model_name`
-    fn cost_map_model_name(&self, model: &str, provider: &str, region: Option<&str>) -> String {
+    fn cost_map_model_name(
+        &self,
+        model: &str,
+        provider: CostProvider,
+        region: Option<&str>,
+    ) -> String {
         let first_segment = model.split('/').next().unwrap_or(model);
-        if self.table.is_provider(first_segment) {
+        if self.is_provider(first_segment) {
             return model.to_owned();
         }
+        let name: &'static str = provider.into();
         let prefix = match region {
-            Some(region) => format!("{provider}/{region}"),
-            None => provider.to_owned(),
+            Some(region) => format!("{name}/{region}"),
+            None => name.to_owned(),
         };
         self.strip_unregistered_leading_segments(&format!("{prefix}/{model}"), region)
     }
@@ -416,7 +419,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
     /// Port of `_strip_unregistered_leading_segments`
     fn strip_unregistered_leading_segments(&self, model: &str, region: Option<&str>) -> String {
         let segments: Vec<&str> = model.split('/').collect();
-        if self.table.contains(&segments[1..].join("/")) {
+        if self.contains(&segments[1..].join("/")) {
             return model.to_owned();
         }
         let head_len = match region {
@@ -427,12 +430,12 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         let tail = &segments[head_len..];
         let strippable = tail
             .iter()
-            .position(|segment| self.table.is_provider(segment))
+            .position(|segment| self.is_provider(segment))
             .unwrap_or(tail.len());
         let last_start = strippable.min(tail.len().saturating_sub(1));
         (0..=last_start)
             .map(|start| format!("{head}/{}", tail[start..].join("/")))
-            .find(|candidate| self.table.contains(candidate))
+            .find(|candidate| self.contains(candidate))
             .unwrap_or_else(|| model.to_owned())
     }
 
@@ -449,7 +452,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
                     model.strip_prefix(&prefix).unwrap_or(model)
                 )
             })
-            .filter(|regional| self.table.contains(regional));
+            .filter(|regional| self.contains(regional));
         let with_provider = match (regional, model.starts_with(&prefix)) {
             (Some(regional), _) => regional,
             (None, true) => model.to_owned(),
@@ -457,7 +460,7 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         };
         let without_prefix = match model.split_once('/') {
             Some((_, rest))
-                if !(with_provider == provider_relative && self.table.contains(&with_provider)) =>
+                if !(with_provider == provider_relative && self.contains(&with_provider)) =>
             {
                 rest
             }
@@ -465,55 +468,47 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         };
         let chosen = [with_provider.as_str(), model, without_prefix]
             .into_iter()
-            .find(|name| self.table.contains(name))
+            .find(|name| self.contains(name))
             .unwrap_or(model);
         let lookup = match provider {
             CostProvider::VertexAi if !without_prefix.contains("claude") => {
                 return Step::Defer(RustRefusal::ModelName);
             }
-            CostProvider::VertexAi => self.lookup(without_prefix, p),
+            CostProvider::VertexAi => self.table.lookup(without_prefix, provider),
             CostProvider::Bedrock => match self.bedrock_registration(chosen) {
                 Ok(Some(key)) => return Step::Row(key, RowProvenance::Registered),
-                Ok(None) => self.lookup(chosen, p),
+                Ok(None) => self.table.lookup(chosen, provider),
                 Err(deferral) => return Step::Defer(deferral),
             },
-            _ => self.lookup(chosen, p),
+            _ => self.table.lookup(chosen, provider),
         };
         match lookup {
-            ModelInfoLookup::Row(key) => Step::Row(key, RowProvenance::Catalog),
-            ModelInfoLookup::Rule { .. } => Step::Defer(RustRefusal::Generalization),
+            ModelInfoLookup::Row { key, .. } => Step::Row(key, RowProvenance::Catalog),
+            ModelInfoLookup::Rule(_) => Step::Defer(RustRefusal::Generalization),
             ModelInfoLookup::Missing => Step::Skip,
         }
     }
 
-    fn lookup(&self, model: &str, provider: &str) -> ModelInfoLookup {
-        self.table.lookup(model, provider)
+    fn contains(&self, key: &str) -> bool {
+        self.table.row_rates(key).is_some()
+    }
+
+    fn is_provider(&self, name: &str) -> bool {
+        self.table.names().providers.contains(name)
     }
 
     /// Port of `_is_unpriced_generalized_candidate`
-    fn is_unpriced_rule(&self, model: &str, provider: &str) -> bool {
-        matches!(
-            self.lookup(model, provider),
-            ModelInfoLookup::Rule {
-                prices_anything: false
-            }
-        )
+    fn is_unpriced_rule(&self, model: &str, provider: CostProvider) -> bool {
+        self.table.lookup(model, provider) == ModelInfoLookup::Rule(Rates::Undeclared)
     }
 
     /// Port of `_resolves_to_rates`
-    fn resolves_to_rates(&self, model: &str, provider: &str) -> bool {
-        match self.lookup(model, provider) {
-            ModelInfoLookup::Row(key) => self.table.prices_anything(&key),
-            ModelInfoLookup::Rule { prices_anything } => prices_anything,
+    fn resolves_to_rates(&self, model: &str, provider: CostProvider) -> bool {
+        match self.table.lookup(model, provider) {
+            ModelInfoLookup::Row { rates, .. } | ModelInfoLookup::Rule(rates) => {
+                rates == Rates::Declared
+            }
             ModelInfoLookup::Missing => false,
-        }
-    }
-
-    /// Port of `_declares_rates` over a lookup: a key whose own row prices anything
-    fn declares_rates(&self, lookup: &ModelInfoLookup) -> bool {
-        match lookup {
-            ModelInfoLookup::Row(key) => self.table.prices_anything(key),
-            ModelInfoLookup::Rule { .. } | ModelInfoLookup::Missing => false,
         }
     }
 
@@ -521,17 +516,10 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
     /// `register_model` fields price anything, which Python bills whatever the candidate. A registration that writes
     /// only cache rates is deferred, since Python's server-derived cache field list is not ported
     fn bedrock_registration(&self, model: &str) -> Result<Option<String>, RustRefusal> {
-        let forms = self.table.name_forms(model, "bedrock");
-        let split = forms.split_model.as_deref().unwrap_or(model);
-        let keys = [
-            model.to_owned(),
-            forms.combined_model_name.clone().unwrap_or_default(),
-            format!("bedrock/{split}"),
-            split.to_owned(),
-            forms.stripped_model_name.clone().unwrap_or_default(),
-        ];
-        keys.into_iter()
-            .find_map(|key| match self.table.registration(&key) {
+        self.table
+            .bedrock_registrations(model)
+            .into_iter()
+            .find_map(|Registered { key, wrote }| match wrote {
                 Registration::Priced => Some(Ok(key)),
                 Registration::CacheRatesOnly => Some(Err(RustRefusal::BedrockPricing)),
                 Registration::Unpriced => None,
@@ -541,8 +529,20 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
 
     fn priced_elsewhere(&self, name: &str) -> bool {
         let lower = name.to_lowercase();
-        self.table.is_renamed_model(name) || OTHER_PATHS.iter().any(|path| lower.contains(path))
+        self.table.names().renamed_models.contains(name)
+            || OTHER_PATHS.iter().any(|path| lower.contains(path))
     }
+}
+
+/// Port of `_declares_rates` over a lookup: a key whose own row prices anything
+fn declares_rates(lookup: &ModelInfoLookup) -> bool {
+    matches!(
+        lookup,
+        ModelInfoLookup::Row {
+            rates: Rates::Declared,
+            ..
+        }
+    )
 }
 
 /// `cost_per_token` keeps one `{provider}/` of a repeated chain such as `openai/openai/gpt-5.5`
