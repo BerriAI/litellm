@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM smart_router_rollup_events\n             WHERE applied_at < timestamptz 'epoch' + $1::bigint * interval '1 microsecond'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2d5e0e78de53bb4dbf39a4cfef354bf7ff5dece7c211044bdad30211f6834164"
+}

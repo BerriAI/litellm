@@ -1,0 +1,169 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch from first_turn_at) * 1000000)::bigint AS \"first_us!\",\n                  (extract(epoch from last_turn_at) * 1000000)::bigint AS \"last_us!\",\n                  last_group, models, turns, unordered_turns, covered_turns, cache_hits,\n                  same_turns, same_hits, first_visit_turns, first_visit_hits, return_turns,\n                  return_hits, return_expired_misses, return_within_ttl_misses, ttl_5m_turns,\n                  ttl_1h_turns, total_tokens, cost, saved_cost, classifier_cost,\n                  classifier_cost_recorded_turns, tier_turns, baseline_models\n           FROM smart_router_session_rollups\n           WHERE router_group_id = $1 AND principal_kind = $2 AND principal_id = $3\n             AND session_hash = $4\n           FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "first_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "last_group",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "models",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 4,
+        "name": "turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "unordered_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 6,
+        "name": "covered_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 7,
+        "name": "cache_hits",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 8,
+        "name": "same_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 9,
+        "name": "same_hits",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 10,
+        "name": "first_visit_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 11,
+        "name": "first_visit_hits",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 12,
+        "name": "return_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 13,
+        "name": "return_hits",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 14,
+        "name": "return_expired_misses",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 15,
+        "name": "return_within_ttl_misses",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 16,
+        "name": "ttl_5m_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 17,
+        "name": "ttl_1h_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 18,
+        "name": "total_tokens",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 19,
+        "name": "cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 20,
+        "name": "saved_cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 21,
+        "name": "classifier_cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 22,
+        "name": "classifier_cost_recorded_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 23,
+        "name": "tier_turns",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 24,
+        "name": "baseline_models",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "179de9a1b81d8858a35eced18d9281a586c17170013334c417c0078abef84468"
+}

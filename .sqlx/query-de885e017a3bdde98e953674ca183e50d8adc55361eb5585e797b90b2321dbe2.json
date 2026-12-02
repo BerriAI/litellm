@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.router_group_id AS \"group_id!\", t.key AS \"tier!\",\n                      sum(t.value::bigint)::bigint AS \"turns!\"\n               FROM smart_router_session_rollups r\n               JOIN model_groups mg ON mg.id = r.router_group_id,\n                    jsonb_each_text(r.tier_turns) t\n               WHERE mg.router_profile_id = $1\n                 AND r.first_turn_at < ($3::text::date + 1)\n                 AND r.last_turn_at >= $2::text::date\n                 AND r.principal_kind = CASE WHEN $4::uuid IS NULL AND $5::uuid IS NOT NULL\n                                             THEN 'user' ELSE 'api_key' END\n                 AND r.principal_id = COALESCE($4::uuid, $5::uuid, r.principal_id)\n               GROUP BY r.router_group_id, t.key",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "group_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "tier!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "turns!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "de885e017a3bdde98e953674ca183e50d8adc55361eb5585e797b90b2321dbe2"
+}

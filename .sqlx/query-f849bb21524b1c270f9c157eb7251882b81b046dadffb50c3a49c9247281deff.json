@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT principal_kind, turns, covered_turns, cache_hits, total_tokens,\n                  cost AS \"cost!: rust_decimal::Decimal\", saved_cost AS \"saved!: rust_decimal::Decimal\",\n                  last_group\n           FROM smart_router_session_rollups ORDER BY principal_kind",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "principal_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "covered_turns",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
+        "name": "cache_hits",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "total_tokens",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "cost!: rust_decimal::Decimal",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 6,
+        "name": "saved!: rust_decimal::Decimal",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 7,
+        "name": "last_group",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f849bb21524b1c270f9c157eb7251882b81b046dadffb50c3a49c9247281deff"
+}

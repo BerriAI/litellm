@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO adaptive_router_cells\n                     (router_profile_id, request_type, model_group_id, alpha_delta, beta_delta, total_samples)\n                   SELECT $1::uuid, $2::text, $3::uuid, $4::float8, $5::float8, 1::bigint\n                   WHERE $4::float8 + $5::float8 + $6::float8 <= $7::float8\n                   ON CONFLICT (router_profile_id, request_type, model_group_id) DO UPDATE SET\n                     alpha_delta = adaptive_router_cells.alpha_delta + EXCLUDED.alpha_delta,\n                     beta_delta = adaptive_router_cells.beta_delta + EXCLUDED.beta_delta,\n                     total_samples = adaptive_router_cells.total_samples + 1,\n                     updated_at = now()\n                   WHERE adaptive_router_cells.alpha_delta + adaptive_router_cells.beta_delta\n                         + EXCLUDED.alpha_delta + EXCLUDED.beta_delta + $6::float8 <= $7::float8",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Float8",
+        "Float8",
+        "Float8",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ab2ddece077cccf5e0ce8f9bb9ff7716d48bcccc7a2d9d41fa268460bdd3af2a"
+}

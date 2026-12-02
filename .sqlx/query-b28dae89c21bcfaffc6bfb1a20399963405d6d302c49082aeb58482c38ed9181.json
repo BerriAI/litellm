@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO smart_router_session_rollups\n           (router_group_id, principal_kind, principal_id, session_hash, org_id, router_type,\n            first_turn_at, last_turn_at, last_group)\n         VALUES ($1, $2, $3, $4, $5, $6,\n                 timestamptz 'epoch' + $7::bigint * interval '1 microsecond',\n                 timestamptz 'epoch' + $7::bigint * interval '1 microsecond', $8)\n         ON CONFLICT (router_group_id, principal_kind, principal_id, session_hash) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b28dae89c21bcfaffc6bfb1a20399963405d6d302c49082aeb58482c38ed9181"
+}

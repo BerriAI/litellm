@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mg.id AS \"id!\"\n                   FROM model_groups mg JOIN router_profiles rp ON rp.id = $1\n                   WHERE mg.name = $2 AND mg.deleted_at IS NULL\n                     AND (mg.owner_org IS NOT DISTINCT FROM rp.owner_org\n                          OR (rp.owner_org IS NOT NULL AND mg.owner_org IS NULL))\n                   ORDER BY (mg.owner_org IS NULL)\n                   LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c6d36f1ff367c1f51e7b2f990ed04cb9508a83b525fb6619a16528e82bac3480"
+}

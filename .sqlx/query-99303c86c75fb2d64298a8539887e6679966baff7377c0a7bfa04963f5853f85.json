@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO model_groups (id, owner_org, name, kind, router_profile_id)\n         VALUES ($1, $2, 'auto', 'smart_router', $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "99303c86c75fb2d64298a8539887e6679966baff7377c0a7bfa04963f5853f85"
+}

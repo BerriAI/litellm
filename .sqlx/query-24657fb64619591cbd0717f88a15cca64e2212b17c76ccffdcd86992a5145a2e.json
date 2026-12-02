@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT routing_decision, saved_spend FROM spend_events\n         WHERE event_id = $1\n           AND event_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "routing_decision",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 1,
+        "name": "saved_spend",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "24657fb64619591cbd0717f88a15cca64e2212b17c76ccffdcd86992a5145a2e"
+}
