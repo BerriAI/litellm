@@ -1,7 +1,7 @@
 import asyncio
 import contextlib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Final
 
@@ -703,9 +703,10 @@ async def _vertex_swept(
     table: _CreatorTable,
     poll_headers: Callable[[httpx.URL], object],
     poller: BackgroundResponsePoller | None = None,
+    creators: PrismaBackgroundResponseCreatorStore | None = None,
 ) -> int:
     polls: Final = await sweep_vertex_interaction_polls(
-        creators=_store(table),
+        creators=_store(table) if creators is None else creators,
         poller=poller or provider.poller(),
         settle=settled,
         resumable=_is_vertex_creator,
@@ -846,3 +847,63 @@ async def test_a_vertex_interaction_read_whose_token_refresh_fails_stops_without
     assert outcome == StopPolling(status_code=401)
     assert len(provider.requests) == 1
     assert openai_asked_for == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row",
+    [
+        _row(_creator()),
+        _row(_creator("v1_leased", VERTEX_GLOBAL_COLLECTION), lease=RESUMED_AT + timedelta(minutes=5)),
+        _row(
+            _creator("v1_stale", VERTEX_GLOBAL_COLLECTION),
+            created_at=RESUMED_AT - timedelta(seconds=BACKGROUND_RESPONSE_POLL_SCHEDULE.timeout_seconds + 1),
+        ),
+    ],
+    ids=["openai_only", "vertex_still_leased", "vertex_outside_the_poll_window"],
+)
+async def test_a_vertex_sweep_with_nothing_to_resume_asks_for_no_credential_and_reads_nothing(row: _Row):
+    provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
+    settled: Final = _Settled()
+    poll_headers, asked_for = _vertex_tokens({})
+
+    resumed: Final = await _vertex_swept(provider, settled, _CreatorTable(row), poll_headers)
+
+    assert resumed == 0
+    assert asked_for == []
+    assert provider.requests == []
+    assert settled.bodies == []
+
+
+@dataclass(frozen=True, slots=True)
+class _ListingFailsOnce(PrismaBackgroundResponseCreatorStore):
+    failed_listings: list[datetime] = field(default_factory=list)
+
+    async def unleased(self, created_after: datetime, now: datetime) -> Sequence[BackgroundResponseCreator]:
+        if not self.failed_listings:
+            self.failed_listings.append(now)
+            raise ConnectionResetError("server closed the connection unexpectedly")
+        return await PrismaBackgroundResponseCreatorStore.unleased(self, created_after, now)
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_sweep_whose_store_fails_ends_quietly_and_the_next_sweep_resumes_the_job():
+    provider: Final = _Provider((httpx.Response(200, json=VERTEX_COMPLETED),))
+    settled: Final = _Settled()
+    table: Final = _CreatorTable(_row(_creator("v1_global", VERTEX_GLOBAL_COLLECTION)))
+    creators: Final = _ListingFailsOnce(table=lambda: table, timeout_seconds=5)
+    poll_headers, asked_for = _vertex_tokens({VERTEX_GLOBAL_COLLECTION: {"Authorization": "Bearer global-token"}})
+
+    failed_sweep: Final = await _vertex_swept(provider, settled, table, poll_headers, creators=creators)
+
+    assert failed_sweep == 0
+    assert creators.failed_listings == [RESUMED_AT]
+    assert asked_for == []
+    assert provider.requests == []
+
+    next_sweep: Final = await _vertex_swept(provider, settled, table, poll_headers, creators=creators)
+
+    assert next_sweep == 1
+    assert [str(read.url) for read in provider.requests] == [f"{VERTEX_GLOBAL_COLLECTION}/v1_global"]
+    assert provider.requests[0].headers["authorization"] == "Bearer global-token"
+    assert [response_id for response_id, _ in settled.bodies] == ["v1_global"]
