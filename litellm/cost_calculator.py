@@ -1087,6 +1087,13 @@ def unpriced_bedrock_arn(model: str) -> bool:
     return key is None or not cost_map_key_declared_prices(key)
 
 
+def bedrock_arn_without_rates(model: str) -> bool:
+    if not contains_bedrock_arn(model):
+        return False
+    key: Final = cached_cost_map_key(model, "bedrock")
+    return key is None or not cost_map_key_prices_anything(key)
+
+
 def base_model_for_pricing(base_model: object) -> str | None:
     return base_model if isinstance(base_model, str) and not unpriced_bedrock_arn(base_model) else None
 

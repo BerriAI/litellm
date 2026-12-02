@@ -70,13 +70,13 @@ from litellm.cost_calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
+    bedrock_arn_without_rates,
     billed_flat_cost,
     declared_cost_map_pricing,
     get_response_cost_from_hidden_params,
     get_usage_object,
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
-    unpriced_bedrock_arn,
 )
 from litellm.exceptions import (
     BudgetExceededError,
@@ -3074,11 +3074,15 @@ class Logging(LiteLLMLoggingBaseClass):
             ),
             litellm_logging_obj=self,
         )
-        if pricing is None:
-            return None
-        diagnostic: Final = diagnose_zero_cost(
-            usage=usage, pricing_model=pricing[0], pricing_entry=pricing[1], calculation_failed=calculation_failed
-        ) or diagnose_unpriced_bedrock_arn(usage, pricing[1], self._unpriced_bedrock_arn(model))
+        diagnostic: Final = (
+            None
+            if pricing is None
+            else diagnose_zero_cost(
+                usage=usage, pricing_model=pricing[0], pricing_entry=pricing[1], calculation_failed=calculation_failed
+            )
+        ) or diagnose_unpriced_bedrock_arn(
+            usage, {} if pricing is None else pricing[1], self._unpriced_bedrock_arn(model)
+        )
         if diagnostic is None:
             return None
         model_group: Final = metadata.get("model_group")
@@ -3096,7 +3100,7 @@ class Logging(LiteLLMLoggingBaseClass):
             (
                 candidate
                 for candidate in (model, optional_params.get("model_id"))
-                if isinstance(candidate, str) and unpriced_bedrock_arn(candidate)
+                if isinstance(candidate, str) and bedrock_arn_without_rates(candidate)
             ),
             None,
         )
