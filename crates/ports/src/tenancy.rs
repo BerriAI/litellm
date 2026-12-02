@@ -509,6 +509,10 @@ pub struct TeamPatch {
     pub disable_global_guardrails: Option<bool>,
     /// The global guardrails the team opts out of; replaces the whole list.
     pub opted_out_global_guardrails: Option<Vec<litellm_domain::ids::GuardrailId>>,
+
+    /// The agents the team's keys may reach: the outer `Option` says whether to change the list, the
+    /// inner `None` lifts the restriction. An empty list reaches none.
+    pub allowed_agents: Option<Option<Vec<litellm_domain::ids::AgentId>>>,
 }
 
 /// Fields of a project an administrator may change.
@@ -655,6 +659,9 @@ pub struct TeamDetail {
     pub allow_request_modification: bool,
     pub disable_global_guardrails: bool,
     pub opted_out_global_guardrails: Vec<litellm_domain::ids::GuardrailId>,
+
+    /// The agents the team's keys may reach; `None` is unrestricted.
+    pub allowed_agents: Option<Vec<litellm_domain::ids::AgentId>>,
 }
 
 /// A project as the API reads it.

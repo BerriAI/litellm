@@ -9,8 +9,9 @@ use axum::Router;
 use litellm_api_http::a2a::{self, A2aApi};
 use litellm_api_http::admin::{
     agent_identity, agents, beta_headers, claude_code_plugins, compliance as admin_compliance,
-    mcp_settings, memories, policies, prompts, provider_budgets, router_profiles, sandbox,
-    search_tools, skills, subscription_accounts, vector_stores, workflows as admin_workflows,
+    mcp_settings, memories, policies, policy_templates, prompts, provider_budgets, router_profiles,
+    sandbox, search_tools, skills, subscription_accounts, vector_stores,
+    workflows as admin_workflows,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
 use litellm_api_http::claude_code_gateway::{self, TelemetryApi};
@@ -29,7 +30,7 @@ use litellm_app::admin::spend::SpendAdmin;
 use litellm_app::agents::identity::AgentIdentityAdmin;
 use litellm_app::agents::{
     AgentCallParts, AgentCaller, AgentDeps, AgentService, AgentTimeouts, SnapshotAgentCredentials,
-    SystemTeamSealer,
+    SnapshotAgentGuardrails, SystemTeamSealer,
 };
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::SnapshotHandle;
@@ -70,7 +71,7 @@ use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
 use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
 use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
-use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
+use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::blobs::PgBlobStore;
@@ -104,19 +105,24 @@ use std::time::Duration;
 use url::Url;
 
 use futures_util::future::BoxFuture;
+use litellm_app::guardrails::runner::GuardrailRunner;
 use litellm_app::inference::PromptExpander;
 use litellm_app::jobs::DynJob;
 use litellm_app::license::RuntimeGate;
 use litellm_app::mcp::settings::SettingsService;
-use litellm_app::policy::admin::PolicyAdmin;
+use litellm_app::policy::admin::{PolicyAdmin, PolicyBindings};
 use litellm_app::prompts::sources::PromptSourceError;
 use litellm_app::prompts::{
     ExternalVersions, ON_DEMAND_LIMITS, PromptService, PromptSources, PromptSyncJob,
     PromptSyncStatusService, RepoPromptExpander,
 };
+use litellm_app::policy::preview::{self as policy_preview, SnapshotPipelineDryRun};
+use litellm_app::policy::templates::{
+    AssistFailure, AssistModel, AssistReply, AssistRequest, ContentFilterTester,
+    OutboundTemplateSource, PolicyTemplates, RemoteMode, SubCallAssist,
+};
 use litellm_app::sandbox::profiles::SandboxProfileService;
 use litellm_app::secrets::CredentialService;
-use litellm_domain::ids::PromptId;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::policies::PgPolicyRepo;
@@ -126,39 +132,66 @@ use litellm_infra_postgres::resources::PgResourceRepo;
 use litellm_infra_postgres::sandbox_profiles::PgSandboxProfileRepo;
 use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine, RepositorySource};
 use litellm_infra_secrets::{KeyRing, Resolver};
-use litellm_ports::platform::PromptVersion;
 use litellm_ports::provider::ProviderRegistry;
 
 use litellm_domain::secret_ref::SecretField;
 
 use crate::config::{BootstrapConfig, RunnerSettings};
 use crate::identity_wiring::Identity;
-use crate::startup::{Exit, StartupError, fail};
+use crate::startup::{Exit, StartupError, Tasks, fail};
 
-/// The prompts whose text lives in an external source cannot be read until the outbound client
-/// and the credential reader of the sources are wired, so a request that names one is refused.
-struct ExternalSourcesNotWired;
-
-impl ExternalVersions for ExternalSourcesNotWired {
-    fn version_at<'a>(
-        &'a self,
-        _prompt: PromptId,
-        _reference: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<PromptVersion, PromptSourceError>> {
-        Box::pin(async { Err(PromptSourceError::Unavailable) })
-    }
+/// What the prompt expander is assembled from.
+pub(crate) struct PromptExpanderParts<'a> {
+    pub(crate) pools: &'a PgPools,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) gate: Arc<dyn RuntimeGate>,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) credentials: &'a Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
+    pub(crate) resolver: &'a Arc<Resolver>,
 }
 
-pub(crate) fn prompt_expander(
-    pools: &PgPools,
-    gate: Arc<dyn RuntimeGate>,
-    limits: EngineLimits,
-) -> Arc<dyn PromptExpander> {
+/// The prompt expander. A prompt whose text lives in an external repository is read on demand
+/// through the agent outbound client (every address passes the URL policy, redirects are not
+/// followed) with the token of its own owner's credential, and a source that cannot be read is
+/// refused, never answered from a guess.
+///
+/// Merge note: this build wires only the on-demand read. `PromptSources::new` still takes the
+/// limits of the periodic sync, which no job runs here, so they are given `ON_DEMAND_LIMITS` (the
+/// only limits this path uses). `feature/vector-prompts` wires the prompt sync job and
+/// `[prompts] sync_interval`; at the merge its sync limits replace that argument and the expander
+/// keeps `ON_DEMAND_LIMITS` for the on-demand path alone.
+pub(crate) fn prompt_expander(parts: PromptExpanderParts<'_>) -> Arc<dyn PromptExpander> {
+    let PromptExpanderParts {
+        pools,
+        http,
+        cfg,
+        gate,
+        snapshot,
+        credentials,
+        resolver,
+    } = parts;
+    let limits = cfg.prompts.engine_limits();
+    let external = PromptSources::new(
+        PgPromptRepo::new(pools),
+        RepositorySource::new(HttpAgentOutbound::new(
+            Arc::new(http.clone()),
+            cfg.http.private_networks(),
+        )),
+        SnapshotAgentCredentials::new(
+            Arc::clone(credentials),
+            Arc::clone(resolver),
+            snapshot.clone(),
+        ),
+        MiniJinjaEngine::new(limits),
+        UlidGen,
+        ON_DEMAND_LIMITS,
+    );
     Arc::new(RepoPromptExpander::new(
         PgPromptRepo::new(pools),
         MiniJinjaEngine::new(limits),
         gate,
-        Arc::new(ExternalSourcesNotWired),
+        Arc::new(external),
     ))
 }
 
@@ -354,6 +387,8 @@ pub(crate) struct A2aParts<'a, A: ApiAuthentication, S> {
     pub(crate) edge: &'a Edge,
     pub(crate) sealer: Arc<S>,
     pub(crate) credentials: Arc<dyn PassthroughCredentials>,
+    pub(crate) runner: Arc<GuardrailRunner>,
+    pub(crate) guardrail_timeout: std::time::Duration,
 }
 
 /// The A2A data plane: the card of a registered agent and the JSON-RPC forward to it, for the
@@ -374,6 +409,8 @@ where
         edge,
         sealer,
         credentials,
+        runner,
+        guardrail_timeout,
     } = parts;
     let Some(public_base_url) = cfg.server.public_base_url() else {
         tracing::warn!(
@@ -395,6 +432,12 @@ where
         bridges: litellm_infra_a2a::all_bridges(&client),
         client,
         credentials,
+        grants: Arc::new(PgAgentGrants::new(pools)),
+        guardrails: Arc::new(SnapshotAgentGuardrails::new(
+            services.snapshot.clone(),
+            runner,
+            guardrail_timeout,
+        )),
         admission: Arc::clone(&services.admission),
         snapshot: services.snapshot.clone(),
         tasks: services.tasks.clone(),
@@ -569,6 +612,15 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         )),
         identity.edge(),
     );
+    let binding_routes = policies::bindings_router(
+        identity.admin_auth(),
+        Arc::new(PolicyBindings::new(
+            PgPolicyRepo::new(pools),
+            identity.gate.clone(),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
     let mcp_settings_routes = mcp_settings::router(
         identity.admin_auth(),
         Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
@@ -635,6 +687,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(vector_store_routes)
         .merge(sandbox_routes)
         .merge(policy_routes)
+        .merge(binding_routes)
         .merge(mcp_settings_routes)
         .merge(resource_routes)
         .merge(workflow_routes)
@@ -1375,4 +1428,114 @@ where
             .merge(hub),
         skills: skills_edge,
     }
+}
+
+/// What the policy helper routes (previews and templates) are assembled from.
+pub(crate) struct PolicyAssistParts<'a> {
+    pub(crate) pools: &'a PgPools,
+    pub(crate) http: &'a HttpClients,
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) identity: &'a Identity,
+    pub(crate) snapshot: &'a SnapshotHandle,
+    pub(crate) gate: Arc<dyn RuntimeGate>,
+    pub(crate) runner: Arc<GuardrailRunner>,
+    pub(crate) guardrail_timeout: std::time::Duration,
+}
+
+/// The model an instance without a data plane (an admin instance) asks template helpers questions
+/// with: none. The discovery of names reports it in `warnings` and a suggestion answers 503, the
+/// same way the agent search by meaning is refused there; the other helpers work.
+struct NoPipelineAssist;
+
+impl AssistModel for NoPipelineAssist {
+    fn ask<'a>(
+        &'a self,
+        _actor: &'a litellm_ports::tenancy::Actor,
+        _request: AssistRequest,
+    ) -> BoxFuture<'a, Result<AssistReply, AssistFailure>> {
+        Box::pin(std::future::ready(Err(AssistFailure::Failed)))
+    }
+}
+
+/// The policy previews (`/admin/v1/policies/resolve` and `test-pipeline`) and the policy template
+/// helpers (`/admin/v1/policy-templates`), behind the authentication of the identity side. They
+/// are management routes: the caller mounts them where the other management routes are (roles
+/// `all` and `admin`). `assist` makes the model calls of the helpers. The dry run and the template
+/// tests run guardrails with the runner of the request path. A configured remote template list is
+/// refreshed in the background every `[policy] templates_refresh_interval` on this instance (the
+/// served list lives in its memory, so every instance that serves the routes refreshes its own).
+fn policy_assist_routes<M>(parts: PolicyAssistParts<'_>, assist: M, tasks: Tasks<'_>) -> Router
+where
+    M: AssistModel + 'static,
+{
+    let PolicyAssistParts {
+        pools,
+        http,
+        cfg,
+        identity,
+        snapshot,
+        gate,
+        runner,
+        guardrail_timeout,
+    } = parts;
+    let preview = policy_preview::PolicyPreview::new(
+        snapshot.clone(),
+        crate::p8_wiring::policy_resolver(cfg, pools, gate),
+        SnapshotPipelineDryRun::new(snapshot.clone(), Arc::clone(&runner), guardrail_timeout),
+    );
+    let preview_routes =
+        policies::preview_router(identity.admin_auth(), Arc::new(preview), identity.edge());
+    let mut templates =
+        PolicyTemplates::new(assist, ContentFilterTester::new(runner, guardrail_timeout));
+    let source = cfg.policy.templates_source();
+    if let Some((url, timeout, mode)) = source {
+        let outbound = HttpAgentOutbound::new(Arc::new(http.clone()), Vec::new());
+        templates = templates.with_remote(
+            Arc::new(OutboundTemplateSource::new(outbound, url.clone(), timeout)),
+            mode,
+        );
+    }
+    let templates = Arc::new(templates);
+    if matches!(source, Some((_, _, RemoteMode::Refresh))) {
+        let refreshed = Arc::clone(&templates);
+        let stop = tasks.stop.clone();
+        let every = cfg.policy.templates_refresh_interval;
+        tasks
+            .set
+            .spawn(async move { refreshed.refresh_every(every, &stop).await });
+    }
+    let template_routes = policy_templates::router(
+        identity.admin_auth(),
+        templates,
+        identity.edge(),
+        cfg.policy.enrich_keepalive,
+    );
+    preview_routes.merge(template_routes)
+}
+
+/// The policy helper routes of an instance that serves the data plane too: the helpers call a
+/// model through the inference pipeline of the instance, as the system team of the caller's
+/// organization.
+pub(crate) fn policy_assist_with_pipeline<A>(
+    parts: PolicyAssistParts<'_>,
+    services: Arc<PipelineServices<A>>,
+    tasks: Tasks<'_>,
+) -> Router
+where
+    A: ApiAuthentication + 'static,
+{
+    let assist = SubCallAssist::new(
+        services,
+        parts.snapshot.clone(),
+        parts.cfg.policy.assist_timeout,
+    );
+    policy_assist_routes(parts, assist, tasks)
+}
+
+/// The policy helper routes of an instance without a data plane: no model is asked.
+pub(crate) fn policy_assist_without_pipeline(
+    parts: PolicyAssistParts<'_>,
+    tasks: Tasks<'_>,
+) -> Router {
+    policy_assist_routes(parts, NoPipelineAssist, tasks)
 }

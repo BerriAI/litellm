@@ -1176,3 +1176,44 @@ async fn pipeline_stage_ends_a_stream_that_has_only_a_tool_call_and_no_text() {
         "no frame follows the abort"
     );
 }
+
+#[tokio::test]
+async fn dry_run_reports_each_step_and_the_terminal_without_refusing() {
+    let blocker = open_guard(1, "dry_blocker", Behavior::BlockOnSecret);
+    let allower = open_guard(2, "dry_allower", Behavior::Allow);
+    let both = pipeline(
+        PipelineMode::PreCall,
+        vec![step("allow"), step("block"), step("never")],
+    );
+    let plugin = plugin_of(
+        both,
+        &[
+            ("allow", &allower),
+            ("block", &blocker),
+            ("never", &allower),
+        ],
+    );
+
+    let clean = plugin.dry_run("nothing to see").await;
+    assert_eq!(clean.terminal, "allow");
+    assert_eq!(clean.steps.len(), 3);
+
+    let secret = plugin.dry_run(&format!("a {SECRET} b")).await;
+    assert_eq!(secret.terminal, "block");
+    assert!(secret.message.is_some());
+    assert_eq!(
+        secret.steps.len(),
+        2,
+        "the steps after the one that blocked are not run"
+    );
+}
+
+#[tokio::test]
+async fn dry_run_of_a_step_whose_guardrail_is_not_mounted_is_an_error_step() {
+    let allower = open_guard(1, "dry_allower_only", Behavior::Allow);
+    let missing = pipeline(PipelineMode::PreCall, vec![step("allow"), step("gone")]);
+    let plugin = plugin_of(missing, &[("allow", &allower)]);
+    let run = plugin.dry_run("text").await;
+    assert_eq!(run.terminal, "block");
+    assert_eq!(run.steps.len(), 2);
+}

@@ -15,7 +15,7 @@ use litellm_app::inference::CredentialResolver;
 use litellm_app::providers::aliases::{AliasError, AliasTable, Declared, builtin_aliases};
 use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
-use litellm_domain::credential::{CredentialKind, CredentialPayload};
+use litellm_domain::credential::{CredentialKind, CredentialPayload, DatabricksOauthPayload};
 use litellm_domain::ids::{CredentialId, OrgId};
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::secret_ref::SecretField;
@@ -241,6 +241,11 @@ impl Providers {
             secrets,
         });
         let identities = CloudIdentities::new();
+        let databricks = Arc::new(DatabricksSource {
+            store: Arc::clone(&store),
+            identities: identities.clone(),
+            egress: self.token_egress.clone(),
+        });
         let sources: TokenSources = TokenSources::from([
             (
                 CredentialKind::Aws,
@@ -289,11 +294,7 @@ impl Providers {
             ),
             (
                 CredentialKind::DatabricksOauth,
-                Arc::new(DatabricksSource {
-                    store: Arc::clone(&store),
-                    identities,
-                    egress: self.token_egress,
-                }),
+                Arc::clone(&databricks) as Arc<dyn TokenSource>,
             ),
             (
                 CredentialKind::GcpServiceAccount,
@@ -307,6 +308,7 @@ impl Providers {
         ProductionCredentials {
             snapshot,
             creds: ProviderCredentials::new(self.registry, store, sources),
+            databricks,
         }
     }
 }
@@ -717,6 +719,43 @@ struct DatabricksSource {
     egress: TokenEgress,
 }
 
+impl DatabricksSource {
+    /// The access token of the credential's service principal as an `authorization` header, for a
+    /// request to `target`. A token is minted for one workspace and is never sent to another
+    /// address.
+    async fn bearer(
+        &self,
+        row: &CredentialRow,
+        principal: DatabricksOauthPayload,
+        target: &url::Url,
+    ) -> Result<ResolvedCredentials, TokenSourceError> {
+        let secret = self
+            .store
+            .secret(row, principal.client_secret)
+            .await
+            .map_err(failed)?;
+        let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+            tracing::error!(credential = %row.id, %error, "a databricks access token cannot be obtained");
+            TokenSourceError("a databricks access token cannot be obtained")
+        };
+        let auth = self
+            .identities
+            .databricks_m2m(&self.egress, &principal.host, &principal.client_id, &secret)
+            .map_err(token_failed)?;
+        if !auth.serves(target) {
+            tracing::error!(credential = %row.id, "a databricks credential is bound to another workspace than the target");
+            return Err(TokenSourceError(
+                "the credential is bound to another workspace",
+            ));
+        }
+        let token = auth.token().await.map_err(token_failed)?;
+        Ok(ResolvedCredentials::Header {
+            name: HeaderName::from_static("authorization"),
+            value: SecretValue::new(format!("Bearer {}", token.expose())),
+        })
+    }
+}
+
 impl TokenSource for DatabricksSource {
     fn resolve<'a>(
         &'a self,
@@ -735,30 +774,7 @@ impl TokenSource for DatabricksSource {
             let Endpoint::Url { base_url } = &d.endpoint else {
                 return Err(refused(row));
             };
-            let secret = self
-                .store
-                .secret(row, principal.client_secret)
-                .await
-                .map_err(failed)?;
-            let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
-                tracing::error!(credential = %row.id, %error, "a databricks access token cannot be obtained");
-                TokenSourceError("a databricks access token cannot be obtained")
-            };
-            let auth = self
-                .identities
-                .databricks_m2m(&self.egress, &principal.host, &principal.client_id, &secret)
-                .map_err(token_failed)?;
-            if !auth.serves(base_url) {
-                tracing::error!(credential = %row.id, "a databricks credential is bound to another workspace than the deployment's");
-                return Err(TokenSourceError(
-                    "the credential is bound to another workspace",
-                ));
-            }
-            let token = auth.token().await.map_err(token_failed)?;
-            Ok(ResolvedCredentials::Header {
-                name: HeaderName::from_static("authorization"),
-                value: SecretValue::new(format!("Bearer {}", token.expose())),
-            })
+            self.bearer(row, principal, base_url).await
         })
     }
 }
@@ -828,6 +844,7 @@ impl GcpSource {
 pub(crate) struct ProductionCredentials {
     snapshot: SnapshotHandle,
     creds: ProviderCredentials,
+    databricks: Arc<DatabricksSource>,
 }
 
 impl ProductionCredentials {
@@ -883,6 +900,14 @@ impl PassthroughCredentials for ProductionCredentials {
                 .open(&row)
                 .await
                 .map_err(|_| CredentialRefusal::Unusable)?;
+            if let CredentialPayload::DatabricksOauth(principal) = payload {
+                let target = url::Url::parse(origin).map_err(|_| CredentialRefusal::Unusable)?;
+                return self
+                    .databricks
+                    .bearer(&row, principal, &target)
+                    .await
+                    .map_err(|_| CredentialRefusal::Unusable);
+            }
             let key = self
                 .creds
                 .api_key(&row, payload)

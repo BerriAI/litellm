@@ -333,14 +333,14 @@ impl GuardrailPlugin {
         self.run_input(mode, &input).await
     }
 
-    /// Runs the `post_call` check on response text a stream holds whole, rewriting `text` in
-    /// place when the check edits it. The text has no protocol body around it, so the check sees
-    /// the window the stream guard gives its own checks.
-    pub async fn post_text(&self, text: &mut String) -> PluginResult {
+    /// Runs the check of `mode` on a text that has no protocol body around it (response text a
+    /// stream holds whole, or the text of a pipeline dry run), rewriting `text` in place when the
+    /// check edits it. The check sees the window the stream guard gives its own checks.
+    pub async fn text_in(&self, mode: Mode, text: &mut String) -> PluginResult {
         let input = window_input(text, self.model, None);
-        let outcome = self.run_input(Mode::PostCall, &input).await;
+        let outcome = self.run_input(mode, &input).await;
         let stated = self.stated(&outcome);
-        if let Some(reject) = self.verdict(Mode::PostCall, &outcome) {
+        if let Some(reject) = self.verdict(mode, &outcome) {
             return Ok(reject.settled(stated));
         }
         Ok(match rewritten(outcome.edits) {

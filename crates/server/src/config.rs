@@ -36,6 +36,8 @@ use litellm_app::jobs::{
     DEFAULT_MONTH_MARGIN, DEFAULT_PTU_LOOKBACK_DAYS, DEFAULT_RETENTION_MONTHS, PtuConfigError,
     check_lookback, fence_age,
 };
+use litellm_app::policy::DraftCache;
+use litellm_app::policy::templates::RemoteMode;
 use litellm_app::resources::ResourcesConfig;
 use litellm_app::responses::ResponsesConfig;
 use litellm_app::responses::background::BackgroundConfig;
@@ -54,6 +56,7 @@ use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_a2a::A2aLimits;
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
+use litellm_infra_guardrails_local::cel::PolicyCelConfig;
 use litellm_infra_http::{HttpClients, HttpConfig, OrgHostnameTargets, UrlPolicy};
 use litellm_infra_postgres::billing::BillingConfig;
 use litellm_infra_postgres::durability::Durability;
@@ -253,6 +256,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) a2a: A2aSection,
     #[serde(default)]
+    pub(crate) policy: PolicySection,
+    #[serde(default)]
     pub(crate) harness: HarnessSection,
     #[serde(default)]
     pub(crate) ui_plugins: UiPluginsSection,
@@ -426,6 +431,7 @@ impl BootstrapConfig {
         self.rag.check()?;
         self.prompts.check()?;
         self.a2a.check()?;
+        self.policy.check()?;
         self.harness.check(self.server.public_base_url())?;
         self.ui_plugins.check()?;
         self.sandbox_client.check()?;
@@ -5231,6 +5237,49 @@ impl Default for RouterSection {
     }
 }
 
+/// `[policy]` (plan P9 Task 54, design §8.23.2): the draft cache of the policy resolver, the CEL
+/// condition limits, the model calls of the template helpers and the optional remote template
+/// list, read again every `templates_refresh_interval`. Without `templates_url` the built-in
+/// templates are served; `templates_offline` keeps them even with a URL.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct PolicySection {
+    draft_cache_capacity: u64,
+    #[serde(deserialize_with = "de_duration")]
+    draft_cache_ttl: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    cel_deadline: Duration,
+    cel_max_in_flight: usize,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) assist_timeout: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) enrich_keepalive: Duration,
+    #[serde(deserialize_with = "de_opt_http_url")]
+    templates_url: Option<Url>,
+    #[serde(deserialize_with = "de_duration")]
+    templates_timeout: Duration,
+    templates_offline: bool,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) templates_refresh_interval: Duration,
+}
+
+impl Default for PolicySection {
+    fn default() -> Self {
+        PolicySection {
+            draft_cache_capacity: 1024,
+            draft_cache_ttl: Duration::from_secs(30),
+            cel_deadline: PolicyCelConfig::default().hard_deadline,
+            cel_max_in_flight: PolicyCelConfig::default().max_in_flight,
+            assist_timeout: Duration::from_secs(60),
+            enrich_keepalive: Duration::from_secs(15),
+            templates_url: None,
+            templates_timeout: Duration::from_secs(10),
+            templates_offline: false,
+            templates_refresh_interval: Duration::from_secs(3600),
+        }
+    }
+}
+
 impl RouterSection {
     fn check(&self) -> Result<(), ConfigError> {
         let within = |key: &str, value: u64, max: u64| {
@@ -5287,5 +5336,67 @@ impl RouterSection {
             match_any: self.tag_filtering_match_any,
             prefix: self.tag_routing_prefix.clone(),
         }
+    }
+}
+
+impl PolicySection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "policy.draft_cache_capacity",
+            self.draft_cache_capacity,
+            1,
+            1_000_000,
+        )?;
+        within("policy.cel_max_in_flight", self.cel_max_in_flight, 1, 4096)?;
+        within(
+            "policy.assist_timeout",
+            self.assist_timeout.as_secs(),
+            1,
+            600,
+        )?;
+        within(
+            "policy.enrich_keepalive",
+            self.enrich_keepalive.as_secs(),
+            1,
+            300,
+        )?;
+        within(
+            "policy.templates_timeout",
+            self.templates_timeout.as_secs(),
+            1,
+            120,
+        )?;
+        within(
+            "policy.templates_refresh_interval",
+            self.templates_refresh_interval.as_secs(),
+            60,
+            30 * 86_400,
+        )
+    }
+
+    pub(crate) fn draft_cache(&self) -> DraftCache {
+        DraftCache {
+            capacity: self.draft_cache_capacity,
+            ttl: self.draft_cache_ttl,
+        }
+    }
+
+    pub(crate) fn cel(&self) -> PolicyCelConfig {
+        PolicyCelConfig {
+            hard_deadline: self.cel_deadline,
+            max_in_flight: self.cel_max_in_flight,
+        }
+    }
+
+    /// The remote template list and its timeout, when one is configured.
+    pub(crate) fn templates_source(&self) -> Option<(&Url, Duration, RemoteMode)> {
+        self.templates_url.as_ref().map(|url| {
+            let mode = if self.templates_offline {
+                RemoteMode::Offline
+            } else {
+                RemoteMode::Refresh
+            };
+            (url, self.templates_timeout, mode)
+        })
     }
 }

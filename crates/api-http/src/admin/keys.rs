@@ -318,6 +318,7 @@ fn key_json(key: &KeyRow) -> Value {
         "allowed_models": key.allowed_models,
         "allowed_tags": key.allowed_tags,
         "default_tags": key.default_tags,
+        "allowed_agents": key.allowed_agents,
         "expires_at": key.expires_at.map(|at| at.to_string()),
         "origin": key.origin,
         "disable_global_guardrails": key.disable_global_guardrails,
@@ -404,6 +405,10 @@ struct PatchBody {
     #[schema(value_type = Option<Vec<String>>)]
     denied_passthrough_routes: Option<Option<Vec<String>>>,
     disable_global_guardrails: Option<bool>,
+    /// Absent: unchanged; null: no restriction; a list of agent ids: the agents the key may reach.
+    #[serde(default, deserialize_with = "nullable_list")]
+    #[schema(value_type = Option<Vec<String>>)]
+    allowed_agents: Option<Option<Vec<String>>>,
 }
 
 fn nullable_list<'de, D: serde::Deserializer<'de>>(
@@ -412,9 +417,20 @@ fn nullable_list<'de, D: serde::Deserializer<'de>>(
     <Option<Vec<String>> as Deserialize>::deserialize(deserializer).map(Some)
 }
 
-impl From<PatchBody> for KeyPatch {
-    fn from(body: PatchBody) -> KeyPatch {
-        KeyPatch {
+impl TryFrom<PatchBody> for KeyPatch {
+    type Error = AdminError;
+
+    fn try_from(body: PatchBody) -> Result<KeyPatch, AdminError> {
+        let allowed_agents = match body.allowed_agents {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(ids)) => Some(Some(
+                ids.iter()
+                    .map(|id| parsed::<AgentId>(id, "allowed_agents"))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+        };
+        Ok(KeyPatch {
             name: body.name,
             allowed_models: body.allowed_models,
             allowed_tags: body.allowed_tags,
@@ -425,7 +441,8 @@ impl From<PatchBody> for KeyPatch {
             allowed_passthrough_routes: body.allowed_passthrough_routes,
             denied_passthrough_routes: body.denied_passthrough_routes,
             disable_global_guardrails: body.disable_global_guardrails,
-        }
+            allowed_agents,
+        })
     }
 }
 
@@ -442,7 +459,7 @@ async fn update<Au: AdminAuthority, V: KeyViewFlows>(
     let patch: PatchBody = json_body(&parts.headers, body).await?;
     let new_version = st
         .service
-        .update(&caller.actor, path_id(&id)?, version, patch.into())
+        .update(&caller.actor, path_id(&id)?, version, patch.try_into()?)
         .await?;
     Ok(with_etag(ok(&json!({"version": new_version})), new_version))
 }

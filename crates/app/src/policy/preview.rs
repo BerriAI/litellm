@@ -2,23 +2,34 @@
 //! and a dry run of a pipeline against a text. The resolve preview calls the very resolver the
 //! request path calls, over the same snapshot, so what it shows is what a request gets.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::authz::{Action, AdminResource, Decision, RoleScope, Target, authorize};
-use litellm_domain::ids::OrgId;
+use litellm_domain::guardrails::input::RequestFacts;
+use litellm_domain::guardrails::mounts::{FrozenMember, InstanceStatus, MountSource};
+use litellm_domain::ids::{ModelGroupId, OrgId};
 use litellm_domain::platform::policy::block::PipelineStepResult;
 use litellm_domain::platform::policy::pipeline::{Pipeline, validate as validate_pipeline};
 use litellm_domain::platform::policy::wire::parse_pipeline;
-use litellm_ports::guardrail::{PolicyFacts, PolicyFailure, ResolveCtx};
+use litellm_ports::config::GuardrailConfigRow;
+use litellm_ports::guardrail::{PiiVault, PolicyFacts, PolicyFailure, ResolveCtx};
 use litellm_ports::platform::PolicyRepo;
+use litellm_ports::provider::Protocol;
 use litellm_ports::tenancy::Actor;
 use serde_json::{Map, Value};
+use ulid::Ulid;
 
 use super::admin::PolicyError;
+use super::pipeline::{PipelineExecutor, PipelinePlugin};
 use super::resolver::{PolicyResolver, ResolvedPolicy};
 use super::source::guardrail;
 use crate::config::SnapshotHandle;
+use crate::guardrails::binder::{RefusingModels, instance_of, params_of};
+use crate::guardrails::plugin::{GuardrailPlugin, GuardrailPluginSpec};
+use crate::guardrails::runner::{GuardrailRunner, RequestModels};
 
 /// The request a preview describes. Team and key are named by alias, as an attachment names them.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -259,5 +270,124 @@ where
         text: &str,
     ) -> Result<DryRun, PolicyError> {
         PolicyPreview::test_pipeline(self, actor, org, pipeline, text).await
+    }
+}
+
+/// The dry run over the guardrails of the configuration snapshot, run by the same
+/// [`GuardrailRunner`] the request path uses. A guardrail that calls a model or costs money is
+/// refused (the dry run bills nothing and has no operation to settle into), and a guardrail that
+/// is not active is not mounted, so its step is an error as it is on a request.
+pub struct SnapshotPipelineDryRun {
+    snapshot: SnapshotHandle,
+    runner: Arc<GuardrailRunner>,
+    default_timeout: Duration,
+}
+
+impl SnapshotPipelineDryRun {
+    pub fn new(
+        snapshot: SnapshotHandle,
+        runner: Arc<GuardrailRunner>,
+        default_timeout: Duration,
+    ) -> SnapshotPipelineDryRun {
+        SnapshotPipelineDryRun {
+            snapshot,
+            runner,
+            default_timeout,
+        }
+    }
+
+    /// The plugin of one step's guardrail, or none when the guardrail cannot be mounted.
+    fn plugin(
+        &self,
+        org: OrgId,
+        row: &GuardrailConfigRow,
+    ) -> Result<Option<Arc<GuardrailPlugin>>, DryRunFailed> {
+        if row.status != InstanceStatus::Active {
+            return Ok(None);
+        }
+        let facts = RequestFacts {
+            org: Some(org),
+            ..RequestFacts::default()
+        };
+        let instance = instance_of(
+            row,
+            params_of(row, None),
+            (
+                RequestModels(Arc::new(RefusingModels)),
+                facts,
+                PiiVault::default(),
+            ),
+            self.default_timeout,
+        )
+        .map_err(|error| {
+            tracing::error!(event = "pipeline_dry_run_instance_invalid", %error, guardrail = %row.id);
+            DryRunFailed
+        })?;
+        if self.runner.metering(&instance).is_some() || self.runner.restores(&instance) {
+            tracing::error!(
+                event = "pipeline_dry_run_driver_unsupported",
+                guardrail = %row.id,
+                driver = %row.driver,
+                "a metered or restoring guardrail cannot be a pipeline step"
+            );
+            return Err(DryRunFailed);
+        }
+        let plugin = GuardrailPlugin::new(
+            Arc::clone(&self.runner),
+            GuardrailPluginSpec {
+                name: row.name.clone(),
+                member: FrozenMember {
+                    guardrail: row.id,
+                    sources: vec![MountSource::Policy],
+                    priority: row.priority,
+                    run_in_parallel: false,
+                    scan_raw_request: false,
+                },
+                instance,
+                modes: row.modes.iter().copied().collect(),
+                protocol: Protocol::Chat,
+                model: ModelGroupId::new(Ulid::nil()),
+                streaming: false,
+                pre_attached: false,
+                metered: false,
+            },
+        )
+        .map_err(|error| {
+            tracing::error!(event = "pipeline_dry_run_view_missing", %error, guardrail = %row.id);
+            DryRunFailed
+        })?;
+        Ok(Some(Arc::new(plugin)))
+    }
+}
+
+impl PipelineDryRun for SnapshotPipelineDryRun {
+    fn run<'a>(
+        &'a self,
+        org: OrgId,
+        pipeline: &'a Pipeline,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<DryRun, DryRunFailed>> {
+        Box::pin(async move {
+            let snapshot = self.snapshot.load();
+            let mut steps = BTreeMap::new();
+            for step in &pipeline.steps {
+                if steps.contains_key(&step.guardrail) {
+                    continue;
+                }
+                let Some(row) = guardrail(&snapshot, org, &step.guardrail) else {
+                    continue;
+                };
+                if let Some(plugin) = self.plugin(org, row)? {
+                    steps.insert(step.guardrail.clone(), plugin);
+                }
+            }
+            let plugin = PipelinePlugin::new(
+                "dry_run".to_owned(),
+                pipeline.clone(),
+                steps,
+                PipelineExecutor::new(self.runner.metrics()),
+            );
+            Ok(plugin.dry_run(text).await)
+        })
     }
 }
