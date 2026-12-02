@@ -1,7 +1,13 @@
 import re
 from collections.abc import Mapping, MutableMapping, Sequence
 from functools import lru_cache
-from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Protocol,
+    TypeVar,
+    cast,  # noqa: TID251  # preserve the original request metadata mapping when removing reserved tags
+)
 
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 
@@ -71,7 +77,9 @@ class AIToolTagResolver:
     def resolve(identity: "UserAPIKeyAuth", request: _RequestHeaders | None) -> tuple[str, ...]:
         metadata: Final[Mapping[str, object] | None] = identity.team_metadata
         enabled: Final = metadata.get("ai_tool_budgets") if metadata else None
-        if not isinstance(enabled, list) or not enabled or not identity.team_id or request is None:
+        if not isinstance(enabled, list) or not enabled:
+            return ()
+        if not identity.team_id or request is None:
             return ()
         user_agent: Final = request.headers.get("user-agent")
         tool: Final = _classify(user_agent) if user_agent else None
