@@ -1,18 +1,21 @@
-//! A token call priced over a catalog: the rows one query reads, fetched through `PricingTable` before the query runs,
-//! and `priced`, the entry point every host calls with the facts `completion_cost` knows about the call. The core never
+//! A call priced over a catalog: the rows one query reads, fetched through `PricingTable` before the query runs, and
+//! `price_call`, the entry point every host calls with the facts `completion_cost` knows about the call. The core never
 //! sees the table, so a query can only reach the rows fetched here
 
 use std::str::FromStr;
 use std::sync::Arc;
 
-use super::{CallIdentity, CandidateTable, RowProvenance, RowRef, Tried, candidates, priced_row};
+use super::{
+    AfterRows, CallIdentity, CandidateTable, RowProvenance, RowRef, RustRefusal, Tried, candidates,
+    priced_row,
+};
 use crate::adjust::{CostConfig, Discounts, Margins};
 use crate::price::ServiceTier;
 use crate::query::{
-    AdjustmentPolicy, Basis, Candidate, DataResidency, Header, PriceQuery, PriceSource, Provider,
-    TokenUsage, TokensQuery,
+    AdjustmentPolicy, Basis, CallKind, Candidate, DataResidency, Header, PriceQuery, PriceSource,
+    Provider,
 };
-use crate::receipt::{PriceOutcome, Receipt};
+use crate::receipt::{PriceOutcome, Unpriced};
 use crate::row::{LoweredRow, Provenance, RowRef as PricedRef, RowSource};
 
 /// The key a row the caller passed for one call is priced under
@@ -134,14 +137,14 @@ pub enum Named {
     },
 }
 
-/// What a host knows about a finished token call: which rows to try, the usage and the conditions it was served under
+/// What a host knows about a finished call: which rows to try, its kind with what it used, and the conditions it was
+/// served under. The kind's tag and fields sit beside the other fields of the document a host sends
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-pub struct TokenCall {
+pub struct Call {
     pub named: Named,
-    pub usage: TokenUsage,
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub requested_model: Option<Box<str>>,
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub kind: CallKind,
     #[cfg_attr(feature = "serde", serde(default))]
     pub service_tier: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -165,14 +168,17 @@ pub struct AdjustFacts {
     pub region: Option<Box<str>>,
 }
 
-/// The receipt of a token call, `None` when the core leaves it to the host. `per_call` lowers a row the caller passed
-/// for this call alone, for the provider the call is billed as
-pub fn price_token_call<T: PricingTable + ?Sized>(
+/// Prices a finished call. `per_call` lowers a row the caller passed for this call alone, for the provider the call is
+/// billed as. An `Unpriced` answer says why the core left the call to the host
+pub fn price_call<T: PricingTable + ?Sized>(
     table: &T,
-    call: TokenCall,
+    call: Call,
     per_call: Option<impl FnOnce(&str) -> T::Row>,
-) -> Option<Receipt> {
-    let (candidates, named) = named_candidates(table, &call.named, per_call.is_some())?;
+) -> PriceOutcome {
+    let (candidates, named) = match named_candidates(table, &call.named, per_call.is_some()) {
+        Ok(found) => found,
+        Err(unpriced) => return unpriced.into(),
+    };
     let rows = pricing_rows(table, named, []);
     let (rows, source) = match (per_call, candidates.first()) {
         (Some(lower), Some(first)) => {
@@ -188,7 +194,7 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
         }
         _ => (rows, PriceSource::Catalog),
     };
-    let query = PriceQuery::Tokens(Box::new(TokensQuery {
+    let query = PriceQuery {
         header: Header {
             candidates,
             source,
@@ -207,28 +213,25 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
             }),
             reported: None,
         },
-        usage: call.usage,
-        requested_model: call.requested_model,
-    }));
-    match crate::price(&rows, &query) {
-        PriceOutcome::Priced(receipt) => Some(*receipt),
-        PriceOutcome::Unpriced(_) => None,
-    }
+        kind: call.kind,
+    };
+    crate::price(&rows, &query)
 }
 
 /// The candidates in Python's order, and each one the catalog resolved beside its row
 type CallCandidates = (Vec<Candidate>, Vec<(Candidate, RowRef)>);
 
-/// The candidates in Python's order and the rows the catalog resolved them to. `None` when Python prices the call by a
-/// path the catalog does not resolve, no row comes before it and the caller passed no row of its own
+/// The candidates in Python's order and the rows the catalog resolved them to. `Err` when no row comes before the walk
+/// runs out or hands the call to Python, and the caller passed no row of its own
 fn named_candidates<T: CandidateTable + ?Sized>(
     table: &T,
     named: &Named,
     per_call_row: bool,
-) -> Option<CallCandidates> {
+) -> Result<CallCandidates, Unpriced> {
     match named {
         Named::Call(call) => {
-            let provider: Provider = call.provider.parse().ok()?;
+            let provider = Provider::from_str(&call.provider)
+                .map_err(|_| Unpriced::Refused(RustRefusal::Provider))?;
             let found = candidates(table, call);
             let named: Vec<(Candidate, RowRef)> = found
                 .rows
@@ -241,13 +244,17 @@ fn named_candidates<T: CandidateTable + ?Sized>(
                     (candidate, row)
                 })
                 .collect();
-            (!named.is_empty()).then(|| {
-                let candidates = named
-                    .iter()
-                    .map(|(candidate, _)| candidate.clone())
-                    .collect();
-                (candidates, named)
-            })
+            match (named.is_empty(), found.then) {
+                (true, AfterRows::Deferred(refusal)) => Err(Unpriced::Refused(refusal)),
+                (true, AfterRows::Exhausted) => Err(Unpriced::NoRow { tried: Vec::new() }),
+                (false, _) => {
+                    let candidates = named
+                        .iter()
+                        .map(|(candidate, _)| candidate.clone())
+                        .collect();
+                    Ok((candidates, named))
+                }
+            }
         }
         Named::Model {
             model,
@@ -257,13 +264,14 @@ fn named_candidates<T: CandidateTable + ?Sized>(
             let row = match priced_row(table, model, provider, region.as_deref()) {
                 Ok(row) => row,
                 Err(_) if per_call_row => None,
-                Err(_) => return None,
+                Err(refusal) => return Err(Unpriced::Refused(refusal)),
             };
             let candidate = Candidate {
                 model: model.as_str().into(),
-                provider: Provider::from_str(provider).ok()?,
+                provider: Provider::from_str(provider)
+                    .map_err(|_| Unpriced::Refused(RustRefusal::Provider))?,
             };
-            Some((
+            Ok((
                 vec![candidate.clone()],
                 row.map(|row| (candidate, row)).into_iter().collect(),
             ))

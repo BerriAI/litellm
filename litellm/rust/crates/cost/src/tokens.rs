@@ -13,15 +13,22 @@ use crate::calculate;
 use crate::call::CallContext;
 use crate::money::Usd;
 use crate::priced::Outcome;
-use crate::query::{AdjustmentPolicy, Candidate, Kind, PriceSource, TokensQuery};
+use crate::query::{AdjustmentPolicy, Candidate, Header, Kind, PriceSource, TokenUsage};
 use crate::quote::Quote;
 use crate::receipt::{PriceOutcome, Receipt, Unpriced};
 use crate::row::{LoweredRow, RowRef, RowSource};
 
 use rule::{Lookup, Rule};
 
-pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {
-    let header = &query.header;
+/// A `Tokens` query as its rule reads it: the shared header, the token report and the model the client asked for
+pub(crate) struct TokensQuery<'a> {
+    pub header: &'a Header,
+    pub usage: &'a TokenUsage,
+    pub requested_model: Option<&'a str>,
+}
+
+pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery<'_>) -> PriceOutcome {
+    let header = query.header;
     if header.reported.is_some() {
         return Unpriced::NotPorted(Kind::Tokens).into();
     }
@@ -64,18 +71,25 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
 /// Prices the call under one candidate's row. `None` where Python's pricing raises, so the next candidate is tried
 fn attempt<S: RowSource>(
     source: &S,
-    query: &TokensQuery,
+    query: &TokensQuery<'_>,
     candidate: &Candidate,
     at: &RowRef,
     row: &S::Row,
     lookup: Lookup,
 ) -> Option<PriceOutcome> {
-    let rule = match Rule::new(candidate, at, row, lookup, query) {
+    let rule = match Rule::new(
+        candidate,
+        at,
+        row,
+        lookup,
+        query.usage,
+        query.requested_model,
+    ) {
         Ok(rule) => rule,
         Err(kind) => return Some(Unpriced::NotPorted(kind).into()),
     };
     let basis = &query.header.basis;
-    let call = rule.call(basis, &query.usage, &row.facts().provider_entry)?;
+    let call = rule.call(basis, query.usage, &row.facts().provider_entry)?;
     let usage = query.usage.to_billed_usage();
     let prices = row.prices().for_prompt(usage.prompt_tokens);
     let quote = prices.quote(&call, usage.prompt_tokens);
@@ -92,9 +106,9 @@ fn attempt<S: RowSource>(
     let named = source
         .resolve(candidate)
         .and_then(|named| source.row(&named));
-    let tools = match named.map(|named| {
-        rule.web_search_fee(&quote_of(named, &call, usage.prompt_tokens), &query.usage)
-    }) {
+    let tools = match named
+        .map(|named| rule.web_search_fee(&quote_of(named, &call, usage.prompt_tokens), query.usage))
+    {
         Some(Err(kind)) => return Some(Unpriced::NotPorted(kind).into()),
         Some(Ok(fee)) => fee,
         None => Usd::ZERO,
@@ -109,7 +123,7 @@ fn attempt<S: RowSource>(
         let multiplier = breakdown::multiplier(
             counted.adjustments(),
             basis,
-            &query.usage,
+            query.usage,
             &counted.facts().provider_entry,
         );
         breakdown::billed_rates(
@@ -124,7 +138,7 @@ fn attempt<S: RowSource>(
         lines,
         defaulted_to_zero,
         breakdown: rates
-            .map(|rates| breakdown::breakdown(&rates, &query.usage, false))
+            .map(|rates| breakdown::breakdown(&rates, query.usage, false))
             .unwrap_or_default(),
         rates,
         prompt,
@@ -135,13 +149,13 @@ fn attempt<S: RowSource>(
         margin: Margin::default(),
         cache_savings: Some(breakdown::cache_savings(
             &quote,
-            &query.usage,
+            query.usage,
             breakdown::savings_uplift(row.adjustments(), basis),
         )),
         basis: basis.clone(),
         total: 0.0,
     };
-    Some(apply_adjustments(source, query, candidate, receipt).into())
+    Some(apply_adjustments(source, query.header, candidate, receipt).into())
 }
 
 fn quote_of<'a>(row: &'a impl LoweredRow, call: &CallContext, prompt_tokens: u64) -> Quote<'a> {
@@ -153,7 +167,7 @@ fn quote_of<'a>(row: &'a impl LoweredRow, call: &CallContext, prompt_tokens: u64
 /// Applies the discount and margin the query asks for and settles the total
 fn apply_adjustments<S: RowSource>(
     source: &S,
-    query: &TokensQuery,
+    header: &Header,
     candidate: &Candidate,
     receipt: Receipt,
 ) -> Receipt {
@@ -162,7 +176,7 @@ fn apply_adjustments<S: RowSource>(
         cost,
         discount,
         margin,
-    } = match &query.header.adjustments {
+    } = match &header.adjustments {
         AdjustmentPolicy::None => Adjusted {
             cost: original,
             discount: Discount::default(),
@@ -201,13 +215,13 @@ mod parity {
     use rstest::rstest;
     use serde_json::Value;
 
-    use super::price;
     use crate::adjust::MarginRule;
     use crate::call::{InferenceGeo, Speed};
+    use crate::price;
     use crate::price::{SearchContextSize, ServiceTier};
     use crate::query::{
-        AdjustmentPolicy, Basis, CacheReads, CacheWrites, Header, Modalities, PriceSource,
-        Provider, TokenUsage, TokensQuery, WebSearchUse,
+        AdjustmentPolicy, Basis, CacheReads, CacheWrites, CallKind, Header, Modalities, PriceQuery,
+        PriceSource, Provider, TokenUsage, WebSearchUse,
     };
     use crate::receipt::{PriceOutcome, Receipt};
     use crate::testing::{TestSource, basis, candidate, fixture_row, row_ref};
@@ -310,7 +324,7 @@ mod parity {
             ),
         };
         let source = source.with_discounts(&discounts).with_margins(margins);
-        let query = TokensQuery {
+        let query = PriceQuery {
             header: Header {
                 candidates: vec![candidate(provider.clone(), model)],
                 source: price_source,
@@ -329,8 +343,10 @@ mod parity {
                 },
                 reported: None,
             },
-            usage: usage(&case["usage"]),
-            requested_model: None,
+            kind: CallKind::Tokens {
+                requested_model: None,
+                usage: usage(&case["usage"]),
+            },
         };
         match price(&source, &query) {
             PriceOutcome::Priced(receipt) => *receipt,
@@ -445,7 +461,9 @@ mod tests {
     use super::*;
     use crate::call::{InferenceGeo, Speed};
     use crate::money::Multiplier;
+    use crate::price;
     use crate::price::{Adjustments, Meter, Uplift};
+    use crate::query::PriceQuery;
     use crate::query::{Provider, TokenUsage};
     use crate::row::{Provenance, ProviderEntry, RowFacts};
     use crate::testing::{TestRow, TestSource, candidate, row_ref, text_row, tokens_query, usage};
@@ -527,7 +545,7 @@ mod tests {
             ..uplifted_row()
         };
         let source = TestSource::with_row("broken", broken).and_row("fallback", text_row(2.0, 0.0));
-        let query = TokensQuery {
+        let query = PriceQuery {
             header: crate::query::Header {
                 candidates: vec![
                     candidate(Provider::Bedrock, "broken"),
@@ -572,7 +590,7 @@ mod tests {
     fn the_first_candidate_with_a_row_prices_even_when_it_lacks_rates() {
         let source =
             TestSource::with_row("second", text_row(1.0, 1.0)).and_row("first", TestRow::default());
-        let query = TokensQuery {
+        let query = PriceQuery {
             header: crate::query::Header {
                 candidates: vec![
                     candidate(Provider::Anthropic, "missing"),
@@ -626,7 +644,7 @@ mod tests {
     fn a_reported_cost_is_left_to_python() {
         let source = TestSource::with_row("claude", text_row(1.0, 1.0));
         let query = tokens_query(Provider::Anthropic, "claude", usage(10, 10));
-        let reported = TokensQuery {
+        let reported = PriceQuery {
             header: crate::query::Header {
                 reported: Some(crate::query::ReportedCost {
                     source: "usage.cost".into(),
@@ -647,7 +665,7 @@ mod tests {
         let source = TestSource::with_row("claude", text_row(1.0, 1.0))
             .with_discounts(&[("anthropic", 0.5)]);
         let query = tokens_query(Provider::Anthropic, "claude", usage(10, 10));
-        let unadjusted = TokensQuery {
+        let unadjusted = PriceQuery {
             header: crate::query::Header {
                 adjustments: AdjustmentPolicy::None,
                 ..query.header.clone()
@@ -675,7 +693,7 @@ mod tests {
             given
         };
         let query = tokens_query(Provider::Anthropic, "claude", usage(10, 0));
-        let query = TokensQuery {
+        let query = PriceQuery {
             header: crate::query::Header {
                 source: PriceSource::Row {
                     row: row_ref("override"),

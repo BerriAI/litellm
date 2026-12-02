@@ -12,7 +12,7 @@ use litellm_cost::bound::{
     BoundModel, BoundPolicy, BoundQuery, CostShape, FlatSource, GroupRates, RequestCaps,
 };
 use litellm_cost::candidates::{
-    PricingRows, PricingTable, TokenCall, price_token_call, priced_ref, pricing_rows,
+    Call, PricingRows, PricingTable, price_call, priced_ref, pricing_rows,
 };
 use litellm_cost::price::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_cost::rates::{Pricing, RatesQuery};
@@ -117,24 +117,25 @@ fn margin_rule(rule: &Value) -> MarginRule {
     }
 }
 
-/// Prices a token call, `None` when the core leaves it to Python
+/// Prices a call, `None` when the core leaves it to Python
 pub(crate) fn price<V: CatalogView + ?Sized>(
     py: Python<'_>,
     lookup: &CostLookup<'_, V>,
     document: &Bound<'_, PyAny>,
     row: Option<&Bound<'_, PyMapping>>,
 ) -> PyResult<Option<RustReceipt>> {
-    let call: TokenCall = from_py_argument(document)?;
+    let call: Call = from_py_argument(document)?;
     let row = row.map(row_fields).transpose()?;
     let per_call =
         row.map(|fields| move |provider: &str| LoweredRow::lower(Arc::new(fields), provider));
-    price_token_call(lookup, call, per_call)
+    price_call(lookup, call, per_call)
+        .into_receipt()
         .map(|receipt| RustReceipt::new(py, &receipt))
         .transpose()
 }
 
 /// The Messages route's pricing over the snapshot taken when the call was set up. Each call reads that snapshot
-/// through one `CostLookup`, and `litellm_inference_messages::price_call` reads the call the way `completion_cost`
+/// through one `CostLookup`, and `litellm_inference_messages::price_messages_call` reads the call the way `completion_cost`
 /// reads a Rust `/v1/messages` result in Python
 pub(crate) struct RoutePricing {
     snapshot: Arc<CostSnapshot>,
@@ -149,7 +150,7 @@ impl RoutePricing {
 impl litellm_inference_messages::Pricing for RoutePricing {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
         self.snapshot.lookup(|lookup| {
-            litellm_inference_messages::price_call(lookup, call, jiff::Timestamp::now())
+            litellm_inference_messages::price_messages_call(lookup, call, jiff::Timestamp::now())
         })
     }
 }

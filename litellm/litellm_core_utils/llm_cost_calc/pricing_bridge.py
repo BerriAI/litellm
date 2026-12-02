@@ -67,6 +67,7 @@ class AdjustFacts(TypedDict):
 
 class _PriceDocument(TypedDict):
     named: ReadOnly[CallFacts | ModelFacts]
+    kind: ReadOnly[Literal["tokens"]]
     usage: ReadOnly[PricedUsage]
     requested_model: ReadOnly[str | None]
     service_tier: ReadOnly[str | None]
@@ -125,6 +126,7 @@ def price(
 ) -> RustReceipt | None:
     document: Final = _PriceDocument(
         named=named,
+        kind="tokens",
         usage=usage,
         requested_model=requested_model,
         service_tier=service_tier,

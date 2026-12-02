@@ -2,17 +2,17 @@ The price vocabulary (meter, band, channel, `When`, `Billing`) is explained in [
 
 ## Layout
 
-- `price`, `bound` and `rates` are the three entry points, and `RowSource` (`row.rs`) is the only way they reach a row. `candidates::PricingRows` implements it over the rows a catalog's `PricingTable` hands over, so this crate never reads the cost map, never merges rows and holds no provider list beyond the pricing rules it ports
+- Hosts price a call through `candidates::price_call`, estimate a budget hold through `bound` and read rates through `rates`, and `RowSource` (`row.rs`) is the only way any of them reaches a row. `calculate` and `Prices::quote` price one row the caller already holds, for Python's `RustPrices`. `candidates::PricingRows` implements it over the rows a catalog's `PricingTable` hands over, so this crate never reads the cost map, never merges rows and holds no provider list beyond the pricing rules it ports
 - `engine.rs` hands each `PriceQuery` kind to its handler module. A kind or case without a handler answers `Unpriced::NotPorted`, and only then may the caller price it the old way
 - `tokens.rs` and `tokens/` port the token path of `completion_cost`: `rule.rs` for what each provider branch of `cost_per_token` adds, `breakdown.rs` for the values main stores beside the total, `custom.rs` for `custom_cost_per_token`
 - `adjust.rs` ports the discount and margin config. Rules keep the order the config wrote them in
-- `candidates/` is completion_cost's candidate walk for the `/v1/messages` Claude providers (`CostProvider`): which names to try in which order, deployment rows by id, which provider to bill as, and when main would price another way (`AfterRows::Deferred` with its `RustRefusal`, so Python keeps pricing it). Rows before a deferral are still tried first, because main tries them first. It reads a catalog only through `CandidateTable` and `PricingTable`, which model-catalog implements, so this crate never depends on model-catalog. `candidates::priced` is the token-call entry point every host calls with a `TokenCall`: it walks the candidates, fetches their rows into `PricingRows` (the `RowSource`) and prices the query. A row the caller passes for one call is lowered by the host and added with `with_per_call`. Its parity tests run in model-catalog (`resolve/tests/candidate_walk.rs`), the only place both are visible
+- `candidates/` is completion_cost's candidate walk for the `/v1/messages` Claude providers (`CostProvider`): which names to try in which order, deployment rows by id, which provider to bill as, and when main would price another way (`AfterRows::Deferred` with its `RustRefusal`, so Python keeps pricing it). Rows before a deferral are still tried first, because main tries them first. It reads a catalog only through `CandidateTable` and `PricingTable`, which model-catalog implements, so this crate never depends on model-catalog. `candidates::price_call` is the entry point every host calls with a `Call`: it walks the candidates, fetches their rows into `PricingRows` (the `RowSource`), builds the `PriceQuery` and answers its `PriceOutcome`, `Unpriced::Refused` naming the `RustRefusal` when the walk hands the call to Python. A row the caller passes for one call is lowered by the host and added with `with_per_call`. Its parity tests run in model-catalog (`resolve/tests/candidate_walk.rs`), the only place both are visible
 
 ## Scope
 
 - The crate has two reaches
   - Pricing one row the caller already chose (`calculate`, `Prices::quote`). Python's `generic_cost_per_token` calls these through `RustPrices` for every provider's token call
-  - Choosing the row as well (`candidates::price_token_call`, the port of `completion_cost`'s name walk). Only token calls to the Claude providers in `CostProvider` reach it: the gateway's `/v1/messages`, and Python's chat completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai` and `azure_ai` through `rust_priced_cost`, unless a `RustRefusal` hands the call back
+  - Choosing the row as well (`candidates::price_call`, the port of `completion_cost`'s name walk). Only token calls to the Claude providers in `CostProvider` reach it: the gateway's `/v1/messages`, and Python's chat completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai` and `azure_ai` through `rust_priced_cost`, unless a `RustRefusal` hands the call back
 - Every other call kind (image, video, audio, OCR, rerank, embeddings and the rest) is priced by Python's own walk and calculators. Every `PriceQuery` kind but `Tokens` answers `NotPorted`
 - The two walks read rates differently, on purpose until a call kind moves
   - The walk here counts a row as priced when it lists a `Charge::Call` price (`Meter::charge`)
@@ -21,9 +21,10 @@ The price vocabulary (meter, band, channel, `When`, `Billing`) is explained in [
 
 ## Plan
 
-1. One call shape for every kind: a single `Usage` enum (`Tokens`, then each ported kind) that both the host-facing `Call` and `PriceQuery` hold, one `price_call` entry point that returns the `PriceOutcome`, and no placeholder kinds
-2. OCR moves next. It picks its row by whether the row lists an OCR price, never by the Claude walk, and reads each OCR price from the call's own prices, then the deployment's row, then the catalog row, as `ocr_cost` does. Python then calls Rust for OCR and `ocr_cost` is deleted
-3. Each later kind follows the same way, with its own row question built on `Charge` and the meters it bills. Python's `_is_rate_field` goes once no Python walk is left that reads it
+1. Done: one call shape for every kind. `CallKind` is the only enum of kinds, tagged by the call and its pricing rule rather than by what it measured, holding what the host reported and the facts that rule reads (`Tokens { requested_model, usage }` today). Both the host's `Call` and the engine's `PriceQuery` hold it, `Kind` is derived from it, and `engine::price` matches it exhaustively
+2. Next, one usage type keyed by `Meter` for every kind, merging `TokenUsage` and `usage::Usage`, with the band, speed, geo and search context beside the quantities, since one call can bill several meters (tokens and images, audio tokens and voice seconds)
+3. OCR moves next, as `CallKind::Ocr` over OCR meters. It picks its row by whether the row lists an OCR price, never by the Claude walk, and reads each OCR price from the call's own prices, then the deployment's row, then the catalog row, as `ocr_cost` does. Python then calls Rust for OCR and `ocr_cost` is deleted
+4. Each later kind follows the same way, with its own row question built on `Charge` and the meters it bills. Python's `_is_rate_field` goes once no Python walk is left that reads it
 
 ## Parity fixtures
 

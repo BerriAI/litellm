@@ -80,7 +80,7 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 - `Catalog` is a `CatalogView` with no registrations, which is how the Rust host prices through the same path
 - A row is lowered with `litellm_provider` replaced by the billed provider, as `RustPrices` does
 
-`pricing.rs` makes `CostLookup` litellm-cost's `PricingTable`: each row lowered for its billed provider, `row_at` and the context's `CostConfig`. `LoweredRow` is the core's `LoweredRow`, and its `RowFacts` (mode, max tokens, how main's `float()` reads `provider_specific_entry`, the raw keys the auth checks read) are read off the fields when the row is lowered. Which rows a query reads, and how they bill, is litellm-cost's (`candidates::priced`, `PricingRows`)
+`pricing.rs` makes `CostLookup` litellm-cost's `PricingTable`: each row lowered for its billed provider, `row_at` and the context's `CostConfig`. `LoweredRow` is the core's `LoweredRow`, and its `RowFacts` (mode, max tokens, how main's `float()` reads `provider_specific_entry`, the raw keys the auth checks read) are read off the fields when the row is lowered. Which rows a query reads, and how they bill, is litellm-cost's (`candidates::price_call`, `PricingRows`)
 
 ## Copied from main, fix later
 

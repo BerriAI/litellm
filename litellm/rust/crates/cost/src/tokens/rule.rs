@@ -13,7 +13,7 @@ use crate::price::{
     Band, Channel, InputUnit, Meter, OutputUnit, SearchContextSize, ServiceTier, Uplift, WallClock,
 };
 use crate::priced::Quantity;
-use crate::query::{Basis, Candidate, Kind, Provider, TokenUsage, TokensQuery};
+use crate::query::{Basis, Candidate, Kind, Provider, TokenUsage};
 use crate::quote::Quote;
 use crate::row::{LoweredRow, Provenance, ProviderEntry, RowRef};
 
@@ -55,13 +55,14 @@ impl Rule {
         at: &RowRef,
         row: &impl LoweredRow,
         lookup: Lookup,
-        query: &TokensQuery,
+        usage: &TokenUsage,
+        requested_model: Option<&str>,
     ) -> Result<Self, Kind> {
         if bills_seconds(row) {
             return Err(Kind::Tokens);
         }
         let model = &*candidate.model;
-        let web_search = query.usage.web_search.is_some();
+        let web_search = usage.web_search.is_some();
         match &candidate.provider {
             Provider::Anthropic => Ok(Self::Anthropic),
             Provider::Bedrock => Ok(Self::Bedrock {
@@ -77,11 +78,7 @@ impl Rule {
             }
             Provider::VertexAi => Ok(Self::Vertex),
             Provider::AzureAi
-                if is_model_router(model)
-                    || query
-                        .requested_model
-                        .as_deref()
-                        .is_some_and(is_model_router) =>
+                if is_model_router(model) || requested_model.is_some_and(is_model_router) =>
             {
                 Err(Kind::Tokens)
             }
@@ -225,9 +222,7 @@ mod tests {
 
     use super::*;
     use crate::query::WebSearchUse;
-    use crate::testing::{
-        BASE, TestRow, call, candidate, over, prices, row_ref, text_row, tokens_query,
-    };
+    use crate::testing::{BASE, TestRow, call, candidate, over, prices, row_ref, text_row};
 
     fn search(requests: u64, context: Option<SearchContextSize>) -> TokenUsage {
         TokenUsage {
@@ -318,13 +313,13 @@ mod tests {
         row: &TestRow,
         usage: TokenUsage,
     ) -> Result<Rule, Kind> {
-        let query = tokens_query(provider.clone(), model, usage);
         Rule::new(
             &candidate(provider, model),
             &row_ref(model),
             row,
             Lookup::Catalog,
-            &query,
+            &usage,
+            None,
         )
     }
 
@@ -409,16 +404,14 @@ mod tests {
     #[rstest]
     fn an_azure_ai_call_the_client_sent_to_the_model_router_is_left_to_python() {
         let row = text_row(1.0, 1.0);
-        let query = TokensQuery {
-            requested_model: Some("azure_ai/model-router".into()),
-            ..tokens_query(Provider::AzureAi, "gpt-5", TokenUsage::default())
-        };
+
         let rule = Rule::new(
             &candidate(Provider::AzureAi, "gpt-5"),
             &row_ref("gpt-5"),
             &row,
             Lookup::Catalog,
-            &query,
+            &TokenUsage::default(),
+            Some("azure_ai/model-router"),
         );
         assert_eq!(rule, Err(Kind::Tokens));
     }

@@ -10,7 +10,7 @@
 //!    `MessagesSettings.pricing` to [`priced_as`], or `None` to leave it unpriced.
 //! 3. The route (`inference-messages` `handler.rs`, `execute` and `execution_facts`) settles a
 //!    `Cost`: the provider's own figure, a cache hit, a message body it prices now through
-//!    `Pricing::price` (this module's `price_call` over the cost map), or a `StreamMeter` for a
+//!    `Pricing::price` (`price_messages_call` over this module's cost map), or a `StreamMeter` for a
 //!    stream. Anything it cannot price stays `Deferred`.
 //! 4. `Recorder::result_ready` (`record/attempt.rs`) keeps that cost in the attempt's
 //!    `AttemptRecord`, and only the served attempt's record reaches the call's record.
@@ -33,7 +33,9 @@ use litellm_auth::VertexParams;
 use litellm_cost::adjust::CostConfig;
 use litellm_cost::receipt::Receipt;
 use litellm_inference::Error as InferenceError;
-use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity, price_call};
+use litellm_inference_messages::{
+    OutputCount, PricedCall, Pricing, PricingIdentity, price_messages_call,
+};
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
 use litellm_model_catalog::{
@@ -117,7 +119,7 @@ impl Pricing for CostMapPricing {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
         let read = self.read();
         let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
-        price_call(&lookup, call, jiff::Timestamp::now())
+        price_messages_call(&lookup, call, jiff::Timestamp::now())
     }
 
     fn output_count(&self) -> Option<&dyn OutputCount> {
