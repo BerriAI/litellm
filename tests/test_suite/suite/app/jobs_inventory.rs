@@ -170,8 +170,8 @@ fn a3_10_cells(design: &str, number: u8) -> (String, String, String) {
         {
             return (
                 (*cells.get(2).unwrap_or(&"")).to_owned(),
-                (*cells.get(5).unwrap_or(&"")).to_owned(),
                 (*cells.get(4).unwrap_or(&"")).to_owned(),
+                (*cells.get(5).unwrap_or(&"")).to_owned(),
             );
         }
     }
