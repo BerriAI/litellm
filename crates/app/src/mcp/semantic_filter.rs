@@ -410,6 +410,7 @@ fn run_of(
         rewrite,
         reject: None,
         response_headers: Vec::new(),
+        carry: None,
     }
 }
 

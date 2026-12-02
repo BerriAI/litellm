@@ -128,27 +128,6 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
     (denominator > 0.0 && value.is_finite()).then_some(value.clamp(-1.0, 1.0))
 }
 
-/// The names of the `top_k` candidates most similar to `query`, best first, that reach
-/// `threshold`. A candidate whose vector cannot be compared is left out.
-pub fn select_top_k(
-    query: &[f32],
-    candidates: &[(String, Vec<f32>)],
-    top_k: usize,
-    threshold: f32,
-) -> Vec<String> {
-    let mut scored: Vec<(&str, f32)> = candidates
-        .iter()
-        .filter_map(|(name, vector)| Some((name.as_str(), cosine(query, vector)?)))
-        .filter(|(_, score)| *score >= threshold)
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    scored
-        .into_iter()
-        .take(top_k)
-        .map(|(name, _)| name.to_owned())
-        .collect()
-}
-
 impl SemanticFilterSettings {
     /// The settings an organization runs under when its stored override is read against the
     /// current platform setting: a platform change that narrows after the override was written

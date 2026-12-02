@@ -547,6 +547,7 @@ fn embedding_run(group: ModelGroupId, deployment: DeploymentId, tokens: u64) -> 
         rewrite: None,
         reject: None,
         response_headers: Vec::new(),
+        carry: None,
     }
 }
 
