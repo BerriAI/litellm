@@ -5383,6 +5383,32 @@ def test_ai_studio_forwards_a_zero_thinking_budget_when_allowed_or_before_a_gemi
     assert optional_params["thinkingConfig"]["thinkingBudget"] == 0
 
 
+_LOGPROBS_FIELDS: Final = MappingProxyType({"responseLogprobs": True, "logprobs": 3})
+
+
+def _mapped_retired_logprobs(drop_params: bool) -> Mapping[str, object]:
+    return GoogleAIStudioGeminiConfig().map_openai_params(
+        non_default_params={"logprobs": True, "top_logprobs": 3},
+        optional_params={},
+        model="gemini-2.5-zeta",
+        drop_params=drop_params,
+    )
+
+
+@pytest.mark.parametrize(
+    ("successor_row", "expected_under_drop_params"),
+    [({"supports_logprobs": False}, {}), ({}, dict(_LOGPROBS_FIELDS))],
+    ids=["successor-refuses-logprobs", "successor-takes-logprobs"],
+)
+def test_drop_params_drops_logprobs_for_a_retired_ai_studio_model_only_when_its_gemini_3_successor_refuses_them(
+    successor_row: dict[str, object], expected_under_drop_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _retire_to_gemini_3_successor(monkeypatch, successor_row)
+
+    assert _mapped_retired_logprobs(drop_params=True) == expected_under_drop_params
+    assert _mapped_retired_logprobs(drop_params=False) == dict(_LOGPROBS_FIELDS)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drop_params", [False, True])
 async def test_google_ai_studio_forwards_seed_to_generation_config(drop_params: bool):

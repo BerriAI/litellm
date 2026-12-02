@@ -1564,9 +1564,15 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["include_server_side_tool_invocations"] = True
                 return
 
+    def _drops_logprobs(self, model: str, drop_params: bool, allowed_openai_params: Sequence[str]) -> bool:
+        if not drops_unsupported_params(drop_params) or {"logprobs", "top_logprobs"} & set(allowed_openai_params):
+            return False
+        rows: Final = cast(Mapping[str, Mapping[str, object]], litellm.model_cost)  # cast-ok: JSON rows by model id
+        return rows.get(f"{self._route}/{model.split('/')[-1]}", {}).get("supports_logprobs") is False
+
     def _forwards_penalty(
         self, param: str, *, nonzero: bool, model: str, drop_params: bool, allowed_openai_params: Sequence[str]
-    ) -> bool:
+    ) -> bool | UnsupportedParamsError:
         return self._supports_penalty_parameters(model)
 
     def _served_thinking_config(
@@ -1638,8 +1644,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             cast(Mapping[str, object], optional_params),  # cast-ok: map_openai_params keys request params by name
         )
         pins_fit: Final = self._schema_pins_fit(typed_request_params, model, keeps_search_tools_with_functions)
+        drops_logprobs: Final = self._drops_logprobs(model, drop_params, allowed_openai_params)
         gemini_sampling_params_warned: bool = False
         for param, value in request_params.items():
+            if param in ("logprobs", "top_logprobs") and drops_logprobs:
+                continue
             if param == "temperature":
                 if VertexGeminiConfig._is_gemini_3_or_newer(model):
                     if value is not None and value < 1.0:
@@ -1697,14 +1706,19 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     value=value, optional_params=optional_params, model=model, pin_consts=pins_fit
                 )
             elif param in ("frequency_penalty", "presence_penalty"):
-                if self._forwards_penalty(
+                match self._forwards_penalty(
                     param,
                     nonzero=value not in (None, 0),
                     model=model,
                     drop_params=drop_params,
                     allowed_openai_params=allowed_openai_params,
                 ):
-                    optional_params[param] = value
+                    case UnsupportedParamsError() as unsupported:
+                        raise unsupported
+                    case True:
+                        optional_params[param] = value
+                    case False:
+                        pass
             elif param == "logprobs":
                 optional_params["responseLogprobs"] = value
             elif param == "top_logprobs":
