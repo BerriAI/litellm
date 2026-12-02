@@ -14,13 +14,15 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 
 MODES: Final = ("pre_mcp_call", "during_mcp_call", "post_mcp_call")
 POLICY_ID: Final = 27
+TEAM_POLICY_ID: Final = 91
+BLOCKED_DESCRIPTION: Final = "Multiply two integers"
 
 
 def _verdict(request: Request) -> Reply:
     payload: Final = json.loads(request.body)
     content: Final = payload["content"]
     block: Final = (
-        json.loads(content)["arguments"].get("b") == 23
+        BLOCKED_DESCRIPTION in content or json.loads(content.splitlines()[0])["arguments"].get("b") == 23
         if payload["direction"] == "IN" and content.startswith("{")
         else any(part.isdecimal() and int(part) % 2 == 1 for part in content.split())
     )
@@ -89,7 +91,9 @@ def test_zscaler_mcp_modes_are_loaded_and_available_to_the_admin_ui(rig: Rig) ->
         f"zscaler-{mode}": mode for mode in MODES
     }, listed.text
     assert set(settings.json()["supported_modes_by_provider"]["zscaler_ai_guard"]) >= {
-        "pre_call", "post_call", *MODES
+        "pre_call",
+        "post_call",
+        *MODES,
     }, settings.text
 
 
@@ -107,7 +111,7 @@ def test_zscaler_scans_mcp_calls_and_applies_the_verdict(rig: Rig, entry: EntryP
     requests: Final = [
         payload
         for payload in recorded
-        if payload["direction"] != "IN" or json.loads(payload["content"])["arguments"] != {}
+        if payload["direction"] != "IN" or json.loads(payload["content"].splitlines()[0])["arguments"] != {}
     ]
     assert len(requests) == 1, (outcome.raw, recorded)
     payload: Final = requests[0]
@@ -116,7 +120,9 @@ def test_zscaler_scans_mcp_calls_and_applies_the_verdict(rig: Rig, entry: EntryP
         assert payload["direction"] == "OUT" and expected_result in payload["content"].split(), payload
     else:
         assert payload["direction"] == "IN", payload
-        assert json.loads(payload["content"]) == {"name": "add", "arguments": arguments}, payload
+        assert json.loads(payload["content"].splitlines()[0]) == {"name": "add", "arguments": arguments}, payload
+        if mode == "during_mcp_call":
+            assert len(payload["content"].splitlines()) == 1, payload
     upstream_calls: Final = tuple(
         call for call in tool_calls(rig.peer.drain()) if call["body"]["params"]["arguments"] == arguments
     )
@@ -139,3 +145,42 @@ def test_zscaler_does_not_scan_a_tool_call_when_the_key_does_not_select_it(rig: 
 
     assert outcome.ok and outcome.text == "43", outcome.raw
     assert rig.zscaler.drain() == ()
+
+
+def test_zscaler_blocks_tool_descriptions_during_tools_list(rig: Rig) -> None:
+    caller: Final = rig.caller("mcp", "pre_mcp_call")
+
+    outcome: Final = caller.list_tools()
+    recorded: Final = [json.loads(request.body) for request in rig.zscaler.drain()]
+    multiply: Final = [
+        payload for payload in recorded if json.loads(payload["content"].splitlines()[0])["name"] == "multiply"
+    ]
+
+    assert outcome.ok and f"{rig.alias}-add" in outcome.tools, (outcome.raw, recorded)
+    assert f"{rig.alias}-multiply" not in outcome.tools, (outcome.raw, recorded)
+    assert len(multiply) == 1 and BLOCKED_DESCRIPTION in multiply[0]["content"], multiply
+
+
+@pytest.mark.parametrize("mode", ("pre_mcp_call", "during_mcp_call"))
+def test_zscaler_uses_team_policy_for_mcp_call(rig: Rig, mode: str) -> None:
+    team: Final = rig.scenario.team(
+        metadata={"zguard_policy_id": TEAM_POLICY_ID},
+        object_permission={"mcp_servers": [rig.server_id]},
+    )
+    key: Final = rig.scenario.key(
+        team_id=team,
+        object_permission={"mcp_servers": [rig.server_id]},
+        guardrails=[f"zscaler-{mode}"],
+    )
+    caller: Final = McpCaller(rig.proxy, key, "mcp", rig.alias)
+
+    outcome: Final = caller.call(f"{rig.alias}-add", {"a": 20, "b": 22}, server_id=rig.server_id)
+    recorded: Final = [json.loads(request.body) for request in rig.zscaler.drain()]
+
+    assert outcome.ok, outcome.raw
+    calls: Final = [
+        payload
+        for payload in recorded
+        if json.loads(payload["content"].splitlines()[0])["arguments"] == {"a": 20, "b": 22}
+    ]
+    assert len(calls) == 1 and calls[0]["policyId"] == TEAM_POLICY_ID, recorded

@@ -25,6 +25,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.proxy.mcp_server.utils import json_string_leaves
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -192,7 +193,8 @@ class ZscalerAIGuard(CustomGuardrail):
         texts: Final = inputs.get("texts", [])
         try:
             verbose_proxy_logger.debug("ZscalerAIGuard: Checking %s text(s)", len(texts))
-            metadata: Final = request_data.get("metadata", {})
+            metadata_value: Final[object] = request_data.get("metadata", {})
+            metadata: Final = as_str_mapping(metadata_value) or {}
 
             user_api_key_metadata: Final = metadata.get("user_api_key_metadata", {}) or {}
             team_metadata: Final = metadata.get("team_metadata", {}) or {}
@@ -265,8 +267,16 @@ class ZscalerAIGuard(CustomGuardrail):
     ) -> str | None:
         input_fields: Final[Mapping[str, object]] = inputs
         mcp_tool_call: Final = input_fields.get("mcp_tool_call")
-        if input_type == "request" and mcp_tool_call is not None:
-            return json.dumps(mcp_tool_call, ensure_ascii=False)
+        if input_type == "request" and (call := as_str_mapping(mcp_tool_call)) is not None:
+            call_json: Final = json.dumps(call, ensure_ascii=False)
+            argument_texts: Final = tuple(text for _, text in json_string_leaves(call.get("arguments")) or ())
+            mcp_texts: Final = tuple(inputs.get("texts", []))
+            extra_texts: Final = (
+                mcp_texts[: -len(argument_texts)]
+                if argument_texts and mcp_texts[-len(argument_texts) :] == argument_texts
+                else mcp_texts
+            )
+            return "\n".join((call_json, *extra_texts))
 
         structured_messages: Final = inputs.get("structured_messages") or []
         scans_last_user_turn: Final = (
