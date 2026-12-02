@@ -793,7 +793,8 @@ def filter_exceptions_from_params(
     Args:
         data: The data structure to filter (dict, list, or any other type)
         max_depth: Maximum recursion depth to prevent infinite loops
-        keep_none_under: Keys whose dict values keep their None entries, such as JSON schemas where null is data
+        keep_none_under: Keys that keep a None value, and None entries inside a list value, such as the
+            enum and default keywords of a JSON schema where null is data
 
     Returns:
         Filtered data structure with Exception and callable objects removed, or None if the
@@ -802,21 +803,20 @@ def filter_exceptions_from_params(
     return _filter_exceptions_from_params(data, max_depth, keep_none_under, keep_none=False)
 
 
+def _is_unserializable(value: object) -> bool:
+    return (
+        isinstance(value, Exception)
+        or (callable(value) and not isinstance(value, type))
+        or type(value).__name__ in ("Logging", "LiteLLMLoggingObj", "Router")
+    )
+
+
 def _filter_exceptions_from_params(
     data: object, max_depth: int, keep_none_under: frozenset[str], keep_none: bool
 ) -> object:
     if max_depth <= 0:
         return data
-
-    # Skip exception objects
-    if isinstance(data, Exception):
-        return None
-    # Skip callable objects (functions, methods, lambdas) but not classes (type objects)
-    if callable(data) and not isinstance(data, type):
-        return None
-    # Skip known non-serializable object types (Logging, Router, etc.)
-    obj_type_name: Final = type(data).__name__
-    if obj_type_name in ["Logging", "LiteLLMLoggingObj", "Router"]:
+    if _is_unserializable(data):
         return None
 
     if isinstance(data, dict):
@@ -827,10 +827,12 @@ def _filter_exceptions_from_params(
                 continue
             try:
                 filtered = _filter_exceptions_from_params(
-                    v, max_depth - 1, keep_none_under, keep_none or (k in keep_none_under and isinstance(v, dict))
+                    v, max_depth - 1, keep_none_under, keep_none or (k in keep_none_under and not isinstance(v, dict))
                 )
-                if filtered is not None or (keep_none and v is None):
+                if filtered is not None:
                     result[k] = filtered
+                elif v is None and (keep_none or k in keep_none_under):
+                    result[k] = None
             except Exception:
                 # Skip values that cause errors during filtering
                 continue
