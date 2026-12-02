@@ -11,6 +11,7 @@ use litellm_app::config::{ReloadConfig, Reloader, SnapshotHandle};
 use litellm_app::guardrails::resolver::{
     DriverFacts, GuardrailResolver, ManifestDrivers, NoPolicySource,
 };
+use litellm_app::providers::aliases::{AliasTable, AliasedSource, CapabilitySwitches};
 use litellm_app::{OsRandom, SystemClock};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
@@ -69,7 +70,7 @@ pub(crate) struct GuardrailWorld {
     pub(crate) group: ModelGroupId,
     pub(crate) deployment: DeploymentId,
     pub(crate) other_deployment: DeploymentId,
-    reloader: Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>,
+    reloader: Reloader<AliasedSource<PgSnapshotSource>, PgCatalogStore, SystemClock>,
     pub(crate) handle: SnapshotHandle,
 }
 
@@ -111,6 +112,11 @@ async fn tenant(pool: &PgPool, name: &str) -> Tenant {
 
 impl GuardrailWorld {
     pub(crate) async fn new(case: &str) -> GuardrailWorld {
+        GuardrailWorld::new_with(case, CapabilitySwitches::default()).await
+    }
+
+    /// A world whose snapshots pass through the capability switches, as the server's do.
+    pub(crate) async fn new_with(case: &str, switches: CapabilitySwitches) -> GuardrailWorld {
         let db = TestDb::fresh(case).unwrap();
         let pool = db.pool().await.unwrap();
         let cfg = PoolsConfig {
@@ -166,11 +172,15 @@ impl GuardrailWorld {
             ModelFixture::deployment(&pool, group, "openai", &endpoint, "model-two", &params)
                 .await
                 .unwrap();
-        let source = PgSnapshotSource::new(
-            &pools,
-            SecretValue::new(db.url()),
-            format!("litellm-test-guardrail-listen-{}", Ulid::new()),
-        );
+        let source = AliasedSource::new(
+            PgSnapshotSource::new(
+                &pools,
+                SecretValue::new(db.url()),
+                format!("litellm-test-guardrail-listen-{}", Ulid::new()),
+            ),
+            AliasTable::default(),
+        )
+        .with_switches(switches);
         let catalog = PgCatalogStore::new(&pools, Arc::new(UlidGen));
         let (mut reloader, handle) = Reloader::new(
             source,
