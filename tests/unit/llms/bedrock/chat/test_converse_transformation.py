@@ -12350,7 +12350,8 @@ _SCHEMA_WITH_NULLS: Final = {
     "required": None,
     "properties": {
         "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "description": None},
-        "status": {"enum": ["open", "closed", None]},
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None, "enum": None, "examples": None},
         "removed": None,
     },
 }
@@ -12400,8 +12401,9 @@ def test_bedrock_converse_schema_keeps_null_values_and_drops_null_keywords(
     schema: Final = sent_schema(request)
     assert schema["properties"] == {
         "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
-        "status": {"enum": ["open", "closed", None]},
-    }, f"null enum and default values must reach Bedrock while null keywords are dropped, got {schema!r}"
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None},
+    }, f"null values must reach Bedrock while null keywords like a null enum are dropped, got {schema!r}"
     assert None not in schema.values(), f"a null schema keyword must not reach Bedrock, got {schema!r}"
 
 

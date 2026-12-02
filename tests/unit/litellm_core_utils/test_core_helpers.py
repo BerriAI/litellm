@@ -181,6 +181,8 @@ def test_filter_exceptions_from_params_keeps_none_only_as_values_of_named_keys()
         "properties": {
             "note": {"anyOf": note_type, "default": None, "description": None},
             "status": {"enum": ["open", None], "examples": [None]},
+            "priority": {"const": None, "enum": None, "examples": None},
+            "tags": {"default": [None]},
             "label": {"enum": [{"text": None}]},
             "default": {"type": "string", "description": None},
             "removed": None,
@@ -193,7 +195,9 @@ def test_filter_exceptions_from_params_keeps_none_only_as_values_of_named_keys()
         "leaked_callback": print,
     }
 
-    kept: Final = filter_exceptions_from_params(params, keep_none_under=frozenset({"enum", "default", "examples"}))
+    kept: Final = filter_exceptions_from_params(
+        params, keep_none_under=frozenset({"enum", "examples"}), keep_none_at=frozenset({"const", "default"})
+    )
     dropped: Final = filter_exceptions_from_params(params)
 
     def sent(properties: dict[str, object]) -> dict[str, object]:
@@ -204,6 +208,8 @@ def test_filter_exceptions_from_params_keeps_none_only_as_values_of_named_keys()
         {
             "note": {"anyOf": note_type, "default": None},
             "status": {"enum": ["open", None], "examples": [None]},
+            "priority": {"const": None},
+            "tags": {"default": [None]},
             "label": {"enum": [{"text": None}]},
             "default": {"type": "string"},
         }
@@ -212,6 +218,8 @@ def test_filter_exceptions_from_params_keeps_none_only_as_values_of_named_keys()
         {
             "note": {"anyOf": note_type},
             "status": {"enum": ["open"], "examples": []},
+            "priority": {},
+            "tags": {"default": []},
             "label": {"enum": [{}]},
             "default": {"type": "string"},
         }

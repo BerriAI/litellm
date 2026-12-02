@@ -168,7 +168,8 @@ _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _TOOLS_AS_RECEIVED: Final = TypeAdapter(list[object])
 _SCHEMA_PARAMS: Final = frozenset({"tools", "output_config"})
-_SCHEMA_VALUE_KEYS: Final = frozenset({"enum", "const", "default", "examples"})
+_SCHEMA_LIST_KEYS: Final = frozenset({"enum", "examples"})
+_SCHEMA_VALUE_KEYS: Final = frozenset({"const", "default"})
 CLAUDE_ON_BEDROCK_INVOKE_REMEDY: Final = " This model runs tool search on Bedrock through `bedrock/invoke/<model>`."
 _DEPLOYMENT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
@@ -246,7 +247,9 @@ def _params_without_exceptions(optional_params: Mapping[str, object]) -> Mapping
     )
     schema_params: Final = _JSON_OBJECT.validate_python(
         filter_exceptions_from_params(
-            {k: v for k, v in optional_params.items() if k in _SCHEMA_PARAMS}, keep_none_under=_SCHEMA_VALUE_KEYS
+            {k: v for k, v in optional_params.items() if k in _SCHEMA_PARAMS},
+            keep_none_under=_SCHEMA_LIST_KEYS,
+            keep_none_at=_SCHEMA_VALUE_KEYS,
         )
     )
     return {**params, **schema_params}
