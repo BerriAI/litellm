@@ -88,6 +88,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) request_id: RequestId,
     pub(super) controls: RequestControls,
     pub(super) client_headers: ClientHeaders,
+    /// The `User-Agent` the client sent, for tag routing; never forwarded upstream.
+    pub(super) user_agent: Option<String>,
     pub(super) policy: CallPolicy,
     pub(super) requested: ResolvedModel,
     pub(super) requested_name: String,
@@ -278,6 +280,14 @@ pub(super) type FreezeOrigin<'a> = (
     Option<InternalCall>,
     &'a [(String, String)],
 );
+
+/// The `User-Agent` among the request headers.
+fn user_agent_of(headers: &[(String, String)]) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, value)| value.clone())
+}
 
 /// A call the gateway makes for another request (a guardrail, a classifier, an embedding, a
 /// judge). It skips authentication only: the gate, admission, hard budgets and rate limits apply
@@ -712,6 +722,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             prioritized: Arc::default(),
             meta,
             client_headers: origin.2,
+            user_agent: user_agent_of(origin.5),
             request_id: origin.0,
             identities: identities::<E>(&req, &controls),
             routing: RoutingControls {
