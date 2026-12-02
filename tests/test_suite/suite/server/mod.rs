@@ -15,7 +15,7 @@ mod p4_wiring;
 mod p5_tokenizer_wiring;
 pub(crate) mod p6_wiring;
 mod p8_wiring;
-mod p9_wiring;
+pub(crate) mod p9_wiring;
 mod probe;
 mod roles;
 mod seed;
