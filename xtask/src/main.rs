@@ -55,6 +55,7 @@ fn main() -> ExitCode {
         Some("zero-python") => zero_python_command(args.get(1..).unwrap_or_default()),
         Some("console-check") => console_command(false),
         Some("openapi") => openapi_command(args.get(1..).unwrap_or_default()),
+        Some("openapi-client") => openapi_client_command(args.get(1..).unwrap_or_default()),
         Some("console-build") => console_command(true),
         Some("deps") => deps_command(args.get(1..).unwrap_or_default()),
         Some("gen-integrations") => gen_integrations_command(args.get(1..).unwrap_or_default()),
@@ -512,6 +513,9 @@ const FORMULA_TEMPLATE: &str = "deploy/homebrew/litellm.rb";
 const RELEASE_FORMULA_USAGE: &str = "usage: xtask release-check formula --version <v> --checksums <file> (--out <file> [--template <file>] | --verify <file>)";
 
 fn release_check_command(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("client") {
+        return finish("release-check", run_client_check());
+    }
     let Some((_, flags)) = args.split_first().filter(|(sub, _)| *sub == "formula") else {
         eprintln!("{RELEASE_FORMULA_USAGE}");
         return ExitCode::from(2);
@@ -981,4 +985,45 @@ fn replay_gate_command(flags: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+const OPENAPI_CLIENT_USAGE: &str = "usage: xtask openapi-client [--check] [--spec <path>]";
+
+/// `openapi-client [--check] [--spec <path>]`: the operation table of `litellm-client`.
+fn openapi_client_command(flags: &[String]) -> ExitCode {
+    let mut check = false;
+    let mut spec = None;
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--check" => check = true,
+            "--spec" => spec = iter.next().map(std::path::PathBuf::from),
+            _ => {
+                eprintln!("{OPENAPI_CLIENT_USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match workspace_root() {
+        Ok(root) => finish(
+            "openapi-client",
+            xtask::openapi_client::run(&root, spec, check),
+        ),
+        Err(err) => {
+            eprintln!("xtask openapi-client: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `release-check client`: the client's major version follows the API major, and its workspace
+/// dependency closure is protocol and util only (design 8.27.1; publishing itself is deferred).
+fn run_client_check() -> Result<(), XtaskError> {
+    let root = workspace_root()?;
+    let metadata = cargo_metadata(&root)?;
+    let spec: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        root.join(xtask::openapi_client::DEFAULT_SPEC),
+    )?)?;
+    println!("{}", xtask::release_check::check_client_major(&metadata, &spec)?);
+    xtask::release_check::check_client_closure(&metadata)
 }

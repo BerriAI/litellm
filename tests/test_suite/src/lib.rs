@@ -28,6 +28,7 @@ pub mod redis;
 pub mod replay;
 pub mod runner_harness;
 pub mod sdk;
+pub mod sdk_replacement;
 pub mod sequencer_bench;
 pub mod server;
 pub mod sigv4;
