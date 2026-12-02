@@ -79,7 +79,7 @@ async def flush_accounting_deliveries(
         if result.deferred:
             record_deferred(result.deferred)
             verbose_proxy_logger.info(
-                "Accounting delivery left %d requests for the next flush after a lock timeout", result.deferred
+                "Accounting delivery left %d requests for a later flush after %s", result.deferred, result.error
             )
         if result.parked:
             verbose_proxy_logger.error(

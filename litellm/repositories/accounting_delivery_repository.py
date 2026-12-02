@@ -1,4 +1,5 @@
 import json
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -149,6 +150,7 @@ SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') + make_interval(secs => 10 * (0
 FROM deferred
 WHERE delivery.delivery_id = deferred.delivery_id"""
 _CONTENDED_GROUP_LIMIT: Final = 2
+_SPLIT_SECONDS: Final = 5.0
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
 _Claimer = TypeAliasType(
@@ -179,12 +181,16 @@ def _is_permanent_failure(error: Exception) -> bool:
     return isinstance(error, (ValueError, TypeError, KeyError)) or PrismaDBExceptionHandler.is_rejected_row_error(error)
 
 
+def _is_lock_timeout(error: Exception) -> bool:
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+    return PrismaDBExceptionHandler.is_lock_timeout_error(error)
+
+
 def _is_contention(error: Exception) -> bool:
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-    return PrismaDBExceptionHandler.is_lock_timeout_error(
-        error
-    ) or PrismaDBExceptionHandler.is_transaction_expired_error(error)
+    return _is_lock_timeout(error) or PrismaDBExceptionHandler.is_transaction_expired_error(error)
 
 
 def _one_lock_group(delivery: DeliveryProjection) -> tuple[str, ...]:
@@ -218,8 +224,9 @@ async def _apply(
 
 
 class AccountingDeliveryRepository:
-    def __init__(self, database: LedgerDatabase) -> None:
+    def __init__(self, database: LedgerDatabase, clock: Callable[[], float] = time.monotonic) -> None:
         self._database = database
+        self._clock = clock
 
     async def backlog(self) -> DeliveryBacklog:
         async with self._database.tx(timeout=_TIMEOUT) as transaction:
@@ -285,19 +292,21 @@ class AccountingDeliveryRepository:
         except Exception as error:  # noqa: BLE001  # roll back all destinations before recording a retry
             if not claimed:
                 raise
-            if not _is_contention(error) or any(row.attempts for row, _ in claimed):
-                return await self._record_failure(tuple(row for row, _ in claimed), error, max_attempts)
-            groups: Final = _lock_groups(claimed, lock_group)
-            if len(groups) == 1:
+            fresh_contention: Final = _is_contention(error) and not any(row.attempts for row, _ in claimed)
+            groups: Final = _lock_groups(claimed, lock_group) if fresh_contention else ()
+            if len(groups) > 1:
+                return _combined(tuple([result async for result in self._apply_groups(groups, apply, max_attempts)]))
+            if fresh_contention and _is_lock_timeout(error):
                 return await self._defer(claimed, error)
-            return _combined(tuple([result async for result in self._apply_groups(groups, apply, max_attempts)]))
+            return await self._record_failure(tuple(row for row, _ in claimed), error, max_attempts)
 
     async def _apply_groups(
         self, groups: tuple[tuple[_Claim, ...], ...], apply: _Apply[_Applied], max_attempts: int
     ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
+        deadline: Final = self._clock() + _SPLIT_SECONDS
         contended = 0  # rebind-ok: a lock wider than one group would cost every remaining group another lock wait
         for group in groups:
-            if contended >= _CONTENDED_GROUP_LIMIT:
+            if contended >= _CONTENDED_GROUP_LIMIT or self._clock() >= deadline:
                 yield DeliveryBatchResult(deferred=len(group))
                 continue
             result = await self._apply_group(group, apply, max_attempts)
@@ -313,7 +322,10 @@ class AccountingDeliveryRepository:
             rows: Final = _DELIVERIES.validate_python(await transaction.query_raw(_RECLAIM, tuple(projections)))
             return tuple((row, projections[row.delivery_id]) for row in rows), ()
 
-        return await self._apply_claimed(reclaim, apply, max_attempts, _one_lock_group)
+        try:
+            return await self._apply_claimed(reclaim, apply, max_attempts, _one_lock_group)
+        except Exception as error:  # noqa: BLE001  # earlier groups committed and still need their cache refresh
+            return DeliveryBatchResult(deferred=len(group), error=type(error).__name__)
 
     async def _defer(self, claimed: tuple[_Claim, ...], error: Exception) -> DeliveryBatchResult[Never]:
         async with self._database.tx(timeout=_TIMEOUT) as transaction:

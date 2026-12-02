@@ -46,7 +46,7 @@ def _instruments() -> _Instruments | None:
         ),
         deferred=Counter(
             "litellm_accounting_deferred_deliveries",
-            "SpendLogs deliveries left for the next flush after a lock timeout",
+            "SpendLogs deliveries left for a later flush, counted again each time a delivery is left",
         ),
     )
 
