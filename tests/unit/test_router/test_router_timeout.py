@@ -21,6 +21,7 @@ import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.router_api import ChangeSet
@@ -955,7 +956,11 @@ async def test_stream_ttft_chat_stall_falls_back_and_records_failure(
     response: Final = await router.acompletion(
         model="primary", messages=[{"role": "user", "content": "hi"}], stream=True
     )
-    assert "".join([chunk.choices[0].delta.content or "" async for chunk in response]) == "fallback"
+    answered_by: Final = (get_hidden_params(response) or {}).get("model_id")
+    deltas: Final = tuple([chunk.choices[0].delta async for chunk in response])
+    assert answered_by == "ttft-fallback"
+    assert deltas[0].content == "fallback"
+    assert "".join(delta.content or "" for delta in deltas) == "fallback"
     assert router.health().failures_this_minute("ttft-primary") == 1
 
 
@@ -1472,13 +1477,19 @@ async def test_stream_ttft_responses_holds_lifecycle_until_output_and_exempts_ba
     assert route.call_count == (1 if background else 2)
 
 
-def _ttft_reasoning_item_event(kind: str) -> bytes:
-    event: Final = {
-        "type": kind,
-        "output_index": 0,
-        "sequence_number": 1,
-        "item": {"type": "reasoning", "id": "rs-ttft", "summary": []},
-    }
+_TTFT_REASONING_ITEM: Final = {"type": "reasoning", "id": "rs-ttft", "summary": []}
+_TTFT_FUNCTION_CALL_ITEM: Final = {
+    "type": "function_call",
+    "id": "fc-ttft",
+    "call_id": "call-ttft",
+    "name": "lookup",
+    "arguments": "",
+    "status": "in_progress",
+}
+
+
+def _ttft_output_item_event(kind: str, item: Mapping[str, object] = _TTFT_REASONING_ITEM) -> bytes:
+    event: Final = {"type": kind, "output_index": 0, "sequence_number": 1, "item": item}
     return f"data: {json.dumps(event)}\n\n".encode()
 
 
@@ -1501,8 +1512,8 @@ async def test_stream_ttft_responses_counts_hidden_reasoning_items_as_no_output(
                     stream_clock,
                     (
                         (0.0, _ttft_response_event("response.created", "primary")),
-                        (0.01, _ttft_reasoning_item_event("response.output_item.added")),
-                        (0.01, _ttft_reasoning_item_event("response.output_item.done")),
+                        (0.01, _ttft_output_item_event("response.output_item.added")),
+                        (0.01, _ttft_output_item_event("response.output_item.done")),
                         (text_after, _ttft_response_event("response.output_text.delta", "primary")),
                         (0.0, _ttft_response_event("response.completed", "primary")),
                     ),
@@ -1523,6 +1534,47 @@ async def test_stream_ttft_responses_counts_hidden_reasoning_items_as_no_output(
     )
     assert tuple(event.delta for event in events if event.type == "response.output_text.delta") == (served,)
     assert route.call_count == (2 if served == "fallback" else 1)
+
+
+@pytest.mark.asyncio
+async def test_stream_ttft_responses_counts_a_tool_call_announcement_as_output(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    route: Final = respx_mock.post("https://ttft.invalid/v1/responses").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                stream=_TTFTByteStream(
+                    stream_clock,
+                    (
+                        (0.0, _ttft_response_event("response.created", "primary")),
+                        (0.01, _ttft_output_item_event("response.output_item.added", _TTFT_FUNCTION_CALL_ITEM)),
+                        (
+                            0.3,
+                            _ttft_output_item_event(
+                                "response.output_item.done",
+                                {**_TTFT_FUNCTION_CALL_ITEM, "arguments": "{}", "status": "completed"},
+                            ),
+                        ),
+                        (0.0, _ttft_response_event("response.completed", "primary")),
+                    ),
+                ),
+            ),
+            httpx.Response(200, content=_ttft_answer("responses", "fallback")),
+        ]
+    )
+    router: Final = _ttft_router()
+    response: Final = await router.aresponses(model="primary", input="hi", stream=True)
+    events: Final = tuple([event async for event in response])
+    assert tuple(event.type for event in events) == (
+        "response.created",
+        "response.output_item.added",
+        "response.output_item.done",
+        "response.completed",
+    )
+    assert route.call_count == 1
 
 
 @pytest.mark.asyncio

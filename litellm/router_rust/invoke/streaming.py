@@ -95,6 +95,7 @@ if TYPE_CHECKING:
 # hitting either cap commits the stream instead.
 MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS: Final = 200
 MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS: Final = 200
+MAX_HELD_PRE_OUTPUT_CHAT_CHUNKS: Final = 200
 _RESPONSES_EMPTY_ANNOUNCEMENT_EVENT_TYPES: Final = frozenset(
     {"response.output_item.added", "response.content_part.added", "response.reasoning_summary_part.added"}
 )
@@ -488,16 +489,36 @@ class _AnthropicStreamUsage:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _FirstChunk(Generic[_RestT]):
-    """The chunk an attempt already read off a stream (None: the provider closed it empty) and the
-    iterator it was read from, which carries on after it."""
+    """The chunk an attempt already read off a stream (None: the provider closed it empty), the chunks
+    without model output it held before that one, and the iterator they were read from, which carries on
+    after them."""
 
     chunk: object
     rest: _RestT
+    held: tuple[object, ...] = ()
 
 
 def _mid_stream_retry_trigger(error: MidStreamFallbackError) -> Exception:
     """The provider's own error, which is what the retry policy and the retry rules classify."""
     return error.original_exception if error.original_exception is not None else error
+
+
+def _chat_chunk_is_output(chunk: object) -> bool:
+    return _stream_chunks_have_generated_content((chunk,))
+
+
+async def _aread_until(
+    rest: AsyncIterator[object], is_first: Callable[[object], bool]
+) -> _FirstChunk[AsyncIterator[object]]:
+    held: tuple[object, ...] = ()  # rebind-ok: the chunks before the first one, in order
+    while True:
+        try:
+            chunk: object = await rest.__anext__()
+        except StopAsyncIteration:
+            return _FirstChunk(chunk=None, rest=rest, held=held)
+        if is_first(chunk) or len(held) + 1 >= MAX_HELD_PRE_OUTPUT_CHAT_CHUNKS:
+            return _FirstChunk(chunk=chunk, rest=rest, held=held)
+        held = (*held, chunk)
 
 
 async def _aread_first_chunk(
@@ -506,19 +527,18 @@ async def _aread_first_chunk(
     expired: Callable[[], MidStreamFallbackError] | None = None,
 ) -> _FirstChunk[AsyncIterator[object]]:
     """Read the first chunk while the attempt still holds the request, so a stream that fails before
-    any token fails the attempt. Iterates the way ``async for`` does: one ``__aiter__`` call, then
-    ``__anext__`` on what it returned."""
+    any token fails the attempt. Under a first-output deadline, the chunks without model output before it
+    are held too, so a stream that misses the deadline fails the attempt before the client sees any of
+    them. Iterates the way ``async for`` does: one ``__aiter__`` call, then ``__anext__`` on what it
+    returned."""
+    timed: Final = deadline is not None and expired is not None
     rest: Final = (
-        _until_first_output(
-            stream.__aiter__(), deadline, lambda chunk: _stream_chunks_have_generated_content((chunk,)), expired
-        )
+        _until_first_output(stream.__aiter__(), deadline, _chat_chunk_is_output, expired)
         if deadline is not None and expired is not None
         else stream.__aiter__()
     )
     try:
-        return _FirstChunk(chunk=await rest.__anext__(), rest=rest)
-    except StopAsyncIteration:
-        return _FirstChunk(chunk=None, rest=rest)
+        return await _aread_until(rest, _chat_chunk_is_output if timed else lambda _chunk: True)
     except MidStreamFallbackError as e:
         raise _mid_stream_retry_trigger(e) from e
 
@@ -543,6 +563,8 @@ def _chunks_with_first(model_response: Iterable[object], taken: _FirstChunk[Iter
 async def _achunks_with_first(
     model_response: AsyncIterable[object], taken: _FirstChunk[AsyncIterator[object]]
 ) -> AsyncIterator[object]:
+    for held_chunk in taken.held:
+        yield held_chunk
     if taken.chunk is None:
         return
     yield taken.chunk
@@ -1871,10 +1893,12 @@ def _responses_event_is_model_output(item: object) -> bool:
     return event_type != "response.output_item.done" or _responses_output_item_type(item) != "reasoning"
 
 
-def _responses_holds_before_output(item: object, held_event_count: int, first_output_timed: bool) -> bool:
-    if not first_output_timed:
+def _responses_holds_before_output(
+    item: object, held_event_count: int, timed_output: Callable[[object], bool] | None
+) -> bool:
+    if timed_output is None:
         return _responses_stream_holds_event(item, held_event_count)
-    return held_event_count < MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS and not _responses_event_is_model_output(item)
+    return held_event_count < MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS and not timed_output(item)
 
 
 def _responses_event_announces_background_run(item: object) -> bool:
@@ -2199,6 +2223,9 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
             return False
         return not attempt.can_fall_back()
 
+    def is_model_output(item: object) -> bool:
+        return source_iterator.started_tool_call or _responses_event_is_model_output(item)
+
     async def stream_with_fallbacks() -> AsyncGenerator[object, None]:
         held: tuple[object, ...] = ()  # rebind-ok: flushed at first output, dropped on fallback
         response_id_exposed = False  # rebind-ok: set once, before an early-released event is yielded
@@ -2206,7 +2233,7 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
         try:
             source: Final = cast("AsyncIterator[object]", source_iterator)  # cast-ok: an async stream
             items: Final = (
-                _until_first_output(source, deadline, _responses_event_is_model_output, expired)
+                _until_first_output(source, deadline, is_model_output, expired)
                 if deadline is not None and expired is not None
                 else source
             )
@@ -2220,7 +2247,7 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                 if (
                     not output_started
                     and not response_id_exposed
-                    and _responses_holds_before_output(item, len(held), first_output_timed)
+                    and _responses_holds_before_output(item, len(held), is_model_output if first_output_timed else None)
                 ):
                     held = (*held, item)
                     continue
