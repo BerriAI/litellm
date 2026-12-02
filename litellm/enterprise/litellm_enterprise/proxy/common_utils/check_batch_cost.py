@@ -301,8 +301,8 @@ class CheckBatchCost:
         if self._has_unified_id_without_model(job):
             await self._retire_job(job, "unified object id has no model id")
             return
-        if job.status in TERMINAL_MANAGED_OBJECT_STATUSES and self._never_costs_unmanaged_batch(job):
-            await self._retire_job(job, "it is a finished unmanaged batch this poller never costs")
+        if self._has_batch_processed_column and self._never_costs_unmanaged_batch(job):
+            await self._retire_job(job, "it is an unmanaged batch this poller never costs")
             return
         await self._expire_if_old_and_unfinished(job)
 

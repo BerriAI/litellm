@@ -4825,30 +4825,37 @@ async def test_only_an_unfinished_batch_a_poll_cannot_settle_is_given_up_once_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("track_unmanaged_batch_cost", "input_file_id", "db_status", "after_the_poll"),
+    ("track_unmanaged_batch_cost", "input_file_id", "db_status", "age", "after_the_poll"),
     (
-        (False, _UNMANAGED_VERTEX_INPUT_FILE_ID, "completed", ("completed", True)),
-        (True, "file-abc-123", "completed", ("completed", True)),
-        (True, _UNMANAGED_VERTEX_INPUT_FILE_ID, "completed", ("completed", False)),
-        (False, _UNMANAGED_VERTEX_INPUT_FILE_ID, "validating", ("validating", False)),
+        (False, _UNMANAGED_VERTEX_INPUT_FILE_ID, "completed", _INSIDE_THE_GIVE_UP_AGE, ("completed", True)),
+        (False, _UNMANAGED_VERTEX_INPUT_FILE_ID, "validating", _INSIDE_THE_GIVE_UP_AGE, ("validating", True)),
+        (True, "file-abc-123", "completed", _INSIDE_THE_GIVE_UP_AGE, ("completed", True)),
+        (True, "file-abc-123", "validating", _INSIDE_THE_GIVE_UP_AGE, ("validating", True)),
+        (True, _UNMANAGED_VERTEX_INPUT_FILE_ID, "completed", _PAST_THE_GIVE_UP_AGE, ("completed", False)),
+        (True, _UNMANAGED_VERTEX_INPUT_FILE_ID, "validating", _INSIDE_THE_GIVE_UP_AGE, ("validating", False)),
+        (True, _UNMANAGED_VERTEX_INPUT_FILE_ID, "validating", _PAST_THE_GIVE_UP_AGE, ("stale_expired", False)),
     ),
     ids=(
         "finished_with_unmanaged_tracking_off",
-        "finished_without_a_model_in_its_input_file",
-        "finished_without_a_matching_deployment_yet",
         "unfinished_with_unmanaged_tracking_off",
+        "finished_without_a_model_in_its_input_file",
+        "unfinished_without_a_model_in_its_input_file",
+        "finished_without_a_matching_deployment_yet",
+        "unfinished_without_a_matching_deployment_yet",
+        "unfinished_without_a_matching_deployment_past_the_give_up_age",
     ),
 )
-async def test_a_finished_unmanaged_batch_the_poller_never_costs_leaves_the_poll_page(
+async def test_an_unmanaged_batch_the_poller_never_costs_leaves_the_poll_page(
     track_unmanaged_batch_cost: bool,
     input_file_id: str,
     db_status: str,
+    age: timedelta,
     after_the_poll: tuple[str, bool],
 ) -> None:
     from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
 
     row: Final = _FakeManagedObjectRow()
-    row.created_at = _NOW
+    row.created_at = _NOW - age
     row.status = db_status
     row.unified_object_id = "8823717160934178816"
     row.file_object = _unmanaged_vertex_file_object(input_file_id=input_file_id, status=db_status)
@@ -4869,6 +4876,42 @@ async def test_a_finished_unmanaged_batch_the_poller_never_costs_leaves_the_poll
     await poller.check_batch_cost()
 
     assert (row.status, row.batch_processed) == after_the_poll
+    router.aretrieve_batch.assert_not_awaited()
+
+
+class _FakeManagedObjectTableWithoutBatchProcessed(_FakeManagedObjectTable):
+    async def _find_many(self, *, where: dict, take=None, order=None) -> list:
+        if "batch_processed" in where:
+            raise RuntimeError('column "batch_processed" does not exist')
+        return await super()._find_many(where=where, take=take, order=order)
+
+
+@pytest.mark.asyncio
+async def test_on_a_schema_without_batch_processed_an_unfinished_unmanaged_batch_keeps_its_status() -> None:
+    from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
+
+    row: Final = _FakeManagedObjectRow()
+    row.created_at = _NOW
+    row.status = "validating"
+    row.unified_object_id = "8823717160934178816"
+    row.file_object = _unmanaged_vertex_file_object(status="validating")
+    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, [])
+    prisma.db.litellm_managedobjecttable = _FakeManagedObjectTableWithoutBatchProcessed(row, [])
+    router: Final = MagicMock()
+    router.aretrieve_batch = AsyncMock()
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = None
+    poller: Final = CheckBatchCost(
+        proxy_logging_obj=proxy_logging_obj,
+        prisma_client=prisma,
+        llm_router=router,
+        track_unmanaged_batch_cost=False,
+        clock=_fixed_clock,
+    )
+
+    await poller.check_batch_cost()
+
+    assert row.status == "validating"
     router.aretrieve_batch.assert_not_awaited()
 
 
