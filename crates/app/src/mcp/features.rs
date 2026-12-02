@@ -2532,6 +2532,16 @@ pub trait SessionFlows: Send + Sync + std::fmt::Debug + 'static {
         session: SessionCtx,
         level: &'a str,
     ) -> BoxFuture<'a, Result<(), SessionFeatureError>>;
+
+    /// One `subscriptions/listen` of the 2026-07-28 protocol: the resources are subscribed to for as
+    /// long as the stream lives, which ends when `cancel` does. A uri that maps to no server the
+    /// caller reaches refuses the whole listen.
+    fn listen<'a>(
+        &'a self,
+        session: SessionCtx,
+        uris: Vec<String>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), SessionFeatureError>>;
 }
 
 pub struct SessionServices<R, S, A, U, L, K, X> {
@@ -2540,6 +2550,7 @@ pub struct SessionServices<R, S, A, U, L, K, X> {
     logging: Arc<LoggingRelay<L>>,
     changes: Arc<ListChangedRouter<K>>,
     resources: Arc<X>,
+    listens: Arc<SubscriptionManager<MemorySubscriptions, A, U>>,
 }
 
 impl<R, S, A, U, L, K, X> SessionServices<R, S, A, U, L, K, X> {
@@ -2549,6 +2560,7 @@ impl<R, S, A, U, L, K, X> SessionServices<R, S, A, U, L, K, X> {
         logging: Arc<LoggingRelay<L>>,
         changes: Arc<ListChangedRouter<K>>,
         resources: Arc<X>,
+        listens: Arc<SubscriptionManager<MemorySubscriptions, A, U>>,
     ) -> SessionServices<R, S, A, U, L, K, X> {
         SessionServices {
             authorizer,
@@ -2556,6 +2568,7 @@ impl<R, S, A, U, L, K, X> SessionServices<R, S, A, U, L, K, X> {
             logging,
             changes,
             resources,
+            listens,
         }
     }
 }
@@ -2689,6 +2702,104 @@ where
                 .map_err(SessionFeatureError::from)
         })
     }
+
+    fn listen<'a>(
+        &'a self,
+        session: SessionCtx,
+        uris: Vec<String>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), SessionFeatureError>> {
+        Box::pin(async move {
+            let (sid, session) = self.captured(session);
+            // Every uri maps to a server the caller reaches, or the listen is refused whole.
+            let mut targets = Vec::with_capacity(uris.len());
+            for uri in &uris {
+                let server = self
+                    .server_of(&session, uri)
+                    .await
+                    .ok_or(SessionFeatureError::UnknownResource)?;
+                targets.push((server, uri));
+            }
+            self.changes.register(sid.clone(), session.clone());
+            for (server, uri) in targets {
+                if let Err(error) = self
+                    .listens
+                    .subscribe(&sid, session.clone(), server, uri)
+                    .await
+                {
+                    self.listens.revoke(&sid).await;
+                    self.changes.unregister(&sid);
+                    return Err(error.into());
+                }
+            }
+            cancel.cancelled().await;
+            self.listens.revoke(&sid).await;
+            self.changes.unregister(&sid);
+            Ok(())
+        })
+    }
+}
+
+/// The subscriptions of the listens this instance holds. A listen lives and dies with its stream
+/// and has no session record, so its set is kept here.
+#[derive(Default)]
+pub struct MemorySubscriptions {
+    held: std::sync::Mutex<std::collections::BTreeSet<(SessionId, McpServerId, String)>>,
+}
+
+impl SubscriptionStore for MemorySubscriptions {
+    fn add<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        server: McpServerId,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>> {
+        Box::pin(async move {
+            locked(&self.held).insert((sid.clone(), server, uri.to_owned()));
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        server: McpServerId,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<(), FeatureError>> {
+        Box::pin(async move {
+            locked(&self.held).remove(&(sid.clone(), server, uri.to_owned()));
+            Ok(())
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        sid: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<(McpServerId, String)>, FeatureError>> {
+        Box::pin(async move {
+            Ok(locked(&self.held)
+                .iter()
+                .filter(|(held, _, _)| held == sid)
+                .map(|(_, server, uri)| (*server, uri.clone()))
+                .collect())
+        })
+    }
+}
+
+/// What an upstream's `notifications/resources/updated` leads to.
+pub trait ResourceUpdates: Send + Sync {
+    fn resource_updated<'a>(&'a self, server: McpServerId, uri: &'a str) -> BoxFuture<'a, ()>;
+}
+
+impl<S, A, U> ResourceUpdates for SubscriptionManager<S, A, U>
+where
+    S: SubscriptionStore + 'static,
+    A: ListenAdmission + 'static,
+    U: UpstreamListen + 'static,
+{
+    fn resource_updated<'a>(&'a self, server: McpServerId, uri: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(SubscriptionManager::resource_updated(self, server, uri))
+    }
 }
 
 impl<R, S, A, U, L, K, X> std::fmt::Debug for SessionServices<R, S, A, U, L, K, X> {
@@ -2783,31 +2894,28 @@ impl litellm_ports::mcp::UpstreamNoticeSink for NoticeRouter {
 
 /// The subscription manager, the `list_changed` router and the logging relay as the targets of
 /// upstream notifications.
-pub struct SessionNotices<S, A, U, K, L> {
-    subscriptions: Arc<SubscriptionManager<S, A, U>>,
+pub struct SessionNotices<K, L> {
+    updates: Vec<Arc<dyn ResourceUpdates>>,
     changes: Arc<ListChangedRouter<K>>,
     logging: Arc<LoggingRelay<L>>,
 }
 
-impl<S, A, U, K, L> SessionNotices<S, A, U, K, L> {
+impl<K, L> SessionNotices<K, L> {
     pub fn new(
-        subscriptions: Arc<SubscriptionManager<S, A, U>>,
+        updates: Vec<Arc<dyn ResourceUpdates>>,
         changes: Arc<ListChangedRouter<K>>,
         logging: Arc<LoggingRelay<L>>,
-    ) -> SessionNotices<S, A, U, K, L> {
+    ) -> SessionNotices<K, L> {
         SessionNotices {
-            subscriptions,
+            updates,
             changes,
             logging,
         }
     }
 }
 
-impl<S, A, U, K, L> NoticeTargets for SessionNotices<S, A, U, K, L>
+impl<K, L> NoticeTargets for SessionNotices<K, L>
 where
-    S: SubscriptionStore + 'static,
-    A: ListenAdmission + 'static,
-    U: UpstreamListen + 'static,
     K: ListChangedSink + 'static,
     L: UpstreamLogging + 'static,
 {
@@ -2816,7 +2924,11 @@ where
     }
 
     fn resource_updated<'a>(&'a self, server: McpServerId, uri: String) -> BoxFuture<'a, ()> {
-        Box::pin(async move { self.subscriptions.resource_updated(server, &uri).await })
+        Box::pin(async move {
+            for updates in &self.updates {
+                updates.resource_updated(server, &uri).await;
+            }
+        })
     }
 
     fn log<'a>(&'a self, server: McpServerId, params: Value) -> BoxFuture<'a, ()> {

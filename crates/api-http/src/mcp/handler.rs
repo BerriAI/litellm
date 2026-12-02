@@ -21,13 +21,13 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
     ErrorCode, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
-    SetLevelRequestParams, SubscribeRequestParams, UnsubscribeRequestParams,
+    SetLevelRequestParams, SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use serde_json::{Map, Value, json};
 
 use super::Authenticated;
-use super::peer::RmcpPeer;
+use super::peer::{ListenPeer, RmcpPeer};
 use super::policy::{Capability, ProtocolPolicy};
 
 /// The request header that asks for the redacted diagnostics of a tool call.
@@ -280,11 +280,13 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
             (Capability::Completions, "completions"),
         ] {
             if self.protocol.enabled(capability) {
-                let wired = capability == Capability::Resources && self.sessions.is_some();
-                let value = if wired {
-                    json!({ "subscribe": true })
-                } else {
-                    json!({})
+                let wired = self.sessions.is_some();
+                let value = match capability {
+                    Capability::Resources if wired => {
+                        json!({ "subscribe": true, "listChanged": true })
+                    }
+                    Capability::Prompts if wired => json!({ "listChanged": true }),
+                    _ => json!({}),
                 };
                 capabilities.insert(name.to_owned(), value);
             }
@@ -422,6 +424,46 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
             page.next_cursor,
             None,
         ))
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        // What a caller may hear is decided in `listen`, with the caller in hand.
+        self.sessions.as_ref().map(|_| requested.clone())
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
+        let request = context.request_context();
+        let caller = caller(request)?;
+        let digest = caller.principal.digest();
+        let sid = SessionId::new(format!(
+            "listen-{}-{}",
+            digest[..8]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            request.id
+        ))
+        .ok_or_else(|| invalid_params("the subscription id is not valid"))?;
+        let uris = context
+            .accepted()
+            .resource_subscriptions
+            .clone()
+            .unwrap_or_default();
+        let session = SessionCtx {
+            sid,
+            principal: caller.principal.clone(),
+            scope: caller.scope.clone(),
+            client_ip: caller.client_ip,
+            peer: Arc::new(ListenPeer::new(context.sink().clone())),
+        };
+        sessions
+            .listen(session, uris, request.ct.clone())
+            .await
+            .map_err(|error| session_error(&error))
     }
 
     #[allow(
