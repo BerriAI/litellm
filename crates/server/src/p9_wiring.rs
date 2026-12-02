@@ -55,7 +55,7 @@ use litellm_app::guardrails::runner::GuardrailRunner;
 use litellm_app::inference::PromptExpander;
 use litellm_app::license::RuntimeGate;
 use litellm_app::mcp::settings::SettingsService;
-use litellm_app::policy::admin::PolicyAdmin;
+use litellm_app::policy::admin::{PolicyAdmin, PolicyBindings};
 use litellm_app::policy::preview::{self as policy_preview, SnapshotPipelineDryRun};
 use litellm_app::policy::templates::{
     AssistFailure, AssistModel, AssistReply, AssistRequest, ContentFilterTester,
@@ -365,6 +365,15 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(PolicyAdmin::new(PgPolicyRepo::new(pools), UlidGen)),
         identity.edge(),
     );
+    let binding_routes = policies::bindings_router(
+        identity.admin_auth(),
+        Arc::new(PolicyBindings::new(
+            PgPolicyRepo::new(pools),
+            identity.gate.clone(),
+            UlidGen,
+        )),
+        identity.edge(),
+    );
     let mcp_settings_routes = mcp_settings::router(
         identity.admin_auth(),
         Arc::new(SettingsService::new(PgMcpSettingsRepo::new(pools), UlidGen)),
@@ -376,6 +385,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(prompt_routes)
         .merge(sandbox_routes)
         .merge(policy_routes)
+        .merge(binding_routes)
         .merge(mcp_settings_routes)
 }
 
