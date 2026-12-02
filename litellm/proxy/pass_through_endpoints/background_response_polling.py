@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -478,7 +478,7 @@ async def _credentialed_creators(
     poll_headers: VertexPollHeaders,
     timeout_seconds: float,
     slots: int,
-) -> AsyncIterator[CredentialedCreator]:
+) -> AsyncGenerator[CredentialedCreator, None]:
     collections: Final = tuple(dict.fromkeys(creator.upstream_url for creator in candidates))
     yielded: Final = count(1)
     for batch in _lookup_batches(collections):

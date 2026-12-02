@@ -1037,7 +1037,11 @@ async def test_a_vertex_sweep_takes_no_lease_when_its_poll_slot_fills_while_it_w
     table: Final = _CreatorTable(_row(waiting))
     fetch: Final = _HeldFetch()
     poller: Final = BackgroundResponsePoller(
-        fetch=fetch, database_configured=lambda: True, now=lambda: RESUMED_AT, max_active_polls=1
+        fetch=fetch,
+        schedule=PollSchedule(initial_interval_seconds=0, max_interval_seconds=0, timeout_seconds=60),
+        database_configured=lambda: True,
+        now=lambda: RESUMED_AT,
+        max_active_polls=1,
     )
     credential_requested: Final = asyncio.Event()
     credential_released: Final = asyncio.Event()
