@@ -5969,7 +5969,7 @@ async def team_info(
             if agent_budget_store is not None
             else {}
         )
-        member_agent_usage: Final = (
+        member_agent_usage: Final[Mapping[str, Mapping[str, Mapping[str, object]]]] = (
             {
                 tm.user_id: build_agent_budget_usage_map(await agent_budget_store.list_team_member(team_id, tm.user_id))
                 for tm in returned_tm

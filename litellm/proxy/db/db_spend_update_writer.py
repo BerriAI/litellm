@@ -1160,7 +1160,7 @@ class DBSpendUpdateWriter:
                 return False
 
             await self.record_ai_tool_spend(prisma_client, team_id, user_id, billable_cost, request_fields)
-            payload_agent_id: Final[object] = payload["agent_id"] if "agent_id" in payload else None
+            payload_agent_id: Final[object] = TypeAdapter(Mapping[str, object]).validate_python(payload).get("agent_id")
             await self.record_agent_spend(
                 prisma_client,
                 payload_agent_id if isinstance(payload_agent_id, str) else None,

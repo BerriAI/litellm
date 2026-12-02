@@ -1938,7 +1938,7 @@ async def _update_single_user_helper(
     if response is not None:
         if user_request.agent_max_budget is not None:
             target_agent_user_id: Final[object] = (
-                non_default_values["user_id"] if "user_id" in non_default_values else None
+                TypeAdapter(Mapping[str, object]).validate_python(non_default_values).get("user_id")
             )
             if isinstance(target_agent_user_id, str):
                 try:
