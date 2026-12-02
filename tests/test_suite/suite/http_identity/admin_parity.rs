@@ -35,22 +35,30 @@ fn design() -> String {
     .unwrap()
 }
 
-/// `METHOD /path` pairs of the management document.
+/// `METHOD /path` pairs of the management document and of the data-plane document (the console's
+/// public and plugin routes are documented there).
 fn documented() -> BTreeSet<(String, String)> {
-    let doc: Value =
-        serde_json::from_str(&litellm_api_http::admin::openapi::admin_document().unwrap()).unwrap();
-    doc["paths"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .flat_map(|(path, item)| {
-            item.as_object()
-                .unwrap()
-                .keys()
-                .map(|method| (method.to_uppercase(), path.clone()))
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    [
+        litellm_api_http::admin::openapi::admin_document().unwrap(),
+        litellm_api_http::data_plane_openapi::data_plane_document().unwrap(),
+    ]
+    .iter()
+    .flat_map(|text| {
+        let doc: Value = serde_json::from_str(text).unwrap();
+        doc["paths"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .flat_map(|(path, item)| {
+                item.as_object()
+                    .unwrap()
+                    .keys()
+                    .map(|method| (method.to_uppercase(), path.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    })
+    .collect()
 }
 
 pub(super) fn check(names: &[&str]) {
