@@ -1,8 +1,11 @@
 import type { PageSpec } from '../kit/types';
-import { body, form, id, list, remove, setting, text, unavailable, upload } from './helpers';
+import { body, form, id, list, num, remove, row, setting, text, unavailable, upload } from './helpers';
 
 const AGENTS = '/admin/v1/agents';
 const SEARCH = '/admin/v1/search-tools';
+const MEMORIES = '/admin/v1/memories';
+const SKILLS = '/admin/v1/skills';
+const PLUGINS = '/admin/v1/claude-code-plugins';
 
 /** Platform feature pages: agents, memory, skills, workflows, search tools, hub, branding. The
  * telemetry, moyai and playground pages are components of their own (see `registry`). */
@@ -30,11 +33,43 @@ export const platformSpecs: Readonly<Record<string, PageSpec>> = {
     agent_spend: unavailable('/admin/v1/spend?agent={id}'),
   },
   memory: {
-    list_edit_delete_by_user_and_team: unavailable('/admin/v1/memories'),
+    list_edit_delete_by_user_and_team: [
+      list(MEMORIES, {
+        columns: ['id', 'org_id', 'key', 'user_id', 'team_id', 'version'],
+        filters: ['org_id', 'user_id', 'team_id'],
+        rowActions: [remove(`${MEMORIES}/{id}`, 'memories:write')],
+      }),
+      form('save', {
+        method: 'PUT',
+        path: `${MEMORIES}/{id}`,
+        ifMatchFrom: 'version',
+        needs: 'memories:write',
+        fields: [id, num('version', true), body],
+      }),
+    ],
   },
   skills: {
-    plugin_marketplace_register_toggle_delete: unavailable('/admin/v1/claude-code-plugins'),
-    hosted_skills: unavailable('/admin/v1/skills'),
+    plugin_marketplace_register_toggle_delete: list(PLUGINS, {
+      columns: ['id', 'owner_org_id', 'name', 'plugin_version', 'enabled', 'version'],
+      create: { method: 'POST', path: PLUGINS, needs: 'claude_code_plugins:write', fields: [body] },
+      rowActions: [
+        row('enable', 'POST', `${PLUGINS}/{id}/enable`, { ifMatchFrom: 'version', needs: 'claude_code_plugins:write' }),
+        row('disable', 'POST', `${PLUGINS}/{id}/disable`, { ifMatchFrom: 'version', needs: 'claude_code_plugins:write' }),
+        remove(`${PLUGINS}/{id}`, 'claude_code_plugins:write'),
+      ],
+    }),
+    hosted_skills: [
+      list(SKILLS, {
+        columns: ['id', 'owner_org_id', 'name', 'visibility', 'version'],
+        rowActions: [remove(`${SKILLS}/{id}`, 'skills:write')],
+      }),
+      form('set_visibility', {
+        method: 'PUT',
+        path: `${SKILLS}/{id}/visibility`,
+        needs: 'skills:write',
+        fields: [id, text('visibility', true)],
+      }),
+    ],
   },
   workflows: {
     runs_list_detail_events_messages: unavailable('/admin/v1/workflows/runs'),
@@ -65,7 +100,13 @@ export const platformSpecs: Readonly<Record<string, PageSpec>> = {
       }),
     ],
     useful_links_and_intro: setting('/admin/v1/hub-settings', { value: 'value', needs: 'settings:write' }),
-    claude_code_plugin_toggle: unavailable('/admin/v1/claude-code-plugins/{id}'),
+    claude_code_plugin_toggle: list(PLUGINS, {
+      columns: ['id', 'name', 'enabled', 'version'],
+      rowActions: [
+        row('enable', 'POST', `${PLUGINS}/{id}/enable`, { ifMatchFrom: 'version', needs: 'claude_code_plugins:write' }),
+        row('disable', 'POST', `${PLUGINS}/{id}/disable`, { ifMatchFrom: 'version', needs: 'claude_code_plugins:write' }),
+      ],
+    }),
   },
   'ui-theme': {
     theme_color_logo_favicon: [
