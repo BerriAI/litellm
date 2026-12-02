@@ -108,7 +108,7 @@ pub struct Attempt<'a> {
 }
 
 impl<'a> Attempt<'a> {
-    fn of<R>(call: &Call<'a, R>) -> Attempt<'a> {
+    pub(crate) fn of<R>(call: &Call<'a, R>) -> Attempt<'a> {
         Attempt {
             deployment: call.deployment,
             credentials: call.credentials,
@@ -217,6 +217,65 @@ impl Rest {
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
         self.send_signed(attempt, request, None, max_bytes).await
+    }
+
+    /// One exchange with an address the upstream named (a presigned upload, a result location).
+    /// No credential of the call is sent and only the content type is: the address is the
+    /// upstream's to name, not a place the gateway's credential may go. The address must
+    /// be `http` or `https`, never `http` where the deployment is `https`, and carry no userinfo; the
+    /// deployment's URL policy applies to its origin.
+    pub async fn send_vendor(
+        &self,
+        attempt: &Attempt<'_>,
+        request: Request,
+        max_bytes: usize,
+    ) -> Result<Bytes, UpstreamError> {
+        let url = &request.url;
+        let downgrade = url.scheme() != "https" && attempt.deployment.base_url.scheme() == "https";
+        let not_http = !matches!(url.scheme(), "http" | "https");
+        if not_http || downgrade || !url.username().is_empty() || url.password().is_some() {
+            tracing::error!(deployment = %attempt.deployment.row.id, "native_vendor_url_refused");
+            return Err(refused(UpstreamErrorClass::Server));
+        }
+        let mut headers = HeaderMap::new();
+        if let Some(content_type) = request.content_type {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        let mut outgoing = http::Request::builder()
+            .method(request.method)
+            .uri(request.url.as_str())
+            .body(request.body)
+            .map_err(|_| refused(UpstreamErrorClass::Server))?;
+        *outgoing.headers_mut() = headers;
+        let transport = Transport::for_vendor_url(
+            self.deps.http.clone(),
+            self.deps.global_policy.clone(),
+            attempt.deployment,
+            &request.url,
+        )?;
+        let sent = transport.send(outgoing, &attempt.timeouts).await?;
+        let response = self.success(sent.response).await?;
+        response
+            .bytes_limited(max_bytes)
+            .await
+            .map_err(|err| UpstreamError {
+                sent: true,
+                ..transport_error(&err)
+            })
+    }
+
+    /// `send_vendor` within the attempt's window.
+    pub async fn exchange_vendor(
+        &self,
+        attempt: &Attempt<'_>,
+        request: Request,
+        max_bytes: usize,
+    ) -> Result<Bytes, UpstreamError> {
+        complete_by(
+            self.send_vendor(attempt, request, max_bytes),
+            attempt.deadline(),
+        )
+        .await
     }
 
     /// `send`, with the request signed by the call's AWS or OCI credentials when `signing` is given.

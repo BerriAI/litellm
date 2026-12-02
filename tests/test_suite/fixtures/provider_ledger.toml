@@ -1893,14 +1893,14 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 [[row]]
 id = "reducto"
 family = "媒体与工具类"
-crate = "infra-providers-media"
-mode = "media"
+crate = "infra-providers-native"
+mode = "native"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "the reference gateway has no reducto implementation (litellm/llms/reducto holds an empty module) and no vendor documentation was read"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "refuseless"
