@@ -288,13 +288,17 @@ async fn config_rollback_through_catalog_version_rollback_restores_the_previous_
     );
 
     let pool = fx.db.pool().await.unwrap();
-    let audited = sqlx::query_scalar!(
-        r#"SELECT count(*) AS "n!" FROM audit_log WHERE target_id = $1"#,
-        second
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    // The activation is audited against the activated version and the rollback against the version it restores.
+    let mut audited = 0;
+    for target in [&second, &first] {
+        audited += sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE target_id = $1"#,
+            target.as_str()
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    }
     assert!(
         audited >= 2,
         "activation and rollback are audited, found {audited} rows"

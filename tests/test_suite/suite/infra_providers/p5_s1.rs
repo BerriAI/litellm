@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
-const SERVICES: [(&str, &[&str]); 43] = [
+const SERVICES: [(&str, &[&str]); 47] = [
     ("deepseek", &["search"]),
     ("groq", &["audio_speech", "audio_transcription"]),
     ("nscale", &["images_generate"]),
@@ -71,7 +71,14 @@ const SERVICES: [(&str, &[&str]); 43] = [
     ("cloudflare", &["decisions", "extraction"]),
     ("typesafe", &["decisions"]),
     ("ovhcloud", &["audio_transcription"]),
-    ("hosted_vllm", &["audio_transcription", "rerank"]),
+    (
+        "hosted_vllm",
+        &["audio_transcription", "decisions", "rerank"],
+    ),
+    ("databricks", &["decisions"]),
+    ("lm_studio", &["decisions"]),
+    ("openrouter", &["decisions"]),
+    ("perplexity", &["decisions"]),
     ("jina_ai", &["rerank"]),
     ("tavily", &["search"]),
     ("exa_ai", &["search"]),

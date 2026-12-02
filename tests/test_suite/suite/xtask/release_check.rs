@@ -233,9 +233,17 @@ mod client {
             "{}\n{stdout}",
             String::from_utf8_lossy(&out.stderr)
         );
+        // cargo writes `.cargo_vcs_info.json` into every package built from a git checkout
         for file in stdout.lines() {
             let allowed = file.starts_with("src/")
-                || ["Cargo.toml", "Cargo.toml.orig", "Cargo.lock", "clippy.toml"].contains(&file);
+                || [
+                    "Cargo.toml",
+                    "Cargo.toml.orig",
+                    "Cargo.lock",
+                    "clippy.toml",
+                    ".cargo_vcs_info.json",
+                ]
+                .contains(&file);
             assert!(allowed, "`{file}` should not ship with the client crate");
         }
     }

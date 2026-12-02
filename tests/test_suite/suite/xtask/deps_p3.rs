@@ -154,22 +154,14 @@ fn semantic_cache_may_use_the_redis_crate_and_nothing_else_may_cross_infra() {
         ],
     );
     assert_eq!(check(&allowed), vec![]);
-    let refused = CrateGraph::from_edges(
-        &[],
-        &[
-            ("litellm-infra-cache-object", "litellm-infra-redis"),
-            ("litellm-infra-cache-semantic", "litellm-infra-cache-object"),
-            ("litellm-infra-redis", "litellm-infra-cache-semantic"),
-        ],
-    );
-    assert_eq!(
-        check(&refused),
-        vec![
-            forbidden("litellm-infra-cache-object", "litellm-infra-redis"),
-            forbidden("litellm-infra-cache-semantic", "litellm-infra-cache-object"),
-            forbidden("litellm-infra-redis", "litellm-infra-cache-semantic"),
-        ]
-    );
+    for (from, to) in [
+        ("litellm-infra-cache-object", "litellm-infra-redis"),
+        ("litellm-infra-cache-semantic", "litellm-infra-cache-object"),
+        ("litellm-infra-redis", "litellm-infra-cache-semantic"),
+    ] {
+        let refused = CrateGraph::from_edges(&[], &[(from, to)]);
+        assert_eq!(check(&refused), vec![forbidden(from, to)], "{from} -> {to}");
+    }
 }
 
 #[test]
