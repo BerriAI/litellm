@@ -3041,10 +3041,10 @@ class TestStreamedLogprobsAfterRewrite:
     @pytest.mark.asyncio
     async def test_a_masked_choice_loses_its_logprobs_while_an_untouched_choice_keeps_them(self):
         chunks: Final = [
-            self._chunk(0, "Mail "),
-            self._chunk(1, "Nothing "),
-            self._chunk(0, "alice@example.com", "stop"),
-            self._chunk(1, "here", "stop"),
+            self._chunk(0, "Nothing "),
+            self._chunk(1, "Mail "),
+            self._chunk(0, "here", "stop"),
+            self._chunk(1, "alice@example.com", "stop"),
         ]
 
         await OpenAIChatCompletionsHandler().process_output_streaming_response(
@@ -3054,9 +3054,9 @@ class TestStreamedLogprobsAfterRewrite:
             deliver_ended_stream_rewrites=True,
         )
 
-        assert self._content_text(chunks, 0) == "Mail <EMAIL>"
+        assert self._content_text(chunks, 1) == "Mail <EMAIL>"
         assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
-        assert self._logprob_text(chunks, 1) == self._content_text(chunks, 1) == "Nothing here"
+        assert self._logprob_text(chunks, 0) == self._content_text(chunks, 0) == "Nothing here"
 
     @pytest.mark.asyncio
     async def test_a_mid_stream_mask_drops_the_logprobs_of_the_chunk_it_rewrote(self):
