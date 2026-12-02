@@ -299,6 +299,8 @@ const FAMILIES: &[Family] = &[
             ("POST", "/v1/ocr"),
             ("POST", "/v1/rag/query"),
             ("POST", "/rag/query"),
+            ("POST", "/v1/rag/ingest"),
+            ("POST", "/rag/ingest"),
             ("POST", "/openai/deployments/{model}/images/generations"),
             ("POST", "/openai/deployments/{model}/images/edits"),
             ("POST", "/openai/deployments/{model}/images/variations"),

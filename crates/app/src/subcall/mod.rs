@@ -6,6 +6,6 @@ pub mod runner;
 
 pub(crate) use runner::internal_inbound;
 pub use runner::{
-    EmbedReply, RerankReply, SubCallError, SubCallOpts, SubCallParent, SubCallReply, SubCallRunner,
-    SubCallShape,
+    EmbedReply, OcrReply, RerankReply, SubCallError, SubCallOpts, SubCallParent, SubCallReply,
+    SubCallRunner, SubCallShape,
 };

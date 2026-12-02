@@ -334,6 +334,8 @@ pub(crate) struct Surface {
     file_copier: Arc<dyn FileCopier>,
     uploads: Arc<MediaUploads>,
     documents: Arc<OcrDocuments>,
+    /// Mounts the RAG ingest service on the routes of a router.
+    rag_ingest: Arc<dyn Fn(Router) -> Router + Send + Sync>,
     batches: Arc<BatchesService>,
     fine_tuning: Arc<FineTuningService>,
     video: Arc<VideoService>,
@@ -410,6 +412,12 @@ where
         Arc::new(http.clone()),
         cfg.http.client_url_policy(),
     ))));
+    let rag_ingest = rag_ingest_mount(
+        svc,
+        (Arc::clone(&files_service), Arc::clone(&file_copier)),
+        (parser.clone(), limits.clone()),
+        (cfg, http),
+    );
 
     let batches_endpoint = Arc::new(BatchesEndpoint::new(
         Arc::clone(&svc.providers),
@@ -621,6 +629,7 @@ where
         file_copier,
         uploads,
         documents,
+        rag_ingest,
         batches,
         fine_tuning,
         video,
@@ -645,6 +654,51 @@ where
     })
 }
 
+/// The RAG ingest service over the files service of the surface and the PDF extractor the `[rag]`
+/// section configures (in a worker process when `pdf_worker_path` names one), as the function that
+/// mounts it.
+fn rag_ingest_mount<A>(
+    svc: &Arc<PipelineServices<A>>,
+    (files, copier): (Arc<FilesService>, Arc<dyn FileCopier>),
+    (parser, limits): (Arc<MultipartUploadParser>, BodyLimits),
+    (cfg, http): (&BootstrapConfig, &HttpClients),
+) -> Arc<dyn Fn(Router) -> Router + Send + Sync>
+where
+    A: litellm_app::identity::api_auth::ApiAuthentication + 'static,
+{
+    let extractor = litellm_infra_documents::PdfTextExtractor::new(
+        cfg.rag.pdf_max_concurrent,
+        cfg.rag.pdf_max_concurrent_per_org,
+    );
+    let extractor = match &cfg.rag.pdf_worker_path {
+        Some(program) => extractor.with_worker(litellm_infra_documents::PdfWorker {
+            program: program.clone(),
+            args: vec![
+                "--max-pages".to_owned(),
+                cfg.rag.pdf_max_pages.to_string(),
+                "--max-chars".to_owned(),
+                cfg.rag.pdf_max_chars.to_string(),
+            ],
+            memory_limit_kib: cfg.rag.pdf_worker_memory_mib.saturating_mul(1024),
+            cpu_seconds: cfg.rag.pdf_worker_cpu_seconds,
+        }),
+        None => extractor,
+    };
+    let extractor: Arc<dyn litellm_ports::documents::PdfExtractor> = Arc::new(extractor);
+    let fetcher: Arc<dyn litellm_ports::media::DocumentFetcher> = Arc::new(
+        HttpDocumentFetcher::new(Arc::new(http.clone()), cfg.http.client_url_policy()),
+    );
+    let parser: Arc<dyn litellm_ports::upload::UploadParser> = parser;
+    let ingest = Arc::new(litellm_app::inference::rag::RagIngest::new(
+        Arc::clone(svc),
+        (files, Some(copier)),
+        (extractor, fetcher),
+        (parser, limits),
+        cfg.rag.ingest_limits(),
+    ));
+    Arc::new(move |router| litellm_api_http::rag::attach(router, Arc::clone(&ingest)))
+}
+
 impl Surface {
     /// Loads the configured passthrough endpoints into the route table; routes are served only
     /// from what was read.
@@ -655,6 +709,7 @@ impl Surface {
     /// Mounts the services on the routes of `router`.
     pub(crate) fn attach(&self, router: Router) -> Router {
         let router = files::attach(router, Arc::clone(&self.files));
+        let router = (self.rag_ingest)(router);
         let router = resources::attach_file_copier(router, Arc::clone(&self.file_copier));
         let router = media::attach(
             router,
