@@ -2797,6 +2797,23 @@ def test_anthropic_image_block_without_source_raises():
     )
 
 
+@pytest.mark.parametrize("clips", (1, 3))
+def test_default_token_count_stands_in_for_each_block_it_cannot_read_while_the_text_beside_it_counts(
+    clips: int,
+) -> None:
+    text: Final = {"type": "text", "text": "The deploy pipeline writes each artifact to its bucket. " * 200}
+    clip: Final = {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+
+    text_only: Final = litellm.token_counter(model="gpt-4o", messages=[{"role": "user", "content": [text]}])
+    with_clips: Final = litellm.token_counter(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": [text, *(clip for _ in range(clips))]}],
+        default_token_count=100,
+    )
+
+    assert with_clips == text_only + 100 * clips
+
+
 def _count_user_content(content: list[dict], model: str = "anthropic/claude-fable-5") -> int:
     from litellm.litellm_core_utils.token_counter import token_counter
 
