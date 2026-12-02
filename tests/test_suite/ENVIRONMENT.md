@@ -34,6 +34,10 @@ entry point: `cargo test --profile release-fast --test test_suite`.
 | `LITELLM_TEST_KEYCLOAK_URL` | P6 live (Task 1, 20, 21, 23, 28, 30): base URL of a locally running Keycloak 26.x (JDK 21), for example `http://127.0.0.1:8180`. Used by `keycloak::KeycloakAdmin`. |
 | `LITELLM_TEST_KEYCLOAK_ADMIN_USER` | P6 live: administrator of the `master` realm (admin REST, `admin-cli` password grant). |
 | `LITELLM_TEST_KEYCLOAK_ADMIN_PASSWORD` | P6 live: password of that administrator. Never printed or logged. |
+| `LITELLM_TEST_MCP_PUBLIC_URL` | P7 live (Task 10): URL of a public streamable HTTP MCP server that needs no authentication. Used by `infra_mcp::upstream::live_public_server_roundtrip` through `UrlPolicy::public_only`. |
+| `LITELLM_TEST_IDP_EXCHANGE_URL`, `LITELLM_TEST_IDP_CLIENT_ID`, `LITELLM_TEST_IDP_CLIENT_SECRET`, `LITELLM_TEST_IDP_SUBJECT_TOKEN` | P7 live (Task 14): RFC 8693 token exchange endpoint of an Okta or Entra tenant, the client credentials of the gateway's registration there and a subject token to exchange. All four are needed by `infra_mcp::oauth::live_okta_or_entra_token_exchange`. Optional: `LITELLM_TEST_IDP_AUDIENCE`, and `LITELLM_TEST_IDP_PROFILE=entra_obo` to run the on-behalf-of profile instead of RFC 8693. Never printed or logged. |
+| `LITELLM_TEST_DOCKER` | P7 live (Task 35, register G18): `1` when a Docker daemon is reachable and the container back-end cases may run. No case reads it yet (the Docker back-end is not implemented, ADR 048). |
+| `LITELLM_TEST_K8S_KUBECONFIG` | P7 live (Task 35, register G19): path of a kubeconfig for a disposable namespace. No case reads it yet (the Kubernetes back-end is not implemented, ADR 048). |
 
 Missing PG or Redis variables fail the test. Missing live (cloud credential) variables skip the
 test in `local` mode and fail it in `release`/`record` mode.
@@ -130,6 +134,44 @@ test's Redis key prefix and a free loopback port; it is killed and reaped when i
 - License test keys (`fixtures/license/test_keys.toml`) are test-only and public. They are never
   referenced from `crates/` or `xtask/` and `TrustedKeys::embedded()` must not contain them
   (`harness::test_keys_sign_and_verify`, `xtask license-keys --check`).
+## MCP gateway and sandbox-runner (plan P7)
+
+The environment has no external MCP server, no IdP credentials, no Docker daemon and no Kubernetes
+cluster, so the protocol peers below are local, written by the tests, and sit in `tests/test_suite/`
+only (plan decision D2, a narrow exception: they speak a protocol, they never return a provider's
+business response, and they claim nothing about the bytes a real peer sends):
+
+- `mcp_fixture::FakeMcpUpstream`: an rmcp streamable HTTP server with the tools `echo`, `whoami`,
+  `emit`, `slow`, `elicit`, `sample`, `readonly`; protocol version, transport, authentication
+  requirement and session behavior are configurable. `bin/stdio_mcp_fixture.rs` is the rmcp stdio
+  server used by the runner cases.
+- `oauth_fixture::FakeOAuthServer`: RFC 8414, 9728, 7591, 6749, 7523 and 8693 metadata and
+  endpoints for upstream-OAuth and authorization-server cases; it can serve hostile metadata and a
+  signed id_token. Cases that can run on Keycloak run on it too when it is configured.
+- `runner_harness`: a sandbox-runner started inside the test process over a real PostgreSQL
+  schema `sandbox`, a private CA and real mutual TLS. The `local` back-end is real; `docker` and
+  `kubernetes` are tested only as manifest generators (register G18, G19).
+
+Rules for these cases:
+
+- Multi-instance session cases (`infra_mcp::sessions`, `http_mcp::sessions`) run several
+  `GatewaySessionManager` instances in one process on separate loopback ports over the real Redis,
+  each case under its own `lgwtest:<wstag>:...` key prefix. They cannot show process death or a
+  real SIGTERM; `fault_injection` cases (plan Task 42, not written yet) start `litellm-server`
+  processes through `ServerProcess` and kill only processes the case started.
+- Redis Cluster cases (`infra_redis::mcp::cluster_*`, `infra_mcp::sessions::s1_to_s8_on_redis_cluster`)
+  need `LITELLM_TEST_REDIS_CLUSTER_URLS`; without it they skip in `local` mode and fail in
+  `release`/`record` mode.
+- Keycloak cases of the upstream OAuth client (`infra_mcp::oauth::keycloak_*`) use the Keycloak
+  realm rules of the previous section. The OAuth server in the gateway is covered against
+  `FakeOAuthServer` and a local fake IdP only; Okta and Entra cases are the `LITELLM_TEST_IDP_*` row
+  above.
+- The `sandbox` schema privilege case needs a test account with `CREATEROLE`; without it the case
+  skips and is recorded in `skipped.tsv`.
+- `sandbox_runner` resource limits (rlimit through the `exec-limited` helper) are enforced on Linux
+  only. On macOS the case must record a skip with the reason; it is never counted as passed (the
+  case named `resource_limits_are_enforced_on_linux` in the plan does not exist yet).
+
 ## Ollama (plan Task 32, E-LIVE-1)
 
 The `*_live` cases of `infra_providers::ollama` and `e2e::ollama` run against a real Ollama named

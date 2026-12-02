@@ -347,7 +347,8 @@ infra 内部允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`，�
 | `HealthStore` | deployment cooldown/健康态与亲和映射共享 | infra-redis |
 | `CacheStore` | L1/L2 响应缓存 | infra-cache-memory、infra-redis、infra-cache-semantic、infra-cache-object |
 | `SessionStore` | UI 会话、OAuth/SSO 一次性状态 | infra-redis |
-| `McpSessionStore` / `McpEventBus` / `UpstreamConnector` / `UpstreamCredentialStore` / `OAuthStateStore` / `EmbeddingIndex`（`ports::mcp`） | MCP 会话、事件转交、上游连接、按用户凭证、OAuth 状态、语义检索（§8.10.3） | infra-mcp、infra-redis、infra-postgres |
+| `McpSessionStore` / `McpEventBus` / `UpstreamConnector` / `UpstreamCredentialStore` / `EmbeddingIndex`（`ports::mcp`） | MCP 会话、事件转交、上游连接、按用户凭证、语义检索（§8.10.3）。实现期回写（D1、D15、D17）：不再有 `OAuthStateStore`，一次性 OAuth 状态复用 `FlowStore` 与 `ReplayGuard` | `McpSessionStore`、`McpEventBus`：infra-redis（`RedisMcpSessions`、`RedisMcpEvents`）；`UpstreamConnector`：infra-mcp；`UpstreamCredentialStore`：infra-postgres；`EmbeddingIndex`：infra-redis（`RedisEmbeddingIndex`） |
+| `AccessTokenSigner` / `AccessTokenVerifier` / `IdTokenVerifier`（`ports::oauth`） | 网关 access token 的签发与验签、上游 id_token 校验（§8.10.12、§8.10.9） | infra-identity（令牌，经 `util::jws`）；`IdTokenVerifier`：infra-mcp（`JwksIdTokenVerifier`，E-OAUTH-1：不在 infra-identity 另写第二份） |
 | `SandboxRunner`（`ports::sandbox`） | 与 sandbox-runner 的实例与会话契约（§8.10.13、§8.23.6） | infra-sandbox-client |
 | `OidcClient` / `SamlVerifier` / `JwksSource` / `TokenIntrospector` / `AuthWebhookClient`（`ports::identity`） | 外部身份协议（§8.21） | infra-identity |
 | `LicenseVerifier` | 授权与吊销列表验签（§8.17） | infra-license |
@@ -2173,12 +2174,26 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 |---|---|
 | `domain::mcp` | `McpServer`、`UpstreamTransport`、`UpstreamAuth`（tagged enum，每种认证一个变体，§8.10.9）、`ToolRef`、`ToolName`（前缀编码/解码纯函数）、`McpPermissionSet`（交集运算）、`PinnedCatalog`（漂移计算）、`McpSession` 状态机、`ContinuationState`、`McpVariable`（§8.10.13）、工具价格契约 |
 | `app::mcp` | 用例：会话建立与恢复、聚合列举、工具调用管道、sampling/elicitation 中继、OAuth 授权服务器流程、BYOK/用户凭证、提交审核、toolset、语义过滤、LLM tool bridge 的工具执行端口 |
-| `ports::mcp` | `McpSessionStore`、`McpEventBus`、`UpstreamConnector`（按传输建立上游 MCP 客户端）、`UpstreamCredentialStore`、`OAuthStateStore`、`SandboxRunner`（§8.10.13）、`EmbeddingIndex`（语义过滤与工具搜索） |
-| `infra-mcp` | 基于 `rmcp` 的上游连接器（streamable HTTP、SSE 客户端、经 sandbox-runner 的 stdio 桥）、OpenAPI 工具执行器、Redis 会话存储与事件总线、OAuth 出站（token 端点、DCR、元数据发现） |
+| `ports::mcp`、`ports::oauth`、`ports::sandbox` | `McpSessionStore`、`McpEventBus`、`UpstreamConnector`（按传输建立上游 MCP 客户端）、`UpstreamCredentialStore`、`EmbeddingIndex`（语义过滤与工具搜索）；`ports::oauth::{AccessTokenSigner, AccessTokenVerifier, IdTokenVerifier}`；`ports::sandbox::SandboxRunner`（§8.10.13）。一次性 OAuth 状态不另设端口，复用 §8.21 的 `ports::sessions::{FlowStore, ReplayGuard}`（实现期回写，D17；`FlowStore` 只新增非消费读取 `peek`） |
+| `infra-mcp` | 基于 `rmcp` 的上游连接器（streamable HTTP、SSE 客户端、经 sandbox-runner 的 stdio 桥）、OpenAPI 工具执行器、rmcp `SessionStore`/`EventStore` 适配器（`GatewaySessionStore`、`GatewayEventStore`）、`GatewaySessionManager` 与 axum 所有权层、OAuth 出站（token 端点、DCR、元数据发现）。**Redis 与 PG 的端口实现不在本 crate**（实现期回写，D1、D15）：`xtask/src/deps.rs::infra_edge_allowed` 只放行 `http`、`cloud-auth`、`secrets` 三个公共 infra，所以 `infra-mcp` 不依赖 `infra-redis`、`infra-postgres`、`infra-identity`。`McpSessionStore`、`McpEventBus` 的 Redis 实现是 `infra-redis` 的 `RedisMcpSessions`、`RedisMcpEvents`，`UpstreamCredentialStore` 与 MCP 仓储在 `infra-postgres`，网关令牌的签发与验签在 `infra-identity`，`infra-mcp` 的适配器对这些端口泛型 |
 | `api-http::mcp` | 下游传输（streamable HTTP、旧式 SSE）、`/.well-known/*` 与 OAuth 端点、`/mcp-rest/*`；管理路由在 `api-http::admin` |
 | `sandbox-runner`（新 bin crate） | 独立服务，§8.10.13；与网关共享 `domain`、`ports::sandbox` 契约与 `infra-http`，不依赖 `app` |
 
 `rmcp` 版本固定为 `=3.8.0`（P0-R 原型所用版本，见 `docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`；官方 `gateway-mcp` 的 `=3.4.1` 不沿用），升级必须经过 §11 的 MCP 互操作测试矩阵（5 个协议版本 × 3 种下游传输），并重跑 adr_008 列出的 P7 后续测试——`SessionManager`、`SessionState` 与 `LocalSessionManager` 的若干源码行为（`resume` 忽略会话 id、`{sid}:common` 流 id、`close_session` 不删存储项）是本设计依赖的面，每次升级逐项复核。
+
+**rmcp 特性选择（实现期回写，D8）**：开 `server`、`client`、`transport-streamable-http-server`、`transport-streamable-http-client`、`elicitation`；**不开** `auth`（自带 OAuth 客户端用 `oauth2` 与 reqwest，绕过 `UrlPolicy`，违反唯一 reqwest 构建点）、`reqwest`、`transport-streamable-http-client-reqwest`、`transport-child-process`（网关不 spawn 进程）。上游 HTTP 经自行实现的 rmcp `StreamableHttpClient`（`infra-mcp::http::GatewayHttpBackend`）走 `infra-http`。
+
+**协议版本 × 下游传输互操作矩阵 [设计方决定]**（OD-9，§11 引用本表；有效单元格 11 个、无效 4 个）：`2024-11-05` 规范只定义 HTTP+SSE，没有 streamable HTTP，也没有无会话模式；`2025-03-26` 起才有 streamable HTTP，旧 SSE 端点作为向后兼容保留；`2026-07-28` 移除会话（SEP-2567）且没有 `initialize`，只在无状态 streamable HTTP 有效。无效单元格必须被明确拒绝（400 或 JSON-RPC `-32602`，响应体给出原因），不静默降级。
+
+| 协议版本 | 有状态 streamable HTTP | 无状态 streamable HTTP | 旧式 HTTP+SSE |
+|---|---|---|---|
+| 2024-11-05 | 无效 | 无效 | 有效 |
+| 2025-03-26 | 有效 | 有效 | 有效（向后兼容） |
+| 2025-06-18 | 有效 | 有效 | 有效（向后兼容） |
+| 2025-11-25 | 有效 | 有效 | 有效（向后兼容） |
+| 2026-07-28 | 无效 | 有效 | 无效（`/mcp/sse` 拒绝 `2026-07-28`，见 §8.10.5） |
+
+本矩阵由计划 Task 41 的 `mcp_interop::matrix_cell_*` 与 `mcp_interop::invalid_cells_are_rejected_explicitly` 验证；这些用例在 P7 收尾时**尚未编写**（依赖未合并分支 `feature/mcp-interop-tests`，该分支当时没有提交），所以矩阵是设计与协议规则，不是已验收结论。
 
 #### 8.10.4 数据模型
 
@@ -2186,7 +2201,7 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 
 | 列 | 说明 |
 |---|---|
-| `id`、`owner_org`（可空）、`name`、`alias`、`short_prefix` | `(owner_org, name)` 唯一（`NULLS NOT DISTINCT`）；`name` 与 `alias` 满足前缀字符集（`[a-z0-9_]`，不含分隔符），`short_prefix` 全局唯一，用于工具名短前缀 |
+| `id`、`owner_org`（可空）、`name`、`alias`、`short_prefix` | `(owner_org, name)` 唯一（`NULLS NOT DISTINCT`，只对未软删除行生效的部分唯一索引，软删除释放名称，E-T1-4）；`name` 与 `alias` 满足前缀字符集（`[a-z0-9_]`，不含分隔符），`short_prefix` 可空，在未软删除行内全局唯一，用于工具名短前缀 |
 | `description`、`instructions`、`mcp_info`（JSONB：logo、文档链接、分类，不含价格） | 展示与 `initialize` 指令合并 |
 | `transport` | 枚举 `http`、`sse`、`stdio`、`openapi` |
 | `url` | http/sse 必填，规范化后写入；`credential` 的 `allowed_origins` 必须覆盖该 origin（§6.3） |
@@ -2204,6 +2219,7 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 | `byok` | `{enabled, description[], help_url}`（旧 `is_byok`、`byok_description`、`byok_api_key_help_url`） |
 | `approval_status` | `active`、`pending_review`、`rejected`、`disabled`；`submitted_by`、`submitted_at`、`reviewed_by`、`reviewed_at`、`review_notes` |
 | `public_listing` | 是否出现在 `/registry.json` 与 MCP hub（旧 `/make_public`） |
+| `variables`（JSONB，server 声明的 `global`/`user` 变量）、`allow_caller_credential_override`（bool，默认假）、`retry_read_only`（bool，默认假）、`core_tools`（text[]）、`token_validation`（JSONB）、`identity_binding`（JSONB）、`discovery_mode`（`per_server`/`aggregate`，可空）、`dcr_mode`（`bridge`/`upstream`/`ephemeral`/`none`，可空） | **[设计方决定，实现期回写，P7 Task 1 的补列，`scripts/schema.sql` 为准]** 分别对应 §8.10.13 的变量声明、§8.10.9 的按请求覆盖头、§8.10.8 的只读重试、§8.10.11 的 `core_tools`、§8.10.9 的 token 校验与身份绑定、§8.10.12 的发现与 DCR 模式。DDL 的 CHECK 另有：`transport <> 'stdio' OR owner_org IS NULL`（stdio 只能是全局 server，见 `adr_047`）、`transport` 为 http/sse 时 `url` 非空、`(transport = 'stdio') = (stdio_spec_id IS NOT NULL)`、`(transport = 'openapi') = (openapi_spec_id IS NOT NULL)` |
 | `source_url`、`config_version`、`version`、`created_*`、`updated_*`、`deleted_at` | `config_version` 在影响连接或目录的字段变化时递增，用于缓存键、上游会话失效与续传 target digest |
 
 **`mcp_server_health`**（新表，不进配置快照）：`server_id`、`status`（`healthy`/`reachable`/`unhealthy`/`unknown`）、`checked_at`、`error_class`（脱敏枚举，不存上游原文）、`checked_by_instance`。旧系统写在 server 行内（`status`、`last_health_check`、`health_check_error`），新系统拆出，避免健康检查写入递增 `config_revision`。
@@ -2218,7 +2234,23 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 
 **`mcp_permissions`**（替代旧 `LiteLLM_ObjectPermissionTable` 中的 MCP 字段）：每个主体一行，`subject_kind ∈ {org, team, project, key, user, end_user, agent}`、`subject_id`、`servers[]`、`access_groups[]`、`toolsets[]`、`tool_allow`（JSONB `server_id → [tool]`）、`tool_block[]`、`tool_search_enabled`（三态）、`version`。§8.10.7 定义合并语义。
 
-**凭证与状态表**（§8.10.9、§8.10.12）：`mcp_oauth_clients`、`mcp_user_credentials`、`mcp_user_variables`、`mcp_sso_assertions`、`oauth_grants`、`mcp_stdio_specs`、`mcp_openapi_specs`。
+**凭证与状态表**（§8.10.9、§8.10.12）：`mcp_oauth_clients`、`mcp_user_credentials`、`mcp_user_variables`、`mcp_sso_assertions`、`oauth_clients`、`oauth_grants`、`org_deks`、`mcp_settings`、`mcp_stdio_specs`、`mcp_openapi_specs`。**[设计方决定，实现期回写，P7 Task 1，列以 `scripts/schema.sql` 为准]** 其中本节此前未定义结构的表如下：
+
+| 表 | 结构要点 |
+|---|---|
+| `org_deks`（D7） | `org_id`（主键）、`wrapped_dek`、`kek_id`、`created_at`、`version`；与 `team_deks` 同构，纳入 P1 的 KEK rewrap（`DekRowId::OrgDek`，`infra-postgres/src/kek.rs`），否则 KEK 退役后按用户凭证永久不可读。加密层级：每行 DEK 加密明文，该行 DEK 被 org DEK 包裹（`dek_wrapped`），AAD 绑定 `(user_id, server_id, kind, version)`。组织删除即 crypto-shred 的判据是各凭证表的显式 `org_id`（E-T1-5） |
+| `mcp_user_credentials` | `id`、`user_id`、`org_id`、`server_id`、`kind`（`api_key`/`oauth`）、`ciphertext`、`dek_wrapped`、`expires_at`、`scopes`、`issuer`、`subject`、`binding_proof`（身份绑定摘要，§8.10.9）、`version`；`(user_id, server_id, kind)` 唯一。`mcp_user_variables`：`(user_id, server_id)` 唯一，同样 `ciphertext` 加 `dek_wrapped` |
+| `mcp_sso_assertions` | `user_id`、`idp_id`、`org_id`、`ciphertext`、`dek_wrapped`、`expires_at`；`(user_id, idp_id)` 唯一，org DEK 加密。**存储位置是 PG，不是 Redis**（Task 14 的选择，§8.21.11 已据此改写） |
+| `mcp_oauth_clients`（E-T1-1） | `id`、`server_id`、`issuer`、`client_id`、`credential_id`（引用 `credentials`，kind `oauth_client_credentials`，`client_secret` 与 `registration_access_token` 封装其中，沿用信封加密与 KEK 重包，表内无加密列）、`redirect_uris`、`expires_at`；`(server_id, issuer)` 唯一；`mcp_servers.oauth_client_id` 外键指向本表（循环引用，建表后 `ALTER TABLE` 添加） |
+| `oauth_clients` | 下游动态注册的公共 client：`client_id`（主键）、`redirect_uris`（1 至 4 个）、`client_name`、`software_id`、`created_at`、`last_used_at`（30 天未使用且无 grant 引用由清理任务删除） |
+| `oauth_grants`（E-T8-3） | 一个 refresh token 一行：`id`、`family_id`（首行 id）、`client_id`、`user_id`、`team_id`、`kind`（`mcp`/`cli`）、`api_key_id`（jwt_key_mappings 命中时该 grant 携带的 key，限额随之生效）、`scopes`、`resource`、`refresh_token_sha256`（唯一，只存摘要）、`replaced_by`、`expires_at`、`last_used_at`、`revoked_at`；轮换在一个事务内锁整个族并追加新行，旧行摘要即已退役的 refresh token，重放即撤销整族 |
+| `mcp_settings`（E-T24-1） | 全局一行加每组织覆盖一行：`owner_org`（`NULLS NOT DISTINCT` 唯一）、`value`（JSONB，按段落，语义过滤与工具搜索设置在其中）、`version`；设计 §8.11.8 的单表 settings 属 P10，P10 可并入 |
+| `mcp_tool_prices` | `(server_id, tool_name)` 主键（`*` 表示服务器默认）、`unit_price`、`updated_at`；**无币种列**，`Money` 与账本为单币种（E-T1-2） |
+| `sandbox.instances`、`sandbox.leases` | runner 自有 schema，不引用网关业务表（§8.10.13）；实例键唯一索引为 `(server_id, spec_version, isolation_key, env_fingerprint) WHERE state <> 'gone'`；角色授权块写成 `DO` 语句，角色缺失时跳过（E-T1-6） |
+
+`mcp_catalog_snapshots`（§9 与 §8.22.2 的 `mcp_tool_description_blocked` 告警去重仍引用它）P7 不建：没有 P7 任务消费它（E-T1-3），`schema.sql` 中不存在该表；消费它的任务（pin 漂移告警、描述拦截告警的签名去重）开工时在自己的 DDL 提交里追加，届时本段删除。在此之前 §9 与 §8.22.2 对该表的引用是未落地的设计条目，不是已实现行为。`access_groups`、`access_group_members`、`tools`、`tool_policies`、`tool_policy_overrides` 由 P7 创建（D5）；`grants` 在 `CREATE TABLE grants` 处原地增加 `mcp_server_id`、`mcp_toolset_id`、`access_group_id` 三个可空外键列，CHECK 为 `num_nonnulls(model_group_id, mcp_server_id, mcp_toolset_id, access_group_id) = 1`，唯一约束同步扩展（D6）；`access_group_members` 的 `agent_id` 列已由 P9 的 agent 表接上。
+
+**待合并分支带来的列（UNMERGED，`feature/mcp-debts`，提交 `25e3fdde0a`）**：`mcp_oauth_clients.token_endpoint_auth_method`（非空，默认 `client_secret_basic`，CHECK 在 `none`、`client_secret_basic`、`client_secret_post`），记录注册返回的 client 认证方式，换取 token 时按该方式发送凭据。该分支合并前，上表以 `scripts/schema.sql` 现状为准，没有此列。
 
 **价格**：沿用 `mcp_tool_prices`（server、tool 或 `*`、单价、币种）并随 `price_version` 版本化（§8.8）。
 
@@ -2241,7 +2273,9 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 
 **会话模式选择**（沿用旧系统规则，`server.py` L2583-2651）：带 `Mcp-Session-Id` 或方法为 `initialize` 的请求走有状态路径；其他请求走无状态路径（curl、Inspector、只调用工具的客户端）。2026-07-28 客户端默认无状态，交互通过 continuation 完成（见下文）。
 
-**会话记录**（Redis，`lgw:mcp:sess:{sid}`，hash tag 保证同 slot）：
+**Redis 键的 hash tag 形态 [设计方决定]**（实现期回写，D3，P7 Task 9）：下文与 §8.10.5 其余处写的 `lgw:mcp:sess:{sid}`、`lgw:mcp:ev:{sid}`、`lgw:mcp:pending:{sid}:{rpc_id}`、`lgw:mcp:owner:{fp}`、`lgw:mcp:sessions`、`lgw:mcp:inst:{instance_id}` 是**逻辑名**，实际键一律经 `infra_redis::KeySpace::scoped` 按 slot 分四类：同一会话的全部键（记录、事件流、pending、租约）共用 `{s:<sid>}`，形如 `lgw:mcp:{s:<sid>}:rec`；所有者有序集合用 `{o:<owner_fp>}`；全局索引按 org 分桶用 `{g:<org>}`；实例频道用 `{i:<instance>}`。**Lua 只在单个 hash tag 内执行**（CAS、租约、追加）；任何跨 slot 的动作（写所有者与全局索引、向另一实例的频道发布）都是 Lua 之外的独立步骤，所有者索引与全局索引只是建议性索引，会话记录才是事实。原先让 evict、claim_stream、create 在一个 Lua 里同时动多个 slot，在 Redis Cluster 下必然 `CROSSSLOT`。`every_lua_script_touches_keys_of_one_hash_tag` 在单节点即可检出违规，集群用例（`infra_redis::mcp::cluster_*`、`infra_mcp::sessions::s1_to_s8_on_redis_cluster`）是 live（G7，live 登记表第 47 节）。实例间消息用经典 `PUBLISH` 与 `subscribe`，频道 `mcp:{i:<instance>}:ch`：redis-rs 1.8.1 没有 `ssubscribe`，分片发布订阅不可用（E-T9-2），集群内每条实例消息广播到全部节点，当前消息量（`Revoke`、`NewEvents`、`ClientResponse`）可接受，库支持后再换；下文写的"Redis sharded pub/sub"按此读。
+
+**会话记录**（Redis，逻辑名 `lgw:mcp:sess:{sid}`，hash tag 保证同 slot）：
 
 | 字段 | 说明 |
 |---|---|
@@ -2255,12 +2289,12 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 | `state` | `active` / `terminated`（管理员终止后保留墓碑，TTL = 空闲超时，期间同 id 请求返回 404） |
 
 - 空闲超时默认 30 分钟（旧 `_STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS`），每次请求刷新 TTL。`in_flight > 0` 的会话不因空闲过期，`in_flight` 用带实例 id 的租约计数（实例崩溃时由租约 TTL 自动回收），不使用裸 `INCR/DECR`。
-- 每个所有者最多 100 个活动会话（旧 `_MAX_STATEFUL_SESSIONS_PER_OWNER`），用 `lgw:mcp:owner:{fp}` 有序集合（按 last_seen）维护；超过时驱逐该所有者最旧的空闲会话，全部在途则 `initialize` 返回 429。
+- 每个所有者的活动会话数**最终不超过 100 加并发窗口 [设计方决定]**（旧 `_MAX_STATEFUL_SESSIONS_PER_OWNER` 是进程内精确上限；实现期回写，D3）：用 `lgw:mcp:owner:{fp}` 有序集合（按 last_seen）维护，该集合与会话记录不在同一 slot，所以它是建议性索引，并发的 `initialize` 可以在驱逐生效前短暂越过 100；超过时驱逐该所有者最旧的空闲会话，全部在途则 `initialize` 返回 429，索引存储不可用返回 503。上限检查对转义拼写与批量请求中的 `initialize` 同样生效，也在 `initialize_session` 内执行（E-P7T16-5、提交 `e67687532c`）。
 - 全局索引 `lgw:mcp:sessions`（按 org 分桶的有序集合）供管理查询，查询按 cursor 分页，不做全量 `SCAN`。
 
 **请求处理**：任一实例收到带会话 id 的 POST 时，从 Redis 读取会话记录，以 `rmcp` 的会话恢复接口重建服务端会话上下文（协商能力、作用域），在本实例上执行请求。
 
-**rmcp 扩展点与网关补足的防线**（P0-R 已定，`docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`，**[设计方决定]**，P7 测试通过前保持该标记）：`infra-mcp` 实现 `RedisSessionStore`（rmcp `SessionStore`，`SessionState` 存于 `lgw:mcp:sess:{sid}` 的 `init` 字段，墓碑记录 `load` 返回 `None`）、`RedisEventStore`（rmcp `EventStore`，replay 后持续 tail 直到流被 revoke 或客户端断开）与 `GatewaySessionManager`（包装 `LocalSessionManager`），前置一个 axum 所有权层。rmcp 3.8.0 自身缺少下列规则，原型观察到 S7（跨会话事件泄露）、S8（rmcp 没有跨实例所有权检查，同一会话在两个实例上各自恢复 worker；POST 由任一实例服务是本设计允许的，单一所有者只针对 GET/resume 流），以及 resume 失败时 rmcp 返回空的 200 流（`tower.rs:1925-1958`），因此以下四条为强制防线：
+**rmcp 扩展点与网关补足的防线**（P0-R 已定，`docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`；**实现期回写（P7 收尾，Task 43）**：adr_008 去掉 **[设计方决定]** 标记，多实例用例在真实 Redis 上通过，仍开放两项：多进程 SIGKILL 与 SIGTERM 用例（后续测试 2、3，计划 Task 42）与 Redis Cluster 复跑，二者任一失败则重新打开该决定，见 adr_008 文末"P7 closeout update"）：`infra-mcp` 实现 `GatewaySessionStore`（rmcp `SessionStore`，对 `McpSessionStore` 泛型，`SessionState` 存于会话记录的 `init` 字段，墓碑记录 `load` 返回 `None`；设计原稿与 adr_008 正文写作 `RedisSessionStore`，因与 P6 的 `infra_redis::RedisSessionStore`（UI 会话）同名而改名，D15）、`GatewayEventStore`（rmcp `EventStore`，对 `McpEventBus` 泛型，原稿写作 `RedisEventStore`，replay 后持续 tail 直到流被 revoke 或客户端断开）与 `GatewaySessionManager`（包装 `LocalSessionManager`），前置一个 axum 所有权层（`infra-mcp::ownership`，由服务端装配以 `Router::layer` 包在 `api_http::mcp::router` 之外，D13；认证中间件把稳定的 `OwnerFp` 放入请求扩展，所有权层只读该类型）。Redis 端的端口实现是 `infra-redis` 的 `RedisMcpSessions` 与 `RedisMcpEvents`。rmcp 3.8.0 自身缺少下列规则，原型观察到 S7（跨会话事件泄露）、S8（rmcp 没有跨实例所有权检查，同一会话在两个实例上各自恢复 worker；POST 由任一实例服务是本设计允许的，单一所有者只针对 GET/resume 流），以及 resume 失败时 rmcp 返回空的 200 流（`tower.rs:1925-1958`），因此以下四条为强制防线：
 
 - **rmcp 存储适配器的会话作用域 [设计方决定]**：rmcp `EventStore::store_event(stream_id, ..)` 与 `replay_events_after(last_event_id)` 都不带会话 id，事件 id 只含会话绑定标记（HMAC），无法反推会话。`GatewayEventStore` 因此只服务一个会话（`SessionScope`，rmcp 自行生成会话 id 时在 `create_session` 返回后绑定），`GatewaySessionManager` 必须为每个会话持有独立的 `LocalSessionManager` 与事件存储。非通知消息（响应、请求、priming）以方法名 `rpc.message`、参数 `{message, retry_ms}` 存入事件流，通知消息与回放窗口警告按 `method/params` 原样。`McpSessionStore` 增加 `load_init`/`replace_init`，因为记录里的 `init` 字段此前只写不读。
 - **事件 id 按会话授权，禁止跨会话回放**：事件 id 携带会话绑定标记；`resume(id, last_event_id)` 与 2026-07-28 无状态 `Last-Event-ID` 路径都先校验该事件属于当前会话与当前 principal，不符时拒绝（不返回任何事件）。请求流（UUID 流 id）在首个事件时登记 `stream_id → sid` 映射。
@@ -2495,7 +2529,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 #### 8.10.12 网关作为 OAuth 授权服务器与受保护资源
 
-网关在 MCP 授权中同时扮演三种角色：① 受保护资源（RFC 9728，客户端用网关颁发的凭证访问 `/mcp`）；② 授权服务器（为 MCP 客户端签发网关会话 token，并在授权过程中按 server 收集上游授权）；③ 上游授权的中继或桥（per-server relay、bridge 信封）。旧系统主要实现在 `discoverable_endpoints.py`（16 万字节）、`gateway_dcr_flow.py`、`bridge_token_flow.py`、`byok_oauth_endpoints.py`、`id_jag_grant.py`、`idp_token_exchange.py`。
+网关在 MCP 授权中同时扮演三种角色：① 受保护资源（RFC 9728，客户端用网关颁发的凭证访问 `/mcp`）；② 授权服务器（为 MCP 客户端签发网关会话 token，并在授权过程中按 server 收集上游授权）；③ 上游授权的中继或桥（per-server relay、bridge 信封）。旧系统主要实现在 `discoverable_endpoints.py`（16 万字节）、`gateway_dcr_flow.py`、`bridge_token_flow.py`、`byok_oauth_endpoints.py`、`id_jag_grant.py`、`idp_token_exchange.py`。网关只有一个授权服务器，MCP 客户端与 CLI 共用，决定与被否决的备选见 `adr_049`。
 
 **端点**（数据面，无需网关 key；全部按 IP 限流，响应带 `Cache-Control: no-store`）：
 
@@ -2511,6 +2545,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 | `GET /authorize/flow`、`POST /authorize/complete` | 连接页面（用户逐个 server 完成上游授权、选择 team）与签发授权码 | L2554、L2566 |
 | `GET /callback` | 上游授权回调 | L2678 |
 | `POST /oauth/device_authorization` | RFC 8628 device code（§8.27.1 CLI 的无浏览器登录） | 新增 |
+| `GET/POST /authorize/device` | device code 验证页（`verification_uri = {public_base_url}/authorize/device`）：登录用户输入 `user_code`、核对请求方 client 与 scope 后批准或拒绝；同一用户在窗口内输错 10 次即锁定（`app::oauth::device::MAX_FAILURES`）。**[设计方决定，实现期回写，OD-1，P7 Task 26 至 27]**：P7 交付最小服务端渲染 HTML（无脚本、`default-src 'none'` 的 CSP、动态值全部转义，连接页 `/authorize/flow`、同意页与本页同此），路由与 handle cookie 契约固定，P10 控制台可在同一契约上替换页面。计划 OD-1 推荐的"引导配置 `console_url` 存在时 `/authorize/flow` 302 到控制台"在代码中**尚未实现**（`api-http/src/oauth.rs` 无 `console_url`），仍是待办 | 新增 |
 | `POST /token`、`/{s}/token` | `authorization_code`、`refresh_token`、`device_code`、jwt-bearer（ID-JAG）、RFC 8693 token exchange | L2443；`id_jag_grant.py`、`idp_token_exchange.py` |
 | `POST /revoke`（RFC 7009，refresh token）、`POST /introspect`（RFC 7662，需网关 key） | | L2596、L2609 |
 | `GET/POST /v1/mcp/oauth/authorize`、`POST /v1/mcp/oauth/token`、`/.well-known/oauth-authorization-server/…/v1/mcp/oauth` | BYOK 页面流：用户在网关页面输入自己的上游 API key，客户端获得 BYOK 会话 token | `byok_oauth_endpoints.py` |
@@ -2552,7 +2587,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 #### 8.10.13 stdio MCP 与 sandbox-runner 服务边界
 
-**[决定] 网关进程不执行 stdio**。stdio MCP server 与 §8.23 的 harness/sandbox 工作负载统一由 sandbox-runner 执行。
+**[决定] 网关进程不执行 stdio**。stdio MCP server 与 §8.23 的 harness/sandbox 工作负载统一由 sandbox-runner 执行（正式 ADR：服务边界 `adr_048`，凭证 owner 与 origin 绑定及 stdio 仅平台注册 `adr_047`）。
 
 **部署与身份 [设计方决定]**：
 
@@ -4761,7 +4796,7 @@ pub struct GuardrailBlocked {
 
 #### 8.21.4 浏览器 SSO：OIDC 与 SAML
 
-**OIDC**（**实现期回写，P6 Task 20，E-T20-1**：授权码流程在 `infra-identity::oidc` 自写，不使用 `openidconnect` 与 `jsonwebtoken`。原因是 `openidconnect` 不在 lock 中，且密钥族与算法必须显式绑定。出站 HTTP 一律经 `infra-identity::http_bridge` 取得的 `infra-http` 客户端，遵守"reqwest 只在 infra-http 构建"的禁令。JWS 解析与验签只有一处实现，即 `infra-identity/src/jwks.rs`，OIDC id_token 与 API JWT（§8.21.8）共用，不得再写第二套。是否换用 `jsonwebtoken` 在 Task 33 前评估）：
+**OIDC**（**实现期回写，P6 Task 20，E-T20-1**：授权码流程在 `infra-identity::oidc` 自写，不使用 `openidconnect` 与 `jsonwebtoken`。原因是 `openidconnect` 不在 lock 中，且密钥族与算法必须显式绑定。出站 HTTP 一律经 `infra-identity::http_bridge` 取得的 `infra-http` 客户端，遵守"reqwest 只在 infra-http 构建"的禁令。JWS 解析、验签与签名只有一处实现，即 `util::jws`（**实现期回写，P7 Task 7b，D16**：由 `infra-identity/src/jwks.rs` 以 `git mv` 行为不变地下沉，因为 P7 有四个 JWS 点——网关 access token、runner 请求令牌、bridge 信封、`private_key_jwt`——而 `infra-mcp` 不得依赖 `infra-identity`，runner 只能依赖 `util`；签名新增 `ed25519-dalek`、`p256`、`rsa`，均已在 lock），OIDC id_token、API JWT（§8.21.8）与上述四点共用，不得再写第二套；HMAC 用途（`SessionTag`、proxy 工具 id、`env_fingerprint`）不属 JWS，不经该模块；bridge 信封的机密性来自 AEAD，JWS 只保证来源与完整性。**`jsonwebtoken` 替换成本评估结论（P6 E-T20-1 遗留项，P7 Task 7b 给出）：不引入**，它不强制密钥族与算法绑定，P6 手写实现已逐项审计，lock 中也没有该 crate）：
 
 - 只使用授权码流程，**PKCE（S256）强制开启**。`state`、`nonce`、`code_verifier`、`provider_id`、`return_to` 存在 Redis 的 `oidc:{state}` 中，TTL 10 分钟，回调时用 GETDEL 取出，保证只能用一次。`return_to` 只允许同源相对路径，旧系统 `validate_return_to` 的语义在 `ui_sso.py` 中。
 - ID token 校验：签名（JWKS，算法白名单为 RS256/RS384/RS512/PS256/ES256/ES384/EdDSA）、`iss` 与 `aud` 精确匹配、`exp`/`iat`/`nbf` 允许 60s 时钟偏差、`nonce`、`azp`（多 aud 时）。从 discovery 文档获取端点，只在配置时与每 24h 刷新一次。
@@ -4891,7 +4926,7 @@ pub struct GuardrailBlocked {
 
 #### 8.21.11 MCP 身份流程（引用 §8.10）
 
-MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受各自授权约束（`P/mcp_server/auth/user_api_key_auth_mcp.py:310,313`）。上游的 idp token exchange（RFC 8693）与 ID-JAG 需要 `mcp_idp_token_exchange` 授权。它使用 SSO 登录时保存的 assertion（旧 `P/mcp_server/outbound_credentials/sso_assertion_store`，Redis，TTL 同旧 `MCP_SSO_ASSERTION_CACHE_TTL_SECONDS`=60s），用 team DEK 加密，只有当前会话的同一用户才能使用。bridge token 中的 JWT→key 映射遵守本节 JWT→key 的规则（旧 `P/mcp_server/bridge_token_flow.py:501-530`）。agent subject enrollment（旧 `sso/agent_subject_enrollment.py`）在 §8.23 的 agent registry 中定义，身份链接写入 `user_identities`（`channel = agent_enrollment`）。上游 OAuth 授权码、DCR 与 token 存储仍按 §8.10 的设计。
+MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受各自授权约束（`P/mcp_server/auth/user_api_key_auth_mcp.py:310,313`）。上游的 idp token exchange（RFC 8693）与 ID-JAG 需要 `mcp_idp_token_exchange` 授权。它使用 SSO 登录时保存的 assertion。**[设计方决定，实现期回写，P7 Task 14，E-T14-1；原稿写 Redis、TTL 60s、team DEK，与 §8.10.9 矛盾，以 §8.10.9 为准]** assertion 存 PG 表 `mcp_sso_assertions`（`user_id`、`idp_id`、`org_id`、org DEK 加密、`expires_at`），不存 Redis：旧系统的 60 秒缓存 TTL（`MCP_SSO_ASSERTION_CACHE_TTL_SECONDS`）不适用，有效期取 IdP token 的到期时间，到期前以 IdP refresh token 惰性续期（单飞锁同 token 刷新），续期被拒则删行并按缺失处理（缺 subject 返回 412，存储不可用返回 503）。只有当前登录的同一用户才能使用，且只在存在 ID-JAG server 时才写入。SAML 登录没有 IdP refresh token，`subject_source = refresh_token` 对 SAML 两层拒绝（E-UD34-1，§8.10.9）。bridge token 中的 JWT→key 映射遵守本节 JWT→key 的规则（旧 `P/mcp_server/bridge_token_flow.py:501-530`）。agent subject enrollment（旧 `sso/agent_subject_enrollment.py`）在 §8.23 的 agent registry 中定义，身份链接写入 `user_identities`（`channel = agent_enrollment`）。上游 OAuth 授权码、DCR 与 token 存储仍按 §8.10 的设计。
 
 #### 8.21.12 RBAC 补充（并入 §6.2）
 
@@ -6973,10 +7008,12 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `mcp_tools` | 工具身份（计费维度、工具注册表中 MCP 来源工具的身份） |
 | `mcp_toolsets`、`mcp_toolset_tools` | toolset |
 | `mcp_permissions` | 各主体的 MCP 权限（`access_groups[]` 引用 §8.11.2 的 `access_groups`） |
-| `mcp_oauth_clients` | 上游 OAuth client（静态配置或 DCR 结果），加密 |
+| `mcp_oauth_clients` | 上游 OAuth client（静态配置或 DCR 结果）；secret 在 `credentials` 行（kind `oauth_client_credentials`），表内只有 `credential_id`（E-T1-1） |
+| `org_deks` | org 级 DEK（被 KEK 包裹，同 `team_deks` 结构，纳入 KEK rewrap），包裹按用户凭证行的行 DEK（D7，§8.13） |
+| `mcp_settings` | MCP 设置文档：全局一行加每组织覆盖一行（语义过滤、工具搜索等段落），P10 的 settings 可并入（E-T24-1） |
 | `mcp_user_credentials`、`mcp_user_variables`、`mcp_sso_assertions` | 按用户 BYOK key 与 OAuth token、按用户变量、token exchange 的 subject 来源，组织 DEK 加密 |
 | `oauth_clients`、`oauth_grants` | 网关授权服务器的下游 client 注册（DCR/CIMD，CLI 与 MCP 客户端共用）与授权记录（refresh token 摘要、family、client、subject、scopes、过期、撤销状态，§8.10.12、§8.27.1） |
-| `mcp_catalog_snapshots` | server 的工具清单 hash、pinned 签名、扫描签名（MCP 告警去重，§8.22.2） |
+| `mcp_catalog_snapshots` | server 的工具清单 hash、pinned 签名、扫描签名（MCP 告警去重，§8.22.2）。**P7 未创建**（无 P7 任务消费它，E-T1-3，`schema.sql` 中不存在）；告警去重的消费任务开工时随自己的 DDL 提交追加 |
 | `sandbox.instances`、`sandbox.leases`（schema `sandbox`） | sandbox-runner 自有，独立 DB 角色，网关只有只读视图（§8.10.13） |
 
 **集成、guardrail 与告警（§8.19、§8.20、§8.22）**
@@ -7330,6 +7367,8 @@ P3 已写入的正式 ADR（实现期回写（P3），计划 Task 45）：`adr_0
 P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_033`（授权为 Ed25519 签名的离线授权文件，`FeatureId` 注册表是受控能力唯一清单，§8.17，设计 ADR-030）；另有无设计编号的 `adr_034`（SAML 验签改走纯 Rust，取代 `adr_009`，§8.21.4，2026-11-03 已写入）。
 
 P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设计编号，同 `adr_034`，编号取目录下一个空号并待控制方确认）：`adr_037`（免费额度的扣减在结算事务内、按固定锁顺序，§8.2、§8.23.9，计划 OD-14）、`adr_038`（非对话服务由 `[services.*]` 声明、非 OpenAI 形的由编译期注册表里的 native 实现承接，§7.4.2，补充 `adr_032`）、`adr_039`（HF tokenizer 按名钉住版本与 SHA-256、文件在树外分发、缺失时失败关闭，§7.3.8，D33）。
+
+P7 已写入的正式 ADR（实现期回写（P7），计划 Task 43，D9；编号取目录当时的下一个空号，`adr_038`、`adr_039` 已被 P5 占用，所以设计编号 038、039 与同号文件无关）：`adr_047`（上游凭证按 owner 与 origin 绑定，stdio 仅平台注册并在受限环境执行，§8.10.9、§8.10.13，设计 ADR-014 的 stdio 部分）、`adr_048`（sandbox-runner 为独立服务，网关不执行用户代码、不持有任何 sandbox 后端凭证，§8.10.13，设计 ADR-038）、`adr_049`（网关只有一个 OAuth 授权服务器，MCP 客户端与 CLI 共用，§8.10.12，设计 ADR-039）；设计 ADR-019 的实现方案 `adr_008` 同时更新（去掉 **[设计方决定]** 标记，写入类型名偏差与后续测试结果）。**对应关系**：设计 ADR-014（stdio 部分）→ `adr_047_credential_origin_binding_and_stdio_registration.md`，ADR-038 → `adr_048_sandbox_runner_as_separate_service.md`，ADR-039 → `adr_049_single_oauth_authorization_server.md`。
 
 P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr_046`（请求日志直接批量写入、尽力而为，不走 outbox，§8.26.3，设计 ADR-040；P10 从 `adr_046` 起编号，见计划 Task 47）。
 
@@ -8160,101 +8199,103 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 
 #### MCP（93 条，Rust 归属：app::mcp + api-http::mcp）
 
+**P7 收尾状态说明（实现期回写，Task 43，2026-12-02）**：本组与下方 Tool 管理 8 条的路由已在 `main` 上有代码承载，状态逐行写成"实现中"并指明承载者。**没有任何一行记"已验收"**：`xtask parity` 要求每个"已验收"项有 test_suite 用例 id，且本阶段的验收门——Task 41 的 `mcp_interop` 矩阵与安全回归汇总、Task 42 的多进程故障注入——尚未编写（依赖未合并分支 `feature/mcp-interop-tests`，该分支当时没有提交），live 依赖的行（Keycloak、Okta、Entra 的 OAuth 联动，真实第三方 MCP server，Docker 与 Kubernetes 后端，Redis Cluster）另缺环境，欠账见 `docs/superpowers/live-acceptance-register.md`。行内凡写"未合并分支"的，其承载代码在 `feature/mcp-features`、`feature/mcp-debts`、`feature/mcp-openapi-jobs`、`feature/mcp-semantic-filter`、`feature/tool-bridge` 之一，合并后再核对。全局 `x-mcp-auth` 头不是路由，按 §8.10.9 记"不适用（安全）"：它会把同一凭证发给所有上游，违反 §6.3 的凭证 origin 绑定（`adr_047`），由按 server 的 `x-mcp-{alias}-authorization` 加 `allow_caller_credential_override` 取代。托管 admin MCP（下表之外的 `/admin` MOUNT 行，企业特性 `admin_mcp`）按计划 OD-8 不在 P7 实现：设计 §8.10 与本附录没有该端点的路由与语义，待设计方补写。
+
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/.well-known/jwks.json` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/litellm-cli-auth` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-authorization-server` | `P/mcp_server/byok_oauth_endpoints.py`<br>`P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-authorization-server/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-authorization-server/mcp/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-authorization-server/v1/mcp/oauth` | `P/mcp_server/byok_oauth_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-authorization-server/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-authorization-server/{mcp_server_name}/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-authorization-server/{root_path:path}/v1/mcp/oauth` | `P/mcp_server/byok_oauth_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-protected-resource` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-protected-resource/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-protected-resource/mcp/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/oauth-protected-resource/{mcp_server_name}/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/.well-known/openid-configuration` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/authorize` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| POST | `/authorize/complete` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/authorize/flow` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/authorize/mcp-session` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/callback` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET | `/get/mcp_semantic_filter_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| GET | `/get/mcp_tool_search_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| POST | `/introspect` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/mcp` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/mcp-rest/test/connection` | `P/mcp_server/rest_endpoints.py` |  | 未开始 |
-| POST | `/mcp-rest/test/tools/list` | `P/mcp_server/rest_endpoints.py` |  | 未开始 |
-| POST | `/mcp-rest/tools/call` | `P/mcp_server/rest_endpoints.py` |  | 未开始 |
-| GET | `/mcp-rest/tools/list` | `P/mcp_server/rest_endpoints.py` |  | 未开始 |
-| MOUNT | `/mcp/` | `P/mcp_server/server.py` |  | 未开始 |
-| GET | `/v1/mcp/access_groups` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/discover` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/mcp/enabled` | `P/mcp_server/server.py` |  | 未开始 |
-| POST | `/v1/mcp/make_public` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| MOUNT | `/mcp/mcp` | `P/mcp_server/server.py` |  | 未开始 |
-| GET | `/v1/mcp/network/client-ip` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/oauth/authorize` | `P/mcp_server/byok_oauth_endpoints.py` |  | 未开始 |
-| POST | `/v1/mcp/oauth/authorize` | `P/mcp_server/byok_oauth_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/oauth/protected-resource` | `P/mcp_server/byok_oauth_endpoints.py` |  | 未开始 |
-| POST | `/v1/mcp/oauth/token` | `P/mcp_server/byok_oauth_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/openapi-registry` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/mcp/proxy` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/v1/mcp/registry.json` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| POST | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| PUT | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/server/health` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| POST | `/v1/mcp/server/import` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
+| GET | `/.well-known/jwks.json` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25b：同路径，只发布公钥；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/litellm-cli-auth` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径（CLI 登录契约，§8.27.1）；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server` | `P/mcp_server/byok_oauth_endpoints.py`<br>`P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/mcp/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/v1/mcp/oauth` | `P/mcp_server/byok_oauth_endpoints.py` |  | 实现中（P7 Task 28：同路径（BYOK 授权服务器元数据）；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/{mcp_server_name}/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-authorization-server/{root_path:path}/v1/mcp/oauth` | `P/mcp_server/byok_oauth_endpoints.py` |  | 实现中（P7 Task 28：同 `/.well-known/oauth-authorization-server/v1/mcp/oauth`，按 `public_base_url` 取根路径；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-protected-resource` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-protected-resource/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-protected-resource/mcp/{mcp_server_name}` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/oauth-protected-resource/{mcp_server_name}/mcp` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/.well-known/openid-configuration` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径族，聚合、per-server relay 与 passthrough 三种资源形态；已验收待 Task 41 与 live 证据） |
+| GET | `/authorize` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| POST | `/authorize/complete` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| GET | `/authorize/flow` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| GET | `/authorize/mcp-session` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 无实现：设计 §8.10.12 列出该路径，没有任务与代码承担，待设计方裁定保留或删除；已验收待 Task 41 与 live 证据） |
+| GET | `/callback` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| GET | `/get/mcp_semantic_filter_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 实现中（P7 Task 24：对应 `GET /admin/v1/mcp-settings/semantic-filter` 与 `/admin/v1/organizations/{id}/mcp-settings/semantic-filter`；过滤运行时与响应头在未合并分支 `feature/mcp-semantic-filter`；已验收待 Task 41 与 live 证据） |
+| GET | `/get/mcp_tool_search_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 实现中（P7 Task 24b：对应 `GET /admin/v1/mcp-settings/{section}`；已验收待 Task 41 与 live 证据） |
+| POST | `/introspect` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/mcp` | `P/proxy_server.py` |  | 实现中（P7 Task 16、21：聚合 streamable HTTP（有状态与无状态）；已验收待 Task 41 与 live 证据） |
+| POST | `/mcp-rest/test/connection` | `P/mcp_server/rest_endpoints.py` |  | 实现中（P7 Task 30：同路径（管理测试接口）；已验收待 Task 41 与 live 证据） |
+| POST | `/mcp-rest/test/tools/list` | `P/mcp_server/rest_endpoints.py` |  | 实现中（P7 Task 30：同路径（管理测试接口，含 OpenAPI 预览）；已验收待 Task 41 与 live 证据） |
+| POST | `/mcp-rest/tools/call` | `P/mcp_server/rest_endpoints.py` |  | 实现中（P7 Task 22：同路径；已验收待 Task 41 与 live 证据） |
+| GET | `/mcp-rest/tools/list` | `P/mcp_server/rest_endpoints.py` |  | 实现中（P7 Task 22：同路径；已验收待 Task 41 与 live 证据） |
+| MOUNT | `/mcp/` | `P/mcp_server/server.py` |  | 实现中（P7 Task 16、21：同 `/mcp`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/access_groups` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `access-groups` 管理资源（成员 kind `mcp_server`，D5）；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/discover` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /admin/v1/mcp-catalog/discover`；已验收待 Task 41 与 live 证据） |
+| GET | `/mcp/enabled` | `P/mcp_server/server.py` |  | 实现中（P7 Task 21：同路径；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/make_public` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 server 的 `public_listing` 字段（`mcp_server:make_public`）；已验收待 Task 41 与 live 证据） |
+| MOUNT | `/mcp/mcp` | `P/mcp_server/server.py` |  | 实现中（P7 Task 21：同 `/mcp` 的别名路由；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/network/client-ip` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /admin/v1/network/client-ip`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/oauth/authorize` | `P/mcp_server/byok_oauth_endpoints.py` |  | 实现中（P7 Task 28：同路径（BYOK 页面流）；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/oauth/authorize` | `P/mcp_server/byok_oauth_endpoints.py` |  | 实现中（P7 Task 28：同路径（BYOK 页面流）；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/oauth/protected-resource` | `P/mcp_server/byok_oauth_endpoints.py` |  | 实现中（P7 Task 28：同路径；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/oauth/token` | `P/mcp_server/byok_oauth_endpoints.py` |  | 实现中（P7 Task 28：同路径；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/openapi-registry` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /admin/v1/mcp-catalog/openapi`；已验收待 Task 41 与 live 证据） |
+| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/mcp/proxy` | `P/proxy_server.py` |  | 实现中（P7 Task 21、24b：proxy 模式（三个虚拟工具）；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/registry.json` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /registry.json`（`api_http::mcp::public`，只列全局 public server）；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers`；已验收待 Task 41 与 live 证据） |
+| PUT | `/v1/mcp/server` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/server/health` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `GET /admin/v1/mcp-servers/{id}/health`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/server/import` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `POST /admin/v1/mcp-servers:import`；已验收待 Task 41 与 live 证据） |
 | POST | `/v1/mcp/server/oauth/session` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7：对应 `POST /admin/v1/mcp-server-drafts`，Redis 草稿 5 分钟、只对创建者可见、保存时迁移 OAuth 状态，用例 `http_mcp::admin_servers::{draft_is_creator_only_expires_in_5_minutes_and_never_visible_to_principals, draft_promotion_migrates_oauth_state}`；路径不同按 §2.1）。草稿的 OAuth 授权测试见下三行与 §8.10.15 |
 | GET | `/v1/mcp/server/oauth/{server_id}/authorize` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 28：对应 per-server relay 的 `GET /{s}/authorize`，`OAuthDelegate + dcr = bridge` 的 server 由已登录用户经网关跳上游授权并由 `/callback` 带回，PKCE 只接受 S256；旧系统按 server id 寻址、新系统按 server 名；未登录一律先去登录，不泄露名字是否存在；路径不同按 §2.1，用例 `app::oauth::bridge::*`、`http_mcp::oauth::bridged_server_authorizes_through_its_own_routes_and_answers_with_envelopes`）。临时 server（草稿）的授权：`POST /admin/v1/mcp-server-drafts/{id}/oauth/authorize`，创建者专用，无 client 时临时 client，上游回调走网关 `/callback`，用例 `app::mcp::draft_oauth::{a_clientless_authorization_mints_one_ephemeral_client_until_it_expires, concurrent_clientless_authorizations_register_one_client, another_user_cannot_use_a_drafts_relay, the_callback_attaches_the_token_to_the_draft_and_the_state_is_single_use, a_denied_failed_or_late_callback_attaches_nothing, an_organizations_draft_runs_only_as_a_client_of_its_own, the_return_address_must_be_a_path_of_the_console}`、`http_mcp::admin_servers::draft_oauth::a_drafts_oauth_relay_serves_its_creator_and_creates_nothing_until_the_draft_is_saved`、`infra_mcp::oauth::draft_relay::an_authorization_runs_s256_and_redeems_once_without_storing_anything` |
 | POST | `/v1/mcp/server/oauth/{server_id}/register` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 25：对应 `POST /{s}/register`，聚合与 per-server 注册都登记公共 client，redirect 规则见 §8.10.12，按 IP 限流；路径不同按 §2.1，用例 `http_mcp::oauth::registration_is_ip_rate_limited`）。旧系统的上游 DCR 转发在草稿上实现：`POST /admin/v1/mcp-server-drafts/{id}/oauth/register` 把注册转发给 server 经 RFC 9728 发现的授权服务器（redirect 恒为网关回调，拒绝按旧分类归为 400/403/502，secret 密封、不回显），结果记入草稿、保存时落 `mcp_oauth_clients`；用例 `infra_mcp::oauth::draft_relay::{registration_is_forwarded_to_the_authorization_server_the_server_names, a_confidential_registration_keeps_its_secret_out_of_debug_output, registration_refusals_are_classified_without_the_upstreams_text, no_registration_endpoint_and_hostile_endpoints_register_nothing}`、`app::mcp::draft_oauth::a_registered_client_is_attached_to_the_draft_and_its_secret_never_shown`。已保存 server 的共享 client 由草稿转正落库（"首个注册者获胜"在保存路径上由 server 唯一的 `oauth_client_id` 体现），不另设按已保存 server 的上游注册路由 |
 | POST | `/v1/mcp/server/oauth/{server_id}/token` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 28：对应 `POST /{s}/token`，网关桥码（`bridge.` 前缀）与 refresh 信封都由网关自己封装，持有它们即授权凭证，所以匿名可调；旧系统要求 refresh 走网关登录，因为上游 client secret 由网关附带，新系统的信封绑定 user 与 server，续期前重新解析用户；`authorization_code` 单次使用，redirect 与 verifier 绑定；路径不同按 §2.1，用例 `app::oauth::bridge::{bridge_code_is_single_use_and_bound_to_client_redirect_and_verifier, refresh_envelope_renews_through_the_upstream_and_maps_refusals_to_invalid_grant}`）。草稿没有 `/token` 路由：上游回调到 `/callback` 后网关自己带 verifier 兑换 code，token 只记入草稿，不经过浏览器 |
 | POST | `/v1/mcp/server/register` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7：对应 `POST /admin/v1/mcp-server-submissions`，团队成员提交、`pending_review`、不进入运行时、stdio 与平台管理员直接提交被拒；路径不同按 §2.1，用例 `http_mcp::servers::submission_goes_pending_review_invisible_and_member_cannot_review`） |
-| GET | `/v1/mcp/server/submissions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| DELETE | `/v1/mcp/server/{server_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/server/{server_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| PUT | `/v1/mcp/server/{server_id}/approve` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| DELETE | `/v1/mcp/server/{server_id}/oauth-user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| POST | `/v1/mcp/server/{server_id}/oauth-user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/server/{server_id}/oauth-user-credential/status` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| DELETE | `/v1/mcp/server/{server_id}/pin` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| POST | `/v1/mcp/server/{server_id}/pin` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| PUT | `/v1/mcp/server/{server_id}/reject` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| DELETE | `/v1/mcp/server/{server_id}/user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| POST | `/v1/mcp/server/{server_id}/user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/server/{server_id}/user-credentials` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| DELETE | `/v1/mcp/server/{server_id}/user-env-vars` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/server/{server_id}/user-env-vars` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| POST | `/v1/mcp/server/{server_id}/user-env-vars` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| DELETE | `/v1/mcp/sessions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/sessions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/mcp/sse` | `P/mcp_server/server.py` |  | 未开始 |
-| GET | `/mcp/sse/` | `P/mcp_server/server.py` |  | 未开始 |
-| POST | `/mcp/sse/messages` | `P/mcp_server/server.py` |  | 未开始 |
-| POST | `/mcp/sse/messages/` | `P/mcp_server/server.py` |  | 未开始 |
-| GET | `/v1/mcp/tools` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/toolset` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| POST | `/v1/mcp/toolset` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| PUT | `/v1/mcp/toolset` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| DELETE | `/v1/mcp/toolset/{toolset_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/toolset/{toolset_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/user-credentials` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/mcp/user-env-vars/status` | `P/management_endpoints/mcp_management_endpoints.py` |  | 未开始 |
-| MOUNT | `/mcp/{mcp_server_name}/mcp` | `P/mcp_server/server.py` |  | 未开始 |
-| GET | `/oauth/client-metadata.json` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| POST | `/register` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| POST | `/revoke` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| POST | `/token` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/toolset/{toolset_name}/mcp` | `P/proxy_server.py` |  | 未开始 |
-| PATCH | `/update/mcp_semantic_filter_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| PATCH | `/update/mcp_tool_search_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| GET | `/{mcp_server_name}/authorize` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/{mcp_server_name}/mcp` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/{mcp_server_name}/register` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
-| POST | `/{mcp_server_name}/token` | `P/mcp_server/discoverable_endpoints.py` |  | 未开始 |
+| GET | `/v1/mcp/server/submissions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-server-submissions`；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/server/{server_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers/{id}`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/server/{server_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers/{id}`；已验收待 Task 41 与 live 证据） |
+| PUT | `/v1/mcp/server/{server_id}/approve` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `POST /admin/v1/mcp-server-submissions/{id}/approve`；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/server/{server_id}/oauth-user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/oauth-credential`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/server/{server_id}/oauth-user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/oauth-credential`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/server/{server_id}/oauth-user-credential/status` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /admin/v1/me/mcp-servers/{id}/oauth-credential/status`；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/server/{server_id}/pin` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers/{id}/pin`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/server/{server_id}/pin` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `/admin/v1/mcp-servers/{id}/pin`；已验收待 Task 41 与 live 证据） |
+| PUT | `/v1/mcp/server/{server_id}/reject` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 30：对应 `POST /admin/v1/mcp-server-submissions/{id}/reject`；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/server/{server_id}/user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/credential`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/server/{server_id}/user-credential` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/credential`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/server/{server_id}/user-credentials` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/mcp-servers/{id}/user-credentials`；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/server/{server_id}/user-env-vars` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/variables`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/server/{server_id}/user-env-vars` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/variables`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/server/{server_id}/user-env-vars` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/me/mcp-servers/{id}/variables`；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/sessions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/mcp-sessions`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/sessions` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `/admin/v1/mcp-sessions`；已验收待 Task 41 与 live 证据） |
+| GET | `/mcp/sse` | `P/mcp_server/server.py` |  | 实现中（P7 Task 22：旧式 HTTP+SSE，跨实例 `/messages` 转交经实例频道（E-ASM-7）；已验收待 Task 41 与 live 证据） |
+| GET | `/mcp/sse/` | `P/mcp_server/server.py` |  | 实现中（P7 Task 22：同 `/mcp/sse`；已验收待 Task 41 与 live 证据） |
+| POST | `/mcp/sse/messages` | `P/mcp_server/server.py` |  | 实现中（P7 Task 22：同路径，持有者实例不存在返回 404；已验收待 Task 41 与 live 证据） |
+| POST | `/mcp/sse/messages/` | `P/mcp_server/server.py` |  | 实现中（P7 Task 22：同 `/mcp/sse/messages`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/tools` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `GET /admin/v1/mcp-tools`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/toolset` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 31：对应 toolsets 资源；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/mcp/toolset` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 31：对应 toolsets 资源；已验收待 Task 41 与 live 证据） |
+| PUT | `/v1/mcp/toolset` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 31：对应 toolsets 资源；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/mcp/toolset/{toolset_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 31：对应 toolsets 资源；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/toolset/{toolset_id}` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 31：对应 toolsets 资源；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/user-credentials` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /admin/v1/me/mcp-credentials`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/mcp/user-env-vars/status` | `P/management_endpoints/mcp_management_endpoints.py` |  | 实现中（P7 Task 32：对应 `GET /admin/v1/me/mcp-variables/status`；已验收待 Task 41 与 live 证据） |
+| MOUNT | `/mcp/{mcp_server_name}/mcp` | `P/mcp_server/server.py` |  | 实现中（P7 Task 21：server 作用域路由；已验收待 Task 41 与 live 证据） |
+| GET | `/oauth/client-metadata.json` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25：同路径（CIMD 文档，要求 https 外部基址）；已验收待 Task 41 与 live 证据） |
+| POST | `/register` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| POST | `/revoke` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| POST | `/token` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/toolset/{toolset_name}/mcp` | `P/proxy_server.py` |  | 实现中（P7 Task 21、31：toolset 作用域路由；已验收待 Task 41 与 live 证据） |
+| PATCH | `/update/mcp_semantic_filter_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 实现中（P7 Task 24：对应 `PUT /admin/v1/mcp-settings/semantic-filter` 与组织覆盖路径；同上依赖未合并分支 `feature/mcp-semantic-filter`；已验收待 Task 41 与 live 证据） |
+| PATCH | `/update/mcp_tool_search_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 实现中（P7 Task 24b：对应 `PUT /admin/v1/mcp-settings/{section}`；已验收待 Task 41 与 live 证据） |
+| GET | `/{mcp_server_name}/authorize` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD | `/{mcp_server_name}/mcp` | `P/proxy_server.py` |  | 实现中（P7 Task 21：server 作用域路由；已验收待 Task 41 与 live 证据） |
+| POST | `/{mcp_server_name}/register` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
+| POST | `/{mcp_server_name}/token` | `P/mcp_server/discoverable_endpoints.py` |  | 实现中（P7 Task 25 至 28：同路径；已验收待 Task 41 与 live 证据） |
 
 #### A2A / Agents（16 条，Rust 归属：app::agents）
 
@@ -8404,14 +8445,14 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/v1/tool/list` | `P/management_endpoints/tool_management_endpoints.py` |  | 未开始 |
-| POST | `/v1/tool/policy` | `P/management_endpoints/tool_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/tool/policy/options` | `P/management_endpoints/tool_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/tool/spend` | `P/management_endpoints/tool_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/tool/{tool_name:path}` | `P/management_endpoints/tool_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/tool/{tool_name:path}/detail` | `P/management_endpoints/tool_management_endpoints.py` |  | 未开始 |
-| GET | `/v1/tool/{tool_name:path}/logs` | `P/management_endpoints/tool_management_endpoints.py` |  | 未开始 |
-| DELETE | `/v1/tool/{tool_name:path}/overrides` | `P/management_endpoints/tool_management_endpoints.py` |  | 未开始 |
+| GET | `/v1/tool/list` | `P/management_endpoints/tool_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `GET /admin/v1/tools`；已验收待 Task 41 与 live 证据） |
+| POST | `/v1/tool/policy` | `P/management_endpoints/tool_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `PUT /admin/v1/tools/{id}/policy`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/tool/policy/options` | `P/management_endpoints/tool_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `GET /admin/v1/tools/policy-options`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/tool/spend` | `P/management_endpoints/tool_management_endpoints.py` |  | 实现中（P7 Task 31、38：对应 `GET /admin/v1/tools/{id}/spend`（按工具）；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/tool/{tool_name:path}` | `P/management_endpoints/tool_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `GET /admin/v1/tools/{id}`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/tool/{tool_name:path}/detail` | `P/management_endpoints/tool_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `GET /admin/v1/tools/{id}`；已验收待 Task 41 与 live 证据） |
+| GET | `/v1/tool/{tool_name:path}/logs` | `P/management_endpoints/tool_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `GET /admin/v1/tools/{id}/logs`（鉴权后查请求日志，日志来源由 P10 请求日志分支提供）；已验收待 Task 41 与 live 证据） |
+| DELETE | `/v1/tool/{tool_name:path}/overrides` | `P/management_endpoints/tool_management_endpoints.py` |  | 实现中（P7 Task 31：对应 `DELETE /admin/v1/tools/{id}/overrides/{override_id}`；已验收待 Task 41 与 live 证据） |
 
 #### SSO / SCIM / 登录 / 会话 / JWT 映射（50 条，Rust 归属：app::identity）
 
@@ -9038,7 +9079,7 @@ P10 已写入的正式 ADR（实现期回写（P10），计划 Task 47）：`adr
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| MOUNT | `/admin`（入口 `/admin/mcp`；`LITELLM_ENABLE_ADMIN_MCP=true` 且企业授权时在 lifespan 插入 `routes[0]`；保留 `/admin` 前缀，同名 MCP server 别名须先改名） | `P/admin_mcp.py:276-278` | ENT | 未开始 |
+| MOUNT | `/admin`（入口 `/admin/mcp`；`LITELLM_ENABLE_ADMIN_MCP=true` 且企业授权时在 lifespan 插入 `routes[0]`；保留 `/admin` 前缀，同名 MCP server 别名须先改名） | `P/admin_mcp.py:276-278` | ENT | 未开始（P7 不实现，计划 OD-8：设计未定义该端点的路由、语义与授权后行为，待设计方补写；`FeatureId::AdminMcp` 保留在注册表中不被引用） |
 | MOUNT | `/metrics`（主端口；启用 `prometheus` callback 时，无鉴权） | `litellm/integrations/prometheus.py:5026` |  | 未开始 |
 | MOUNT | `/metrics`（独立 metrics 端口） | `P/prometheus_metrics_server.py:80` |  | 未开始 |
 | GET | `/health`（独立 metrics 端口，返回 `{status, multiproc_dir}`） | `P/prometheus_metrics_server.py:82` |  | 未开始 |
