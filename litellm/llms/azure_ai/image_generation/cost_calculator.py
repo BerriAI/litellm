@@ -1,17 +1,18 @@
 from collections.abc import Mapping
-from typing import Any, Final
+from typing import Final
 
 import litellm
 from litellm.litellm_core_utils.llm_cost_calc.utils import (
-    _get_cost_per_unit,
+    ImageTokenCostReporter,
     calculate_image_response_cost_from_usage,
+    get_cost_per_unit,
     resolve_image_model_info,
 )
 from litellm.types.utils import ImageResponse, ModelInfo
 
 
 def _input_cost_per_pixel(resolved: ModelInfo) -> float:
-    deployment_price: Final = _get_cost_per_unit(resolved, "input_cost_per_pixel", default_value=None)
+    deployment_price: Final = get_cost_per_unit(resolved, "input_cost_per_pixel", default_value=None)
     if deployment_price is not None:
         return deployment_price
     model_cost_key: Final = resolved.get("key")
@@ -23,11 +24,13 @@ def _input_cost_per_pixel(resolved: ModelInfo) -> float:
 
 def cost_calculator(
     model: str,
-    image_response: Any,
+    image_response: object,
     size: str | None = None,
     n: int | None = None,
     optional_params: Mapping[str, object] | None = None,
     model_info: ModelInfo | None = None,
+    *,
+    report_token_cost: ImageTokenCostReporter | None = None,
 ) -> float:
     """
     Azure AI image generation cost calculator
@@ -44,6 +47,7 @@ def cost_calculator(
             image_response=image_response,
             custom_llm_provider=litellm.LlmProviders.AZURE_AI.value,
             model_info=_model_info,
+            report_token_cost=report_token_cost,
         )
         if token_based_cost is not None:
             return token_based_cost

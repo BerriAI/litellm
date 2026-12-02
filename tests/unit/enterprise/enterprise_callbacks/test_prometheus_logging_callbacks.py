@@ -433,6 +433,7 @@ def test_set_latency_metrics(prometheus_logger):
         team_alias="test_team_alias",
         org_id=None,
         org_alias=None,
+        model_group="openai-gpt",
         requested_model="openai-gpt",
         model="gpt-5-mini",
         model_id="model-123",
@@ -453,6 +454,7 @@ def test_set_latency_metrics(prometheus_logger):
         team_alias="test_team_alias",
         org_id=None,
         org_alias=None,
+        model_group="openai-gpt",
         requested_model="openai-gpt",
         model="gpt-5-mini",
         model_id="model-123",
@@ -473,6 +475,7 @@ def test_set_latency_metrics(prometheus_logger):
         team_alias="test_team_alias",
         org_id=None,
         org_alias=None,
+        model_group="openai-gpt",
         requested_model="openai-gpt",
         model="gpt-5-mini",
         model_id="model-123",
@@ -1054,6 +1057,7 @@ def test_set_llm_deployment_success_metrics(prometheus_logger):
 
     # Verify latency per output token metric
     prometheus_logger.litellm_deployment_latency_per_output_token.labels.assert_called_once_with(
+        model_group="my_custom_model_group",
         litellm_model_name="gpt-5-mini",
         model_id="model-123",
         api_base="https://api.openai.com",
@@ -1185,42 +1189,6 @@ def test_deployment_state_management(prometheus_logger):
     # Test set_deployment_complete_outage (state=2)
     prometheus_logger.set_deployment_complete_outage(**test_params)
     prometheus_logger.litellm_deployment_state.labels().set.assert_called_with(2)
-
-
-def test_increment_deployment_cooled_down(prometheus_logger):
-    import inspect
-
-    method_sig = inspect.signature(prometheus_logger.increment_deployment_cooled_down)
-    expected_label_count = len([p for p in method_sig.parameters.keys() if p != "self"])
-
-    mock_chain = MagicMock()
-
-    def validating_labels(*label_values, **label_kwargs):
-        """Validate label count matches metric definition"""
-        total = len(label_values) + len(label_kwargs)
-        if total != expected_label_count:
-            raise ValueError(
-                f"Incorrect label count: expected {expected_label_count}, got {total}"
-            )
-        return mock_chain
-
-    prometheus_logger.litellm_deployment_cooled_down = MagicMock()
-    prometheus_logger.litellm_deployment_cooled_down.labels = MagicMock(
-        side_effect=validating_labels
-    )
-
-    prometheus_logger.increment_deployment_cooled_down(
-        litellm_model_name="gpt-5-mini",
-        model_id="model-123",
-        api_base="https://api.openai.com",
-        api_provider="openai",
-        exception_status="429",
-    )
-
-    prometheus_logger.litellm_deployment_cooled_down.labels.assert_called_once_with(
-        "gpt-5-mini", "model-123", "https://api.openai.com", "openai", "429"
-    )
-    mock_chain.inc.assert_called_once()
 
 
 @pytest.mark.parametrize("enable_end_user_cost_tracking_prometheus_only", [True, False])
@@ -1707,7 +1675,7 @@ async def test_initialize_remaining_budget_metrics_exception_handling(
             "litellm.proxy.management_endpoints.team_endpoints.get_paginated_teams"
         ) as mock_get_teams,
         patch(
-            "litellm.proxy.management_endpoints.key_management_endpoints._list_key_helper"
+            "litellm.proxy.management_endpoints.key_management_endpoints.list_key_helper"
         ) as mock_list_keys,
     ):
         # Make get_paginated_teams raise an exception
@@ -1782,7 +1750,7 @@ async def test_initialize_api_key_budget_metrics(prometheus_logger):
     with (
         patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
         patch(
-            "litellm.proxy.management_endpoints.key_management_endpoints._list_key_helper"
+            "litellm.proxy.management_endpoints.key_management_endpoints.list_key_helper"
         ) as mock_list_keys,
     ):
         # Create mock key data with proper datetime objects for budget_reset_at

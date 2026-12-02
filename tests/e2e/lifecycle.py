@@ -9,9 +9,12 @@ the fixture's teardown releases them all even when the test body raises.
 """
 
 from builtins import ExceptionGroup
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Final, List, Protocol, runtime_checkable
 
+from e2e_metadata import step
 from proxy_client import ProxyClient
 from models import KeyGenerateBody
 
@@ -81,12 +84,25 @@ class ResourceManager:
         self.defer(lambda: self.client.delete_customers([customer_id]))
         return customer_id
 
+    @step("Delete every resource the test created, newest first")
     def teardown(self) -> None:
         failures: Final = tuple(
             failure for cleanup in reversed(self._cleanups) if (failure := _run_cleanup(cleanup)) is not None
         )
         if failures and self.strict_cleanup:
             raise ExceptionGroup("Resource cleanup failed", failures)
+
+
+@contextmanager
+def owned_resources(client: ResourceClient) -> Generator[ResourceManager]:
+    """A ResourceManager for a fixture wider than one test: its cleanups run when the block exits, a failed setup
+    included."""
+    manager: Final = ResourceManager(client=client)
+    manager.init()
+    try:
+        yield manager
+    finally:
+        manager.teardown()
 
 
 def _run_cleanup(cleanup: Callable[[], object]) -> Exception | None:

@@ -1,14 +1,16 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final
 
 import httpx
-from openai import AsyncAzureOpenAI, AzureOpenAI
+from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.factory import prompt_factory
 from litellm.utils import CustomStreamWrapper, ModelResponse, TextCompletionResponse
 
+from ...openai.common_utils import upstream_error_response
 from ...openai.completion.transformation import OpenAITextCompletionConfig
+from ...openai.completion.utils import as_create_arguments
 from ..common_utils import AzureOpenAIError, BaseAzureLLM
 
 openai_text_completion_config: Final = OpenAITextCompletionConfig()
@@ -18,7 +20,7 @@ class AzureTextCompletion(BaseAzureLLM):
     def __init__(self) -> None:
         super().__init__()
 
-    def validate_environment(self, api_key, azure_ad_token):
+    def validate_environment(self, api_key: str | None, azure_ad_token: str | None) -> dict[str, str]:
         headers: Final = {
             "content-type": "application/json",
         }
@@ -39,14 +41,14 @@ class AzureTextCompletion(BaseAzureLLM):
         api_type: str,
         azure_ad_token: str | None,
         azure_ad_token_provider: Callable | None,
-        print_verbose: Callable,
-        timeout,
+        print_verbose: object,
+        timeout: float | httpx.Timeout | None,
         logging_obj: LiteLLMLoggingObj,
         optional_params,
         litellm_params: dict[str, object],
-        logger_fn,
+        logger_fn: object,
         acompletion: bool = False,
-        headers: dict | None = None,
+        headers: Mapping[str, object] | None = None,
         client=None,
     ):
         try:
@@ -74,13 +76,9 @@ class AzureTextCompletion(BaseAzureLLM):
                     litellm_params=litellm_params,
                 )
 
-                data = {"model": None, "prompt": prompt, **optional_params}
+                data = as_create_arguments({"model": None, "prompt": prompt, **optional_params})
             else:
-                data = {
-                    "model": model,
-                    "prompt": prompt,
-                    **optional_params,
-                }
+                data = as_create_arguments({"model": model, "prompt": prompt, **optional_params})
 
             if acompletion is True:
                 if optional_params.get("stream", False):
@@ -180,10 +178,15 @@ class AzureTextCompletion(BaseAzureLLM):
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_response: Final = getattr(e, "response", None)
+            error_response: Final[object] = getattr(e, "response", None)
             if error_headers is None and error_response:
                 error_headers = getattr(error_response, "headers", None)
-            raise AzureOpenAIError(status_code=status_code, message=str(e), headers=error_headers)
+            raise AzureOpenAIError(
+                status_code=status_code,
+                message=str(e),
+                headers=error_headers,
+                response=upstream_error_response(e),
+            )
 
     async def acompletion(
         self,
@@ -197,8 +200,8 @@ class AzureTextCompletion(BaseAzureLLM):
         logging_obj: LiteLLMLoggingObj,
         max_retries: int,
         azure_ad_token: str | None = None,
-        client=None,  # this is the AsyncAzureOpenAI
-        litellm_params: dict = {},
+        client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,  # this is the AsyncAzureOpenAI
+        litellm_params: dict[str, object] = {},
     ):
         response = None
         try:
@@ -225,7 +228,7 @@ class AzureTextCompletion(BaseAzureLLM):
                 api_key=azure_client.api_key,
                 additional_args={
                     "headers": {"Authorization": f"Bearer {azure_client.api_key}"},
-                    "api_base": azure_client._base_url._uri_reference,
+                    "api_base": azure_client._base_url._uri_reference,  # pyright: ignore[reportPrivateUsage]  # SDK URL internals
                     "acompletion": True,
                     "complete_input_dict": data,
                 },
@@ -241,10 +244,15 @@ class AzureTextCompletion(BaseAzureLLM):
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_response: Final = getattr(e, "response", None)
+            error_response: Final[object] = getattr(e, "response", None)
             if error_headers is None and error_response:
                 error_headers = getattr(error_response, "headers", None)
-            raise AzureOpenAIError(status_code=status_code, message=str(e), headers=error_headers)
+            raise AzureOpenAIError(
+                status_code=status_code,
+                message=str(e),
+                headers=error_headers,
+                response=upstream_error_response(e),
+            )
 
     def streaming(
         self,
@@ -256,8 +264,8 @@ class AzureTextCompletion(BaseAzureLLM):
         model: str,
         timeout: float | httpx.Timeout | None,
         azure_ad_token: str | None = None,
-        client=None,
-        litellm_params: dict = {},
+        client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
+        litellm_params: dict[str, object] = {},
     ):
         max_retries: Final = data.pop("max_retries", 2)
         if not isinstance(max_retries, int):
@@ -284,7 +292,7 @@ class AzureTextCompletion(BaseAzureLLM):
             api_key=azure_client.api_key,
             additional_args={
                 "headers": {"Authorization": f"Bearer {azure_client.api_key}"},
-                "api_base": azure_client._base_url._uri_reference,
+                "api_base": azure_client._base_url._uri_reference,  # pyright: ignore[reportPrivateUsage]  # SDK URL internals
                 "acompletion": True,
                 "complete_input_dict": data,
             },
@@ -309,8 +317,8 @@ class AzureTextCompletion(BaseAzureLLM):
         model: str,
         timeout: float | httpx.Timeout | None,
         azure_ad_token: str | None = None,
-        client=None,
-        litellm_params: dict = {},
+        client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
+        litellm_params: dict[str, object] = {},
     ):
         try:
             # init AzureOpenAI Client
@@ -334,7 +342,7 @@ class AzureTextCompletion(BaseAzureLLM):
                 api_key=azure_client.api_key,
                 additional_args={
                     "headers": {"Authorization": f"Bearer {azure_client.api_key}"},
-                    "api_base": azure_client._base_url._uri_reference,
+                    "api_base": azure_client._base_url._uri_reference,  # pyright: ignore[reportPrivateUsage]  # SDK URL internals
                     "acompletion": True,
                     "complete_input_dict": data,
                 },
@@ -352,7 +360,12 @@ class AzureTextCompletion(BaseAzureLLM):
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_response: Final = getattr(e, "response", None)
+            error_response: Final[object] = getattr(e, "response", None)
             if error_headers is None and error_response:
                 error_headers = getattr(error_response, "headers", None)
-            raise AzureOpenAIError(status_code=status_code, message=str(e), headers=error_headers)
+            raise AzureOpenAIError(
+                status_code=status_code,
+                message=str(e),
+                headers=error_headers,
+                response=upstream_error_response(e),
+            )

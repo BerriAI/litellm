@@ -354,6 +354,7 @@ def _rewrites(response: GenericGuardrailAPIResponse, body: Mapping[str, JsonValu
         ("structured_messages", response.structured_messages),
         ("images", response.images),
         ("tools", response.tools),
+        ("tool_calls", response.tool_calls),
     )
     return any(value and not same_json_ignoring_nulls(value, body.get(field)) for field, value in returned)
 
