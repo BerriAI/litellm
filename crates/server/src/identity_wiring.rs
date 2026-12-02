@@ -32,7 +32,7 @@ use litellm_app::admin::tenancy::{Tenancy, TenancyAdmin};
 use litellm_app::admin::throttle::{AdminThrottle, AdminThrottleConfig};
 use litellm_app::admin::users::UserAdmin;
 use litellm_app::auth::bootstrap::Bootstrapper;
-use litellm_app::billing::ManualResolution;
+use litellm_app::billing::{HeartbeatWorkerCheck, ManualResolution};
 use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::api_auth::{ApiAuthenticator, IdentityAuth, ProviderSecrets};
 use litellm_app::identity::bearer::TokenAuth;
@@ -80,6 +80,7 @@ use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::identity::{PgDomainRepo, PgIdentityRepo, PgUserIdentityRepo};
+use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::invitations::PgInvitationRepo;
 use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::keys::PgKeyRepo;
@@ -585,6 +586,11 @@ pub(crate) async fn build(
             Exit::Config,
             "redactor_invalid",
         ))?,
+        Arc::new(HeartbeatWorkerCheck::new(
+            PgInstanceRegistry::new(parts.pools),
+            SystemClock,
+            cfg.heartbeat.ttl,
+        )),
     ));
     let billing_ops_routes =
         admin::billing_ops::router(admin_auth.clone(), billing_ops, edge.clone());

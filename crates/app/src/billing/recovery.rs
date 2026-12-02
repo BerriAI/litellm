@@ -14,6 +14,8 @@ use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::ids::InstanceId;
 use litellm_ports::billing::{BillingError, BillingRepo, ExpireOutcome, ExpiredOp};
+use litellm_ports::clock::Clock;
+use litellm_ports::ops::{InstanceRegistry, RegistryError};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -178,22 +180,77 @@ async fn run_hooks(hooks: &[Arc<dyn ExpiredOpHook>], op: &ExpiredOp, outcome: Ex
     }
 }
 
-/// Whether the worker that held `op`'s lease has certainly stopped (D8, the precondition of a
-/// manual release, §8.7): its instance is not among the live heartbeats, or recovery took the
-/// lease over (`taken_over_at`) more than one full TTL before `now`.
+/// Whether the worker that held an operation's lease has certainly stopped (D8, the precondition
+/// of a manual release, §8.7): its instance is not among the live heartbeats, or its lease was
+/// taken over (`taken_over_at`) more than one full TTL before `now`. An operation no instance
+/// ever held has no worker to wait for.
 pub fn worker_is_gone(
-    op: &ExpiredOp,
+    lease_owner: Option<InstanceId>,
     live: &BTreeSet<InstanceId>,
     taken_over_at: Option<Timestamp>,
     now: Timestamp,
     ttl: Duration,
 ) -> bool {
-    let owner_live = op.lease_owner.is_some_and(|owner| live.contains(&owner));
+    let owner_live = lease_owner.is_some_and(|owner| live.contains(&owner));
     if !owner_live {
         return true;
     }
     match (taken_over_at, SignedDuration::try_from(ttl)) {
         (Some(at), Ok(ttl)) => now.duration_since(at) > ttl,
         (None, _) | (_, Err(_)) => false,
+    }
+}
+
+/// The check a manual resolution makes before it takes an uncertain operation over: is the worker
+/// that held its lease gone (§8.7)? A heartbeat registry that cannot be read is an error, never
+/// "gone".
+pub trait WorkerCheck: Send + Sync {
+    fn is_gone(
+        &self,
+        lease_owner: Option<InstanceId>,
+        taken_over_at: Option<Timestamp>,
+    ) -> BoxFuture<'_, Result<bool, RegistryError>>;
+}
+
+/// [`WorkerCheck`] over the instance heartbeats: an instance is live while its heartbeat is
+/// younger than `ttl`.
+pub struct HeartbeatWorkerCheck<R, C> {
+    registry: R,
+    clock: C,
+    ttl: Duration,
+}
+
+impl<R, C> HeartbeatWorkerCheck<R, C> {
+    pub fn new(registry: R, clock: C, ttl: Duration) -> HeartbeatWorkerCheck<R, C> {
+        HeartbeatWorkerCheck {
+            registry,
+            clock,
+            ttl,
+        }
+    }
+}
+
+impl<R: InstanceRegistry, C: Clock> WorkerCheck for HeartbeatWorkerCheck<R, C> {
+    fn is_gone(
+        &self,
+        lease_owner: Option<InstanceId>,
+        taken_over_at: Option<Timestamp>,
+    ) -> BoxFuture<'_, Result<bool, RegistryError>> {
+        Box::pin(async move {
+            let live: BTreeSet<InstanceId> = self
+                .registry
+                .live_instances(self.ttl)
+                .await?
+                .into_iter()
+                .map(|heartbeat| heartbeat.instance)
+                .collect();
+            Ok(worker_is_gone(
+                lease_owner,
+                &live,
+                taken_over_at,
+                self.clock.now(),
+                self.ttl,
+            ))
+        })
     }
 }

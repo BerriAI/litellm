@@ -851,6 +851,11 @@ async fn start(
     let ops_sealer = Arc::clone(&team_sealer);
     let model_registry = Arc::clone(&providers.registry);
     let agents_sealer = Arc::clone(&team_sealer);
+    let vector_store_resources = p9_wiring::VectorStoreResourceParts {
+        sealer: Arc::clone(&team_sealer) as Arc<dyn BindingSealer>,
+        deleters: providers.families.deleters.clone(),
+        cfg: cfg.resources.resources_config(),
+    };
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -950,6 +955,7 @@ async fn start(
         search_providers: search_providers.clone(),
         providers: probe_providers,
         provider_credentials: probe_credentials,
+        vector_store_resources,
     });
     let mcp_admin = mcp_gateway::admin(
         mcp_gateway::AdminParts {
@@ -1647,10 +1653,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             resolver: &secrets.resolver,
         },
         Arc::clone(&services),
-    )
-    .merge(p9_wiring::vector_store_admin_routes(
-        identity, pools, &services,
-    ));
+    );
     let surface = p4_wiring::surface(
         &services,
         SurfaceParts {

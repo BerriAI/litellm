@@ -28,16 +28,17 @@ use litellm_app::inference::search::{
 use litellm_app::inference::{CredentialResolver, PipelineServices};
 use litellm_app::platform::traces::TraceService;
 use litellm_app::resources::vector_store_admin::VectorStoreAdmin;
-use litellm_app::resources::vector_store_api;
 use litellm_app::resources::vector_stores::{
-    VectorStoreFilesEndpoint, VectorStores, VectorStoresEndpoint,
+    VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
 };
+use litellm_app::resources::{BindingSealer, Deleters, ManagedResourceService, ResourcesConfig};
 use litellm_app::router::smart::Embedder;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
 };
 use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent, SubCallRunner};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
+use litellm_domain::router::Timeouts;
 use litellm_domain::sandbox::wire::WireSpec;
 use litellm_infra_a2a::HttpA2aClient;
 use litellm_infra_http::{HttpAgentOutbound, HttpClients};
@@ -49,6 +50,7 @@ use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 use litellm_infra_postgres::traces::PgTraceRepo;
 use litellm_infra_sandbox_client::client::{ClientConfig, SandboxClient, SpecResolver};
 use litellm_ports::blob::ChunkSealer;
+use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::sandbox::{RunnerError, SpecRef};
 use litellm_ports::secrets::SecretResolver;
@@ -75,6 +77,7 @@ use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::policies::PgPolicyRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::prompts::PgPromptRepo;
+use litellm_infra_postgres::resources::PgResourceRepo;
 use litellm_infra_postgres::sandbox_profiles::PgSandboxProfileRepo;
 use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine, RepositorySource};
 use litellm_infra_secrets::{KeyRing, Resolver};
@@ -166,20 +169,36 @@ where
     })
 }
 
-/// The management routes of the managed vector stores (design §8.11.7). They run over the
-/// resource service and the vector store use cases of the data plane, so they exist where the
-/// data plane does.
-pub(crate) fn vector_store_admin_routes<A>(
+/// The management routes of the managed vector stores (design §8.11.7). They are part of the
+/// admin side, so an instance that runs the admin role serves them whether or not it serves the
+/// data plane: the stores are read from the database and deleted through the vector store use
+/// cases over a resource service of their own (the deleters are the ones the data plane has).
+fn vector_store_admin_routes(
     identity: &Identity,
     pools: &PgPools,
-    services: &PipelineServices<A>,
-) -> Router
-where
-    A: ApiAuthentication + Clone + 'static,
-{
-    let upstream = vector_store_api::upstream_of(services);
+    snapshot: &SnapshotHandle,
+    providers: &Arc<ProviderRegistry>,
+    provider_credentials: &Arc<dyn CredentialResolver>,
+    resources: VectorStoreResourceParts,
+) -> Router {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let ids: Arc<dyn IdGen> = Arc::new(UlidGen);
+    let service = Arc::new(ManagedResourceService::new(
+        Arc::new(PgResourceRepo::new(pools)),
+        resources.sealer,
+        snapshot.clone(),
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+        resources.deleters,
+        resources.cfg,
+    ));
+    let upstream = Arc::new(VectorStoreUpstream::new(
+        Arc::clone(providers),
+        Arc::clone(provider_credentials),
+        Timeouts::default(),
+    ));
     let stores = VectorStores::new(
-        Arc::clone(&services.resources),
+        Arc::clone(&service),
         Arc::new(VectorStoresEndpoint::new(Arc::clone(&upstream))),
         Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&upstream))),
         upstream,
@@ -188,14 +207,21 @@ where
     vector_stores::router(
         identity.admin_auth(),
         Arc::new(VectorStoreAdmin::new(
-            Arc::clone(&services.resources),
+            service,
             Arc::new(stores),
             Arc::new(PgAuditSink::new(pools)),
-            Arc::clone(&services.clock),
-            Arc::clone(&services.ids),
+            clock,
+            ids,
         )),
         identity.edge(),
     )
+}
+
+/// What the managed resource service of the vector store routes is built from.
+pub(crate) struct VectorStoreResourceParts {
+    pub(crate) sealer: Arc<dyn BindingSealer>,
+    pub(crate) deleters: Deleters,
+    pub(crate) cfg: ResourcesConfig,
 }
 
 /// The `/v1/traces*` read routes over the request log (design §8.23.13): inference-key
@@ -306,6 +332,7 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) search_providers: BTreeSet<String>,
     pub(crate) providers: Arc<ProviderRegistry>,
     pub(crate) provider_credentials: Arc<dyn CredentialResolver>,
+    pub(crate) vector_store_resources: VectorStoreResourceParts,
 }
 
 /// The P9 management routes, behind the authentication of the identity side. A search tool may
@@ -321,12 +348,21 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         search_providers,
         providers,
         provider_credentials,
+        vector_store_resources,
     } = parts;
     let tools = Arc::new(SearchToolService::new(
         PgSearchToolRepo::new(pools),
         UlidGen,
         search_providers,
     ));
+    let vector_store_routes = vector_store_admin_routes(
+        identity,
+        pools,
+        snapshot,
+        &providers,
+        &provider_credentials,
+        vector_store_resources,
+    );
     let search = search_tools::router(identity.admin_auth(), Arc::clone(&tools), identity.edge());
     let probe_routes = search_tools::probe_router(
         identity.admin_auth(),
@@ -391,6 +427,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         .merge(allowance_routes)
         .merge(prompt_routes)
         .merge(prompt_sync_routes)
+        .merge(vector_store_routes)
         .merge(sandbox_routes)
         .merge(policy_routes)
         .merge(mcp_settings_routes)
