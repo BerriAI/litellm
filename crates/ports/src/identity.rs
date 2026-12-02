@@ -729,6 +729,14 @@ pub trait LoginRepo: Send + Sync {
         user: UserId,
     ) -> impl Future<Output = Result<Option<SessionSubject>, IdentityRepoError>> + Send;
 
+    /// Every role row of a live user with the organization of its membership (`None` for a
+    /// platform role), as `authz::owner_reach` takes them; `None` when the user does not exist or
+    /// was deleted.
+    fn held_roles(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Option<Vec<(RoleGrant, Option<OrgId>)>>, IdentityRepoError>> + Send;
+
     /// The facts `decide_login` needs: the user `(provider, subject)` is linked to, the
     /// organization that verified the e-mail's domain, and what the provider granted so far. Never matches a user by e-mail.
     fn login_facts(
