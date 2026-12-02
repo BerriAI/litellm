@@ -48,6 +48,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     litellm_call_id_headers,
     openai_error_param,
     openai_error_type,
+    public_bad_request_message,
     relayed_provider_specific_fields,
     with_litellm_call_id,
 )
@@ -284,12 +285,14 @@ async def anthropic_response(
             return _anthropic_error_json_response(proxy_exception_from_http_exception(answered, headers), request)
 
         error_msg: Final = f"{answered}"
+        status_code: Final = error_status_code(answered, 500)
+        message: Final = str(getattr(answered, "message", error_msg))
         return _anthropic_error_json_response(
             ProxyException(
-                message=getattr(answered, "message", error_msg),
-                type=openai_error_type(answered, error_status_code(answered, 500)),
+                message=public_bad_request_message(answered, message, status_code),
+                type=openai_error_type(answered, status_code),
                 param=openai_error_param(answered),
-                code=error_status_code(answered, 500),
+                code=status_code,
                 headers=headers,
                 provider_specific_fields=relayed_provider_specific_fields(answered),
             ),

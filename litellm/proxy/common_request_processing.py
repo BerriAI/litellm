@@ -188,6 +188,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     openai_error_param,
     openai_error_type,
+    public_bad_request_message,
     redacted_provider_specific_fields,
     relayable_headers,
     relayed_provider_specific_fields,
@@ -5911,9 +5912,13 @@ class ProxyBaseLLMRequestProcessing:
                     )
                 )
         client_message: Final = getattr(failure, "message", error_msg)
-        redacted_client_message: Final = redact_internal_details_from_client_message(
-            strip_bug_report_notice(client_message) if isinstance(client_message, str) else error_msg
+        message: Final = strip_bug_report_notice(client_message) if isinstance(client_message, str) else error_msg
+        public_message: Final = (
+            public_bad_request_message(failure, message, _code)
+            if self.route_type in ("acompletion", "aresponses")
+            else message
         )
+        redacted_client_message: Final = redact_internal_details_from_client_message(public_message)
         provider_specific_fields: Final = relayed_provider_specific_fields(failure)
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
             raise OverloadedProxyException(

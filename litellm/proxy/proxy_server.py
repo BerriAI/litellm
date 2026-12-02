@@ -656,6 +656,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_param,
     openai_error_type,
     proxy_exception_for,
+    public_bad_request_message,
     relayable_headers,
     route_failure_proxy_exception,
     sendable_headers,
@@ -11136,15 +11137,21 @@ async def async_data_generator(
             return
         if isinstance(e, HTTPException) and (not stream_started or not ends_with_openai_done):
             raise client_error
+        error_msg: Final = str(attribute_of(client_error, "message", client_error))
+        public_message: Final = (
+            public_bad_request_message(
+                client_error, error_msg, error_status_code(client_error, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            )
+            if not stream_started and request is not None and request.scope.get("endpoint") is completion
+            else error_msg
+        )
         error_returned: Final = json.dumps(
             {
                 "error": sse_error_payload(client_error)[1]
                 if isinstance(client_error, HTTPException)
                 else route_failure_proxy_exception(
                     client_error,
-                    redact_internal_details_from_client_message(
-                        str(attribute_of(client_error, "message", client_error))
-                    ),
+                    redact_internal_details_from_client_message(public_message),
                     status.HTTP_500_INTERNAL_SERVER_ERROR,
                 ).to_dict()
             },
@@ -13739,9 +13746,11 @@ async def completion(
         log_llm_api_exception(e, litellm_call_id)
         if isinstance(e, ProxyException):
             raise with_litellm_call_id(e, litellm_call_id)
+        error_status: Final = error_status_code(e, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        message: Final = public_bad_request_message(e, str(attribute_of(e, "message", e)), error_status)
         raise route_failure_proxy_exception(
             e,
-            str(attribute_of(e, "message", e)),
+            message,
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
             openai_code=getattr(e, "code", None),
