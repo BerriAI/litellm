@@ -2845,9 +2845,11 @@ def _tls_endpoint(certificate: tuple[str, str]) -> int:
     return _serve(handle)
 
 
-def _closed_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        return _port(listener)
+@contextlib.contextmanager
+def _refusing_port() -> Iterator[int]:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", 0))
+        yield _port(holder)
 
 
 def _port(listener: socket.socket) -> int:
@@ -2879,9 +2881,8 @@ def _azure_identity_reason(monkeypatch: pytest.MonkeyPatch, environment: Mapping
 
 
 def test_an_unreachable_proxy_is_worded_as_requests_words_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    port: Final = _closed_port()
-
-    reason: Final = _azure_identity_reason(monkeypatch, {"HTTPS_PROXY": f"http://127.0.0.1:{port}"})
+    with _refusing_port() as port:
+        reason: Final = _azure_identity_reason(monkeypatch, {"HTTPS_PROXY": f"http://127.0.0.1:{port}"})
 
     assert reason == messages_host.requests_proxy_unreachable("127.0.0.1", port, errno.ECONNREFUSED)
 
