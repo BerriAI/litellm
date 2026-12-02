@@ -59,7 +59,7 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: needs_python
+    over: model_max_budget
 
   - name: the database fails the membership query
     unavailable: membership

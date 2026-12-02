@@ -31,6 +31,7 @@ pub(crate) fn key(
         },
         affiliation,
         end_user: Some(end_user),
+        customer_hierarchy: None,
     })
 }
 

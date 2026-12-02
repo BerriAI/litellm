@@ -10,10 +10,10 @@ use litellm_repositories::{ObjectPermission, ObjectPermissionRepository, RawJson
 use crate::{Error, column::nullable, error::within};
 
 /// The object permission an object points at, read as `get_object_permission` nests it.
-pub(crate) struct ObjectPermissions(Arc<ObjectPermissionRepository>);
+pub struct ObjectPermissions(Arc<ObjectPermissionRepository>);
 
 impl ObjectPermissions {
-    pub(crate) fn new(repository: Arc<ObjectPermissionRepository>) -> Self {
+    pub fn new(repository: Arc<ObjectPermissionRepository>) -> Self {
         Self(repository)
     }
 
@@ -41,7 +41,7 @@ impl ObjectPermissions {
         }
     }
 
-    async fn read(&self, id: &str, side: Side) -> Result<Option<ObjectPermissionEntry>, Error> {
+    pub async fn read(&self, id: &str, side: Side) -> Result<Option<ObjectPermissionEntry>, Error> {
         self.0
             .find_by_object_permission_id(id, side)
             .await?

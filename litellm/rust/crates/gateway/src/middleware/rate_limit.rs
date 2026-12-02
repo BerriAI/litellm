@@ -110,6 +110,7 @@ mod tests {
                 via: Via::OwnToken,
             },
             affiliation: Affiliation::nobody(),
+            customer_hierarchy: None,
             end_user: None,
         })
     }
