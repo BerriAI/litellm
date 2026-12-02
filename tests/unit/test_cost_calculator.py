@@ -11319,6 +11319,79 @@ async def test_router_stream_continued_on_its_fallback_reports_the_cost_it_logge
     assert stream._hidden_params["response_cost"] == pytest.approx(callback.success_cost)
 
 
+def _middle_breaks_after_more_content(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        text=_custom_pricing_chunk(
+            [{"index": 0, "delta": {"role": "assistant", "content": " ready"}, "finish_reason": None}]
+        )
+        + f"data: {json.dumps({'error': {'message': 'overloaded', 'type': 'server_error', 'code': '500'}})}\n\n",
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+@pytest.mark.usefixtures("isolated_pricing_registry")
+@pytest.mark.asyncio
+@respx.mock
+async def test_router_stream_continued_twice_reports_each_cut_leg_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    callback: Final = ResponseCostCapture()
+    monkeypatch.setattr(litellm, "_async_success_callback", [callback])
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_custom_pricing_upstream)
+    respx.post("https://primary.example/v1/chat/completions").mock(side_effect=_primary_breaks_after_content)
+    middle_route: Final = respx.post("https://middle.example/v1/chat/completions").mock(
+        side_effect=_middle_breaks_after_more_content
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/primary-breaks",
+                    "api_key": "sk-test",
+                    "api_base": "https://primary.example/v1",
+                    **_CUSTOM_PRICING_RATES,
+                },
+            },
+            {
+                "model_name": "middle",
+                "litellm_params": {
+                    "model": "openai/middle-breaks",
+                    "api_key": "sk-test",
+                    "api_base": "https://middle.example/v1",
+                    **_CUSTOM_PRICING_RATES,
+                },
+                "model_info": {"supports_assistant_prefill": True},
+            },
+            {
+                "model_name": "fallback",
+                "litellm_params": {
+                    "model": f"openai/{_CUSTOM_PRICING_MODEL}",
+                    "api_key": "sk-test",
+                    **_CUSTOM_PRICING_RATES,
+                },
+                "model_info": {"supports_assistant_prefill": True},
+            },
+        ],
+        fallbacks=[{"primary": ["middle", "fallback"]}],
+        num_retries=0,
+        enable_mid_stream_fallback_continuation=True,
+    )
+
+    stream: Final = await router.acompletion(
+        model="primary",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    _ = [chunk async for chunk in stream]
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert middle_route.called
+    assert await asyncio.to_thread(callback.success_event.wait, 10.0)
+    assert callback.success_cost is not None
+    assert stream._hidden_params["response_cost"] == pytest.approx(callback.success_cost)
+
+
 @pytest.mark.usefixtures("isolated_pricing_registry")
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.asyncio

@@ -970,22 +970,31 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
             self._base_hidden_params = {**self._hidden_params, "response_cost": None}
         self.fallback_headers_adopted = True
 
-    def adopt_final_response_cost(self, served_stream: object, carried_cost: float = 0.0) -> None:
+    def adopt_final_response_cost(self, served_stream: object) -> None:
         served_hidden_params: Final = get_hidden_params(served_stream) or {}
         if "response_cost" not in served_hidden_params:
             return
         served_cost: Final = served_hidden_params["response_cost"]
+        carried_cost: Final = (
+            0.0 if isinstance(served_stream, FallbackAwareStreamWrapper) else _continued_partial_cost(served_stream)
+        )
         self._hidden_params["response_cost"] = (
             served_cost + carried_cost if isinstance(served_cost, (int, float)) else served_cost
         )
 
 
-def _adopt_final_response_cost(
-    wrapper_ref: "weakref.ref[FallbackAwareStreamWrapper]", served_stream: object, carried_cost: float = 0.0
-) -> None:
+def _continued_partial_cost(stream: object) -> float:
+    logging_obj: Final = _stream_logging(stream)
+    partial_cost: Final = (
+        logging_obj.model_call_details.get("continued_partial_cost") if logging_obj is not None else None
+    )
+    return partial_cost if isinstance(partial_cost, float) else 0.0
+
+
+def _adopt_final_response_cost(wrapper_ref: "weakref.ref[FallbackAwareStreamWrapper]", served_stream: object) -> None:
     adopting_wrapper: Final = wrapper_ref()
     if adopting_wrapper is not None:
-        adopting_wrapper.adopt_final_response_cost(served_stream, carried_cost)
+        adopting_wrapper.adopt_final_response_cost(served_stream)
 
 
 def _adopt_fallback_response_headers(
@@ -1171,13 +1180,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                                 continuation.usage if continuation is not None else None,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
                             )
                         yield fallback_item
-                    _adopt_final_response_cost(
-                        wrapper_ref,
-                        fallback_response,
-                        continuation.partial.response_cost
-                        if continuation is not None and continuation.partial is not None
-                        else 0.0,
-                    )
+                    _adopt_final_response_cost(wrapper_ref, fallback_response)
                 else:
                     # A fallback that answers without a stream yields None (an oddity kept as is).
                     yield None
