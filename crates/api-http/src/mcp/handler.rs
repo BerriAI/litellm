@@ -40,6 +40,9 @@ pub struct GatewayHandler<F> {
     protocol: ProtocolPolicy,
     peers: Option<Arc<PeerRegistry>>,
     sessions: Option<Arc<dyn SessionFlows>>,
+    /// The id of the legacy SSE session this handler serves, which that transport keeps in the
+    /// endpoint url and not in a header.
+    legacy_session: Option<String>,
 }
 
 impl<F> GatewayHandler<F> {
@@ -49,7 +52,16 @@ impl<F> GatewayHandler<F> {
             protocol,
             peers: None,
             sessions: None,
+            legacy_session: None,
         }
+    }
+
+    /// Makes this the handler of the legacy SSE session `id`, the id the gateway made for it when
+    /// the stream opened. The session of every request it serves is that id, whatever header the
+    /// client sent, so the client of that stream is the one the session's peers are looked up by.
+    pub fn with_legacy_session(mut self, id: String) -> GatewayHandler<F> {
+        self.legacy_session = Some(id);
+        self
     }
 
     /// Serves `resources/subscribe`, `resources/unsubscribe` and `logging/setLevel`; without it
@@ -277,6 +289,24 @@ fn page_result(
 }
 
 impl<F: McpFlows> GatewayHandler<F> {
+    /// The caller of the request behind `context`; on a legacy SSE session its session id is the
+    /// stream's own, set here over anything the client sent.
+    fn authenticated(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<Authenticated, ErrorData> {
+        let mut authenticated = caller(context)?;
+        if let Some(id) = &self.legacy_session {
+            let value = http::HeaderValue::from_str(id)
+                .map_err(|_| internal("the session id is not valid"))?;
+            authenticated
+                .principal
+                .headers
+                .insert(http::HeaderName::from_static(SESSION_HEADER), value);
+        }
+        Ok(authenticated)
+    }
+
     /// Registers the client of this request's session for as long as the call runs, so that a
     /// server working for the call can reach it. Only the session the ownership layer admitted
     /// for this caller is ever used: the id is read from the request that was authenticated.
@@ -351,7 +381,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         self.require(Capability::Tools)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let cursor = request.and_then(|params| params.cursor);
         let listed = self
             .flows
@@ -372,7 +402,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         self.require(Capability::Tools)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let resume = resume_of(&request)?;
         let meta = call_meta(&request, &context, &caller);
         let _lease = self.lease_peer(&caller, &context);
@@ -415,7 +445,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
         self.require(Capability::Prompts)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let cursor = request.and_then(|params| params.cursor);
         let page = self
             .flows
@@ -431,7 +461,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         self.require(Capability::Resources)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let cursor = request.and_then(|params| params.cursor);
         let page = self
             .flows
@@ -447,7 +477,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         self.require(Capability::Resources)?;
-        let caller = caller(&context)?;
+        let caller = self.authenticated(&context)?;
         let cursor = request.and_then(|params| params.cursor);
         let page = self
             .flows
@@ -476,7 +506,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
         let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
         let request = context.request_context();
-        let caller = caller(request)?;
+        let caller = self.authenticated(request)?;
         check_listen(&self.protocol, context.requested())?;
         let uris = context
             .accepted()
@@ -506,7 +536,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
     ) -> Result<(), ErrorData> {
         let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
         self.require(Capability::Resources)?;
-        let session = session_of(&caller(&context)?, &context)?;
+        let session = session_of(&self.authenticated(&context)?, &context)?;
         sessions
             .subscribe(session, &request.uri)
             .await
@@ -524,7 +554,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
     ) -> Result<(), ErrorData> {
         let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
         self.require(Capability::Resources)?;
-        let session = session_of(&caller(&context)?, &context)?;
+        let session = session_of(&self.authenticated(&context)?, &context)?;
         sessions
             .unsubscribe(session, &request.uri)
             .await
@@ -538,7 +568,7 @@ impl<F: McpFlows> ServerHandler for GatewayHandler<F> {
         context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
         let sessions = self.sessions.as_ref().ok_or_else(method_not_found)?;
-        let session = session_of(&caller(&context)?, &context)?;
+        let session = session_of(&self.authenticated(&context)?, &context)?;
         let level = serde_json::to_value(request.level)
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))

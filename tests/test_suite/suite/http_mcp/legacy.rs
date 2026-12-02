@@ -585,3 +585,103 @@ mod across_instances {
         );
     }
 }
+
+#[tokio::test]
+async fn a_legacy_sse_session_gets_an_elicitation_relayed_to_its_client() {
+    let rig = rig();
+    let (mut stream, mut buffer, endpoint) = open(&rig, "good-a").await;
+    let mut initialize = initialize_body("2024-11-05");
+    initialize["params"]["capabilities"] = json!({"elicitation": {}});
+    assert_eq!(
+        post(&rig, &endpoint, "good-a", &initialize).await,
+        StatusCode::ACCEPTED
+    );
+    next_frame(&mut stream, &mut buffer).await;
+    assert_eq!(
+        post(
+            &rig,
+            &endpoint,
+            "good-a",
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    // The tool asks its client for input; the session of the request is the stream's own id, which
+    // a legacy request carries in the endpoint url and not in a header.
+    assert_eq!(
+        post(
+            &rig,
+            &endpoint,
+            "good-a",
+            &rpc_body(3, "tools/call", json!({"name": "ask", "arguments": {}}))
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let (_, data) = next_frame(&mut stream, &mut buffer).await;
+    let asked: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(asked["method"], "elicitation/create", "{asked}");
+    assert_eq!(
+        post(
+            &rig,
+            &endpoint,
+            "good-a",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": asked["id"],
+                "result": {"action": "accept", "content": {}},
+            })
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let (_, data) = next_frame(&mut stream, &mut buffer).await;
+    let called: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(called["id"], 3);
+    assert_eq!(called["result"]["content"][0]["text"], "accept", "{called}");
+}
+
+#[tokio::test]
+async fn a_legacy_clients_own_session_header_does_not_choose_the_session_of_its_calls() {
+    let rig = rig();
+    let (mut stream, mut buffer, endpoint) = open(&rig, "good-a").await;
+    let mut initialize = initialize_body("2024-11-05");
+    initialize["params"]["capabilities"] = json!({"elicitation": {}});
+    assert_eq!(
+        post(&rig, &endpoint, "good-a", &initialize).await,
+        StatusCode::ACCEPTED
+    );
+    next_frame(&mut stream, &mut buffer).await;
+    assert_eq!(
+        post(
+            &rig,
+            &endpoint,
+            "good-a",
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    // A client that names another session in a header is still the session of its own stream: the
+    // tool finds a client only under the stream's id, and its own header finds none.
+    let call = request(
+        "POST",
+        &endpoint,
+        Some("good-a"),
+        &[("mcp-session-id", "somebody-elses-session")],
+        Some(&rpc_body(
+            3,
+            "tools/call",
+            json!({"name": "ask", "arguments": {}}),
+        )),
+    );
+    let reply = send(&rig, call).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED);
+    let (_, data) = next_frame(&mut stream, &mut buffer).await;
+    let asked: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(
+        asked["method"], "elicitation/create",
+        "the request was asked of its own stream: {asked}"
+    );
+}

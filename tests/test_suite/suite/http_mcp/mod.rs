@@ -71,6 +71,8 @@ pub(super) struct StubFlows {
     pub cancelled: AtomicUsize,
     /// The permission generation every principal this stub authenticates carries.
     pub generation: std::sync::atomic::AtomicU64,
+    /// The clients of the sessions with a call in flight; a tool may ask its client through it.
+    pub registry: Arc<litellm_app::mcp::features::PeerRegistry>,
 }
 
 impl StubFlows {
@@ -81,6 +83,7 @@ impl StubFlows {
             held: AtomicUsize::new(0),
             cancelled: AtomicUsize::new(0),
             generation: std::sync::atomic::AtomicU64::new(1),
+            registry: Arc::default(),
         })
     }
 
@@ -217,7 +220,7 @@ impl McpFlows for StubFlows {
 
     fn call_tool<'a>(
         &'a self,
-        _principal: &'a McpPrincipal,
+        principal: &'a McpPrincipal,
         scope: &'a RouteScope,
         request: ToolCallRequest,
         cancel: CancellationToken,
@@ -260,6 +263,34 @@ impl McpFlows for StubFlows {
                     self.release.notified().await;
                     ToolReply::Result(
                         json!({"content": [{"type": "text", "text": "released"}], "isError": false}),
+                    )
+                }
+                "ask" => {
+                    // A tool that asks its client for input, through the client the handler registered for
+                    // the session of this very request.
+                    let session = principal.caller_scope().session.unwrap_or_default();
+                    let answer = match self.registry.peer(&session) {
+                        Some(peer) => {
+                            peer.request(
+                                litellm_app::mcp::features::ELICITATION_METHOD,
+                                json!({
+                                    "mode": "form",
+                                    "message": "name?",
+                                    "requestedSchema": {"type": "object", "properties": {}},
+                                }),
+                                std::time::Duration::from_secs(5),
+                                &cancel,
+                            )
+                            .await
+                        }
+                        None => Err(litellm_app::mcp::features::PeerError::Disconnected),
+                    };
+                    let text = match answer {
+                        Ok(result) => result["action"].as_str().unwrap_or("none").to_owned(),
+                        Err(_) => "no client to ask".to_owned(),
+                    };
+                    ToolReply::Result(
+                        json!({"content": [{"type": "text", "text": text}], "isError": false}),
                     )
                 }
                 "hold" => {
@@ -360,6 +391,10 @@ where
     <L::Service as tower::Service<http::Request<http_body_util::Full<bytes::Bytes>>>>::Future: Send,
 {
     let flows = StubFlows::new();
+    let mut config = config;
+    config
+        .peers
+        .get_or_insert_with(|| Arc::clone(&flows.registry));
     let router = router(flows.clone(), manager, layer, config);
     Rig { router, flows }
 }
