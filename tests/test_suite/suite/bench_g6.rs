@@ -6,7 +6,9 @@ use std::time::Duration;
 use litellm_test_suite::pg::TestDb;
 use litellm_test_suite::sequencer_bench::run;
 use xtask::bench_outbox::{TargetPolicy, check_target};
-use xtask::bench_sequencer::{BatchSample, SequencerArgs, SequencerReport};
+use xtask::bench_sequencer::{
+    BatchSample, Injection, Lag, SequencerArgs, SequencerReport, lag_quantiles,
+};
 
 fn url_of(name: &str) -> url::Url {
     url::Url::parse(&format!("postgres://user:pw@localhost:5432/{name}")).unwrap()
@@ -126,6 +128,7 @@ fn report_format_is_stable() {
             },
         ],
         elapsed: Duration::from_millis(100),
+        lag: None,
     };
     assert_eq!(
         report.render(),
@@ -143,6 +146,7 @@ async fn prefill_then_drain_reports_one_span_sample_per_batch() {
         &SequencerArgs {
             db_url: url,
             prefill: 10_000,
+            injection: None,
         },
         TargetPolicy::OwnedTestCase,
     )
@@ -168,4 +172,177 @@ async fn prefill_then_drain_reports_one_span_sample_per_batch() {
         .unwrap();
     assert_eq!((left, logged), (0, 10_000));
     pool.close().await;
+}
+
+#[test]
+fn injection_flags_go_together_and_prefill_zero_needs_them() {
+    let base = ["--db-url", "postgres://h/litellm_bench_x"];
+    let parse = |extra: &[&str]| {
+        let mut flags = args(&base);
+        flags.extend(args(extra));
+        SequencerArgs::parse(&flags)
+    };
+    let mixed = parse(&[
+        "--prefill",
+        "0",
+        "--inject-rate",
+        "5000",
+        "--inject-duration",
+        "600s",
+    ])
+    .unwrap();
+    assert_eq!(
+        mixed.injection,
+        Some(Injection {
+            rate: 5000,
+            duration: Duration::from_secs(600)
+        })
+    );
+    assert_eq!(mixed.prefill, 0);
+    assert!(parse(&["--prefill", "5"]).unwrap().injection.is_none());
+    for bad in [
+        &["--prefill", "0"][..],
+        &["--prefill", "5", "--inject-rate", "100"],
+        &["--prefill", "5", "--inject-duration", "10s"],
+        &[
+            "--prefill",
+            "5",
+            "--inject-rate",
+            "0",
+            "--inject-duration",
+            "10s",
+        ],
+        &[
+            "--prefill",
+            "5",
+            "--inject-rate",
+            "100",
+            "--inject-duration",
+            "0s",
+        ],
+        &[
+            "--prefill",
+            "5",
+            "--inject-rate",
+            "fast",
+            "--inject-duration",
+            "10s",
+        ],
+        &[
+            "--prefill",
+            "5",
+            "--inject-rate",
+            "1",
+            "--inject-rate",
+            "2",
+            "--inject-duration",
+            "10s",
+        ],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn lag_quantiles_are_nearest_rank_over_the_raw_values() {
+    let mut micros: Vec<u64> = (1..=100).map(|ms| ms * 1000).rev().collect();
+    let lag = lag_quantiles(&mut micros).unwrap();
+    assert_eq!(lag.events, 100);
+    assert!((lag.p50_ms - 50.0).abs() < 1e-9, "{lag:?}");
+    assert!((lag.p99_ms - 99.0).abs() < 1e-9, "{lag:?}");
+    let mut one = vec![2500];
+    let single = lag_quantiles(&mut one).unwrap();
+    assert_eq!((single.p50_ms, single.p99_ms), (2.5, 2.5));
+    assert!(
+        lag_quantiles(&mut []).is_err(),
+        "no events is an error, not zero lag"
+    );
+}
+
+#[test]
+fn report_adds_a_lag_line_only_in_the_mixed_mode() {
+    let report = SequencerReport {
+        database: "litellm_bench_x".to_owned(),
+        prefill: 0,
+        samples: vec![BatchSample {
+            rows: 100,
+            deduplicated: 0,
+            high: 100,
+            elapsed_ms: 5,
+        }],
+        elapsed: Duration::from_millis(100),
+        lag: Some(Lag {
+            events: 100,
+            p50_ms: 12.5,
+            p99_ms: 40.0,
+        }),
+    };
+    let text = report.render();
+    assert!(
+        text.ends_with("lag events=100 p50_ms=12.500 p99_ms=40.000\n"),
+        "{text}"
+    );
+    assert!(text.contains("summary database=litellm_bench_x prefill=0 batches=1 rows=100"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mixed_mode_sequences_every_injected_event_and_reports_its_lag() {
+    let db = TestDb::fresh("bench_g6_mixed").unwrap();
+    let url = url::Url::parse(&db.url()).unwrap();
+    let report = run(
+        &SequencerArgs {
+            db_url: url,
+            prefill: 0,
+            injection: Some(Injection {
+                rate: 2000,
+                duration: Duration::from_secs(2),
+            }),
+        },
+        TargetPolicy::OwnedTestCase,
+    )
+    .await
+    .unwrap();
+    let lag = report.lag.expect("the mixed mode reports a lag");
+    assert_eq!(lag.events, 4000, "2000 events/s for 2 s");
+    assert!(lag.p50_ms >= 0.0 && lag.p99_ms >= lag.p50_ms, "{lag:?}");
+    assert_eq!(report.rows(), 4000);
+    assert!(report.samples.iter().all(|s| s.rows > 0));
+    assert!(report.render().contains("\nlag events=4000 "));
+
+    let pool = db.pool().await.unwrap();
+    let left = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM event_outbox"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let logged = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM event_log"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((left, logged), (0, 4000));
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mixed_mode_with_a_prefill_measures_only_the_injected_events() {
+    let db = TestDb::fresh("bench_g6_mixed_prefill").unwrap();
+    let url = url::Url::parse(&db.url()).unwrap();
+    let report = run(
+        &SequencerArgs {
+            db_url: url,
+            prefill: 3000,
+            injection: Some(Injection {
+                rate: 1000,
+                duration: Duration::from_secs(1),
+            }),
+        },
+        TargetPolicy::OwnedTestCase,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report.rows(),
+        4000,
+        "prefill and injected rows are all sequenced"
+    );
+    assert_eq!(report.lag.map(|lag| lag.events), Some(1000));
 }

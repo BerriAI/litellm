@@ -14,12 +14,16 @@ use litellm_ports::integration::EventLogRepo;
 use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Uuid;
+use xtask::bench_outbox::tick_count;
 use xtask::bench_outbox::{TargetPolicy, check_target};
-use xtask::bench_sequencer::{BatchSample, SequencerArgs, SequencerReport};
+use xtask::bench_sequencer::{
+    BatchSample, Injection, Lag, SequencerArgs, SequencerReport, lag_quantiles,
+};
 
 use crate::SupportError;
-use crate::outbox_injector::insert_batch;
+use crate::outbox_injector::{InjectedEvent, inject_timed, insert_batch};
 use crate::pg::test_pool_sizes;
 use crate::spans::SpanCapture;
 
@@ -55,9 +59,13 @@ pub async fn run(
     })
     .await
     .map_err(|err| fixture(&format!("connecting to `{database}` failed"), err))?;
-    let drained = prefill_and_drain(&pools, args.prefill).await;
+    let drained = prefill_and_drain(&pools, args).await;
     let closed = pools.close().await;
-    let (batches, elapsed) = drained?;
+    let Drained {
+        batches,
+        elapsed,
+        lag,
+    } = drained?;
     closed.map_err(|err| fixture("closing the pools failed", err))?;
     let samples = samples_of(&capture)?;
     if samples.len() != batches {
@@ -71,29 +79,140 @@ pub async fn run(
         prefill: args.prefill,
         samples,
         elapsed,
+        lag,
     })
 }
 
-async fn prefill_and_drain(
-    pools: &PgPools,
-    prefill: u64,
-) -> Result<(usize, Duration), SupportError> {
+/// What a drain run measured besides the spans.
+struct Drained {
+    batches: usize,
+    elapsed: Duration,
+    lag: Option<Lag>,
+}
+
+/// Wait between two sequencing attempts that found the outbox empty while injection still runs.
+const IDLE_POLL: Duration = Duration::from_millis(5);
+
+async fn prefill_and_drain(pools: &PgPools, args: &SequencerArgs) -> Result<Drained, SupportError> {
     let pool = pools.jobs();
-    insert_rows(pool, prefill).await?;
+    if args.prefill > 0 {
+        insert_rows(pool, args.prefill).await?;
+    }
     let lease = elect(pool).await?;
     let log = PgEventLog::new(pools, Arc::new(SystemClock));
+    let before = watermark(pool).await?;
+    let injector = match args.injection {
+        Some(injection) => Some(start_injector(&args.db_url, injection).await?),
+        None => None,
+    };
     let started = Instant::now();
     let mut batches = 0;
     loop {
+        // Read before the batch: every insert of a finished injector is committed by then, so an
+        // empty batch after it means the outbox is drained.
+        let injection_done = injector.as_ref().is_none_or(|(task, _)| task.is_finished());
         let outcome = log
             .sequence_batch(&lease, BATCH_LIMIT)
             .await
             .map_err(|err| fixture("sequencing failed", err))?;
-        if outcome.moved + outcome.deduplicated == 0 {
-            return Ok((batches, started.elapsed()));
+        if outcome.moved + outcome.deduplicated > 0 {
+            batches += 1;
+        } else if injection_done {
+            break;
+        } else {
+            tokio::time::sleep(IDLE_POLL).await;
         }
-        batches += 1;
     }
+    let elapsed = started.elapsed();
+    let lag = match injector {
+        Some((task, injector_pool)) => {
+            let injected = task.await;
+            injector_pool.close().await;
+            let events = injected.map_err(|err| fixture("the injector task failed", err))??;
+            Some(outbox_lag(pool, before, &events).await?)
+        }
+        None => None,
+    };
+    Ok(Drained {
+        batches,
+        elapsed,
+        lag,
+    })
+}
+
+type InjectorTask = tokio::task::JoinHandle<Result<Vec<InjectedEvent>, SupportError>>;
+
+/// Starts the injector of the mixed mode on a connection of its own: the open-loop schedule of
+/// the G3 outbox injector, keeping each event's insert time.
+async fn start_injector(
+    url: &url::Url,
+    injection: Injection,
+) -> Result<(InjectorTask, PgPool), SupportError> {
+    let ticks = tick_count(injection.duration)?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url.as_str())
+        .await
+        .map_err(|err| fixture("connecting the injector failed", err))?;
+    let task_pool = pool.clone();
+    let task = tokio::spawn(async move {
+        inject_timed(
+            &task_pool,
+            injection.rate,
+            ticks,
+            tokio::time::Instant::now(),
+        )
+        .await
+    });
+    Ok((task, pool))
+}
+
+/// The sequencing watermark: every row sequenced later has a larger `seq`.
+async fn watermark(pool: &PgPool) -> Result<i64, SupportError> {
+    Ok(
+        sqlx::query_scalar!(r#"SELECT high AS "high!" FROM event_log_watermark WHERE singleton"#)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// The lag of every injected event: its `event_log.sequenced_at` read back after the run, minus
+/// the insert time the injector kept. An event that never reached `event_log`, or one sequenced
+/// before it was inserted, fails the run instead of being left out.
+async fn outbox_lag(
+    pool: &PgPool,
+    after_seq: i64,
+    events: &[InjectedEvent],
+) -> Result<Lag, SupportError> {
+    let inserted: std::collections::HashMap<Uuid, i64> = events
+        .iter()
+        .map(|event| (event.event_id, event.inserted_us))
+        .collect();
+    let rows = sqlx::query!(
+        r#"SELECT event_id, (extract(epoch FROM sequenced_at) * 1000000)::bigint AS "sequenced_us!"
+             FROM event_log WHERE seq > $1"#,
+        after_seq
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut micros = Vec::with_capacity(events.len());
+    for row in rows {
+        let Some(at) = inserted.get(&row.event_id) else {
+            continue;
+        };
+        let lag = u64::try_from(row.sequenced_us - at).map_err(|_| {
+            SupportError::Fixture("an event was sequenced before its insert".into())
+        })?;
+        micros.push(lag);
+    }
+    if micros.len() != events.len() {
+        return Err(SupportError::Fixture(format!(
+            "{} of {} injected events never reached event_log",
+            events.len() - micros.len(),
+            events.len()
+        )));
+    }
+    Ok(lag_quantiles(&mut micros)?)
 }
 
 async fn insert_rows(pool: &PgPool, rows: u64) -> Result<(), SupportError> {
