@@ -6,8 +6,10 @@ pub mod complexity;
 pub mod decision;
 pub mod profile;
 pub mod quality;
+pub mod rollup;
 pub mod savings_baseline;
 pub mod semantic;
+pub mod shadow;
 pub mod text;
 pub mod tiers;
 

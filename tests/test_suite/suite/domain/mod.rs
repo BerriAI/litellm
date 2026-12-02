@@ -70,6 +70,7 @@ mod smart_adaptive;
 mod smart_complexity;
 mod smart_quality;
 mod smart_routing_profile;
+mod smart_session_rules;
 mod smart_semantic;
 mod state_key;
 mod state_lifecycle;
