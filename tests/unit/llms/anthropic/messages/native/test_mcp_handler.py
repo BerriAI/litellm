@@ -1557,10 +1557,10 @@ async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
             stream=stream,
             litellm_logging_obj=logging_obj,
         )
+        headers: Final = cost_headers(None, logging_obj)
         await _served(result)
         await recorder.settled(logged=1)
     plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, (_ASKS_FOR_ADD, _ASKS_FOR_ADD, _ANSWERS))
-    headers: Final = cost_headers(recorder.logged[0]["response_cost"], logging_obj)
 
     assert len(recorder.logged) == 1
     assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (

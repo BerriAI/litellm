@@ -3696,6 +3696,12 @@ class Logging(LiteLLMLoggingBaseClass):
     def with_failed_attempts_owed(self, own_cost: float) -> float:
         return own_cost + self._failed_attempts_cost().total
 
+    def cost_breakdown_with_unbilled_failed_attempts(self) -> CostBreakdown | None:
+        breakdown: Final = self.cost_breakdown
+        if breakdown is None or self.failed_attempts_billed_on_success is self._failed_attempts_owed_on_success:
+            return breakdown
+        return _with_failed_attempts_cost(breakdown, breakdown.get("total_cost", 0.0), self._failed_attempts_cost())
+
     def _failed_attempts_cost(self) -> FailedAttemptsCost:
         """The fixed margin is a per-request fee, so a failed attempt's margin is dropped when the attempt that served
         the request already charged one."""

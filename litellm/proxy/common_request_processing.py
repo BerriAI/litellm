@@ -2357,7 +2357,7 @@ def _get_cost_breakdown_from_logging_obj(
     cost_breakdown: Final = (
         litellm_logging_obj.finalized_cost.logging_breakdown()
         if litellm_logging_obj.finalized_cost is not None
-        else litellm_logging_obj.cost_breakdown
+        else litellm_logging_obj.cost_breakdown_with_unbilled_failed_attempts()
     )
     if not cost_breakdown:
         if litellm_logging_obj.call_type in NON_INFERENCE_CALL_TYPES and _totals_to_zero(response_cost):
