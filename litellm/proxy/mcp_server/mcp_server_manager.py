@@ -40,6 +40,8 @@ from httpx import HTTPStatusError
 from mcp import ReadResourceResult, Resource
 from mcp.shared.auth import OAuthMetadata
 from mcp.types import CallToolRequestParams as MCPCallToolRequestParams
+from litellm.proxy.mcp_server.client_meta import client_meta_for_upstream
+from litellm.proxy.mcp_server.mcp_context import get_active_mcp_request_ctx
 from mcp.types import (
     CallToolResult,
     GetPromptRequestParams,
@@ -457,6 +459,7 @@ class MCPServerConfig(TypedDict, total=False):
     available_on_public_internet: bool
     delegate_auth_to_upstream: bool
     oauth_passthrough: bool
+    forward_client_meta: bool
     allow_sampling: bool
     allow_elicitation: bool
     aws_access_key_id: str
@@ -3030,6 +3033,7 @@ class MCPServerManager:
                 available_on_public_internet=bool(server_config.get("available_on_public_internet", True)),
                 delegate_auth_to_upstream=bool(server_config.get("delegate_auth_to_upstream", False)),
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
+                forward_client_meta=bool(server_config.get("forward_client_meta", False)),
                 dcr_bridge=config_dcr_bridge,
                 per_server_oauth_discovery=config_per_server_oauth_discovery,
                 # AWS SigV4 fields
@@ -7095,11 +7099,13 @@ class MCPServerManager:
         )
         persistent_session: Final = await self._upstream_session_for(client, mcp_server, raw_headers)
 
+        forwarded_meta: Final = client_meta_for_upstream(mcp_server, get_active_mcp_request_ctx())
         call_tool_params: Final = MCPCallToolRequestParams(
             name=original_tool_name,
             arguments=arguments,
             input_responses=input_responses,
             request_state=request_state,
+            _meta=forwarded_meta,
         )
 
         if _obo_retry_applies(mcp_server, subject_token):
