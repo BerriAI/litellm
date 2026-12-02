@@ -1458,6 +1458,7 @@ async def test_cached_virtual_key_applies_proxy_default_budget_to_new_end_user(
     )
     mock_prisma_client: Final = prisma_with_empty_config()
     rust_auth_stores.budget.rows[budget.budget_id] = budget.model_dump()
+    rust_auth_stores.key.rows[hashed_key] = {"token": hashed_key}
 
     user_api_key_cache: Final = UserApiKeyCache()
 

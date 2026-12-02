@@ -73,6 +73,7 @@ class FakeKeyStore:
     rows: dict[str, Mapping[str, object] | Exception] = field(default_factory=dict)
     writer: dict[str, Mapping[str, object] | Exception] | None = None
     lookups: list[tuple[str, bool]] = field(default_factory=list)
+    scope_lookups: list[str] = field(default_factory=list)
 
     async def find(self, token: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append((token, use_writer))
@@ -81,6 +82,16 @@ class FakeKeyStore:
         if isinstance(row, Exception):
             raise row
         return None if row is None else _key_view_json(LiteLLM_VerificationTokenView(**row))
+
+    async def find_scope(self, token: str) -> tuple[str | None, str | None] | None:
+        self.scope_lookups.append(token)
+        row = (self.rows if self.writer is None else self.writer).get(token)
+        if isinstance(row, Exception):
+            raise row
+        if row is None:
+            return None
+        view = LiteLLM_VerificationTokenView(**row)
+        return (view.user_id, view.allowed_scope)
 
 
 @dataclass(frozen=True)
@@ -679,6 +690,9 @@ class FakeKeyReader:
             LiteLLM_VerificationTokenView.model_validate_json(row).model_dump(exclude_none=True)
         ).model_dump(mode="json")
 
+    async def find_scope(self, token: str) -> tuple[str | None, str | None] | None:
+        return await self._keys.find_scope(token)
+
 
 class FakeProjectStore:
     def __init__(self, rows: RustStoreRows) -> None:
@@ -819,3 +833,24 @@ def audit_log_store(monkeypatch: pytest.MonkeyPatch) -> FakeAuditLogStore:
         rust_database, "repository", lambda kind: store if kind is RustAuditLogRepository else answer(kind)
     )
     return store
+
+
+class UncappedKeyScopeWriter:
+    """The key writer of a test that only warms the auth cache: every hash is a stored key with no owner and no
+    ``allowed_scope``, and a key read still finds no database. A test about the scope seeds ``FakeKeyStore``."""
+
+    async def find(self, token: str, *, use_writer: bool = False) -> object:
+        raise rust_database.NoDatabaseConnected()
+
+    async def find_scope(self, token: str) -> tuple[str | None, str | None] | None:
+        return (None, None)
+
+
+@pytest.fixture(autouse=True)
+def key_scope_writer(monkeypatch: pytest.MonkeyPatch) -> UncappedKeyScopeWriter:
+    writer: Final = UncappedKeyScopeWriter()
+    answer: Final = rust_database.repository
+    monkeypatch.setattr(
+        rust_database, "repository", lambda kind: answer(kind) or (writer if kind is RustKeyRepository else None)
+    )
+    return writer

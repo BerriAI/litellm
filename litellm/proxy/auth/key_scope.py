@@ -1,14 +1,13 @@
-"""The `allowed_scope` cap on a virtual key. A cap only ever removes access the key's owner, routes and models
-already grant. `personal` leaves model invocation and discovery, the key's own `/key/info` and its owner's
-`/user/daily/activity`."""
-
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Literal, TypeAlias
 
 from fastapi import status
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import LitellmUserRoles, ProxyErrorTypes, ProxyException
 from litellm.proxy.utils import hash_token_if_needed
+from litellm.repositories.verification_token_repository import StoredKeyScope
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 KeyScope: TypeAlias = Literal["personal"]
@@ -28,8 +27,8 @@ _MODEL_INVOCATION_ROUTES: Final = frozenset(
         "/v1/messages/count_tokens",
     }
 )
-_MODEL_DISCOVERY_ROUTES: Final = frozenset({"/models", "/v1/models", "/model/info", "/v1/model/info"})
-_MODEL_RETRIEVE_PREFIXES: Final = ("/models/", "/v1/models/")
+_MODEL_DISCOVERY_ROUTES: Final = frozenset({"/models", "/v1/models"})
+_MODEL_RETRIEVE_ROUTE: Final = re.compile(r"/(?:v1/)?models/[^/]+")
 _OWN_KEY_ROUTE: Final = "/key/info"
 _OWN_ACTIVITY_ROUTE: Final = "/user/daily/activity"
 
@@ -38,12 +37,11 @@ def is_personal_model_route(route: str, method: str | None) -> bool:
     if method == "POST":
         return route in _MODEL_INVOCATION_ROUTES
     if method == "GET":
-        return route in _MODEL_DISCOVERY_ROUTES or route.startswith(_MODEL_RETRIEVE_PREFIXES)
+        return route in _MODEL_DISCOVERY_ROUTES or _MODEL_RETRIEVE_ROUTE.fullmatch(route) is not None
     return False
 
 
 def personal_scope_denial(route: str, method: str | None, query: Mapping[str, str], key: UserAPIKeyAuth) -> str | None:
-    """Why a personal key may not make this request, or None when it may."""
     if is_personal_model_route(route, method):
         return None
     if method == "GET" and route == _OWN_KEY_ROUTE:
@@ -59,38 +57,58 @@ def personal_scope_denial(route: str, method: str | None, query: Mapping[str, st
     return f"a personal key cannot call {method or 'this method on'} {route}"
 
 
+def _refusal(message: str, code: int) -> ProxyException:
+    return ProxyException(message=message, type=ProxyErrorTypes.auth_error, param="allowed_scope", code=code)
+
+
+async def _stored_scope(
+    token: str, read_stored_scope: Callable[[str], Awaitable[StoredKeyScope | None]]
+) -> StoredKeyScope:
+    try:
+        stored: Final = await read_stored_scope(token)
+    except Exception as e:
+        verbose_proxy_logger.warning("Auth: key scope could not be read, refusing the request: %s", type(e).__name__)
+        # Raised with no cause and as an auth error, so allow_requests_on_db_unavailable never answers it with
+        # its uncapped fallback identity.
+        raise _refusal("The key's allowed_scope could not be verified.", status.HTTP_503_SERVICE_UNAVAILABLE) from None
+    if stored is None:
+        raise _refusal("The key's stored row was not found.", status.HTTP_403_FORBIDDEN)
+    return stored
+
+
 async def enforce_key_scope(
     key: UserAPIKeyAuth,
     route: str,
     method: str | None,
     query: Mapping[str, str],
     is_impersonating: bool,
-    read_stored_scope: Callable[[str], Awaitable[str | None]],
+    read_stored_scope: Callable[[str], Awaitable[StoredKeyScope | None]],
 ) -> UserAPIKeyAuth:
-    """`key` with the scope its stored row holds now, or a 403 when that scope leaves this request out.
+    """`key` with the scope its stored row holds now, or a refusal when that scope leaves this request out.
 
-    A model call is allowed with or without the cap, so it is answered from the cached key with no read. Every
-    other request reads the scope from the database writer, because the cache may still hold the key as it was
-    before the cap was set or cleared.
+    A personal model route is allowed with or without the cap, so it is answered from the cached key with no
+    read. Every other request reads the owner and scope from the database writer, because the cache may still
+    hold the key as it was before the cap was set or cleared.
     """
     if key.token is None or key.is_session_token or (is_personal_model_route(route, method) and not is_impersonating):
         return key
-    scope: Final = await read_stored_scope(key.token)
+    stored: Final = await _stored_scope(key.token, read_stored_scope)
+    scope: Final = stored.allowed_scope
     current: Final = key if scope == key.allowed_scope else key.model_copy(update={"allowed_scope": scope})
     if scope is None:
         return current
     denial: Final = (
         "a personal key cannot impersonate a user"
         if is_impersonating
-        else personal_scope_denial(route, method, query, current)
-        if scope == PERSONAL_KEY_SCOPE
         else f"key scope {scope!r} is not served by this proxy"
+        if scope != PERSONAL_KEY_SCOPE
+        else "the key's owner changed, retry once the key is refreshed"
+        if stored.user_id != key.user_id
+        else personal_scope_denial(route, method, query, current)
     )
     if denial is None:
         return current
-    raise ProxyException(
-        message=denial, type=ProxyErrorTypes.auth_error, param="allowed_scope", code=status.HTTP_403_FORBIDDEN
-    )
+    raise _refusal(denial, status.HTTP_403_FORBIDDEN)
 
 
 def check_allowed_scope_change(
@@ -100,7 +118,6 @@ def check_allowed_scope_change(
     user_id: str | None,
     metadata: Mapping[str, object] | None,
 ) -> None:
-    """Only an uncapped proxy admin sets or clears a key's scope, and only a user's own key can hold one."""
     if is_requested and (caller.user_role != LitellmUserRoles.PROXY_ADMIN or caller.allowed_scope is not None):
         raise ProxyException(
             message="Only a proxy admin whose own key has no allowed_scope can set or clear allowed_scope.",

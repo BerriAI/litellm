@@ -5,7 +5,7 @@ from typing import Final
 import httpx
 import pytest
 
-from tests.integration._support.client import Gateway, eventually, object_value
+from tests.integration._support.client import Gateway, eventually, list_value, object_value, string_value
 from tests.integration._support.daily_activity import DAY, USER_SPEND, DailyRow, delete_daily_rows, insert_daily_rows
 from tests.integration._support.database import read_rows
 
@@ -49,6 +49,8 @@ def _daily_row(user_id: str, spend: float) -> DailyRow:
         ("POST", "/mcp/"),
         ("POST", "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/m:generateContent"),
         ("GET", "/model_group/info"),
+        ("GET", "/model/info"),
+        ("GET", "/v1/model/info"),
         ("POST", "/model/new"),
     ),
 )
@@ -72,11 +74,12 @@ def test_personal_key_calls_and_lists_models_and_spend_stays_with_its_owner(gate
         completion: Final = gateway.chat(model, key=personal)
         listed: Final = gateway.request("GET", "/v1/models", key=personal)
         assert listed.status_code == 200, listed.text
-        assert [entry["id"] for entry in listed.json()["data"]] == [model]
-        assert gateway.request("GET", "/v1/model/info", key=personal).status_code == 200
+        assert [object_value(entry)["id"] for entry in list_value(object_value(listed.json())["data"])] == [model]
+        retrieved: Final = gateway.request("GET", f"/v1/models/{model}", key=personal)
+        assert retrieved.status_code == 200, retrieved.text
         rows: Final = eventually(
             lambda: read_rows(
-                'SELECT "user", api_key FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (completion["id"],)
+                'SELECT "user", api_key FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (string_value(completion["id"]),)
             ),
             lambda values: len(values) == 1,
             seconds=70,
@@ -116,7 +119,7 @@ def test_personal_key_reads_only_its_owners_daily_activity(gateway: Gateway) -> 
         def total_spend(key: str, **filters: str) -> float:
             response: Final = gateway.request("GET", "/user/daily/activity", params={**window, **filters}, key=key)
             assert response.status_code == 200, response.text
-            return float(object_value(response.json()["metadata"])["total_spend"])
+            return float(str(object_value(object_value(response.json())["metadata"])["total_spend"]))
 
         assert total_spend(uncapped, user_id=other) == pytest.approx(4.5)
         assert total_spend(personal) == pytest.approx(1.25)

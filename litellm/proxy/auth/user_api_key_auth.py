@@ -21,7 +21,7 @@ import fastapi
 from fastapi import HTTPException, Request, WebSocket, status
 from fastapi.security.api_key import APIKeyHeader
 from pydantic import TypeAdapter, ValidationError
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, QueryParams
 from starlette.exceptions import WebSocketException
 from starlette.requests import ClientDisconnect
 
@@ -88,7 +88,6 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_user_role,
     is_model_cost_zero,
     is_user_proxy_admin,
-    load_key_object,
     is_valid_fallback_model,
     is_video_retrieval_request,
     key_access_group_grants_model,
@@ -142,7 +141,6 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
 )
 from litellm.proxy.auth.customer_provisioning import registration_refusal, resolve_registered_customer
 from litellm.proxy.auth.host import identity as auth_identity
-from litellm.proxy.auth.key_scope import enforce_key_scope
 from litellm.proxy.auth.impersonation import (
     IMPERSONATE_USER_HEADER,
     ImpersonatedUserNotFound,
@@ -155,6 +153,7 @@ from litellm.proxy.auth.impersonation import (
 from litellm.proxy.auth.impersonation import (
     UserLookup as ImpersonationUserLookup,
 )
+from litellm.proxy.auth.key_scope import enforce_key_scope
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_network_context
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
@@ -185,7 +184,7 @@ from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy 
     realtime_request_body,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
+from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
@@ -219,6 +218,7 @@ from litellm.redis.stores.spend_counters import (
     SpendCounterStore,
 )
 from litellm.repositories.user_repository import UserRepository
+from litellm.repositories.verification_token_repository import StoredKeyScope, find_stored_key_scope
 from litellm.router_api import (
     RoutingContext,
     fallbacks_disabled,
@@ -2166,6 +2166,8 @@ async def user_api_key_auth_builder(
         actor_is_master_key: Final = _impersonation_actor_is_master_key(outcome, api_key, master_key)
         if actor_is_master_key is None:
             return authenticated
+        if not actor_is_master_key:
+            denied_key = authenticated  # rebind-ok: see above
         actor: Final = (
             authenticated if actor_is_master_key else await _within_key_scope(authenticated, request, route, rust_host)
         )
@@ -2198,30 +2200,23 @@ async def user_api_key_auth_builder(
 _user_api_key_auth_builder: Final = user_api_key_auth_builder
 
 
+async def _fetch_key_scope(hashed_token: str) -> StoredKeyScope | None:
+    async with db_lookup_gate.current():
+        return await find_stored_key_scope(hashed_token)
+
+
 async def _within_key_scope(
     key: UserAPIKeyAuth, request: Request, route: str, host: "PythonAuthHost"
 ) -> UserAPIKeyAuth:
-    prisma_client: Final = host.prisma_client
-
-    async def stored_scope(hashed_token: str) -> str | None:
-        if prisma_client is None:
-            return key.allowed_scope
-        stored: Final = await load_key_object(
-            hashed_token=hashed_token,
-            prisma_client=prisma_client,
-            parent_otel_span=host.parent_otel_span,
-            proxy_logging_obj=host.proxy_logging_obj,
-            user_api_key_cache=host.user_api_key_cache,
-            check_db_only=True,
-        )
-        return None if stored is None else stored.allowed_scope
+    async def stored_scope(hashed_token: str) -> StoredKeyScope | None:
+        return await bounded_db_lookup(_fetch_key_scope(hashed_token), name="key_scope")
 
     headers: Final = Headers(scope=request.scope) if "headers" in request.scope else Headers()
     return await enforce_key_scope(
         key,
         route,
         RouteChecks.get_request_method(request=request),
-        request.query_params,
+        QueryParams(request.scope.get("query_string", b"")),
         read_impersonation_request(headers) is not None,
         stored_scope,
     )

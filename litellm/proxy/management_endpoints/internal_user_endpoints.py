@@ -3249,7 +3249,7 @@ def resolve_user_daily_activity_entity_ids(
 
     caller_user_id: Final = require_caller_user_id_for_non_admin(user_api_key_dict)
     if user_id is not None and user_id != caller_user_id:
-        return ScopeDenied(403, "Non-admin users and personal keys can only view their own spend data.")
+        return ScopeDenied(403, "Non-admin users can only view their own spend data.")
     return (caller_user_id,)
 
 

@@ -1,3 +1,5 @@
+from collections.abc import Awaitable, Callable
+
 import pytest
 
 from litellm.proxy._types import LitellmUserRoles, ProxyException
@@ -7,24 +9,47 @@ from litellm.proxy.auth.key_scope import (
     is_personal_model_route,
     personal_scope_denial,
 )
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.utils import hash_token
+from litellm.repositories.rust_database import NoDatabaseConnected
+from litellm.repositories.verification_token_repository import StoredKeyScope
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 OWN_TOKEN = hash_token("sk-own")
 
 
-def _key(**fields: object) -> UserAPIKeyAuth:
-    return UserAPIKeyAuth(token=OWN_TOKEN, user_id="owner", **fields)
+def _key(allowed_scope: str | None = None, is_session_token: bool = False) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        token=OWN_TOKEN, user_id="owner", allowed_scope=allowed_scope, is_session_token=is_session_token
+    )
 
 
 class _StoredScope:
-    def __init__(self, scope: str | None) -> None:
-        self.scope = scope
+    def __init__(self, scope: str | None, user_id: str | None = "owner") -> None:
+        self.row: StoredKeyScope | None = StoredKeyScope(user_id=user_id, allowed_scope=scope)
         self.reads: list[str] = []
 
-    async def __call__(self, hashed_token: str) -> str | None:
+    async def __call__(self, hashed_token: str) -> StoredKeyScope | None:
         self.reads.append(hashed_token)
-        return self.scope
+        return self.row
+
+
+async def _no_row(hashed_token: str) -> StoredKeyScope | None:
+    return None
+
+
+async def _database_is_down(hashed_token: str) -> StoredKeyScope | None:
+    raise RustDatabaseFailure("connection refused")
+
+
+async def _no_database_is_open(hashed_token: str) -> StoredKeyScope | None:
+    raise NoDatabaseConnected()
+
+
+async def _database_is_stalled(hashed_token: str) -> StoredKeyScope | None:
+    raise DBLookupDeadlineExceeded("key_scope", 1.0)
 
 
 @pytest.mark.parametrize(
@@ -39,7 +64,7 @@ class _StoredScope:
         ("GET", "/v1/models"),
         ("GET", "/models"),
         ("GET", "/v1/models/gpt-4o"),
-        ("GET", "/v1/model/info"),
+        ("GET", "/models/gpt-4o"),
     ],
 )
 def test_model_invocation_and_discovery_are_personal_model_routes(method: str, route: str):
@@ -53,6 +78,11 @@ def test_model_invocation_and_discovery_are_personal_model_routes(method: str, r
         ("POST", "/v1/models"),
         ("POST", "/models/gemini-pro:generateContent"),
         ("DELETE", "/v1/models/gpt-4o"),
+        ("GET", "/model/info"),
+        ("GET", "/v1/model/info"),
+        ("GET", "/v1/models/gpt-4o/versions"),
+        ("GET", "/models/team/gpt-4o"),
+        ("GET", "/v1/models/"),
         ("POST", "/mcp/"),
         ("POST", "/mcp/tools/call"),
         ("POST", "/v1/mcp/server"),
@@ -144,7 +174,7 @@ async def test_self_read_carries_the_stored_scope_to_the_handler():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/key/info", "/v1/model/info"])
+@pytest.mark.parametrize("route", ["/key/info", "/v1/models"])
 async def test_personal_key_cannot_impersonate_even_on_routes_it_may_call(route: str):
     with pytest.raises(ProxyException) as denied:
         await enforce_key_scope(_key(), route, "GET", {}, True, _StoredScope("personal"))
@@ -162,6 +192,41 @@ async def test_scope_this_proxy_does_not_know_is_denied_outside_model_routes():
     with pytest.raises(ProxyException) as denied:
         await enforce_key_scope(_key(), "/key/info", "GET", {}, False, _StoredScope("from-a-newer-version"))
     assert denied.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached_scope", [None, "personal"])
+async def test_key_whose_stored_row_is_gone_is_denied_rather_than_read_as_uncapped(cached_scope: str | None):
+    with pytest.raises(ProxyException) as denied:
+        await enforce_key_scope(_key(allowed_scope=cached_scope), "/user/list", "GET", {}, False, _no_row)
+    assert (denied.value.code, denied.value.param) == ("403", "allowed_scope")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", [_database_is_down, _database_is_stalled, _no_database_is_open])
+@pytest.mark.parametrize("cached_scope", [None, "personal"])
+async def test_scope_read_failure_is_a_refusal_the_db_unavailable_fallback_does_not_answer(
+    read: Callable[[str], Awaitable[StoredKeyScope | None]], cached_scope: str | None
+):
+    with pytest.raises(ProxyException) as refused:
+        await enforce_key_scope(_key(allowed_scope=cached_scope), "/user/list", "GET", {}, False, read)
+    assert (refused.value.code, refused.value.param) == ("503", "allowed_scope")
+    assert PrismaDBExceptionHandler.is_database_connection_error(refused.value) is False
+    assert refused.value.__cause__ is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/user/daily/activity", "/key/info"])
+async def test_personal_key_cached_under_a_previous_owner_reads_nothing_until_it_is_refreshed(route: str):
+    with pytest.raises(ProxyException) as denied:
+        await enforce_key_scope(_key(), route, "GET", {}, False, _StoredScope("personal", user_id="new-owner"))
+    assert denied.value.code == "403"
+
+
+@pytest.mark.asyncio
+async def test_uncapped_key_is_not_denied_for_an_owner_change():
+    key = _key()
+    assert await enforce_key_scope(key, "/user/list", "GET", {}, False, _StoredScope(None, user_id="new-owner")) is key
 
 
 @pytest.mark.asyncio

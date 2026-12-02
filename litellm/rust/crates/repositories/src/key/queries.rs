@@ -115,6 +115,25 @@ pub(super) async fn find_key_view(
     )
 }
 
+/// The owner and scope cap of a key, the two columns a scope decision is made on.
+#[macro_rules_attribute::apply(crate::db_row)]
+pub struct KeyScope {
+    pub user_id: Option<String>,
+    pub allowed_scope: Option<String>,
+}
+
+/// The [`KeyScope`] of the key whose hash is `token`, or `None` when no such key exists.
+pub(super) async fn find_key_scope(
+    executor: impl PgExecutor<'_>,
+    token: &str,
+) -> Result<Option<KeyScope>, Error> {
+    Ok(
+        sqlx::query_file_as!(KeyScope, "src/key/queries/find_key_scope.sql", token)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 /// The active key that the rotated-away `token` maps to while its grace period runs past `now`.
 pub(super) async fn find_deprecated_key(
     executor: impl PgExecutor<'_>,
@@ -135,7 +154,7 @@ pub(super) async fn find_deprecated_key(
 mod tests {
     use std::error::Error as StdError;
 
-    use super::{KeyView, find_deprecated_key, find_key_view};
+    use super::{KeyView, find_deprecated_key, find_key_scope, find_key_view};
     use crate::test_support::database_pool;
     use chrono::{Duration, NaiveDateTime, Utc};
     use rstest::rstest;
@@ -529,6 +548,36 @@ mod tests {
         let mut tx = pool.begin().await?;
 
         assert_eq!(find_key_view(&mut *tx, "no-such-token").await?, None);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::capped(Some("personal"), Some("kv-owner"))]
+    #[case::uncapped(None, Some("kv-owner"))]
+    #[case::ownerless(None, None)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn key_scope_is_the_owner_and_cap_of_the_stored_key(
+        #[case] allowed_scope: Option<&str>,
+        #[case] user_id: Option<&str>,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        execute(
+            &mut tx,
+            r#"INSERT INTO "LiteLLM_VerificationToken" (token, user_id, allowed_scope) VALUES ('kv-token', $1, $2)"#,
+            &[user_id, allowed_scope],
+        )
+        .await?;
+
+        let found = find_key_scope(&mut *tx, "kv-token").await?;
+
+        assert_eq!(
+            found.map(|scope| (scope.user_id, scope.allowed_scope)),
+            Some((user_id.map(str::to_owned), allowed_scope.map(str::to_owned)))
+        );
+        assert_eq!(find_key_scope(&mut *tx, "no-such-token").await?, None);
         Ok(())
     }
 

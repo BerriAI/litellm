@@ -26,6 +26,8 @@ import litellm.proxy
 import litellm.proxy.proxy_server
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.proxy._types import (
     LiteLLM_AccessGroupTable,
     LiteLLM_TeamTableCachedObj,
@@ -61,7 +63,7 @@ from litellm.types.proxy.auth.customer_hierarchy import (
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
-from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import FakeKeyStore, FakeTeamStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 
@@ -3273,6 +3275,37 @@ async def test_customer_model_access_is_checked_against_the_model_the_route_serv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("writer_row", "code"),
+    [
+        (RustDatabaseFailure("connection refused"), "503"),
+        (DBLookupDeadlineExceeded("key_scope", 1.0), "503"),
+        (None, "403"),
+    ],
+)
+async def test_stored_key_whose_scope_cannot_be_read_is_refused_even_when_requests_pass_on_db_unavailable(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, writer_row: Exception | None, code: str
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    key: Final = "sk-scope-unreadable"
+    token: Final = server.hash_token(key)
+    rust_auth_stores.key.rows[token] = {"token": token, "user_id": "owner"}
+    rust_auth_stores.key.writer = {} if writer_row is None else {token: writer_row}
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {"allow_requests_on_db_unavailable": True})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", None)
+    request: Final = StarletteRequest({"type": "http", "method": "GET", "path": "/key/list", "headers": []})
+
+    with pytest.raises(ProxyException) as refused:
+        await user_api_key_auth(request=request, api_key=f"Bearer {key}")
+
+    assert (refused.value.code, refused.value.param) == (code, "allowed_scope")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", [False, True])
 @pytest.mark.parametrize("cached_team", [False, True])
 @pytest.mark.parametrize("last_refreshed_at", [None, 1])
@@ -3301,7 +3334,10 @@ async def test_cached_admin_service_key_applies_impersonation_header(
     team: Final = LiteLLM_TeamTableCachedObj(team_id=actor.team_id, blocked=blocked, last_refreshed_at=2)
     install_rust_auth_stores(
         monkeypatch,
-        RustAuthStores(team=FakeTeamStore(rows={team.team_id: {"team_id": team.team_id, "blocked": blocked}})),
+        RustAuthStores(
+            key=FakeKeyStore(rows={token: {"token": token, "user_id": actor.user_id}}),
+            team=FakeTeamStore(rows={team.team_id: {"team_id": team.team_id, "blocked": blocked}}),
+        ),
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", MagicMock())
     monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", cache)
