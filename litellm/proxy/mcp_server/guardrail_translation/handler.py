@@ -25,6 +25,7 @@ from fastapi import HTTPException
 from mcp.types import Tool as MCPTool
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.mcp_client.tools import transform_mcp_tool_to_openai_tool
 from litellm.proxy.mcp_server.utils import (
@@ -43,7 +44,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolParam,
     ChatCompletionToolParamFunctionChunk,
 )
-from litellm.types.utils import GenericGuardrailAPIInputs
+from litellm.types.utils import GenericGuardrailAPIInputs, MCPGuardrailAPIInputs
 
 if TYPE_CHECKING:
     from mcp.types import CallToolResult
@@ -187,9 +188,14 @@ class MCPGuardrailTranslationHandler(BaseTranslation):
             *(text for _, text in schema_leaves),
             *(text for _, text in argument_leaves),
         )
-        inputs: Final[GenericGuardrailAPIInputs] = GenericGuardrailAPIInputs(
-            tools=[tool_def],
-            texts=list(scanned_texts),
+        inputs: Final[GenericGuardrailAPIInputs] = (
+            MCPGuardrailAPIInputs(
+                tools=[tool_def],
+                texts=list(scanned_texts),
+                mcp_tool_call={"name": mcp_tool.name, "arguments": dict(as_str_mapping(mcp_arguments) or {})},
+            )
+            if guardrail_to_apply.include_mcp_tool_call
+            else GenericGuardrailAPIInputs(tools=[tool_def], texts=list(scanned_texts))
         )
 
         guarded: Final = await guardrail_to_apply.apply_guardrail(

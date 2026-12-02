@@ -3,6 +3,7 @@
 #           Use Zscaler AI Guard for your LLM calls
 #
 # +-------------------------------------------------------------+
+import json
 import os
 from collections.abc import Mapping, Sequence
 from itertools import chain, dropwhile, takewhile
@@ -39,11 +40,16 @@ _ZSCALER_RESPONSE: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(s
 
 
 class ZscalerAIGuard(CustomGuardrail):
+    include_mcp_tool_call = True
+
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
         return [
             GuardrailEventHooks.pre_call,
             GuardrailEventHooks.post_call,
+            GuardrailEventHooks.pre_mcp_call,
+            GuardrailEventHooks.during_mcp_call,
+            GuardrailEventHooks.post_mcp_call,
         ]
 
     def __init__(
@@ -257,6 +263,11 @@ class ZscalerAIGuard(CustomGuardrail):
         inputs: GenericGuardrailAPIInputs,
         input_type: Literal["request", "response"],
     ) -> str | None:
+        input_fields: Final[Mapping[str, object]] = inputs
+        mcp_tool_call: Final = input_fields.get("mcp_tool_call")
+        if input_type == "request" and mcp_tool_call is not None:
+            return json.dumps(mcp_tool_call, ensure_ascii=False)
+
         structured_messages: Final = inputs.get("structured_messages") or []
         scans_last_user_turn: Final = (
             input_type == "request"

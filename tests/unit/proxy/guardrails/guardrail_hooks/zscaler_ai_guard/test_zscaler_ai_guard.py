@@ -12,11 +12,13 @@ Tests covering:
 
 import asyncio
 import importlib
+import json
 import os
 from typing import Final, Literal
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import respx
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi import HTTPException
@@ -24,6 +26,7 @@ from fastapi import HTTPException
 import litellm
 from litellm.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuard
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+from litellm.proxy.mcp_server.guardrail_translation.handler import MCPGuardrailTranslationHandler
 from litellm.types.utils import GenericGuardrailAPIInputs
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -325,6 +328,31 @@ async def test_response_scan_sends_every_text() -> None:
     bodies: Final = await _execute_policy_bodies(inputs, "response")
 
     assert bodies == ({"direction": "OUT", "content": "First choice. Second choice.", "policyId": 1},)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    ({}, {"nested": ["München", None, True], "limit": 0}),
+)
+async def test_mcp_request_scans_the_tool_name_and_complete_arguments(
+    respx_mock: respx.MockRouter, httpx_transport: None, arguments: dict[str, object]
+) -> None:
+    url: Final = "https://zscaler.example/v1/detection/execute-policy"
+    endpoint: Final = respx_mock.post(url).respond(json={"statusCode": 200, "action": "ALLOW"})
+    guardrail: Final = ZscalerAIGuard(api_key="test_key", api_base=url, policy_id=1)
+    data: Final = {"mcp_tool_name": "lookup", "mcp_arguments": arguments, "mcp_tool_description": "Find a record"}
+
+    result: Final = await MCPGuardrailTranslationHandler().process_input_messages(data, guardrail)
+
+    assert result["mcp_arguments"] == arguments
+    assert endpoint.call_count == 1
+    body: Final = json.loads(endpoint.calls.last.request.content)
+    assert {**body, "content": json.loads(body["content"])} == {
+        "direction": "IN",
+        "policyId": 1,
+        "content": {"name": "lookup", "arguments": arguments},
+    }
 
 
 @pytest.mark.asyncio

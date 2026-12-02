@@ -5593,6 +5593,11 @@ class PriorityReservationSettings(LiteLLMBaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
 
+class MCPGuardrailToolCall(TypedDict):
+    name: ReadOnly[str]
+    arguments: ReadOnly[Mapping[str, object]]
+
+
 class GenericGuardrailAPIInputs(TypedDict, total=False):
     texts: list[str]  # extracted text from the LLM response - for basic text guardrails
     images: list[str]  # extracted images from the LLM response - for image guardrails
@@ -5605,6 +5610,10 @@ class GenericGuardrailAPIInputs(TypedDict, total=False):
     stream_holdback_chars: list[
         int
     ]  # trailing chars to withhold from streaming emission per text (word-boundary safety)
+
+
+class MCPGuardrailAPIInputs(GenericGuardrailAPIInputs):
+    mcp_tool_call: Required[ReadOnly[MCPGuardrailToolCall]]
 
 
 class ProviderRoutingHints(TypedDict, total=False):
