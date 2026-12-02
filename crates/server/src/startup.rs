@@ -810,6 +810,7 @@ async fn start(
     )
     .await?;
     mcp_credentials.attach(&identity);
+    mcp_gateway::attach_admin_tokens(cfg, &pools, &secrets.resolver, &identity).await?;
     let end_users = Arc::new(EndUserCache::new(
         PgEndUserRepo::new(&pools, Arc::new(UlidGen)),
         END_USER_CACHE_TTL,
