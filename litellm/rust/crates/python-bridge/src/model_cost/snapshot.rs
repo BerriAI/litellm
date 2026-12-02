@@ -95,7 +95,7 @@ impl Snapshots {
 struct LoweredRows(Mutex<HashMap<(String, String), Arc<LoweredRow>>>);
 
 impl LoweredRows {
-    fn lowered(&self, key: &str, provider: &str, fields: Arc<Fields>) -> Arc<LoweredRow> {
+    fn get_or_lower(&self, key: &str, provider: &str, fields: Arc<Fields>) -> Arc<LoweredRow> {
         let at = (key.to_owned(), provider.to_owned());
         if let Some(kept) = lock(&self.0).get(&at).filter(|kept| kept.fields == fields) {
             return Arc::clone(kept);
@@ -144,8 +144,8 @@ impl CatalogView for CallView<'_> {
             .unwrap_or_default()
     }
 
-    fn lowered(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
-        Some(self.lowered.lowered(key, provider, self.fields(key)?))
+    fn lower_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
+        Some(self.lowered.get_or_lower(key, provider, self.fields(key)?))
     }
 }
 

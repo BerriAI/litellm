@@ -143,7 +143,7 @@ pub fn encrypted_item_id(model_id: &str, id: &str) -> String {
 }
 
 pub fn decode_encrypted_item_id(id: &str) -> Option<(String, String)> {
-    let decoded = decode_text(&padded(id.strip_prefix(ITEM_PREFIX)?))?;
+    let decoded = decode_text(&pad_base64(id.strip_prefix(ITEM_PREFIX)?))?;
     let (model_id, item_id) = decoded.split_once(';')?;
     Some((
         model_id.replace("litellm:model_id:", ""),
@@ -164,7 +164,7 @@ pub fn unwrap_encrypted_content(content: &str) -> Option<String> {
         return None;
     }
     let (metadata, original) = content.split_once(';')?;
-    decode_text(&padded(&metadata.replace(WRAPPED_CONTENT_PREFIX, "")))?;
+    decode_text(&pad_base64(&metadata.replace(WRAPPED_CONTENT_PREFIX, "")))?;
     Some(original.to_owned())
 }
 
@@ -267,7 +267,7 @@ fn encode_container_field(item: &mut Map<String, Value>, scope: &IdScope) {
     }
 }
 
-fn padded(value: &str) -> String {
+fn pad_base64(value: &str) -> String {
     let missing = value.len() % 4;
     let padding = if missing == 0 { 0 } else { 4 - missing };
     format!("{value}{}", "=".repeat(padding))

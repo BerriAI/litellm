@@ -2,7 +2,7 @@
 
 use litellm_python_compat::{
     datetime::{IsoDateTime, UtcDateTime, fromisoformat},
-    format::fixed,
+    format::format_fixed,
     number::{self, PyNumber},
     unicode::isspace,
     urllib::quote,
@@ -160,7 +160,7 @@ fn fixed_matches_format() {
     for row in fixtures().fixed {
         let value = row.value.value();
         assert_eq!(
-            fixed(value, row.precision),
+            format_fixed(value, row.precision),
             row.text,
             "{value:?} .{}f",
             row.precision

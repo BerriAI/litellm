@@ -502,8 +502,8 @@ mod tests {
 
         assert_eq!(
             (
-                keys.cached(&hash("sk-first")).await.is_some(),
-                keys.cached(&hash("sk-second")).await.is_some()
+                keys.find_cached_key(&hash("sk-first")).await.is_some(),
+                keys.find_cached_key(&hash("sk-second")).await.is_some()
             ),
             (first_kept, true)
         );

@@ -25,7 +25,7 @@ pub(crate) fn reserve_process_for_forking() -> PyResult<()> {
 #[pyfunction]
 pub(crate) fn rust_log_lines_delivered(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     litellm_host_python::run_async_value(py, async {
-        crate::logger::delivered().await;
+        crate::logger::wait_until_delivered().await;
         Ok(())
     })
 }

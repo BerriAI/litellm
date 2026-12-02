@@ -36,11 +36,11 @@ impl RustSpendLog {
         token_redactor: PyRef<'_, PyTokenRedactor>,
     ) -> Self {
         Self(Arc::new(SpendLogCallback::new(SpendLogParts {
-            writer: writer.shared(),
+            writer: writer.writer(),
             budgets: Arc::new(
                 Budgets::new(spend_counters.store()).with_logger(crate::logger::capture(py)),
             ),
-            tokens: token_redactor.shared(),
+            tokens: token_redactor.redactor(),
         })))
     }
 

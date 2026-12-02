@@ -94,7 +94,7 @@ impl Delivery for ToPython {
         deliver(record);
     }
 
-    fn lost(&self, count: u64) {
+    fn report_dropped(&self, count: u64) {
         let _delivering = Delivering::enter();
         host::emit(
             &Line {
@@ -119,7 +119,7 @@ impl Process {
     fn accepts(floors: &Floors, metadata: &Metadata<'_>) -> bool {
         let target = metadata.target();
         litellm_target(target)
-            && floors.enabled(PythonLogger::of(target), host::level(metadata.level()))
+            && floors.is_enabled(PythonLogger::of(target), host::level(metadata.level()))
     }
 }
 
@@ -132,7 +132,7 @@ fn runtime_task() -> Option<Handle> {
 }
 
 impl Sink for Process {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &Metadata<'_>) -> bool {
         if DELIVERING.get() {
             return false;
         }
@@ -155,8 +155,8 @@ pub(crate) fn process() -> &'static Logger {
 }
 
 /// Waits until every line queued so far has gone through Python's handlers.
-pub(crate) async fn delivered() {
-    BACKGROUND.delivered().await;
+pub(crate) async fn wait_until_delivered() {
+    BACKGROUND.wait_until_delivered().await;
 }
 
 /// The logger of the call the calling thread is making. Work scoped to it logs with that call's request ids, and

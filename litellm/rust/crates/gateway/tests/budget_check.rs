@@ -667,7 +667,7 @@ async fn a_streamed_call_cut_short_charges_the_key_what_python_charges(
 
 /// What one whole answer of [`PRICED`] costs, at the bundled cost map's rates.
 fn whole_response_cost() -> f64 {
-    let cost_map = litellm_model_catalog::CostMap::bundled();
+    let cost_map = litellm_model_catalog::CostMap::from_bundled();
     let row = cost_map.catalog().get("claude-haiku-5-5").unwrap();
     let rate = |key: &str| row[key].as_f64().unwrap();
     INPUT_TOKENS as f64 * rate("input_cost_per_token")

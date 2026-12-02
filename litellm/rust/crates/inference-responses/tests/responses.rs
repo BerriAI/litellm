@@ -103,7 +103,7 @@ async fn unsupported_providers_fail_before_transport(
         )
         .await;
 
-    assert!(matches!(result, Err(ref error) if error.declined().is_some()));
+    assert!(matches!(result, Err(ref error) if error.as_declined().is_some()));
     assert!(received(&upstream).await.is_empty());
 }
 
@@ -577,7 +577,7 @@ async fn websocket_operations_trace_outcomes_without_capturing_frames_or_credent
                 .send_text("private-frame-sentinel".into())
                 .await
                 .expect_err("a closed connection sends nothing");
-            assert!(!error.dispatched(), "{error:?}");
+            assert!(!error.may_have_reached_provider(), "{error:?}");
         })
         .await;
     server.await.unwrap();

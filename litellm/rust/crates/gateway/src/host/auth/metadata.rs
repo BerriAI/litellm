@@ -33,7 +33,7 @@ impl Metadata {
 
 /// `metadata` as a JSON object in the order it was written, which the proxy's
 /// `strip_callback_config` leaves whole for a row whose [`Metadata`] was read.
-pub(super) fn logged(metadata: &Bag) -> Map<String, serde_json::Value> {
+pub(super) fn to_logged_json(metadata: &Bag) -> Map<String, serde_json::Value> {
     match json::to_json(&Value::Dict(metadata.entries().to_vec())) {
         Ok(serde_json::Value::Object(entries)) => entries,
         _ => Map::new(),

@@ -45,7 +45,7 @@ pub(super) async fn refuse_unlisted(
     request: Request,
     next: Next,
 ) -> Response {
-    match checked(
+    match check_allowlists(
         &allowlists,
         request.uri().path(),
         request.headers(),
@@ -66,7 +66,7 @@ pub(super) async fn refuse_unlisted(
 }
 
 /// `admit` asks the same question first, so a request this refuses is never read further.
-pub(crate) fn checked(
+pub(crate) fn check_allowlists(
     allowlists: &Allowlists,
     route: &str,
     headers: &HeaderMap,

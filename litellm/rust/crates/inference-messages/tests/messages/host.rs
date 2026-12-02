@@ -179,8 +179,8 @@ async fn rejected_results_are_not_delivered_or_cached(
             .map(|_| ())
     };
     let error = result.unwrap_err();
-    assert_eq!(error.declined().is_some(), cached);
-    assert_eq!(error.dispatched(), !cached);
+    assert_eq!(error.as_declined().is_some(), cached);
+    assert_eq!(error.may_have_reached_provider(), !cached);
     assert!(
         litellm_error::Report::new(&error)
             .to_string()
@@ -227,8 +227,8 @@ async fn response_hook_declines_are_terminal(call: MessagesCall, #[case] hosted:
             .map(|_| ())
     };
     let error = result.unwrap_err();
-    assert!(error.declined().is_none());
-    assert!(error.dispatched());
+    assert!(error.as_declined().is_none());
+    assert!(error.may_have_reached_provider());
     assert!(
         litellm_error::Report::new(&error)
             .to_string()

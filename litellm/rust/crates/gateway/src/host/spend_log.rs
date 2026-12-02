@@ -91,7 +91,7 @@ fn spend(entry: &CachedValue) -> f64 {
         .map_or(0.0, Number::as_f64)
 }
 
-fn parsed<T: DeserializeOwned>(request: Value) -> Result<T, HostFault> {
+fn parse_request<T: DeserializeOwned>(request: Value) -> Result<T, HostFault> {
     serde_json::from_value(request).map_err(|error| HostFault::Malformed(error.to_string()))
 }
 
@@ -122,7 +122,7 @@ impl Rows {
     }
 
     /// The spend `counter`'s row holds, `None` without a row or when the read failed.
-    async fn spend(&self, counter: &SpendCounter) -> Option<f64> {
+    async fn find_spend(&self, counter: &SpendCounter) -> Option<f64> {
         let read = match counter {
             SpendCounter::Key {
                 token,
@@ -175,8 +175,8 @@ impl Rows {
 }
 
 impl RowSpend for Rows {
-    fn stored<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
-        Box::pin(self.spend(counter))
+    fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+        Box::pin(self.find_spend(counter))
     }
 }
 
@@ -194,7 +194,7 @@ impl RustSpendLogHost {
 
     /// `_get_source_cache_base_spend`: the spend on the first of `sources` the auth cache holds,
     /// and nothing when it holds none. A read that fails is a miss, as it is to Python's cache.
-    async fn cached(&self, sources: Vec<AuthObject>) -> f64 {
+    async fn get_source_cache_base_spend(&self, sources: Vec<AuthObject>) -> f64 {
         let Some(cache) = &self.cache else {
             return 0.0;
         };
@@ -210,20 +210,20 @@ impl RustSpendLogHost {
         0.0
     }
 
-    async fn stored(&self, counter: StoredCounter) -> Option<f64> {
+    async fn find_stored_spend(&self, counter: StoredCounter) -> Option<f64> {
         let StoredCounter::Entity { counter_key } = counter else {
             return None;
         };
         self.rows
             .as_ref()?
-            .spend(&SpendCounter::parse(&counter_key).ok()?)
+            .find_spend(&SpendCounter::parse(&counter_key).ok()?)
             .await
     }
 
     async fn reply(&self, call: &'static str, request: Value) -> HostReply {
         match call {
             EnrichKeyIdentity::NAME => {
-                let known: KeyIdentity = parsed(request)?;
+                let known: KeyIdentity = parse_request(request)?;
                 Ok(json!({
                     "key_alias": known.key_alias,
                     "user_id": known.user_id,
@@ -234,25 +234,29 @@ impl RustSpendLogHost {
             }
             AccountingContext::NAME => Ok(json!({})),
             BUDGET_WINDOWS => {
-                let body: Entities = parsed(request)?;
+                let body: Entities = parse_request(request)?;
                 Ok(json!(vec![json!([]); body.entities.len()]))
             }
             STORED_SPEND => {
-                let body: StoredSpend = parsed(request)?;
+                let body: StoredSpend = parse_request(request)?;
                 let stored = join_all(
                     body.counters
                         .into_iter()
-                        .map(|counter| self.stored(counter)),
+                        .map(|counter| self.find_stored_spend(counter)),
                 );
                 Ok(json!(stored.await))
             }
             CACHED_SPEND => {
-                let body: Sources = parsed(request)?;
-                let cached = join_all(body.sources.into_iter().map(|sources| self.cached(sources)));
+                let body: Sources = parse_request(request)?;
+                let cached = join_all(
+                    body.sources
+                        .into_iter()
+                        .map(|sources| self.get_source_cache_base_spend(sources)),
+                );
                 Ok(json!(cached.await))
             }
             FailedTrackingAlert::NAME => {
-                let alert: Alert = parsed(request)?;
+                let alert: Alert = parse_request(request)?;
                 tracing::error!(
                     failing_model = alert.failing_model,
                     "{}",
@@ -530,7 +534,7 @@ mod tests {
         assert_eq!(
             (
                 host.reply(STORED_SPEND, request).await.unwrap(),
-                rows.stored(&member).await,
+                rows.find_spend(&member).await,
             ),
             (
                 json!([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, null, null, null, null]),

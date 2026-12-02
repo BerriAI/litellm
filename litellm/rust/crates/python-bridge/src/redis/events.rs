@@ -41,7 +41,7 @@ impl ReportContext {
         let context = py
             .import(ServiceLoggingEvents::MODULE)?
             .call_method0("deadline_flush_context")?;
-        Ok(Self(PythonContext::built(context)))
+        Ok(Self(PythonContext::from_context(context)))
     }
 
     /// Nobody's, for breaker transitions and calls no store op scoped.

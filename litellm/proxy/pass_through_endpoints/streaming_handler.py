@@ -272,7 +272,7 @@ class PassThroughStreamingHandler:
                 # ``cost_injection_active`` already requires ``model_name`` to
                 # be truthy; pin to a typed local so mypy narrows ``Optional[str]``
                 # -> ``str`` for the per-chunk call site.
-                from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+                from litellm.litellm_core_utils.stream_cost_injection import process_chunk_with_cost_injection
 
                 assert model_name is not None
                 resolved_model_name: Final[str] = model_name
@@ -282,7 +282,7 @@ class PassThroughStreamingHandler:
                     PassThroughStreamingHandler._stamp_first_chunk_if_needed(litellm_logging_obj)
                     complete_frames, pending = split_complete_sse_frames(pending + chunk)
                     if complete_frames:
-                        yield ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
+                        yield process_chunk_with_cost_injection(
                             complete_frames, resolved_model_name, litellm_logging_obj, request_headers=request_headers
                         )
                 if pending:

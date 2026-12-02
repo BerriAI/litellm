@@ -24,7 +24,7 @@ use wiremock::{
 struct LogSink(mpsc::Sender<Value>);
 
 impl Sink for LogSink {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, _: &Metadata<'_>) -> bool {
         true
     }
 
@@ -1464,7 +1464,7 @@ async fn forwards_a_param_the_catalog_says_the_model_supports(
 ) {
     let catalog = Catalog::parse(BUNDLED_REGISTRY).unwrap().value;
     let (model, _) = catalog
-        .served()
+        .served_entries()
         .find(|(name, fields)| {
             !name.contains('/')
                 && fields.get("litellm_provider").and_then(Value::as_str) == Some("anthropic")

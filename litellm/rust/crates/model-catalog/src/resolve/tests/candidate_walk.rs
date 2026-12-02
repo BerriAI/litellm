@@ -227,7 +227,7 @@ fn candidates_are_the_rows_main_tries_in_its_order(#[case] name: &str) {
 /// The Rust host's `Catalog` and Python's table of the same document resolve every call to the same rows
 #[rstest]
 fn the_rust_hosts_catalog_resolves_like_pythons_table_of_the_same_document() {
-    let cost_map = CostMap::bundled();
+    let cost_map = CostMap::from_bundled();
     let python = Store::new(bundled_rows());
     let resolved = |table: &dyn CatalogView| -> Vec<CandidateRows> {
         let lookup = CostLookup::new(table, &FIXTURE_CONTEXT);

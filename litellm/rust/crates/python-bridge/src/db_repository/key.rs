@@ -17,7 +17,7 @@ use crate::{
 
 /// A database failure is `RustDatabaseFailure`, as it is from every Rust repository, so the caller's
 /// fail-open check reads it the same way. A row the auth model would refuse fails the read.
-fn raised(error: Error) -> PyErr {
+fn to_py_err(error: Error) -> PyErr {
     match error {
         Error::Database(error) => map_error(error),
         Error::Row { .. } => {
@@ -57,7 +57,10 @@ impl RustKeyRepository {
             crate::db::for_caller(
                 py,
                 Box::pin(async move {
-                    let key = keys.key(&KeyHash::new(token), side).await.map_err(raised)?;
+                    let key = keys
+                        .find_key(&KeyHash::new(token), side)
+                        .await
+                        .map_err(to_py_err)?;
                     Ok(key.map(|key| PyValue(key.into_value())))
                 }),
             )?,

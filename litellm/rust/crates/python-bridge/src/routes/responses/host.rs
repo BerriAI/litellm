@@ -35,7 +35,7 @@ pub(super) fn project(
     py: Python<'_>,
     arguments: &Bound<'_, PyDict>,
 ) -> PyResult<ResponsesCall> {
-    let mut call = host.project(py, arguments, "input")?;
+    let mut call = host.project_call(py, arguments, "input")?;
     ids::restore_input(&mut call.input);
     let optional_params = call
         .params

@@ -964,7 +964,7 @@ impl MessagesPythonHost {
             return Ok(None);
         };
         Ok(
-            (self.provider(py) == BEDROCK_PROVIDER && is_claude_platform_route(&model))
+            (self.failure_provider(py) == BEDROCK_PROVIDER && is_claude_platform_route(&model))
                 .then(|| claude_platform_logged_model(&model).to_string()),
         )
     }
@@ -976,7 +976,7 @@ impl MessagesPythonHost {
         let Ok(model) = model.extract::<String>() else {
             return Ok(None);
         };
-        let provider = self.provider(py);
+        let provider = self.failure_provider(py);
         Ok(mantle_capability_lookup(&provider, &model)
             .zip(mantle_logged_model(&provider, &model))
             .map(|(lookup, logged)| MantleModels {
@@ -985,7 +985,7 @@ impl MessagesPythonHost {
             }))
     }
 
-    fn provider(&self, py: Python<'_>) -> String {
+    fn failure_provider(&self, py: Python<'_>) -> String {
         self.view
             .request(py)
             .and_then(|request| {
@@ -1001,7 +1001,11 @@ impl MessagesPythonHost {
         let mapped = py
             .import(ROUTE_HOST_MODULE)?
             .getattr("map_transport_failure")?
-            .call1((error.value(py), self.view.request(py)?, self.provider(py)))?;
+            .call1((
+                error.value(py),
+                self.view.request(py)?,
+                self.failure_provider(py),
+            ))?;
         Ok(PyErr::from_value(mapped))
     }
 
@@ -1016,7 +1020,7 @@ impl MessagesPythonHost {
                 map.call1((
                     error.value(py),
                     self.view.request(py)?,
-                    self.provider(py),
+                    self.failure_provider(py),
                     self.asynchronous,
                     self.transport.read().to_vec(),
                 ))
@@ -1080,7 +1084,7 @@ impl MessagesPythonHost {
                 .call1((
                     raised.value(py),
                     self.view.request(py)?,
-                    self.provider(py),
+                    self.failure_provider(py),
                     self.asynchronous,
                 ))?;
             return Ok(PyErr::from_value(mapped));
@@ -1110,7 +1114,7 @@ impl MessagesPythonHost {
                 .call1((
                     undecodable.to_string(),
                     self.view.request(py)?,
-                    self.provider(py),
+                    self.failure_provider(py),
                 ))?;
             return Ok(PyErr::from_value(raised));
         }
@@ -1322,7 +1326,7 @@ impl PythonBinding for MessagesPythonHost {
         py.import(ROUTE_HOST_MODULE)?
             .getattr("record_guardrail")?
             .call1((&public, self.view.request(py)?))?;
-        self.safeguards.published(py, public)
+        self.safeguards.stamp_safeguard_results(py, public)
     }
 
     fn deliver_response(&mut self, py: Python<'_>, response: Py<PyAny>) -> PyResult<Py<PyAny>> {
@@ -1383,7 +1387,11 @@ impl PythonBinding for MessagesPythonHost {
         let described = py
             .import(ROUTE_HOST_MODULE)?
             .getattr("stream_failure")?
-            .call1((mapped.value(py), self.view.request(py)?, self.provider(py)))?;
+            .call1((
+                mapped.value(py),
+                self.view.request(py)?,
+                self.failure_provider(py),
+            ))?;
         Ok(PyErr::from_value(described))
     }
 

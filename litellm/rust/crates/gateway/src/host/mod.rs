@@ -61,11 +61,11 @@ impl Host for RustHost {
         auth::allowed_models(identity)
     }
 
-    async fn credentials(
+    async fn find_credentials(
         &self,
         names: &BTreeSet<String>,
     ) -> Result<Credentials, litellm_gateway_auth_core::Error> {
-        body::credentials(&auth::RustAuthHost::credential_store(), names).await
+        body::find_credentials(&auth::RustAuthHost::credential_store(), names).await
     }
 
     fn hooks(&self, identity: &Authenticated<RustRows>) -> callbacks::Call {

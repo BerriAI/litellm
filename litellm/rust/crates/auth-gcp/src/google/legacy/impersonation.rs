@@ -107,7 +107,7 @@ impl CustomImpersonation {
         }
         let bearer = self
             .source
-            .token()
+            .fetch_token()
             .await
             .map_err(|error| GoogleLoginFailure::token(&error, &*self.environment))?;
         let response = self
@@ -145,7 +145,7 @@ impl CustomImpersonation {
 }
 
 impl CompatLogin for CustomImpersonation {
-    async fn token(&self) -> Result<SecretValue, GoogleLoginFailure> {
+    async fn fetch_token(&self) -> Result<SecretValue, GoogleLoginFailure> {
         self.held.get_or_fetch(self.generate()).await
     }
 }

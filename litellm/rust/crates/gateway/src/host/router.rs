@@ -71,7 +71,7 @@ impl<A: RouteAttempt> RouterHost for RustRouterHost<'_, A> {
         .into())
     }
 
-    async fn pre_call_facts(
+    async fn find_pre_call_facts(
         &self,
         _ctx: &RoutingContext<'_>,
         candidates: &[Arc<Deployment>],

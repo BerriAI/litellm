@@ -108,7 +108,7 @@ async fn configured(limits: KeyLimits, general_settings: &str) -> Served {
 }
 
 fn charged_to(limiter: &KeyLimiter, descriptor: &str, value: &str) -> Option<f64> {
-    limiter.counted("tokens", descriptor, value)
+    limiter.local_counter_value("tokens", descriptor, value)
 }
 
 async fn json_body(response: Response) -> Value {

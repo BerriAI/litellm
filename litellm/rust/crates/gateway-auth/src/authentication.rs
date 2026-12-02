@@ -356,28 +356,28 @@ mod tests {
         fn operator_hooks(&self) -> Option<&impl OperatorHooks> {
             None::<&NoHooks>
         }
-        async fn managed_agent(
+        async fn resolve_managed_agent(
             &self,
             _: &Value,
         ) -> Result<Option<ManagedAgent<Infallible>>, auth_core::Error> {
             Ok(None)
         }
-        async fn registered_agent(
+        async fn find_registered_agent(
             &self,
             _: &str,
         ) -> Result<Option<RegisteredAgent>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn delegated_agent_team(
+        async fn find_delegated_agent_team(
             &self,
             _: &DelegatedTeam<'_>,
         ) -> Result<Option<String>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn key_owner(&self, _: &str) -> Result<Option<Owner<()>>, auth_core::Error> {
+        async fn find_key_owner(&self, _: &str) -> Result<Option<Owner<()>>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn user(&self, _: &UserLookup<'_>) -> Result<UserRead<()>, auth_core::Error> {
+        async fn find_user(&self, _: &UserLookup<'_>) -> Result<UserRead<()>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
         async fn resolve_user_identity(
@@ -393,7 +393,7 @@ mod tests {
         ) -> Result<Option<auth_core::Refreshed<()>>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn key_team(
+        async fn find_key_team(
             &self,
             _: &str,
         ) -> Result<Option<auth_core::identity::key::KeyTeam<()>>, auth_core::Error> {
@@ -403,10 +403,10 @@ mod tests {
             let _ = self.team_requested.set(team_id.to_owned());
             Err(auth_core::Error::NeedsPython)
         }
-        async fn granting_team(&self, _: &str) -> Result<TeamRead<()>, auth_core::Error> {
+        async fn find_granting_team(&self, _: &str) -> Result<TeamRead<()>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn team_by_alias(&self, _: &str) -> Result<AliasRead<()>, auth_core::Error> {
+        async fn find_team_by_alias(&self, _: &str) -> Result<AliasRead<()>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
         async fn load_team_membership(
@@ -417,29 +417,32 @@ mod tests {
         ) -> Result<Option<()>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn org(
+        async fn find_org(
             &self,
             _: &str,
             _: auth_core::AffiliationRead,
         ) -> Result<Option<Org<()>>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn org_by_alias(&self, _: &str) -> Result<Option<Org<()>>, auth_core::Error> {
+        async fn find_org_by_alias(&self, _: &str) -> Result<Option<Org<()>>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn jwt_end_user(&self, _: &str) -> Result<(), auth_core::Error> {
+        async fn find_jwt_end_user(&self, _: &str) -> Result<(), auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn end_user(&self, _: Option<&str>) -> Result<(), auth_core::Error> {
+        async fn find_end_user(&self, _: Option<&str>) -> Result<(), auth_core::Error> {
             Ok(())
         }
         async fn validated_end_user_id(&self, _: &str) -> Result<Option<String>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn object_permission(&self, _: &str) -> Result<Option<Infallible>, auth_core::Error> {
+        async fn find_object_permission(
+            &self,
+            _: &str,
+        ) -> Result<Option<Infallible>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn project(&self, _: &str) -> Result<Option<()>, auth_core::Error> {
+        async fn find_project(&self, _: &str) -> Result<Option<()>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
         async fn prefetch_identity(
@@ -479,21 +482,21 @@ mod tests {
         async fn key_skips_budget_checks(&self, _: &KeyRecord) -> Result<bool, auth_core::Error> {
             Ok(false)
         }
-        async fn team_model_access(
+        async fn check_team_model_access(
             &self,
             _: &(),
             _: &str,
         ) -> Result<ModelAccess, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn team_member_budget(
+        async fn check_team_member_budget(
             &self,
             _: &KeyRecord,
             _: Option<&()>,
         ) -> Result<(), auth_core::Error> {
             Ok(())
         }
-        async fn key_budgets(
+        async fn check_key_budgets(
             &self,
             _: &KeyRecord,
             _: Option<&()>,
@@ -501,7 +504,7 @@ mod tests {
         ) -> Result<(), auth_core::Error> {
             Ok(())
         }
-        async fn jwt_user_model_budget(
+        async fn check_jwt_user_model_budget(
             &self,
             _: &(),
             _: &str,
@@ -509,7 +512,7 @@ mod tests {
         ) -> Result<(), auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn proxy_budget_alert(&self, _: &KeyRecord) -> Result<(), auth_core::Error> {
+        async fn send_proxy_budget_alert(&self, _: &KeyRecord) -> Result<(), auth_core::Error> {
             Ok(())
         }
         async fn record_agent_authentication(
@@ -530,7 +533,7 @@ mod tests {
         async fn with_team(&self, _: &KeyRecord, _: &()) -> Result<KeyRecord, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
-        async fn credential(&self, _: &str) -> Result<Option<Params>, auth_core::Error> {
+        async fn find_credential(&self, _: &str) -> Result<Option<Params>, auth_core::Error> {
             Err(auth_core::Error::NeedsPython)
         }
     }

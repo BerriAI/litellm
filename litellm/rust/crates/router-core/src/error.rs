@@ -143,7 +143,7 @@ impl From<AttemptError> for Error {
 
 impl Error {
     /// The refusal behind this error, when a pre-call check turned the picked deployment away.
-    pub fn refused(&self) -> Option<&Refused> {
+    pub fn as_refused(&self) -> Option<&Refused> {
         match self {
             Self::Attempt {
                 raised_by: RaisedBy::PreCallCheck(refused),
