@@ -556,17 +556,17 @@ from litellm.proxy.spend_tracking.agent_budget import (
     response_model=list[DiscoveredAgent],
 )
 async def search_agents_catalog(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     search: Annotated[
         str | None,
         Query(description="Substring filter matching agent_id or agent_name (case-insensitive)."),
     ] = None,
-    include_discovered: bool = Query(
-        True,
-        description="Include unregistered shadow agents discovered from spend logs.",
-    ),
+    include_discovered: Annotated[
+        bool,
+        Query(description="Include unregistered shadow agents discovered from spend logs."),
+    ] = True,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ) -> list[DiscoveredAgent]:
     from litellm.proxy.proxy_server import prisma_client
 
@@ -591,7 +591,7 @@ async def search_agents_catalog(
 )
 async def get_agent_consumers(
     agent_id: str,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> AgentConsumersResponse:
     from litellm.proxy.proxy_server import prisma_client
 
