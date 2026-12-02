@@ -12,6 +12,23 @@ use serde_json::{Map, Value};
 
 use std::collections::BTreeMap;
 
+use crate::registry::Registry;
+
+pub(crate) fn fallback_lookup_groups<'a>(
+    groups: impl IntoIterator<Item = &'a str>,
+    aliases: Option<&'a Registry>,
+) -> Vec<&'a str> {
+    let mut lookup = Vec::new();
+    for group in groups.into_iter().flat_map(|group| {
+        std::iter::once(group).chain(aliases.and_then(|registry| registry.alias_of(group)))
+    }) {
+        if !lookup.contains(&group) {
+            lookup.push(group);
+        }
+    }
+    lookup
+}
+
 /// One item of a fallback list, kept as Python holds it.
 #[derive(Clone, Debug, PartialEq)]
 enum Entry {
@@ -234,6 +251,27 @@ impl Fallbacks {
                     generic: true,
                 })
             })
+    }
+
+    /// `get_fallback_model_group` for one group on this list with `defaults` appended as a `"*"`
+    /// entry, as the Python router folds `default_fallbacks` into `fallbacks`. The last `"*"`
+    /// entry wins there, so `defaults` replace a `"*"` the list writes itself.
+    pub(crate) fn chain_with_defaults(
+        &self,
+        group: &str,
+        keys: &FallbackKeys,
+        defaults: &[String],
+    ) -> Option<Vec<FallbackTarget>> {
+        match self.lookup(group, keys) {
+            Some(Found {
+                targets,
+                generic: false,
+            }) => Some(targets),
+            _ if !defaults.is_empty() => {
+                Some(defaults.iter().cloned().map(FallbackTarget::Name).collect())
+            }
+            found => found.map(|found| found.targets),
+        }
     }
 
     /// `get_fallback_model_group_for_lookup_groups`: the first lookup group with its own chain

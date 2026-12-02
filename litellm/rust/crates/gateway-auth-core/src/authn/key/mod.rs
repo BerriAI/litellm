@@ -47,13 +47,13 @@ pub struct KeyRequest<'a> {
 
 /// What the key path authenticates.
 #[derive(Debug)]
-pub enum Credential<'a, K> {
+pub enum KeySource<'a, K> {
     /// The token the request presented, if it presented one.
     Presented(Option<&'a Token>),
     /// A key the caller already read, which a JWT mapped to that key authenticates as. The end user
     /// that JWT names wins over the request's.
     Resolved {
-        key: Keyed<K>,
+        key: Box<Keyed<K>>,
         end_user_id: Option<&'a str>,
     },
 }
@@ -68,6 +68,7 @@ pub struct KeyRecord {
     pub user_id: Option<String>,
     pub team_id: Option<String>,
     pub team_object_permission_id: Option<String>,
+    pub org_id: Option<String>,
     pub project_id: Option<String>,
     pub last_refreshed_at: Option<Timestamp>,
 }
@@ -77,12 +78,6 @@ pub struct KeyRecord {
 pub struct Keyed<K> {
     pub record: KeyRecord,
     pub row: K,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CachedTeam<T> {
-    pub refreshed_at: Option<Timestamp>,
-    pub row: T,
 }
 
 /// What the credential proved, before anything is read about who holds it.
@@ -119,7 +114,8 @@ pub(crate) async fn verify<H: AuthHost>(
 ) -> Result<Verified<H::Rows>, Refused<H::Rows>> {
     let (presented, master_key, found) = match named {
         Named::Presented { token, master_key } => {
-            let found = lookup::presented(host, token, request.end_user_id, settings).await?;
+            let found =
+                lookup::find_presented_key(host, token, request.end_user_id, settings).await?;
             (Some(token), master_key, found)
         }
         Named::Resolved {
@@ -130,7 +126,8 @@ pub(crate) async fn verify<H: AuthHost>(
         } => {
             let requested = request.end_user_id;
             let found =
-                lookup::resolved(host, hash, *key, end_user_id, requested, settings).await?;
+                lookup::find_end_user_for_key(host, hash, *key, end_user_id, requested, settings)
+                    .await?;
             (None, master_key, found)
         }
     };
@@ -142,7 +139,7 @@ pub(crate) async fn verify<H: AuthHost>(
     let shown = presented.map_or(Shown::Stored(&hash), Shown::Presented);
     let key = match key {
         Some(admin) if admin.record.is_proxy_admin => {
-            return match expiry::expired(&admin.record, request.now, shown, settings) {
+            return match expiry::expiry_denial(&admin.record, request.now, shown, settings) {
                 Some(denial) => {
                     host.evict_key(&hash).await?;
                     Err(Refused::new(denial, Some(&admin.row)))

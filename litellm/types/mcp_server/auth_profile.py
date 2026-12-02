@@ -1,9 +1,11 @@
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
+from itertools import chain
+from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, get_args
 
 from pydantic import (
     AliasChoices,
+    BaseModel,
     ConfigDict,
     Field,
     ModelWrapValidatorHandler,
@@ -21,7 +23,12 @@ from pydantic_core import InitErrorDetails, PydanticCustomError
 from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.mcp import MCPAuth, MCPTokenEndpointAuthMethod
 
+RESERVED_PROFILE_ID: Final = "default"
 _FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
+def profile_id_key(value: str) -> str:
+    return value.lower() if value.isascii() else value
 
 
 @contextmanager
@@ -67,7 +74,7 @@ class _AuthProfile(LiteLLMBaseModel):
     @field_validator("id")
     @classmethod
     def _reject_reserved_id(cls, value: str) -> str:
-        if value.lower() == "default":
+        if profile_id_key(value) == RESERVED_PROFILE_ID:
             raise ValueError("the default credential has no profile id")
         return value
 
@@ -102,6 +109,19 @@ MCPAuthProfile: TypeAlias = Annotated[
     Field(discriminator="auth_type"),
     WrapValidator(_validate_profile),
 ]
+
+
+def secret_field_names(profile_type: type[BaseModel]) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name, field in profile_type.model_fields.items()
+        if field.annotation is SecretStr or SecretStr in get_args(field.annotation)
+    )
+
+
+AUTH_PROFILE_SECRET_FIELDS: Final = tuple(
+    dict.fromkeys(chain.from_iterable(map(secret_field_names, get_args(get_args(MCPAuthProfile)[0]))))
+)
 
 
 _PROFILE: Final[TypeAdapter[MCPAuthProfile]] = TypeAdapter(MCPAuthProfile)

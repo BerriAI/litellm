@@ -32,6 +32,7 @@ from litellm.constants import (
     REDIS_UPDATE_BUFFER_KEY,
     REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY,
 )
+from litellm.integrations.otel.runtime import background_job_span
 from litellm.litellm_core_utils.core_helpers import as_object_list, iter_items
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import (
@@ -90,6 +91,7 @@ _SpendTransactionField: TypeAlias = Literal[
     "key_list_transactions",
     "team_list_transactions",
     "team_member_list_transactions",
+    "ai_tool_list_transactions",
     "org_list_transactions",
     "org_member_list_transactions",
     "project_list_transactions",
@@ -110,6 +112,7 @@ _SPEND_TRANSACTION_FIELDS: Final[tuple[_SpendTransactionField, ...]] = (
     "key_list_transactions",
     "team_list_transactions",
     "team_member_list_transactions",
+    "ai_tool_list_transactions",
     "org_list_transactions",
     "org_member_list_transactions",
     "project_list_transactions",
@@ -140,7 +143,7 @@ def _spend_log_json_default(value: object) -> str:
 
 
 def _encode_spend_log_row(row: SpendLogRow) -> str:
-    return json.dumps(row, default=_spend_log_json_default)
+    return json.dumps(row if isinstance(row, dict) else dict(row), default=_spend_log_json_default)
 
 
 def _decode_spend_log_row(encoded: object) -> dict[str, object] | None:
@@ -496,6 +499,10 @@ class RedisUpdateBuffer:
                     db_spend_update_transactions.get("team_member_list_transactions"),
                 ),
                 (
+                    Litellm_EntityType.TEAM_MEMBER_AI_TOOL,
+                    db_spend_update_transactions.get("ai_tool_list_transactions"),
+                ),
+                (
                     Litellm_EntityType.ORGANIZATION,
                     db_spend_update_transactions.get("org_list_transactions"),
                 ),
@@ -730,10 +737,11 @@ class RedisUpdateBuffer:
         """Atomically take up to ``limit`` parked spend-log rows out of Redis."""
         if self.redis_cache is None or not self.should_commit_spend_updates_to_redis():
             return ()
-        popped: Final = await self.redis_cache.async_lpop(
-            key=REDIS_SPEND_LOGS_BUFFER_KEY,
-            count=limit,
-        )
+        with background_job_span("recover_parked_spend_logs"):
+            popped: Final = await self.redis_cache.async_lpop(
+                key=REDIS_SPEND_LOGS_BUFFER_KEY,
+                count=limit,
+            )
         if popped is None:
             return ()
         listed_rows: Final = as_object_list(popped)
@@ -1124,6 +1132,11 @@ class RedisUpdateBuffer:
             team_list_transactions=_merged_entity_transactions(list_of_transactions, "team_list_transactions"),
             team_member_list_transactions=_merged_entity_transactions(
                 list_of_transactions, "team_member_list_transactions"
+            ),
+            **(
+                {"ai_tool_list_transactions": ai_tools}
+                if (ai_tools := _merged_entity_transactions(list_of_transactions, "ai_tool_list_transactions"))
+                else {}
             ),
             org_list_transactions=_merged_entity_transactions(list_of_transactions, "org_list_transactions"),
             org_member_list_transactions=_merged_entity_transactions(

@@ -147,7 +147,7 @@ mod tests {
     }
 
     fn open(breaker: &litellm_circuit_breaker::Breaker) {
-        breaker.failed(Failure::Hard, Instant::now());
+        breaker.record_failure(Failure::Hard, Instant::now());
     }
 
     #[rstest]

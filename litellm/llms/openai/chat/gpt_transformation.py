@@ -25,12 +25,14 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+    decoded_json,
     extract_reasoning_content,
     handle_invalid_parallel_tool_calls,
     should_convert_tool_call_to_json_mode,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     drop_tool_reference_parts_from_tool_messages,
+    fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
     system_messages_first,
@@ -46,6 +48,10 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     drop_non_python_regex_patterns,
     flatten_combinators_and_drop_non_python_regex_patterns,
     tool_with_sanitized_parameters,
+)
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    place_mid_conversation_system,
+    split_leading_system_run,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     chat_completion_prompt_cache_breakpoints_for_wire,
@@ -80,7 +86,7 @@ from litellm.types.utils import (
     ModelResponseStream,
     chat_completion_tool_call_from_dict,
 )
-from litellm.utils import convert_to_model_response_object, declared_mid_conversation_system_support
+from litellm.utils import convert_to_model_response_object, declares_system_first
 
 from ..common_utils import OpenAIError, RelayOnlyBodyOpenAIError, without_cache_control
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
@@ -131,6 +137,11 @@ def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
     return tuple(message["role"] for message in messages)
 
 
+def _placed_for_system_first_model(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    leading, conversation = split_leading_system_run(hoist_developer_messages_into_leading_system_message(messages))
+    return (*leading, *place_mid_conversation_system(conversation, supports_mid_conversation_system=False))
+
+
 def translate_developer_role_for_openai_compatible_endpoint(
     messages: Sequence[AllMessageValues],
     *,
@@ -142,10 +153,12 @@ def translate_developer_role_for_openai_compatible_endpoint(
     in_place: Final = map_developer_role_to_system_role(messages=messages)
     if targets_openai_hosted_endpoint(custom_llm_provider, api_base):
         return in_place
-    placed: Final = hoist_developer_messages_into_leading_system_message(messages=messages)
-    if _roles(placed) == _roles(in_place):
+    if not any(message["role"] in ("system", "developer") for message in messages[1:]):
         return in_place
-    if declared_mid_conversation_system_support(model, custom_llm_provider, model_info) is not False:
+    if not declares_system_first(model, custom_llm_provider, model_info):
+        return in_place
+    placed: Final = _placed_for_system_first_model(messages)
+    if _roles(placed) == _roles(in_place):
         return in_place
     return placed
 
@@ -479,7 +492,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         """OpenAI no longer supports image_url as a string, so we need to convert it to a dict"""
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(messages)
-        hoisted_messages: Final = hoist_images_from_tool_messages(stripped_messages)
+        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
+        hoisted_messages: Final = hoist_images_from_tool_messages(filled_messages)
 
         async def _async_transform():
             return [await self._async_user_message_for_openai(message) for message in hoisted_messages]
@@ -550,7 +564,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         A developer message only changes role, except on a model whose deployment or cost
         map declares `supports_mid_conversation_system` false, where the instructions are
-        placed in one leading system message for its chat template.
+        placed in one leading system message for its chat template and every later system
+        message becomes a user turn in place.
         """
         return translate_developer_role_for_openai_compatible_endpoint(
             messages, model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, model_info=model_info
@@ -909,7 +924,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
         ## RESPONSE OBJECT
         try:
-            completion_response: Final[dict[str, object]] = raw_response.json()
+            completion_response: Final = decoded_json(raw_response)
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise OpenAIError(
@@ -1066,6 +1081,21 @@ class OpenAIUnknownModelConfig(OpenAIGPTConfig):
 
 
 class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
+    passthrough_top_level_fields: tuple[str, ...] = ()
+
+    def __init__(
+        self,
+        streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse | None,
+        sync_stream: bool,
+        json_mode: bool | None = False,
+        *,
+        passthrough_top_level_fields: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]  # base iterator leaves streaming_response untyped
+            streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode
+        )
+        self.passthrough_top_level_fields = passthrough_top_level_fields
+
     def _map_reasoning_to_reasoning_content(self, choices: list) -> list:
         """
         Map 'reasoning' field to 'reasoning_content' field in delta.
@@ -1126,6 +1156,11 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
                 "created": chunk.get("created"),
                 "model": chunk.get("model"),
                 "choices": choices,
+                **{
+                    field: chunk[field]
+                    for field in self.passthrough_top_level_fields
+                    if field in chunk and chunk[field] is not None
+                },
             }
             if "usage" in chunk and chunk["usage"] is not None:
                 kwargs["usage"] = chunk["usage"]
