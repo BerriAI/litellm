@@ -3,8 +3,9 @@ import base64
 import io
 import json
 import wave
-from collections.abc import Iterator
-from datetime import datetime
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Final
 
 import httpx
@@ -12,15 +13,28 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
+from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import Logging, resolve_vertex_location_for_cost
-from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import PassThroughEndpointLoggingTypedDict, SpendLogsPayload
+from litellm.proxy.pass_through_endpoints.background_response_creator import PrismaBackgroundResponseCreatorStore
+from litellm.proxy.pass_through_endpoints.background_response_polling import (
+    BackgroundResponsePoller,
+    BackgroundResponsePollRequest,
+    Fetched,
+    FetchOutcome,
+)
+from litellm.proxy.pass_through_endpoints.background_response_settlement import (
+    PrismaBackgroundResponseSettlementStore,
+)
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
-from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType, PassthroughStandardLoggingPayload
 from litellm.types.utils import EmbeddingResponse, ModelResponse
 
 _PREDICT_ROUTE = "/v1/projects/p/locations/us-central1/publishers/google/models/text-embedding-004:predict"
@@ -694,3 +708,423 @@ def test_streamed_interaction_is_billed_from_the_usage_on_its_completed_event(ur
     assert kwargs["response_cost"] > 0
     if provider == "vertex_ai":
         assert resolve_vertex_location_for_cost(provider, {}, logging_obj.optional_params, model) == "global"
+
+
+_BACKGROUND_MODEL: Final = "gemini-omni-1.2-flash"
+_CREATOR_COLLECTION: Final = (
+    "https://aiplatform.googleapis.com/v1beta1/projects/proj-creator/locations/global/interactions"
+)
+_INTERACTION_ID: Final = "v1_ChdpbnRlcmFjdGlvbi1iYWNrZ3JvdW5k"
+_INTERACTION_URL: Final = f"{_CREATOR_COLLECTION}/{_INTERACTION_ID}"
+_CREATE_CALL_ID: Final = "0d4b7e19-6a2c-4f83-9e51-2c8a7f3b6d40"
+_READ_CALL_ID: Final = "c71e5a93-2f0d-4b68-a4c9-8e3d1b7f2a05"
+_UPSTREAM_AUTHORIZATION: Final = "Bearer ya29.creator-token"
+_DISPATCH_TIME: Final = datetime(2026, 12, 2, 17, 52, 47, tzinfo=timezone.utc)
+_FAST_POLLS: Final = PollSchedule(initial_interval_seconds=0.001, max_interval_seconds=0.001, timeout_seconds=5.0)
+_CREATOR_METADATA: Final = {
+    "user_api_key": "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b",
+    "user_api_key_team_id": "team-creator",
+    "user_api_key_user_id": "user-creator",
+}
+_READER_METADATA: Final = {
+    "user_api_key": "4a5ec0ad6c1e9b3fd0a8b2c7e91f3d6a5b4c2e1f0a9b8c7d6e5f4a3b2c1d0e9f",
+    "user_api_key_team_id": "team-reader",
+    "user_api_key_user_id": "user-reader",
+}
+_BACKGROUND_USAGE: Final = {
+    "total_input_tokens": 8,
+    "input_tokens_by_modality": [{"modality": "text", "tokens": 8}],
+    "total_output_tokens": 32,
+    "output_tokens_by_modality": [{"modality": "text", "tokens": 32}],
+    "total_thought_tokens": 986,
+    "total_tokens": 1026,
+}
+_BACKGROUND_REQUEST: Final = {"model": _BACKGROUND_MODEL, "input": "Write a haiku", "background": True, "store": True}
+
+
+def _interaction(status: str, usage: Mapping[str, object] | None = None) -> dict[str, object]:
+    body: Final = {"id": _INTERACTION_ID, "model": _BACKGROUND_MODEL, "object": "interaction", "status": status}
+    return body if usage is None else {**body, "service_tier": "standard", "steps": [], "usage": dict(usage)}
+
+
+class _SettlementTable:
+    def __init__(self) -> None:
+        self.claimed: Final[set[str]] = set()
+
+    async def create_many(self, data: Sequence[Mapping[str, str]], *, skip_duplicates: bool) -> int:
+        new_ids: Final = {row["response_id"] for row in data} - self.claimed
+        self.claimed.update(new_ids)
+        return len(new_ids)
+
+    async def delete_many(self, *, where: Mapping[str, str]) -> int:
+        released: Final = where["response_id"] in self.claimed
+        self.claimed.discard(where["response_id"])
+        return int(released)
+
+
+@dataclass(frozen=True, slots=True)
+class _CreatorRow:
+    response_id: str
+    upstream_url: str
+    create_context: object
+
+
+class _CreatorTable:
+    def __init__(self) -> None:
+        self.rows: Final[dict[str, _CreatorRow]] = {}
+        self.forgotten: Final = asyncio.Event()
+
+    async def create(self, *, data: Mapping[str, object]) -> _CreatorRow:
+        stored_context: Final = data["create_context"]
+        row: Final = _CreatorRow(
+            response_id=str(data["response_id"]),
+            upstream_url=str(data["upstream_url"]),
+            create_context=json.loads(json.dumps(getattr(stored_context, "data", stored_context))),
+        )
+        self.rows[row.response_id] = row
+        return row
+
+    async def find_unique(self, *, where: Mapping[str, str]) -> _CreatorRow | None:
+        return self.rows.get(where["response_id"])
+
+    async def update_many(self, *, data: Mapping[str, object], where: Mapping[str, object]) -> int:
+        return int(str(where["response_id"]) in self.rows)
+
+    async def delete_many(self, *, where: Mapping[str, object]) -> int:
+        removed: Final = self.rows.pop(str(where["response_id"]), None)
+        self.forgotten.set()
+        return int(removed is not None)
+
+
+class _ScriptedFetch:
+    def __init__(self, outcomes: Sequence[FetchOutcome]) -> None:
+        self.outcomes: Final[asyncio.Queue[FetchOutcome]] = asyncio.Queue()
+        for outcome in outcomes:
+            self.outcomes.put_nowait(outcome)
+        self.requests: Final[list[BackgroundResponsePollRequest]] = []
+
+    async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
+        self.requests.append(request)
+        return await self.outcomes.get()
+
+
+class _SpendRows:
+    def __init__(self) -> None:
+        self.rows: Final[list[SpendLogsPayload]] = []
+
+    async def __call__(
+        self,
+        *,
+        logging_obj: Logging,
+        standard_logging_response_object: object,
+        result: str,
+        start_time: datetime,
+        end_time: datetime,
+        cache_hit: bool,
+        **kwargs: object,
+    ) -> None:
+        await PassThroughEndpointLogging().handle_logging(
+            logging_obj=logging_obj,
+            standard_logging_response_object=standard_logging_response_object,
+            result=result,
+            start_time=start_time,
+            end_time=end_time,
+            cache_hit=cache_hit,
+            **kwargs,
+        )
+        await GLOBAL_LOGGING_WORKER.flush()
+        self.rows.append(
+            get_logging_payload(
+                kwargs=logging_obj.model_call_details,
+                response_obj=standard_logging_response_object,
+                start_time=start_time,
+                end_time=end_time,
+            )
+        )
+
+    def billed(self) -> tuple[SpendLogsPayload, ...]:
+        return tuple(row for row in self.rows if row["spend"])
+
+    def logged_for(self, team_id: str) -> tuple[SpendLogsPayload, ...]:
+        return tuple(row for row in self.rows if row["team_id"] == team_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _BackgroundInteractions:
+    rows: _SpendRows
+    settlements: _SettlementTable
+    creators: _CreatorTable
+    fetch: _ScriptedFetch
+    logging: PassThroughEndpointLogging
+
+
+def _background_interactions(polls: bool, fetched: Sequence[FetchOutcome] = ()) -> _BackgroundInteractions:
+    rows: Final = _SpendRows()
+    settlements: Final = _SettlementTable()
+    creators: Final = _CreatorTable()
+    fetch: Final = _ScriptedFetch(fetched)
+    return _BackgroundInteractions(
+        rows=rows,
+        settlements=settlements,
+        creators=creators,
+        fetch=fetch,
+        logging=PassThroughEndpointLogging(
+            log_dispatch=rows,
+            background_response_settlement=PrismaBackgroundResponseSettlementStore(
+                table=lambda: settlements, timeout_seconds=5
+            ),
+            background_response_creators=PrismaBackgroundResponseCreatorStore(
+                table=lambda: creators, timeout_seconds=5
+            ),
+            background_response_poller=BackgroundResponsePoller(
+                fetch=fetch, schedule=_FAST_POLLS, database_configured=lambda: polls, now=lambda: _DISPATCH_TIME
+            ),
+        ),
+    )
+
+
+def _keyed_logging_obj(litellm_call_id: str, metadata: Mapping[str, object]) -> Logging:
+    logging_obj: Final = Logging(
+        model="unknown",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=_DISPATCH_TIME,
+        litellm_call_id=litellm_call_id,
+        function_id="vertex-interactions",
+    )
+    logging_obj.update_environment_variables(
+        model="unknown",
+        user="unknown",
+        optional_params={},
+        litellm_params={"metadata": dict(metadata)},
+        call_type="pass_through_endpoint",
+    )
+    return logging_obj
+
+
+async def _passed_through(
+    interactions: _BackgroundInteractions,
+    request: httpx.Request,
+    request_body: dict[str, object],
+    response_body: dict[str, object],
+    litellm_call_id: str,
+    metadata: Mapping[str, object],
+) -> None:
+    url_route: Final = str(request.url)
+    await interactions.logging.pass_through_async_success_handler(
+        httpx_response=httpx.Response(200, json=response_body, request=request),
+        response_body=response_body,
+        logging_obj=_keyed_logging_obj(litellm_call_id, metadata),
+        url_route=url_route,
+        result="",
+        start_time=_DISPATCH_TIME,
+        end_time=_DISPATCH_TIME,
+        cache_hit=False,
+        request_body=request_body,
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url=url_route, request_body=request_body, request_method=request.method
+        ),
+        custom_llm_provider=None,
+        finalize_before_dispatch=True,
+    )
+
+
+async def _created(
+    interactions: _BackgroundInteractions, request_body: Mapping[str, object] = _BACKGROUND_REQUEST
+) -> None:
+    created_body: Final = (
+        _interaction("in_progress")
+        if request_body.get("background") is True
+        else _interaction("completed", _BACKGROUND_USAGE)
+    )
+    await _passed_through(
+        interactions,
+        httpx.Request(
+            "POST", _CREATOR_COLLECTION, headers={"authorization": _UPSTREAM_AUTHORIZATION}, json=dict(request_body)
+        ),
+        dict(request_body),
+        created_body,
+        _CREATE_CALL_ID,
+        _CREATOR_METADATA,
+    )
+
+
+async def _read(
+    interactions: _BackgroundInteractions, response_body: dict[str, object], url: str = _INTERACTION_URL
+) -> None:
+    await _passed_through(
+        interactions,
+        httpx.Request("GET", url, headers={"authorization": "Bearer ya29.reader-token"}),
+        {},
+        response_body,
+        _READ_CALL_ID,
+        _READER_METADATA,
+    )
+
+
+async def _foreground_spend() -> float:
+    foreground: Final = _background_interactions(polls=False)
+    await _created(foreground, {**_BACKGROUND_REQUEST, "background": False})
+    (row,) = foreground.rows.rows
+    return row["spend"]
+
+
+def _assert_billed_to_the_creator(interactions: _BackgroundInteractions, foreground_spend: float) -> None:
+    (billed,) = interactions.rows.billed()
+    create_row: Final = interactions.rows.rows[0]
+    assert billed["team_id"] == _CREATOR_METADATA["user_api_key_team_id"]
+    assert billed["user"] == _CREATOR_METADATA["user_api_key_user_id"]
+    assert billed["api_key"] == create_row["api_key"]
+    assert billed["request_id"] == f"{create_row['request_id']}_background_cost"
+    assert (billed["prompt_tokens"], billed["completion_tokens"], billed["total_tokens"]) == (8, 1018, 1026)
+    assert billed["spend"] == pytest.approx(foreground_spend)
+    assert foreground_spend > 0
+
+
+@pytest.mark.asyncio
+async def test_a_finished_background_interaction_read_by_another_key_bills_its_creator_once(local_model_cost_map):
+    interactions: Final = _background_interactions(polls=False)
+
+    await _created(interactions)
+    await _read(interactions, _interaction("in_progress"))
+    await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+    await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+
+    _assert_billed_to_the_creator(interactions, await _foreground_spend())
+    reader_rows: Final = interactions.rows.logged_for(_READER_METADATA["user_api_key_team_id"])
+    assert len(reader_rows) == 3
+    assert not any(row["spend"] for row in reader_rows)
+    assert interactions.creators.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_finished_reads_bill_the_creator_once(local_model_cost_map):
+    interactions: Final = _background_interactions(polls=False)
+    await _created(interactions)
+
+    await asyncio.gather(*(_read(interactions, _interaction("completed", _BACKGROUND_USAGE)) for _ in range(3)))
+
+    _assert_billed_to_the_creator(interactions, await _foreground_spend())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, None], ids=["foreground_create", "created_elsewhere"])
+async def test_a_finished_read_of_an_interaction_with_no_recorded_background_create_bills_nobody(
+    local_model_cost_map, background: bool | None
+):
+    interactions: Final = _background_interactions(polls=False)
+    if background is False:
+        await _created(interactions, {**_BACKGROUND_REQUEST, "background": False})
+
+    await _read(interactions, _interaction("completed", _BACKGROUND_USAGE))
+
+    reader_rows: Final = interactions.rows.logged_for(_READER_METADATA["user_api_key_team_id"])
+    assert len(reader_rows) == 1
+    assert not reader_rows[0]["spend"]
+    assert len(interactions.rows.billed()) == (1 if background is False else 0)
+    assert interactions.settlements.claimed == set()
+
+
+@pytest.mark.asyncio
+async def test_a_finished_read_through_another_host_does_not_bill_the_creator(local_model_cost_map):
+    interactions: Final = _background_interactions(polls=False)
+    await _created(interactions)
+
+    await _read(
+        interactions,
+        _interaction("completed", _BACKGROUND_USAGE),
+        url=_INTERACTION_URL.replace("aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com"),
+    )
+
+    assert interactions.rows.billed() == ()
+    assert interactions.settlements.claimed == set()
+    assert set(interactions.creators.rows) == {_INTERACTION_ID}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "usage", "bills"),
+    [
+        ("cancelled", _BACKGROUND_USAGE, True),
+        ("incomplete", _BACKGROUND_USAGE, True),
+        ("failed", _BACKGROUND_USAGE, True),
+        ("cancelled", None, False),
+        ("failed", None, False),
+        ("queued", None, False),
+    ],
+)
+async def test_a_read_bills_the_creator_only_when_the_interaction_finished_with_usage(
+    local_model_cost_map, status: str, usage: Mapping[str, object] | None, bills: bool
+):
+    interactions: Final = _background_interactions(polls=False)
+    await _created(interactions)
+
+    await _read(interactions, _interaction(status, usage))
+
+    if bills:
+        _assert_billed_to_the_creator(interactions, await _foreground_spend())
+        return
+    assert interactions.rows.billed() == ()
+    assert interactions.settlements.claimed == set()
+    assert set(interactions.creators.rows) == {_INTERACTION_ID}
+
+
+@pytest.mark.asyncio
+async def test_a_background_interaction_nobody_reads_is_billed_once_by_its_poll(local_model_cost_map):
+    interactions: Final = _background_interactions(
+        polls=True,
+        fetched=(
+            Fetched(body=_interaction("in_progress")),
+            Fetched(body=_interaction("completed", _BACKGROUND_USAGE)),
+        ),
+    )
+
+    await _created(interactions)
+    await asyncio.wait_for(interactions.logging.background_response_poller.active[_INTERACTION_ID], timeout=5)
+
+    _assert_billed_to_the_creator(interactions, await _foreground_spend())
+    assert [request.url for request in interactions.fetch.requests] == [httpx.URL(_INTERACTION_URL)] * 2
+    assert ("authorization", _UPSTREAM_AUTHORIZATION) in interactions.fetch.requests[0].headers
+    assert interactions.creators.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_a_read_racing_the_poll_still_bills_the_creator_once(local_model_cost_map):
+    interactions: Final = _background_interactions(
+        polls=True, fetched=(Fetched(body=_interaction("completed", _BACKGROUND_USAGE)),)
+    )
+    await _created(interactions)
+    poll: Final = interactions.logging.background_response_poller.active[_INTERACTION_ID]
+
+    await asyncio.gather(_read(interactions, _interaction("completed", _BACKGROUND_USAGE)), poll)
+
+    _assert_billed_to_the_creator(interactions, await _foreground_spend())
+    assert interactions.creators.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_a_poll_that_finds_the_interaction_ended_without_usage_forgets_it_unbilled(local_model_cost_map):
+    interactions: Final = _background_interactions(polls=True, fetched=(Fetched(body=_interaction("cancelled")),))
+
+    await _created(interactions)
+    await asyncio.wait_for(interactions.logging.background_response_poller.active[_INTERACTION_ID], timeout=5)
+
+    assert interactions.rows.billed() == ()
+    assert interactions.settlements.claimed == set()
+    assert interactions.creators.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_a_finished_interaction_deleted_through_the_proxy_bills_its_creator_first(local_model_cost_map):
+    interactions: Final = _background_interactions(
+        polls=False, fetched=(Fetched(body=_interaction("completed", _BACKGROUND_USAGE)),)
+    )
+    await _created(interactions)
+
+    await interactions.logging.settle_background_response_before_delete(
+        "DELETE", _INTERACTION_URL, {"authorization": "Bearer ya29.reader-token"}
+    )
+
+    _assert_billed_to_the_creator(interactions, await _foreground_spend())
+    assert [request.url for request in interactions.fetch.requests] == [httpx.URL(_INTERACTION_URL)]

@@ -609,6 +609,46 @@ async def test_a_refused_read_is_not_sent_again_without_a_different_credential(c
 
 
 @pytest.mark.asyncio
+async def test_a_vertex_interaction_read_whose_token_expired_reads_again_with_a_fresh_vertex_token():
+    interaction_url: Final = httpx.URL(
+        "https://aiplatform.googleapis.com/v1beta1/projects/proj-creator/locations/global/interactions/v1_abc"
+    )
+    completed: Final = {"id": "v1_abc", "status": "completed", "usage": {"total_input_tokens": 8}}
+    provider: Final = _Provider((httpx.Response(401), httpx.Response(200, json=completed)))
+    client: Final = httpx.AsyncClient(transport=httpx.MockTransport(provider.handle))
+    vertex_asked_for: Final[list[httpx.URL]] = []
+    openai_asked_for: Final[list[str]] = []
+
+    async def current_vertex_credential(url: httpx.URL) -> Mapping[str, str] | None:
+        vertex_asked_for.append(url)
+        return {"Authorization": "Bearer fresh-vertex-token"}
+
+    async def current_openai_credential(api_base: str) -> Mapping[str, str] | None:
+        openai_asked_for.append(api_base)
+        return await _fresh_token(api_base)
+
+    outcome: Final = await HttpxBackgroundResponseFetch(
+        client=lambda: client,
+        current_credential=current_openai_credential,
+        current_vertex_credential=current_vertex_credential,
+    )(
+        BackgroundResponsePollRequest(
+            url=interaction_url,
+            headers=(("Authorization", "Bearer expired-vertex-token"), ("x-goog-user-project", "proj-creator")),
+        )
+    )
+
+    assert outcome == Fetched(body=completed)
+    assert vertex_asked_for == [interaction_url]
+    assert openai_asked_for == []
+    assert [read.headers["authorization"] for read in provider.requests] == [
+        "Bearer expired-vertex-token",
+        "Bearer fresh-vertex-token",
+    ]
+    assert provider.requests[1].headers["x-goog-user-project"] == "proj-creator"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [403, 404])
 async def test_a_read_refused_for_another_reason_keeps_its_credential(status_code):
     provider: Final = _Provider((httpx.Response(status_code), httpx.Response(200, json=COMPLETED)))

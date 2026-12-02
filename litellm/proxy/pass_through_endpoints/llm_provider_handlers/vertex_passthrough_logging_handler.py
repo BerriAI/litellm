@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, cast
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -31,13 +31,18 @@ from litellm.llms.vertex_ai.vector_stores.search_api.transformation import (
 )
 from litellm.llms.vertex_ai.videos.transformation import VertexAIVideoConfig
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
+from litellm.proxy.pass_through_endpoints.background_response_polling import POLLABLE_BACKGROUND_RESPONSE_STATUSES
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     is_collection_route,
     log_batch_registration_result,
     optional_str,
     request_tags_from_metadata,
 )
-from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    SETTLES_BACKGROUND_RESPONSE_KWARG,
+    BackgroundResponseSettlement,
+    EndpointType,
+)
 from litellm.types.utils import (
     Choices,
     EmbeddingResponse,
@@ -72,6 +77,7 @@ else:
     LiteLLMBatch = Any
 
 _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/?$")
+_VERTEX_INTERACTION_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/([^/:]+)/?$")
 _INTERACTIONS_RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
@@ -92,15 +98,19 @@ def _interactions_model(
     return None
 
 
-def _interaction_with_usage(chunk: str) -> Mapping[str, object] | None:
+def _interaction(chunk: str) -> Mapping[str, object] | None:
     payload: Final = chunk.strip().removeprefix("data:").strip()
     if not payload.startswith("{"):
         return None
     try:
-        interaction: Final = _JSON_OBJECT.validate_python(_JSON_OBJECT.validate_json(payload).get("interaction"))
+        return _JSON_OBJECT.validate_python(_JSON_OBJECT.validate_json(payload).get("interaction"))
     except ValidationError:
         return None
-    return interaction if interaction.get("usage") else None
+
+
+def _interaction_with_usage(chunk: str) -> Mapping[str, object] | None:
+    interaction: Final = _interaction(chunk)
+    return interaction if interaction is not None and interaction.get("usage") else None
 
 
 def _last_interaction_with_usage(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
@@ -111,6 +121,44 @@ def _last_interaction_with_usage(all_chunks: Sequence[str]) -> Mapping[str, obje
             if interaction is not None
         ),
         None,
+    )
+
+
+def _has_id(interaction: Mapping[str, object] | None) -> bool:
+    return interaction is not None and isinstance(interaction.get("id"), str)
+
+
+def vertex_interaction_left_unfinished_by_stream(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
+    if _last_interaction_with_usage(all_chunks) is not None:
+        return None
+    return next((interaction for interaction in map(_interaction, all_chunks) if _has_id(interaction)), None)
+
+
+def vertex_interaction_id(url_route: str) -> str | None:
+    found: Final = _VERTEX_INTERACTION_PATH.search(urlparse(url_route).path)
+    return None if found is None else unquote(found.group(1))
+
+
+def is_settled_vertex_interaction(response_body: Mapping[str, object]) -> bool:
+    finished: Final = response_body.get("status") not in POLLABLE_BACKGROUND_RESPONSE_STATUSES
+    return finished and InteractionsUsageObjectTransformation.is_interactions_usage_object(response_body.get("usage"))
+
+
+def creates_vertex_interaction_in_background(url_route: str, request_body: Mapping[str, object]) -> bool:
+    return (
+        VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
+        and request_body.get("background") is True
+    )
+
+
+def creates_pollable_vertex_interaction(
+    method: str, url_route: str, request_body: Mapping[str, object], response_body: Mapping[str, object]
+) -> bool:
+    return (
+        method == "POST"
+        and creates_vertex_interaction_in_background(url_route, request_body)
+        and response_body.get("status") in POLLABLE_BACKGROUND_RESPONSE_STATUSES
+        and isinstance(response_body.get("id"), str)
     )
 
 
@@ -174,6 +222,31 @@ class VertexPassthroughLoggingHandler:
             vertex_location=vertex_location,
         )
         return {"result": result, "kwargs": logging_kwargs}
+
+    @staticmethod
+    def background_interaction_creator_bill_handler(
+        httpx_response: httpx.Response,
+        request_body: Mapping[str, object] | None,
+        logging_obj: LiteLLMLoggingObj,
+        url_route: str,
+        kwargs: dict[str, object],
+        start_time: datetime,
+        end_time: datetime,
+    ) -> PassThroughEndpointLoggingTypedDict:
+        handled: Final = VertexPassthroughLoggingHandler.interactions_passthrough_handler(
+            httpx_response=httpx_response,
+            request_body=request_body,
+            logging_obj=logging_obj,
+            kwargs=kwargs,
+            start_time=start_time,
+            end_time=end_time,
+            custom_llm_provider="vertex_ai",
+            vertex_location=_record_vertex_location(logging_obj, url_route),
+        )
+        logging_obj.model_call_details[SETTLES_BACKGROUND_RESPONSE_KWARG] = (  # rebind-ok: spend rows read it here
+            BackgroundResponseSettlement.SETTLES
+        )
+        return handled
 
     @staticmethod
     def interactions_stream_passthrough_handler(

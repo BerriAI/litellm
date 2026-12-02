@@ -122,6 +122,25 @@ async def _openai_passthrough_poll_headers(api_base: str) -> Mapping[str, str] |
     return await openai_passthrough_poll_headers(api_base)
 
 
+VertexPollHeaders: TypeAlias = Callable[[httpx.URL], Awaitable[Mapping[str, str] | None]]
+
+
+async def _vertex_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (  # noqa: PLC0415  # that module imports this one
+        vertex_passthrough_poll_headers,
+    )
+
+    return await vertex_passthrough_poll_headers(url)
+
+
+def _reads_a_vertex_interaction(url: httpx.URL) -> bool:
+    from .llm_provider_handlers.vertex_passthrough_logging_handler import (  # noqa: PLC0415  # that module imports this one
+        vertex_interaction_id,
+    )
+
+    return vertex_interaction_id(str(url)) is not None
+
+
 def _api_base(url: httpx.URL) -> str:
     return str(url.copy_with(path="/", query=None, fragment=None))
 
@@ -143,6 +162,7 @@ class HttpxBackgroundResponseFetch:
     client: Callable[[], httpx.AsyncClient] = _pass_through_client
     timeout_seconds: float = BACKGROUND_RESPONSE_FETCH_TIMEOUT_SECONDS
     current_credential: PollHeaders = _openai_passthrough_poll_headers
+    current_vertex_credential: VertexPollHeaders = _vertex_passthrough_poll_headers
 
     async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
         match await self._get(request.url, request.headers):
@@ -161,7 +181,11 @@ class HttpxBackgroundResponseFetch:
 
     async def _refreshed_headers(self, request: BackgroundResponsePollRequest) -> tuple[tuple[str, str], ...] | None:
         try:
-            credential: Final = await self.current_credential(_api_base(request.url))
+            credential: Final = (
+                await self.current_vertex_credential(request.url)
+                if _reads_a_vertex_interaction(request.url)
+                else await self.current_credential(_api_base(request.url))
+            )
         except Exception as e:  # noqa: BLE001  # a failed token exchange stops the poll as the 401 alone would
             verbose_proxy_logger.debug("Could not refresh the credential for background response polls: %s", e)
             return None

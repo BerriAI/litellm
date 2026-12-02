@@ -210,6 +210,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     normalize_litellm_params,
 )
 from litellm.secret_managers.main import get_secret_str, normalize_nonempty_secret_str, str_to_bool
+from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.passthrough_endpoints.eu_jev import EuJevDecisionRequest, EuJevDecisionResponse
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
@@ -3602,6 +3603,46 @@ def _upstream_headers_for_bedrock_agent_runtime_route(
     return MappingProxyType({**caller_headers, **signed_headers})
 
 
+async def _vertex_access_token(
+    vertex_credentials: VERTEX_CREDENTIALS_TYPES | None, vertex_project: str | None, vertex_location: str | None
+) -> tuple[str | None, str | None]:
+    vertex_base: Final = VertexBase()
+    access_token, resolved_project = await vertex_base.ensure_access_token_async(
+        credentials=vertex_credentials,
+        project_id=vertex_project,
+        custom_llm_provider="vertex_ai_beta",
+    )
+    auth_header, _ = vertex_base.get_token_and_url(
+        model="",
+        auth_header=access_token,
+        gemini_api_key=None,
+        vertex_credentials=vertex_credentials,
+        vertex_project=resolved_project,
+        vertex_location=vertex_location,
+        stream=False,
+        custom_llm_provider="vertex_ai_beta",
+        api_base="",
+    )
+    return auth_header, resolved_project
+
+
+async def vertex_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+    from litellm.llms.vertex_ai.common_utils import get_vertex_location_from_url, get_vertex_project_id_from_url
+
+    vertex_location: Final = get_vertex_location_from_url(url.path)
+    vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
+        project_id=get_vertex_project_id_from_url(url.path), location=vertex_location
+    )
+    if vertex_credentials is None or vertex_credentials.vertex_project is None:
+        return None
+    auth_header, _ = await _vertex_access_token(
+        vertex_credentials.vertex_credentials,
+        vertex_credentials.vertex_project,
+        vertex_credentials.vertex_location or vertex_location,
+    )
+    return None if auth_header is None else {"Authorization": f"Bearer {auth_header}"}
+
+
 async def _prepare_vertex_auth_headers(
     request: Request,
     vertex_credentials: VertexPassThroughCredentials | None,
@@ -3629,7 +3670,6 @@ async def _prepare_vertex_auth_headers(
             - vertex_project: str | None - Updated vertex project ID
             - vertex_location: str | None - Updated vertex location
     """
-    vertex_llm_base: Final = VertexBase()
     headers_passed_through = False
 
     # Use headers from the incoming request if no vertex credentials are found
@@ -3654,22 +3694,8 @@ async def _prepare_vertex_auth_headers(
         else:
             raise ValueError("No vertex credentials found")
 
-        _auth_header, vertex_project = await vertex_llm_base.ensure_access_token_async(
-            credentials=vertex_credentials_str,
-            project_id=vertex_project,
-            custom_llm_provider="vertex_ai_beta",
-        )
-
-        auth_header, _ = vertex_llm_base.get_token_and_url(
-            model="",
-            auth_header=_auth_header,
-            gemini_api_key=None,
-            vertex_credentials=vertex_credentials_str,
-            vertex_project=vertex_project,
-            vertex_location=vertex_location,
-            stream=False,
-            custom_llm_provider="vertex_ai_beta",
-            api_base="",
+        auth_header, vertex_project = await _vertex_access_token(
+            vertex_credentials_str, vertex_project, vertex_location
         )
 
         # Use allowlist approach - only forward specific safe headers

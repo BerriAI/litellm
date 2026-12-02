@@ -80,6 +80,7 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     openrouter_proxy_route,
     relay_nvidia_nim_request,
     vertex_discovery_proxy_route,
+    vertex_passthrough_poll_headers,
     vertex_proxy_route,
     vllm_proxy_route,
 )
@@ -4550,6 +4551,24 @@ async def test_a_resumed_background_response_poll_has_no_headers_without_an_open
     monkeypatch.delenv("OPENAI_IDENTITY_TOKEN_FILE", raising=False)
 
     assert await openai_passthrough_poll_headers("https://api.openai.com/") is None
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_interaction_poll_gets_no_token_when_the_proxy_holds_no_vertex_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+
+    monkeypatch.setattr(
+        "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router",
+        PassthroughEndpointRouter(),
+    )
+
+    headers: Final = await vertex_passthrough_poll_headers(
+        httpx.URL("https://aiplatform.googleapis.com/v1beta1/projects/proj-caller/locations/global/interactions/v1_abc")
+    )
+
+    assert headers is None
 
 
 DELETED_RESPONSE_ID: Final = "resp_080b10ff5d740c69006ad3de732e5087"

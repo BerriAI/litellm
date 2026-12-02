@@ -108,6 +108,9 @@ from .llm_provider_handlers.transcribe_passthrough_logging_handler import (
 )
 from .llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
+    creates_pollable_vertex_interaction,
+    is_settled_vertex_interaction,
+    vertex_interaction_id,
 )
 from .managed_id_codec import decode as decode_managed_id
 from .upstream_usage_headers import has_upstream_reported_usage
@@ -150,6 +153,28 @@ def _run_window(response_body: Mapping[str, object], start_time: datetime) -> tu
     end: Final = completed if completed is not None and completed >= start_time else datetime.now(tz=start_time.tzinfo)
     created: Final = _response_time(response_body, "created_at", start_time)
     return (created if created is not None and created <= end else end), end
+
+
+def _is_vertex_interaction_creator(creator: BackgroundResponseCreator) -> bool:
+    return VertexPassthroughLoggingHandler.is_vertex_interactions_route(creator.upstream_url)
+
+
+def _finished_for_creator(creator: BackgroundResponseCreator, response_body: Mapping[str, object]) -> bool:
+    from .llm_provider_handlers.openai_passthrough_logging_handler import is_finished_background_response
+
+    if _is_vertex_interaction_creator(creator):
+        return is_settled_vertex_interaction(response_body)
+    return is_finished_background_response(response_body)
+
+
+def _may_settle_background_response(url_route: str) -> bool:
+    from .llm_provider_handlers.openai_passthrough_logging_handler import OpenAIPassthroughLoggingHandler
+
+    return (
+        OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route)
+        or VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
+        or vertex_interaction_id(url_route) is not None
+    )
 
 
 def _creator_litellm_params(context: BackgroundResponseCreateContext, spend_only: bool) -> Mapping[str, object]:
@@ -417,17 +442,34 @@ class PassThroughEndpointLogging:
         )
         if isinstance(creator, CreatorLookupFailed):
             return CREATOR_BILL_DEFERRED
-        match await self.background_response_settlement.claim_outcome(
-            upstream_response_id, release_if_late=creator is not None
-        ):
+        if creator is not None:
+            return await self._creator_settlement(creator, response_body)
+        match await self.background_response_settlement.claim_outcome(upstream_response_id):
             case ClaimedBefore():
                 return SETTLED_BEFORE
-            case Claimed() if creator is not None:
-                return SettlesForCreator(creator=creator, response_body=response_body)
-            case ClaimUnrecorded() if creator is not None:
-                return CREATOR_BILL_DEFERRED
             case Claimed() | ClaimUnrecorded():
                 return SETTLES_FOR_CALLER
+
+    async def _creator_settlement(
+        self, creator: BackgroundResponseCreator, response_body: Mapping[str, object]
+    ) -> BackgroundResponseSettlementDecision:
+        match await self.background_response_settlement.claim_outcome(creator.response_id, release_if_late=True):
+            case ClaimedBefore():
+                return SETTLED_BEFORE
+            case Claimed():
+                return SettlesForCreator(creator=creator, response_body=response_body)
+            case ClaimUnrecorded():
+                return CREATOR_BILL_DEFERRED
+
+    async def _vertex_interaction_settlement(
+        self, method: str, url_route: str, interaction_id: str, response_body: Mapping[str, object]
+    ) -> BackgroundResponseSettlementDecision:
+        if method != "GET" or not is_settled_vertex_interaction(response_body):
+            return NOT_A_SETTLEMENT
+        creator: Final = await self.background_response_creators.creator(interaction_id)
+        if not isinstance(creator, BackgroundResponseCreator) or not pollable_at(creator, httpx.URL(url_route)):
+            return NOT_A_SETTLEMENT
+        return await self._creator_settlement(creator, response_body)
 
     async def background_response_settlement_of_call(
         self,
@@ -439,7 +481,12 @@ class PassThroughEndpointLogging:
             OpenAIPassthroughLoggingHandler,
         )
 
-        if response_fields is None or not OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route):
+        if response_fields is None:
+            return NOT_A_SETTLEMENT
+        interaction_id: Final = vertex_interaction_id(url_route)
+        if interaction_id is not None:
+            return await self._vertex_interaction_settlement(method, url_route, interaction_id, response_fields)
+        if not OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route):
             return NOT_A_SETTLEMENT
         settled_response_id: Final = OpenAIPassthroughLoggingHandler.background_response_settled_by_call(
             method, url_route, response_fields
@@ -454,9 +501,7 @@ class PassThroughEndpointLogging:
     async def settle_polled_background_response(
         self, creator: BackgroundResponseCreator, response_body: Mapping[str, object]
     ) -> bool:
-        from .llm_provider_handlers.openai_passthrough_logging_handler import is_finished_background_response
-
-        if not is_finished_background_response(response_body):
+        if not _finished_for_creator(creator, response_body):
             await self.background_response_creators.forget(creator.response_id)
             return True
         match await self.background_response_settlement.claim_outcome(creator.response_id, release_if_late=True):
@@ -532,6 +577,7 @@ class PassThroughEndpointLogging:
             custom_llm_provider=context.custom_llm_provider,
             finalize_before_dispatch=True,
             background_response_settled_before=False,
+            bills_background_creator=True,
             forwarded={
                 "litellm_params": litellm_params,
                 "call_type": "pass_through_endpoint",
@@ -554,9 +600,13 @@ class PassThroughEndpointLogging:
             OpenAIPassthroughLoggingHandler,
         )
 
-        if (
+        if response_fields is None:
+            return
+        creates_vertex_interaction: Final = creates_pollable_vertex_interaction(
+            create_request.method, url_route, request_body, response_fields
+        )
+        if not creates_vertex_interaction and (
             custom_llm_provider != LlmProviders.OPENAI.value
-            or response_fields is None
             or not OpenAIPassthroughLoggingHandler.creates_pollable_background_response(
                 create_request.method, url_route, request_body, response_fields
             )
@@ -573,13 +623,20 @@ class PassThroughEndpointLogging:
             response_id=response_id,
             create_url=create_request.url,
             model=_created_model(request_body, response_fields),
-            custom_llm_provider=custom_llm_provider,
+            custom_llm_provider=LlmProviders.VERTEX_AI.value if creates_vertex_interaction else custom_llm_provider,
             start_time=start_time,
         )
+        poll_request: Final = poll_request_for_create(create_request, response_id)
         await self.background_response_creators.register(creator, self.background_response_poller.lease_until())
         self.background_response_poller.start(
             creator,
-            poll_request_for_create(create_request, response_id),
+            (
+                BackgroundResponsePollRequest(
+                    url=response_url(httpx.URL(creator.upstream_url), response_id), headers=poll_request.headers
+                )
+                if creates_vertex_interaction
+                else poll_request
+            ),
             self.settle_polled_background_response,
             self.background_response_creators,
         )
@@ -606,7 +663,7 @@ class PassThroughEndpointLogging:
     ) -> None:
         from .llm_provider_handlers.openai_passthrough_logging_handler import targets_openai_api
 
-        if method != "DELETE" or not targets_openai_api(target_url):
+        if method != "DELETE" or not (targets_openai_api(target_url) or vertex_interaction_id(target_url) is not None):
             return
         try:
             await self._settle_background_response_before_delete(httpx.URL(target_url), headers)
@@ -616,12 +673,9 @@ class PassThroughEndpointLogging:
     async def _settle_background_response_before_delete(
         self, target_url: httpx.URL, headers: Mapping[str, str]
     ) -> None:
-        from .llm_provider_handlers.openai_passthrough_logging_handler import (
-            deleted_response_id,
-            is_finished_background_response,
-        )
+        from .llm_provider_handlers.openai_passthrough_logging_handler import deleted_response_id
 
-        response_id: Final = deleted_response_id(target_url.path)
+        response_id: Final = vertex_interaction_id(str(target_url)) or deleted_response_id(target_url.path)
         if response_id is None:
             return
         creator: Final = await self.background_response_creators.creator(_upstream_response_id(response_id))
@@ -632,7 +686,7 @@ class PassThroughEndpointLogging:
                 url=response_url(httpx.URL(creator.upstream_url), creator.response_id), headers=tuple(headers.items())
             )
         ):
-            case Fetched(body=body) if is_finished_background_response(body):
+            case Fetched(body=body) if _finished_for_creator(creator, body):
                 await self.settle_polled_background_response(creator, body)
             case _:
                 return
@@ -650,11 +704,24 @@ class PassThroughEndpointLogging:
         cache_hit: bool,
         custom_llm_provider: str | None = None,
         background_response_settled_before: bool = False,
+        bills_background_creator: bool = False,
         **kwargs,
     ) -> NormalizedPassThroughLoggingPayload:
         standard_logging_response_object: PassThroughEndpointLoggingResultValues | None = None
 
-        if self.is_gemini_route(url_route, custom_llm_provider):
+        if bills_background_creator and vertex_interaction_id(url_route) is not None:
+            creator_bill: Final = VertexPassthroughLoggingHandler.background_interaction_creator_bill_handler(
+                httpx_response=httpx_response,
+                request_body=request_body,
+                logging_obj=logging_obj,
+                url_route=url_route,
+                kwargs=kwargs,
+                start_time=start_time,
+                end_time=end_time,
+            )
+            standard_logging_response_object = creator_bill["result"]  # rebind-ok: branch bind in shared dispatch
+            kwargs = creator_bill["kwargs"]  # rebind-ok: branch bind in shared if/elif dispatch
+        elif self.is_gemini_route(url_route, custom_llm_provider):
             gemini_passthrough_logging_handler_result = GeminiPassthroughLoggingHandler.gemini_passthrough_handler(
                 httpx_response=httpx_response,
                 response_body=response_body if isinstance(response_body, dict) else {},
@@ -995,14 +1062,9 @@ class PassThroughEndpointLogging:
             )
             return
         else:
-            from .llm_provider_handlers.openai_passthrough_logging_handler import (
-                OpenAIPassthroughLoggingHandler,
-            )
-
             response_fields: Final = (
                 _RESPONSE_BODY.validate_python(response_body)
-                if isinstance(response_body, dict)
-                and OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route)
+                if isinstance(response_body, dict) and _may_settle_background_response(url_route)
                 else None
             )
             settlement: Final = await self.background_response_settlement_of_call(
@@ -1024,6 +1086,7 @@ class PassThroughEndpointLogging:
                 custom_llm_provider=custom_llm_provider,
                 finalize_before_dispatch=finalize_before_dispatch,
                 background_response_settled_before=leaves_the_caller_unbilled(settlement),
+                bills_background_creator=False,
                 forwarded=kwargs,
             )
             await self.register_background_response_create(
@@ -1051,6 +1114,7 @@ class PassThroughEndpointLogging:
         custom_llm_provider: str | None,
         finalize_before_dispatch: bool,
         background_response_settled_before: bool,
+        bills_background_creator: bool,
         forwarded: Mapping[str, object],
     ) -> bool:
         try:
@@ -1066,6 +1130,7 @@ class PassThroughEndpointLogging:
                 cache_hit=cache_hit,
                 custom_llm_provider=custom_llm_provider,
                 background_response_settled_before=background_response_settled_before,
+                bills_background_creator=bills_background_creator,
                 **forwarded,
             )
         except Exception:

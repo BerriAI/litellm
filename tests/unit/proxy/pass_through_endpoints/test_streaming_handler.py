@@ -525,6 +525,9 @@ async def _streamed_background_create(
     fetch: _FirstPoll,
     client_disconnects: bool,
     custom_llm_provider: str | None = "openai",
+    create_url: str = RESPONSES_URL,
+    request_body: Mapping[str, object] = BACKGROUND_STREAM_REQUEST,
+    endpoint_type: EndpointType = EndpointType.OPENAI,
 ) -> None:
     passthrough_logging: Final = PassThroughEndpointLogging(
         background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
@@ -535,16 +538,16 @@ async def _streamed_background_create(
         ),
     )
     create_request: Final = httpx.Request(
-        "POST", RESPONSES_URL, headers={"authorization": "Bearer upstream-openai-key"}, json=BACKGROUND_STREAM_REQUEST
+        "POST", create_url, headers={"authorization": "Bearer upstream-openai-key"}, json=request_body
     )
     stream: Final = PassThroughStreamingHandler.chunk_processor(
         response=httpx.Response(200, request=create_request, stream=_UpstreamStream(chunks)),
-        request_body=dict(BACKGROUND_STREAM_REQUEST),
+        request_body=dict(request_body),
         litellm_logging_obj=_background_create_logging_obj(custom_llm_provider),
-        endpoint_type=EndpointType.OPENAI,
+        endpoint_type=endpoint_type,
         start_time=datetime.now(),
         passthrough_success_handler_obj=passthrough_logging,
-        url_route=RESPONSES_URL,
+        url_route=create_url,
         route_streaming_logging=_no_stream_end_logging,
     )
     relayed: Final = [await stream.__anext__()] if client_disconnects else [chunk async for chunk in stream]
@@ -600,6 +603,96 @@ async def test_a_streamed_background_create_that_ran_to_completion_records_no_cr
     )
 
     await _streamed_background_create(chunks, creators, fetch, client_disconnects=False)
+
+    assert creators.rows == {}
+    assert not fetch.request.done()
+
+
+VERTEX_INTERACTIONS_URL: Final = "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/interactions"
+VERTEX_INTERACTION_ID: Final = "v1_ChdpbnRlcmFjdGlvbi1zdHJlYW1lZA"
+VERTEX_BACKGROUND_STREAM_REQUEST: Final = {
+    "model": "gemini-omni-1.2-flash",
+    "input": "Write a haiku",
+    "background": True,
+    "stream": True,
+    "store": True,
+}
+
+
+def _interaction_event(event_type: str, interaction: Mapping[str, object]) -> bytes:
+    event: Final = {"event_type": event_type, "interaction": interaction}
+    return f"event: {event_type}\ndata: {json.dumps(event)}\n\n".encode()
+
+
+async def _streamed_background_interaction(
+    chunks: tuple[bytes, ...], creators: _CreatorRows, fetch: _FirstPoll, client_disconnects: bool
+) -> None:
+    await _streamed_background_create(
+        chunks,
+        creators,
+        fetch,
+        client_disconnects,
+        custom_llm_provider=None,
+        create_url=f"{VERTEX_INTERACTIONS_URL}?alt=sse",
+        request_body=VERTEX_BACKGROUND_STREAM_REQUEST,
+        endpoint_type=EndpointType.GENERIC,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_background_interaction_the_client_leaves_early_records_its_creator_and_polls_it():
+    creators: Final = _CreatorRows()
+    fetch: Final = _FirstPoll()
+    chunks: Final = (
+        _interaction_event("interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}),
+        b'event: step.delta\ndata: {"event_type": "step.delta", "index": 0, "delta": {"text": "Autumn"}}\n\n',
+    )
+
+    await _streamed_background_interaction(chunks, creators, fetch, client_disconnects=True)
+
+    polled: Final = await asyncio.wait_for(fetch.request, timeout=5)
+    assert set(creators.rows) == {VERTEX_INTERACTION_ID}
+    assert polled.url == httpx.URL(f"{VERTEX_INTERACTIONS_URL}/{VERTEX_INTERACTION_ID}")
+    assert ("authorization", "Bearer upstream-openai-key") in polled.headers
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_background_interaction_that_ran_to_completion_records_no_creator():
+    creators: Final = _CreatorRows()
+    fetch: Final = _FirstPoll()
+    usage: Final = {"total_input_tokens": 8, "total_output_tokens": 32, "total_thought_tokens": 986}
+    chunks: Final = (
+        _interaction_event("interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}),
+        _interaction_event(
+            "interaction.completed",
+            {"id": VERTEX_INTERACTION_ID, "status": "completed", "model": "gemini-omni-1.2-flash", "usage": usage},
+        ),
+    )
+
+    await _streamed_background_interaction(chunks, creators, fetch, client_disconnects=False)
+
+    assert creators.rows == {}
+    assert not fetch.request.done()
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_foreground_interaction_the_client_leaves_early_records_no_creator():
+    creators: Final = _CreatorRows()
+    fetch: Final = _FirstPoll()
+    chunks: Final = (
+        _interaction_event("interaction.created", {"id": VERTEX_INTERACTION_ID, "status": "in_progress"}),
+    )
+
+    await _streamed_background_create(
+        chunks,
+        creators,
+        fetch,
+        client_disconnects=True,
+        custom_llm_provider=None,
+        create_url=f"{VERTEX_INTERACTIONS_URL}?alt=sse",
+        request_body={**VERTEX_BACKGROUND_STREAM_REQUEST, "background": False},
+        endpoint_type=EndpointType.GENERIC,
+    )
 
     assert creators.rows == {}
     assert not fetch.request.done()
