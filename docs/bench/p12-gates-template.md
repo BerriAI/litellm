@@ -122,7 +122,7 @@ Each conditional row of the adr_007 section 1 table is measured separately and i
 | batch_cancel | PG 1 | | | |
 | provider_view_resource_get | upstream 0 or 1 | | | |
 
-A row whose owning phase has not delivered the path is written as "owning phase not delivered", never left empty. `xtask/bench/conditional.js` lists such rows under `not_measured`. The remaining conditional rows of the Call shape (rate-limit compensation, cooldown probe right, pre-attached dispatch, rebound, L2 exact cache, long-stream lease renewal, post guardrail, retry and fallback) and the Session rows (per-turn transcription guardrail) need a dedicated scenario once their inputs exist and are not in `conditional.js` yet.
+A row whose owning phase has not delivered the path is written as "owning phase not delivered", never left empty. `xtask/bench/conditional.js` lists such rows under `not_measured`. The rows from rate_limit_compensation on need operator configuration: a key with a token limit (RATE_LIMITED_API_KEYS), or a model group set up for that path (COOLDOWN_MODEL, ATTACHED_MODEL, REBOUND_MODEL, CACHE_MODEL, LONG_STREAM_MODEL, POST_GUARDRAIL_MODEL, FALLBACK_MODEL, TRANSCRIPTION_GUARDRAIL_MODEL). A name left unset leaves the row under `not_measured`. The transcription row times one realtime turn from `response.create` to `response.done`, which includes the upstream turn time (2 s on the mock).
 
 ## Conclusion
 
