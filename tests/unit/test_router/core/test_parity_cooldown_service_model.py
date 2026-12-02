@@ -551,17 +551,20 @@ async def test_the_event_reaches_prometheus_with_the_deployments_labels(
 ) -> None:
     prometheus: Final = _Prometheus()
     monkeypatch.setattr(cooldown_callbacks, "get_prometheus_logger_from_callbacks", lambda: prometheus)
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started + 1.0)
     core: Final = make_core(**lone())
     host.answer("openai/a", fresh(not_found))
 
     _ = await attempt(core)
     await settle()
+    stored_within: Final = time.time() - started
 
     assert [(labels["model_id"], labels["exception_status"]) for labels in prometheus.cooled] == [("a", "404")]
     assert [labels["model_id"] for labels in prometheus.outages] == ["a"]
     event_length, stored_length_left = (cooldown["cooldown_time"] for cooldown in prometheus.cooldown_times)
     assert {cooldown["model_id"] for cooldown in prometheus.cooldown_times} == {"a"}
-    assert 0 < stored_length_left < event_length
+    assert event_length - 1.0 <= stored_length_left <= event_length - 1.0 + stored_within
 
 
 # --- service events -------------------------------------------------------------------------------
