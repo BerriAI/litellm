@@ -6,11 +6,10 @@ Ollama /chat/completion calls handled in llm_http_handler.py
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final, Protocol, TypedDict
+from typing import Final, Protocol
 
 import httpx
 from pydantic import TypeAdapter
-from typing_extensions import NotRequired, ReadOnly
 
 import litellm
 from litellm._logging import verbose_logger
@@ -25,13 +24,6 @@ class TokenEncoder(Protocol):
     """The tokenizer surface used to estimate prompt tokens."""
 
     def encode(self, text: str, /) -> Sequence[int]: ...
-
-
-class OllamaEmbeddingResponse(TypedDict):
-    """Body of an Ollama ``/api/embed`` response."""
-
-    embeddings: ReadOnly[list[list[float]]]
-    prompt_eval_count: ReadOnly[NotRequired[int]]
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
