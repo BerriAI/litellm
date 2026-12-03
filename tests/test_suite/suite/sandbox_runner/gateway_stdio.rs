@@ -134,7 +134,6 @@ pub(crate) fn inputs(rig: &RunnerRig) -> Arc<Inputs> {
     })
 }
 
-
 /// Inputs of a shared server: one process for every caller, whatever principal the call carries.
 pub(crate) struct SharedInputs(Inputs);
 

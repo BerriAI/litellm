@@ -739,3 +739,112 @@ fn a_responses_answer_becomes_an_assistant_message_with_tool_calls() {
     assert_eq!(reply.usage.prompt_tokens, 7);
     assert_eq!(reply.usage.completion_tokens, 3);
 }
+
+/// The named SSE events of a streamed Responses loop, as `(event name, data)` in order.
+async fn named_events(reply: ToolLoopReply) -> Vec<(String, Value)> {
+    let ToolLoopReply::Stream(frames) = reply else {
+        panic!("the loop was streamed");
+    };
+    frames
+        .collect::<Vec<_>>()
+        .await
+        .iter()
+        .filter_map(|frame| {
+            let text = std::str::from_utf8(frame).ok()?;
+            let mut name = None;
+            let mut data = None;
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("event: ") {
+                    name = Some(value.to_owned());
+                } else if let Some(value) = line.strip_prefix("data: ") {
+                    data = serde_json::from_str::<Value>(value).ok();
+                }
+            }
+            Some((name?, data?))
+        })
+        .collect()
+}
+
+async fn responses_stream(rig: &Rig) -> Vec<(String, Value)> {
+    rig.stub
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(calling_message(&["c1"]));
+    let body = json!({
+        "model": "chat",
+        "input": "hello",
+        "stream": true,
+        "tools": [{ "type": "mcp", "server_url": "litellm_proxy", "require_approval": "never" }],
+    });
+    let mcp = ScriptedMcp::new("secret-result");
+    let reply = service(rig, &mcp)
+        .serve(
+            ToolWire::Responses,
+            principal_of(rig).await,
+            rig.inbound(body, &[]),
+        )
+        .await
+        .unwrap();
+    named_events(reply).await
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_streamed_responses_loop_emits_tool_events_then_output_items_and_completion() {
+    bounded(async {
+        let rig = stocked("mcp_loop_responses_stream", Setup::default()).await;
+        let events = responses_stream(&rig).await;
+        let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names.first().copied(),
+            Some("litellm.tool_call"),
+            "{names:?}"
+        );
+        let result = names
+            .iter()
+            .position(|name| *name == "litellm.tool_result")
+            .expect("the tool result event");
+        let item = names
+            .iter()
+            .position(|name| *name == "response.output_item.done")
+            .expect("the final output item");
+        assert!(
+            result < item,
+            "tool events come before the answer: {names:?}"
+        );
+        assert_eq!(names.last().copied(), Some("response.completed"));
+        assert_eq!(events[result].1["content"], "secret-result");
+        assert_eq!(events[result].1["withheld"], false);
+        let (_, completed) = events.last().unwrap();
+        assert_eq!(completed["response"]["status"], "completed");
+        assert_eq!(completed["response"]["object"], "response");
+        drained(&rig).await;
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn streamed_responses_tool_events_are_withheld_when_a_guardrail_is_bound() {
+    bounded(async {
+        let mut rig = stocked("mcp_loop_responses_stream_bound", Setup::default()).await;
+        guard_key(&mut rig).await;
+        let events = responses_stream(&rig).await;
+        let tool_events: Vec<&Value> = events
+            .iter()
+            .filter(|(name, _)| name.starts_with("litellm.tool_"))
+            .map(|(_, data)| data)
+            .collect();
+        assert_eq!(tool_events.len(), 2, "{events:?}");
+        for data in tool_events {
+            assert_eq!(data["withheld"], true);
+        }
+        let text = format!("{events:?}");
+        assert!(!text.contains("secret-result"), "the tool result leaked");
+        drained(&rig).await;
+        rig.close().await;
+    })
+    .await;
+}
