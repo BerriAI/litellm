@@ -23,14 +23,19 @@ const summary: WrappedSummary = {
   gateway_level: "single_model",
 };
 
-function proxy({ role = "proxy_admin", version = "1.103.0", usage = summary as WrappedSummary | WrappedStatus | null } = {}) {
+function proxy({
+  role = "proxy_admin",
+  version = "1.103.0",
+  usage = summary as WrappedSummary | WrappedStatus | null,
+} = {}) {
   const wrapped = vi.fn(() => Response.json(usage));
   const currentUser = vi.fn(() => Response.json({ user_id: "ada", user_email: "ada@example.com", user_role: role }));
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
     if (url.pathname.endsWith("/.well-known/litellm-ui-config")) return Response.json({});
     if (url.pathname === "/management/v1/users/me") return currentUser();
-    if (url.pathname === "/health/readiness/details") return Response.json({ db: "connected", litellm_version: version });
+    if (url.pathname === "/health/readiness/details")
+      return Response.json({ db: "connected", litellm_version: version });
     if (url.pathname === "/get/latest_release_info") return Response.json(null);
     if (url.pathname === "/wrapped/summary" && url.searchParams.get("year") === "2026") return wrapped();
     throw new Error(`Unexpected request: ${url}`);

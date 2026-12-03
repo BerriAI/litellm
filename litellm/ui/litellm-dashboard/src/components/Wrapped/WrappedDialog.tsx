@@ -86,11 +86,21 @@ function WrappedCard({
   return (
     <article className="w-full rounded-[22px] border border-[#282828] bg-[#0b0b0b] p-4 text-[#f3f1ea] sm:p-5">
       <div className="mb-3.5 flex items-center gap-4">
-        <Image src={monogram} alt="" width={80} height={80} unoptimized className="size-20 shrink-0 rounded-2xl bg-[#2f3dff]" />
+        <Image
+          src={monogram}
+          alt=""
+          width={80}
+          height={80}
+          unoptimized
+          className="size-20 shrink-0 rounded-2xl bg-[#2f3dff]"
+        />
         <div className="min-w-0">
-          <p className="text-4xl leading-none font-black tracking-tight">{t("usage.wrapped.cardTitle", { year: String(summary.year) })}</p>
+          <p className="text-4xl leading-none font-black tracking-tight">
+            {t("usage.wrapped.cardTitle", { year: String(summary.year) })}
+          </p>
           <p className="mt-2 break-words font-mono text-xs">
-            {`@${handle}`}{gateway && ` · ${gateway}`}
+            {`@${handle}`}
+            {gateway && ` · ${gateway}`}
           </p>
         </div>
       </div>
@@ -98,7 +108,9 @@ function WrappedCard({
       <div className="grid grid-cols-[1.25fr_1fr] gap-2.5">
         <div className={cn(tile, "bg-[#d4ff3f]")}>
           <p className={label}>{t("usage.wrapped.requests")}</p>
-          <p className="mt-1 text-3xl leading-none font-black tracking-tight sm:text-4xl">{compact.format(summary.total_requests)}</p>
+          <p className="mt-1 text-3xl leading-none font-black tracking-tight sm:text-4xl">
+            {compact.format(summary.total_requests)}
+          </p>
           <div className="mt-3 flex h-9 items-end gap-1" role="img" aria-label={t("usage.wrapped.monthlyRequests")}>
             {summary.monthly_requests.map((requests, index) => {
               const name = month.format(dateInYear(summary.year, String(index + 1).padStart(2, "0"), "01"));
@@ -107,7 +119,7 @@ function WrappedCard({
                   key={name}
                   title={`${name}: ${compact.format(requests)}`}
                   className="min-w-0 flex-1 rounded-sm bg-[#191d0d]"
-                  style={{ height: `${100 * requests / maxMonth}%` }}
+                  style={{ height: `${(100 * requests) / maxMonth}%` }}
                 />
               );
             })}
@@ -115,19 +127,28 @@ function WrappedCard({
         </div>
         <div className={cn(tile, "bg-[#ff52b4]")}>
           <p className={label}>{t("usage.wrapped.tokens")}</p>
-          <p className="mt-1 text-3xl leading-none font-black tracking-tight sm:text-4xl">{compact.format(summary.total_tokens)}</p>
+          <p className="mt-1 text-3xl leading-none font-black tracking-tight sm:text-4xl">
+            {compact.format(summary.total_tokens)}
+          </p>
           <p className="mt-2 text-xs font-bold">{t("usage.wrapped.routed")}</p>
         </div>
       </div>
       <div className={cn("mt-2.5 grid gap-2.5", showCache ? "grid-cols-3" : "grid-cols-2")}>
         <div className={cn(tile, "bg-[#cbb8ff]")}>
           <p className={label}>{t("usage.wrapped.topModel")}</p>
-          <p className="mt-2 text-sm leading-tight font-black [overflow-wrap:anywhere] sm:text-base">{summary.top_model ?? t("usage.wrapped.unattributed")}</p>
+          <p className="mt-2 text-sm leading-tight font-black [overflow-wrap:anywhere] sm:text-base">
+            {summary.top_model ?? t("usage.wrapped.unattributed")}
+          </p>
         </div>
         <div className={cn(tile, "bg-[#ff6b1f]")}>
           <p className={label}>{t("usage.wrapped.peakDay")}</p>
           <p className="mt-2 text-lg leading-tight font-black">{peakDateFormat.format(peak)}</p>
-          <p className="mt-1 text-xs font-bold">{t("usage.wrapped.requestCount", { count: summary.peak_day.requests, formatted: compact.format(summary.peak_day.requests) })}</p>
+          <p className="mt-1 text-xs font-bold">
+            {t("usage.wrapped.requestCount", {
+              count: summary.peak_day.requests,
+              formatted: compact.format(summary.peak_day.requests),
+            })}
+          </p>
         </div>
         {showCache && (
           <div className={cn(tile, "bg-[#2f3dff] text-white")}>
@@ -162,7 +183,9 @@ function WrappedCard({
         </div>
         <div className="rounded-xl bg-[#161616] p-2.5">
           <dt className={label}>{t("usage.wrapped.busiestWeekday")}</dt>
-          <dd className="mt-1 text-lg font-black">{weekdays[summary.busiest_weekday as keyof typeof weekdays] ?? summary.busiest_weekday}</dd>
+          <dd className="mt-1 text-lg font-black">
+            {weekdays[summary.busiest_weekday as keyof typeof weekdays] ?? summary.busiest_weekday}
+          </dd>
         </div>
         {!hideSpend && (
           <div className="rounded-xl bg-[#161616] p-2.5">
@@ -206,7 +229,9 @@ function WrappedCard({
           <Image src={monogram} alt="" width={18} height={18} unoptimized className="rounded bg-[#2f3dff]" />
           {t("usage.wrapped.open")}
         </span>
-        <span className="text-[#aaa8a1]">{t("usage.wrapped.version", { version })} · {summary.year}</span>
+        <span className="text-[#aaa8a1]">
+          {t("usage.wrapped.version", { version })} · {summary.year}
+        </span>
       </footer>
     </article>
   );
@@ -287,7 +312,11 @@ export function WrappedDialog({
               {t("usage.wrapped.releaseNotes")}
             </a>
           )}
-          <Button variant="outline" className="mt-auto w-full border-[#555] bg-transparent text-[#f3f1ea] hover:bg-[#262626] hover:text-white" onClick={() => onOpenChange(false)}>
+          <Button
+            variant="outline"
+            className="mt-auto w-full border-[#555] bg-transparent text-[#f3f1ea] hover:bg-[#262626] hover:text-white"
+            onClick={() => onOpenChange(false)}
+          >
             {t("usage.wrapped.close")}
           </Button>
         </div>

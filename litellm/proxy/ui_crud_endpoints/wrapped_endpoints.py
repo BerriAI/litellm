@@ -1,4 +1,5 @@
-from asyncio import Task, create_task, sleep, timeout
+import sys
+from asyncio import Task, create_task, sleep
 from calendar import monthrange
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
@@ -21,6 +22,15 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
 from litellm.types.llms.base import LiteLLMBaseModel
+
+if sys.version_info >= (3, 11):
+    from asyncio import timeout
+
+    _AsyncTimeoutError: Final = TimeoutError
+else:
+    from asyncio import TimeoutError as _AsyncTimeoutError
+
+    from async_timeout import timeout
 
 router: Final = APIRouter()
 
@@ -305,7 +315,7 @@ async def _load_summary(database: PrismaClient, year: int) -> tuple[str, int]:
                 end = date(year, month, monthrange(year, month)[1])
                 if not await _merge_chunk(database, start, end, merged):
                     merged.partial = True
-    except TimeoutError:
+    except _AsyncTimeoutError:
         merged.partial = True
     summary: Final = WrappedSummary.from_usage(year, tuple(merged.rows.values()), merged.partial)
     body: Final = summary.model_dump_json() if summary is not None else _PARTIAL if merged.partial else "null"
@@ -355,7 +365,7 @@ async def _refresh_summary(
         try:
             async with timeout(_REDIS_SECONDS):
                 await lock.release_lock(lock_key)
-        except TimeoutError:
+        except _AsyncTimeoutError:
             verbose_proxy_logger.warning("LiteLLM Wrapped lock will expire in Redis")
 
 
@@ -385,7 +395,7 @@ class _WrappedRefresh:
         key: Final = f"{scope}:{year}"
         try:
             cached: Final = await _cached_summary(database, key, redis)
-        except (RedisCircuitBreakerOpenError, RedisError, OSError):
+        except (RedisCircuitBreakerOpenError, RedisError, OSError, _AsyncTimeoutError):
             verbose_proxy_logger.warning("LiteLLM Wrapped shared cache is unavailable")
             return _PREPARING
         if cached is not None:

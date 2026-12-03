@@ -52,7 +52,8 @@ function useWrappedSummary(scope: string | null, connected: boolean) {
       query.state.data && "status" in query.state.data ? 0 : 5 * 60 * 1000,
     refetchInterval: (query: { state: { data?: WrappedSummary | WrappedStatus | null; dataUpdateCount: number } }) => {
       const { data, dataUpdateCount } = query.state;
-      return data && "status" in data && data.status === "preparing" && dataUpdateCount < 9 ? 30_000 : false;
+      if (!data || !("status" in data)) return false;
+      return data.status === "preparing" && dataUpdateCount < 9 ? 30_000 : false;
     },
     retry: false,
   } as const;
@@ -78,9 +79,11 @@ function useWrappedRecap(accessToken: string | null) {
   const { data: health } = useHealthReadinessDetails(adminToken);
   const { data: release } = useLatestReleaseInfo(adminToken);
   const version = health?.litellm_version;
-  const scope = adminToken && admin?.user_id && version ? JSON.stringify([getProxyBaseUrl(), admin.user_id, version]) : null;
+  const scope =
+    adminToken && admin?.user_id && version ? JSON.stringify([getProxyBaseUrl(), admin.user_id, version]) : null;
   const summary = useWrappedSummary(scope, health?.db === "connected");
-  if (!scope || !summary || !admin || !version) return null;
+  if (!admin || !version) return null;
+  if (!scope || !summary) return null;
   if ("status" in summary) return summary;
   return {
     storageKey: `litellm:wrapped:${scope}`,

@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.ui_crud_endpoints import wrapped_endpoints
 from litellm.proxy.ui_crud_endpoints.wrapped_endpoints import _REFRESH, router
 
 
@@ -188,6 +189,18 @@ async def test_wrapped_splits_timed_out_chunks_and_keeps_a_partial_summary(monke
     payload: Final = response.json()
     assert payload["partial"] is True and payload["total_requests"] == 8
     assert payload["top_clients"] == [{"name": "Editor", "requests": 12}, {"name": "Other", "requests": 10}]
+
+
+@pytest.mark.asyncio
+async def test_wrapped_reports_partial_when_refresh_expires_before_first_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    database: Final = _UsageDatabase(())
+    database.allow_read.clear()
+    monkeypatch.setattr(proxy_server, "prisma_client", _Gateway(read_db=database))
+    monkeypatch.setattr(wrapped_endpoints, "_REFRESH_SECONDS", 0)
+
+    response: Final = await _prepared()
+
+    assert (response.status_code, response.json()) == (200, {"status": "partial"})
 
 
 @pytest.mark.asyncio
