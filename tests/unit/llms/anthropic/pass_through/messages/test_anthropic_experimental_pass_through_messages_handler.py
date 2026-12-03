@@ -3661,15 +3661,12 @@ async def test_emulated_deferred_tools_stream_the_loaded_tool_call_under_its_own
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model_info, search_result",
-    [
-        ({"deferred_tools": "passthrough"}, "Loaded tool mcp__weather__get_forecast.Tool loaded."),
-        ({"deferred_tools": "drop"}, "Tool loaded."),
-    ],
+    "model_info",
+    [{"deferred_tools": "passthrough"}, {"deferred_tools": "drop"}],
     ids=["passthrough", "drop"],
 )
-async def test_a_chat_backend_reads_which_tools_a_passthrough_tool_search_loaded(
-    model_info: Mapping[str, object], search_result: str, monkeypatch: pytest.MonkeyPatch
+async def test_a_chat_backend_reads_which_tools_a_tool_search_loaded(
+    model_info: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
@@ -3682,7 +3679,9 @@ async def test_a_chat_backend_reads_which_tools_a_passthrough_tool_search_loaded
     ]
     assert len(search_results) == 1
     content: Final = search_results[0]["content"]
-    assert (content if isinstance(content, str) else "".join(part["text"] for part in content)) == search_result
+    assert (content if isinstance(content, str) else "".join(part["text"] for part in content)) == (
+        "Loaded tool mcp__weather__get_forecast.Tool loaded."
+    )
 
 
 @pytest.mark.asyncio
