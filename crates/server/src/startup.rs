@@ -1251,7 +1251,10 @@ async fn start(
         adaptive,
         seats: Arc::clone(&auth),
         smart: serving.as_ref().map_or_else(
-            || Arc::new(litellm_app::router::smart::hook::NoSmartRouting) as Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
+            || {
+                Arc::new(litellm_app::router::smart::hook::NoSmartRouting)
+                    as Arc<dyn litellm_app::router::smart::hook::SmartRouting>
+            },
             |serving| Arc::clone(&serving.services.smart),
         ),
         test_routing_timeout: cfg.smart_routing.test_routing_timeout,
@@ -2043,6 +2046,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             sealer: Arc::clone(&team_sealer) as Arc<dyn litellm_ports::blob::ChunkSealer>,
             adaptive,
             baseline_counter,
+            fingerprint_key: pricing_wiring::baseline_fingerprint_key(&*identity.subkeys()),
         }),
     });
     p8.models().connect(&services);

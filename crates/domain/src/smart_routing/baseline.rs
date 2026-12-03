@@ -6,6 +6,7 @@
 //! `extra_body` envelope, the capture is bounded, and what is stored about a comparison is a
 //! digest and counts.
 
+use crate::cache::prefix::CountedCachePlan;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -352,6 +353,7 @@ pub mod reason {
     pub const UNSUPPORTED_SETTINGS: &str = "unsupported_baseline_settings";
     pub const TOKEN_COUNT_TIMEOUT: &str = "token_count_timeout";
     pub const TOKEN_COUNT_UNAVAILABLE: &str = "token_count_unavailable";
+    pub const FINGERPRINT_KEY_UNAVAILABLE: &str = "cache_fingerprint_key_unavailable";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -399,6 +401,9 @@ pub struct Observation {
     pub usage: Option<ObservedUsage>,
     /// The input tokens the baseline request counts to.
     pub baseline_input_tokens: Option<u64>,
+    /// The cache plan of the baseline request with the token count of the whole request and of
+    /// every breakpoint prefix; `None` when the request has none counted.
+    pub cache_plan: Option<CountedCachePlan>,
 }
 
 impl Observation {
@@ -421,6 +426,7 @@ impl Observation {
             baseline_digest: None,
             usage: None,
             baseline_input_tokens: None,
+            cache_plan: None,
         }
     }
 

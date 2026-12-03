@@ -1868,6 +1868,10 @@ pub(crate) struct SmartRoutingParts<'a> {
     /// Counts the input tokens of the baseline request through the baseline deployment's provider.
     pub(crate) baseline_counter:
         Arc<dyn litellm_app::router::smart::baseline_recorder::BaselineCounter>,
+    /// The key the cache plan of a baseline request is fingerprinted under (the prompt-cache
+    /// fingerprint subkey); `None` when it cannot be derived, which makes every comparison
+    /// uncertain.
+    pub(crate) fingerprint_key: Option<zeroize::Zeroizing<[u8; 32]>>,
 }
 
 /// Step 0 of the pipeline (design §8.24.1): one strategy per profile kind. With
@@ -1891,6 +1895,7 @@ pub(crate) fn smart_routing(
         sealer,
         adaptive,
         baseline_counter,
+        fingerprint_key,
     } = parts;
     if !cfg.routing.smart_enabled {
         return Arc::new(NoSmartRouting);
@@ -1943,6 +1948,7 @@ pub(crate) fn smart_routing(
             litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore::new(pools),
             snapshot.clone(),
             baseline_counter,
+            fingerprint_key,
         );
     Arc::new(
         SmartRuntime::new(strategies)
