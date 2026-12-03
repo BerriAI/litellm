@@ -31,17 +31,17 @@ _EXPECTED_ENDPOINTS: Final = {
     "rerank": False,
 }
 NODECODE_MODELS: Final = tuple(sorted(name for name in litellm.model_cost if name.startswith("nodecode/")))
-# Nodecode bills every token 50% less from Friday 00:00 to Monday 00:00 Amsterdam time. Read on 2026-12-02 from
+# Nodecode bills every token 50% less from Saturday 00:00 to Monday 00:00 Amsterdam time. Read on 2026-12-03 from
 # https://nodecode.ai/docs/pricing
 _WEEKDAY_MOMENTS: Final = {
-    "thu 23:59 cet": datetime(2026, 12, 3, 22, 59, tzinfo=timezone.utc),
+    "fri 23:59 cet": datetime(2026, 12, 4, 22, 59, tzinfo=timezone.utc),
     "mon 00:00 cet": datetime(2026, 12, 6, 23, 0, tzinfo=timezone.utc),
-    "thu 23:59 cest": datetime(2026, 7, 2, 21, 59, tzinfo=timezone.utc),
+    "fri 23:59 cest": datetime(2026, 7, 3, 21, 59, tzinfo=timezone.utc),
 }
 _WEEKEND_MOMENTS: Final = {
-    "fri 00:00 cet": datetime(2026, 12, 3, 23, 0, tzinfo=timezone.utc),
+    "sat 00:00 cet": datetime(2026, 12, 4, 23, 0, tzinfo=timezone.utc),
     "sun 23:59 cet": datetime(2026, 12, 6, 22, 59, tzinfo=timezone.utc),
-    "fri 00:00 cest": datetime(2026, 7, 2, 22, 0, tzinfo=timezone.utc),
+    "sat 00:00 cest": datetime(2026, 7, 3, 22, 0, tzinfo=timezone.utc),
 }
 
 
@@ -294,7 +294,7 @@ def test_nodecode_cyber_long_prompt_cached_input_costs_four_times_more_and_half_
 @pytest.mark.parametrize(
     ("started", "finished", "off_peak"),
     (
-        (_WEEKDAY_MOMENTS["thu 23:59 cet"], _WEEKEND_MOMENTS["fri 00:00 cet"] + timedelta(minutes=30), False),
+        (_WEEKDAY_MOMENTS["fri 23:59 cet"], _WEEKEND_MOMENTS["sat 00:00 cet"] + timedelta(minutes=30), False),
         (_WEEKEND_MOMENTS["sun 23:59 cet"], _WEEKDAY_MOMENTS["mon 00:00 cet"] + timedelta(minutes=30), True),
     ),
     ids=("started before the weekend", "started before monday"),
