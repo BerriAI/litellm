@@ -403,7 +403,7 @@ async def _reconcile_budget_reservation_for_counter_update(
         reconcile_budget_reservation,
     )
 
-    reserved_counter_keys: Final = get_reserved_counter_keys(budget_reservation=budget_reservation)
+    reserved_counter_keys: Final[set[str]] = get_reserved_counter_keys(budget_reservation=budget_reservation)
     try:
         pending: Final = await reconcile_budget_reservation(
             budget_reservation=budget_reservation,
