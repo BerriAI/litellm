@@ -9318,24 +9318,39 @@ _SLICED_RESPONSES_INPUT: Final = cast(
 )
 
 
+_VERTEX_GEMINI_ENDPOINTS: Final = (
+    pytest.param("1234567890123", "vertex_ai", {"base_model": "vertex_ai/gemini-4-argon"}, True, id="endpoint"),
+    pytest.param(
+        "1234567890123",
+        "vertex_ai",
+        {"model_info": {"base_model": "vertex_ai/gemini-4-argon"}},
+        True,
+        id="endpoint_model_info",
+    ),
+    pytest.param("1234567890", "vertex_ai", {"api_base": "http://10.96.32.8"}, True, id="private_service_connect"),
+)
+
+
 @pytest.mark.parametrize(
-    ("model", "custom_llm_provider", "keeps_slices"),
+    ("model", "custom_llm_provider", "route_params", "keeps_slices"),
     [
-        ("gemini-4-argon", "gemini", True),
-        ("gemini-4-argon", "vertex_ai", True),
-        ("mistral-large-latest", "mistral", False),
-        ("llama-3.3-70b-versatile", "groq", False),
-        ("claude-sonnet-5-5", "vertex_ai", False),
+        ("gemini-4-argon", "gemini", {}, True),
+        ("gemini-4-argon", "vertex_ai", {}, True),
+        *_VERTEX_GEMINI_ENDPOINTS,
+        ("mistral-large-latest", "mistral", {}, False),
+        ("llama-3.3-70b-versatile", "groq", {}, False),
+        ("claude-sonnet-5-5", "vertex_ai", {}, False),
     ],
 )
 def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
-    model: str, custom_llm_provider: str, keeps_slices: bool
+    model: str, custom_llm_provider: str, route_params: dict[str, object], keeps_slices: bool
 ) -> None:
     request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
         model=model,
         input=_SLICED_RESPONSES_INPUT,
         responses_api_request={},
         custom_llm_provider=custom_llm_provider,
+        **route_params,
     )
     file_part, image_part, audio_part = request["messages"][0]["content"]
     assert file_part["file"]["file_data"] == "data:application/pdf;base64,JVBERg=="
@@ -9354,41 +9369,37 @@ def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
     ("model", "custom_llm_provider"),
     [("gemini-4-argon", "gemini"), ("claude-sonnet-5-5", "anthropic")],
 )
-def test_responses_bridge_drops_slice_values_that_are_not_objects(model: str, custom_llm_provider: str) -> None:
-    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-        model=model,
-        input=cast(
-            ResponseInputParam,
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_file",
-                            "file_data": "data:application/pdf;base64,JVBERg==",
-                            "document_metadata": "2-3",
-                        },
-                        {
-                            "type": "input_image",
-                            "image_url": "data:audio/wav;base64,c291bmQ=",
-                            "audio_metadata": ["60s"],
-                        },
-                        {
-                            "type": "input_audio",
-                            "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": "60s-90s"},
-                            "audio_metadata": "60s-90s",
-                        },
-                    ],
-                }
-            ],
+@pytest.mark.parametrize(
+    "media_item",
+    [
+        pytest.param(
+            {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "document_metadata": "2-3"},
+            id="input_file",
         ),
-        responses_api_request={},
-        custom_llm_provider=custom_llm_provider,
-    )
-    file_part, image_part, audio_part = request["messages"][0]["content"]
-    assert file_part["file"] == {"file_data": "data:application/pdf;base64,JVBERg=="}
-    assert image_part["image_url"] == {"url": "data:audio/wav;base64,c291bmQ=", "detail": "auto"}
-    assert audio_part == {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}}
+        pytest.param(
+            {"type": "input_image", "image_url": "data:audio/wav;base64,c291bmQ=", "audio_metadata": ["60s"]},
+            id="input_image",
+        ),
+        pytest.param(
+            {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": "60s"}},
+            id="inside-input_audio",
+        ),
+        pytest.param(
+            {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}, "audio_metadata": "60s"},
+            id="beside-input_audio",
+        ),
+    ],
+)
+def test_responses_bridge_answers_400_on_a_slice_that_is_not_an_object(
+    model: str, custom_llm_provider: str, media_item: dict[str, object]
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match="Invalid Responses media content"):
+        LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input=cast(ResponseInputParam, [{"role": "user", "content": [media_item]}]),
+            responses_api_request={},
+            custom_llm_provider=custom_llm_provider,
+        )
 
 
 def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
@@ -9408,15 +9419,16 @@ def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
 
 
 @pytest.mark.parametrize(
-    ("model", "custom_llm_provider", "keeps_slices"),
+    ("model", "custom_llm_provider", "route_params", "keeps_slices"),
     [
-        ("gemini-4-argon", "gemini", True),
-        ("mistral-small-latest", "mistral", False),
-        ("gpt-6-luna", "openai", False),
+        ("gemini-4-argon", "gemini", {}, True),
+        *_VERTEX_GEMINI_ENDPOINTS,
+        ("mistral-small-latest", "mistral", {}, False),
+        ("gpt-6-luna", "openai", {}, False),
     ],
 )
 def test_responses_bridge_replays_stored_slices_only_to_gemini_models(
-    model: str, custom_llm_provider: str, keeps_slices: bool
+    model: str, custom_llm_provider: str, route_params: dict[str, object], keeps_slices: bool
 ) -> None:
     stored_media: Final = [
         {
@@ -9442,6 +9454,7 @@ def test_responses_bridge_replays_stored_slices_only_to_gemini_models(
         input=request_input,
         responses_api_request={"previous_response_id": "resp_stored"},
         custom_llm_provider=custom_llm_provider,
+        **route_params,
     )
     request: Final = asyncio.run(
         LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
@@ -9450,6 +9463,7 @@ def test_responses_bridge_replays_stored_slices_only_to_gemini_models(
             instructions=None,
             session_lookup=session_lookup,
             request_input=request_input,
+            request_kwargs=route_params,
         )
     )
 

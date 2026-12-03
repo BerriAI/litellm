@@ -1583,6 +1583,26 @@ class GeminiMediaSource:
     spreadsheet_metadata: Mapping[str, object] | None = None
     audio_metadata: Mapping[str, object] | None = None
     max_download_bytes: int | None = None
+    malformed_slices: tuple[str, ...] = ()
+
+
+def _malformed_slices(fields: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(key for key in keys if fields.get(key) is not None and as_str_mapping(fields.get(key)) is None)
+
+
+def require_well_formed_slices(
+    source: GeminiMediaSource, *, model: str | None, custom_llm_provider: str, drop_params: bool
+) -> GeminiMediaSource:
+    if not source.malformed_slices or drop_params:
+        return source
+    raise litellm.BadRequestError(
+        message=(
+            f"{', '.join(source.malformed_slices)} on media must be an object. "
+            "Fix them, remove them, or set drop_params=True."
+        ),
+        model=model or "",
+        llm_provider=custom_llm_provider,
+    )
 
 
 def gemini_tool_media_needs_download(source: GeminiMediaSource) -> bool:
@@ -1644,6 +1664,7 @@ def _gemini_url_media_source(url: str, fields: Mapping[str, object]) -> GeminiMe
         video_metadata=as_str_mapping(fields.get("video_metadata")),
         inline_in_tool_result=True,
         audio_metadata=as_str_mapping(fields.get("audio_metadata")),
+        malformed_slices=_malformed_slices(fields, ("video_metadata", "audio_metadata")),
     )
 
 
@@ -1688,6 +1709,7 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
             ),
             format=audio_mime,
             audio_metadata=as_str_mapping(audio_fields.get("audio_metadata")),
+            malformed_slices=_malformed_slices(audio_fields, ("audio_metadata",)),
         )
     if content_type not in ("file", "input_file"):
         return None
@@ -1712,6 +1734,9 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         document_metadata=as_str_mapping(file.get("document_metadata")),
         spreadsheet_metadata=as_str_mapping(file.get("spreadsheet_metadata")),
         audio_metadata=as_str_mapping(file.get("audio_metadata")),
+        malformed_slices=_malformed_slices(
+            file, ("video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata")
+        ),
     )
 
 
@@ -1740,11 +1765,14 @@ def _gemini_tool_media_part(
                 llm_provider=custom_llm_provider or "gemini",
             )
         return None
+    checked_source: Final = require_well_formed_slices(
+        source, model=model, custom_llm_provider=custom_llm_provider or "gemini", drop_params=drop_params
+    )
     vertex: Final = custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
     vertex_nested: Final = nested and vertex
     kept_source: Final = (
         vertex_supported_media_source(
-            source,
+            checked_source,
             in_tool_result=nested,
             is_video_url=content.get("type") == "video_url",
             model=model,
@@ -1752,7 +1780,7 @@ def _gemini_tool_media_part(
             drop_params=drop_params,
         )
         if vertex
-        else source
+        else checked_source
     )
     inline_only: Final = nested and not vertex_nested and not source.url.startswith(GEMINI_FILES_API_URI_PREFIXES)
     if inline_only and (source.url.startswith("gs://") or gemini_fetches_url_itself(source.url)):

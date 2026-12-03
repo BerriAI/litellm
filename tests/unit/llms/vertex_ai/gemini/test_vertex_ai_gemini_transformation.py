@@ -636,6 +636,58 @@ def test_tool_result_audio_slice_reaches_gemini_and_is_dropped_on_vertex_under_d
     ]
 
 
+def _media_message_history(role: str, media: Mapping[str, object]) -> list[AllMessageValues]:
+    return cast(
+        list[AllMessageValues],
+        [{"role": "user", "content": [media]}]
+        if role == "user"
+        else [_MEDIA_TOOL_CALL, {"role": "tool", "tool_call_id": "call_media", "content": [media]}],
+    )
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    ("media", "field", "malformed"),
+    [
+        pytest.param({"type": "file", "file": {"file_data": _SOUND_DATA_URL}}, "audio_metadata", "60s", id="file-audio"),
+        pytest.param(
+            {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERg=="}},
+            "document_metadata",
+            "2-3",
+            id="file-document",
+        ),
+        pytest.param({"type": "file", "file": {"file_data": _CLIP_DATA_URL}}, "video_metadata", "5s", id="file-video"),
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": _SOUND_DATA_URL}}, "audio_metadata", ["60s"], id="image_url"
+        ),
+        pytest.param(
+            {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}},
+            "audio_metadata",
+            "60s",
+            id="input_audio",
+        ),
+    ],
+)
+def test_a_slice_that_is_not_an_object_answers_400_unless_drop_params_drops_it(
+    role: str, provider: str, media: dict[str, Mapping[str, object]], field: str, malformed: object
+) -> None:
+    media_key: Final = str(media["type"])
+    sliced_media: Final = {**media, media_key: {**media[media_key], field: malformed}}
+
+    def convert(part: Mapping[str, object], drop_params: bool) -> list[ContentType]:
+        return gemini_convert_messages_with_history(
+            _media_message_history(role, part),
+            model="gemini-4-argon",
+            litellm_params={"drop_params": drop_params},
+            custom_llm_provider=provider,
+        )
+
+    with pytest.raises(litellm.BadRequestError, match=f"{field} on media must be an object"):
+        convert(sliced_media, drop_params=False)
+    assert convert(sliced_media, drop_params=True) == convert(media, drop_params=True)
+
+
 @pytest.mark.parametrize("role", ["user", "tool"])
 def test_responses_video_content_layers_reach_gemini(role: str) -> None:
     uri: Final = "https://generativelanguage.googleapis.com/v1beta/files/clip"

@@ -77,6 +77,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     invalid_type_message,
     is_present_non_string,
     is_unhashable_value_behind,
+    message_without_gemini_slices,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     EMPTY_TEXT_PLACEHOLDER,
@@ -110,6 +111,7 @@ from litellm.llms.snowflake.chat.transformation import is_snowflake_claude_model
 from litellm.responses.bridge_check import (
     chat_target_accepts_reasoning_summary,
     empty_user_turn_for_model_turn_end,
+    target_uses_gemini_converter,
 )
 from litellm.responses.litellm_completion_transformation.session_handler import (
     ResponsesSessionHandler,
@@ -359,7 +361,6 @@ _RESPONSES_FILE_KEYS: Final = (
     "video_metadata",
     *sorted(GEMINI_FILE_INSPECTION_KEYS),
 )
-_GEMINI_ONLY_MEDIA_KEYS: Final = frozenset({"video_metadata", *GEMINI_FILE_INSPECTION_KEYS})
 _MessageT = TypeVar("_MessageT")
 _MediaT = TypeVar("_MediaT")
 _InputItemT = TypeVar("_InputItemT")
@@ -395,14 +396,6 @@ def _validate_responses_media(adapter: TypeAdapter[_MediaT], value: object) -> _
         ) from exc
 
 
-def _without_malformed_slices(fields: Mapping[str, object]) -> Mapping[str, object]:
-    return {
-        key: value
-        for key, value in fields.items()
-        if key not in GEMINI_FILE_INSPECTION_KEYS or as_str_mapping(value) is not None
-    }
-
-
 def _s3_bucket_owner_field(url: object, bucket_owner: object) -> Mapping[str, object]:
     is_s3_url: Final = isinstance(url, str) and is_s3_uri(url)
     return {"bucket_owner": bucket_owner} if is_s3_url and bucket_owner is not None else {}
@@ -421,7 +414,7 @@ def _responses_image_part(item: Mapping[str, object]) -> _ResponsesImagePart:
     )
     detail: Final = fields.get("detail") or item.get("detail")
     video_metadata: Final = fields.get("video_metadata") or item.get("video_metadata")
-    audio_metadata: Final = as_str_mapping(fields.get("audio_metadata") or item.get("audio_metadata"))
+    audio_metadata: Final = fields.get("audio_metadata") or item.get("audio_metadata")
     url: Final = (fields.get("url") if isinstance(source, Mapping) else source) or ""
     image_url: Final = _validate_responses_media(
         _IMAGE_URL_ADAPTER,
@@ -443,9 +436,7 @@ def _responses_image_part(item: Mapping[str, object]) -> _ResponsesImagePart:
 
 def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     nested: Final = _validate_responses_media(_STR_KEY_DICT_ADAPTER, item["file"]) if "file" in item else {}
-    fields: Final = _without_malformed_slices(
-        {**nested, **{key: value for key, value in item.items() if key != "file" and value is not None}}
-    )
+    fields: Final = {**nested, **{key: value for key, value in item.items() if key != "file" and value is not None}}
     file_id: Final = fields.get("file_id") or fields.get("file_url")
     media_format: Final = fields.get("format") or fields.get("mime_type") or fields.get("content_type")
     file: Final = _validate_responses_media(
@@ -464,17 +455,6 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     )
 
 
-def _responses_audio_part(item: Mapping[str, object]) -> ChatCompletionAudioObject:
-    audio: Final = as_str_mapping(item.get("input_audio"))
-    return _validate_responses_media(
-        _AUDIO_PART_ADAPTER,
-        {
-            **_without_malformed_slices(item),
-            **({"input_audio": _without_malformed_slices(audio)} if audio is not None else {}),
-        },
-    )
-
-
 def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | None:
     kind: Final = item.get("type")
     if kind in ("input_image", "image_url", "computer_screenshot") and any(key in item for key in ("image_url", "url")):
@@ -482,7 +462,7 @@ def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | 
         image_url: Final = image["image_url"]
         return image if (image_url if isinstance(image_url, str) else image_url["url"]) else None
     if kind == "input_audio" and "input_audio" in item:
-        return _responses_audio_part(item)
+        return _validate_responses_media(_AUDIO_PART_ADAPTER, item)
     if kind in ("input_file", "file"):
         nested: Final = item.get("file")
         declared: Final = any(
@@ -1258,45 +1238,8 @@ def _message_fields(message: object) -> Mapping[str, object] | None:
     return _STR_KEY_DICT_ADAPTER.validate_python(message) if isinstance(message, dict) else None
 
 
-def _chat_config_reads_gemini_slices(chat_config: object) -> bool:
-    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
-
-    return isinstance(chat_config, VertexGeminiConfig)
-
-
-def _without_slice_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in fields.items() if key not in _GEMINI_ONLY_MEDIA_KEYS}
-
-
-def _media_without_gemini_slices(media: object) -> object:
-    fields: Final = as_str_mapping(media)
-    return media if fields is None else _without_slice_keys(fields)
-
-
-def _part_without_gemini_slices(part: object) -> object:
-    fields: Final = as_str_mapping(part)
-    media_key: Final = None if fields is None else fields.get("type")
-    if fields is None or media_key not in ("file", "image_url", "input_audio"):
-        return part
-    return {**_without_slice_keys(fields), media_key: _media_without_gemini_slices(fields.get(media_key))}
-
-
-def _without_gemini_slices(message: _MessageT) -> _MessageT:
-    fields: Final = _message_fields(message)
-    content: Final = None if fields is None else fields.get("content")
-    if fields is None or not isinstance(content, list):
-        return message
-    return cast(  # cast-ok: the same message with Gemini-only slice fields removed from its media parts
-        _MessageT,
-        {
-            **fields,
-            "content": [_part_without_gemini_slices(part) for part in _OBJECT_LIST_ADAPTER.validate_python(content)],
-        },
-    )
-
-
 def _history_for_slices(history: Sequence[SessionMessage], reads_gemini_slices: bool) -> Sequence[SessionMessage]:
-    return history if reads_gemini_slices else tuple(map(_without_gemini_slices, history))
+    return history if reads_gemini_slices else tuple(map(message_without_gemini_slices, history))
 
 
 def _without_tool_block_marks(message: _MessageT) -> _MessageT:
@@ -1782,9 +1725,9 @@ class LiteLLMCompletionResponsesConfig:
         )
         if malformed_field_error is not None:
             raise malformed_field_error
-        reads_gemini_slices: Final = _chat_config_reads_gemini_slices(_resolved_chat_config(model, custom_llm_provider))
+        reads_gemini_slices: Final = target_uses_gemini_converter(model, custom_llm_provider, request_kwargs)
         bridged_messages: Final = [
-            *(converted_messages if reads_gemini_slices else map(_without_gemini_slices, converted_messages)),
+            *(converted_messages if reads_gemini_slices else map(message_without_gemini_slices, converted_messages)),
             *empty_user_turn_for_model_turn_end(
                 input[-1] if isinstance(input, list) and input else None,
                 converted_messages,
@@ -2054,7 +1997,7 @@ class LiteLLMCompletionResponsesConfig:
         route: Final = CompletionRoute(model=model, custom_llm_provider=provider)
         session_history: Final = _history_for_slices(
             chat_completion_session.get("messages") or [],
-            _chat_config_reads_gemini_slices(_resolved_chat_config(model, provider)),
+            target_uses_gemini_converter(model, provider, request_kwargs),
         )
         if previous_response_id and not session_history and not input_stands_alone:
             raise previous_response_not_found(previous_response_client_ids or (previous_response_id,), model, provider)
@@ -3339,7 +3282,7 @@ class LiteLLMCompletionResponsesConfig:
         if part_type == "input_file":
             return dict(_responses_file_part(fields))
         if part_type == "input_audio":
-            return dict(_responses_audio_part(fields))
+            return dict(_validate_responses_media(_AUDIO_PART_ADAPTER, fields))
         if part_type == "refusal":
             refusal: Final = fields.get("refusal")
             return dict(OpenAIChatCompletionTextObject(type="text", text=refusal)) if isinstance(refusal, str) else None

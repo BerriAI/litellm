@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     gemini_media_source,
     gemini_tool_media_needs_download,
     get_thought_signature_from_tool,
+    require_well_formed_slices,
     response_schema_prompt,
     skip_unfetched_media,
 )
@@ -1134,9 +1135,12 @@ def _gemini_history_media_part(
                 )
             raise Exception("Unknown file type. Please pass in a file_id or file_data")
         return None
+    checked_source: Final = require_well_formed_slices(
+        source, model=model, custom_llm_provider=provider, drop_params=drop_params
+    )
     sent_source: Final = (
         vertex_supported_media_source(
-            source,
+            checked_source,
             in_tool_result=False,
             is_video_url=content.get("type") == "video_url",
             model=model,
@@ -1144,7 +1148,7 @@ def _gemini_history_media_part(
             drop_params=drop_params,
         )
         if custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
-        else source
+        else checked_source
     )
     try:
         part: Final = encode_gemini_media_source(
