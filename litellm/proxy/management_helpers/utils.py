@@ -202,16 +202,21 @@ async def validate_budget_windows_update(db: object, budget_id: str) -> None:
         )
 
 
-_METADATA_BUDGET_REFERENCES: Final = """SELECT EXISTS (
+_UNRELATED_BUDGET_REFERENCES: Final = """SELECT EXISTS (
     SELECT 1 FROM "LiteLLM_TeamTable" WHERE metadata->>'team_member_budget_id' = $1
     UNION ALL SELECT 1 FROM "LiteLLM_VerificationToken" WHERE metadata->>'end_user_budget_id' = $1
+    UNION ALL SELECT 1 FROM "LiteLLM_CustomerOrganizationTable" WHERE $1 = ANY(budget_template_ids)
+    UNION ALL SELECT 1 FROM "LiteLLM_Config"
+        WHERE param_name LIKE '%budget_group_ids' AND position($1 in param_value::text) > 0
 ) AS referenced"""
 
 
-async def budget_is_named_as_default(db: object, budget_id: str) -> bool:
-    """Whether a team, key, or proxy setting names the budget as a default for members or end users."""
+async def budget_is_named_outside_its_relations(db: object, budget_id: str) -> bool:
+    """Whether a default, a budget catalog, or an organization's templates name the budget without a foreign key."""
     reader: Final = require_attributes(db, _BudgetReferenceReader, "query_raw")
-    rows: Final = _BUDGET_REFERENCE_ROWS.validate_python(await reader.query_raw(_METADATA_BUDGET_REFERENCES, budget_id))
+    rows: Final = _BUDGET_REFERENCE_ROWS.validate_python(
+        await reader.query_raw(_UNRELATED_BUDGET_REFERENCES, budget_id)
+    )
     return litellm.max_end_user_budget_id == budget_id or any(row.get("referenced") is True for row in rows)
 
 

@@ -1132,6 +1132,51 @@ def test_project_update_copies_budget_row_shared_with_another_project(gateway: G
         ]
 
 
+def test_concurrent_project_budget_edits_on_a_shared_row_all_land_on_one_copy(gateway: Gateway) -> None:
+    edits: Final[tuple[dict[str, JsonValue], ...]] = (
+        {"max_budget": 9},
+        {"rpm_limit": 7},
+        {"tpm_limit": 700},
+        {"max_parallel_requests": 3},
+    )
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        team_a: Final = scenario.team(models=[model])
+        team_b: Final = scenario.team(models=[model])
+        shared_budget: Final = scenario.budget(max_budget=50, rpm_limit=40)
+        scenario.project(team_b, budget_id=shared_budget, models=[model])
+        copies_cleanup: Final = scenario.cleanups.enter_context(ExitStack())
+        edited_project: Final = scenario.project(team_a, budget_id=shared_budget, models=[model])
+        shared_before: Final = _budget_rows(shared_budget)
+
+        with ThreadPoolExecutor(max_workers=len(edits)) as pool:
+            responses: Final = tuple(
+                pool.map(
+                    lambda edit: gateway.request("POST", "/project/update", {"project_id": edited_project, **edit}),
+                    edits,
+                )
+            )
+        copies: Final = read_rows(
+            'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE created_at >= %s AND budget_id <> %s',
+            (object_value(shared_before[0]["row"])["created_at"], shared_budget),
+        )
+        own_budget: Final = string_value(_project_rows(edited_project)[0]["budget_id"])
+        for copy in copies:
+            copies_cleanup.callback(scenario.delete_budget, string_value(copy["budget_id"]))
+
+        assert [response.status_code for response in responses] == [200] * len(edits), [r.text for r in responses]
+        assert _budget_rows(shared_budget) == shared_before, "an edit rewrote the row another project shares"
+        own_row: Final = object_value(_budget_rows(own_budget)[0]["row"])
+        assert {
+            field: own_row[field] for field in ("max_budget", "rpm_limit", "tpm_limit", "max_parallel_requests")
+        } == {
+            "max_budget": 9,
+            "rpm_limit": 7,
+            "tpm_limit": 700,
+            "max_parallel_requests": 3,
+        }
+
+
 @pytest.mark.covers("mgmt.project.delete.attached_key_refusal_preserves_state")
 def test_project_delete_with_attached_key_refuses_and_preserves_state(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
