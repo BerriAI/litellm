@@ -42,7 +42,7 @@ def test_claude_code_and_codex_share_one_team_budget(gateway: Gateway, scenario:
             seconds=70,
         )
         assert info["spend"] == cost
-        gateway.post("/budget/update", {"budget_id": budget, "max_budget": cost / 2})
+        gateway.post("/budget/scope/update", {"scope_id": scope, "max_budget": cost / 2})
         blocked: Final = gateway.request("POST", path, body, key=key, headers={"User-Agent": "codex_cli_rs/1.0"})
         assert blocked.status_code == 422, blocked.text
         assert scope in blocked.text

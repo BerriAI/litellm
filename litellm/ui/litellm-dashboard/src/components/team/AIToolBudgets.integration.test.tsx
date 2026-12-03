@@ -94,12 +94,13 @@ it("saves the per-member default as a scope grouped by user with the chosen rese
 });
 
 it("shows a member their spend against the team default, then saves an override for that member only", async () => {
-  const teamDefault = scope("default", ["claude-code"], {
+  const perMember: Partial<Scope> = {
     group_by: ["user_id"],
     max_budget: 0.135,
     spend: 0.4,
     by_user: { alice: 0.150023, bob: 0.25 },
-  });
+  };
+  const teamDefault = scope("default", ["claude-code"], perMember);
   const writes = stubScopes(
     [teamDefault],
     [teamDefault, scope("override", ["claude-code"], { max_budget: 0.2, spend: 0.150023 }, ["alice"])],

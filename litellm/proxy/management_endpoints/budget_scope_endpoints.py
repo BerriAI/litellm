@@ -186,7 +186,8 @@ async def create_scope(data: ScopeChange, actor: _Admin) -> ScopeView:
 
 @router.post("/update")
 async def update_scope(data: ScopeUpdate, actor: _Admin) -> ScopeView:
-    """Update a scope's request match, grouping, or associated budget."""
+    """Update a scope's request match, grouping, or limit. Limit fields change the linked budget,
+    so every scope sharing that budget gets the new limit."""
     current: Final = await _get(data.scope_id)
     match: Final = current.match if data.match is None else _validate_match(data.match)
     group: Final = _group_by(current.group_by if data.group_by is None else data.group_by, match)
@@ -195,32 +196,45 @@ async def update_scope(data: ScopeUpdate, actor: _Admin) -> ScopeView:
         await _require_owner(match)
     anchor_type, anchor_id = match.anchor()
     db: Final = _db()
-    if data.max_budget is not None or data.budget_duration is not None:
-        raise HTTPException(status_code=400, detail="Update limits through /budget/update.")
-    budget_rows: Final = await db.query_raw(
-        'SELECT max_budget, budget_duration FROM "LiteLLM_BudgetTable" WHERE budget_id = $1', budget_id
+    changes_limit: Final = data.max_budget is not None or data.budget_duration is not None
+    if changes_limit and data.budget_id is not None:
+        raise HTTPException(status_code=400, detail="Provide budget_id or limit fields, not both.")
+    async with db.tx() as tx:
+        budget: Final = await tx.litellm_budgettable.find_unique(where={"budget_id": budget_id})
+        if budget is None:
+            raise HTTPException(status_code=404, detail="Budget not found.")
+        limit: Final = budget.max_budget if data.max_budget is None else data.max_budget
+        duration: Final = budget.budget_duration if data.budget_duration is None else data.budget_duration
+        validate_scope_limit(limit, duration)
+        if changes_limit:
+            await tx.execute_raw(
+                'UPDATE "LiteLLM_BudgetTable" SET max_budget = $2, budget_duration = $3, updated_by = $4, '
+                "updated_at = CURRENT_TIMESTAMP WHERE budget_id = $1",
+                budget_id,
+                limit,
+                duration,
+                actor,
+            )
+        await tx.execute_raw(
+            'UPDATE "LiteLLM_BudgetScope" SET budget_id = $2, anchor_type = $3, anchor_id = $4, match = $5::jsonb, '
+            "group_by = ARRAY(SELECT jsonb_array_elements_text($6::jsonb)), updated_by = $7, "
+            "updated_at = CURRENT_TIMESTAMP WHERE scope_id = $1",
+            data.scope_id,
+            budget_id,
+            anchor_type,
+            anchor_id,
+            match.model_dump_json(exclude_none=True),
+            safe_dumps(group),
+            actor,
+        )
+    sharing: Final = await db.query_raw(SCOPE_SELECT + " WHERE s.budget_id = $1", budget_id) if changes_limit else ()
+    await evict_scope_teams(
+        (
+            *current.match.team_id,
+            *match.team_id,
+            *(team for row in sharing for team in ScopePolicy.model_validate(row).match.team_id),
+        )
     )
-    budget: Final = budget_rows[0] if budget_rows else None
-    if budget is None:
-        raise HTTPException(status_code=404, detail="Budget not found.")
-    limit: Final = budget.get("max_budget")
-    duration: Final = budget.get("budget_duration")
-    validate_scope_limit(
-        float(limit) if isinstance(limit, (int, float)) else None, duration if isinstance(duration, str) else None
-    )
-    await db.execute_raw(
-        'UPDATE "LiteLLM_BudgetScope" SET budget_id = $2, anchor_type = $3, anchor_id = $4, match = $5::jsonb, '
-        "group_by = ARRAY(SELECT jsonb_array_elements_text($6::jsonb)), updated_by = $7, updated_at = CURRENT_TIMESTAMP "
-        "WHERE scope_id = $1",
-        data.scope_id,
-        budget_id,
-        anchor_type,
-        anchor_id,
-        match.model_dump_json(exclude_none=True),
-        safe_dumps(group),
-        actor,
-    )
-    await evict_scope_teams((*current.match.team_id, *match.team_id))
     return await _view(await _get(data.scope_id))
 
 

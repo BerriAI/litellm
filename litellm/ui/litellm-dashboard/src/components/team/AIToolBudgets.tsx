@@ -71,7 +71,7 @@ const toBudgets = (scopes: readonly Scope[], userId?: string): Budget[] =>
       budget_duration: source.budget_duration,
       budget_reset_at: source.resets_at,
     };
-    if (userId === undefined) return [{ ...shared, spend: team?.spend ?? 0, max_budget: team?.max_budget ?? null }];
+    if (userId === undefined) return [{ ...shared, spend: source.spend, max_budget: team?.max_budget ?? null }];
     return [
       {
         ...shared,
@@ -101,6 +101,9 @@ const saveScope = (
   }
   const max_budget = limit ?? existing?.max_budget;
   if (max_budget === undefined) return Promise.resolve();
+  if (existing && existing.max_budget === max_budget && existing.budget_duration === budget_duration) {
+    return Promise.resolve();
+  }
   return unwrap(
     existing
       ? backgroundFetchClient.POST("/budget/scope/update", {
@@ -350,15 +353,16 @@ export function AIToolBudgets({ teamId, userId }: { teamId: string; userId?: str
   const budgets = { ...scopes, data: scopes.data && toBudgets(scopes.data, userId) };
   const pools = userId === undefined ? (scopes.data ?? []).filter(isPool) : [];
   const refresh = () => queryClient.invalidateQueries({ queryKey: query.queryKey });
-  const update = useMutation({
+  const updateOptions = {
     mutationFn: (body: BudgetUpdate) => saveBudget(scopes.data ?? [], teamId, userId, body),
     onSuccess: () => {
       setEditing(undefined);
       toast.success(t("teams.aiToolBudgets.saved"));
     },
-    onError: (error) => toast.fromError(error),
+    onError: (error: unknown) => toast.fromError(error),
     onSettled: refresh,
-  });
+  };
+  const update = useMutation(updateOptions);
   const removePool = useMutation({
     mutationFn: (scopeId: string) =>
       unwrap(backgroundFetchClient.POST("/budget/scope/delete", { body: { scope_ids: [scopeId] } })),

@@ -3705,7 +3705,7 @@ class DBSpendUpdateWriter:
 
         endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
         user_id: Final = payload["user"]
-        ai_tool: Final = (payload["ai_tool"] if "ai_tool" in payload else None) or ""
+        ai_tool: Final = payload.get("ai_tool") or ""
         daily_transaction_key: Final = safe_dumps(
             (
                 payload["team_id"],
