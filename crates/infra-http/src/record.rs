@@ -21,7 +21,9 @@ pub const REDACTED: &str = "<redacted>";
 
 const NON_UTF8: &str = "<non-utf8>";
 
-/// Header names whose values are credentials or account identifiers (lowercase).
+/// Header names whose values are credentials or account identifiers (lowercase). A header value
+/// an adapter marked sensitive (`HeaderValue::set_sensitive`) is redacted whatever its name, so a
+/// credential header a deployment names itself never reaches a recording.
 const SENSITIVE_HEADERS: [&str; 13] = [
     "authorization",
     "proxy-authorization",
@@ -255,7 +257,7 @@ fn redact_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = headers
         .iter()
         .map(|(name, value)| {
-            let shown = if is_sensitive_header(name.as_str()) {
+            let shown = if value.is_sensitive() || is_sensitive_header(name.as_str()) {
                 REDACTED
             } else {
                 value.to_str().unwrap_or(NON_UTF8)

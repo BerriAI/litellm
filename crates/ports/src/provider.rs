@@ -18,6 +18,7 @@ use litellm_domain::catalog::beta_headers::Placement;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::ids::RequestId;
 pub use litellm_domain::jobs::JobTerminal;
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
@@ -479,6 +480,22 @@ pub struct Call<'a, Req> {
     /// The caller's session id (never a generated one): it picks the pod of a K8s Service endpoint.
     pub session_id: Option<&'a str>,
     pub client_headers: ClientHeaders,
+}
+
+tokio::task_local! {
+    static CALL_REQUEST: RequestId;
+}
+
+/// Runs the provider call `work` as part of the gateway request `request_id`, so an exchange
+/// recorder inside the outbound path can tag what it writes. Outside this scope nothing is
+/// recorded.
+pub async fn within_request<F: std::future::Future>(request_id: RequestId, work: F) -> F::Output {
+    CALL_REQUEST.scope(request_id, work).await
+}
+
+/// The gateway request the running provider call belongs to; `None` outside [`within_request`].
+pub fn request_in_scope() -> Option<RequestId> {
+    CALL_REQUEST.try_with(|request_id| *request_id).ok()
 }
 
 pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamError>>;

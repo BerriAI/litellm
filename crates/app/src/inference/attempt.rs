@@ -22,6 +22,7 @@ use litellm_ports::billing::{OperationKey, SettleOutcome};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
     Call, DeploymentView, Outcome, Protocol, ProviderId, signature_family, upstream_model_of,
+    within_request,
 };
 use litellm_ports::telemetry::{
     DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS, RoutingEvent, StatusClass,
@@ -1077,7 +1078,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 session_id: f.controls.session_id.as_deref(),
                 client_headers: f.client_headers.clone(),
             };
-            let outcome = port.chat(chat_call).await?;
+            let outcome = within_request(f.request_id, port.chat(chat_call)).await?;
             return bridge.open::<E>(outcome, f.streaming, &svc.effort, &svc.metrics);
         }
         let call = Call {
@@ -1097,7 +1098,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .get(&ProviderId(prepared.row.provider.clone()))
             .and_then(|ports| E::invoke(ports, call));
         match invoked {
-            Some(future) => match future.await? {
+            Some(future) => match within_request(f.request_id, future).await? {
                 Outcome::Complete(resp, usage) if !f.streaming => {
                     span.record(
                         "gen_ai.usage.input_tokens",
