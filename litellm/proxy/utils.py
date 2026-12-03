@@ -139,6 +139,7 @@ from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.dual_cache import LimitedSizeOrderedDict
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import (
+    BlockedPiiEntityError,
     GuardrailRaisedException,
     RejectedRequestError,
     SensitiveDataRouteException,
@@ -173,6 +174,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.llms import load_guardrail_translation_mappings
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -278,6 +280,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.router_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
 from litellm.router_utils.common_utils import resolve_model_group_alias
 from litellm.router_utils.deployment_pricing import pricing_models
 from litellm.router_utils.pattern_match_deployments import PatternMatchRouter
@@ -293,6 +296,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointT
 from litellm.types.proxy.policy_engine.pipeline_types import PipelineExecutionResult
 from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
+    TextCompletionStreamWrapper,
     add_configured_callback_to_specific_event,
     get_base_model_from_metadata,
 )
@@ -1615,6 +1619,7 @@ def _call_type_for_route(route: str | None, *, method: str | None = None) -> str
 
 
 _PROXY_ONLY_LLM_API_ERRORS: Final = (HTTPException, ProxyException, GuardrailRaisedException)
+_STREAM_REFUSAL_ERRORS: Final = (*_PROXY_ONLY_LLM_API_ERRORS, BlockedPiiEntityError)
 _PROXY_ONLY_ERROR_LOGGED_FIELDS: Final = frozenset(
     {"model", "messages", "input", "prompt", "user", "stream", "litellm_call_id"}
 )
@@ -4760,6 +4765,7 @@ class ProxyLogging:
         # Merge model-level guardrails before checking which guardrails to run
         request_data = check_and_merge_model_level_guardrails(data=request_data, llm_router=llm_router)
 
+        upstream: Final = cast(AsyncIterable[object], response)  # cast-ok: the hook's response parameter is untyped
         current_response = response
         stream_needs_translation: Final = ProxyLogging._stream_requires_guardrail_translation(user_api_key_dict)
 
@@ -4838,7 +4844,7 @@ class ProxyLogging:
             raise
         except Exception as e:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
-            if not ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, e):
+            if not ProxyLogging.bill_stream_ended_by_proxy_error(request_data, upstream, e):
                 ProxyLogging.fire_deferred_stream_logging(request_data)
             raise
 
@@ -5132,6 +5138,38 @@ class ProxyLogging:
             asyncio.create_task(_deferred_cb(*_args))
 
     _fire_deferred_stream_logging = fire_deferred_stream_logging
+
+    @staticmethod
+    def bill_stream_ended_by_proxy_error(request_data: Mapping[str, object], stream: object, error: Exception) -> bool:
+        """Bill a stream a proxy-side refusal ended on its failure row. Returns False when a parked success dispatch
+        should still be flushed by the caller."""
+        if ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, error):
+            return True
+        ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream, error)
+        return False
+
+    @staticmethod
+    def _record_cut_stream_usage_for_failure(
+        request_data: Mapping[str, object], stream: object, error: Exception
+    ) -> None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if not isinstance(error, _STREAM_REFUSAL_ERRORS) or not isinstance(logging_obj, Logging):
+            return
+        if getattr(logging_obj, "_on_deferred_stream_complete", None) is None:
+            return
+        if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
+            return
+        ProxyLogging._record_partial_stream_usage(stream)
+
+    @staticmethod
+    def _record_partial_stream_usage(stream: object) -> None:
+        match stream:
+            case CustomStreamWrapper() | TextCompletionStreamWrapper():
+                stream.record_partial_usage_for_failure()
+            case HiddenParamsAsyncIteratorWrapper(inner=inner):
+                ProxyLogging._record_partial_stream_usage(inner)
+            case _:
+                return
 
     @staticmethod
     def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:

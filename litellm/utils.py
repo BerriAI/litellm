@@ -8094,11 +8094,18 @@ class TextCompletionStreamWrapper:
         model,
         stream_options: dict | None = None,
         custom_llm_provider: str | None = None,
+        source_stream: CustomStreamWrapper | TextCompletionStreamWrapper | None = None,
     ):
         self.completion_stream = completion_stream
+        self.source_stream: Final = source_stream
         self.model = model
         self.stream_options = stream_options
         self.custom_llm_provider = custom_llm_provider
+
+    def record_partial_usage_for_failure(self) -> None:
+        if self.source_stream is None:
+            return
+        self.source_stream.record_partial_usage_for_failure()
 
     def __iter__(self):
         return self
