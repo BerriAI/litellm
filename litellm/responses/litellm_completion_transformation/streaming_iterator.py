@@ -39,7 +39,7 @@ from litellm.responses.litellm_completion_transformation.tool_search import (
     build_tool_search_call,
     has_server_tool_search,
     is_anthropic_tool_search_use,
-    provider_builds_anthropic_request,
+    provider_replays_thinking_in_order,
 )
 from litellm.responses.litellm_completion_transformation.tool_search_results import (
     build_tool_search_output,
@@ -138,9 +138,9 @@ def _web_search_status(web_search_call: object) -> object:
     return fields.get("status") if fields is not None else attribute_or_none(web_search_call, "status")
 
 
-def _builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
+def _replays_thinking_in_order(model: str, custom_llm_provider: str | None) -> bool:
     try:
-        return provider_builds_anthropic_request(model, custom_llm_provider)
+        return provider_replays_thinking_in_order(model, custom_llm_provider)
     except litellm.exceptions.BadRequestError:
         return False
 
@@ -232,7 +232,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._tool_search_call_ids: frozenset[str] = frozenset()
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
-        self._route_builds_anthropic_request: bool | None = None
+        self._route_replays_thinking_in_order: bool | None = None
         self._rolled_message_slots: tuple[tuple[str, int], ...] = ()
         self._rolled_reasoning_slots: tuple[tuple[str, int], ...] = ()
         self._rolled_runs: ThinkingTextLayout = ()
@@ -1320,9 +1320,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
 
     def _replays_runs_in_order(self) -> bool:
-        if self._route_builds_anthropic_request is None:
-            self._route_builds_anthropic_request = _builds_anthropic_request(self.model, self.custom_llm_provider)
-        return self._route_builds_anthropic_request
+        if self._route_replays_thinking_in_order is None:
+            self._route_replays_thinking_in_order = _replays_thinking_in_order(self.model, self.custom_llm_provider)
+        return self._route_replays_thinking_in_order
 
     def _close_segment(self, *web_searches: SearchRun) -> None:
         segment_text: Final = self._segment_text()

@@ -23,6 +23,7 @@ _WEB_SEARCH_RESULTS_KEY: Final = "web_search_results"
 _PLAIN_DELTA_PROVIDER_FIELDS: Final = frozenset(
     {
         "thinking_blocks",
+        "reasoningContent",
         "citation",
         "input_transformations",
         "stop_reason",
