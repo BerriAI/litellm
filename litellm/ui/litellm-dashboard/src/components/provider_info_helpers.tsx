@@ -176,6 +176,7 @@ export enum Providers {
   PETALS = "Petals",
   PG_VECTOR = "Pg Vector",
   PREDIBASE = "Predibase",
+  PrimaLabs = "PrimaLabs",
   Qwen_AI_Platform = "Qianwen AI Platform",
   QwenCloud = "QwenCloud",
   RECRAFT = "Recraft",
@@ -314,6 +315,7 @@ export const provider_map: Record<string, string> = {
   PETALS: "petals",
   PG_VECTOR: "pg_vector",
   PREDIBASE: "predibase",
+  PrimaLabs: "primalabs",
   Qwen_AI_Platform: "qwen_ai_platform",
   QwenCloud: "qwencloud",
   RECRAFT: "recraft",
@@ -544,6 +546,7 @@ const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.BIGMODEL]: "bigmodel/glm-5.3",
   [Providers.RESETDATA]: "resetdata/zai/glm-5.3",
   [Providers.ZeroGPU]: "zerogpu/gpt-oss-120b",
+  [Providers.PrimaLabs]: "primalabs/primalabs-ai/Kimi-K3.1-Pro",
 };
 
 export const getPlaceholder = (selectedProvider: string): string => {
