@@ -12897,20 +12897,17 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
 
 
-async def _usage_counted_within_the_last_minute(
-    monkeypatch: pytest.MonkeyPatch, router: Router
-) -> tuple[int | None, int | None]:
-    """The router keys usage by wall-clock minute, so a count written just before a minute ends is read from the
-    minute before."""
+async def _usage_counted_within_the_last_minute(monkeypatch: pytest.MonkeyPatch, router: Router) -> tuple[int, int]:
+    """The router keys usage by wall-clock minute and counts the request when it starts and its tokens when it
+    settles, so a call that runs across the turn of a minute leaves each half in a different minute."""
     from litellm.router_rust.surface import model_info
 
     this_minute: Final = await router.get_model_group_usage("m")
-    if this_minute != (None, None):
-        return this_minute
     a_minute_ago: Final = model_info.get_utc_datetime() - datetime.timedelta(minutes=1)
     with monkeypatch.context() as patched:
         patched.setattr(model_info, "get_utc_datetime", lambda: a_minute_ago)
-        return await router.get_model_group_usage("m")
+        last_minute: Final = await router.get_model_group_usage("m")
+    return (this_minute[0] or 0) + (last_minute[0] or 0), (this_minute[1] or 0) + (last_minute[1] or 0)
 
 
 def _apply_stream_usage_tracking(
