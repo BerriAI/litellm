@@ -3,6 +3,8 @@
 //! Delete each file once the SDK covers its path. The rest of the Google login reaches this module
 //! only through the functions below.
 
+#[cfg(feature = "fips")]
+mod aws_source;
 mod certificate_source;
 mod executable_source;
 mod external_account_authorized_user;
@@ -81,4 +83,25 @@ pub(crate) fn impersonated_at(
     Arc::new(token::Compat(Arc::new(
         impersonation::CustomImpersonation::new(source, url, lifetime_seconds, environment),
     )))
+}
+
+/// In the fips build, the login of the external account `sdk` holds when its `credential_source`
+/// is AWS, which reqsign signs with AWS-LC, or `None` for any other account.
+#[cfg(feature = "fips")]
+pub(crate) fn aws_source(
+    sdk: &crate::identity::SdkJson,
+    environment: &Arc<dyn GoogleEnvironment>,
+) -> Option<Arc<dyn GcpTokenSource>> {
+    aws_source::external_account(sdk, environment)
+}
+
+/// In the fips build, the login a credentials file (`configured`) names when Google's Rust SDK
+/// would sign an AWS request for it, which reqsign signs with AWS-LC, or `None` for any other
+/// file.
+#[cfg(feature = "fips")]
+pub(crate) fn aws_source_shared(
+    configured: &serde_json::Value,
+    environment: Arc<dyn GoogleEnvironment>,
+) -> Option<Result<Arc<dyn GcpTokenSource>, GoogleLoginFailure>> {
+    aws_source::shared(configured, environment)
 }

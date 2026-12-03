@@ -74,6 +74,7 @@ struct Generated {
 pub(super) struct CustomImpersonation {
     source: Arc<dyn GcpTokenSource>,
     url: String,
+    delegates: Option<Vec<String>>,
     lifetime_seconds: u64,
     held: HeldToken,
     environment: Arc<dyn GoogleEnvironment>,
@@ -89,10 +90,17 @@ impl CustomImpersonation {
         Self {
             source,
             url: url.to_owned(),
+            delegates: None,
             lifetime_seconds: lifetime_seconds.unwrap_or(DEFAULT_LIFETIME_SECONDS),
             held: HeldToken::default(),
             environment,
         }
+    }
+
+    /// The same impersonation through the `delegates` an impersonated service account file names.
+    #[cfg(feature = "fips")]
+    pub(super) fn with_delegates(self, delegates: Option<Vec<String>>) -> Self {
+        Self { delegates, ..self }
     }
 
     /// `impersonated_credentials.Credentials._update_token`: one `generateAccessToken` call, a
@@ -116,7 +124,7 @@ impl CustomImpersonation {
             .post(&self.url)
             .bearer_auth(bearer.expose())
             .json(&GenerateAccessToken {
-                delegates: None,
+                delegates: self.delegates.clone(),
                 scope: [CLOUD_PLATFORM_SCOPE],
                 lifetime: format!("{}s", self.lifetime_seconds),
             })

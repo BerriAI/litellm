@@ -771,6 +771,10 @@ mod tests {
     #[rstest]
     #[case::file(file_source, "granted", "subject_token=file-subject")]
     #[case::url(url_source, "granted", "subject_token=url-subject")]
+    #[cfg_attr(
+        feature = "fips",
+        ignore = "the fips build reads AWS metadata only at AWS's hosts, see only_the_standard_build_reads_aws_metadata_off_aws_s_hosts"
+    )]
     #[case::aws_metadata(aws_metadata_source, "granted", "subject_token=%257B")]
     #[case::impersonated(impersonating_source, "impersonated", "subject_token=file-subject")]
     #[case::explicit_aws(explicit_aws, "granted", "subject_token=%257B%2522headers%2522")]
@@ -798,6 +802,37 @@ mod tests {
         assert_eq!(login.token.expose(), token);
         let exchanges = google.sent_to("/token");
         assert!(exchanges[0].body.contains(subject), "{exchanges:?}");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn only_the_standard_build_reads_aws_metadata_off_aws_s_hosts(#[future] google: Google) {
+        let google = google.await;
+        let account = aws_metadata_source(&google, Path::new("/"));
+
+        let login = auth(at(&google))
+            .login(Some(account.to_string()), Some("p".into()))
+            .await;
+
+        let outcome = login
+            .map(|login| login.token.expose().to_owned())
+            .map_err(|error| {
+                let failure = failure(error);
+                (failure.exception, failure.message)
+            });
+        let fips = cfg!(feature = "fips");
+        assert_eq!(
+            outcome,
+            match fips {
+                true => Err((
+                    PythonException::Refresh,
+                    "Vertex: Google refused or could not complete the token refresh.".to_owned()
+                )),
+                false => Ok("granted".to_owned()),
+            }
+        );
+        assert_eq!(google.sent_to("/aws/credentials").is_empty(), fips);
+        assert_eq!(google.sent_to("/token").is_empty(), fips);
     }
 
     #[rstest]
@@ -1671,5 +1706,347 @@ mod tests {
             *errors.0.lock().unwrap(),
             [format!("{LOAD_FAILED}Could not resolve project_id")]
         );
+    }
+
+    /// The fips build's AWS source, which reqsign signs with AWS-LC.
+    #[cfg(feature = "fips")]
+    mod fips_aws_source {
+        use aws_lc_rs::{digest, hmac};
+
+        use super::*;
+        use crate::constants::CLOUD_PLATFORM_SCOPE;
+
+        /// The machine's AWS settings, which reqsign reads through the login's environment.
+        const AWS_ENV: [(&str, &str); 4] = [
+            ("AWS_REGION", "ap-fake-9"),
+            ("AWS_ACCESS_KEY_ID", "AKIDFAKEENV"),
+            ("AWS_SECRET_ACCESS_KEY", "fake-env-secret"),
+            ("AWS_SESSION_TOKEN", "fake+session/token="),
+        ];
+        const REFRESH_FAILED: &str =
+            "Vertex: Google refused or could not complete the token refresh.";
+        const IAM_SCOPE: &str = "https://www.googleapis.com/auth/iam";
+
+        fn aws_environment(google: &Google, env: &[(&'static str, &str)]) -> FakeEnvironment {
+            FakeEnvironment {
+                env: env
+                    .iter()
+                    .map(|(name, value)| (*name, (*value).to_owned()))
+                    .collect(),
+                ..at(google)
+            }
+        }
+
+        /// An AWS source at AWS's own metadata hosts, which the login never asks when the
+        /// environment names the region and the credentials.
+        fn aws_on_its_hosts(google: &Google) -> Value {
+            merged(
+                external_account(
+                    google,
+                    json!({
+                        "environment_id": "aws1",
+                        "region_url": "http://169.254.169.254/latest/meta-data/placement/availability-zone",
+                        "url": "http://169.254.169.254/latest/meta-data/iam/security-credentials",
+                    }),
+                ),
+                json!({"subject_token_type": "urn:ietf:params:aws:token-type:aws4_request"}),
+            )
+        }
+
+        fn impersonating_at(google: &Google, account: &str) -> String {
+            format!(
+                "{}/v1/projects/-/serviceAccounts/{account}@p.iam.gserviceaccount.com:generateAccessToken",
+                google.url
+            )
+        }
+
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+
+        fn mac(key: &[u8], data: &str) -> Vec<u8> {
+            hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data.as_bytes())
+                .as_ref()
+                .to_vec()
+        }
+
+        /// The fields of the STS exchange's form body.
+        fn form(body: &str) -> BTreeMap<String, String> {
+            url::form_urlencoded::parse(body.as_bytes())
+                .into_owned()
+                .collect()
+        }
+
+        /// The signature a subject token's Authorization header claims, and the one SigV4 gives
+        /// its request with `secret`, computed here with AWS-LC from the headers it signed.
+        fn signatures(subject: &Value, secret: &str) -> (String, String) {
+            let headers: BTreeMap<String, String> = subject["headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|header| {
+                    (
+                        header["key"].as_str().unwrap().to_lowercase(),
+                        header["value"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            let (credential, signed) = headers["authorization"]
+                .strip_prefix("AWS4-HMAC-SHA256 Credential=")
+                .unwrap()
+                .split_once(", SignedHeaders=")
+                .unwrap();
+            let (signed, claimed) = signed.split_once(", Signature=").unwrap();
+            let scope = credential.split_once('/').unwrap().1;
+            let url = url::Url::parse(subject["url"].as_str().unwrap()).unwrap();
+            let canonical_headers: String = signed
+                .split(';')
+                .map(|name| format!("{name}:{}\n", headers[name]))
+                .collect();
+            let canonical = format!(
+                "{}\n{}\n{}\n{canonical_headers}\n{signed}\n{}",
+                subject["method"].as_str().unwrap(),
+                url.path(),
+                url.query().unwrap_or_default(),
+                headers["x-amz-content-sha256"],
+            );
+            let to_sign = format!(
+                "AWS4-HMAC-SHA256\n{}\n{scope}\n{}",
+                headers["x-amz-date"],
+                hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
+            );
+            let key = scope
+                .split('/')
+                .fold(format!("AWS4{secret}").into_bytes(), |key, part| {
+                    mac(&key, part)
+                });
+            (claimed.to_owned(), hex(&mac(&key, &to_sign)))
+        }
+
+        #[rstest]
+        #[case::vertex_credentials(false, None, CLOUD_PLATFORM_SCOPE, "granted")]
+        #[case::application_default_file(true, None, CLOUD_PLATFORM_SCOPE, "granted")]
+        #[case::impersonated(false, Some("sa"), IAM_SCOPE, "impersonated")]
+        #[tokio::test]
+        async fn the_fips_build_signs_an_aws_source_through_reqsign(
+            #[future] google: Google,
+            #[case] from_file: bool,
+            #[case] impersonated: Option<&str>,
+            #[case] sts_scope: &str,
+            #[case] token: &str,
+        ) {
+            let google = google.await;
+            let mut account = aws_on_its_hosts(&google);
+            if let Some(name) = impersonated {
+                account["service_account_impersonation_url"] =
+                    impersonating_at(&google, name).into();
+            }
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("adc.json");
+            std::fs::write(&path, account.to_string()).unwrap();
+            let mut environment = aws_environment(&google, &AWS_ENV);
+            if from_file {
+                environment.env.insert(
+                    "GOOGLE_APPLICATION_CREDENTIALS",
+                    path.to_str().unwrap().into(),
+                );
+            }
+
+            let login = auth(environment)
+                .login((!from_file).then(|| account.to_string()), Some("p".into()))
+                .await
+                .unwrap();
+
+            assert_eq!(login.token.expose(), token);
+            let exchange = form(&google.sent_to("/token")[0].body);
+            assert_eq!(exchange["scope"], sts_scope);
+            assert_eq!(exchange["audience"], POOL_AUDIENCE);
+            let subject: Value = serde_json::from_str(&exchange["subject_token"]).unwrap();
+            assert_eq!(
+                subject["url"],
+                "https://sts.ap-fake-9.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"
+            );
+            let header = |name: &str| {
+                subject["headers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|header| header["key"] == name)
+                    .map(|header| header["value"].clone())
+            };
+            assert_eq!(
+                header("x-amz-security-token"),
+                Some(json!("fake+session/token="))
+            );
+            assert_eq!(
+                header("x-goog-cloud-target-resource"),
+                Some(json!(POOL_AUDIENCE))
+            );
+            assert!(
+                header("Authorization")
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .is_some_and(|value| value.contains("Credential=AKIDFAKEENV/")
+                        && value.contains("/ap-fake-9/sts/aws4_request")),
+                "{subject}"
+            );
+            let (claimed, computed) = signatures(&subject, "fake-env-secret");
+            assert_eq!(claimed, computed, "{subject}");
+            if impersonated.is_some() {
+                let generated = &google.sent_to(
+                    "/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+                )[0];
+                assert_eq!(generated.authorization.as_deref(), Some("Bearer granted"));
+            }
+        }
+
+        #[rstest]
+        #[case::aws_ipv4("169.254.169.254", true)]
+        #[case::aws_ipv6("[fd00:ec2::254]", false)]
+        #[case::live_rig("metadata.f5.test", false)]
+        #[case::loopback("127.0.0.1", false)]
+        #[case::localhost("localhost", false)]
+        #[tokio::test]
+        async fn the_fips_build_reads_aws_metadata_only_at_169_254_169_254(
+            #[future] google: Google,
+            #[case] host: &str,
+            #[case] read: bool,
+        ) {
+            let google = google.await;
+            let mut account = aws_on_its_hosts(&google);
+            account["credential_source"]["region_url"] =
+                format!("http://{host}/latest/meta-data/placement/availability-zone").into();
+            account["credential_source"]["url"] =
+                format!("http://{host}/latest/meta-data/iam/security-credentials").into();
+
+            let login = auth(aws_environment(&google, &AWS_ENV))
+                .login(Some(account.to_string()), Some("p".into()))
+                .await;
+
+            match read {
+                true => assert_eq!(login.unwrap().token.expose(), "granted"),
+                false => {
+                    let failure = failure(login.unwrap_err());
+                    assert_eq!(
+                        (failure.exception, failure.message.as_str()),
+                        (PythonException::Refresh, REFRESH_FAILED)
+                    );
+                }
+            }
+            assert_eq!(google.sent_to("/token").len(), usize::from(read));
+        }
+
+        #[rstest]
+        #[case::no_region(
+            &AWS_ENV[1..],
+            |_: &Google, account: &mut Value| account["credential_source"]["region_url"] = Value::Null,
+            None,
+            PythonException::Refresh,
+            REFRESH_FAILED
+        )]
+        #[case::metadata_off_aws_s_hosts(
+            &AWS_ENV[..1],
+            |_: &Google, account: &mut Value| account["credential_source"]["url"] = "http://metadata.f5.test/latest/meta-data/iam/security-credentials".into(),
+            None,
+            PythonException::Refresh,
+            REFRESH_FAILED
+        )]
+        #[case::not_an_aws4_request_token_type(
+            &AWS_ENV,
+            |_: &Google, account: &mut Value| account["subject_token_type"] = STS_JWT.into(),
+            None,
+            PythonException::Refresh,
+            REFRESH_FAILED
+        )]
+        #[case::sts_unreachable(
+            &AWS_ENV,
+            |_: &Google, account: &mut Value| account["token_url"] = "http://127.0.0.1:1/token".into(),
+            None,
+            PythonException::Transport,
+            "Vertex: the Google token endpoint could not be reached."
+        )]
+        #[case::sts_refused(
+            &AWS_ENV,
+            |_: &Google, _: &mut Value| {},
+            refused(400, json!({"error": "invalid_grant"})),
+            PythonException::OAuth,
+            "Vertex: Google's token exchange refused the external account credentials."
+        )]
+        #[case::impersonation_refused(
+            &AWS_ENV,
+            |google: &Google, account: &mut Value| account["service_account_impersonation_url"] = impersonating_at(google, "refused").into(),
+            None,
+            PythonException::Refresh,
+            REFRESH_FAILED
+        )]
+        #[case::impersonation_unreachable(
+            &AWS_ENV,
+            |_: &Google, account: &mut Value| account["service_account_impersonation_url"] = "http://127.0.0.1:1/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken".into(),
+            None,
+            PythonException::Transport,
+            "Vertex: the Google token endpoint could not be reached."
+        )]
+        #[tokio::test]
+        async fn the_fips_build_fails_an_aws_source_as_google_auth_raises_it(
+            #[future] google: Google,
+            #[case] env: &[(&'static str, &str)],
+            #[case] change: fn(&Google, &mut Value),
+            #[case] reply: Option<(u16, Value)>,
+            #[case] exception: PythonException,
+            #[case] message: &str,
+        ) {
+            let google = google.await;
+            let mut account = aws_on_its_hosts(&google);
+            change(&google, &mut account);
+            if let Some((status, body)) = reply {
+                google.queue(status, body);
+            }
+
+            let error = auth(aws_environment(&google, env))
+                .login(Some(account.to_string()), Some("p".into()))
+                .await
+                .unwrap_err();
+
+            let failure = failure(error);
+            assert_eq!(
+                (failure.exception, failure.message.as_str()),
+                (exception, message)
+            );
+        }
+
+        #[rstest]
+        #[case::no_delegates(json!(null))]
+        #[case::through_a_delegate(json!(["delegate@p.iam.gserviceaccount.com"]))]
+        #[tokio::test]
+        async fn the_fips_build_impersonates_from_an_aws_sourced_shared_file(
+            #[future] google: Google,
+            #[case] delegates: Value,
+        ) {
+            let google = google.await;
+            let configured = json!({
+                "type": "impersonated_service_account",
+                "service_account_impersonation_url": impersonating_at(&google, "sa"),
+                "delegates": delegates,
+                "source_credentials": aws_on_its_hosts(&google),
+            });
+
+            let source = crate::google::legacy::aws_source_shared(
+                &configured,
+                Arc::new(aws_environment(&google, &AWS_ENV)),
+            )
+            .unwrap()
+            .unwrap();
+
+            assert_eq!(source.fetch_token().await.unwrap().expose(), "impersonated");
+            assert_eq!(
+                form(&google.sent_to("/token")[0].body)["scope"],
+                CLOUD_PLATFORM_SCOPE
+            );
+            let generated = &google.sent_to(
+                "/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+            )[0];
+            assert_eq!(generated.authorization.as_deref(), Some("Bearer granted"));
+            let body: Value = serde_json::from_str(&generated.body).unwrap();
+            assert_eq!(body["delegates"], delegates);
+        }
     }
 }
