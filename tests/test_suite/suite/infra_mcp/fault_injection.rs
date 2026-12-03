@@ -30,7 +30,7 @@ use ulid::Ulid;
 use crate::server::p3_wiring::test_key;
 use crate::server::{Fixture, STARTUP, set};
 
-const VERSION: &str = "2025-11-25";
+pub(crate) const VERSION: &str = "2025-11-25";
 /// The owner lease of a stream is 60 s (`LEASE_TTL` of the gateway assembly); a killed owner
 /// never releases it, so a resume elsewhere waits at most this long plus one poll.
 const LEASE_WAIT: Duration = Duration::from_secs(90);
@@ -229,7 +229,7 @@ fn session_headers(sid: &str) -> [(&str, &str); 2] {
 
 /// Opens the standalone stream of `sid` on `client` and reads its first event, the priming event
 /// that carries the first event id and the `retry` the gateway configures.
-async fn open_standalone(client: &McpTestClient, sid: &str) -> (McpStream, SseEvent) {
+pub(crate) async fn open_standalone(client: &McpTestClient, sid: &str) -> (McpStream, SseEvent) {
     let mut stream = client
         .open_stream("GET", "/mcp", &session_headers(sid), None)
         .await
@@ -245,7 +245,7 @@ async fn open_standalone(client: &McpTestClient, sid: &str) -> (McpStream, SseEv
 }
 
 /// Polls a resume (`Last-Event-ID`) on `client` until it is served with 200 or `wait` is over.
-async fn resume_until_served(
+pub(crate) async fn resume_until_served(
     client: &McpTestClient,
     sid: &str,
     last_id: &str,
@@ -277,7 +277,7 @@ async fn resume_until_served(
 }
 
 /// The ids of the events a stream delivers until it is quiet for `quiet`.
-async fn ids_until_quiet(stream: &mut McpStream, quiet: Duration) -> Vec<String> {
+pub(crate) async fn ids_until_quiet(stream: &mut McpStream, quiet: Duration) -> Vec<String> {
     let mut ids = Vec::new();
     while let Ok(Some(event)) = stream.next_event(quiet).await {
         if let Some(id) = event.id {
@@ -291,7 +291,7 @@ async fn ids_until_quiet(stream: &mut McpStream, quiet: Duration) -> Vec<String>
 /// sent again. The priming id `0` is the exception the design names (E-P7T16-2): the gateway takes
 /// it as "no event received yet" and serves a plain standalone stream, whose own first event is a
 /// new priming event with that same id and no payload.
-fn assert_replay_has_no_duplicates(ids: &[String], last_id: &str, what: &str) {
+pub(crate) fn assert_replay_has_no_duplicates(ids: &[String], last_id: &str, what: &str) {
     let unique: BTreeSet<&String> = ids.iter().collect();
     assert_eq!(
         unique.len(),
@@ -304,7 +304,7 @@ fn assert_replay_has_no_duplicates(ids: &[String], last_id: &str, what: &str) {
     );
 }
 
-async fn list_tools_on(client: &McpTestClient, sid: &str, what: &str) {
+pub(crate) async fn list_tools_on(client: &McpTestClient, sid: &str, what: &str) {
     let reply = client
         .send(
             "POST",

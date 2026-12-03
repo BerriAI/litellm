@@ -1,5 +1,5 @@
 mod auth;
-mod fault_injection;
+pub(crate) mod fault_injection;
 
 mod jwt_signer;
 mod oauth;
