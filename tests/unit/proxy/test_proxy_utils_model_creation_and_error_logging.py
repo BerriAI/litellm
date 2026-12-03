@@ -4366,7 +4366,7 @@ async def test_dropped_stream_failure_attribution_reaches_terminal_spend_row() -
     exception: Final = httpx.ReadError("connection dropped")
 
     with pytest.raises(MidStreamFallbackError):
-        wrapper._log_stream_failure_and_raise(exception)
+        await wrapper._log_stream_failure_and_raise(exception)
     await wrapper.wait_for_failure_logging(timeout=10)
 
     request_data: Final = {"litellm_logging_obj": logging_obj}
@@ -4905,7 +4905,7 @@ async def test_dropped_stream_failure_does_not_overwrite_newer_terminal_payload(
     ]
 
     with pytest.raises(MidStreamFallbackError):
-        wrapper._log_stream_failure_and_raise(exception)
+        await wrapper._log_stream_failure_and_raise(exception)
     await wrapper.wait_for_failure_logging(timeout=10)
     await asyncio.wait_for(recorder.replaced.wait(), timeout=10)
     assert_newer_payload_attribution()

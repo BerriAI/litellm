@@ -41,7 +41,7 @@ from litellm.constants import (
     STREAM_SSE_DONE_STRING,
 )
 from litellm.exceptions import MidStreamFallbackError, RateLimitError, ServiceUnavailableError
-from litellm.litellm_core_utils.asyncify import run_async_function
+from litellm.litellm_core_utils.asyncify import finish_even_if_cancelled, run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     attribute_or_none,
@@ -69,6 +69,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.socket_logging import track_socket_logging
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import has_stream_cost_without_token_usage
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -240,15 +241,6 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
         return asyncio.get_running_loop()
     except RuntimeError:
         return None
-
-
-async def _finish_even_if_cancelled(work: Awaitable[None]) -> None:
-    task: Final = asyncio.ensure_future(work)
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        _ = await asyncio.wait((task,))
-        raise
 
 
 def spawn_logging_task(
@@ -1084,21 +1076,25 @@ class BaseResponsesAPIStreamingIterator:
             pass
 
     def _record_partial_usage_for_failure(self) -> None:
-        generated_text: Final = self._generated_content + self._generated_tool_arguments
         if (
-            not generated_text
+            not (self._generated_content or self._generated_tool_arguments)
             or self._replays_stored_stream
             or requests_background(self.request_data)
             or is_background_response(self._created_response)
             or self._completed_response_logged
             or self.logging_obj.model_call_details.get("combined_usage_object") is not None
+            or (
+                litellm.disable_token_counter is True
+                and self._earlier_rounds_spend is None
+                and not has_stream_cost_without_token_usage(self.logging_obj)
+            )
         ):
             return
         estimate: Final = _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated_text,
+            self._generated_content + self._generated_tool_arguments,
             use_default_image_token_count=True,
         )
         if estimate is None:
@@ -1125,16 +1121,20 @@ class BaseResponsesAPIStreamingIterator:
         if self._failure_handled or self._reading_on_after_consumer_left:
             return
         self._failure_handled = True
-        self._record_partial_usage_for_failure()
+        running_loop: Final = _running_loop()
+        offload_partial_usage: Final = running_loop is not None and litellm.disable_token_counter is True
+        if not offload_partial_usage:
+            self._record_partial_usage_for_failure()
 
         traceback_exception: Final = traceback.format_exc()
         end_time: Final = datetime.now()
-        running_loop: Final = _running_loop()
         if running_loop is not None:
             self._record_pending_logging_task(
                 spawn_logging_task(
                     running_loop,
-                    self._run_failure_handlers_in_order(exception, traceback_exception, end_time),
+                    self._run_failure_handlers_in_order(
+                        exception, traceback_exception, end_time, offload_partial_usage=offload_partial_usage
+                    ),
                     task_name="Responses stream failure logging",
                 )
             )
@@ -1152,8 +1152,15 @@ class BaseResponsesAPIStreamingIterator:
         self._submit_sync_failure_handler(exception, traceback_exception, end_time)
 
     async def _run_failure_handlers_in_order(
-        self, exception: Exception, traceback_exception: str, end_time: datetime
+        self, exception: Exception, traceback_exception: str, end_time: datetime, *, offload_partial_usage: bool
     ) -> None:
+        if offload_partial_usage:
+            try:
+                await anyio.to_thread.run_sync(self._record_partial_usage_for_failure)
+            except Exception as recover_error:  # noqa: BLE001  # best-effort partial usage must not drop failure logs
+                verbose_logger.debug(
+                    "could not recover partial usage for interrupted responses stream: %s", recover_error
+                )
         try:
             await self.logging_obj.async_failure_handler(
                 exception=exception,
@@ -1208,15 +1215,23 @@ class BaseResponsesAPIStreamingIterator:
         created: Final = self._created_response
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
-        generated: Final = self._generated_content + self._generated_tool_arguments
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not generated:
+        if reported is None and not (self._generated_content or self._generated_tool_arguments):
             return None
+        if (
+            reported is None
+            and litellm.disable_token_counter is True
+            and not has_stream_cost_without_token_usage(self.logging_obj)
+        ):
+            return ResponseIncompleteEvent(
+                type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
+                response=created.model_copy(update={"status": "incomplete", "usage": None, "output": []}),
+            )
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated,
+            self._generated_content + self._generated_tool_arguments,
             use_default_image_token_count=False,
         )
         if usage is None:
@@ -2121,6 +2136,8 @@ def _estimate_usage_safely(
     *,
     use_default_image_token_count: bool,
 ) -> ResponseAPIUsage | None:
+    if litellm.disable_token_counter is True:
+        return ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
     try:
         return _estimate_usage_from_text(
             model=model,
@@ -3007,7 +3024,7 @@ class ResponsesWebSocketStreaming:
             usage: Final = ResponsesWebSocketTokenUsageProcessor.collect_and_combine_usage_from_responses_ws_results(
                 turn.events
             )
-            await _finish_even_if_cancelled(self.turn_usage_recorder(turn_litellm_params, usage.total_tokens))
+            await finish_even_if_cancelled(self.turn_usage_recorder(turn_litellm_params, usage.total_tokens))
         except Exception as e:  # noqa: BLE001  # a turn not counted early is still counted by its logging
             verbose_logger.debug("Responses WS turn usage not counted before its terminal event: %s", e)
 

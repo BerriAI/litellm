@@ -41,7 +41,7 @@ from litellm.constants import (
     VLLM_FINISH_CHOICE_FIELDS,
 )
 from litellm.integrations.agent_tracing import is_agent_tracing_active
-from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.asyncify import asyncify, finish_even_if_cancelled
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     FinishEvidence,
@@ -3030,19 +3030,21 @@ class CustomStreamWrapper:
         except (StopAsyncIteration, StopIteration):
             if self._should_fail_on_clean_eof():
                 await self.aclose()
-                self._log_stream_failure_and_raise(self._stream_eof_error())
+                await self._log_stream_failure_and_raise(self._stream_eof_error())
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except httpx.TimeoutException as e:  # if httpx read timeout error occues
             traceback_exception = traceback.format_exc()
             ## ADD DEBUG INFORMATION - E.G. LITELLM REQUEST TIMEOUT
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
-            self._dispatch_stream_failure(e, traceback_exception)
-            await self.aclose()
+            try:
+                await self._dispatch_stream_failure(e, traceback_exception)
+            finally:
+                await self.aclose()
             self._handle_stream_fallback_error(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
             if self.received_finish_reason is None:
                 await self.aclose()
-                self._log_stream_failure_and_raise(e)
+                await self._log_stream_failure_and_raise(e)
             verbose_logger.warning(
                 "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
                 self.custom_llm_provider,
@@ -3053,7 +3055,7 @@ class CustomStreamWrapper:
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
             await self.aclose()
-            self._log_stream_failure_and_raise(e)
+            await self._log_stream_failure_and_raise(e)
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         from litellm.responses.streaming_iterator import spawn_logging_task
@@ -3148,13 +3150,16 @@ class CustomStreamWrapper:
             # relies on aclose() or the best-effort __del__ guard.
             return processed_chunk
 
-    def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
+    async def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
         surfaced_error: Final = self._surfaced_error(e)
-        self._dispatch_stream_failure(surfaced_error, traceback.format_exc())
+        await self._dispatch_stream_failure(surfaced_error, traceback.format_exc())
         self._handle_stream_fallback_error(surfaced_error)
 
-    def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
-        self._record_partial_usage_for_failure()
+    async def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
+        if litellm.disable_token_counter is True and self.chunks:
+            await finish_even_if_cancelled(asyncify(self._record_partial_usage_for_failure)())
+        else:
+            self._record_partial_usage_for_failure()
         self._failure_logging = asyncio.create_task(
             self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
         )
@@ -3200,9 +3205,17 @@ class CustomStreamWrapper:
         moves it into terminal failure usage before opening the next attempt,
         so a recovered attempt logs its own usage.
         """
-        if self.logging_obj is None:
+        if self.logging_obj is None or not self.chunks:
             return
         try:
+            from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
+
+            if (
+                self._earlier_rounds_spend is None
+                and self.logging_obj.call_type in ("completion", "acompletion")
+                and should_skip_partial_stream_rebuild(self.chunks, self.logging_obj)
+            ):
+                return
             partial_response: Final = self.partial_response()
             if partial_response is None:
                 return
