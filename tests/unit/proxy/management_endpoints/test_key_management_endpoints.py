@@ -48,6 +48,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import (
     delete_cache_key_object,
     get_key_object,
+    get_team_object,
 )
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import encrypt_callback_vars
@@ -16260,6 +16261,19 @@ def _internal_user() -> UserAPIKeyAuth:
     )
 
 
+def _store_team_of_two_members(monkeypatch: pytest.MonkeyPatch) -> None:
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    stores.team.rows["team-abc"] = LiteLLM_TeamTable(
+        team_id="team-abc",
+        members_with_roles=[
+            Member(user_id=_internal_user().user_id, role="user"),
+            Member(user_id="user-123", role="user"),
+        ],
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(f"{_BULK_PKG}.get_team_object", get_team_object)
+
+
 def _updated(payload):
     m = MagicMock()
     m.model_dump.return_value = payload
@@ -16489,18 +16503,7 @@ async def test_bulk_update_team_keys_team_member_with_permission(monkeypatch):
         find_unique=AsyncMock(return_value=key_a),
         update_data=AsyncMock(return_value={"data": _updated({"max_budget": 50.0})}),
     )
-    monkeypatch.setattr(
-        f"{_BULK_PKG}.get_team_object",
-        AsyncMock(
-            return_value=LiteLLM_TeamTableCachedObj(
-                team_id="team-abc",
-                members_with_roles=[
-                    Member(user_id=_internal_user().user_id, role="user"),
-                    Member(user_id="user-123", role="user"),
-                ],
-            )
-        ),
-    )
+    _store_team_of_two_members(monkeypatch)
     auth_check = AsyncMock()
     monkeypatch.setattr(
         f"{_BULK_PKG}.TeamMemberPermissionChecks.can_team_member_execute_key_management_endpoint",
@@ -16522,7 +16525,9 @@ async def test_bulk_update_team_keys_team_member_with_permission(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_bulk_update_team_keys_member_cannot_change_budget_on_another_members_key(monkeypatch):
+async def test_bulk_update_team_keys_member_cannot_change_budget_on_another_members_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy.management_endpoints.key_management_endpoints import (
         bulk_update_team_keys,
     )
@@ -16531,26 +16536,15 @@ async def test_bulk_update_team_keys_member_cannot_change_budget_on_another_memb
         KeyUpdateFields,
     )
 
-    other_members_key = _make_team_key("tok-a")
-    mock_prisma = _setup_team_keys_mocks(
+    other_members_key: Final = _make_team_key("tok-a")
+    mock_prisma: Final = _setup_team_keys_mocks(
         monkeypatch,
         find_many=[other_members_key],
         update_data=AsyncMock(return_value={"data": _updated({"max_budget": 5000.0})}),
     )
-    monkeypatch.setattr(
-        f"{_BULK_PKG}.get_team_object",
-        AsyncMock(
-            return_value=LiteLLM_TeamTableCachedObj(
-                team_id="team-abc",
-                members_with_roles=[
-                    Member(user_id=_internal_user().user_id, role="user"),
-                    Member(user_id="user-123", role="user"),
-                ],
-            )
-        ),
-    )
+    _store_team_of_two_members(monkeypatch)
 
-    response = await bulk_update_team_keys(
+    response: Final = await bulk_update_team_keys(
         data=BulkUpdateTeamKeysRequest(
             team_id="team-abc",
             all_keys_in_team=True,
