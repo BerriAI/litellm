@@ -674,6 +674,7 @@ class AmazonConverseConfig(BaseConfig):
         optional_params: dict[str, object],
         *,
         guards_tool_results: bool,
+        keeps_cache_marks: bool = False,
         system_cache_points: int = 0,
     ) -> list[AllMessageValues]:
         if optional_params.get("tools") or not AmazonConverseConfig._has_orphaned_tool_blocks(messages):
@@ -685,12 +686,21 @@ class AmazonConverseConfig(BaseConfig):
             "payloads are dropped. Pass `tools=` to preserve structured tool calling."
         )
         return list(
-            AmazonConverseConfig._orphaned_tool_blocks_as_text(messages, guards_tool_results, system_cache_points)
+            AmazonConverseConfig._orphaned_tool_blocks_as_text(
+                messages,
+                guards_tool_results,
+                keeps_cache_marks=keeps_cache_marks,
+                system_cache_points=system_cache_points,
+            )
         )
 
     @staticmethod
     def _orphaned_tool_blocks_as_text(
-        messages: Sequence[AllMessageValues], guards_tool_results: bool, system_cache_points: int = 0
+        messages: Sequence[AllMessageValues],
+        guards_tool_results: bool,
+        *,
+        keeps_cache_marks: bool,
+        system_cache_points: int = 0,
     ) -> tuple[AllMessageValues, ...]:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             convert_content_list_to_str,
@@ -742,6 +752,8 @@ class AmazonConverseConfig(BaseConfig):
             return message
 
         unmarked: Final = tuple(_rewrite(message, keeps_mark=False) for message in messages)
+        if not keeps_cache_marks:
+            return unmarked
         with_marks: Final = tuple(_rewrite(message, keeps_mark=True) for message in messages)
         marked: Final = tuple(index for index, sent in enumerate(unmarked) if with_marks[index] != sent)
         room: Final = max(
@@ -800,7 +812,13 @@ class AmazonConverseConfig(BaseConfig):
             if not litellm.bedrock_neutralize_orphaned_tool_blocks
             or tools
             or self._response_format_adds_tools(chat_params, model, model_info)
-            else self._orphaned_tool_blocks_as_text(system_placed, guards_tool_results=False)
+            else self._orphaned_tool_blocks_as_text(
+                system_placed,
+                guards_tool_results=False,
+                keeps_cache_marks=bedrock_model_known_to_accept_cache_points(
+                    bedrock_capability_model(model, litellm_params.get("base_model")), model, model_info
+                ),
+            )
         )
         user_continue_message: Final = _deployment_user_continue_message(litellm_params)
         return user_turns_as_converse_sends_them(
@@ -815,6 +833,7 @@ class AmazonConverseConfig(BaseConfig):
         optional_params: dict[str, object],
         *,
         guards_tool_results: bool,
+        keeps_cache_marks: bool,
         system_cache_points: int,
     ) -> list[AllMessageValues]:
         if litellm.bedrock_neutralize_orphaned_tool_blocks:
@@ -822,6 +841,7 @@ class AmazonConverseConfig(BaseConfig):
                 messages,
                 optional_params,
                 guards_tool_results=guards_tool_results,
+                keeps_cache_marks=keeps_cache_marks,
                 system_cache_points=system_cache_points,
             )
 
@@ -2922,6 +2942,7 @@ class AmazonConverseConfig(BaseConfig):
             messages,
             request_params,
             guards_tool_results=guards_user_input,
+            keeps_cache_marks=bedrock_model_known_to_accept_cache_points(capability_model, model, model_info),
             system_cache_points=_system_cache_points(system_content_blocks),
         )
         messages = (
@@ -3089,6 +3110,7 @@ class AmazonConverseConfig(BaseConfig):
             messages,
             request_params,
             guards_tool_results=guards_user_input,
+            keeps_cache_marks=bedrock_model_known_to_accept_cache_points(capability_model, model, model_info),
             system_cache_points=_system_cache_points(system_content_blocks),
         )
         messages = (
