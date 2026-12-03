@@ -3260,6 +3260,52 @@ def test_gemini_session_closed_while_a_thinking_turn_is_in_progress_bills_that_t
     assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
 
 
+def test_gemini_barge_in_during_a_thinking_answer_cancels_one_response_billed_for_both_turns() -> None:
+    next_turn_usage: Final = {
+        **_ANSWER_TURN_USAGE,
+        "promptTokenCount": 326,
+        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 178}, {"modality": "AUDIO", "tokenCount": 43}],
+        "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 27}],
+        "thoughtsTokenCount": 217,
+    }
+    events: Final = [
+        event
+        for frame_events in _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think about that for a moment."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _spoken_turn("The ball costs"),
+                {"serverContent": {"interrupted": True}},
+                _ANSWER_TURN_END,
+                _spoken_turn("Four."),
+                _GENERATION_COMPLETE,
+                {**_ANSWER_TURN_END, "usageMetadata": next_turn_usage},
+            ],
+        )
+        for event in frame_events
+    ]
+
+    first_created, next_created = _of_type(events, "response.created")
+    cancelled, next_done = _of_type(events, "response.done")
+    assert cancelled["response"]["id"] == first_created["response"]["id"]
+    assert (cancelled["response"]["status"], cancelled["response"]["status_details"]) == (
+        "cancelled",
+        {"type": "cancelled", "reason": "turn_detected"},
+    )
+    first_items: Final = [
+        event["item"]["status"]
+        for event in _of_type(events, "response.output_item.done")
+        if event["response_id"] == first_created["response"]["id"]
+    ]
+    assert first_items == ["completed", "incomplete"]
+    assert _billed_tokens(cancelled) == (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32)
+    assert next_done["response"]["id"] == next_created["response"]["id"] != first_created["response"]["id"]
+    assert next_done["response"]["status"] == "completed"
+    assert _billed_tokens(next_done) == (326, 178, 43, 27, 217)
+
+
 _WEATHER_TOOL_CALL: Final = {
     "toolCall": {"functionCalls": [{"name": "get_weather", "args": {"city": "Paris"}, "id": "call_weather"}]}
 }

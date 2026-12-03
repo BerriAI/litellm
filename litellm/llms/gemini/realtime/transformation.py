@@ -564,11 +564,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     @classmethod
     def _declared_reasoning_levels(cls, model: str) -> tuple[str, ...] | None:
-        stripped: Final = model.split("/", 1)[-1]
-        keys: Final = (model, stripped, *(f"{prefix}/{stripped}" for prefix in cls._cost_map_provider_prefixes()))
-        return next(
-            (levels for key in keys if (levels := declared_reasoning_efforts_for_map_key(key)) is not None), None
-        )
+        own_provider: Final = cls._cost_map_provider_prefixes()[0]
+        return declared_reasoning_efforts_for_map_key(f"{own_provider}/{model.split('/', 1)[-1]}")
 
     def _avatar_config(self, session: Mapping[str, object]) -> Mapping[str, object]:
         if not self._supports_avatars():
@@ -782,12 +779,14 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         levels: Final = self._declared_reasoning_levels(model) or ()
         if effort is None or effort in levels:
             return None
+        reason: Final = (
+            f"{model} accepts {', '.join(levels)}, not {effort}"
+            if levels
+            else f"LiteLLM lists no reasoning effort levels for {model}"
+        )
         return RealtimeSessionUpdateRejection(
             code="invalid_value",
-            message=(
-                f"Invalid value for 'session.reasoning.effort': {model} accepts "
-                f"{', '.join(levels) or 'no reasoning effort'}, not {effort}. Set drop_params to drop it instead"
-            ),
+            message=f"Invalid value for 'session.reasoning.effort': {reason}. Set drop_params to drop it instead",
             param="session.reasoning.effort",
         )
 
