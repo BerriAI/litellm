@@ -87,6 +87,7 @@ from .llm_provider_handlers.deepgram_listen_passthrough_logging_handler import (
 )
 from .llm_provider_handlers.fal_ai_passthrough_logging_handler import (
     FalAIPassthroughLoggingHandler,
+    fal_ai_result_billed_before,
 )
 from .llm_provider_handlers.gemini_passthrough_logging_handler import (
     GeminiPassthroughLoggingHandler,
@@ -715,6 +716,7 @@ class PassThroughEndpointLogging:
         cache_hit: bool,
         custom_llm_provider: str | None = None,
         background_response_settled_before: bool = False,
+        fal_ai_result_billed_before: bool = False,
         **kwargs,
     ) -> NormalizedPassThroughLoggingPayload:
         standard_logging_response_object: PassThroughEndpointLoggingResultValues | None = None
@@ -952,6 +954,8 @@ class PassThroughEndpointLogging:
                 logging_obj=logging_obj,
                 url_route=url_route,
                 kwargs=kwargs,
+                response_headers=httpx_response.headers,
+                result_billed_before=fal_ai_result_billed_before,
             )
             standard_logging_response_object = fal_ai_handler_result["result"]  # rebind-ok: elif-chain
             kwargs = fal_ai_handler_result["kwargs"]  # rebind-ok: elif-chain contract
@@ -1135,6 +1139,10 @@ class PassThroughEndpointLogging:
                 cache_hit=cache_hit,
                 custom_llm_provider=custom_llm_provider,
                 background_response_settled_before=background_response_settled_before,
+                fal_ai_result_billed_before=FalAIPassthroughLoggingHandler.is_fal_ai_route(
+                    url_route, custom_llm_provider
+                )
+                and await fal_ai_result_billed_before(url_route, httpx_response.headers, logging_obj.litellm_call_id),
                 **forwarded,
             )
         except Exception:
