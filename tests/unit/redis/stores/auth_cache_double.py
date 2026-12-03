@@ -1,4 +1,4 @@
-"""A stand-in for ``NativeAuthCache`` with the native store's semantics: memory in front of a Redis dict, every
+"""A stand-in for ``AuthCache`` with the native store's semantics: memory in front of a Redis dict, every
 direct round trip logged in ``commands`` and every pre-call declaration logged on the request's ``events``."""
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from typing import Final, TypeVar
 
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject, WriteBack
-from litellm.rust_bridge._native import LocalSizes, NativeRedisClient
+from litellm.rust_bridge._rust import LocalSizes, RedisClient
 
 T = TypeVar("T")
 
@@ -43,7 +43,7 @@ class DeclaredOp:
 
 
 def _on_request(send: object) -> bool:
-    """A fake request stands in for a request's ``NativeSend``; anything else is ``NativeSend.Now()``."""
+    """A fake request stands in for a request's ``RustSend``; anything else is ``RustSend.Now()``."""
     return getattr(send, "events", None) is not None
 
 
@@ -76,7 +76,7 @@ class FakeAuthCache:
         if events is not None:
             events.append(event)
 
-    def attach(self, _client: NativeRedisClient) -> bool:
+    def attach(self, _client: RedisClient) -> bool:
         attached: Final = not self.attached
         self.attached = True
         return attached

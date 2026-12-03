@@ -98,7 +98,7 @@ pub(super) fn billed_rates(quote: &Quote<'_>, explicit_reads: bool) -> BilledRat
 
 impl BilledRates {
     /// `BilledTokenRates.scaled`
-    pub fn scaled(self, multiplier: f64) -> Self {
+    pub fn scale(self, multiplier: f64) -> Self {
         Self {
             input: self.input * multiplier,
             output: self.output * multiplier,

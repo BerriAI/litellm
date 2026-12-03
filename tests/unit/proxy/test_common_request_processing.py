@@ -39,7 +39,7 @@ from litellm.constants import (
     STREAM_SSE_KEEPALIVE_PING_BYTES,
 )
 from litellm.exceptions import APIError, InternalServerError, MidStreamFallbackError
-from litellm.integrations.custom_guardrail import ModifyResponseException
+from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.opentelemetry import UserAPIKeyAuth
 from litellm.litellm_core_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
@@ -2655,6 +2655,12 @@ class TestProxyBaseLLMRequestProcessing:
                 "llm_provider-x-amzn-requestid": "req-1",
                 "llm_provider-x-provider-region": "東京リージョン",
                 "llm_provider-x-provider-city": "Zürich",
+                "llm_provider-x-provider-note": "a\tb",
+                "x-litellm-model-group": "openai/gpt-5.4-mini\nfoo",
+                "llm_provider-x-provider-split": "a\r\nX-Injected: 1",
+                "llm_provider-x-provider-nul": "a\x00b",
+                "llm_provider-x-provider-del": "a\x7fb",
+                "llm_provider-x-provider-padded": " a b\t",
             },
         )
         response: Final = Response()
@@ -2662,7 +2668,16 @@ class TestProxyBaseLLMRequestProcessing:
 
         assert response.headers["llm_provider-x-amzn-requestid"] == "req-1"
         assert response.headers["llm_provider-x-provider-city"] == "Zürich"
-        assert "llm_provider-x-provider-region" not in response.headers
+        assert response.headers["llm_provider-x-provider-note"] == "a\tb"
+        assert response.headers["llm_provider-x-provider-del"] == "a\x7fb"
+        assert response.headers["llm_provider-x-provider-padded"] == "a b"
+        assert {
+            "llm_provider-x-provider-region",
+            "x-litellm-model-group",
+            "llm_provider-x-provider-split",
+            "x-injected",
+            "llm_provider-x-provider-nul",
+        }.isdisjoint(response.headers.keys())
 
     def test_get_cost_breakdown_from_logging_obj_prefers_finalized_cost_on_cache_hit(self):
         from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -13520,7 +13535,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
         if router is not None:
-            assert await router.get_model_group_usage("m") == (2050, 1)
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("client_read_the_usage_chunk", [False, True])
@@ -13542,7 +13557,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         )
 
         assert router is not None
-        assert await router.get_model_group_usage("m") == (2050, 1)
+        assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("drain_cap", [0, 1])
@@ -13601,7 +13616,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
         if router is not None:
-            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
         assert provider.tail_streamed is False
         assert provider.stream_closed is True, "the stalled provider read was left running past the drain limit"
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
@@ -13630,7 +13645,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
         assert 0 < logged["completion_tokens"] < 2000
         if router is not None:
-            assert await router.get_model_group_usage("m") == (logged["total_tokens"], 1)
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
         assert provider.tail_streamed is False
         assert provider.stream_closed is True
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
@@ -13647,6 +13662,22 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert recorder.success_events == []
         assert len(recorder.failure_events) == 1
         assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
+
+
+async def _usage_counted_within_the_last_minute(
+    monkeypatch: pytest.MonkeyPatch, router: Router
+) -> tuple[int | None, int | None]:
+    """The router keys usage by wall-clock minute, so a count written just before a minute ends is read from the
+    minute before."""
+    from litellm.router_rust.surface import model_info
+
+    this_minute: Final = await router.get_model_group_usage("m")
+    if this_minute != (None, None):
+        return this_minute
+    a_minute_ago: Final = model_info.get_utc_datetime() - datetime.timedelta(minutes=1)
+    with monkeypatch.context() as patched:
+        patched.setattr(model_info, "get_utc_datetime", lambda: a_minute_ago)
+        return await router.get_model_group_usage("m")
 
 
 def _apply_stream_usage_tracking(
@@ -18683,3 +18714,108 @@ def test_get_custom_headers_leave_a_plain_request_without_a_fallback_reason() ->
 
     assert headers["x-litellm-attempted-fallbacks"] == "0"
     assert "x-litellm-fallback-reason" not in headers
+
+
+_RESPONSES_TOOL_TURN_INPUT: Final = (
+    {"role": "user", "content": "What is the weather in Bogota?"},
+    {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},
+    {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 14}'},
+)
+_STRAY_MESSAGES: Final = ({"role": "user", "content": "stray messages field"},)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "path", "body", "logged"),
+    [
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"model": "gpt-4o", "input": list(_RESPONSES_TOOL_TURN_INPUT), "messages": list(_STRAY_MESSAGES)},
+            list(_RESPONSES_TOOL_TURN_INPUT),
+            id="responses-input-wins-over-a-messages-field",
+        ),
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"model": "gpt-4o", "messages": list(_STRAY_MESSAGES)},
+            list(_STRAY_MESSAGES),
+            id="responses-messages-only-body-still-logs-messages",
+        ),
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"model": "gpt-4o", "input": "hello there"},
+            [{"role": "user", "content": "hello there"}],
+            id="responses-string-input-logs-a-user-message",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {"model": "gpt-4o", "messages": list(_STRAY_MESSAGES)},
+            list(_STRAY_MESSAGES),
+            id="chat-completions-logs-messages",
+        ),
+    ],
+)
+async def test_pre_call_logged_input_keeps_every_responses_input_item(
+    route_type: Literal["aresponses", "acompletion"], path: str, body: dict[str, object], logged: list[dict[str, str]]
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    _, logging_obj = await ProxyBaseLLMRequestProcessing(data=copy.deepcopy(body)).common_processing_pre_call_logic(
+        request=Request({"type": "http", "method": "POST", "path": path, "query_string": b"", "headers": []}),
+        general_settings={},
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=RealProxyConfig(),
+        route_type=route_type,
+    )
+
+    assert logging_obj.model_call_details["messages"] == logged
+
+
+class _MessagesOnlyMasker(CustomGuardrail):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "messages": [{"role": "user", "content": "contact <EMAIL>"}]}
+
+
+class _InputOnlyMasker(CustomGuardrail):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "input": [{"role": "user", "content": "contact <EMAIL>"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "masker",
+    [
+        pytest.param(_MessagesOnlyMasker, id="guardrail-masks-messages-only"),
+        pytest.param(_InputOnlyMasker, id="guardrail-masks-input-only"),
+    ],
+)
+async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked(
+    masker: type[CustomGuardrail], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    monkeypatch.setattr(litellm, "callbacks", [masker(guardrail_name="mask", event_hook="pre_call", default_on=True)])
+    raw: Final = [{"role": "user", "content": "contact jane.doe@example.com"}]
+
+    _, logging_obj = await ProxyBaseLLMRequestProcessing(
+        data={"model": "gpt-4o", "input": copy.deepcopy(raw), "messages": copy.deepcopy(raw)}
+    ).common_processing_pre_call_logic(
+        request=Request(
+            {"type": "http", "method": "POST", "path": "/v1/responses", "query_string": b"", "headers": []}
+        ),
+        general_settings={},
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=RealProxyConfig(),
+        route_type="aresponses",
+    )
+
+    assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
