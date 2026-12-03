@@ -1873,9 +1873,22 @@ async def test_transform_request_replays_redacted_thinking_only_to_claude(
     }
 
 
-# Synthetic stand-in shaped like the redactedContent every openai.gpt-* model returned on Converse in us-east-1 on
-# 2026-12-03: base64 of ASCII "rsn_<base64>"
-_GPT_REDACTED_CONTENT: Final = base64.b64encode(b"rsn_" + base64.b64encode(b"synthetic gpt reasoning")).decode()
+def _jws_segment(claims: Mapping[str, object]) -> str:
+    return base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+
+
+def _signed_redacted_content(provider: str) -> str:
+    certificate: Final = f"{_jws_segment({'alg': 'ES256'})}.{_jws_segment({'providers': [provider]})}.c2ln"
+    header: Final = _jws_segment({"alg": "ES256", "certificate": certificate})
+    token: Final = f"{header}.{_jws_segment({'ciphertext': 'x'})}.c2ln"
+    return base64.b64encode(b"rsn_" + token.encode()).decode()
+
+
+# Synthetic stand-ins shaped like the redactedContent GPT and Ergo returned on Converse in us-east-1 on 2026-12-03:
+# base64 of "rsn_" and a JWS whose signer certificate lists providers ["oai"] on GPT and ["amazon"] on Ergo
+_GPT_REDACTED_CONTENT: Final = _signed_redacted_content("oai")
+_ERGO_REDACTED_CONTENT: Final = _signed_redacted_content("amazon")
+_UNSIGNED_RSN_REDACTED_CONTENT: Final = base64.b64encode(b"rsn_" + base64.b64encode(b"no signer")).decode()
 _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
     b"EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"
 ).decode()
@@ -1884,30 +1897,40 @@ _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
-    "model, litellm_params, replays_redacted",
+    "model, litellm_params, redacted_content, replays_redacted",
     [
-        ("openai.gpt-6-luna", {}, True),
-        ("us.openai.gpt-5.6-luna", {}, True),
-        ("converse/global.openai.gpt-6-sol", {}, True),
-        ("us.openai.gpt-6.1-sol", {}, True),
-        (_APPLICATION_PROFILE_ARN, {"base_model": "openai.gpt-6-luna"}, True),
-        (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/us.openai.gpt-5.6-luna"}, True),
-        ("arn:aws:bedrock:us-west-2:123456789012:provisioned-model/abc123", {"base_model": "openai.gpt-6-luna"}, True),
-        ("us.openai.gpt-5.5", {}, True),
-        ("global.openai.gpt-5.4", {}, True),
-        ("openai.gpt-oss-120b-1:0", {}, False),
-        ("us.xai.grok-4.7", {}, False),
-        (_APPLICATION_PROFILE_ARN, {"base_model": "openai.gpt-oss-120b-1:0"}, False),
-        ("us.amazon.nova-pro-v1:0", {}, False),
-        ("us.amazon.nova-pro-v1:0", {"base_model": "openai.gpt-6-luna"}, False),
-        (_APPLICATION_PROFILE_ARN, {}, False),
+        ("openai.gpt-6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        ("us.openai.gpt-5.6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        ("converse/global.openai.gpt-6-sol", {}, _GPT_REDACTED_CONTENT, True),
+        ("us.openai.gpt-6.1-sol", {}, _GPT_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "openai.gpt-6-luna"}, _GPT_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "bedrock/us.openai.gpt-5.6-luna"}, _GPT_REDACTED_CONTENT, True),
+        (
+            "arn:aws:bedrock:us-west-2:123456789012:provisioned-model/abc123",
+            {"base_model": "openai.gpt-6-luna"},
+            _GPT_REDACTED_CONTENT,
+            True,
+        ),
+        ("us.openai.gpt-5.5", {}, _GPT_REDACTED_CONTENT, True),
+        ("global.openai.gpt-5.4", {}, _GPT_REDACTED_CONTENT, True),
+        ("us.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
+        ("converse/global.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "us.amazon.ergo-1.0"}, _ERGO_REDACTED_CONTENT, True),
+        ("openai.gpt-oss-120b-1:0", {}, _GPT_REDACTED_CONTENT, False),
+        ("us.xai.grok-4.7", {}, _GPT_REDACTED_CONTENT, False),
+        ("us.xai.grok-4.7", {}, _ERGO_REDACTED_CONTENT, False),
+        (_APPLICATION_PROFILE_ARN, {"base_model": "openai.gpt-oss-120b-1:0"}, _GPT_REDACTED_CONTENT, False),
+        ("us.amazon.nova-pro-v1:0", {}, _GPT_REDACTED_CONTENT, False),
+        ("us.amazon.nova-pro-v1:0", {}, _ERGO_REDACTED_CONTENT, False),
+        ("us.amazon.nova-pro-v1:0", {"base_model": "openai.gpt-6-luna"}, _GPT_REDACTED_CONTENT, False),
+        (_APPLICATION_PROFILE_ARN, {}, _GPT_REDACTED_CONTENT, False),
     ],
 )
-async def test_transform_request_replays_openai_gpt_redacted_reasoning_exactly_as_converse_returned_it(
-    use_async: bool, model: str, litellm_params: dict[str, str], replays_redacted: bool
+async def test_transform_request_replays_signed_redacted_reasoning_exactly_as_converse_returned_it(
+    use_async: bool, model: str, litellm_params: dict[str, str], redacted_content: str, replays_redacted: bool
 ):
     config: Final = AmazonConverseConfig()
-    returned_blocks: Final = config._transform_thinking_blocks([{"redactedContent": _GPT_REDACTED_CONTENT}])
+    returned_blocks: Final = config._transform_thinking_blocks([{"redactedContent": redacted_content}])
     messages: Final = [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "hello", "thinking_blocks": returned_blocks},
@@ -1921,7 +1944,7 @@ async def test_transform_request_replays_openai_gpt_redacted_reasoning_exactly_a
 
     assert request["messages"][1] == {
         "role": "assistant",
-        "content": [{"reasoningContent": {"redactedContent": _GPT_REDACTED_CONTENT}}, {"text": "hello"}]
+        "content": [{"reasoningContent": {"redactedContent": redacted_content}}, {"text": "hello"}]
         if replays_redacted
         else [{"text": "hello"}],
     }
@@ -1934,13 +1957,19 @@ async def test_transform_request_replays_openai_gpt_redacted_reasoning_exactly_a
     [
         ("us.openai.gpt-6-luna", _CLAUDE_REDACTED_CONTENT),
         ("us.openai.gpt-5.5", _CLAUDE_REDACTED_CONTENT),
+        ("us.openai.gpt-6-luna", _ERGO_REDACTED_CONTENT),
+        ("us.openai.gpt-5.5", _ERGO_REDACTED_CONTENT),
+        ("us.openai.gpt-6-luna", _UNSIGNED_RSN_REDACTED_CONTENT),
+        ("us.amazon.ergo-1.0", _GPT_REDACTED_CONTENT),
+        ("us.amazon.ergo-1.0", _CLAUDE_REDACTED_CONTENT),
         ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _GPT_REDACTED_CONTENT),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _ERGO_REDACTED_CONTENT),
     ],
 )
 async def test_transform_request_drops_redacted_reasoning_another_model_family_returned(
     use_async: bool, model: str, redacted_content: str
 ):
-    """Claude and GPT on Converse each 400 on redactedContent the other family returned, so each only gets its own back."""
+    """Claude, GPT and Ergo on Converse 400 on redactedContent another family returned, so each gets only its own."""
     config: Final = AmazonConverseConfig()
     returned_blocks: Final = config._transform_thinking_blocks([{"redactedContent": redacted_content}])
     messages: Final = [
