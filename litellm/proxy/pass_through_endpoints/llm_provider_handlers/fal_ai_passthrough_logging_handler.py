@@ -10,7 +10,6 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import FAL_AI_RESULT_CLAIM_TTL_SECONDS
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.fal_ai.cost_calculator import (
-    FAL_BILLABLE_UNITS_HEADER,
     fal_ai_passthrough_cost,
     fal_ai_passthrough_result_cost,
     fal_ai_queue_base,
@@ -58,7 +57,9 @@ _result_claims: Final = TurnClaims(
 async def fal_ai_result_billed_before(url_route: str, response_headers: Mapping[str, str], call_id: str) -> bool:
     """Fal repeats the billable units on every fetch of a result it charged once, so only the first fetch bills."""
     upstream_path: Final = _upstream_path(url_route)
-    if not _is_result_path(upstream_path) or FAL_BILLABLE_UNITS_HEADER not in response_headers:
+    if not _is_result_path(upstream_path):
+        return False
+    if fal_ai_passthrough_result_cost(upstream_path.partition("/requests/")[0], response_headers) is None:
         return False
     return not await _result_claims.claim(upstream_path, call_id)
 

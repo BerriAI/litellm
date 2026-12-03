@@ -202,7 +202,14 @@ def test_handler_keeps_a_submit_priced_model_free_on_a_result_that_reports_units
 
 
 @pytest.mark.asyncio
-async def test_only_the_first_fetch_of_a_result_that_reports_units_is_unbilled_before() -> None:
+async def test_only_the_first_fetch_of_a_result_that_reports_usable_units_is_unbilled_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "fal_ai/synthetic/claimed-app/text-to-3d",
+        {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 0.03},
+    )
     result_url: Final = "https://queue.fal.run/synthetic/claimed-app/requests/req-claim-1"
     units: Final = {"x-fal-billable-units": "20"}
     assert await fal_ai_result_billed_before(f"{result_url}/status", units, "call-0") is False
@@ -210,3 +217,19 @@ async def test_only_the_first_fetch_of_a_result_that_reports_units_is_unbilled_b
     assert await fal_ai_result_billed_before(result_url, units, "call-1") is False
     assert await fal_ai_result_billed_before(result_url, units, "call-2") is True
     assert await fal_ai_result_billed_before(result_url.replace("req-claim-1", "req-claim-2"), units, "call-3") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unusable_units", ["-1", "abc", "nan", "inf", ""])
+async def test_a_fetch_whose_units_cannot_be_priced_leaves_the_result_billable(
+    monkeypatch: pytest.MonkeyPatch, unusable_units: str
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "fal_ai/synthetic/unusable-app/text-to-3d",
+        {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 0.03},
+    )
+    result_url: Final = f"https://queue.fal.run/synthetic/unusable-app/requests/req-{unusable_units or 'empty'}"
+    assert await fal_ai_result_billed_before(result_url, {"x-fal-billable-units": unusable_units}, "call-1") is False
+    assert await fal_ai_result_billed_before(result_url, {"x-fal-billable-units": "20"}, "call-2") is False
+    assert await fal_ai_result_billed_before(result_url, {"x-fal-billable-units": "20"}, "call-3") is True
