@@ -33,7 +33,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import (
-    count_entry_tokens,
+    batch_row_counter,
     estimate_batch_entry_tokens,
     extract_file_access_credentials,
     iter_batch_input_lines,
@@ -54,17 +54,20 @@ from litellm.proxy.common_utils.proxy_rate_limit_error import (
     map_v3_rate_limit_type,
 )
 from litellm.proxy.hooks.batch_enqueued_tokens import (
+    NO_BATCH_ENQUEUED_TOKEN_POOLS,
+    BatchEnqueuedTokenLimits,
     BatchEnqueuedTokenOverLimit,
+    BatchEnqueuedTokenPlan,
     BatchEnqueuedTokenReservation,
     BatchEnqueuedTokenScope,
-    project_has_model_batch_enqueued_token_limits,
-    project_limits_every_model,
+    batch_enqueued_token_limits_apply,
+    model_batch_enqueued_token_pools,
+    plan_batch_enqueued_tokens,
     resolve_batch_enqueued_token_scopes,
-    resolve_project_model_batch_enqueued_token_scopes,
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
-    PROJECT_ITPM_DESCRIPTOR_KEY,
-    PROJECT_OTPM_DESCRIPTOR_KEY,
+    ITPM_DESCRIPTOR_KEYS,
+    OTPM_DESCRIPTOR_KEYS,
     ReservationWindowIdentity,
     WindowGuardedIncrement,
     atomic_check_and_increment_by_n,
@@ -74,11 +77,13 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     get_output_candidate_count,
     no_max_tokens_output_floor,
     project_io_token_rate_limit_descriptors,
-    rate_limited_model,
+    resolve_model_group_alias_via_proxy_router,
+    resolve_rate_limited_model,
 )
-from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit
+from litellm.proxy.hooks.rate_limiter_utils import io_limit_entries, resolve_llm_provider_for_rate_limit
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, CounterIncrement, RateLimitScope
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.openai import BatchInputFormat, HttpxBinaryResponseContent
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
@@ -95,7 +100,6 @@ if TYPE_CHECKING:
     )
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
     from litellm.router import Router as _Router
-    from litellm.types.llms.openai import HttpxBinaryResponseContent
 
     Span = _Span
     InternalUsageCache = _InternalUsageCache
@@ -169,11 +173,79 @@ def _rows_were_rewritten_on_upload(input_file_id: str) -> bool:
     return bool(is_base64_encoded_unified_file_id(input_file_id))
 
 
+def _key_and_team_io_token_limits(
+    user_api_key_dict: UserAPIKeyAuth, limit: Literal["model_itpm_limit", "model_otpm_limit"]
+) -> tuple[int, ...]:
+    own: Final = io_limit_entries(
+        user_api_key_dict.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # UserAPIKeyAuth.metadata is a bare dict
+        limit,
+    )
+    inherited: Final = io_limit_entries(
+        user_api_key_dict.team_metadata if user_api_key_dict.team_id is not None else None, limit
+    )
+    return (*own.values(), *(value for model, value in inherited.items() if model not in own))
+
+
 def _deployment_model_name_via_proxy_router(model: str) -> str | None:
     from litellm.proxy.proxy_server import llm_router
 
     deployment: Final = None if llm_router is None else llm_router.registry().deployment(model)
     return None if deployment is None else deployment.model_name
+
+
+def model_batch_enqueued_token_pools_via_proxy_router() -> Mapping[str, int]:
+    from litellm.proxy.proxy_server import llm_router
+
+    if llm_router is None:
+        return NO_BATCH_ENQUEUED_TOKEN_POOLS
+    return model_batch_enqueued_token_pools(llm_router.registry().all())
+
+
+def batch_model_group_of(
+    model: str,
+    deployment_model_name: Callable[[str], str | None],
+    model_group_resolver: Callable[[str], str | None],
+) -> str:
+    named_model: Final = deployment_model_name(model) or model
+    rate_limited: Final = resolve_rate_limited_model(named_model, model_group_resolver)
+    return rate_limited.group if rate_limited is not None else named_model
+
+
+def batch_model_group_via_proxy_router(model: str) -> str:
+    return batch_model_group_of(
+        model, _deployment_model_name_via_proxy_router, resolve_model_group_alias_via_proxy_router
+    )
+
+
+def _row_tokens_by_serving_model(
+    row_usage: Iterable[tuple[tuple[str, ...], Mapping[str, int]]],
+) -> Mapping[str, int]:
+    charged: Final = tuple((serving_model, usage.get("total_tokens", 0)) for (serving_model, *_), usage in row_usage)
+    return MappingProxyType({model: sum(tokens for m, tokens in charged if m == model) for model, _ in charged})
+
+
+def wildcard_route_of(router: "Router", model: str) -> str | None:
+    if router.registry().deployments(model, source="all"):
+        return None
+    routes: Final = router.registry().deployments(model, source="wildcard")
+    return next((name for name in (route.get("model_name") for route in routes) if isinstance(name, str)), None)
+
+
+def _wildcard_route_via_proxy_router(model: str) -> str | None:
+    from litellm.proxy.proxy_server import llm_router
+
+    return None if llm_router is None else wildcard_route_of(llm_router, model)
+
+
+def batch_pool_group_of(
+    model: str, model_group_of: Callable[[str], str], wildcard_route: Callable[[str], str | None]
+) -> str:
+    group: Final = model_group_of(model)
+    return wildcard_route(group) or group
+
+
+def batch_pool_group_via_proxy_router(model: str) -> str:
+    return batch_pool_group_of(model, batch_model_group_via_proxy_router, _wildcard_route_via_proxy_router)
 
 
 class _PROXY_BatchRateLimiter(CustomLogger):
@@ -191,6 +263,10 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         parallel_request_limiter: ParallelRequestLimiter,
         time_provider: Callable[[], datetime] | None = None,
         deployment_model_name: Callable[[str], str | None] = _deployment_model_name_via_proxy_router,
+        model_batch_enqueued_token_pools: Callable[[], Mapping[str, int]] = (
+            model_batch_enqueued_token_pools_via_proxy_router
+        ),
+        wildcard_route: Callable[[str], str | None] = _wildcard_route_via_proxy_router,
     ):
         """
         Initialize the batch rate limiter.
@@ -203,14 +279,19 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             parallel_request_limiter: Existing rate limiter to integrate with (needs custom injection)
             time_provider: Clock used for rate limit reset times (defaults to ``datetime.now``)
             deployment_model_name: Model name of the deployment a batch names by id, else None
+            model_batch_enqueued_token_pools: Each model group's shared enqueued-token pool
+            wildcard_route: Name of the wildcard route serving a model no named deployment serves, else None
         """
         self.internal_usage_cache = internal_usage_cache
         self.parallel_request_limiter = parallel_request_limiter
         self._time_provider: Final = time_provider or datetime.now
         self._deployment_model_name: Final = deployment_model_name
+        self._model_batch_enqueued_token_pools: Final = model_batch_enqueued_token_pools
+        self._wildcard_route: Final = wildcard_route
         self._warned_unsupported_model_skip = False
+        self._warned_opt_out_skips_pools = False
 
-    def _get_file_bound_batch_model(self, data: dict) -> str | None:
+    def _get_file_bound_batch_model(self, data: Mapping[str, object]) -> str | None:
         """Resolve the model bound to the batch input file ID.
 
         ``create_batch`` routes a file-bound id (model-embedded ``file-...`` or
@@ -241,7 +322,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
 
         return None
 
-    def _get_batch_routing_model(self, data: dict) -> str | None:
+    def _get_batch_routing_model(self, data: Mapping[str, object]) -> str | None:
         """Resolve the deployment/model used for this batch from request data.
 
         Mirrors ``create_batch`` routing precedence: a model bound to the input
@@ -320,7 +401,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
     async def _create_batch_rate_limit_descriptors(
         self,
         user_api_key_dict: UserAPIKeyAuth,
-        data: dict,
+        data: Mapping[str, object],
     ) -> list["RateLimitDescriptor"]:
         """Build the standard key/user/team/model descriptor list a batch is charged against.
 
@@ -350,18 +431,24 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         is parsed, so the file must be read whenever *any* model could be
         quota-limited, not only when the routing model itself is.
         """
-        if user_api_key_dict.project_id is None:
-            return False
         return bool(
-            get_model_rate_limit_from_metadata(user_api_key_dict, "project_metadata", "model_itpm_limit")
-        ) or bool(get_model_rate_limit_from_metadata(user_api_key_dict, "project_metadata", "model_otpm_limit"))
+            user_api_key_dict.project_id is not None
+            and (
+                get_model_rate_limit_from_metadata(user_api_key_dict, "project_metadata", "model_itpm_limit")
+                or get_model_rate_limit_from_metadata(user_api_key_dict, "project_metadata", "model_otpm_limit")
+            )
+            or _key_and_team_io_token_limits(user_api_key_dict, "model_itpm_limit")
+            or _key_and_team_io_token_limits(user_api_key_dict, "model_otpm_limit")
+        )
 
     async def _create_project_io_descriptors_for_models(
         self,
         user_api_key_dict: UserAPIKeyAuth,
         per_model_usage: Mapping[tuple[str, ...], Mapping[str, int]],
+        *,
+        include_project_io_limits: bool,
     ) -> tuple[list["RateLimitDescriptor"], list[IncrementAmounts]]:  # mutable-ok: callers extend these lists
-        """Build project ITPM/OTPM descriptors charged against each row's own model.
+        """Build key, team and project ITPM/OTPM descriptors charged against each row's own model.
 
         One descriptor pair per distinct project counter the JSONL's rows are
         charged to, incremented by the usage of every row charged to it -- never
@@ -369,13 +456,16 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         unlimited routing model, an unrelated model's rows can't inflate a
         different model's counter, and rows whose names share one counter add
         to it once, held to the lowest limit any of those names sets.
+        include_project_io_limits=False leaves project metadata unread.
         """
+        scoped: Final = (
+            user_api_key_dict
+            if include_project_io_limits
+            else user_api_key_dict.model_copy(update={"project_id": None, "project_metadata": None})
+        )
         charges: Final = tuple(
             itertools.chain.from_iterable(
-                [
-                    await self._project_io_charges(user_api_key_dict, models, usage)
-                    for models, usage in per_model_usage.items()
-                ]
+                [await self._project_io_charges(scoped, models, usage) for models, usage in per_model_usage.items()]
             )
         )
         descriptors: Final = coalesce_rate_limit_descriptors(tuple(descriptor for descriptor, _ in charges))
@@ -415,7 +505,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             (
                 descriptor,
                 usage.get("output_tokens", 0)
-                if descriptor["key"] == PROJECT_OTPM_DESCRIPTOR_KEY
+                if descriptor["key"] in OTPM_DESCRIPTOR_KEYS
                 else usage.get("total_tokens", 0),
             )
             for descriptor in model_descriptors
@@ -423,7 +513,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
 
     async def _should_skip_batch_input_file_processing(
         self,
-        data: dict,
+        data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         has_enqueued_scopes: bool = False,
     ) -> tuple[bool, list["RateLimitDescriptor"] | None]:
@@ -465,6 +555,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             return False, None
 
         if general_settings.get("disable_batch_input_file_rate_limiting") is True:
+            self._warn_once_that_an_opt_out_skips_pools("disable_batch_input_file_rate_limiting")
             return True, None
 
         skip_providers: Final = general_settings.get("skip_batch_input_file_rate_limiting_for_providers") or []
@@ -472,6 +563,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             batch_provider: Final = self._resolve_batch_provider(self._get_batch_routing_model(data))
             if batch_provider and batch_provider in skip_providers:
                 verbose_proxy_logger.debug("Skipping batch input file processing for provider=%s", batch_provider)
+                self._warn_once_that_an_opt_out_skips_pools("skip_batch_input_file_rate_limiting_for_providers")
                 return True, None
 
         descriptors: Final = await self._create_batch_rate_limit_descriptors(
@@ -488,7 +580,17 @@ class _PROXY_BatchRateLimiter(CustomLogger):
 
         return False, descriptors
 
-    def _warn_if_unsupported_model_skip_configured(self, general_settings: dict) -> None:
+    def _warn_once_that_an_opt_out_skips_pools(self, setting: str) -> None:
+        if self._warned_opt_out_skips_pools or not self._model_batch_enqueued_token_pools():
+            return
+        self._warned_opt_out_skips_pools = True
+        verbose_proxy_logger.warning(
+            "general_settings.%s skips reading batch input files, so the batches it skips are not counted "
+            "against any model_info.batch_enqueued_token_limit pool.",
+            setting,
+        )
+
+    def _warn_if_unsupported_model_skip_configured(self, general_settings: Mapping[str, object]) -> None:
         """Warn once that ``skip_batch_input_file_rate_limiting_for_models`` is a no-op.
 
         A per-model skip is intentionally not honored because the model a batch
@@ -588,11 +690,11 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 return True
         return False
 
-    def _resolve_batch_input_file_fetch_params(
+    async def _resolve_batch_input_file_fetch_params(
         self,
         file_id: str,
         custom_llm_provider: str,
-        data: dict,
+        data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth | None = None,
     ) -> tuple[str, dict[str, object]]:
         """
@@ -607,7 +709,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             explicit_request_credentials,
             get_credentials_for_model,
             get_original_file_id,
-            get_team_provider_credentials,
+            model_less_provider_credentials,
         )
         from litellm.proxy.proxy_server import llm_router
 
@@ -652,11 +754,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             return file_id, fetch_kwargs
 
         team_credentials: Final = (
-            get_team_provider_credentials(
-                llm_router=llm_router,
-                user_api_key_dict=user_api_key_dict,
-                custom_llm_provider=custom_llm_provider,
-            )
+            await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
             if user_api_key_dict is not None
             else None
         )
@@ -710,9 +808,41 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             raise
 
     def _model_group_of(self, model: str) -> str:
-        named_model: Final = self._deployment_model_name(model) or model
-        rate_limited: Final = rate_limited_model(self.parallel_request_limiter, named_model)
-        return rate_limited.group if rate_limited is not None else named_model
+        return batch_model_group_of(
+            model, self._deployment_model_name, self.parallel_request_limiter.model_group_resolver
+        )
+
+    def _pool_group_of(self, model: str) -> str:
+        return batch_pool_group_of(model, self._model_group_of, self._wildcard_route)
+
+    def _batch_enqueued_token_limits(self, user_api_key_dict: UserAPIKeyAuth) -> BatchEnqueuedTokenLimits:
+        return BatchEnqueuedTokenLimits(
+            key_and_team_scopes=resolve_batch_enqueued_token_scopes(user_api_key_dict),
+            pools=self._model_batch_enqueued_token_pools(),
+        )
+
+    def _batch_enqueued_token_plan(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        data: Mapping[str, object],
+        batch_usage: BatchFileUsage,
+        limits: BatchEnqueuedTokenLimits,
+    ) -> BatchEnqueuedTokenPlan:
+        input_file_id: Final = data.get("input_file_id")
+        rows_were_rewritten: Final = isinstance(input_file_id, str) and _rows_were_rewritten_on_upload(input_file_id)
+        row_usage: Final = () if rows_were_rewritten else tuple(batch_usage.per_model_usage.items())
+        return plan_batch_enqueued_tokens(
+            user_api_key_dict,
+            limits=limits,
+            row_tokens_by_model=MappingProxyType(
+                {row_model: usage.get("total_tokens", 0) for (*_, row_model), usage in row_usage}
+            ),
+            row_tokens_by_serving_model=_row_tokens_by_serving_model(row_usage),
+            routing_model=self._get_batch_routing_model(data),
+            batch_tokens=batch_usage.total_tokens,
+            model_group_of=self._model_group_of,
+            pool_group_of=self._pool_group_of,
+        )
 
     def _raise_enqueued_limit_error(
         self,
@@ -808,7 +938,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             # is available so the error reflects what was actually charged.
             descriptor_model: Final = (
                 descriptor.get("value", "").split(":", 1)[-1]
-                if descriptor.get("key") in (PROJECT_ITPM_DESCRIPTOR_KEY, PROJECT_OTPM_DESCRIPTOR_KEY)
+                if descriptor.get("key") in ITPM_DESCRIPTOR_KEYS | OTPM_DESCRIPTOR_KEYS
                 else None
             )
             charged_usage: Final = tuple(
@@ -820,17 +950,23 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                     if charged_usage
                     else batch_usage.output_tokens
                 )
-                if descriptor.get("key") == PROJECT_OTPM_DESCRIPTOR_KEY
+                if descriptor.get("key") in OTPM_DESCRIPTOR_KEYS
                 else (
                     sum(usage.get("total_tokens", 0) for usage in charged_usage)
                     if charged_usage
                     else batch_usage.total_tokens
                 )
-                if descriptor.get("key") == PROJECT_ITPM_DESCRIPTOR_KEY
+                if descriptor.get("key") in ITPM_DESCRIPTOR_KEYS
                 else batch_usage.total_tokens
             )
             token_limit_label: Final = (
-                "TPD" if descriptor.get("key", "").endswith(BATCH_TPD_DESCRIPTOR_SUFFIX) else "TPM"
+                "TPD"
+                if descriptor.get("key", "").endswith(BATCH_TPD_DESCRIPTOR_SUFFIX)
+                else "OTPM"
+                if descriptor.get("key") in OTPM_DESCRIPTOR_KEYS
+                else "ITPM"
+                if descriptor.get("key") in ITPM_DESCRIPTOR_KEYS
+                else "TPM"
             )
             detail = (
                 f"Batch rate limit exceeded for {descriptor.get('key', 'unknown')}: {descriptor.get('value', 'unknown')}. "
@@ -873,7 +1009,8 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         already computed when deciding whether to skip file processing. It
         never contains project ITPM/OTPM descriptors (those are model-specific
         and only knowable once ``batch_usage.per_model_usage`` is populated by
-        parsing the JSONL), so this always builds and appends them here.
+        parsing the JSONL), so they are built here, and the project ones are
+        left out when ``include_project_io_limits`` is false.
         """
         if descriptors is None:
             descriptors = await self._create_batch_rate_limit_descriptors(
@@ -889,16 +1026,13 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             for _d in descriptors
         ]
 
-        project_io_descriptors, project_io_increments = (
-            await self._create_project_io_descriptors_for_models(
-                user_api_key_dict=user_api_key_dict,
-                per_model_usage=batch_usage.per_model_usage,
-            )
-            if include_project_io_limits
-            else ([], [])
+        io_descriptors, io_increments = await self._create_project_io_descriptors_for_models(
+            user_api_key_dict=user_api_key_dict,
+            per_model_usage=batch_usage.per_model_usage,
+            include_project_io_limits=include_project_io_limits,
         )
-        descriptors = [*descriptors, *project_io_descriptors]
-        increments = [*increments, *project_io_increments]
+        descriptors = [*descriptors, *io_descriptors]
+        increments = [*increments, *io_increments]
 
         rate_limit_response: Final = await atomic_check_and_increment_by_n(
             self.parallel_request_limiter,
@@ -981,7 +1115,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         file_id: str,
         custom_llm_provider: Literal["openai", "azure", "vertex_ai"] = "openai",
         user_api_key_dict: UserAPIKeyAuth | None = None,
-        data: dict | None = None,
+        data: Mapping[str, object] | None = None,
         descriptors: Sequence["RateLimitDescriptor"] | None = None,
     ) -> BatchFileUsage:
         """
@@ -1001,7 +1135,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         descriptor_otpm_limits: Final = tuple(
             int(v)
             for d in (descriptors or ())
-            if d.get("key") == PROJECT_OTPM_DESCRIPTOR_KEY
+            if d.get("key") in OTPM_DESCRIPTOR_KEYS
             for rate_limit in (d.get("rate_limit"),)
             for v in (rate_limit.get("tokens_per_unit") if rate_limit is not None else None,)
             if v is not None
@@ -1012,13 +1146,17 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         # OTPM limit keeps the no-`max_tokens` floor from drifting wide just
         # because a row's specific model isn't known until parsed below.
         project_otpm_limits: Final = (
-            tuple(int(v) for v in project_otpm_limit_map.values())
-            if user_api_key_dict is not None
-            and (
-                project_otpm_limit_map := get_model_rate_limit_from_metadata(
-                    user_api_key_dict, "project_metadata", "model_otpm_limit"
-                )
+            (
+                *(
+                    int(v)
+                    for v in (
+                        get_model_rate_limit_from_metadata(user_api_key_dict, "project_metadata", "model_otpm_limit")
+                        or {}
+                    ).values()
+                ),
+                *_key_and_team_io_token_limits(user_api_key_dict, "model_otpm_limit"),
             )
+            if user_api_key_dict is not None
             else ()
         )
         min_configured_otpm_limit: Final = min((*descriptor_otpm_limits, *project_otpm_limits), default=None)
@@ -1048,7 +1186,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                     user_api_key_dict=user_api_key_dict,
                 )
             else:
-                provider_file_id, fetch_kwargs = self._resolve_batch_input_file_fetch_params(
+                provider_file_id, fetch_kwargs = await self._resolve_batch_input_file_fetch_params(
                     file_id=file_id,
                     custom_llm_provider=custom_llm_provider,
                     data=data or {},
@@ -1061,6 +1199,12 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                     **_FileContentFetchKwargs(**fetch_kwargs),
                 )
 
+            input_format: Final = (
+                file_content.batch_input_format
+                if isinstance(file_content, HttpxBinaryResponseContent)
+                else BatchInputFormat.UNKNOWN
+            )
+            count_row: Final = batch_row_counter(input_format)
             file_content_bytes: Final = getattr(file_content, "content", None)
             if not isinstance(file_content_bytes, bytes):
                 raise ValueError(
@@ -1080,7 +1224,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             #      can't be evaded by sending uncountable rows.
             # Counting stays best-effort, so a legitimate (e.g. multimodal) row
             # the counter can't measure is estimated, not hard-rejected.
-            models: Final[set] = set()
+            models: Final[set[str]] = set()
             # Keyed by the models each row is charged to, so the project ITPM/OTPM
             # quota for that model is charged with only its own rows' tokens,
             # never the whole batch's -- see `_create_project_io_descriptors_for_models`.
@@ -1099,6 +1243,15 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                     output_tokens += entry_output_tokens
                     continue
 
+                try:
+                    if count_row is None or (counted := count_row(decoded_json_object(entry))) is None:
+                        entry_total_tokens = estimate_batch_entry_tokens(raw_line)
+                    else:
+                        entry_total_tokens = counted
+                except Exception:
+                    entry_total_tokens = estimate_batch_entry_tokens(raw_line)
+                total_tokens += entry_total_tokens
+
                 row_model: str | None = (entry.get("body") or {}).get("model") if isinstance(entry, dict) else None
                 model: str | None = routing_alias_by_row_model.get(row_model, row_model) if row_model else None
                 if model:
@@ -1109,12 +1262,6 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 else:
                     entry_output_tokens = no_max_tokens_output_floor(min_configured_otpm_limit)
                 output_tokens += entry_output_tokens
-
-                try:
-                    entry_total_tokens = count_entry_tokens(decoded_json_object(entry))
-                except Exception:
-                    entry_total_tokens = estimate_batch_entry_tokens(raw_line)
-                total_tokens += entry_total_tokens
 
                 if isinstance(model, str) and isinstance(row_model, str):
                     model_usage = per_model_usage.setdefault(
@@ -1383,12 +1530,11 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 verbose_proxy_logger.debug("No input_file_id in batch request, skipping rate limiting")
                 return data
 
-            key_and_team_scopes: Final = resolve_batch_enqueued_token_scopes(user_api_key_dict)
+            enqueued_limits: Final = self._batch_enqueued_token_limits(user_api_key_dict)
             should_skip, batch_rate_limit_descriptors = await self._should_skip_batch_input_file_processing(
                 data=data,
                 user_api_key_dict=user_api_key_dict,
-                has_enqueued_scopes=bool(key_and_team_scopes)
-                or project_has_model_batch_enqueued_token_limits(user_api_key_dict),
+                has_enqueued_scopes=batch_enqueued_token_limits_apply(user_api_key_dict, enqueued_limits),
             )
             if should_skip:
                 return data
@@ -1414,36 +1560,20 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             data["_batch_token_count"] = batch_usage.total_tokens
             data["_batch_request_count"] = batch_usage.request_count
 
-            routing_model: Final = self._get_batch_routing_model(data)  # pyright: ignore[reportUnknownMemberType]  # hook data is the untyped proxy request dict
-            row_tokens_by_model: Final[Mapping[str, int]] = MappingProxyType(
-                {
-                    row_model: usage.get("total_tokens", 0)
-                    for (*_, row_model), usage in batch_usage.per_model_usage.items()
-                }
-                if not (isinstance(input_file_id, str) and _rows_were_rewritten_on_upload(input_file_id))
-                else {}
+            plan: Final = self._batch_enqueued_token_plan(
+                user_api_key_dict,
+                data,  # pyright: ignore[reportUnknownArgumentType]  # hook data is the untyped proxy request dict
+                batch_usage,
+                enqueued_limits,
             )
-            enqueued_scopes: Final = (
-                *key_and_team_scopes,
-                *resolve_project_model_batch_enqueued_token_scopes(
-                    user_api_key_dict,
-                    row_tokens_by_model=row_tokens_by_model,
-                    routing_model=routing_model,
-                    batch_tokens=batch_usage.total_tokens,
-                    model_group_of=self._model_group_of,
-                ),
-            )
-            if enqueued_scopes:
+            if plan.scopes:
                 await self._reserve_batch_enqueued_tokens(
                     user_api_key_dict=user_api_key_dict,
                     data=data,
                     batch_usage=batch_usage,
-                    scopes=enqueued_scopes,
+                    scopes=plan.scopes,
                 )
-                if not key_and_team_scopes:
-                    project_covers_batch: Final = routing_model is not None and project_limits_every_model(
-                        user_api_key_dict, (routing_model, *row_tokens_by_model), self._model_group_of
-                    )
+                if not plan.lifts_all:
                     remaining_descriptors: Final = [
                         descriptor
                         for descriptor in (
@@ -1453,19 +1583,18 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                                 user_api_key_dict=user_api_key_dict, data=data
                             )
                         )
-                        if not project_covers_batch or descriptor["key"].endswith(BATCH_TPD_DESCRIPTOR_SUFFIX)
+                        if not plan.project_covers_batch or descriptor["key"].endswith(BATCH_TPD_DESCRIPTOR_SUFFIX)
                     ]
-                    if remaining_descriptors or not project_covers_batch:
-                        await self._refund_enqueued_reservation_if_rejected(
-                            user_api_key_dict,
-                            self._check_and_increment_batch_counters(  # pyright: ignore[reportUnknownMemberType]  # hook data is the untyped proxy request dict
-                                user_api_key_dict=user_api_key_dict,
-                                data=data,
-                                batch_usage=batch_usage,
-                                descriptors=remaining_descriptors,
-                                include_project_io_limits=not project_covers_batch,
-                            ),
-                        )
+                    await self._refund_enqueued_reservation_if_rejected(
+                        user_api_key_dict,
+                        self._check_and_increment_batch_counters(  # pyright: ignore[reportUnknownMemberType]  # hook data is the untyped proxy request dict
+                            user_api_key_dict=user_api_key_dict,
+                            data=data,
+                            batch_usage=batch_usage,
+                            descriptors=remaining_descriptors,
+                            include_project_io_limits=not plan.project_covers_batch,
+                        ),
+                    )
                 verbose_proxy_logger.debug("Batch enqueued-token reservation succeeded")
                 return data
 

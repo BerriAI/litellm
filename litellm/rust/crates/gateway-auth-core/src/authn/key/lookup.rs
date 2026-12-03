@@ -13,13 +13,15 @@ pub(super) struct Lookup<H: AuthHost> {
     pub(super) key: Option<Keyed<KeyRow<H>>>,
 }
 
-pub(super) async fn presented<H: AuthHost>(
+pub(super) async fn find_presented_key<H: AuthHost>(
     host: &H,
     token: &Token,
     requested_end_user: Option<&str>,
     settings: &KeySettings,
 ) -> Result<Lookup<H>, Refused<H::Rows>> {
-    let end_user = request_end_user(host, Some(token), requested_end_user, settings).await?;
+    let end_user = request_end_user(host, Some(token), requested_end_user, settings)
+        .await
+        .map_err(Error::into_end_user_refusal)?;
     let hash = token.hash();
     let key = found_key(host, token, settings, &hash).await?;
     Ok(Lookup {
@@ -29,18 +31,16 @@ pub(super) async fn presented<H: AuthHost>(
     })
 }
 
-/// A key the caller already holds names the end user before the request does.
-pub(super) async fn resolved<H: AuthHost>(
+/// The end user the credential names is read before the request's.
+pub(super) async fn find_end_user_for_key<H: AuthHost>(
     host: &H,
     hash: KeyHash,
     key: Keyed<KeyRow<H>>,
+    credential_end_user: Option<&str>,
     requested_end_user: Option<&str>,
     settings: &KeySettings,
 ) -> Result<Lookup<H>, Refused<H::Rows>> {
-    let named = key
-        .record
-        .end_user_id
-        .as_deref()
+    let named = credential_end_user
         .filter(|end_user_id| !end_user_id.is_empty())
         .or(requested_end_user);
     let end_user = request_end_user(host, None, named, settings)
@@ -69,7 +69,7 @@ async fn request_end_user<H: AuthHost>(
         host.prefetch_identity(unread, end_user_id.as_deref())
             .await?;
     }
-    host.end_user(end_user_id.as_deref()).await
+    host.find_end_user(end_user_id.as_deref()).await
 }
 
 async fn found_key<H: AuthHost>(
@@ -78,7 +78,7 @@ async fn found_key<H: AuthHost>(
     settings: &KeySettings,
     hash: &KeyHash,
 ) -> Result<Option<Keyed<KeyRow<H>>>, Error> {
-    match host.cached_key(hash).await.ok().flatten() {
+    match Error::absent_unless_declined(host.cached_key(hash).await)? {
         None if !token.is_virtual_key() && settings.ui_login => host.ui_key(token).await,
         cached => Ok(cached),
     }
@@ -107,10 +107,10 @@ async fn cached_team_values<H: AuthHost>(
     else {
         return Ok(key);
     };
-    let Some(team) = host.cached_team(team_id).await.ok().flatten() else {
+    let Some(team) = Error::absent_unless_declined(host.cached_team(team_id).await)? else {
         return Ok(key);
     };
-    match (team.refreshed_at, key.record.last_refreshed_at) {
+    match (team.at, key.record.last_refreshed_at) {
         (Some(team_refreshed), Some(key_refreshed)) if team_refreshed > key_refreshed => {
             Ok(Keyed {
                 row: host.with_team(&key.row, &team.row).await?,
@@ -151,7 +151,7 @@ pub(super) fn gate<K>(
     match (key, presented) {
         (Some(key), _) => Gate::Held(key),
         (None, Some(token)) if !token.is_virtual_key() => Gate::Denied(KeyDenial::NotVirtualKey {
-            received: token.masked(),
+            received: token.mask(),
             jwt_hint: !settings.jwt_auth && token.is_jwt(),
         }),
         (None, _) => Gate::Unread,

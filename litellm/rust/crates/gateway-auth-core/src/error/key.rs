@@ -1,5 +1,7 @@
 use jiff::Timestamp;
 
+use crate::KeyHash;
+
 const INVALID_VIRTUAL_KEY_ERROR_MESSAGE: &str = "LiteLLM Virtual Key expected";
 const INVALID_API_KEY_ERROR_MESSAGE: &str = "Authentication Error, Invalid API key provided.";
 const JWT_AUTH_DISABLED_HINT: &str = " This key has the structure of a JWT, but JWT auth is not enabled on this proxy, so it \
@@ -38,8 +40,9 @@ pub enum KeyDenial {
         if *jwt_hint { JWT_AUTH_DISABLED_HINT } else { "" }
     )]
     NotVirtualKey { received: String, jwt_hint: bool },
+    /// `hash` is what the host looked up, which only its log line names.
     #[error("{INVALID_API_KEY_ERROR_MESSAGE}")]
-    NotFound,
+    NotFound { hash: KeyHash },
     #[error("Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.")]
     Blocked,
     #[error(
@@ -48,6 +51,26 @@ pub enum KeyDenial {
     UserDeactivated { user_id: String },
     #[error("Invalid API key, no token associated")]
     NoToken,
+}
+
+impl KeyDenial {
+    /// Every key denial refuses the credential or the request before the key authenticates.
+    pub(crate) fn failed_authentication(&self) -> bool {
+        match self {
+            Self::MissingKey
+            | Self::MalformedKey
+            | Self::UserAuthDisabled
+            | Self::Expired { .. }
+            | Self::MasterKeyOnlyRoute { .. }
+            | Self::NoDb
+            | Self::NoDbConfigured
+            | Self::NotVirtualKey { .. }
+            | Self::NotFound { .. }
+            | Self::Blocked
+            | Self::UserDeactivated { .. }
+            | Self::NoToken => true,
+        }
+    }
 }
 
 fn utc(time: Timestamp) -> String {

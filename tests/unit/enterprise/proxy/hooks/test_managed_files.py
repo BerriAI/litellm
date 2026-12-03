@@ -1,10 +1,11 @@
 import asyncio
 import base64
+import functools
 import json
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -27,7 +28,7 @@ from litellm_enterprise.proxy.hooks.managed_files import (
 from litellm import Router
 from litellm.caching import DualCache
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
-from litellm.proxy._types import CallTypes, LiteLLM_ManagedFileTable, UserAPIKeyAuth
+from litellm.proxy._types import CallTypes, LiteLLM_ManagedFileTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import (
     BATCH_CREATE_HIDDEN_PARAM,
     TeamProviderDeployment,
@@ -35,9 +36,11 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
     get_models_from_unified_file_id,
     is_base64_encoded_unified_file_id,
+    prepare_data_with_credentials,
     provider_file_id_from_managed_id,
 )
 from litellm.types.llms.openai import OpenAIFileObject
+from litellm.types.utils import CallTypesLiteral
 from tests.unit.litellm_core_utils.attribute_forwarder import AttributeForwarder
 
 
@@ -47,6 +50,7 @@ class _InMemoryManagedFileTable:
             row.unified_file_id: row for row in rows
         }
         self.find_first_calls: list[Mapping[str, object]] = []
+        self.find_many_calls: list[Mapping[str, object]] = []
         self.upsert_calls: list[
             tuple[Mapping[str, object], Mapping[str, Mapping[str, object]]]
         ] = []
@@ -157,7 +161,22 @@ class _InMemoryManagedFileTable:
         where: Mapping[str, object],
         **_query: object,
     ) -> list[LiteLLM_ManagedFileTable]:
-        return list(self.rows.values())
+        self.find_many_calls.append(where)
+        unified_file_ids: Final = where.get("unified_file_id")
+        if isinstance(unified_file_ids, Mapping) and "in" in unified_file_ids:
+            return [row for row in self.rows.values() if row.unified_file_id in unified_file_ids["in"]]
+        raw_file_ids: Final = where.get("flat_model_file_ids")
+        if isinstance(raw_file_ids, Mapping) and "hasSome" in raw_file_ids:
+            return [
+                row for row in self.rows.values() if not set(row.flat_model_file_ids).isdisjoint(raw_file_ids["hasSome"])
+            ]
+        if "OR" not in where or len(where) != 1:
+            return list(self.rows.values())
+        return [
+            row
+            for row in self.rows.values()
+            if await _InMemoryManagedFileTable(row).find_first(where) is not None
+        ]
 
 
 class _InMemoryManagedObjectTable:
@@ -397,6 +416,39 @@ async def test_list_user_batches_limit_zero_returns_empty_page_without_db_query(
 
     assert page == {"object": "list", "data": [], "first_id": None, "last_id": None, "has_more": False}
     prisma_client.db.litellm_managedobjecttable.find_many.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_forget_unified_file_id_drops_the_cached_and_stored_owner_row() -> None:
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(return_value=None)
+    prisma_client.db.litellm_managedfiletable.find_many = AsyncMock(
+        return_value=[
+            MagicMock(unified_file_id="file-team-a", flat_model_file_ids=["file-team-a"]),
+            MagicMock(unified_file_id="managed-two-copies", flat_model_file_ids=["file-team-a", "file-b"]),
+        ]
+    )
+    prisma_client.db.litellm_managedfiletable.delete_many = AsyncMock(return_value=1)
+    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client)
+    await proxy_managed_files.internal_usage_cache.async_set_cache(
+        key="file-team-a",
+        value=LiteLLM_ManagedFileTable(
+            unified_file_id="file-team-a",
+            model_mappings={"_provider_upload_openai": "file-team-a"},
+            flat_model_file_ids=["file-team-a"],
+            created_by="user-a",
+            team_id="team-a",
+        ).model_dump(),
+    )
+    cached_before: Final = await proxy_managed_files.get_unified_file_id("file-team-a")
+
+    await proxy_managed_files.forget_unified_file_id(file_id="file-team-a", litellm_parent_otel_span=None)
+
+    assert cached_before is not None and cached_before.team_id == "team-a"
+    assert await proxy_managed_files.get_unified_file_id("file-team-a") is None
+    prisma_client.db.litellm_managedfiletable.delete_many.assert_awaited_once_with(
+        where={"unified_file_id": {"in": ["file-team-a"]}}
+    )
 
 
 @pytest.mark.asyncio
@@ -5746,6 +5798,115 @@ async def test_provider_format_file_without_ownership_row_stays_accessible():
     assert result["file_id"] == RAW_PROVIDER_FILE_ID
 
 
+_DIRECT_S3_MODEL: Final = "bedrock/concrete-model"
+_DIRECT_S3_URI: Final = "s3://team-bucket/litellm-bedrock-files/input.jsonl"
+_DIRECT_S3_ID: Final = encode_file_id_with_model(_DIRECT_S3_URI, _DIRECT_S3_MODEL)
+
+
+def _direct_file_ownership_row(file_id: str, mappings: dict[str, str]) -> LiteLLM_ManagedFileTable:
+    return LiteLLM_ManagedFileTable(
+        unified_file_id=file_id,
+        model_mappings=mappings,
+        flat_model_file_ids=list(mappings.values()),
+        created_by="file-owner",
+        team_id="file-team",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ("afile_retrieve", "afile_content", "afile_delete"))
+@pytest.mark.parametrize("warm_cache", (False, True))
+@pytest.mark.parametrize(
+    ("provider_id", "stored_bucket"),
+    (
+        (_DIRECT_S3_URI, "team-bucket"),
+        ("s3://output-bucket/team-prefix/litellm-batch-outputs/job/input.jsonl.out", "output-bucket/team-prefix"),
+    ),
+)
+async def test_direct_s3_file_uses_recorded_bucket_without_changing_routing(
+    call_type: CallTypesLiteral, warm_cache: bool, provider_id: str, stored_bucket: str
+) -> None:
+    file_id: Final = encode_file_id_with_model(provider_id, _DIRECT_S3_MODEL)
+    row: Final = _direct_file_ownership_row(file_id, {_DIRECT_S3_MODEL: provider_id})
+    hook, table = _managed_files_with_fake_prisma(row)
+    if warm_cache:
+        await hook.internal_usage_cache.async_set_cache(key=file_id, value=row.model_dump())
+    original: Final = {
+        "file_id": file_id,
+        "model": "existing-model-context",
+        "aws_access_key_id": "test-access-key",
+        "aws_secret_access_key": "test-secret-key",
+        "aws_region_name": "test-region",
+        "s3_bucket_name": "configured-input",
+        "s3_output_bucket_name": "configured-output",
+        "s3_endpoint_url": "https://storage.example",
+        "metadata": {"keep": "unchanged"},
+    }
+    data: Final = dict(original)
+    result: Final = await hook.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="file-owner", team_id="file-team"),
+        cache=DualCache(), data=data, call_type=call_type,
+    )
+    restored: Final = TypeAdapter(dict[str, object]).validate_python(result)
+    assert restored == {**original, "stored_s3_bucket_name": stored_bucket}
+    assert data == original
+    credentials: Final = {"model": "bedrock/resolved-model", "aws_access_key_id": "current-deployment-key"}
+    prepare_data_with_credentials(data=restored, credentials=credentials, file_id=provider_id)
+    assert restored == {
+        **original, **credentials, "file_id": provider_id, "stored_s3_bucket_name": stored_bucket,
+    }
+    assert table.rows == {file_id: row}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ("afile_retrieve", "afile_content", "afile_delete"))
+@pytest.mark.parametrize(
+    ("file_id", "mappings"),
+    (
+        pytest.param(_DIRECT_S3_ID, None, id="missing-row"),
+        pytest.param(_DIRECT_S3_ID, {"other-model": _DIRECT_S3_URI}, id="wrong-model"),
+        pytest.param(_DIRECT_S3_ID, {_DIRECT_S3_MODEL: "s3://other-bucket/input.jsonl"}, id="wrong-uri"),
+        pytest.param(
+            encode_file_id_with_model("file-provider", _DIRECT_S3_MODEL),
+            {_DIRECT_S3_MODEL: "file-provider"}, id="non-s3",
+        ),
+        pytest.param(_DIRECT_S3_URI, {_DIRECT_S3_MODEL: _DIRECT_S3_URI}, id="raw-s3-id"),
+    ),
+)
+async def test_direct_s3_file_without_matching_record_keeps_existing_context(
+    call_type: CallTypesLiteral, file_id: str, mappings: dict[str, str] | None
+) -> None:
+    rows: Final = () if mappings is None else (_direct_file_ownership_row(file_id, mappings),)
+    hook, table = _managed_files_with_fake_prisma(*rows)
+    original: Final = {"file_id": file_id, "model": "existing-model-context", "s3_bucket_name": "configured-input"}
+    data: Final = dict(original)
+    result: Final = await hook.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="file-owner", team_id="file-team"),
+        cache=DualCache(), data=data, call_type=call_type,
+    )
+    assert result == original
+    assert data == original
+    assert table.rows == {row.unified_file_id: row for row in rows}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ("afile_retrieve", "afile_content", "afile_delete"))
+async def test_direct_s3_file_rejects_foreign_owner_before_restoring_bucket(call_type: CallTypesLiteral) -> None:
+    row: Final = _direct_file_ownership_row(_DIRECT_S3_ID, {_DIRECT_S3_MODEL: _DIRECT_S3_URI})
+    hook, table = _managed_files_with_fake_prisma(row)
+    await hook.internal_usage_cache.async_set_cache(key=_DIRECT_S3_ID, value=row.model_dump())
+    original: Final = {"file_id": _DIRECT_S3_ID, "model": "existing-model-context"}
+    data: Final = dict(original)
+    with pytest.raises(HTTPException) as rejection:
+        await hook.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="stranger", team_id="other-team"),
+            cache=DualCache(), data=data, call_type=call_type,
+        )
+    assert rejection.value.status_code == 403
+    assert data == original
+    assert table.rows == {_DIRECT_S3_ID: row}
+
+
 def _managed_output_file_id(provider_file_id: str) -> str:
     unified: Final = (
         "litellm_proxy:application/json;unified_id,u-1;target_model_names,claude-batch;"
@@ -6582,6 +6743,16 @@ _GEMINI_OUTPUT_SPELLINGS: Final = (
     "https://generativelanguage.googleapis.com/v1beta/files/batch-out1",
     "HTTPS://generativelanguage.googleapis.com/v1beta/files/batch-out1",
     "x://h/files/batch-out1",
+    "https://example.invalid/batch-out1",
+    "http://example.invalid/batch-out1?alt=media#download",
+    "https%3A%2F%2Fexample.invalid%2Fbatch-out1",
+    "https://example.invalid/%23/files/batch-out1",
+    "https://example.invalid/%3F/files/batch-out1",
+    "https://generativelanguage.googleapis.com/%23/files/batch-out1",
+    "https://generativelanguage.googleapis.com/%3F/files/batch-out1",
+    "https://x%23/batch-out1",
+    "https://x%3F/batch-out1",
+    "https://x%2Ffiles%2F/batch-out1",
 )
 
 
@@ -6602,6 +6773,110 @@ def _gemini_batch_output_row() -> LiteLLM_ManagedFileTable:
         created_by="owner",
         team_id="team-owner",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["v1", "v1beta"])
+@pytest.mark.parametrize(
+    ("role", "media"),
+    [
+        ("user", "file"),
+        ("user", "image"),
+        ("user", "video"),
+        ("system", "file"),
+        ("system", "image"),
+        ("assistant", "video"),
+        ("assistant-image-string", "image"),
+        ("assistant", "file"),
+        ("assistant", "image"),
+        ("assistant-images", "image"),
+        ("tool", "file"),
+        ("tool", "image"),
+        ("responses-tool", "file"),
+        ("responses-tool", "image"),
+    ],
+)
+@pytest.mark.parametrize("has_access", [True, False], ids=["owner", "different-key"])
+async def test_chat_file_references_use_managed_file_access(
+    version: str, role: str, media: str, has_access: bool
+) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    caller: Final = (
+        UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+        if has_access
+        else UserAPIKeyAuth(user_id="other", team_id="team-other")
+    )
+    uri: Final = f"https://generativelanguage.googleapis.com/{version}/files/batch-out1"
+    file: Final = {"file_id": uri, "format": "application/pdf"}
+    image_url: Final = {"url": uri, "format": "image/png"}
+    model: Final = "gemini/gemini-4-argon"
+    call_type: Final = "aresponses" if role == "responses-tool" else "acompletion"
+    if role == "responses-tool":
+        output_part: Final = (
+            {"type": "input_file", **file} if media == "file" else {"type": "input_image", "image_url": image_url}
+        )
+        request: Final[dict[str, object]] = {
+            "model": model,
+            "input": [{"type": "function_call_output", "call_id": "call_1", "output": [output_part]}],
+        }
+    elif role == "assistant-image-string":
+        request = {"model": model, "messages": [{"role": "assistant", "images": [{"image_url": uri}]}]}
+    elif role == "assistant-images":
+        request = {"model": model, "messages": [{"role": "assistant", "images": [{"image_url": image_url}]}]}
+    else:
+        part: Final = (
+            {"type": "file", "file": file}
+            if media == "file"
+            else {"type": "video_url", "video_url": {"url": uri, "format": "video/mp4"}}
+            if media == "video"
+            else {"type": "image_url", "image_url": image_url}
+        )
+        request = {"model": model, "messages": [{"role": role, "content": [part]}]}
+    if has_access:
+        result: Final = await managed_files.async_pre_call_hook(caller, DualCache(), request, call_type)
+        assert result == request
+    else:
+        with pytest.raises(HTTPException) as denied:
+            await managed_files.async_pre_call_hook(caller, DualCache(), request, call_type)
+        assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "message-content"])
+async def test_responses_input_checks_managed_file_access(nested: bool) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    caller: Final = UserAPIKeyAuth(user_id="other", team_id="team-other")
+    file: Final = {"type": "input_file", "file_id": "https://generativelanguage.googleapis.com/v1/files/batch-out1"}
+    item: Final = {"role": "user", "content": [file]} if nested else file
+    request: Final = {"model": "gemini/gemini-4-argon", "input": [item]}
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(caller, DualCache(), request, "aresponses")
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["v1", "v1beta"])
+@pytest.mark.parametrize(("media_type", "field"), [("input_image", "image_url"), ("input_file", "file_url")])
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "message-content"])
+async def test_responses_media_urls_check_file_ownership(
+    version: str, media_type: str, field: str, nested: bool
+) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    owner: Final = UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+    other: Final = UserAPIKeyAuth(user_id="other", team_id="team-other")
+    uri: Final = f"https://generativelanguage.googleapis.com/{version}/files/batch-out1"
+    media: Final = {"type": media_type, field: uri}
+    item: Final = {"role": "user", "content": [media]} if nested else media
+    request: Final = {"model": "gemini/gemini-4-argon", "input": [item]}
+
+    result: Final = await managed_files.async_pre_call_hook(owner, DualCache(), request, "aresponses")
+
+    assert isinstance(result, dict) and result["input"] == request["input"]
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(other, DualCache(), request, "aresponses")
+    assert denied.value.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -6629,12 +6904,95 @@ async def test_enforce_provider_file_access_lets_the_owner_read_any_spelling(spe
 
 
 @pytest.mark.asyncio
+async def test_enforce_provider_file_access_checks_every_matching_provider_file_row():
+    row_for_a: Final = _gemini_batch_output_row().model_copy(
+        update={
+            "unified_file_id": "file-encoded-gemini-a",
+            "model_mappings": {"model-gemini": "A"},
+            "flat_model_file_ids": ["A"],
+            "created_by": "owner-a",
+            "team_id": "team-a",
+        }
+    )
+    row_for_v: Final = _gemini_batch_output_row().model_copy(
+        update={
+            "unified_file_id": "file-encoded-gemini-v",
+            "model_mappings": {"model-gemini": "V"},
+            "flat_model_file_ids": ["V"],
+            "created_by": "owner-v",
+            "team_id": "team-v",
+        }
+    )
+    managed_files, _ = _managed_files_with_fake_prisma(row_for_a, row_for_v)
+    owner_of_a: Final = UserAPIKeyAuth(user_id="owner-a", team_id="team-a")
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.enforce_provider_file_access(
+            "https://x%2Ffiles%2FA%23/V", owner_of_a
+        )
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_enforce_provider_file_access_allows_multiple_rows_the_caller_owns():
+    row_for_v: Final = _gemini_batch_output_row()
+    row_for_a: Final = row_for_v.model_copy(
+        update={
+            "unified_file_id": "file-encoded-gemini-a",
+            "model_mappings": {"model-gemini": "A"},
+            "flat_model_file_ids": ["A"],
+        }
+    )
+    managed_files, _ = _managed_files_with_fake_prisma(row_for_a, row_for_v)
+    owner: Final = UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+
+    assert await managed_files.enforce_provider_file_access(
+        "https://x%2Ffiles%2FA%23/batch-out1", owner
+    ) is None
+
+
+@pytest.mark.asyncio
 async def test_enforce_provider_file_access_still_passes_a_file_nobody_registered():
     managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
 
     stranger: Final = UserAPIKeyAuth(user_id="stranger")
 
     assert await managed_files.enforce_provider_file_access("files/batch-other", stranger) is None
+
+
+@pytest.mark.asyncio
+async def test_provider_file_ids_denied_to_names_only_the_spellings_of_another_keys_file():
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    stranger: Final = UserAPIKeyAuth(user_id="stranger", team_id="team-stranger")
+    asked: Final = (*_GEMINI_OUTPUT_SPELLINGS, "files/batch-other", "files/nobody-registered")
+
+    assert await managed_files.provider_file_ids_denied_to(asked, stranger) == _GEMINI_OUTPUT_SPELLINGS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller",
+    [
+        UserAPIKeyAuth(user_id="owner", team_id="team-owner"),
+        UserAPIKeyAuth(user_id="teammate", team_id="team-owner"),
+        UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    ],
+    ids=["owner", "teammate", "admin"],
+)
+async def test_provider_file_ids_denied_to_denies_nothing_to_a_caller_who_may_read_the_file(caller: UserAPIKeyAuth):
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+
+    assert await managed_files.provider_file_ids_denied_to(_GEMINI_OUTPUT_SPELLINGS, caller) == ()
+
+
+@pytest.mark.asyncio
+async def test_provider_file_ids_denied_to_finds_another_keys_file_past_the_first_lookup_chunk():
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    stranger: Final = UserAPIKeyAuth(user_id="stranger", team_id="team-stranger")
+    asked: Final = (*(f"files/filler-{n}" for n in range(2_000)), "files/zz-last/../batch-out1", "files/batch-out1")
+
+    assert await managed_files.provider_file_ids_denied_to(asked, stranger) == ("files/batch-out1",)
 
 
 _GEMINI_UPLOAD_URI: Final = "https://generativelanguage.googleapis.com/v1beta/files/upload-1"
@@ -6724,6 +7082,37 @@ async def test_enforce_provider_file_access_ignores_an_upload_named_to_collide_w
 
 
 @pytest.mark.asyncio
+async def test_batch_create_from_another_keys_provider_file_id_is_denied():
+    managed_files, _ = _managed_files_with_fake_prisma(_managed_file_row("file-victim", "file-victim", "victim"))
+    attacker: Final = UserAPIKeyAuth(user_id="attacker", team_id="team-attacker", parent_otel_span=MagicMock())
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(
+            attacker, DualCache(), {"input_file_id": "file-victim", "endpoint": "/v1/chat/completions"}, "acreate_batch"
+        )
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "input_file_id"),
+    [
+        pytest.param("victim", "file-victim", id="owner"),
+        pytest.param("attacker", "file-nobody-registered", id="file-with-no-ownership-row"),
+    ],
+)
+async def test_batch_create_from_a_provider_file_id_the_caller_may_use_is_allowed(caller: str, input_file_id: str):
+    managed_files, _ = _managed_files_with_fake_prisma(_managed_file_row("file-victim", "file-victim", "victim"))
+    user: Final = UserAPIKeyAuth(user_id=caller, team_id=f"team-{caller}", parent_otel_span=MagicMock())
+    request: Final = {"input_file_id": input_file_id, "endpoint": "/v1/chat/completions"}
+
+    result: Final = await managed_files.async_pre_call_hook(user, DualCache(), request, "acreate_batch")
+
+    assert isinstance(result, dict) and result["input_file_id"] == input_file_id
+
+
+@pytest.mark.asyncio
 async def test_store_unified_file_id_indexes_the_canonical_provider_file_id():
     prisma_client: Final = AsyncMock()
     prisma_client.db.litellm_managedfiletable.upsert = AsyncMock(return_value=MagicMock())
@@ -6762,3 +7151,280 @@ async def test_get_unified_file_ids_for_provider_file_ids_maps_every_spelling_on
         "files/upload-1": "file-encoded-gemini-upload",
         "upload-1": "file-encoded-gemini-upload",
     }
+
+
+_TEAM_A_IMAGE_FILE_ID: Final = base64.urlsafe_b64encode(
+    b"litellm_proxy:image/png;unified_id,7d6e3c2a-image-edit;target_model_names,gpt-image-1"
+).decode()
+
+
+def _team_a_image_row() -> LiteLLM_ManagedFileTable:
+    return LiteLLM_ManagedFileTable(
+        unified_file_id=_TEAM_A_IMAGE_FILE_ID,
+        file_object=OpenAIFileObject(
+            id=_TEAM_A_IMAGE_FILE_ID,
+            object="file",
+            bytes=0,
+            created_at=1,
+            filename="tree.png",
+            purpose="vision",
+            status="processed",
+        ),
+        model_mappings={"gpt-image-1": "file-team-a-tree"},
+        flat_model_file_ids=["file-team-a-tree"],
+        created_by="user_a",
+        team_id="team_a",
+    )
+
+
+def _deeply_nested(value: object, depth: int) -> object:
+    return functools.reduce(lambda inner, _: {"images": [inner]}, range(depth), value)
+
+
+_IMAGE_EDIT_BODIES_REFERENCING_TEAM_A_FILE: Final = {
+    "images": {"images": [{"image_url": "https://images.example/hat.png"}, {"file_id": _TEAM_A_IMAGE_FILE_ID}]},
+    "mask": {"images": [{"image_url": "https://images.example/hat.png"}], "mask": {"file_id": _TEAM_A_IMAGE_FILE_ID}},
+    "extra_body": {"extra_body": {"images": [{"file_id": _TEAM_A_IMAGE_FILE_ID}]}},
+    "deeply_nested": {"extra_body": _deeply_nested({"file_id": _TEAM_A_IMAGE_FILE_ID}, 3000)},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["aimage_edit", "image_edit"])
+@pytest.mark.parametrize(
+    "body", _IMAGE_EDIT_BODIES_REFERENCING_TEAM_A_FILE.values(), ids=_IMAGE_EDIT_BODIES_REFERENCING_TEAM_A_FILE.keys()
+)
+async def test_team_b_cannot_edit_an_image_from_team_a_managed_file(call_type: str, body: Mapping[str, object]):
+    proxy_managed_files, _ = _managed_files_with_fake_prisma(_team_a_image_row())
+
+    with pytest.raises(HTTPException) as exc_info:
+        await proxy_managed_files.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="user_b", team_id="team_b", parent_otel_span=MagicMock()),
+            cache=MagicMock(),
+            data={"model": "gpt-image-1", "prompt": "add a hat", **body},
+            call_type=call_type,
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body", _IMAGE_EDIT_BODIES_REFERENCING_TEAM_A_FILE.values(), ids=_IMAGE_EDIT_BODIES_REFERENCING_TEAM_A_FILE.keys()
+)
+async def test_same_team_can_edit_an_image_from_its_managed_file(body: Mapping[str, object]):
+    proxy_managed_files, _ = _managed_files_with_fake_prisma(_team_a_image_row())
+    data: Final = {"model": "gpt-image-1", "prompt": "add a hat", **body}
+
+    result = await proxy_managed_files.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="teammate_of_a", team_id="team_a", parent_otel_span=MagicMock()),
+        cache=MagicMock(),
+        data=data,
+        call_type="aimage_edit",
+    )
+
+    assert data == {"model": "gpt-image-1", "prompt": "add a hat", **body}
+    assert result == {**data, "model_file_id_mapping": {_TEAM_A_IMAGE_FILE_ID: {"gpt-image-1": "file-team-a-tree"}}}
+
+
+_TREE_IMAGE_UUID: Final = "3f9a1c2e-7b4d-4e6f-9a8b-1c2d3e4f5a60"
+
+
+async def _image_edit_sent_to_deployment(
+    managed_files: PROXY_LiteLLMManagedFiles,
+    user_api_key_dict: UserAPIKeyAuth,
+    body: Mapping[str, object],
+    deployment_id: str,
+) -> Mapping[str, object]:
+    prepared: Final = _REQUEST_KWARGS.validate_python(
+        await managed_files.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=MagicMock(),
+            data={"model": "gpt-image-1", "prompt": "add a hat", **body},
+            call_type="aimage_edit",
+        )
+    )
+    sent: Final = await managed_files.async_pre_call_deployment_hook(
+        kwargs={**prepared, "model_info": {"id": deployment_id}}, call_type=CallTypes.aimage_edit
+    )
+    assert sent is not None
+    return sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("deployment_id", "provider_file_id"), [("model-a", "file-a"), ("model-b", "file-b")])
+async def test_image_edit_sends_the_routed_deployments_provider_file_id_wherever_the_caller_names_the_file(
+    deployment_id: str, provider_file_id: str
+) -> None:
+    unified_file_id, row = _owned_managed_file(_TREE_IMAGE_UUID, {"model-a": "file-a", "model-b": "file-b"})
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    owner: Final = UserAPIKeyAuth(user_id="user_a", team_id="team_a", parent_otel_span=MagicMock())
+    body: Final = {
+        "images": [
+            {"file_id": unified_file_id},
+            {"file_id": "file-raw-provider-id"},
+            {"image_url": "https://images.example/hat.png"},
+        ],
+        "mask": {"file_id": unified_file_id},
+        "extra_body": {"markup": {"file_id": unified_file_id}},
+    }
+
+    sent: Final = await _image_edit_sent_to_deployment(managed_files, owner, body, deployment_id)
+
+    assert (sent["images"], sent["mask"], sent["extra_body"]) == (
+        [
+            {"file_id": provider_file_id},
+            {"file_id": "file-raw-provider-id"},
+            {"image_url": "https://images.example/hat.png"},
+        ],
+        {"file_id": provider_file_id},
+        {"markup": {"file_id": provider_file_id}},
+    ), sent
+
+
+@pytest.mark.asyncio
+async def test_image_edit_file_id_swap_leaves_the_callers_request_untouched_for_the_next_deployment() -> None:
+    unified_file_id, row = _owned_managed_file(_TREE_IMAGE_UUID, {"model-a": "file-a", "model-b": "file-b"})
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    images: Final = [{"file_id": unified_file_id}]
+    prepared: Final = _REQUEST_KWARGS.validate_python(
+        await managed_files.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="user_a", team_id="team_a", parent_otel_span=MagicMock()),
+            cache=MagicMock(),
+            data={"model": "gpt-image-1", "prompt": "add a hat", "images": images},
+            call_type="aimage_edit",
+        )
+    )
+
+    first: Final = await managed_files.async_pre_call_deployment_hook(
+        kwargs={**prepared, "model_info": {"id": "model-a"}}, call_type=CallTypes.aimage_edit
+    )
+    retried: Final = await managed_files.async_pre_call_deployment_hook(
+        kwargs={**prepared, "model_info": {"id": "model-b"}}, call_type=CallTypes.aimage_edit
+    )
+
+    assert first is not None and retried is not None
+    assert (first["images"], retried["images"], images) == (
+        [{"file_id": "file-a"}],
+        [{"file_id": "file-b"}],
+        [{"file_id": unified_file_id}],
+    )
+
+
+@pytest.mark.asyncio
+async def test_image_edit_swaps_a_file_id_nested_deeper_than_the_recursion_limit() -> None:
+    unified_file_id, row = _owned_managed_file(_TREE_IMAGE_UUID, {"model-a": "file-a"})
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    owner: Final = UserAPIKeyAuth(user_id="user_a", team_id="team_a", parent_otel_span=MagicMock())
+    depth: Final = 3000
+    nested: Final = functools.reduce(lambda inner, _: {"images": [inner]}, range(depth), {"file_id": unified_file_id})
+
+    sent: Final = await _image_edit_sent_to_deployment(managed_files, owner, {"extra_body": nested}, "model-a")
+
+    innermost: Final = functools.reduce(lambda node, _: node["images"][0], range(depth), sent["extra_body"])
+    assert innermost == {"file_id": "file-a"}
+
+
+@pytest.mark.asyncio
+async def test_team_b_cannot_edit_an_image_from_team_a_managed_file_by_its_litellm_file_id() -> None:
+    unified_file_id, row = _owned_managed_file(_TREE_IMAGE_UUID, {"model-a": "file-a"})
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    other_team: Final = UserAPIKeyAuth(user_id="user_b", team_id="team_b", parent_otel_span=MagicMock())
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _image_edit_sent_to_deployment(
+            managed_files, other_team, {"mask": {"file_id": unified_file_id}}, "model-a"
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"images": [{"file_id": "file-a"}]},
+        {"mask": {"file_id": "file-a"}},
+        {"extra_body": {"markup": {"file_id": "file-a"}}},
+    ],
+    ids=["images", "mask", "extra_body"],
+)
+async def test_team_b_cannot_edit_an_image_from_team_a_managed_file_by_its_openai_file_id(
+    body: Mapping[str, object],
+) -> None:
+    _, row = _owned_managed_file(_TREE_IMAGE_UUID, {"model-a": "file-a"})
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    other_team: Final = UserAPIKeyAuth(user_id="user_b", team_id="team_b", parent_otel_span=MagicMock())
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _image_edit_sent_to_deployment(managed_files, other_team, body, "model-a")
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_image_edit_swaps_every_repeat_of_one_file_id() -> None:
+    unified_file_id, row = _owned_managed_file(_TREE_IMAGE_UUID, {"model-a": "file-a"})
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    owner: Final = UserAPIKeyAuth(user_id="user_a", team_id="team_a", parent_otel_span=MagicMock())
+    repeats: Final = 1_000
+
+    sent: Final = await _image_edit_sent_to_deployment(
+        managed_files, owner, {"extra_body": {"images": [{"file_id": unified_file_id} for _ in range(repeats)]}}, "model-a"
+    )
+
+    assert sent["extra_body"] == {"images": [{"file_id": "file-a"}] * repeats}
+
+
+async def _database_queries_to_check_image_edit_file_ids(file_ids: Sequence[str]) -> int:
+    _, row = _owned_managed_file(_TREE_IMAGE_UUID, {"model-a": "file-a"})
+    managed_files, table = _managed_files_with_fake_prisma(row)
+    other_team: Final = UserAPIKeyAuth(user_id="user_b", team_id="team_b", parent_otel_span=MagicMock())
+
+    await managed_files.async_pre_call_hook(
+        user_api_key_dict=other_team,
+        cache=MagicMock(),
+        data={"model": "gpt-image-1", "prompt": "add a hat", "images": [{"file_id": file_id} for file_id in file_ids]},
+        call_type="aimage_edit",
+    )
+
+    return len(table.find_first_calls) + len(table.find_many_calls)
+
+
+@pytest.mark.asyncio
+async def test_image_edit_checks_openai_file_id_ownership_in_the_same_number_of_queries_however_many_ids() -> None:
+    few: Final = await _database_queries_to_check_image_edit_file_ids(("file-unknown-0", "file-unknown-1"))
+    many: Final = await _database_queries_to_check_image_edit_file_ids(tuple(f"file-unknown-{n}" for n in range(64)))
+
+    assert many == few
+
+
+@pytest.mark.asyncio
+async def test_image_edit_naming_more_than_64_distinct_files_gets_400_before_any_database_lookup() -> None:
+    managed_files, table = _managed_files_with_fake_prisma()
+    owner: Final = UserAPIKeyAuth(user_id="user_a", team_id="team_a", parent_otel_span=MagicMock())
+    extra_body: Final = {"images": [{"file_id": f"file-made-up-{n}"} for n in range(65)]}
+
+    with pytest.raises(HTTPException) as exc_info:
+        await managed_files.async_pre_call_hook(
+            user_api_key_dict=owner,
+            cache=MagicMock(),
+            data={"model": "gpt-image-1", "prompt": "add a hat", "extra_body": extra_body},
+            call_type="aimage_edit",
+        )
+
+    assert exc_info.value.status_code == 400
+    assert table.find_first_calls == [] and table.find_many_calls == []
+
+
+@pytest.mark.asyncio
+async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() -> None:
+    managed_files, _ = _managed_files_with_fake_prisma()
+    owner: Final = UserAPIKeyAuth(user_id="user_a", team_id="team_a", parent_otel_span=MagicMock())
+    data: Final = {"model": "gpt-image-1", "prompt": "add a hat", "images": [{"file_id": f"file-{n}"} for n in range(64)]}
+
+    result = await managed_files.async_pre_call_hook(
+        user_api_key_dict=owner, cache=MagicMock(), data=data, call_type="aimage_edit"
+    )
+
+    assert _REQUEST_KWARGS.validate_python(result)["images"] == data["images"]
