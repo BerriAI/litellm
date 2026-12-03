@@ -110,11 +110,6 @@ def adapt_messages_to_cohere_standard(
 ) -> list[CohereMessage]:
     """Convert an OpenAI-format message array into a Cohere ``chatHistory``.
 
-    Every message is converted in order, including the last user turn and any
-    trailing tool result. The caller decides which message becomes the request's
-    top-level ``message`` and lifts a trailing tool result into the top-level
-    ``toolResults`` field, see :func:`build_cohere_request_messages`.
-
     - System messages must be filtered out by the caller (they are routed into
       ``preambleOverride`` separately) and are not represented in ``chatHistory``.
     - Tool results are expressed as OCI ``CohereToolMessage.toolResults`` entries,
@@ -166,7 +161,6 @@ def adapt_messages_to_cohere_standard(
 
 
 def _trailing_tool_split_index(chat_history: Sequence[CohereMessage]) -> int:
-    """Index where the trailing run of TOOL entries starts (``len`` if there is none)."""
     trailing_tool_count: Final = next(
         (i for i, entry in enumerate(reversed(chat_history)) if not isinstance(entry, CohereToolMessage)),
         len(chat_history),
@@ -175,7 +169,7 @@ def _trailing_tool_split_index(chat_history: Sequence[CohereMessage]) -> int:
 
 
 def _flatten_tool_results(tool_messages: Sequence[CohereMessage]) -> Sequence[CohereToolResult]:
-    return list(
+    return tuple(
         chain.from_iterable(entry.toolResults for entry in tool_messages if isinstance(entry, CohereToolMessage))
     )
 
@@ -183,10 +177,10 @@ def _flatten_tool_results(tool_messages: Sequence[CohereMessage]) -> Sequence[Co
 def _with_turn_after_tool_results(history: Sequence[CohereMessage]) -> Sequence[CohereMessage]:
     if not history or not isinstance(history[-1], CohereToolMessage):
         return history
-    return [
+    return (
         *history,
         CohereMessage(role="CHATBOT", message=extract_text_content(DEFAULT_ASSISTANT_CONTINUE_MESSAGE.get("content"))),
-    ]
+    )
 
 
 def build_cohere_request_messages(
@@ -194,18 +188,9 @@ def build_cohere_request_messages(
 ) -> tuple[str, Sequence[CohereMessage], Sequence[CohereToolResult]]:
     """Split OpenAI-format messages into Cohere's ``message``, ``chatHistory`` and ``toolResults``.
 
-    A tool-result turn, the standard agentic continuation where the last message
-    is a tool result, must send those results in the request's top-level
-    ``toolResults`` and leave ``message`` empty. OCI rejects a request that sets
-    ``message`` while the last ``chatHistory`` entry holds tool results, and it
-    rejects an empty ``message`` unless ``toolResults`` is present. The user turn
-    that triggered the call stays in ``chatHistory``.
-
-    Any other turn puts the last user message's text in ``message`` and every
-    other message in ``chatHistory``. When tool results sit right before that
-    user message, a placeholder CHATBOT turn follows them in ``chatHistory``,
-    since OCI only takes ``message`` alongside ``toolResults`` in single-step
-    mode, where the model often skips the next tool call.
+    OCI rejects ``message`` while the last ``chatHistory`` entry holds tool results, so trailing tool results go
+    in ``toolResults`` with an empty ``message``, and a user turn right after tool results follows a placeholder
+    CHATBOT turn, since single-step mode often skips the next tool call.
     """
     converted: Final = adapt_messages_to_cohere_standard([m for m in messages if m["role"] != "system"])
 
@@ -215,11 +200,11 @@ def build_cohere_request_messages(
 
     last_user_index: Final = next((i for i in reversed(range(len(converted))) if converted[i].role == "USER"), None)
     if last_user_index is None:
-        return "", converted, []
+        return "", converted, ()
     return (
         converted[last_user_index].message or "",
-        _with_turn_after_tool_results([*converted[:last_user_index], *converted[last_user_index + 1 :]]),
-        [],
+        _with_turn_after_tool_results((*converted[:last_user_index], *converted[last_user_index + 1 :])),
+        (),
     )
 
 
@@ -227,14 +212,10 @@ def _resolved_oci_parameter_schema(raw_parameters: dict[str, JsonValue]) -> Json
     return sanitize_oci_schema(resolve_oci_schema_anyof(resolve_oci_schema_refs(raw_parameters)))
 
 
-def _python_type_name(json_type: str) -> str:
-    return OCI_JSON_TO_PYTHON_TYPES.get(json_type, json_type)
-
-
-def _cohere_parameter_type(param_schema: dict[str, JsonValue]) -> str:
+def _cohere_parameter_type(param_schema: Mapping[str, JsonValue]) -> str:
     json_type: Final = _json_str(param_schema.get("type")) or "string"
     if json_type != "array":
-        return _python_type_name(json_type)
+        return OCI_JSON_TO_PYTHON_TYPES.get(json_type, json_type)
     items: Final = _json_dict(param_schema.get("items"))
     return f"List[{_cohere_parameter_type(items) if _json_str(items.get('type')) else 'Dict'}]"
 

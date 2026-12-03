@@ -552,7 +552,7 @@ OCI_JSON_TO_PYTHON_TYPES: Final[dict[str, str]] = {
     "number": "float",
     "boolean": "bool",
     "integer": "int",
-    "array": "list",
+    "array": "List",
     "object": "Dict",
     "any": "any",
 }
@@ -612,12 +612,18 @@ def resolve_oci_schema_anyof(obj: JsonValue) -> JsonValue:
     return obj
 
 
+_NAMED_SCHEMA_KEYWORDS: Final = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+)
+_DATA_KEYWORDS: Final = frozenset({"default", "const", "enum", "examples", "dependentRequired"})
+
+
 def sanitize_oci_schema(schema: JsonValue) -> JsonValue:
     """Recursively remove OCI-incompatible fields from a JSON schema.
 
-    Strips ``title`` annotations (a property named ``title`` stays), removes ``None``-valued ``default`` entries,
-    normalises ``type: [T, "null"]`` list types, and ensures arrays carry an
-    ``items`` definition.
+    Strips ``title`` annotations, leaving property names and data values alone,
+    removes ``None``-valued ``default`` entries, normalises ``type: [T, "null"]``
+    list types, and ensures arrays carry an ``items`` definition.
     """
     if isinstance(schema, list):
         return [sanitize_oci_schema(item) for item in schema]
@@ -626,8 +632,11 @@ def sanitize_oci_schema(schema: JsonValue) -> JsonValue:
 
     sanitized: Final[dict[str, JsonValue]] = {}
     for key, value in schema.items():
-        if key == "properties" and isinstance(value, dict):
-            sanitized[key] = {name: sanitize_oci_schema(prop) for name, prop in value.items()}
+        if key in _NAMED_SCHEMA_KEYWORDS and isinstance(value, dict):
+            sanitized[key] = {name: sanitize_oci_schema(sub_schema) for name, sub_schema in value.items()}
+            continue
+        if key in _DATA_KEYWORDS and value is not None:
+            sanitized[key] = value
             continue
         if key == "title":
             continue
@@ -688,8 +697,8 @@ def enrich_cohere_param_description(description: str, param_schema: dict[str, Js
 def _nested_schema_note(param_schema: Mapping[str, JsonValue]) -> str:
     items: Final = param_schema.get("items")
     if isinstance(items, dict) and set(items) - {"type"}:
-        return f"Item schema: {json.dumps(items, separators=(',', ':'))}"
+        return f"Item schema: {json.dumps(items, separators=(',', ':'), ensure_ascii=False)}"
     if "properties" in param_schema:
         fields: Final = {key: param_schema[key] for key in ("properties", "required") if key in param_schema}
-        return f"Fields: {json.dumps(fields, separators=(',', ':'))}"
+        return f"Fields: {json.dumps(fields, separators=(',', ':'), ensure_ascii=False)}"
     return ""
