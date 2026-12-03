@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -489,6 +490,37 @@ async def test_gemini_pass_through_stream_cut_after_every_candidate_finishes_end
     assert logged == [b"".join(events)]
 
 
+_GEMINI_JSON_TEXT_ITEM: Final = {"candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "index": 0}]}
+_GEMINI_JSON_FINISH_ITEM: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "!"}]}, "finishReason": "STOP", "index": 0}]
+}
+_GEMINI_JSON_ARRAY_OPEN: Final = f"[{json.dumps(_GEMINI_JSON_TEXT_ITEM, indent=2)}".encode()
+_GEMINI_JSON_ARRAY_FINISH: Final = f"\n,\r\n{json.dumps(_GEMINI_JSON_FINISH_ITEM, indent=2)}".encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_type", (EndpointType.GEMINI, EndpointType.VERTEX_AI))
+@pytest.mark.parametrize(
+    "events",
+    (
+        pytest.param((_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH), id="cut-before-closing-bracket"),
+        pytest.param((_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH, b"\n]"), id="cut-after-closing-bracket"),
+    ),
+)
+async def test_gemini_json_array_pass_through_stream_cut_after_its_finish_ends_with_a_complete_array(
+    endpoint_type: EndpointType, events: tuple[bytes, ...]
+) -> None:
+    logged: Final[list[bytes]] = []
+
+    relayed: Final = await _relay_gemini_stream_cut_after(endpoint_type, events, logged)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    body: Final = b"".join(relayed)
+    assert body.startswith(b"".join(events))
+    assert TypeAdapter(list[object]).validate_json(body) == [_GEMINI_JSON_TEXT_ITEM, _GEMINI_JSON_FINISH_ITEM]
+    assert logged == [body]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint_type", (EndpointType.GEMINI, EndpointType.VERTEX_AI))
 @pytest.mark.parametrize(
@@ -497,6 +529,8 @@ async def test_gemini_pass_through_stream_cut_after_every_candidate_finishes_end
         pytest.param((_gemini_candidates_event(None),), id="before-any-finish"),
         pytest.param((_gemini_candidates_event(None, None), _gemini_candidates_event("STOP", None)), id="second-open"),
         pytest.param((_gemini_candidates_event(None), _gemini_candidates_event("STOP")[:-2]), id="finish-unterminated"),
+        pytest.param((_GEMINI_JSON_ARRAY_OPEN,), id="json-array-before-any-finish"),
+        pytest.param((_GEMINI_JSON_ARRAY_OPEN, _GEMINI_JSON_ARRAY_FINISH[:-3]), id="json-array-finish-item-cut"),
     ),
 )
 async def test_gemini_pass_through_stream_cut_before_every_candidate_finishes_still_raises(

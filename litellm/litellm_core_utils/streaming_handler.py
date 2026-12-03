@@ -2508,7 +2508,7 @@ class CustomStreamWrapper:
         self.finished_choice_indices = self.finished_choice_indices | _choice_indices(filter(_names_a_finish, choices))
 
     def _upstream_finished_every_choice(self) -> bool:
-        if self.streamed_choice_indices:
+        if self.finished_choice_indices or len(self.streamed_choice_indices) > 1:
             return self.streamed_choice_indices.issubset(self.finished_choice_indices)
         return self.received_finish_reason is not None
 
