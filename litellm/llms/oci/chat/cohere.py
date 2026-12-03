@@ -15,6 +15,7 @@ from typing import Final
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFAULT_ASSISTANT_CONTINUE_MESSAGE
 from litellm.llms.oci.chat.generic import (
     normalize_oci_finish_reason,
     synthesize_oci_tool_call_id,
@@ -179,6 +180,15 @@ def _flatten_tool_results(tool_messages: Sequence[CohereMessage]) -> Sequence[Co
     )
 
 
+def _with_turn_after_tool_results(history: Sequence[CohereMessage]) -> Sequence[CohereMessage]:
+    if not history or not isinstance(history[-1], CohereToolMessage):
+        return history
+    return [
+        *history,
+        CohereMessage(role="CHATBOT", message=extract_text_content(DEFAULT_ASSISTANT_CONTINUE_MESSAGE.get("content"))),
+    ]
+
+
 def build_cohere_request_messages(
     messages: Sequence[AllMessageValues],
 ) -> tuple[str, Sequence[CohereMessage], Sequence[CohereToolResult]]:
@@ -193,30 +203,23 @@ def build_cohere_request_messages(
 
     Any other turn puts the last user message's text in ``message`` and every
     other message in ``chatHistory``. When tool results sit right before that
-    user message they also move to ``toolResults``, which OCI only accepts
-    alongside a ``message`` in single-step mode.
+    user message, a placeholder CHATBOT turn follows them in ``chatHistory``,
+    since OCI only takes ``message`` alongside ``toolResults`` in single-step
+    mode, where the model often skips the next tool call.
     """
-    non_system_messages: Final = [m for m in messages if m["role"] != "system"]
-    converted: Final = adapt_messages_to_cohere_standard(non_system_messages)
+    converted: Final = adapt_messages_to_cohere_standard([m for m in messages if m["role"] != "system"])
 
     split_index: Final = _trailing_tool_split_index(converted)
     if split_index < len(converted):
         return "", converted[:split_index], _flatten_tool_results(converted[split_index:])
 
-    last_user_index: Final = next(
-        (i for i in reversed(range(len(non_system_messages))) if non_system_messages[i]["role"] == "user"),
-        None,
-    )
+    last_user_index: Final = next((i for i in reversed(range(len(converted))) if converted[i].role == "USER"), None)
     if last_user_index is None:
         return "", converted, []
-    history: Final = adapt_messages_to_cohere_standard(
-        [m for i, m in enumerate(non_system_messages) if i != last_user_index]
-    )
-    history_split_index: Final = _trailing_tool_split_index(history)
     return (
-        extract_text_content(non_system_messages[last_user_index].get("content")),
-        history[:history_split_index],
-        _flatten_tool_results(history[history_split_index:]),
+        converted[last_user_index].message or "",
+        _with_turn_after_tool_results([*converted[:last_user_index], *converted[last_user_index + 1 :]]),
+        [],
     )
 
 
@@ -232,8 +235,8 @@ def _cohere_parameter_type(param_schema: dict[str, JsonValue]) -> str:
     json_type: Final = _json_str(param_schema.get("type")) or "string"
     if json_type != "array":
         return _python_type_name(json_type)
-    item_type: Final = _json_str(_json_dict(param_schema.get("items")).get("type")) or "object"
-    return f"List[{_python_type_name(item_type)}]"
+    items: Final = _json_dict(param_schema.get("items"))
+    return f"List[{_cohere_parameter_type(items) if _json_str(items.get('type')) else 'Dict'}]"
 
 
 def _cohere_parameter_definition(param_schema: dict[str, JsonValue], is_required: bool) -> CohereParameterDefinition:

@@ -676,4 +676,17 @@ def enrich_cohere_param_description(description: str, param_schema: dict[str, Js
         parts.append(f"Range: {', '.join(range_parts)}")
     if "pattern" in param_schema:
         parts.append(f"Pattern: {param_schema['pattern']}")
+    nested_schema: Final = _nested_schema_note(param_schema)
+    if nested_schema:
+        parts.append(nested_schema)
     return ". ".join(parts) if parts else ""
+
+
+def _nested_schema_note(param_schema: Mapping[str, JsonValue]) -> str:
+    items: Final = param_schema.get("items")
+    if isinstance(items, dict) and set(items) - {"type"}:
+        return f"Item schema: {json.dumps(items, separators=(',', ':'))}"
+    if "properties" in param_schema:
+        fields: Final = {key: param_schema[key] for key in ("properties", "required") if key in param_schema}
+        return f"Fields: {json.dumps(fields, separators=(',', ':'))}"
+    return ""

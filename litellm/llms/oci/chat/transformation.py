@@ -691,7 +691,6 @@ class OCIChatConfig(BaseConfig):
                 chatHistory=list(chat_history),
                 preambleOverride=preamble_override,
                 toolResults=list(tool_results) or None,
-                isForceSingleStep=True if message and tool_results else None,
                 **self._get_optional_params(OCIVendors.COHERE, optional_params, model),
             )
             data = OCICompletionPayload(
