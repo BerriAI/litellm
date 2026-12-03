@@ -386,12 +386,11 @@ async fn a2a_boundary_values_are_accepted() {
     assert_eq!(code, Some(0), "{stderr}");
 }
 
-fn with_public_base_url(config: &mut toml::Table) {
-    set(
-        config,
-        "server.public_base_url",
-        "http://127.0.0.1:4000".into(),
-    );
+/// The origin the gateway puts in A2A cards and in the callback address of harness sessions.
+pub(crate) const PUBLIC_ORIGIN: &str = "http://127.0.0.1:4000";
+
+pub(crate) fn with_public_base_url(config: &mut toml::Table) {
+    set(config, "server.public_base_url", PUBLIC_ORIGIN.into());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -540,6 +539,15 @@ async fn mcp_settings_routes_need_the_platform_admin_and_guard_against_lost_upda
 }
 
 fn harness_config(fx: &Fixture, rig: &RunnerRig) -> toml::Table {
+    let mut config = fx.config();
+    with_harness_runner(&mut config, rig);
+    config
+}
+
+/// Points `config` at the harness runner of `rig`: its address, CA, the gateway's client
+/// identity, the request signing key and the envelope key, and the public base URL the session
+/// CLIs call back.
+pub(crate) fn with_harness_runner(config: &mut toml::Table, rig: &RunnerRig) {
     let dir = &rig.dir;
     let client_cert = dir.join("gateway-client.pem");
     let envelope = dir.join("envelope-public.pem");
@@ -547,28 +555,18 @@ fn harness_config(fx: &Fixture, rig: &RunnerRig) -> toml::Table {
     std::fs::write(&envelope, &rig.envelope_public_pem).unwrap();
     let signing = std::fs::read_to_string(dir.join("gateway-signing.pem")).unwrap();
     let path = |file: &std::path::Path| toml::Value::from(file.to_str().unwrap());
-    let mut config = fx.config();
-    with_public_base_url(&mut config);
-    set(&mut config, "harness.runner_url", rig.base.as_str().into());
+    with_public_base_url(config);
+    set(config, "harness.runner_url", rig.base.as_str().into());
+    set(config, "harness.runner_ca_file", path(&dir.join("ca.pem")));
+    set(config, "harness.client_cert_file", path(&client_cert));
     set(
-        &mut config,
-        "harness.runner_ca_file",
-        path(&dir.join("ca.pem")),
-    );
-    set(&mut config, "harness.client_cert_file", path(&client_cert));
-    set(
-        &mut config,
+        config,
         "harness.client_key",
         rig.pki.gateway.key_pem.as_str().into(),
     );
-    set(&mut config, "harness.signing_key", signing.into());
-    set(&mut config, "harness.signing_key_id", "gw1".into());
-    set(
-        &mut config,
-        "harness.envelope_public_key_file",
-        path(&envelope),
-    );
-    config
+    set(config, "harness.signing_key", signing.into());
+    set(config, "harness.signing_key_id", "gw1".into());
+    set(config, "harness.envelope_public_key_file", path(&envelope));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -8,7 +8,7 @@
 //! A sandbox runner started in the test process with a real PostgreSQL schema, a private CA and
 //! real mutual TLS (plan P7 Task 33).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine;
@@ -40,6 +40,22 @@ use crate::{SupportError, dist_dir};
 
 pub const GATEWAY_SAN: &str = "spiffe://litellm.test/gateway";
 pub const OTHER_SAN: &str = "spiffe://litellm.test/intruder";
+/// The scripted stand-in for the harness CLIs (`fake_harness_cli`), next to this test executable.
+pub fn fake_harness_cli() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    exe.parent()
+        .and_then(Path::parent)
+        .map(|dir| dir.join("fake_harness_cli"))
+        .unwrap_or_default()
+}
+
+/// Installs the stand-in as `name` in `bin` with `script` and resets its invocation count.
+pub fn install_fake_cli(bin: &Path, name: &str, script: &Value) {
+    std::fs::copy(fake_harness_cli(), bin.join(name)).unwrap();
+    std::fs::write(bin.join(format!("{name}.script.json")), script.to_string()).unwrap();
+    std::fs::remove_file(bin.join(format!("{name}.count"))).ok();
+}
+
 pub fn fixture() -> String {
     let exe = std::env::current_exe().unwrap_or_default();
     exe.parent()

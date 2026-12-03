@@ -45,6 +45,7 @@ pub mod server;
 pub mod sigv4;
 pub mod spans;
 pub mod sql_checks;
+pub mod stalled_sse_peer;
 pub mod stubs;
 pub mod tenant;
 pub mod ui_plugin_fakes;
