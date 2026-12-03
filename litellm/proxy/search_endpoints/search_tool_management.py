@@ -361,13 +361,20 @@ class UpdateSearchToolRequest(LiteLLMBaseModel):
 def _keep_stored_api_key_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool:
     from litellm.litellm_core_utils.litellm_logging import get_masked_values
 
-    stored_key: Final = stored["litellm_params"].get("api_key")
+    sent_params: Final = sent["litellm_params"]
+    stored_params: Final = stored["litellm_params"]
+    stored_key: Final = stored_params.get("api_key")
     if stored_key is None:
         return sent
-    masked_stored_key: Final = get_masked_values({"api_key": stored_key}, unmasked_length=4, number_of_asterisks=4)
-    if sent["litellm_params"].get("api_key") != masked_stored_key["api_key"]:
+    if (sent_params.get("search_provider"), sent_params.get("api_base")) != (
+        stored_params.get("search_provider"),
+        stored_params.get("api_base"),
+    ):
         return sent
-    return {**sent, "litellm_params": {**sent["litellm_params"], "api_key": stored_key}}
+    masked_stored_key: Final = get_masked_values({"api_key": stored_key}, unmasked_length=4, number_of_asterisks=4)
+    if sent_params.get("api_key") != masked_stored_key["api_key"]:
+        return sent
+    return {**sent, "litellm_params": {**sent_params, "api_key": stored_key}}
 
 
 @router.put(
@@ -445,7 +452,7 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
             result.get("search_tool_name"),
         )
 
-        return result
+        return {**result, "litellm_params": request.search_tool["litellm_params"]}
     except HTTPException as e:
         raise e
     except Exception as e:

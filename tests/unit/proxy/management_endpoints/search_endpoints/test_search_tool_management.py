@@ -1089,12 +1089,13 @@ def test_update_search_tool_keeps_the_stored_key_the_dashboard_sends_back_masked
     with _live_router_and_db([stored_row]) as router:
         client: Final = TestClient(app)
         shown_params: Final = client.get("/search_tools/web-id").json()["litellm_params"]
+        sent_params: Final = {**shown_params, "api_key": sent_api_key or shown_params["api_key"]}
         response: Final = client.put(
             "/search_tools/web-id",
             json={
                 "search_tool": {
                     "search_tool_name": "web",
-                    "litellm_params": {**shown_params, "api_key": sent_api_key or shown_params["api_key"]},
+                    "litellm_params": sent_params,
                     "search_tool_info": {"description": "edited"},
                 }
             },
@@ -1102,7 +1103,30 @@ def test_update_search_tool_keeps_the_stored_key_the_dashboard_sends_back_masked
 
     assert response.status_code == 200
     assert shown_params["api_key"] != "tvly-stored-secret"
+    assert response.json()["litellm_params"]["api_key"] == sent_params["api_key"]
     assert router.search_tools[0]["litellm_params"]["api_key"] == expected_api_key
+
+
+@pytest.mark.parametrize(
+    "endpoint_change",
+    [{"search_provider": "exa_ai"}, {"api_base": "https://search.other-host.example"}],
+    ids=["provider-switched", "api-base-changed"],
+)
+def test_update_search_tool_never_sends_the_stored_key_to_a_new_endpoint(endpoint_change: dict[str, str]) -> None:
+    stored_row: Final = {
+        **_search_tool_row("web"),
+        "litellm_params": {"search_provider": "tavily", "api_key": "tvly-stored-secret"},
+    }
+    with _live_router_and_db([stored_row]) as router:
+        client: Final = TestClient(app)
+        shown_params: Final = client.get("/search_tools/web-id").json()["litellm_params"]
+        response: Final = client.put(
+            "/search_tools/web-id",
+            json={"search_tool": {"search_tool_name": "web", "litellm_params": {**shown_params, **endpoint_change}}},
+        )
+
+    assert response.status_code == 200
+    assert router.search_tools[0]["litellm_params"]["api_key"] == shown_params["api_key"]
 
 
 @pytest.mark.asyncio
