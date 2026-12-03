@@ -5004,6 +5004,39 @@ async def test_list_batches_on_a_provider_route_keeps_batches_from_an_edited_dep
     assert [batch.id for batch in page["data"]] == [rows[0].unified_object_id]
 
 
+@pytest.mark.parametrize("provider", ["fireworks_ai", "openai"])
+@pytest.mark.asyncio
+async def test_list_batches_on_a_provider_route_skips_an_edited_batch_whose_model_name_spans_providers(provider):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "mixed-model",
+                "litellm_params": {"model": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"},
+                "model_info": {"id": "fw-deployment-after-edit"},
+            },
+            {
+                "model_name": "mixed-model",
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": "openai-deployment-after-edit"},
+            },
+        ]
+    )
+    row = _managed_batch_row_on(0, "deployment-before-edit")
+    row.file_object = json.dumps({**json.loads(row.file_object), "model": "mixed-model"})
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_fake_managed_object_table([row]))
+
+    page = await proxy_managed_files.list_user_batches(
+        user_api_key_dict=UserAPIKeyAuth(user_id="test-user"),
+        limit=20,
+        provider=provider,
+        llm_router=router,
+    )
+
+    assert page["data"] == []
+
+
 @pytest.mark.asyncio
 async def test_list_batches_rejects_unknown_after_cursor():
     """An ``after`` that does not resolve to a batch the caller can see is a

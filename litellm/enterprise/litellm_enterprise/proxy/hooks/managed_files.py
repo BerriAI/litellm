@@ -80,7 +80,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     sanitize_for_log,
 )
-from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
 from litellm.proxy.openai_files_endpoints.common_utils import (
     BATCH_CREATE_HIDDEN_PARAM,
     FILE_LIST_CONTINUATION_CHUNK_SIZE,
@@ -105,6 +104,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_metadata,
 )
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -182,28 +182,24 @@ def _deployment_provider(deployment: "Deployment") -> str | None:
         return None
 
 
-def _stored_model_deployment(row: "PrismaManagedObjectRow", llm_router: Router) -> "Deployment | None":
+def _stored_model_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
     batch_obj: Final = _parse_managed_batch_row(row)
     if batch_obj is None or batch_obj.model is None:
         return None
     registry: Final = llm_router.registry()
-    return next(
-        (
-            deployment
-            for model_id in registry.names(batch_obj.model, kind="ids")
-            if (deployment := registry.deployment(model_id)) is not None
-        ),
-        None,
+    providers: Final = frozenset(
+        _deployment_provider(deployment)
+        for model_id in registry.names(batch_obj.model, kind="ids")
+        if (deployment := registry.deployment(model_id)) is not None
     )
+    return next(iter(providers)) if len(providers) == 1 else None
 
 
 def _batch_row_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
     unified_batch_id: Final = _is_base64_encoded_unified_file_id(row.unified_object_id)
     model_id: Final = get_model_id_from_unified_batch_id(unified_batch_id) if unified_batch_id else None
-    deployment: Final = (llm_router.registry().deployment(model_id) if model_id else None) or _stored_model_deployment(
-        row, llm_router
-    )
-    return None if deployment is None else _deployment_provider(deployment)
+    deployment: Final = llm_router.registry().deployment(model_id) if model_id else None
+    return _stored_model_provider(row, llm_router) if deployment is None else _deployment_provider(deployment)
 
 
 def _batch_id_prefix(model_id: str) -> str:
