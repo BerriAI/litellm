@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use litellm_test_suite::drill_probe::{ledger_check, parse_request_ids};
 use litellm_test_suite::server::run;
 use serial_test::serial;
+use xtask::drill::TimelineRow;
 
 use super::support::{
     GATEWAY_CONFIG, Sampler, WARMUP, assert_backlog_settles,
@@ -15,6 +16,7 @@ use super::support::{
     ledger_findings, observe, recovered, require_drill,
 };
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, Upstream};
+use crate::server::set;
 
 const CMD_VAR: &str = "LITELLM_TEST_PG_FAILOVER_CMD";
 const ADMIN_VAR: &str = "LITELLM_TEST_PG_FAILOVER_ADMIN_URL";
@@ -69,8 +71,16 @@ async fn pg_failover_under_load_meets_the_frozen_rto_and_rpo() {
 /// How long a call admitted just before the closure may still be served.
 const IN_FLIGHT_GRACE: Duration = Duration::from_millis(500);
 const LOCAL_WARMUP: Duration = Duration::from_secs(3);
-/// How long the database stays closed.
-const LOCAL_OUTAGE: Duration = Duration::from_secs(5);
+/// How long a billed call may wait for a database connection before it is refused; the gateway of
+/// the local drill is configured with it (`postgres.pools.acquire_timeout`).
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A billed call is refused only after it has waited out the acquire timeout twice: in the drill
+/// timeline the rows of the outage are 4.2 s apart for a 2 s timeout (the readiness probe and the
+/// billed call of a row run together).
+const REFUSAL_WAITS: u32 = 2;
+/// How long the database stays closed: well over the acquire timeout, so that calls sent early in
+/// the closure have run out of waiting before it ends.
+const LOCAL_OUTAGE: Duration = Duration::from_secs(8);
 /// Generous: the gateway reconnects within its readiness probe and pool periods.
 const LOCAL_BOUND: Duration = Duration::from_secs(60);
 
@@ -97,7 +107,13 @@ async fn pg_outage_on_a_case_database_refuses_billed_calls_and_recovers_with_the
         &upstream.base,
         DEFAULT_UPSTREAM_MODEL,
         None,
-        |_, _| {},
+        |_, config| {
+            set(
+                config,
+                "postgres.pools.acquire_timeout",
+                toml::Value::String(format!("{}s", ACQUIRE_TIMEOUT.as_secs())),
+            );
+        },
     )
     .await;
     let sampling_started = Instant::now();
@@ -161,6 +177,37 @@ async fn pg_outage_on_a_case_database_refuses_billed_calls_and_recovers_with_the
         rows.iter()
             .any(|row| !row.healthy() && (row.canary == 503 || row.canary == 0)),
         "the failure window shows neither a 503 nor a refused connection"
+    );
+    // Design §8.4 and §4.1: "PG 故障期间不接收新的计费调用", persistence unavailable is 503. A call
+    // sent after the in-flight grace and early enough to have run out of waiting for a connection (up to
+    // `REFUSAL_WAITS` acquire timeouts) before the reopening can only have been refused.
+    let refusal_until_ms = reopened_ms.saturating_sub(
+        u64::try_from((ACQUIRE_TIMEOUT * REFUSAL_WAITS).as_millis()).unwrap_or(u64::MAX),
+    );
+    let certain: Vec<&TimelineRow> = rows
+        .iter()
+        .filter(|row| (judged_from_ms..refusal_until_ms).contains(&row.at_ms))
+        .collect();
+    assert!(
+        !certain.is_empty(),
+        "no billed call was sent in the window [{judged_from_ms}, {refusal_until_ms}) ms in which a refusal is certain"
+    );
+    let not_refused: Vec<&&TimelineRow> = certain
+        .iter()
+        .filter(|row| row.canary != 503 && row.canary != 0)
+        .collect();
+    assert!(
+        not_refused.is_empty(),
+        "billed calls sent while PostgreSQL was closed were not refused with 503 or a refused connection: {not_refused:?}; rows {rows:?}; the gateway warned:\n{}",
+        gateway
+            .server
+            .output_text()
+            .lines()
+            .filter(
+                |line| line.contains("\"level\":\"WARN\"") || line.contains("\"level\":\"ERROR\"")
+            )
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 
     let ids = parse_request_ids(&acked.join("\n")).unwrap();
