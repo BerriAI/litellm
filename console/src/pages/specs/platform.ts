@@ -1,5 +1,5 @@
 import type { PageSpec } from '../kit/types';
-import { body, form, id, list, num, remove, row, setting, text, unavailable, upload } from './helpers';
+import { body, form, id, list, num, remove, report, row, setting, text, upload } from './helpers';
 import { spend } from './usage';
 
 const AGENTS = '/admin/v1/agents';
@@ -19,7 +19,10 @@ export const platformSpecs: Readonly<Record<string, PageSpec>> = {
       rowActions: [remove(`${AGENTS}/{id}`, 'agents:write')],
     }),
     agent_card_discovery: form('discover', { method: 'POST', path: `${AGENTS}/discover`, needs: 'agents:write', fields: [body] }),
-    identity_providers: unavailable('/admin/v1/agents/{id}/identity-providers'),
+    identity_providers: [
+      report(`${AGENTS}/identity-providers`, { filters: ['org_id'] }),
+      report(`${AGENTS}/{id}/identity`),
+    ],
     kill_switch: form('kill_switch', {
       method: 'POST',
       path: `${AGENTS}/{id}/kill-switch`,
