@@ -2,6 +2,7 @@ from typing import Final
 
 import pytest
 
+import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
@@ -412,17 +413,30 @@ def test_reasoning_effort_none_keeps_clear_thinking_edit_exactly_when_the_model_
 
 
 @pytest.mark.parametrize(
+    ("global_drop_params", "litellm_params"),
+    [
+        pytest.param(False, GenericLiteLLMParams(drop_params=True), id="request-drop-params"),
+        pytest.param(True, GenericLiteLLMParams(), id="global-drop-params"),
+    ],
+)
+@pytest.mark.parametrize(
     "params",
     [
         pytest.param({"reasoning_effort": "none"}, id="reasoning-effort-none"),
         pytest.param({"thinking": {"type": "disabled"}}, id="disabled-thinking"),
     ],
 )
-def test_between_tools_thinking_drops_clear_thinking_edit_with_drop_params(params: dict[str, object]) -> None:
+def test_between_tools_thinking_drops_clear_thinking_edit_with_drop_params(
+    params: dict[str, object],
+    global_drop_params: bool,
+    litellm_params: GenericLiteLLMParams,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
     result: Final = _transform(
         "claude-sonnet-5-5",
         {"max_tokens": 8192, **params, "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}},
-        GenericLiteLLMParams(drop_params=True),
+        litellm_params,
     )
 
     assert result["thinking"] == {"type": "between_tools"}
@@ -436,6 +450,7 @@ def test_between_tools_thinking_drops_clear_thinking_edit_with_drop_params(param
         pytest.param("claude-sonnet-5", {"reasoning_effort": "none"}, id="reasoning-effort-none-disables-thinking"),
         pytest.param("claude-sonnet-5-5", {"reasoning_effort": "none"}, id="reasoning-effort-none-to-between-tools"),
         pytest.param("claude-sonnet-5-5", {"thinking": {"type": "disabled"}}, id="disabled-thinking-to-between-tools"),
+        pytest.param("claude-haiku-4-5", {"thinking": {"type": "disabled"}}, id="disabled-thinking"),
     ],
 )
 def test_client_turning_thinking_off_keeps_clear_thinking_edit_without_drop_params(
@@ -447,6 +462,28 @@ def test_client_turning_thinking_off_keeps_clear_thinking_edit_without_drop_para
     )
 
     assert result["context_management"] == {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("claude-haiku-4-5", id="optional-thinking"),
+        pytest.param("claude-sonnet-5", id="default-thinking"),
+    ],
+)
+def test_client_disabled_thinking_drops_clear_thinking_edit_with_drop_params(model: str) -> None:
+    result: Final = _transform(
+        model,
+        {
+            "max_tokens": 8192,
+            "thinking": {"type": "disabled"},
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+        GenericLiteLLMParams(drop_params=True),
+    )
+
+    assert result["thinking"] == {"type": "disabled"}
+    assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
 
 
 @pytest.mark.parametrize(

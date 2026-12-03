@@ -286,6 +286,31 @@ fn without_clear_thinking_edits(
     }
 }
 
+fn has_clear_thinking_edit(request: &MessagesRequest) -> bool {
+    matches!(
+        &request.params.context_management,
+        Some(Recognized::Known(ContextManagement {
+            edits: Some(Recognized::Known(edits)),
+            ..
+        })) if edits.iter().any(is_clear_thinking_edit)
+    )
+}
+
+fn warn_removed_clear_thinking_edit(had_edit: bool, request: &MessagesRequest) {
+    if !had_edit || has_clear_thinking_edit(request) {
+        return;
+    }
+    let hint = if request.params.thinking.is_none() {
+        " If this model thinks by default, set model_info.thinking_on_by_default to true to keep the edit."
+    } else {
+        ""
+    };
+    tracing::warn!(
+        "litellm removed the clear_thinking context-management edit for model {} because the request goes out with thinking off.{hint}",
+        request.model
+    );
+}
+
 #[derive(Clone, Copy)]
 enum ThinkingOff {
     RequestedByClient,
@@ -352,10 +377,13 @@ pub fn without_dropped_thinking(
     if effort_decides_thinking(&request, &context.capabilities) {
         return request;
     }
-    MessagesRequest {
+    let had_edit = has_clear_thinking_edit(&request);
+    let request = MessagesRequest {
         params: without_thinking(request.params, context),
         ..request
-    }
+    };
+    warn_removed_clear_thinking_edit(had_edit, &request);
+    request
 }
 
 fn effort_decides_thinking(
@@ -496,10 +524,21 @@ fn translate_reasoning_effort(
 }
 
 fn map_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
-    if !context.capabilities.thinking_always_on
-        || !matches!(known_thinking(&request), Some(ThinkingConfig::Disabled(_)))
-    {
+    if !matches!(known_thinking(&request), Some(ThinkingConfig::Disabled(_))) {
         return request;
+    }
+    if !context.capabilities.thinking_always_on {
+        return MessagesRequest {
+            params: MessagesOptionalParams {
+                context_management: edits_after_thinking_off(
+                    request.params.context_management,
+                    ThinkingOff::RequestedByClient,
+                    context,
+                ),
+                ..request.params
+            },
+            ..request
+        };
     }
     if context.capabilities.supports_between_tools_thinking {
         return MessagesRequest {
@@ -762,11 +801,14 @@ pub fn translate_thinking(
     request: MessagesRequest,
     context: &ThinkingContext,
 ) -> Result<MessagesRequest, Error> {
+    let had_edit = has_clear_thinking_edit(&request);
     let request = translate_reasoning_effort(request, context)?;
     let request = map_disabled_thinking(request, context);
     let request = translate_legacy_thinking_for_adaptive_model(request, context)?;
     let request = translate_adaptive_effort_for_non_adaptive_model(request, context)?;
-    Ok(drop_incompatible_temperature_for_thinking(request, context))
+    let request = drop_incompatible_temperature_for_thinking(request, context);
+    warn_removed_clear_thinking_edit(had_edit, &request);
+    Ok(request)
 }
 
 #[cfg(test)]
@@ -1141,6 +1183,16 @@ mod tests {
         serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}}),
         false
     )]
+    #[case::optional_thinking_model_drops_edit_for_client_disabled_thinking(
+        haiku_4_5(),
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}}),
+        false
+    )]
+    #[case::default_thinking_model_drops_edit_for_client_disabled_thinking(
+        sonnet_5(),
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}}),
+        false
+    )]
     fn clear_thinking_edit_is_kept_exactly_when_the_request_still_thinks(
         #[case] capabilities: MessagesModelCapabilities,
         #[case] fields: Value,
@@ -1190,6 +1242,10 @@ mod tests {
     )]
     #[case::disabled_thinking_mapped_to_between_tools(
         MessagesModelCapabilities { supports_between_tools_thinking: true, ..fable_5_1() },
+        serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}})
+    )]
+    #[case::disabled_thinking_on_optional_thinking_model(
+        haiku_4_5(),
         serde_json::json!({"max_tokens": 8192, "thinking": {"type": "disabled"}})
     )]
     fn client_turning_thinking_off_keeps_clear_thinking_edit_without_drop_params(

@@ -157,6 +157,7 @@ from ..common_utils import (
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
+    disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
     process_anthropic_headers,
@@ -2871,7 +2872,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             optional_params=optional_params,
             custom_llm_provider=self._resolved_provider,
         )
-        if drop_params and thinking_params.get("thinking") != requested_thinking:
+        if drop_params and disables_thinking(requested_thinking):
             drop_clear_thinking_edits_for_model(thinking_params, model, self._resolved_provider)
 
         # === Tool-name sanitization (single chokepoint) ===

@@ -390,6 +390,35 @@ async def test_a_tier_reasoning_effort_removes_the_callers_other_effort_carriers
     assert request["max_completion_tokens"] == 100
 
 
+CLEAR_THINKING_EDIT: Final = {"type": "clear_thinking_20251015", "keep": "all"}
+CLEAR_TOOL_USES_EDIT: Final = {"type": "clear_tool_uses_20250919"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reasoning_effort", "client_thinking", "keeps_edit"),
+    [
+        pytest.param("none", {"thinking": {"type": "adaptive"}}, False, id="none-over-requested-thinking"),
+        pytest.param("none", {}, True, id="none-without-client-thinking"),
+        pytest.param("none", {"thinking": {"type": "disabled"}}, True, id="none-over-disabled-thinking"),
+        pytest.param("low", {"thinking": {"type": "adaptive"}}, True, id="low-keeps-thinking-on"),
+    ],
+)
+async def test_a_tier_pinning_effort_none_over_client_thinking_removes_the_clear_thinking_edit(
+    make_core: MakeCore, reasoning_effort: str, client_thinking: Mapping[str, object], keeps_edit: bool
+) -> None:
+    core: Final = make_core(model_list=_tiered(tiers=_pinned(reasoning_effort=reasoning_effort)))
+    request: Final[dict[str, object]] = {
+        **client_thinking,
+        "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+    }
+    await core.select("smart", request, messages=MESSAGES)  # pyright: ignore[reportCallIssue]
+    assert request["reasoning_effort"] == reasoning_effort
+    assert request["context_management"] == {
+        "edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT] if keeps_edit else [CLEAR_TOOL_USES_EDIT]
+    }
+
+
 @pytest.mark.asyncio
 async def test_a_tier_without_an_output_ceiling_leaves_the_callers_ceiling(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=_tiered(tiers=_pinned(temperature=0.1)))

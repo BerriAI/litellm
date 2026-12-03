@@ -54,6 +54,7 @@ from ...common_utils import (
     AnthropicError,
     AnthropicModelInfo,
     context_management_betas,
+    disables_thinking,
     drop_clear_thinking_edits_for_model,
     is_claude_model_target,
     merge_anthropic_beta_headers,
@@ -774,7 +775,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             anthropic_messages_optional_request_params.pop("output_format")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
-        thinking_drop_params: Final = getattr(litellm_params, "drop_params", None) is True
+        thinking_drop_params: Final = drops_unsupported_params(getattr(litellm_params, "drop_params", None))
         requested_reasoning_effort: Final = OPAQUE_VALUE.validate_python(
             anthropic_messages_optional_request_params.get("reasoning_effort")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
         )
@@ -788,13 +789,15 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if self._report_reasoning_drops:
             warn_non_string_reasoning_effort(requested_reasoning_effort, model)
 
-        requested_thinking: Final = anthropic_messages_optional_request_params.get("thinking")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
+        requested_thinking: Final = OPAQUE_VALUE.validate_python(
+            anthropic_messages_optional_request_params.get("thinking")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+        )
         AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
         )
-        if thinking_drop_params and anthropic_messages_optional_request_params.get("thinking") != requested_thinking:  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+        if thinking_drop_params and disables_thinking(requested_thinking):
             self._drop_clear_thinking_edits(
                 optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
                 model=model,
