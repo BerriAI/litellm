@@ -98,17 +98,29 @@ pub fn load_run_artifact(root: &Path, dir: &Path, head: &str) -> Result<RunArtif
         .started_at
         .parse()
         .map_err(|err| XtaskError::Parity(format!("{}: started_at: {err}", dir.display())))?;
+    build_run_artifact(root, dir, head, started_at, report.source_tip)
+}
+
+/// A run artifact from the libtest files of `dir`, with the start time and source tip given by the
+/// caller: the run in progress has no `report.json` before the report stage writes it.
+pub fn build_run_artifact(
+    root: &Path,
+    dir: &Path,
+    head: &str,
+    started_at: Timestamp,
+    source_tip: String,
+) -> Result<RunArtifact, XtaskError> {
     let skipped = dir.join("skipped.tsv");
     let run = load_run(
         &dir.join("list.txt"),
         &dir.join("run.txt"),
         skipped.exists().then_some(skipped.as_path()),
     )?;
-    let tip_valid = tip_valid(root, &report.source_tip, head)?;
+    let tip_valid = tip_valid(root, &source_tip, head)?;
     Ok(RunArtifact {
         run,
         started_at,
-        source_tip: report.source_tip,
+        source_tip,
         tip_valid,
     })
 }
@@ -147,6 +159,16 @@ fn ratchet_findings(
 }
 
 pub fn run(root: &Path, args: &Args, as_of: Timestamp) -> Result<Report, XtaskError> {
+    run_with_current(root, args, as_of, None)
+}
+
+/// As [`run`], with the artifact of the run in progress added to the runs read from `args.runs`.
+pub fn run_with_current(
+    root: &Path,
+    args: &Args,
+    as_of: Timestamp,
+    current: Option<RunArtifact>,
+) -> Result<Report, XtaskError> {
     let strict = args.profile == Profile::Cutover;
     let inventory = extract_all(&std::fs::read_to_string(&args.design)?)?;
     let ledger = Ledger::load(&args.ledger)?;
@@ -154,11 +176,12 @@ pub fn run(root: &Path, args: &Args, as_of: Timestamp) -> Result<Report, XtaskEr
     let approvers_path = args.ledger.with_file_name("approvers.toml");
     let approvers = load_approvers(&approvers_path, strict)?;
     let head = git_text(root, &["rev-parse", "HEAD"])?.trim().to_owned();
-    let runs = args
+    let mut runs = args
         .runs
         .iter()
         .map(|dir| load_run_artifact(root, dir, &head))
         .collect::<Result<Vec<_>, _>>()?;
+    runs.extend(current);
     let artifact_ok = |artifact: &str| root.join(artifact).exists();
     let mut report = evaluate(
         &inventory.rows,

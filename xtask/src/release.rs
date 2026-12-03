@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 
 use crate::XtaskError;
 use crate::gates::verdict::Verdict;
-use crate::parity::cli::{Args as ParityArgs, load_run_artifact, run as run_parity};
+use crate::parity::cli::{
+    Args as ParityArgs, build_run_artifact, load_run_artifact, run_with_current as run_parity,
+};
 use crate::parity::gate::{ParityFinding, ParityRule, Profile, RunArtifact, passed_in};
 use crate::parity::ledger::{Waiver, load_waivers};
 use crate::parity::results::{Run, SkipRow, TestOutcome, load as load_run};
@@ -767,23 +769,37 @@ pub fn coverage_stage(ctx: &Context) -> StageResult {
     }
 }
 
+/// The run in progress as evidence: its libtest files exist after the strict run, its `report.json`
+/// only after the report stage, so the start time and the source tip come from the gate itself.
+pub fn current_run_artifact(
+    ctx: &Context,
+    run_dir: &Path,
+    started_at: Timestamp,
+    head: &str,
+) -> Result<RunArtifact, XtaskError> {
+    build_run_artifact(&ctx.root, run_dir, head, started_at, source_tip(&ctx.root)?)
+}
+
 pub fn parity_stage(
     ctx: &Context,
     run_dir: &Path,
     started_at: Timestamp,
+    head: &str,
 ) -> (StageResult, Vec<String>) {
-    let mut runs = vec![run_dir.to_path_buf()];
-    runs.extend(ctx.runs.iter().cloned());
+    let current = match current_run_artifact(ctx, run_dir, started_at, head) {
+        Ok(current) => current,
+        Err(err) => return (result(Stage::Parity, false, err.to_string()), Vec::new()),
+    };
     let args = ParityArgs {
         profile: ctx.profile,
         design: ctx.root.join(DESIGN_PATH),
         ledger: ctx.root.join(LEDGER_PATH),
-        runs,
+        runs: ctx.runs.clone(),
         against: None,
         rc_report: ctx.rc_report.clone(),
         out: None,
     };
-    match run_parity(&ctx.root, &args, started_at) {
+    match run_parity(&ctx.root, &args, started_at, Some(current)) {
         Ok(report) => (
             result(
                 Stage::Parity,
@@ -947,17 +963,22 @@ pub fn load_live_debts(root: &Path) -> Result<Vec<LiveDebt>, XtaskError> {
     parse_live_debts(&std::fs::read_to_string(root.join(LIVE_DEBTS_PATH))?)
 }
 
-/// Reads the debts, the waivers and the runs given with `--runs` (the current run has no
-/// `report.json` before the report stage, so it cannot count as a run here).
-pub fn live_debts_stage(ctx: &Context, head: &str) -> StageResult {
+/// Reads the debts, the waivers, the runs given with `--runs` and the run in progress.
+pub fn live_debts_stage(
+    ctx: &Context,
+    run_dir: &Path,
+    started_at: Timestamp,
+    head: &str,
+) -> StageResult {
     let outcome = (|| -> Result<(usize, Vec<ParityFinding>), XtaskError> {
         let debts = load_live_debts(&ctx.root)?;
         let waivers = load_waivers(&ctx.root.join(WAIVERS_PATH))?;
-        let runs = ctx
+        let mut runs = ctx
             .runs
             .iter()
             .map(|dir| load_run_artifact(&ctx.root, dir, head))
             .collect::<Result<Vec<_>, _>>()?;
+        runs.push(current_run_artifact(ctx, run_dir, started_at, head)?);
         let findings = live_debts_findings(&debts, &runs, &waivers, ctx.profile);
         Ok((debts.len(), findings))
     })();
@@ -1201,7 +1222,7 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
             Stage::StrictRun => strict_run_stage(ctx, &run_dir),
             Stage::Coverage => coverage_stage(ctx),
             Stage::Parity => {
-                let (outcome, open) = parity_stage(ctx, &run_dir, started_at);
+                let (outcome, open) = parity_stage(ctx, &run_dir, started_at, &head);
                 open_rows = open;
                 outcome
             }
@@ -1212,7 +1233,7 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
             ),
             Stage::BenchVerdicts => bench_verdicts_stage(ctx, &head),
             Stage::DrillRecords => drill_records_stage(ctx, &head),
-            Stage::LiveDebts => live_debts_stage(ctx, &head),
+            Stage::LiveDebts => live_debts_stage(ctx, &run_dir, started_at, &head),
             Stage::ImageScan => {
                 let (outcome, found) = image_scan_stage(ctx);
                 digests = found;

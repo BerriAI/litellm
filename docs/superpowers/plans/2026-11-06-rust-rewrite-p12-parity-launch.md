@@ -329,6 +329,9 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 
 阶段顺序固定：Preconditions（工作树干净、对子进程强制 `LITELLM_TEST_MODE=release`、取源码 tip 与 `HEAD`、删除陈旧的 `dist/test_suite/skipped.tsv`、核对 `cargo llvm-cov` 版本与 `llvm-tools-preview` 组件已安装，`cutover` 档另加"`PATH` 中没有 python"，对应设计 §11"构建与测试在不含 Python 解释器的镜像中执行"）、Static（`cargo fmt --all -- --check`、`cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`（含 P11 的 client crate 级 `clippy.toml` TLS 禁令）、`xtask sqlx-prepare --check`、`xtask zero-python`、`xtask deps` 单独运行、`xtask replay-scan`、`xtask openapi-client --check`、`xtask release-check`）、Build（`cargo build --profile release-fast --all-features`）、StrictRun（D5）、Coverage（`cargo llvm-cov report`，Task 10）、其余阶段读各自产物。ImageScan 对每个 `--images` 的 tar 运行 `xtask zero-python --image`。LiveDebts 见 Task 40b。
 
+**实现期回写（release-gates，协调者裁定 2026-12-03）**：（a）DrillRecords 阶段读取 `docs/release/drills/<yyyy-mm-dd>.toml`（字段 `source_tip`、`environment`、`date`、`[[drills]] { case, artifact }`，文件名等于 `date`，`artifact` 须是仓库内已提交的文件，未知键拒绝，格式见 `docs/release/drills/README.md`）；`source_tip` 对 HEAD 无效（D10）的记录不覆盖任何用例；`docs/parity/required_drills.toml` 列出须被有效记录覆盖的用例（需一次性环境的三个演练：PG 故障切换、Redis 集群切换、Redis 全损）。缺覆盖在 `cutover` 下阻断、在 `rc` 下只报告；记录格式错误或 artifact 缺失在两档都失败。（b）Parity 与 LiveDebts 阶段把进行中的运行作为证据，起始时间与源码 tip 由门禁自己提供（`report.json` 要到 Report 阶段才写，之前读取它是缺陷）。（c）`xtask live-debts --list` 打印欠账清单。
+
+
 - [ ] **Step 1: 写失败测试**：`release::extra_libtest_arguments_are_refused`、`release::two_test_invocations_are_refused`（`plan` 的结果只有一个 `StrictRun`）、`release::skipped_rows_other_than_the_opportunistic_reason_fail`、`release::an_ok_run_with_a_skipped_row_for_the_same_test_still_fails_parity`、`release::stale_skipped_file_is_removed_before_the_run`、`release::replay_scan_runs_in_every_profile`、`release::stages_run_in_the_documented_order`、`release::mode_variable_is_forced_to_release_for_children`、`release::cutover_precondition_fails_when_python_is_on_path`（测试在 `dist/test_suite/` 建一个含名为 `python3` 的可执行文件的目录并置于 `PATH`）、`release::rc_profile_does_not_require_python_free_path`。
 - [ ] **Step 2: 运行确认失败**。
 - [ ] **Step 3: 实现** `plan`、`check_test_args`、`check_skipped`、`path_has_python` 与命令执行（`std::process::Command`，不经 shell）。
@@ -832,7 +835,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - 清偿任务（每组一个检查项，不装系统库，凭据缺失的标"需用户提供"，U10 与既有 U2 至 U4）：G1 开 `LITELLM_TEST_NETWORK=1`（含 node 与 npm，无费用）。G2 至 G4 云凭证（AWS 的 RDS IAM 一项最贵）。G5 Vault 开发实例。G6 Conjur。G7 Redis Cluster 与切换命令。G8 一次性主备 PG 与切换命令。**G9 Keycloak 26 与 JDK 21（需用户提供，可提前）**。G10 Entra 租户。G11 测试域名与 TXT。G12 Okta 与 Entra 的 SCIM 录制（登记册第 6 节记录：录制变量与驱动在代码里尚不存在，需 P6 补驱动后才能录制，列入同步清单）。G13 SoftHSM2 与 Ed25519 测试 key。**G15 Ollama 与模型（需用户提供，可提前）**，对应 P3 Task 32 的 live 用例与 SDK 流式用例。
 
 - [ ] **Step 1: 写失败测试**：`release::every_live_debt_test_id_must_be_ok_in_a_valid_run`、`release::live_debt_ids_must_exist_in_the_test_list`、`release::a_waived_debt_needs_a_matching_waiver_record`、`release::live_debt_stage_is_blocking_in_cutover_and_reporting_in_rc`。
-- [ ] **Step 2: 运行确认失败，实现，运行确认通过**，抄录 51 个 id（以登记册第 2 节与 `--list` 输出核对，不凭记忆）。
+- [ ] **Step 2: 运行确认失败，实现，运行确认通过**，抄录 51 个 id（以登记册第 2 节与 `--list` 输出核对，不凭记忆）。**实现期回写**：实际 id 数为 60（登记册第 2 节第 1 至 48 行与第 51 行共 49 个，第 52 至 54 行 3 个，G15 的 8 个 Ollama 用例；第 49、50 行 SCIM 回放用例已不再 skip，不计入欠账），`waived_by` 指向 `waivers.toml` 记录的 `row`，阶段接受 profile 参数（cutover 阻断、rc 只报告）。
 - [ ] **Step 3: [运行]** 用户提供各组环境后，以 `LITELLM_TEST_MODE=release` 清偿，每清偿一组在登记册把该组改为已清偿并附运行产物路径。
 - [ ] **Step 4: 提交** `feat(xtask): add the live debt stage and the live debt list`。
 

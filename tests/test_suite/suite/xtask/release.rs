@@ -12,8 +12,8 @@ use ::xtask::release::{
     StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_cleanup_attestation,
     check_drill_records, check_skipped, check_test_args, child_command, cutover,
     drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
-    load_live_debts, parse_live_debts, path_has_python, plan, preconditions, remove_stale_skipped,
-    sdk_lock_versions, workspace_version_is_ga, write_report,
+    load_live_debts, parity_stage, parse_live_debts, path_has_python, plan, preconditions,
+    remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -784,11 +784,17 @@ fn live_debt_stage_is_blocking_in_cutover_and_reporting_in_rc() {
 }
 
 #[test]
-fn live_debt_stage_without_runs_reports_every_debt_and_blocks_only_in_cutover() {
+fn live_debt_stage_with_an_empty_current_run_reports_every_debt_and_blocks_only_in_cutover() {
     let root = workspace_root();
     let total = load_live_debts(&root).unwrap().len();
     for (profile, ok) in [(Profile::Rc, true), (Profile::Cutover, false)] {
-        let outcome = live_debts_stage(&context(root.clone(), profile), "HEAD");
+        let run_dir = fresh_run_dir("release_live_debts_fresh_run");
+        let outcome = live_debts_stage(
+            &context(root.clone(), profile),
+            &run_dir,
+            Timestamp::now(),
+            "HEAD",
+        );
         assert_eq!(outcome.stage, Stage::LiveDebts);
         assert_eq!(outcome.ok, ok, "{profile:?}");
         assert_eq!(outcome.detail, format!("{total} debts, {total} unpaid"));
@@ -978,4 +984,35 @@ fn committed_required_drills_name_cases_of_the_drill_runbook() {
         assert!(case.starts_with("e2e::drills::"), "{case}");
         assert!(runbook.contains(case), "{case} is not in dr-drills.md");
     }
+}
+
+/// A run directory as the strict run leaves it: libtest files and no `report.json`.
+fn fresh_run_dir(case: &str) -> PathBuf {
+    let dir = dist_dir(case).unwrap();
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        std::fs::remove_file(entry.path()).ok();
+    }
+    std::fs::write(dir.join("list.txt"), "").unwrap();
+    std::fs::write(dir.join("run.txt"), "").unwrap();
+    dir
+}
+
+#[test]
+fn parity_stage_reads_the_current_run_without_its_report_file() {
+    let root = workspace_root();
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let run_dir = fresh_run_dir("release_parity_fresh_run");
+    assert!(!run_dir.join("report.json").exists());
+    let (outcome, _) = parity_stage(
+        &context(root, Profile::Rc),
+        &run_dir,
+        Timestamp::now(),
+        &head,
+    );
+    assert_eq!(outcome.stage, Stage::Parity);
+    assert!(
+        !outcome.detail.contains("report.json"),
+        "the stage looked for the report of the run in progress: {}",
+        outcome.detail
+    );
 }
