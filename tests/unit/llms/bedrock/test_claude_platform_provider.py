@@ -10,6 +10,16 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.router import GenericLiteLLMParams
+from tests.unit.llms.anthropic.anthropic_cache_usage import (
+    ADAPTER_CACHE_CASES,
+    Delivery,
+    anthropic_http_response,
+    completed_response,
+    custom_priced_usage,
+    expected_custom_priced_usage,
+    stream_options,
+    streams,
+)
 from tests.unit.llms.bedrock.event_loop_probe import host_in_loop_probing_vault
 
 WORKSPACE_ALIASES: Final = ("workspace_id", "aws_workspace_id", "anthropic_workspace_id", "anthropic-workspace-id")
@@ -841,3 +851,30 @@ async def test_anthropic_messages_bedrock_claude_platform_forwards_a_message_thr
     assert len(requests) == 1
     assert requests[0]["body"]["thread"] == thread
     assert requests[0]["headers"]["anthropic-beta"] == "message-threads-2026-08-12"
+
+
+@pytest.mark.parametrize(("delivery", "fresh", "cache_read", "cache_creation"), ADAPTER_CACHE_CASES)
+def test_claude_platform_custom_pricing_bills_each_cache_token_once(
+    delivery: Delivery, fresh: int, cache_read: int, cache_creation: int
+) -> None:
+    import litellm
+
+    def respond(url: str, headers: Mapping[str, str], data: bytes) -> httpx.Response:
+        return anthropic_http_response(
+            delivery, "claude-sonnet-5-5", fresh, cache_read, cache_creation, httpx.Request("POST", url)
+        )
+
+    result: Final = litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        stream=streams(delivery),
+        stream_options=stream_options(delivery),
+        **API_KEY_KWARGS,
+        client=_sync_gateway_client([], respond=respond),
+    )
+
+    assert custom_priced_usage(completed_response(delivery, result), "bedrock") == pytest.approx(
+        expected_custom_priced_usage(fresh, cache_read, cache_creation)
+    )

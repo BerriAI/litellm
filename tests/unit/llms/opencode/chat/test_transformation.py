@@ -17,6 +17,16 @@ from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.opencode.chat.transformation import OpenCodeGoMessagesChatConfig
 from litellm.llms.opencode.common_utils import go_headers
 from litellm.types.utils import ModelResponseStream
+from tests.unit.llms.anthropic.anthropic_cache_usage import (
+    ADAPTER_CACHE_CASES,
+    Delivery,
+    anthropic_http_response,
+    completed_response,
+    custom_priced_usage,
+    expected_custom_priced_usage,
+    stream_options,
+    streams,
+)
 
 
 def _messages_sse(
@@ -891,3 +901,27 @@ def test_messages_route_sends_a_system_kwarg_unless_a_system_message_sets_the_pr
         )
 
     assert json.loads(route.calls.last.request.content)["system"] == sent_system
+
+
+@pytest.mark.parametrize(("delivery", "fresh", "cache_read", "cache_creation"), ADAPTER_CACHE_CASES)
+def test_go_messages_custom_pricing_bills_each_cache_token_once_over_the_list_cost(
+    go_catalog: None, delivery: Delivery, fresh: int, cache_read: int, cache_creation: int
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(
+            side_effect=lambda request: anthropic_http_response(
+                delivery, "fixture-messages", fresh, cache_read, cache_creation, request, GO_REPORTED_USAGE
+            )
+        )
+        result: Final = litellm.completion(
+            model="opencode_go/fixture-messages",
+            api_key="fake-go-key",
+            messages=[{"role": "user", "content": "hello"}],
+            stream=streams(delivery),
+            stream_options=stream_options(delivery),
+        )
+        response: Final = completed_response(delivery, result)
+
+    assert custom_priced_usage(response, "opencode_go") == pytest.approx(
+        expected_custom_priced_usage(fresh, cache_read, cache_creation)
+    )
