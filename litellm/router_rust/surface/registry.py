@@ -85,7 +85,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
-from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
+from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
     declares_ptu,
@@ -2204,12 +2204,28 @@ class HostRegistry(HostModelInfo):
             routed: Final = cast(Sequence[Mapping[str, object]], rows)  # cast-ok: router-core's wildcard rows
             return [cast(Mapping[str, object], row["pattern"]) for row in routed]  # cast-ok: its routed copy
 
+    def _team_wildcard_wins(
+        self, team_owned: Sequence[Mapping[str, object]], proxy_wide: Sequence[Mapping[str, object]]
+    ) -> bool:
+        if not team_owned or not proxy_wide:
+            return bool(team_owned)
+        team, shared = (
+            PatternUtils.calculate_pattern_specificity(self._core_pattern_router.pattern_to_regex(str(pattern)))
+            for pattern in (_model_info_of(team_owned[0]).get("team_public_model_name"), proxy_wide[0]["model_name"])
+        )
+        return team >= shared
+
     def _core_wildcard_routed_models(self, model: str, team_id: str | None) -> frozenset[str]:
         team_router: Final = self._core_team_pattern_routers.get(team_id) if team_id is not None else None
-        team_owned: Final = (
-            team_router.get_models_by_pattern(model=model) if team_router is not None else frozenset[str]()
+        team_owned: Final = team_router.get_routed_deployments(model) if team_router is not None else ()
+        proxy_wide: Final = self._core_pattern_router.get_routed_deployments(model)
+        team_wins: Final = self._team_wildcard_wins(
+            tuple(deployment for deployment, _ in team_owned),
+            tuple(
+                deployment for deployment, _ in proxy_wide if self._core_deployment_usable_by_team(deployment, team_id)
+            ),
         )
-        return team_owned or self._core_pattern_router.get_models_by_pattern(model=model)
+        return frozenset(routed_model for _, routed_model in (team_owned if team_wins else proxy_wide))
 
     def _core_config_deployments(self) -> Iterator[Mapping[str, object]]:
         """A generator, as the Python core's: the rows are read when iteration starts."""
@@ -2333,7 +2349,7 @@ class HostRegistry(HostModelInfo):
             for model in (self._core_pattern_router.route(model_id) or ())
             if self._core_deployment_usable_by_team(model, team_id)
         )
-        candidates: Final = team_models or global_models
+        candidates: Final = team_models if self._team_wildcard_wins(team_models or (), global_models) else global_models
         if not candidates:
             return None
         deployment: Final = Deployment(**candidates[0])  # a pattern router holds stored entry dicts

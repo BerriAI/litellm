@@ -59,3 +59,42 @@ def test_a_teams_wildcard_serves_its_keys_before_a_proxy_wide_wildcard_of_the_sa
             "other team key": shared_wildcard,
             "key without a team": shared_wildcard,
         }
+
+
+def test_a_narrower_proxy_wide_wildcard_serves_a_teams_keys_before_the_teams_broader_wildcard(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        byok_team: Final = scenario.team(models=[])
+        provider: Final = f"byok-{uuid.uuid4().hex}"
+        team_wildcard: Final = _wildcard(scenario, f"{provider}/*", team_id=byok_team)
+        shared_wildcard: Final = _wildcard(scenario, f"{provider}/google/*", team_id=None)
+        byok_key: Final = scenario.key(team_id=byok_team)
+
+        served: Final = {
+            "byok team key, narrower proxy-wide pattern": _served_by(
+                gateway, byok_key, f"{provider}/google/gpt-4o-mini"
+            ),
+            "byok team key, team pattern only": _served_by(gateway, byok_key, f"{provider}/openai/gpt-4o-mini"),
+            "key without a team": _served_by(gateway, scenario.key(), f"{provider}/google/gpt-4o-mini"),
+        }
+
+        assert served == {
+            "byok team key, narrower proxy-wide pattern": shared_wildcard,
+            "byok team key, team pattern only": team_wildcard,
+            "key without a team": shared_wildcard,
+        }
+
+
+def test_a_teams_narrower_wildcard_serves_its_keys_before_a_broader_proxy_wide_wildcard(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        byok_team: Final = scenario.team(models=[])
+        provider: Final = f"byok-{uuid.uuid4().hex}"
+        team_wildcard: Final = _wildcard(scenario, f"{provider}/google/*", team_id=byok_team)
+        shared_wildcard: Final = _wildcard(scenario, f"{provider}/*", team_id=None)
+        model: Final = f"{provider}/google/gpt-4o-mini"
+
+        served: Final = {
+            "byok team key": _served_by(gateway, scenario.key(team_id=byok_team), model),
+            "key without a team": _served_by(gateway, scenario.key(), model),
+        }
+
+        assert served == {"byok team key": team_wildcard, "key without a team": shared_wildcard}

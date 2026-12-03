@@ -399,8 +399,8 @@ pub fn resolve_request(
             let kept = filter_reserved_deployments(model, deployments, caller, now)?;
             return resolved(ResolveKind::Group, model, kept);
         }
-        // `_core_wildcard_route_deployments`: the team's own pattern, else the proxy-wide one,
-        // each tried as spelled and then under the name's provider (`get_pattern`).
+        // `_core_wildcard_route_deployments`: the team's own pattern unless the proxy-wide one is
+        // more specific, each tried as spelled and then under the name's provider (`get_pattern`).
         let team_owned = team_id.and_then(|team| {
             let lookup = crate::lookup::Lookup::new(registry);
             [Some(model), caller.wildcard_request]
@@ -408,6 +408,14 @@ pub fn resolve_request(
                 .flatten()
                 .map(|request| (request, lookup.team_wildcard(request, team)))
                 .find(|(_, deployments)| !deployments.is_empty())
+        });
+        let proxy_wide = wildcard_route(registry, model, caller.wildcard_request);
+        let team_owned = team_owned.filter(|(request, deployments)| {
+            let public = deployments[0].model_info.team_public_model_name.as_deref();
+            proxy_wide.as_ref().is_none_or(|(pattern, shared)| {
+                crate::registry::team_wildcard_wins(public.unwrap_or(request), pattern)
+                    || !shared.iter().any(|d| d.usable_by_team(team_id))
+            })
         });
         if let Some((request, deployments)) = team_owned {
             let routed = deployments.iter().flat_map(|deployment| {
@@ -418,9 +426,7 @@ pub fn resolve_request(
             let kept = filter_reserved_deployments(model, routed.collect(), caller, now)?;
             return resolved(ResolveKind::Wildcard, model, kept);
         }
-        if let Some((pattern, deployments)) =
-            wildcard_route(registry, model, caller.wildcard_request)
-        {
+        if let Some((pattern, deployments)) = proxy_wide {
             let kept = filter_reserved_deployments(model, deployments, caller, now)?;
             return resolved(ResolveKind::Wildcard, &pattern, kept);
         }
@@ -717,6 +723,42 @@ mod tests {
         assert_eq!(ids(Some(resolution.clone())), ["tw"]);
         assert_eq!(resolution.deployments[0].params.model, "openai/gpt-4o-mini");
         assert!(resolve(Some("OTHER")).is_none());
+    }
+
+    #[rstest]
+    #[case::narrower_proxy_wide_pattern("or/*", "or/google/*", None, Some("T"), "shared")]
+    #[case::same_pattern("or/google/*", "or/google/*", None, Some("T"), "team")]
+    #[case::narrower_team_pattern("or/google/*", "or/*", None, Some("T"), "team")]
+    #[case::narrower_pattern_of_another_team("or/*", "or/google/*", Some("U"), Some("T"), "team")]
+    #[case::no_team("or/*", "or/google/*", None, None, "shared")]
+    #[case::another_team("or/google/*", "or/*", None, Some("U"), "shared")]
+    fn the_more_specific_wildcard_serves_a_team_and_its_own_wins_a_tie(
+        #[case] team_pattern: &str,
+        #[case] other_pattern: &str,
+        #[case] other_owner: Option<&str>,
+        #[case] team_id: Option<&str>,
+        #[case] served_by: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": team_pattern}},
+            {"model_name": other_pattern, "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "shared", "team_id": other_owner}},
+        ]));
+        let caller = Caller {
+            team_id,
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &registry,
+            "or/google/gemini",
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(ids(resolution.unwrap()), [served_by]);
     }
 
     #[test]

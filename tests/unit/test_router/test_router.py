@@ -5824,6 +5824,46 @@ def test_team_byok_wildcard_is_served_before_a_proxy_wide_wildcard_of_the_same_n
     assert tuple(Deployment.model_validate(d).model_info.id for d in served) == (expected_id,)
 
 
+@pytest.mark.parametrize(
+    ("team_pattern", "other_pattern", "other_owner", "team_id", "expected_id"),
+    [
+        pytest.param("or/*", "or/google/*", None, "team-a", "shared", id="narrower-proxy-wide-pattern"),
+        pytest.param("or/google/*", "or/google/*", None, "team-a", "team", id="same-pattern"),
+        pytest.param("or/google/*", "or/*", None, "team-a", "team", id="narrower-team-pattern"),
+        pytest.param("or/*", "or/google/*", "team-b", "team-a", "team", id="narrower-pattern-of-another-team"),
+        pytest.param("or/*", "or/google/*", None, None, "shared", id="no-team"),
+    ],
+)
+def test_the_more_specific_wildcard_serves_a_team_and_its_own_wins_a_tie(
+    team_pattern: str, other_pattern: str, other_owner: str | None, team_id: str | None, expected_id: str
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_internal",
+                "litellm_params": {"model": "openai/team-*"},
+                "model_info": {"id": "team", "team_id": "team-a", "team_public_model_name": team_pattern},
+            },
+            {
+                "model_name": other_pattern,
+                "litellm_params": {"model": "openai/shared-*"},
+                "model_info": {"id": "shared", "team_id": other_owner},
+            },
+        ]
+    )
+    requested: Final = "or/google/gemini"
+
+    served: Final = router.wildcard_route_deployments(requested, team_id)
+    credential: Final = router.get_credential_deployment(model_id=requested, team_id=team_id)
+
+    assert credential is not None
+    assert (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, team_id)),
+        credential.model_info.id,
+    ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
+
+
 def test_get_deployment_credentials_with_provider_aws_bedrock_runtime_endpoint():
     """
     Test that get_deployment_credentials_with_provider correctly copies

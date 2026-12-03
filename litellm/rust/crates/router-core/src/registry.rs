@@ -1195,6 +1195,11 @@ impl Registry {
     }
 }
 
+/// The more specific pattern serves a name both scopes match, and the team keeps a tie.
+pub(crate) fn team_wildcard_wins(team_pattern: &str, proxy_wide_pattern: &str) -> bool {
+    pattern_specificity(team_pattern) >= pattern_specificity(proxy_wide_pattern)
+}
+
 /// `PatternUtils.calculate_pattern_specificity` over the pattern's regex
 /// (`re.escape(pattern).replace(r"\*", "(.*)")`): its length, then how much regex syntax it has.
 fn pattern_specificity(pattern: &str) -> (usize, usize) {

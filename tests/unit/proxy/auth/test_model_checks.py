@@ -2876,7 +2876,7 @@ def test_suffix_alias_over_a_bare_catch_all_lists_no_id_that_names_another_catal
 
 
 @pytest.mark.parametrize(
-    ("global_alias", "team_alias", "team_alias_model", "stolen_id", "named_model", "kept_ids"),
+    ("global_alias", "team_alias", "team_alias_model", "stolen_id", "named_model", "kept_ids", "team_takes_id"),
     [
         pytest.param(
             "team-partial-route/*",
@@ -2885,6 +2885,7 @@ def test_suffix_alias_over_a_bare_catch_all_lists_no_id_that_names_another_catal
             f"team-partial-route/{_ROUTE_OPENAI_ID}",
             _ROUTE_OPENAI_ID,
             (f"team-partial-route/{_ROUTE_OPENAI_CHAT_ID}",),
+            True,
             id="team-alias-matching-the-id",
         ),
         pytest.param(
@@ -2894,7 +2895,8 @@ def test_suffix_alias_over_a_bare_catch_all_lists_no_id_that_names_another_catal
             f"team-partial-route/{_ROUTE_OPENAI_CHAT_ID}",
             _ROUTE_OPENAI_CHAT_ID,
             (f"team-partial-route/{_ROUTE_OPENAI_ID}",),
-            id="team-alias-matching-the-id-under-its-provider",
+            False,
+            id="broader-team-alias-matching-the-id-under-its-provider",
         ),
         pytest.param(
             "team-partial-route/gpt-*",
@@ -2903,6 +2905,7 @@ def test_suffix_alias_over_a_bare_catch_all_lists_no_id_that_names_another_catal
             f"team-partial-route/gpt-{_ROUTE_OPENAI_ID}",
             _ROUTE_OPENAI_ID,
             (),
+            False,
             id="team-alias-broader-than-the-global-alias",
         ),
         pytest.param(
@@ -2912,11 +2915,12 @@ def test_suffix_alias_over_a_bare_catch_all_lists_no_id_that_names_another_catal
             f"team-partial-route/{_ROUTE_OPENAI_ID}",
             _ROUTE_OPENAI_ID,
             (),
-            id="provider-less-team-alias-matching-the-id-under-its-provider",
+            False,
+            id="broader-provider-less-team-alias-matching-the-id-under-its-provider",
         ),
     ],
 )
-def test_team_key_listing_skips_ids_the_team_wildcard_routes_elsewhere(
+def test_team_key_listing_skips_only_ids_a_team_wildcard_at_least_as_specific_routes_elsewhere(
     monkeypatch: pytest.MonkeyPatch,
     global_alias: str,
     team_alias: str,
@@ -2924,6 +2928,7 @@ def test_team_key_listing_skips_ids_the_team_wildcard_routes_elsewhere(
     stolen_id: str,
     named_model: str,
     kept_ids: tuple[str, ...],
+    team_takes_id: bool,
 ) -> None:
     from litellm import Router
     from litellm.proxy.auth.model_checks import get_complete_model_list
@@ -2956,9 +2961,8 @@ def test_team_key_listing_skips_ids_the_team_wildcard_routes_elsewhere(
         listed_for_team: Final = listed_for("team-1")
         stolen_route: Final = router.registry().names(stolen_id, kind="wildcard", team_id="team-1")
 
-    assert named_model not in stolen_route
     assert stolen_id in listed_without_team
-    assert stolen_id not in listed_for_team
+    assert (named_model in stolen_route, stolen_id in listed_for_team) == (not team_takes_id, not team_takes_id)
     assert set(kept_ids) <= set(listed_for_team)
 
 
@@ -3025,7 +3029,7 @@ def test_team_copy_of_a_partial_alias_lists_ids_a_global_sibling_would_take(monk
         listed_for_team: Final = listed_for("team-1")
         team_route: Final = router.registry().names(sibling_taken_id, kind="wildcard", team_id="team-1")
 
-    assert team_route == {_ROUTE_OPENAI_CHAT_ID}
+    assert team_route == {f"openai/{_ROUTE_OPENAI_CHAT_ID.removeprefix('partial-')}"}
     assert sibling_taken_id not in listed_without_team
     assert sibling_taken_id in listed_for_team
     assert f"team-partial-route/gpt-{_ROUTE_OPENAI_ID}" in listed_for_team

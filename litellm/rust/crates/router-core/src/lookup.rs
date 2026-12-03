@@ -700,8 +700,8 @@ impl<'a> Lookup<'a> {
         self.ids_of(&self.all(resolved, team_id, None))
     }
 
-    /// `_core_wildcard_route_deployments`: the team router's routes for `model`, else the global
-    /// router's.
+    /// `_core_wildcard_route_deployments`: the team router's routes for `model` unless the global
+    /// router's pattern is more specific.
     pub fn wildcard_route(
         &self,
         model: &str,
@@ -722,11 +722,26 @@ impl<'a> Lookup<'a> {
             .and_then(|team| self.host.team_patterns.iter().find(|(t, _)| t == team))
             .map(|(_, router)| route(router))
             .unwrap_or_default();
-        let routed = if team_owned.is_empty() {
-            route(&self.host.patterns)
-        } else {
-            team_owned
-        };
+        let proxy_wide = route(&self.host.patterns);
+        let shared_pattern = proxy_wide
+            .iter()
+            .find(|entry| {
+                let owner = entry.pointer("/model_info/team_id");
+                owner.is_none_or(|owner| owner.is_null() || owner.as_str() == team_id)
+            })
+            .and_then(|entry| entry.get("model_name")?.as_str());
+        let team_wins = team_owned
+            .first()
+            .and_then(|entry| {
+                entry
+                    .pointer("/model_info/team_public_model_name")?
+                    .as_str()
+            })
+            .is_some_and(|team| {
+                shared_pattern
+                    .is_none_or(|shared| crate::registry::team_wildcard_wins(team, shared))
+            });
+        let routed = if team_wins { team_owned } else { proxy_wide };
         routed
             .into_iter()
             .map(|entry| Row::Pattern {
@@ -800,6 +815,34 @@ mod tests {
         assert_eq!(ids("tw-gpt-4o", "T1"), ["tw1"]);
         assert!(ids("gpt-4o", "T1").is_empty());
         assert!(ids("tw-gpt-4o", "T2").is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::narrower_proxy_wide_pattern("or/*", "or/google/*", None, Some("T"), "shared")]
+    #[case::same_pattern("or/google/*", "or/google/*", None, Some("T"), "team")]
+    #[case::narrower_team_pattern("or/google/*", "or/*", None, Some("T"), "team")]
+    #[case::narrower_pattern_of_another_team("or/*", "or/google/*", Some("U"), Some("T"), "team")]
+    #[case::no_team("or/*", "or/google/*", None, None, "shared")]
+    fn the_more_specific_wildcard_routes_a_team_and_its_own_wins_a_tie(
+        #[case] team_pattern: &str,
+        #[case] other_pattern: &str,
+        #[case] other_owner: Option<&str>,
+        #[case] team_id: Option<&str>,
+        #[case] served_by: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": team_pattern}},
+            {"model_name": other_pattern, "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "shared", "team_id": other_owner}},
+        ]));
+        let model = "or/google/gemini";
+        let routed = Lookup::new(&registry).wildcard_route(model, team_id, &[model.to_owned()]);
+        let ids: Vec<Value> = routed
+            .iter()
+            .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
+            .collect();
+        assert_eq!(ids, [json!(served_by)]);
     }
 
     fn entry(name: &str, id: &str, info: Value) -> Value {
