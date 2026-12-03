@@ -520,16 +520,185 @@
         "arguments": {"type":"object"}
       }
     },
+    "MCPToolListResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tools", "error", "message"],
+      "properties": {
+        "error": {"type": ["string", "null"]},
+        "message": {"type": "string"},
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "inputSchema", "mcp_info"],
+            "properties": {
+              "name": {"type": "string"},
+              "title": {"type": ["string", "null"]},
+              "description": {"type": ["string", "null"]},
+              "inputSchema": {"type": "object"},
+              "outputSchema": {"type": ["object", "null"]},
+              "annotations": {"type": ["object", "null"]},
+              "mcp_info": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["server_id"],
+                "properties": {
+                  "server_id": {"type": "string", "minLength": 1},
+                  "server_name": {"type": ["string", "null"]},
+                  "alias": {"type": ["string", "null"]}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "MCPCallResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["content", "isError"],
+      "properties": {
+        "content": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {"type": {"enum": ["text", "image", "audio", "resource_link", "resource"]}}
+          }
+        },
+        "structuredContent": {"type": ["object", "null"]},
+        "isError": {"type": "boolean"},
+        "_meta": {"type": ["object", "null"]}
+      }
+    },
+    "SkillHubSkill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "description", "version", "updated_at", "created_at", "created_by",
+        "approved_by", "published_by", "security_scan_passed", "visibility", "source", "download_url",
+        "content_url", "domain", "namespace", "keywords", "author", "category", "homepage", "download_count"],
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "description": {"type": ["string", "null"]},
+        "version": {"type": ["string", "null"]},
+        "updated_at": {"type": ["string", "null"]},
+        "created_at": {"type": ["string", "null"]},
+        "created_by": {"type": ["string", "null"]},
+        "approved_by": {"type": ["string", "null"]},
+        "published_by": {"type": ["string", "null"]},
+        "security_scan_passed": {"type": "boolean"},
+        "visibility": {"enum": ["public", "private"]},
+        "source": {"type": "object", "additionalProperties": {"type": "string"}},
+        "download_url": {"type": ["string", "null"]},
+        "content_url": {"type": ["string", "null"]},
+        "domain": {"type": ["string", "null"]},
+        "namespace": {"type": ["string", "null"]},
+        "keywords": {"type": ["array", "null"], "items": {"type": "string"}},
+        "author": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["name", "email"],
+          "properties": {"name": {"type": "string"}, "email": {"type": ["string", "null"]}}
+        },
+        "category": {"type": ["string", "null"]},
+        "homepage": {"type": ["string", "null"]},
+        "download_count": {"type": ["integer", "null"]}
+      }
+    },
+    "SkillHubList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["skills", "count", "next_offset", "tags"],
+      "properties": {
+        "skills": {"type": "array", "items": {"$ref": "#/$defs/SkillHubSkill"}},
+        "count": {"type": "integer", "minimum": 0},
+        "next_offset": {"type": ["integer", "null"]},
+        "tags": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "SkillHubArchive": {
+      "description": "Raw ZIP response, not a JSON document",
+      "contentMediaType": "application/zip"
+    },
+    "AgentCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["streaming", "pushNotifications", "stateTransitionHistory"],
+      "properties": {
+        "streaming": {"const": false},
+        "pushNotifications": {"const": false},
+        "stateTransitionHistory": {"const": false}
+      }
+    },
+    "AgentSkill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "description", "tags"],
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "description": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "examples": {"type": ["array", "null"], "items": {"type": "string"}},
+        "inputModes": {"type": ["array", "null"], "items": {"type": "string"}},
+        "outputModes": {"type": ["array", "null"], "items": {"type": "string"}}
+      }
+    },
     "AgentListResponse": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["agent_id","name"],
+        "required": ["agent_id", "name", "description", "card_url", "capabilities", "skills"],
         "properties": {
           "agent_id": {"type":"string","minLength":1},
           "name": {"type":"string","minLength":1},
-          "description": {"type":"string","minLength":1}
+          "description": {"type": ["string", "null"]},
+          "card_url": {"type": "string", "pattern": "^/a2a/[^/]+/\\.well-known/agent-card\\.json$"},
+          "capabilities": {"$ref": "#/$defs/AgentCapabilities"},
+          "skills": {"type": "array", "items": {"$ref": "#/$defs/AgentSkill"}}
+        }
+      }
+    },
+    "A2AAgentCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocolVersion", "name", "description", "url", "version", "capabilities",
+        "defaultInputModes", "defaultOutputModes", "skills", "preferredTransport"],
+      "properties": {
+        "protocolVersion": {"const": "0.3.0"},
+        "name": {"type": "string"},
+        "description": {"type": "string"},
+        "url": {"type": "string", "format": "uri", "pattern": "^https://"},
+        "version": {"type": "string"},
+        "capabilities": {"$ref": "#/$defs/AgentCapabilities"},
+        "defaultInputModes": {"type": "array", "items": {"type": "string"}},
+        "defaultOutputModes": {"type": "array", "items": {"type": "string"}},
+        "skills": {"type": "array", "items": {"$ref": "#/$defs/AgentSkill"}},
+        "preferredTransport": {"const": "JSONRPC"}
+      }
+    },
+    "A2ASendResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id"],
+      "oneOf": [{"required": ["result"]}, {"required": ["error"]}],
+      "properties": {
+        "jsonrpc": {"const": "2.0"},
+        "id": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "integer"}]},
+        "result": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {"kind": {"enum": ["message", "task"]}}
+        },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {"code": {"type": "integer"}, "message": {"type": "string"}}
         }
       }
     },

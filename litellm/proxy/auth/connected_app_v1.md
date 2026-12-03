@@ -120,17 +120,33 @@ The grant can read its own identity. No other credential management routes accep
   streaming. Authorize the actual model or fallback and apply the pinned limits. Reject provider routing/auth
   and identity overrides, `store=true`, background mode, stored response operations, and caller-selected
   previous-response/conversation IDs. Use explicit input and request `store=false` where supported.
-* MCP REST list uses the existing tools envelope with sanitized server identities. Call uses JSON
-  `MCPCallRequest` and the existing MCP REST result. Virtual tool search/call and native MCP are excluded.
-* Skills list uses its current bounded `query`, `offset`, and `limit` query fields and list response. Detail
-  uses safe Hub metadata. Archive returns the existing visible archive bytes, with no anonymous fallback.
-* Agent listing uses `AgentListResponse` without query fields, health probes, ranking, or spend/key data. Agent
-  cards keep the existing A2A card shape, projected to supported skills and Gateway-only URLs; remove provider
-  auth details, task lifecycle, callbacks, and streaming declarations.
+* MCP REST list returns `MCPToolListResponse`, the existing `{tools, error, message}` envelope. Each tool retains
+  its name, title, description, input/output schemas and annotations. The projection omits other tool fields,
+  including icons and protocol metadata. The `mcp_info` object retains only `server_id`, `server_name` and
+  `alias`; it omits logos, upstream URLs and all other server metadata. Call takes `MCPCallRequest` and returns
+  `MCPCallResponse`, the ordinary MCP `CallToolResult` (`content`, `isError`, optional `structuredContent` and
+  `_meta`). Virtual tool search/call, native MCP and elicitation continuations are not connected routes.
+* Skills list accepts bounded `query`, `offset` and `limit`, and returns `SkillHubList`
+  (`{skills, count, next_offset, tags}`). Detail returns the existing `SkillHubSkill` object. Neither schema
+  drops existing Hub metadata fields. The archive returns the same raw ZIP bytes as native Hub access,
+  with `Content-Type: application/zip`, `Content-Disposition: attachment`, `ETag`, and no anonymous fallback.
+* `GET /v1/agents` returns a **bare JSON array**, with no `agents` or `data` wrapper. Its
+  `AgentListResponse` items contain only `agent_id`, `name`, nullable `description`, `card_url` (the canonical
+  root-relative agent-card path, appended to the mounted issuer), `capabilities` and `skills`. The projection
+  omits all other native fields, including identity, execution mode, enabled state, JWT configuration,
+  backend URLs, raw card parameters, routing and header settings, permissions, quotas, spend, keys, health,
+  search scores and audit fields. It accepts no query options and runs no health probes or ranking.
+* Both card aliases return the same `A2AAgentCard` projection. It retains the name, description, version,
+  input/output modes and skills, pins A2A 0.3 JSON-RPC, and rewrites `url` to the Gateway send endpoint. It
+  omits provider identity, icon/documentation URLs, additional interfaces, security and signatures, extended
+  cards and per-skill security. The three capability booleans for streaming, push notifications and state
+  transition history are always false.
 * All three send paths take JSON `A2ASendRequest` and return a JSON-RPC 2.0 response with the matching ID.
   The request uses the A2A 0.3 text message form. The Gateway can translate its internal outbound protocol
   as needed. No batch, tasks, streaming, backend auth headers, or caller-selected remote task or context.
-  Return the normal permitted JSON-RPC success result or safe execution error. HTTP admission errors keep
+  `A2ASendResponse` returns the normal A2A Message or Task result, or a safe `{code, message}` error without
+  upstream error data. The presence of a Task result does not grant access to any task lifecycle method.
+  HTTP admission errors use `GatewayError` and keep
   their Gateway error status and DPoP challenge, not a successful JSON-RPC HTTP 200. Moyai treats send as a
   potential write with local approvals.
 

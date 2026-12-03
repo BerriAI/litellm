@@ -44,6 +44,44 @@ def test_connected_capability_has_exact_data_plane_authority():
     assert _CONTRACT["x-feature-flag"] == {"key": "general_settings.enable_connected_apps", "default": False}
 
 
+def test_agent_listing_has_native_array_envelope_and_only_projected_fields():
+    agent = {
+        "agent_id": "weather",
+        "name": "Weather",
+        "description": None,
+        "card_url": "/a2a/weather/.well-known/agent-card.json",
+        "capabilities": {"streaming": False, "pushNotifications": False, "stateTransitionHistory": False},
+        "skills": [],
+    }
+    agents = _validator("AgentListResponse")
+    agents.validate([agent])
+    assert not agents.is_valid({"agents": [agent]})
+    assert not agents.is_valid([{**agent, "litellm_params": {}}])
+
+
+def test_connected_mcp_list_omits_backend_metadata_and_skills_keep_native_envelope():
+    server = {"server_id": "weather", "server_name": "Weather", "alias": None}
+    tool = {"name": "forecast", "inputSchema": {"type": "object"}, "mcp_info": server}
+    reply = {"tools": [tool], "error": None, "message": "Successfully retrieved tools"}
+    tools = _validator("MCPToolListResponse")
+    tools.validate(reply)
+    assert not tools.is_valid({**reply, "tools": [{**tool, "mcp_info": {**server, "url": "https://backend.test"}}]})
+    _validator("MCPCallResponse").validate({"content": [{"type": "text", "text": "Rain"}], "isError": False})
+    _validator("SkillHubList").validate({"skills": [], "count": 0, "next_offset": None, "tags": []})
+    assert _CONTRACT["$defs"]["SkillHubArchive"]["contentMediaType"] == "application/zip"
+
+
+def test_a2a_send_uses_a_matching_id_with_result_or_safe_execution_error():
+    envelope = {"jsonrpc": "2.0", "id": "weather-request"}
+    response = _validator("A2ASendResponse")
+    result = {"kind": "message", "parts": [{"kind": "text", "text": "Rain"}]}
+    error = {"code": -32603, "message": "Agent execution failed"}
+    response.validate({**envelope, "result": result})
+    response.validate({**envelope, "error": error})
+    assert not response.is_valid({**envelope, "error": {**error, "data": {"backend": "provider"}}})
+    assert not response.is_valid({**envelope, "result": result, "error": error})
+
+
 def test_nonce_retry_requires_an_unforgeable_pre_dispatch_resource_marker():
     assert _CONTRACT["x-nonce-retry"] == {
         "max_retries": 1,
