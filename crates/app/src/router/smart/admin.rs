@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::admission::models::{ModelGroupKind, Resolution};
-use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
+use litellm_domain::authz::{Action, AdminResource, Target};
 use std::collections::BTreeSet;
 
 use litellm_domain::ids::{EventId, OrgId, RequestId, RouterProfileId, TeamId};
@@ -644,12 +644,11 @@ pub struct RoutingTestQuery {
     pub body: Value,
 }
 
-/// Whether `actor` may act in the team `at` names: the team is inside what the caller may see of
-/// teams, and the caller may mint keys for it. A routing test runs the router as that team, so it
-/// is held to what a key of the team would be, never wider; a member, a viewer and a caller
-/// outside the team's organization have no such right.
-fn may_act_in_team(actor: &Actor, at: &Target) -> bool {
-    let visible = match visible_scope(&actor.subject, AdminResource::Teams) {
+/// Whether the team `at` names is inside what `actor` may see of teams. It decides whose seat the
+/// test is billed to: a caller never tests as a team it cannot see. Whether the caller may test
+/// the router at all is the router profile's own write right at the router's owner.
+fn team_visible(actor: &Actor, at: &Target) -> bool {
+    match visible_scope(&actor.subject, AdminResource::Teams) {
         VisibleScope::Platform => true,
         VisibleScope::Orgs(orgs) => at.org.is_some_and(|org| orgs.contains(&org)),
         VisibleScope::Teams(teams) => at.team.is_some_and(|team| teams.contains(&team)),
@@ -658,21 +657,7 @@ fn may_act_in_team(actor: &Actor, at: &Target) -> bool {
                 || at.team.is_some_and(|team| teams.contains(&team))
         }
         VisibleScope::Projects(_) | VisibleScope::Own { .. } | VisibleScope::Nothing => false,
-    };
-    let team_level = Target {
-        org: at.org,
-        team: at.team,
-        ..Target::default()
-    };
-    visible
-        && matches!(
-            authorize(
-                &actor.subject,
-                &Action::Write(AdminResource::Keys),
-                &team_level
-            ),
-            Decision::Allow
-        )
+    }
 }
 
 fn seat_failure(error: AuthError) -> AdminFailure {
@@ -750,7 +735,9 @@ where
                 return Err(AdminFailure::Persistence);
             }
         };
-        if !may_act_in_team(actor, &at) {
+        if !team_visible(actor, &at)
+            || !allowed(actor, Action::Write(AdminResource::RouterProfiles), at.org)
+        {
             return Err(AdminFailure::Forbidden);
         }
         let seat = self
@@ -767,6 +754,13 @@ where
                 _ => None,
             }
             .ok_or(AdminFailure::NotFound)?;
+        if !allowed(
+            actor,
+            Action::Write(AdminResource::RouterProfiles),
+            router.owner_org,
+        ) {
+            return Err(AdminFailure::Forbidden);
+        }
         self.smart
             .candidates(&seat.snapshot, &seat.principal, router)
             .map_err(smart_failure)?;

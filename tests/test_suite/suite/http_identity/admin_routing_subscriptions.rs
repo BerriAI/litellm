@@ -2116,8 +2116,9 @@ async fn team_of_org(rig: &AdminRig, org: OrgId, name: &str) -> TeamId {
         .unwrap()
 }
 
-/// `POST /auto_router/test_routing` at `POST /admin/v1/router-profiles/test-routing`: who may act
-/// in a team is decided before any seat is taken, and a refusal never says whether the team exists.
+/// `POST /auto_router/test_routing` at `POST /admin/v1/router-profiles/test-routing`: who may test
+/// is decided before any seat is taken (the team is visible to the caller and the caller may write
+/// router profiles in the team's organization), and a refusal never says whether the team exists.
 #[tokio::test]
 async fn routing_test_is_refused_for_callers_that_may_not_act_in_the_team() {
     let rig = AdminRig::new("rt_refused").await;
@@ -2148,6 +2149,12 @@ async fn routing_test_is_refused_for_callers_that_may_not_act_in_the_team() {
     let team_admin =
         super::admin_audit::member_of_fixture_team(&rig, "rt-ta@example.test", Role::TeamAdmin)
             .await;
+    let (status, _) = post_plain(&rig, &team_admin, TEST_ROUTING, &routing_test_body(team)).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a team admin does not write router profiles, so it does not test them even in its own team"
+    );
     let other_team = team_of_org(&rig, rig.base.org, "not-mine").await;
     let (status, _) = post_plain(
         &rig,
@@ -2178,22 +2185,15 @@ async fn routing_test_is_refused_for_callers_that_may_not_act_in_the_team() {
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }
 
-/// The callers that may mint keys for a team may test routing as it: they pass the authorization
-/// and are stopped only at the seat, which this rig does not have.
+/// The callers that may write router profiles in the team's organization may test routing as the
+/// team: they pass the authorization and are stopped only at the seat, which this rig does not have.
 #[tokio::test]
 async fn routing_test_reaches_the_seat_for_the_administrators_of_the_team() {
     let rig = AdminRig::new("rt_allowed").await;
     let team = rig.base.team;
     let (admin, _) = platform(&rig).await;
     let oa = org_admin(&rig).await;
-    let team_admin =
-        super::admin_audit::member_of_fixture_team(&rig, "rt-ta2@example.test", Role::TeamAdmin)
-            .await;
-    for (who, label) in [
-        (&admin, "platform admin"),
-        (&oa, "org admin"),
-        (&team_admin, "team admin"),
-    ] {
+    for (who, label) in [(&admin, "platform admin"), (&oa, "org admin")] {
         let (status, body) = post_plain(&rig, who, TEST_ROUTING, &routing_test_body(team)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}");
         assert_eq!(code(&body), "persistence_unavailable", "{label}");
