@@ -6742,6 +6742,19 @@ license_gate = true
 note = "enterprise row: the test covers the licensed and the unlicensed case"
 
 [[evidence]]
+id = "g49-11"
+rows = [
+  "A2-g49:POST /health/test_connection",
+]
+tests = [
+  "http_identity::admin_models::deployment_test_connection_answers_alike_licensed_and_unlicensed",
+]
+kind = "local"
+fresh = "hours72"
+license_gate = true
+note = "enterprise row kept in the core: POST /admin/v1/deployments/{id}/test-connection and the draft route answer alike licensed, community and lapsed"
+
+[[evidence]]
 id = "a3-1-01"
 rows = [
   "A3.1:agentops",

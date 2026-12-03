@@ -53,6 +53,7 @@ pub const DLQ_PAGE_MAX: u32 = 500;
 pub enum InvalidReason {
     Name,
     Kind,
+    ScopeNotAllowed,
     Config,
     InlineSecret,
     SecretReference,
@@ -74,6 +75,7 @@ impl InvalidReason {
         match self {
             InvalidReason::Name => "invalid_name",
             InvalidReason::Kind => "unknown_kind",
+            InvalidReason::ScopeNotAllowed => "scope_not_allowed",
             InvalidReason::Config => "invalid_config",
             InvalidReason::InlineSecret => "inline_secret",
             InvalidReason::SecretReference => "secret_reference_not_allowed",
@@ -95,6 +97,9 @@ impl InvalidReason {
         match self {
             InvalidReason::Name => "the name must be 1 to 128 printable characters",
             InvalidReason::Kind => "the integration kind is not known",
+            InvalidReason::ScopeNotAllowed => {
+                "this integration kind cannot be created at that scope"
+            }
             InvalidReason::Config => "the configuration does not match the kind's schema",
             InvalidReason::InlineSecret => {
                 "secrets belong in a credential, not in the configuration"
@@ -673,6 +678,9 @@ impl<S: AdminStore> IntegrationAdmin<S> {
         }
         let event_kinds = event_kinds(&req.event_kinds)?;
         let scope = self.named_scope(actor, req.scope).await?;
+        if !kind.allows_scope(&scope) {
+            return Err(invalid("scope", InvalidReason::ScopeNotAllowed));
+        }
         if req.suppress_inherited && !matches!(scope, IntegrationScope::Key { .. }) {
             return Err(invalid(
                 "suppress_inherited",

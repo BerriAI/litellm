@@ -20,6 +20,7 @@ use litellm_ports::tenancy::{Actor, AuditEntry};
 use litellm_ports::ui_plugins::{
     UiPluginRepo, UiPluginRow, UiPluginStoreError, UpstreamFault, UpstreamReply,
 };
+use litellm_test_suite::spans::LogCapture;
 use litellm_test_suite::ui_plugin_fakes::{MemKeys, Ring, ScriptedUpstream};
 use litellm_util::secret::SecretValue;
 use ulid::Ulid;
@@ -707,6 +708,113 @@ async fn a_disabled_plugin_gets_no_claim_and_is_not_listed_and_the_list_shows_no
         "the name stands in for a missing display name"
     );
     assert!(!format!("{listed:?}").contains("key-of-a"));
+}
+
+/// A plugin's key leaves the gateway once, as the bearer of the request to that plugin. Every
+/// answer of the use cases (admin and public, success and refusal), the error texts, the audit
+/// reasons, the `Debug` of a held key and everything logged or traced while they ran are free of it.
+#[tokio::test]
+async fn plugin_key_never_appears_in_api_responses_logs_or_debug() {
+    const KEY: &str = "plugin-key-canary-7c1e4b9a02d5f863";
+    let logs = LogCapture::install();
+    let env = env();
+    let key = credential(&env, KEY);
+    let mut seen: Vec<(&str, String)> = Vec::new();
+
+    let created = env
+        .service
+        .create(&admin(), draft("one", Some(key)))
+        .await
+        .unwrap();
+    seen.push(("the create answer", format!("{created:?}")));
+    let patch = UiPluginPatch {
+        display_name: Some(Some("One".to_owned())),
+        ..UiPluginPatch::default()
+    };
+    let updated = env
+        .service
+        .update(&admin(), created.id, created.version, patch)
+        .await;
+    seen.push(("the update answer", format!("{updated:?}")));
+    seen.push((
+        "the get answer",
+        format!("{:?}", env.service.get(&admin(), created.id).await),
+    ));
+    seen.push((
+        "the admin list",
+        format!("{:?}", env.service.list(&admin(), None, 50).await),
+    ));
+    seen.push((
+        "the public list",
+        format!("{:?}", env.service.public_list().await),
+    ));
+
+    let token = env.service.auth_token(&admin(), "one").await.unwrap();
+    seen.push(("the claim token", token.clone()));
+    seen.push((
+        "a verified claim",
+        format!(
+            "{:?}",
+            env.service.verify_token("one", &secret(KEY), &token).await
+        ),
+    ));
+    seen.push((
+        "a refused verification",
+        format!(
+            "{:?}",
+            env.service
+                .verify_token("one", &secret("wrong-key"), &token)
+                .await
+        ),
+    ));
+    seen.push((
+        "a refused token",
+        format!(
+            "{:?}",
+            env.service
+                .verify_token("one", &secret(KEY), "not-a-token")
+                .await
+        ),
+    ));
+
+    let reply = env.service.proxy(&admin(), request("one", "x")).await;
+    seen.push(("the proxy answer", format!("{reply:?}")));
+    for fault in [
+        UpstreamFault::Failed,
+        UpstreamFault::Refused,
+        UpstreamFault::TooLarge,
+    ] {
+        *env.upstream.next.lock().unwrap() = Some(Err(fault));
+        let error = env
+            .service
+            .proxy(&admin(), request("one", "x"))
+            .await
+            .unwrap_err();
+        seen.push(("a proxy failure", format!("{error:?} {error}")));
+    }
+    seen.push((
+        "the audit reasons",
+        format!("{:?}", env.repo.audits.lock().unwrap()),
+    ));
+    seen.push(("the held key", format!("{:?}", secret(KEY))));
+    seen.push(("the logs and spans", logs.text()));
+
+    for (place, text) in &seen {
+        assert!(!text.contains(KEY), "the plugin key is in {place}: {text}");
+    }
+    let sent = env.upstream.sent.lock().unwrap();
+    assert!(!sent.is_empty(), "the proxy reached the plugin");
+    for request in sent.iter() {
+        assert_eq!(request.bearer.as_deref(), Some(KEY));
+        let elsewhere = format!(
+            "{} {} {:?} {:?}",
+            request.method, request.url, request.headers, request.body
+        );
+        assert!(
+            !elsewhere.contains(KEY),
+            "the key rides as the bearer only: {elsewhere}"
+        );
+    }
 }
 
 fn write_request(plugin: &str) -> ProxyRequest {
