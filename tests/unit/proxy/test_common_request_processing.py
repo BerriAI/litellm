@@ -4628,6 +4628,18 @@ class TestOverrideOpenAIResponseModel:
         assert stamped.model == "clef"
         assert stamped.hidden_params["response_cost"] == 0.0000031
 
+    def test_mutable_model_response_is_restamped_in_place(self):
+        response_obj = litellm.ModelResponse(model="hosted_vllm/backend-name")
+
+        stamped = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="my-model",
+            log_context="test_context",
+        )
+
+        assert stamped is response_obj
+        assert response_obj.model == "my-model"
+
 
 class TestIsAzureModelRouterRequest:
     """Tests for _is_azure_model_router_request helper"""
