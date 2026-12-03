@@ -60,8 +60,9 @@ use litellm_util::secret::SecretValue;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use ulid::Ulid;
 use url::Url;
 
@@ -1052,8 +1053,9 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                 return rpc(502, id, ErrorCode::Internal, "the agent sent no event");
             }
         };
-        let stream =
-            Relay::new(rest, Some(head), id.clone(), None, self.p.tasks.clone()).holding(permit);
+        let stream = Relay::new(rest, Some(head), id.clone(), None, self.p.tasks.clone())
+            .until_shutdown(&request.cancel)
+            .holding(permit);
         AgentBody::Sse(stream.boxed())
     }
 }
@@ -1669,6 +1671,7 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                     Some(ledger),
                     self.p.tasks.clone(),
                 )
+                .until_shutdown(&request.cancel)
                 .reporting(reported, platform_owned);
                 AgentBody::Sse(relay.boxed())
             }
@@ -1725,6 +1728,8 @@ struct Relay {
     settling: Option<JoinHandle<()>>,
     tasks: TaskTracker,
     answered: bool,
+    /// Ends the relay when the gateway shuts down, and keeps the drain waiting for it until then.
+    shutdown: Option<(Pin<Box<WaitForCancellationFutureOwned>>, TaskTrackerToken)>,
 }
 
 impl Relay {
@@ -1751,7 +1756,18 @@ impl Relay {
             settling: None,
             tasks,
             answered: false,
+            shutdown: None,
         }
+    }
+
+    /// The relay is part of the calls shutdown waits for, and is cut with partial evidence when
+    /// `cancel` fires (design §3: a signalled server cancels the relay once the drain grace is over).
+    fn until_shutdown(mut self, cancel: &CancellationToken) -> Relay {
+        self.shutdown = Some((
+            Box::pin(cancel.clone().cancelled_owned()),
+            self.tasks.token(),
+        ));
+        self
     }
 
     /// The platform reported the tokens of the whole answer. Those of a platform the operator
@@ -1828,6 +1844,13 @@ impl futures_util::Stream for Relay {
                 drop(ready!(Pin::new(handle).poll(cx)));
                 this.settling = None;
                 return Poll::Ready(None);
+            }
+            if this.upstream.is_some()
+                && let Some((cancelled, _)) = this.shutdown.as_mut()
+                && cancelled.as_mut().poll(cx).is_ready()
+            {
+                this.interrupted();
+                continue;
             }
             let Some(upstream) = this.upstream.as_mut() else {
                 return Poll::Ready(None);
