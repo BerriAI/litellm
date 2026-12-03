@@ -20,7 +20,7 @@ import litellm.types
 import litellm.types.llms
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
+from litellm.constants import GEMINI_FILE_INSPECTION_KEYS, MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -1548,8 +1548,33 @@ def _gemini_files_api_tool_part(file: Mapping[str, object], model: str | None) -
     return process_gemini_media(uri, format=format_hint if isinstance(format_hint, str) else None, model=model)
 
 
+GEMINI_URL_SLICE_KEYS: Final = ("video_metadata", "audio_metadata")
+GEMINI_FILE_SLICE_KEYS: Final = ("video_metadata", *sorted(GEMINI_FILE_INSPECTION_KEYS))
+
+
+def require_well_formed_slices(
+    fields: Mapping[str, object],
+    keys: tuple[str, ...],
+    *,
+    model: str | None,
+    custom_llm_provider: str | None,
+    drop_params: bool,
+) -> None:
+    malformed: Final = tuple(
+        key for key in keys if fields.get(key) is not None and as_str_mapping(fields.get(key)) is None
+    )
+    if not malformed or drop_params:
+        return
+    raise BadRequestError(
+        message=f"{', '.join(malformed)} on media must be an object. Fix them, remove them, or set drop_params=True.",
+        model=model or "",
+        llm_provider=custom_llm_provider or "gemini",
+    )
+
+
 def _gemini_tool_file_options(
     content: Mapping[str, object],
+    slice_keys: tuple[str, ...],
     *,
     allow_gemini_file_references: bool,
     model: str | None,
@@ -1567,6 +1592,9 @@ def _gemini_tool_file_options(
         **(as_str_mapping(content.get("file")) or {}),
         **(as_str_mapping(content.get("image_url")) or {}),
     }
+    require_well_formed_slices(
+        fields, slice_keys, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
+    )
     if not allow_gemini_file_references:
         refuse_vertex_ignored_media_fields(
             fields, in_tool_result=True, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
@@ -1575,6 +1603,17 @@ def _gemini_tool_file_options(
     metadata: Final = encode_gemini_file_inspection_metadata(fields, model=model, custom_llm_provider="gemini")
     video_metadata: Final = gemini_part_video_metadata(as_str_mapping(fields.get("video_metadata")), model)
     return fields, ({**metadata, "video_metadata": video_metadata} if video_metadata else {**metadata})
+
+
+def _gemini_tool_inline_image_part(
+    image_obj: GenericImageParsingChunk, image_metadata: FunctionResponsePartType
+) -> FunctionResponsePartType:
+    inline_part: Final = FunctionResponsePartType(
+        inline_data=BlobType(data=image_obj["data"], mime_type=image_obj["media_type"])
+    )
+    if "audio_metadata" not in image_metadata:
+        return inline_part
+    return {**inline_part, "audio_metadata": image_metadata["audio_metadata"]}
 
 
 def _gemini_anthropic_tool_image_part(source: object) -> FunctionResponsePartType | None:
@@ -1654,6 +1693,13 @@ def _gemini_tool_result_video_blob(
             model=model or "",
             llm_provider=custom_llm_provider,
         )
+    require_well_formed_slices(
+        video_fields,
+        GEMINI_URL_SLICE_KEYS,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        drop_params=drop_params,
+    )
     detail: Final = video_fields.get("detail")
     video_metadata: Final = as_str_mapping(video_fields.get("video_metadata"))
     if changes_gemini_media_settings(detail if isinstance(detail, str) else None, video_metadata) and not drop_params:
@@ -1773,6 +1819,7 @@ def convert_to_gemini_tool_call_result(
                     image_url = image_url_data.get("url", "") if isinstance(image_url_data, dict) else image_url_data
                     _, image_metadata = _gemini_tool_file_options(
                         content,
+                        GEMINI_URL_SLICE_KEYS,
                         allow_gemini_file_references=allow_gemini_file_references,
                         model=model,
                         custom_llm_provider=custom_llm_provider,
@@ -1783,21 +1830,14 @@ def convert_to_gemini_tool_call_result(
                         # Convert image to base64 blob format for Gemini
                         try:
                             image_obj = convert_to_anthropic_image_obj(image_url, format=None)
-                            media_parts.append(
-                                {
-                                    "inline_data": BlobType(
-                                        data=image_obj["data"],
-                                        mime_type=image_obj["media_type"],
-                                    ),
-                                    **image_metadata,
-                                }
-                            )
+                            media_parts.append(_gemini_tool_inline_image_part(image_obj, image_metadata))
                         except Exception as e:
                             verbose_logger.warning("Failed to process image in tool response: %s", e)
                 elif content_type in ("file", "input_file"):  # pyright: ignore[reportUnnecessaryContains]  # loose runtime dict
                     # Vertex function response parts do not support Gemini file inspection fields.
                     file_fields, metadata = _gemini_tool_file_options(
                         content,
+                        GEMINI_FILE_SLICE_KEYS,
                         allow_gemini_file_references=allow_gemini_file_references,
                         model=model,
                         custom_llm_provider=custom_llm_provider,

@@ -703,6 +703,59 @@ def test_completion_drop_params_drops_an_allowed_tools_tool_choice_it_cannot_sen
     assert [tool["function"]["name"] for tool in sent["tools"]] == ["get_time", "get_weather"]
 
 
+_AUDIO_FILE: Final = {"file_data": "data:audio/mpeg;base64,SUQz"}
+_AUDIO_SLICE: Final = {"start_offset": "60s", "end_offset": "90s"}
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_drop_params_drops_gemini_slices_sent_to_another_provider(
+    respx_mock: respx.MockRouter, openai_api_response: dict[str, object], drop_params: bool
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"http://localhost:12361/.*chat/completions.*").mock(
+        return_value=httpx.Response(status_code=200, json=openai_api_response)
+    )
+
+    litellm.completion(
+        model="openai/qa-audio-model",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Summarize this."},
+                    {"type": "file", "file": {**_AUDIO_FILE, "audio_metadata": _AUDIO_SLICE}},
+                ],
+            }
+        ],
+        api_base="http://localhost:12361/v1",
+        api_key="fake_openai_api_key",
+        drop_params=drop_params,
+    )
+
+    sent_file: Final = json.loads(route.calls.last.request.read())["messages"][0]["content"][1]["file"]
+    assert (sent_file["file_data"], sent_file.get("audio_metadata")) == (
+        _AUDIO_FILE["file_data"],
+        None if drop_params else _AUDIO_SLICE,
+    )
+
+
+def test_drop_params_keeps_gemini_slices_sent_to_gemini(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(
+        url__regex=r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-4-argon:generateContent.*"
+    ).mock(return_value=httpx.Response(status_code=200, json=_GEMINI_REPLY))
+
+    litellm.completion(
+        model="gemini/gemini-4-argon",
+        messages=[{"role": "user", "content": [{"type": "file", "file": {**_AUDIO_FILE, "audio_metadata": _AUDIO_SLICE}}]}],
+        api_key="fake_gemini_api_key",
+        drop_params=True,
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"][0]["parts"][0]["audio_metadata"] == {
+        "startOffset": "60s",
+        "endOffset": "90s",
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tool_choice",

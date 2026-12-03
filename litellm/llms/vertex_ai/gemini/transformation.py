@@ -18,6 +18,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
@@ -26,6 +27,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     is_blank_content,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
+    GEMINI_FILE_SLICE_KEYS,
+    GEMINI_URL_SLICE_KEYS,
     MAX_VIDEO_DOWNLOAD_BYTES,
     convert_generic_image_chunk_to_openai_image_obj,
     convert_to_anthropic_image_obj,
@@ -33,6 +36,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_gemini_tool_call_result,
     get_thought_signature_from_tool,
     keeps_gemini_video,
+    require_well_formed_slices,
     response_schema_prompt,
     skip_unfetched_video,
 )
@@ -158,7 +162,7 @@ def changes_gemini_media_settings(detail: str | None, video_metadata: Mapping[st
 
 
 _VERTEX_AI_PROVIDERS: Final = ("vertex_ai", "vertex_ai_beta")
-_VERTEX_IGNORED_FILE_INSPECTION_FIELDS: Final = ("document_metadata", "spreadsheet_metadata", "audio_metadata")
+_VERTEX_IGNORED_FILE_INSPECTION_FIELDS: Final = tuple(sorted(GEMINI_FILE_INSPECTION_KEYS))
 
 
 def refuse_vertex_ignored_media_fields(
@@ -187,9 +191,17 @@ def refuse_vertex_ignored_media_fields(
     )
 
 
-def _vertex_supported_media_fields(
-    fields: Mapping[str, object], *, model: str | None, custom_llm_provider: str | None, drop_params: bool
+def _supported_media_fields(
+    fields: Mapping[str, object],
+    slice_keys: tuple[str, ...],
+    *,
+    model: str | None,
+    custom_llm_provider: str | None,
+    drop_params: bool,
 ) -> Mapping[str, object]:
+    require_well_formed_slices(
+        fields, slice_keys, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
+    )
     if custom_llm_provider not in _VERTEX_AI_PROVIDERS:
         return fields
     refuse_vertex_ignored_media_fields(
@@ -718,8 +730,12 @@ def _process_gemini_video_url(
             model=model or "",
             llm_provider=provider,
         )
-    sent_fields: Final = _vertex_supported_media_fields(
-        video_fields, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
+    sent_fields: Final = _supported_media_fields(
+        video_fields,
+        GEMINI_URL_SLICE_KEYS,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        drop_params=drop_params,
     )
     try:
         part: Final = _process_gemini_media(
@@ -1228,8 +1244,9 @@ def gemini_convert_messages_with_history(
                                 media_resolution_enum = _convert_detail_to_media_resolution_enum(detail)
                             else:
                                 image_url = raw_image_url
-                            image_fields = _vertex_supported_media_fields(
+                            image_fields = _supported_media_fields(
                                 as_str_mapping(raw_image_url) or {},
+                                GEMINI_URL_SLICE_KEYS,
                                 model=model,
                                 custom_llm_provider=custom_llm_provider,
                                 drop_params=drop_params,
@@ -1249,8 +1266,9 @@ def gemini_convert_messages_with_history(
                                 _parts.append(video_part)
                         elif element["type"] == "input_audio":
                             audio_element = cast(ChatCompletionAudioObject, element)
-                            audio_fields = _vertex_supported_media_fields(
+                            audio_fields = _supported_media_fields(
                                 {**audio_element, **audio_element["input_audio"]},
+                                ("audio_metadata",),
                                 model=model,
                                 custom_llm_provider=custom_llm_provider,
                                 drop_params=drop_params,
@@ -1299,8 +1317,9 @@ def gemini_convert_messages_with_history(
                             passed_file = file_id or file_data
                             if passed_file is None:
                                 raise Exception("Unknown file type. Please pass in a file_id or file_data")
-                            sent_file = _vertex_supported_media_fields(
+                            sent_file = _supported_media_fields(
                                 file_dict,
+                                GEMINI_FILE_SLICE_KEYS,
                                 model=model,
                                 custom_llm_provider=custom_llm_provider,
                                 drop_params=drop_params,
