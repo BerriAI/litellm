@@ -1002,6 +1002,79 @@ def test_stream_collector_logs_nothing_for_an_unrecognized_endpoint():
     assert collector.build_logged_response(_converse_stream_logging_obj()) is None
 
 
+def _logged_llama_stream(events: tuple[Mapping[str, object], ...], chunk_size: int = 16384) -> ModelResponse:
+    endpoint: Final = f"/model/{LLAMA_INVOKE_MODEL}/invoke-with-response-stream"
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=LLAMA_INVOKE_MODEL, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(collector, b"".join(_invoke_chunk(dict(event)) for event in events), chunk_size=chunk_size)
+    logging_obj: Final = _stream_logging_obj(endpoint, model=LLAMA_INVOKE_MODEL)
+    logging_obj.model_call_details["input"] = {"prompt": "Say OK", "max_gen_len": 10}
+    response: Final = collector.build_logged_response(logging_obj)
+    assert isinstance(response, ModelResponse), response
+    return response
+
+
+def _llama_events(stop_reason: str) -> tuple[Mapping[str, object], ...]:
+    return (
+        {"generation": "", "prompt_token_count": 25, "generation_token_count": 0, "stop_reason": None},
+        {"generation": "OK", "prompt_token_count": None, "generation_token_count": 1, "stop_reason": None},
+        {
+            "generation": "",
+            "prompt_token_count": None,
+            "generation_token_count": 2,
+            "stop_reason": stop_reason,
+            "amazon-bedrock-invocationMetrics": {"inputTokenCount": 25, "outputTokenCount": 2},
+        },
+    )
+
+
+@pytest.mark.parametrize("chunk_size", [1, 65536])
+def test_llama_stream_collector_logs_the_provider_running_counts(chunk_size: int) -> None:
+    response: Final = _logged_llama_stream(_llama_events("stop"), chunk_size=chunk_size)
+
+    assert (
+        response.choices[0].message.content,
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+        response.usage.total_tokens,
+    ) == ("OK", 25, 2, 27)
+
+
+@pytest.mark.parametrize("stop_reason", ["stop", "length"])
+def test_llama_stream_collector_logs_the_provider_stop_reason(stop_reason: str) -> None:
+    assert _logged_llama_stream(_llama_events(stop_reason)).choices[0].finish_reason == stop_reason
+
+
+@pytest.mark.parametrize(
+    "unreported_counts",
+    [
+        pytest.param({}, id="omitted"),
+        pytest.param({"prompt_token_count": None, "generation_token_count": None}, id="null"),
+    ],
+)
+def test_llama_stream_collector_without_provider_counts_estimates_the_output(
+    unreported_counts: Mapping[str, object],
+) -> None:
+    response: Final = _logged_llama_stream(
+        ({"generation": "OK", **unreported_counts}, {"generation": "", "stop_reason": "stop", **unreported_counts})
+    )
+
+    assert response.choices[0].message.content == "OK"
+    assert response.usage.completion_tokens > 0, response.usage
+
+
+def test_llama_stream_collector_keeps_reported_zero_counts() -> None:
+    response: Final = _logged_llama_stream(
+        (
+            {"generation": "OK", "prompt_token_count": 0, "generation_token_count": 0, "stop_reason": None},
+            {"generation": "", "prompt_token_count": None, "generation_token_count": 0, "stop_reason": "stop"},
+        )
+    )
+
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (0, 0)
+
+
 TIERED_MODEL: Final = "amazon.nova-pro-v1:0"
 TIERED_INVOKE_ENDPOINT: Final = f"/model/{TIERED_MODEL}/invoke"
 TIERED_INVOKE_STREAM_ENDPOINT: Final = f"/model/{TIERED_MODEL}/invoke-with-response-stream"

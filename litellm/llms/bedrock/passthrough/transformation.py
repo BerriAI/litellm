@@ -29,7 +29,14 @@ from litellm.types.llms.openai import (
     ChatCompletionSystemMessage,
     ChatCompletionUserMessage,
 )
-from litellm.types.utils import Embedding, EmbeddingResponse, ModelResponseStream, PromptTokensDetailsWrapper, Usage
+from litellm.types.utils import (
+    Embedding,
+    EmbeddingResponse,
+    GenericStreamingChunk,
+    ModelResponseStream,
+    PromptTokensDetailsWrapper,
+    Usage,
+)
 
 from ..base_aws_llm import BaseAWSLLM
 from ..common_utils import (
@@ -309,23 +316,31 @@ def _with_invoke_trace(chunk: ModelResponseStream, trace: Mapping[str, object] |
     )
 
 
+def _with_llama_finish_reason(chunk: ModelResponseStream, generic_chunk: GenericStreamingChunk) -> ModelResponseStream:
+    if not generic_chunk["is_finished"]:
+        return chunk
+    finished_choice: Final = chunk.choices[0].model_copy(update={"finish_reason": generic_chunk["finish_reason"]})
+    return chunk.model_copy(update={"choices": [finished_choice]})
+
+
 def _translate_message(decoder: "AWSEventStreamDecoder", message: str) -> ModelResponseStream | None:
     from litellm.litellm_core_utils.streaming_handler import (
         convert_generic_chunk_to_model_response_stream,
         generic_chunk_has_all_required_fields,
     )
-    from litellm.types.utils import GenericStreamingChunk
 
     event: Final = _BEDROCK_EVENT.validate_json(message)
     trace: Final = object_mapping(event.get(BEDROCK_INVOKE_TRACE_FIELD))
     translated_chunk: Final = decoder.chunk_parser(chunk_data=event)
     if isinstance(translated_chunk, ModelResponseStream):
         return _with_invoke_trace(translated_chunk, trace)
-    if generic_chunk_has_all_required_fields(cast(dict, translated_chunk)):
-        return _with_invoke_trace(
-            convert_generic_chunk_to_model_response_stream(cast(GenericStreamingChunk, translated_chunk)), trace
-        )
-    return None
+    if not generic_chunk_has_all_required_fields(cast(dict, translated_chunk)):
+        return None
+    generic_chunk: Final = cast(GenericStreamingChunk, translated_chunk)
+    converted: Final = convert_generic_chunk_to_model_response_stream(generic_chunk)
+    return _with_invoke_trace(
+        _with_llama_finish_reason(converted, generic_chunk) if "generation" in event else converted, trace
+    )
 
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])

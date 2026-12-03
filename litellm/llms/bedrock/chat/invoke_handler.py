@@ -41,6 +41,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallChunk,
 )
 from litellm.types.utils import (
+    ChatCompletionUsageBlock,
     Delta,
     ModelResponse,
     ModelResponseStream,
@@ -444,6 +445,7 @@ class AWSEventStreamDecoder:
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
         self._provider_reasoning_tokens: int | None = None
+        self._llama_prompt_tokens: int | None = None
 
     def check_empty_tool_call_args(self) -> bool:
         """
@@ -764,7 +766,7 @@ class AWSEventStreamDecoder:
         ######## bedrock.cohere mappings ###############
         # meta mapping
         elif "generation" in chunk_data:
-            text = chunk_data["generation"]  # bedrock.meta
+            return self._llama_generation_chunk(chunk_data)
         # cohere mapping
         elif "text" in chunk_data:
             text = chunk_data["text"]  # bedrock.cohere
@@ -783,6 +785,33 @@ class AWSEventStreamDecoder:
             index=0,
             tool_use=None,
         )
+
+    def _llama_generation_chunk(self, chunk_data: Mapping[str, object]) -> GChunk:
+        prompt_tokens: Final = chunk_data.get("prompt_token_count")
+        if isinstance(prompt_tokens, int):
+            self._llama_prompt_tokens = prompt_tokens
+        generation: Final = chunk_data["generation"]
+        stop_reason: Final = chunk_data.get("stop_reason")
+        finish_reason: Final = map_finish_reason(stop_reason) if isinstance(stop_reason, str) and stop_reason else ""
+        return GChunk(
+            text=generation if isinstance(generation, str) else "",
+            is_finished=bool(finish_reason),
+            finish_reason=finish_reason,
+            usage=self._llama_usage(chunk_data.get("generation_token_count")),
+            index=0,
+            tool_use=None,
+        )
+
+    def _llama_usage(self, generation_tokens: object) -> ChatCompletionUsageBlock | None:
+        match self._llama_prompt_tokens, generation_tokens:
+            case int() as prompt_tokens, int() as completion_tokens:
+                return ChatCompletionUsageBlock(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=prompt_tokens + completion_tokens,
+                )
+            case _:
+                return None
 
     def chunk_parser(
         self,
