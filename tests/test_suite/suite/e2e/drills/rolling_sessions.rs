@@ -35,6 +35,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use super::rolling::WORST_SHUTDOWN;
 use super::support::{call, ledger_totals};
 use crate::app::passthrough::ws::WsUpstream;
 use crate::infra_mcp::fault_injection::{
@@ -44,9 +45,6 @@ use crate::infra_mcp::fault_injection::{
 use crate::server::p3_wiring::{DEFAULT_UPSTREAM_MODEL, Gateway, UPSTREAM_KEY, Upstream};
 use crate::server::{STARTUP, set};
 
-/// Worst shutdown time: two `[server] shutdown_grace` of the fixture (5 s) and a margin, as in
-/// `rolling`.
-const WORST_SHUTDOWN: Duration = Duration::from_secs(15);
 const SETTLE_WAIT: Duration = Duration::from_secs(30);
 /// The job poller claims every 5 s; a pause of more than one claim shows a second finalization.
 const QUIET_AFTER_FINISH: Duration = Duration::from_secs(8);
