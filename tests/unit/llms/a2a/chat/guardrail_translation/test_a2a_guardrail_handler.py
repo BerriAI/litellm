@@ -77,6 +77,17 @@ class _BlockingGuardrail(CustomGuardrail):
         raise ValueError(f"blocked {inputs.get('texts')}")
 
 
+class _SsnRemovingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {"texts": [text.replace("123-45-6789", "") for text in inputs.get("texts", [])]}
+
+
 class _OneLineGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
@@ -385,6 +396,27 @@ class TestA2AGuardrailHandlerInputMessages:
         assert [request.structured_messages for request in guardrail.requests] == [
             [{"role": "user", "content": "SSN is\n123-45-6789"}]
         ]
+
+    @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
+    async def test_a_message_the_guardrail_empties_is_refused_as_a_guardrail_block(self, kind: Mapping[str, str]):
+        request: Final = _send_request({**kind, "text": "123-45-6789"}, {**kind, "text": "123-45-6789"})
+
+        guardrail: Final = _SsnRemovingGuardrail(guardrail_name="drop-ssn")
+
+        with pytest.raises(HTTPException) as refused:
+            await A2AGuardrailHandler().process_input_messages(request, guardrail)
+
+        assert (refused.value.status_code, refused.value.detail["guardrail_name"]) == (400, "drop-ssn")
+
+    @pytest.mark.parametrize("kind", [{"kind": "text"}, {}], ids=["v0.3", "v1.0"])
+    async def test_a_message_whose_text_the_guardrail_empties_keeps_its_other_parts(self, kind: Mapping[str, str]):
+        request: Final = _send_request({**kind, "text": "123-45-6789"}, {"data": {"n": 1}})
+
+        processed: Final = await A2AGuardrailHandler().process_input_messages(
+            request, _SsnRemovingGuardrail(guardrail_name="drop-ssn")
+        )
+
+        assert processed["params"]["message"]["parts"] == [{"data": {"n": 1}}]
 
     async def test_a_message_the_guardrail_leaves_alone_keeps_its_parts(self):
         request: Final = _send_request({"text": "Hello "}, {"text": "there"})

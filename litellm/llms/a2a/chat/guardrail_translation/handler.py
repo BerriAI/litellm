@@ -39,6 +39,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
 )
+from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context, pre_call_rejection
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardrailInformation
 
@@ -190,6 +191,21 @@ def _rewrite_parts(targets: Sequence[tuple[Mapping[str, object], _TextPart]], te
     emptied: Final = (target for target, text in zip(targets, texts) if not text)
     for result, text_part in sorted(emptied, key=lambda target: target[1].index, reverse=True):
         _drop_part(result, text_part)
+
+
+def _leaves_no_parts(message: object, text_parts: Sequence[_TextPart], texts: Sequence[str]) -> bool:
+    fields: Final = as_str_mapping(message)
+    parts: Final = as_object_list(fields.get("parts")) if fields is not None else None
+    return not any(texts) and len(text_parts) == len(parts or ())
+
+
+def _emptied_message_rejection(guardrail: "CustomGuardrail") -> Exception:
+    rejection: Final = pre_call_rejection(
+        f"Guardrail {guardrail.guardrail_name} removed all text from the message, and an A2A message needs a part",
+        guardrail.guardrail_name,
+    )
+    enrich_http_exception_with_guardrail_context(rejection, guardrail)
+    return rejection
 
 
 def _streamed_result(item: object) -> Mapping[str, object] | None:
@@ -348,9 +364,10 @@ class A2AGuardrailHandler(BaseTranslation):
 
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
         if len(guardrailed_texts) == 1 and guardrailed_texts[0] != message_text:
-            _rewrite_parts(
-                tuple((data, text_part) for text_part in text_parts), _split_back(text_parts, guardrailed_texts[0])
-            )
+            texts: Final = _split_back(text_parts, guardrailed_texts[0])
+            if _leaves_no_parts(message, text_parts, texts):
+                raise _emptied_message_rejection(guardrail_to_apply)
+            _rewrite_parts(tuple((data, text_part) for text_part in text_parts), texts)
 
         verbose_proxy_logger.debug("A2A: Processed input message: %s", message)
 

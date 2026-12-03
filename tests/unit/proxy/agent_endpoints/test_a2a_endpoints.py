@@ -1203,6 +1203,58 @@ async def test_subscribe_to_task_runs_post_call_streaming_guardrail():
     )
 
 
+def _v03_message_result(text: str) -> dict[str, object]:
+    return {"kind": "message", "parts": [{"kind": "text", "text": text}]}
+
+
+def _v1_artifact_update_result(text: str) -> dict[str, object]:
+    return {"artifactUpdate": {"taskId": "task-1", "artifact": {"artifactId": "a1", "parts": [{"text": text}]}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_result", [_v03_message_result, _v1_artifact_update_result], ids=["v0.3", "v1.0"])
+async def test_subscribe_to_task_streaming_hook_sees_the_reply_so_far(event_result: Callable[[str], object]):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    class _RecordingGuardrail(CustomGuardrail):
+        seen: tuple[str, ...] = ()
+
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+            self.seen = (*self.seen, response)
+
+    guardrail: Final = _RecordingGuardrail(guardrail_name="record-a2a", default_on=True, event_hook="post_call")
+    events: Final = tuple(
+        "data: " + json.dumps({"jsonrpc": "2.0", "id": "req-1", "result": event_result(text)})
+        for text in ("Agatha", " Christie")
+    )
+    mock_async_client: Final = MagicMock()
+    mock_async_client.build_request = MagicMock(return_value=MagicMock())
+    mock_async_client.send = AsyncMock(return_value=_sse_upstream_response(*events))
+    mock_handler: Final = MagicMock()
+    mock_handler.client = mock_async_client
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock()):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch("litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=mock_handler)
+        )
+        stack.enter_context(patch.object(litellm, "callbacks", [guardrail]))
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response: Final = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock("tasks/resubscribe", {"id": "task-1"}),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+        async for _ in response.body_iterator:
+            pass
+
+    assert guardrail.seen == ("Agatha", "Agatha Christie")
+
+
 @pytest.mark.asyncio
 async def test_task_method_failure_hook_uses_enriched_request_data():
     from litellm.proxy._types import UserAPIKeyAuth
