@@ -4,7 +4,6 @@ from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 from urllib.parse import quote, unquote
 
-from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -193,6 +192,8 @@ def scope_counters(
 
 
 async def read_scope_counter(counter: ScopeCounter) -> float:
+    from fastapi import HTTPException
+
     from litellm.proxy.proxy_server import read_spend_counter_cache_value, spend_counter_store
     from litellm.proxy.spend_tracking.spend_counter_batch import active_spend_counter_batch
 
@@ -217,7 +218,8 @@ async def daily_scope_counter_spend(entity_id: str, duration: str, window_start:
         raise RuntimeError("Budget scope database is unavailable")
     db: Final = prisma_client.writer_db
     scope_id, _, group = entity_id.partition(":")
-    row: Final = await db.query_first(SCOPE_SELECT + " WHERE s.scope_id = $1", scope_id)
+    row_rows: Final = await db.query_raw(SCOPE_SELECT + " WHERE s.scope_id = $1", scope_id)
+    row: Final = row_rows[0] if row_rows else None
     if row is None:
         raise RuntimeError("Budget scope no longer exists")
     policy: Final = ScopePolicy.model_validate(row)

@@ -60,7 +60,6 @@ import i18n from "@/i18n/i18n";
 import { useFieldArray } from "react-hook-form";
 import { z } from "zod";
 import GuardrailsSelect from "./GuardrailsSelect";
-import AIToolBudgets from "./AIToolBudgets";
 import {
   type CallerEditAccess,
   parseTeamEditAccess,
@@ -150,6 +149,7 @@ import { Alert, AlertDescription } from "@/components/shared/Alert";
 import { BudgetAlertEmailsEditor } from "../key_team_helpers/BudgetAlertEmailsEditor";
 import { TeamVirtualKeysTable } from "./TeamVirtualKeysTable";
 import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
+import { AIToolBudgets } from "./AIToolBudgets";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
@@ -1764,6 +1764,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                   })}
                 </p>
               )}
+              {canEditAsProxyAdmin && (
+                <div className="mt-4">
+                  <AIToolBudgets key={teamId} teamId={teamId} />
+                </div>
+              )}
             </div>
           </Card>
 
@@ -1932,7 +1937,6 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           </Card>
 
           <LoggingSettingsView loggingConfigs={info.metadata?.logging || []} variant="card" />
-          {canEditAsProxyAdmin && <AIToolBudgets teamId={teamId} />}
         </div>
       ),
     },
@@ -3025,6 +3029,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         onSubmit={handleMemberUpdate}
         initialData={selectedEditMember}
         mode="edit"
+        perToolLimits={
+          canEditAsProxyAdmin && isEditMemberModalVisible && selectedEditMember?.user_id ? (
+            <AIToolBudgets key={selectedEditMember.user_id} teamId={teamId} userId={selectedEditMember.user_id} />
+          ) : null
+        }
         config={{
           title: t("teams.teamInfo.editMember.title"),
           showEmail: true,

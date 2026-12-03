@@ -12,7 +12,7 @@ user metrics from tag activity data and return time series for dashboard visuali
 """
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, overload
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -593,8 +593,8 @@ async def get_tag_summary(
         if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
             raise HTTPException(status_code=403, detail="Only proxy admins can view AI tool spend across teams.")
         try:
-            start: Final = datetime.strptime(start_date, "%Y-%m-%d").date()
-            end: Final = datetime.strptime(end_date, "%Y-%m-%d").date() + timedelta(days=1)
+            start: Final = date.fromisoformat(start_date)
+            end: Final = date.fromisoformat(end_date) + timedelta(days=1)
         except ValueError as error:
             raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.") from error
         rows: Final = await tool_spend(

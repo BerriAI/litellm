@@ -6692,11 +6692,7 @@ export const tagDistinctCall = async (accessToken: string) => {
   }
 };
 
-export const userAgentSummaryCall = async (
-  accessToken: string,
-  startTime: Date,
-  endTime: Date,
-) => {
+export const userAgentSummaryCall = async (accessToken: string, startTime: Date, endTime: Date) => {
   /**
    * Get user agent summary statistics
    */

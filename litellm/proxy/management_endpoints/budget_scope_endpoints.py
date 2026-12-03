@@ -91,9 +91,10 @@ def _validate_match(match: Mapping[str, tuple[str, ...]]) -> ScopeMatch:
 
 
 async def _require_owner(match: ScopeMatch) -> None:
-    team: Final = await _db().query_first(
+    team_rows: Final = await _db().query_raw(
         'SELECT organization_id FROM "LiteLLM_TeamTable" WHERE team_id = $1', match.team_id[0]
     )
+    team: Final = team_rows[0] if team_rows else None
     if team is None or len(match.team_id) != 1:
         raise HTTPException(status_code=404, detail="Budget scopes require one existing team.")
     if match.org_id and team.get("organization_id") != match.org_id[0]:
@@ -114,7 +115,8 @@ def validate_scope_limit(max_budget: float | None, duration: str | None) -> None
 
 
 async def _get(scope_id: str) -> ScopePolicy:
-    row: Final = await _db().query_first(SCOPE_SELECT + " WHERE s.scope_id = $1", scope_id)
+    row_rows: Final = await _db().query_raw(SCOPE_SELECT + " WHERE s.scope_id = $1", scope_id)
+    row: Final = row_rows[0] if row_rows else None
     if row is None:
         raise HTTPException(status_code=404, detail="Budget scope not found.")
     return ScopePolicy.model_validate(row)
@@ -195,9 +197,10 @@ async def update_scope(data: ScopeUpdate, actor: _Admin) -> ScopeView:
     db: Final = _db()
     if data.max_budget is not None or data.budget_duration is not None:
         raise HTTPException(status_code=400, detail="Update limits through /budget/update.")
-    budget: Final = await db.query_first(
+    budget_rows: Final = await db.query_raw(
         'SELECT max_budget, budget_duration FROM "LiteLLM_BudgetTable" WHERE budget_id = $1', budget_id
     )
+    budget: Final = budget_rows[0] if budget_rows else None
     if budget is None:
         raise HTTPException(status_code=404, detail="Budget not found.")
     limit: Final = budget.get("max_budget")

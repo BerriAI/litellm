@@ -921,8 +921,7 @@ def _strip_system_tags(fields: MutableMapping[str, object]) -> None:  # mutable-
 def strip_caller_system_tags(data: MutableMapping[str, object]) -> None:  # mutable-ok: sanitize the shared request
     _strip_system_tags(data)
     for slot in ("metadata", "litellm_metadata"):
-        raw: Final = data.get(slot)
-        if raw is not None and _holds_metadata_object(raw):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
             _strip_system_tags(normalized_metadata_slot(data, slot))
 
 
@@ -2779,7 +2778,7 @@ class LiteLLMProxyRequestSetup:
         headers: Mapping[str, str],
         data: dict[str, object],
     ) -> list[str] | None:
-        tags = None
+        tags: list[str] | None = None
 
         # Check request headers for tags
         if "x-litellm-tags" in headers:
@@ -3610,11 +3609,15 @@ async def add_litellm_data_to_request(
     LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(
         request=request, request_data=data, metadata_key=_metadata_variable_name
     )
-    _strip_system_tags(data[_metadata_variable_name])
+    trusted_metadata: Final = cast(  # cast-ok: the metadata slot was normalized to a dict above
+        "dict[str, object]", data[_metadata_variable_name]
+    )
+    _strip_system_tags(trusted_metadata)
     tool: Final = ai_tool_id(user_agent)
+    current_tags: Final = trusted_metadata.get("tags")
     if tool is not None:
-        data[_metadata_variable_name]["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=data[_metadata_variable_name].get("tags"),
+        trusted_metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
+            request_tags=_OBJECT_LIST_ADAPTER.validate_python(current_tags) if isinstance(current_tags, list) else None,
             tags_to_add=[f"{AI_TOOL_TAG_PREFIX}{tool}"],
         )
 

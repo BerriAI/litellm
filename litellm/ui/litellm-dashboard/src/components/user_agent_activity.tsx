@@ -1,3 +1,4 @@
+import { AIToolLogo } from "@/components/shared/AIToolLogo";
 import type { ParseKeys } from "i18next";
 import React, { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
@@ -474,6 +475,7 @@ const UserAgentActivity: React.FC<UserAgentActivityProps> = ({
                   {(selected: string[]) =>
                     selected.map((tag) => (
                       <ComboboxChip key={tag} aria-label={extractUserAgent(tag)}>
+                        <AIToolLogo userAgent={extractUserAgent(tag)} />
                         {truncateUserAgent(extractUserAgent(tag))}
                       </ComboboxChip>
                     ))
@@ -492,6 +494,7 @@ const UserAgentActivity: React.FC<UserAgentActivityProps> = ({
                     const userAgent = extractUserAgent(tag);
                     return (
                       <ComboboxItem key={tag} value={tag} title={userAgent}>
+                        <AIToolLogo userAgent={userAgent} />
                         {userAgent.length > 50 ? `${userAgent.substring(0, 50)}...` : userAgent}
                       </ComboboxItem>
                     );

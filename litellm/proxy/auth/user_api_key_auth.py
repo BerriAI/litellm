@@ -3119,7 +3119,7 @@ async def run_centralized_common_checks(
     bind_admission_counter_keys(user_api_key_auth_obj, end_user_id=end_user_id)
     bind_committed_admission_counters(user_api_key_auth_obj, end_user_id=end_user_id)
     try:
-        if request is not None and not skip_budget_checks and not route_skips_budget_checks(route=route):
+        if not skip_budget_checks and not route_skips_budget_checks(route=route):
             await _check_budget_scopes(user_api_key_auth_obj, request, typed_team_object, prisma_client)
         _ = await common_checks(
             request=request,
@@ -3239,7 +3239,10 @@ async def _check_budget_scopes(
     team: LiteLLM_TeamTable | None,
     prisma_client: PrismaClient | None,
 ) -> None:
-    tool: Final = ai_tool_id(safe_get_request_headers(request).get("user-agent"))
+    headers: Final = cast(  # cast-ok: safe_get_request_headers returns an untyped dict of header strings
+        "Mapping[str, str]", safe_get_request_headers(request)
+    )
+    tool: Final = ai_tool_id(headers.get("user-agent"))
     if tool is None or not identity.team_id or prisma_client is None:
         return
     org_id: Final = team.organization_id if team is not None else identity.org_id
@@ -3254,7 +3257,7 @@ async def _check_budget_scopes(
     identity.budget_scope_counters = counters  # rebind-ok: carry the matched scope counters into request accounting
     bind_spend_counter_keys(frozenset(counter.counter_key for counter in counters))
     for counter in counters:
-        spend: Final = await read_scope_counter(counter)
+        spend = await read_scope_counter(counter)
         if spend >= counter.max_budget:
             scope_id, _, member = counter.entity_id.partition(":")
             subject = f"AI tool {tool}, team {identity.team_id}" + (f", user {identity.user_id}" if member else "")
