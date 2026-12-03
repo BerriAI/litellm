@@ -10,6 +10,7 @@ from InquirerPy import inquirer
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from ..presentation import interactive_terminal
+from .antigravity_profile import remove_antigravity_profile
 from .antigravity_setup import choose_antigravity_auth, choose_antigravity_model, launch_antigravity
 from .auth import CliContextObj
 from .claude_settings import (
@@ -331,6 +332,13 @@ def unconfigure_claude(ctx: click.Context, forget: bool) -> None:
 def unconfigure_codex(ctx: click.Context, forget: bool) -> None:
     """Restore Codex settings still holding what configure wrote."""
     _unconfigure_target(ctx, "codex", forget)
+
+
+@unconfigure_group.command(name="antigravity")
+def unconfigure_antigravity() -> None:
+    """Stop routing plain agy through LiteLLM."""
+    remove_antigravity_profile()
+    click.echo("Removed Antigravity gateway setup. Your LiteLLM login was not changed.")
 
 
 def _report_unconfigure(settings_path: Path, state_path: Path, outcome: UnconfigureOutcome) -> None:

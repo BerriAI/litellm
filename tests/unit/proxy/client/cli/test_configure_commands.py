@@ -613,6 +613,21 @@ class TestConfigureAgents:
         assert "sk-login" not in missing.output + configured.output + reconfigured.output + undone.output
 
 
+def test_unconfigure_antigravity_removes_saved_routing_without_removing_login(runner, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profile = tmp_path / ".litellm" / "antigravity.sh"
+    profile.parent.mkdir()
+    profile.write_text("export AGY_LLM_GATEWAY_URL=https://gateway.test\n")
+    login = profile.with_name("token.json")
+    login.write_text("{}")
+
+    result = runner.invoke(cli, ["unconfigure", "antigravity"])
+
+    assert result.exit_code == 0, result.output
+    assert not profile.exists()
+    assert login.read_text() == "{}"
+
+
 class TestUnconfigureClaude:
     def test_removes_the_key_files_lite_claude_launched_with_even_when_nothing_was_configured(
         self, runner, paths, launch_claude

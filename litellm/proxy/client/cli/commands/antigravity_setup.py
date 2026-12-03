@@ -9,6 +9,7 @@ import click
 import requests
 
 from ..presentation import select
+from .antigravity_profile import save_antigravity_profile
 from .config import normalize_base_url
 from .pi import PiSyncError, fetch_model_listing
 
@@ -55,7 +56,7 @@ def _valid_model(model: str) -> bool:
     return bool(model) and not any(ord(char) <= 32 or ord(char) == 127 or char == "," for char in model)
 
 
-def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...]) -> None:
+def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...], *, save_setup: bool = False) -> None:
     gateway: Final = _https_gateway(url)
     if not key or any(ord(char) <= 32 or ord(char) == 127 for char in key):
         raise click.UsageError("The LiteLLM virtual key must not be blank or contain whitespace or control characters.")
@@ -68,8 +69,20 @@ def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...]) ->
         "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
         "AGY_LLM_GATEWAY_MODELS": model,
     }
-    click.echo("Launching agy through LiteLLM for this session. Antigravity subscription quota is not used.")
+    message: Final = (
+        _save_setup_message(url, gateway, model) if save_setup else "Launching agy through LiteLLM for this session."
+    )
+    click.echo(f"{message} Antigravity subscription quota is not used.")
     _run_agy(args, env)
+
+
+def _save_setup_message(url: str, gateway: str, model: str) -> str:
+    try:
+        save_antigravity_profile(url, gateway, model)
+    except click.ClickException as error:
+        click.echo(error.format_message(), err=True)
+        return "Launching agy through LiteLLM for this session only."
+    return "Setup saved. Run agy in a new terminal."
 
 
 def _run_agy(args: tuple[str, ...], env: Mapping[str, str]) -> None:

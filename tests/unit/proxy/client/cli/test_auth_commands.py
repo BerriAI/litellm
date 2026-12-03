@@ -1967,11 +1967,18 @@ class TestPkceLoginCommand:
         assert saved["user_id"] == "u1"
         assert saved["team_id"] == "team-b"
 
-    def test_terminal_login_offers_tools_and_launches_antigravity_with_the_selected_gateway_model(self):
+    def test_terminal_login_offers_tools_and_launches_antigravity_with_the_selected_gateway_model(
+        self, isolated_home, monkeypatch
+    ):
         from litellm.proxy.client.cli.commands import antigravity_setup
         from litellm.proxy.client.cli.presentation import inquirer
 
         api_key = _pkce_credential().access_token
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        ca_bundle = isolated_home / "proxy ca.pem"
+        monkeypatch.setenv("AGY_LLM_GATEWAY_CA_CERT", str(ca_bundle))
+        shell_profile = isolated_home / ".bashrc"
+        shell_profile.write_text("export OTHER_SETTING=keep\n")
         mock_response = requests.Response()
         mock_response.status_code = 200
         mock_response._content = b'{"data":[{"id":"other"},{"id":"gemini-team"}]}'
@@ -1996,7 +2003,17 @@ class TestPkceLoginCommand:
 
         assert result.exit_code == 0, result.output
         assert api_key not in result.output
+        assert "Setup saved. Run agy in a new terminal." in result.output
         assert "Choose gateway mode to track spend." in result.output
+        saved_setup = isolated_home / ".litellm" / "antigravity.sh"
+        assert saved_setup.stat().st_mode & 0o777 == 0o600
+        assert api_key not in saved_setup.read_text()
+        assert f"--base-url {PKCE_BASE_URL} auth print-token" in saved_setup.read_text()
+        assert saved_setup.read_text().splitlines()[0] == f"export AGY_LLM_GATEWAY_CA_CERT='{ca_bundle}'"
+        assert 'REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$AGY_LLM_GATEWAY_CA_CERT}" ' in saved_setup.read_text()
+        assert "AGY_LLM_GATEWAY_MODELS=gemini-team" in saved_setup.read_text()
+        assert shell_profile.read_text().startswith("export OTHER_SETTING=keep\n")
+        assert str(saved_setup) in shell_profile.read_text()
         assert [
             (call.kwargs["message"], [choice.value for choice in call.kwargs["choices"] if hasattr(choice, "value")])
             for call in picker.call_args_list
@@ -2014,6 +2031,7 @@ class TestPkceLoginCommand:
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=10,
             allow_redirects=False,
+            verify=str(ca_bundle),
         )
         assert launch.call_args.args == (("agy",),)
         assert launch.call_count == 1

@@ -27,11 +27,11 @@ def guide_login(base_url: str, api_key: str, *, stored: bool) -> None:
         if tool != "antigravity":
             _launch_tool(tool, base_url, api_key, stored=stored)
             return
-        if _guide_antigravity(base_url, api_key):
+        if _guide_antigravity(base_url, api_key, stored=stored):
             return
 
 
-def _guide_antigravity(base_url: str, api_key: str) -> bool:
+def _guide_antigravity(base_url: str, api_key: str, *, stored: bool) -> bool:
     while True:
         auth = choose_antigravity_auth(back=True)
         if auth == "back":
@@ -41,7 +41,9 @@ def _guide_antigravity(base_url: str, api_key: str) -> bool:
             continue
         model = choose_antigravity_model(base_url, api_key, back=True)
         if model is not None:
-            launch_antigravity(base_url, api_key, model, ())
+            if not stored:
+                click.echo("Your LiteLLM login could not be saved. Starting agy for this session only.")
+            launch_antigravity(base_url, api_key, model, (), save_setup=stored)
             return True
 
 
