@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     is_unrendered_block_without_text,
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
+    tool_reference_parts_as_text_in_tool_messages,
     tool_reference_text,
     with_prompt_cache_breakpoint,
 )
@@ -1136,7 +1137,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             len(messages),
         )
 
-        for index, msg in enumerate(messages):
+        for index, msg in enumerate(tool_reference_parts_as_text_in_tool_messages(messages)):
             role = msg.get("role")
             content = msg.get("content", "")
             tool_calls = msg.get("tool_calls")
