@@ -21,12 +21,34 @@ pub enum AdminCommand {
 pub enum KekCommand {
     /// The rotation phase and the instances that loaded the key.
     Status,
-    /// Start a rotation (rewrap).
+    /// Start a rotation (rewrap) to another KEK of the servers' `[[kek]]` configuration.
     Rotate {
+        /// The id of the KEK to rotate to.
+        #[arg(long)]
+        target: String,
         /// Do not ask for confirmation.
         #[arg(long)]
         yes: bool,
     },
+}
+
+/// The instances of a `GET system/kek` answer that have not loaded the KEK `target`.
+fn instances_without(kek: &Value, target: &str) -> Vec<String> {
+    kek.get("instances")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|instance| {
+            !instance
+                .get("kek_ids")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|id| id.as_str() == Some(target))
+        })
+        .filter_map(|instance| instance.get("instance_id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn confirmed(yes: bool) -> Result<bool, CliError> {
@@ -49,16 +71,21 @@ pub async fn run(ctx: &Ctx, command: AdminCommand) -> Result<(), CliError> {
             let (instances, _) = client.admin().get(INSTANCES).await?;
             ctx.print(&json!({"kek": kek, "instances": instances}))
         }
-        KekCommand::Rotate { yes } => {
+        KekCommand::Rotate { target, yes } => {
             if !confirmed(yes)? {
                 return Err(CliError::usage("rotation cancelled"));
             }
+            let body = json!({"target_kek_id": target});
             let (answer, _) = client
                 .admin()
-                .send(Method::POST, KEK, Some(&json!({})), &write_opts_with_key())
+                .send(Method::POST, KEK, Some(&body), &write_opts_with_key())
                 .await?;
             if answer.get("phase").and_then(Value::as_str) == Some("waiting_for_instances") {
                 eprintln!("The rotation waits for instances that have not loaded the new KEK:");
+                let (kek, _) = client.admin().get(KEK).await?;
+                for instance in instances_without(&kek, &target) {
+                    eprintln!("  {instance}");
+                }
             }
             ctx.print(&answer)
         }
