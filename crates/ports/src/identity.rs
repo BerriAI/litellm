@@ -690,6 +690,9 @@ pub trait IdentityAlerts: Send + Sync {
     ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 }
 
+/// A user's role grants, each with the organization of its membership (`None` for a platform role).
+pub type HeldRoles = Vec<(RoleGrant, Option<OrgId>)>;
+
 pub trait LoginRepo: Send + Sync {
     /// The stored PHC string of a live user; `None` for an unknown user or one without a local
     /// password.
@@ -735,7 +738,7 @@ pub trait LoginRepo: Send + Sync {
     fn held_roles(
         &self,
         user: UserId,
-    ) -> impl Future<Output = Result<Option<Vec<(RoleGrant, Option<OrgId>)>>, IdentityRepoError>> + Send;
+    ) -> impl Future<Output = Result<Option<HeldRoles>, IdentityRepoError>> + Send;
 
     /// The facts `decide_login` needs: the user `(provider, subject)` is linked to, the
     /// organization that verified the e-mail's domain, and what the provider granted so far. Never matches a user by e-mail.

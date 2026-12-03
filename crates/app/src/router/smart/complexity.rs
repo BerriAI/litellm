@@ -32,9 +32,9 @@ use litellm_domain::smart_routing::decision::Cause;
 use litellm_domain::smart_routing::profile::{
     ClassificationMode, ComplexityCfg, RouterProfileConfig,
 };
-use litellm_ports::config::RouterProfileRow;
 use litellm_domain::smart_routing::semantic::{DEFAULT_TOP_K, RouteVectors, decide};
 use litellm_domain::smart_routing::tiers::{TierParams, TierTarget};
+use litellm_ports::config::RouterProfileRow;
 use serde_json::Value;
 use ulid::Ulid;
 
@@ -64,6 +64,9 @@ struct SemanticKeywords {
     timeout: Duration,
 }
 
+/// The route vectors of each profile and keyword set version.
+type KeywordVectors = HashMap<(RouterProfileId, u64), Arc<Vec<RouteVectors>>>;
+
 pub struct ComplexityStrategy {
     classifiers: Option<Classifiers>,
     env: Option<RouteEnv>,
@@ -71,7 +74,7 @@ pub struct ComplexityStrategy {
     adaptive: Option<Arc<dyn AdaptiveCellSource>>,
     semantic: Option<SemanticKeywords>,
     compiled: Mutex<HashMap<(RouterProfileId, u64), Arc<Compiled>>>,
-    keyword_vectors: Mutex<HashMap<(RouterProfileId, u64), Arc<Vec<RouteVectors>>>>,
+    keyword_vectors: Mutex<KeywordVectors>,
     draws: Mutex<SplitMix64>,
 }
 

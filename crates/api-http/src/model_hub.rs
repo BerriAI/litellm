@@ -127,7 +127,7 @@ pub(crate) fn cacheable(mut reply: Response) -> Response {
 #[utoipa::path(get, path = "/public/model_hub", tag = "console", operation_id = "public_model_hub", responses((status = 200, body = ModelHubReply), (status = 404, body = crate::session::CodeReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = crate::session::CodeReply)))]
 async fn catalog<S: PublicModelHubFlows>(State(st): State<HubState<S>>, parts: Parts) -> Response {
     if let Err(refused) = admit_public(&parts, &st.edge, &st.limiter) {
-        return refused;
+        return *refused;
     }
     match st.service.groups().await {
         Ok(groups) => cacheable(json_reply(
@@ -143,7 +143,7 @@ async fn catalog<S: PublicModelHubFlows>(State(st): State<HubState<S>>, parts: P
 #[utoipa::path(get, path = "/public/model_hub/info", tag = "console", operation_id = "public_model_hub_info", responses((status = 200, body = ModelHubInfoReply), (status = 404, body = crate::session::CodeReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = crate::session::CodeReply)))]
 async fn info<S: PublicModelHubFlows>(State(st): State<HubState<S>>, parts: Parts) -> Response {
     if let Err(refused) = admit_public(&parts, &st.edge, &st.limiter) {
-        return refused;
+        return *refused;
     }
     match st.service.info().await {
         Ok(info) => cacheable(json_reply(
@@ -232,14 +232,15 @@ fn invalid(detail: String) -> Response {
 }
 
 /// A whole number of at least 1.
-fn positive(name: &str, raw: &str) -> Result<u64, Response> {
-    raw.parse::<u64>()
-        .ok()
-        .filter(|n| *n >= 1)
-        .ok_or_else(|| invalid(format!("'{name}' must be a whole number of at least 1.")))
+fn positive(name: &str, raw: &str) -> Result<u64, Box<Response>> {
+    raw.parse::<u64>().ok().filter(|n| *n >= 1).ok_or_else(|| {
+        Box::new(invalid(format!(
+            "'{name}' must be a whole number of at least 1."
+        )))
+    })
 }
 
-fn sort_keys(raw: &str) -> Result<Vec<SortKey>, Response> {
+fn sort_keys(raw: &str) -> Result<Vec<SortKey>, Box<Response>> {
     let mut keys: Vec<SortKey> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
     for segment in raw.split(',').map(str::trim) {
@@ -252,23 +253,23 @@ fn sort_keys(raw: &str) -> Result<Vec<SortKey>, Response> {
             "mode" => SortField::Mode,
             "features" => SortField::Features,
             _ => {
-                return Err(problem(
+                return Err(Box::new(problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-sort-field",
                     "Invalid sort field",
                     "Cannot sort model groups by that field.".to_owned(),
                     Some(&SORT_FIELDS),
-                ));
+                )));
             }
         };
         if seen.contains(&name) {
-            return Err(problem(
+            return Err(Box::new(problem(
                 StatusCode::BAD_REQUEST,
                 "duplicate-sort-field",
                 "Duplicate sort field",
                 "A sort field may be named once.".to_owned(),
                 Some(&SORT_FIELDS),
-            ));
+            )));
         }
         seen.push(name);
         keys.push(SortKey { field, descending });
@@ -277,7 +278,7 @@ fn sort_keys(raw: &str) -> Result<Vec<SortKey>, Response> {
 }
 
 /// The request in `raw` as a [`HubQuery`], or the problem that says why it is none.
-fn hub_query(raw: Option<&str>, allowed: &[&str]) -> Result<HubQuery, Response> {
+fn hub_query(raw: Option<&str>, allowed: &[&str]) -> Result<HubQuery, Box<Response>> {
     let pairs = form_pairs(raw.unwrap_or("").as_bytes());
     let unknown: Vec<&str> = pairs
         .iter()
@@ -285,25 +286,25 @@ fn hub_query(raw: Option<&str>, allowed: &[&str]) -> Result<HubQuery, Response> 
         .filter(|name| !allowed.contains(name))
         .collect();
     if !unknown.is_empty() {
-        return Err(problem(
+        return Err(Box::new(problem(
             StatusCode::BAD_REQUEST,
             "unknown-query-parameter",
             "Unknown query parameter",
             format!("Unrecognized query parameter(s): {}.", unknown.join(", ")),
             Some(allowed),
-        ));
+        )));
     }
     if let Some((name, _)) = pairs
         .iter()
         .find(|(name, _)| pairs.iter().filter(|(other, _)| other == name).count() > 1)
     {
-        return Err(problem(
+        return Err(Box::new(problem(
             StatusCode::BAD_REQUEST,
             "duplicate-query-parameter",
             "Duplicate query parameter",
             format!("'{name}' may appear once."),
             None,
-        ));
+        )));
     }
     let value = |name: &str| only(&pairs, name);
     let page = value("page").map_or(Ok(1), |raw| positive("page", raw))?;
@@ -322,12 +323,12 @@ fn hub_query(raw: Option<&str>, allowed: &[&str]) -> Result<HubQuery, Response> 
         .as_ref()
         .is_some_and(|s| s.chars().count() > MAX_SEARCH_CHARS)
     {
-        return Err(invalid(format!(
+        return Err(Box::new(invalid(format!(
             "'search' is at most {MAX_SEARCH_CHARS} characters."
-        )));
+        ))));
     }
     // `filter[x]` is one value (`eq`), `filter[x][in]` a comma separated list; both add to one set.
-    let filter = |name: &str, with_eq: bool| -> Result<Vec<String>, Response> {
+    let filter = |name: &str, with_eq: bool| -> Result<Vec<String>, Box<Response>> {
         let mut values: Vec<String> = if with_eq {
             value(&format!("filter[{name}]"))
                 .map(str::to_owned)
@@ -340,9 +341,9 @@ fn hub_query(raw: Option<&str>, allowed: &[&str]) -> Result<HubQuery, Response> 
             values.extend(list.split(',').map(|v| v.trim().to_owned()));
         }
         if values.len() > MAX_FILTER_VALUES || values.iter().any(String::is_empty) {
-            return Err(invalid(format!(
+            return Err(Box::new(invalid(format!(
                 "'filter[{name}]' takes 1 to {MAX_FILTER_VALUES} non-empty values."
-            )));
+            ))));
         }
         Ok(values)
     };
@@ -414,18 +415,18 @@ fn problem_failure(error: HubError) -> Response {
     }
 }
 
-pub(crate) fn admitted<S>(st: &HubState<S>, parts: &Parts) -> Result<(), Response> {
+pub(crate) fn admitted<S>(st: &HubState<S>, parts: &Parts) -> Result<(), Box<Response>> {
     admit_public(parts, &st.edge, &st.limiter)
 }
 
 #[utoipa::path(get, path = "/public/v1/model_hub", tag = "console", operation_id = "public_v1_model_hub", params(("page" = Option<u64>, Query), ("page_size" = Option<u64>, Query, description = "default 50, at most 100"), ("sort" = Option<String>, Query, description = "model_group, providers, mode or features, comma separated, `-` for descending"), ("search" = Option<String>, Query), ("filter[providers]" = Option<String>, Query), ("filter[providers][in]" = Option<String>, Query), ("filter[mode]" = Option<String>, Query), ("filter[mode][in]" = Option<String>, Query), ("filter[features][in]" = Option<String>, Query)), responses((status = 200, body = ModelHubListReply), (status = 400, body = ProblemReply), (status = 404, body = ProblemReply), (status = 429, body = crate::session::CodeReply), (status = 503, body = ProblemReply)))]
 async fn v1_list<S: PublicModelHubFlows>(State(st): State<HubState<S>>, parts: Parts) -> Response {
     if let Err(refused) = admitted(&st, &parts) {
-        return refused;
+        return *refused;
     }
     let query = match hub_query(parts.uri.query(), &LIST_PARAMS) {
         Ok(query) => query,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     match st.service.group_page(&query).await {
         Ok(page) => cacheable(json_reply(
@@ -446,7 +447,7 @@ async fn v1_facet<S: PublicModelHubFlows>(
     parts: Parts,
 ) -> Response {
     if let Err(refused) = admitted(&st, &parts) {
-        return refused;
+        return *refused;
     }
     // A facet the catalog does not have looks like a route that does not exist.
     let Some(facet) = Facet::parse(&facet) else {
@@ -454,7 +455,7 @@ async fn v1_facet<S: PublicModelHubFlows>(
     };
     let query = match hub_query(parts.uri.query(), &FACET_PARAMS) {
         Ok(query) => query,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     match st.service.facet(facet, &query).await {
         Ok(page) => cacheable(json_reply(
@@ -474,7 +475,7 @@ async fn agent_hub<S: PublicModelHubFlows>(
     parts: Parts,
 ) -> Response {
     if let Err(refused) = admitted(&st, &parts) {
-        return refused;
+        return *refused;
     }
     match st.service.agents().await {
         Ok(items) => cacheable(json_reply(StatusCode::OK, &shape(&AgentHubReply { items }))),

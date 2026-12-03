@@ -8,9 +8,11 @@
 use std::time::Duration;
 
 use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+use http::Method;
 use litellm_cli::oauth::{self, CliAuthDiscovery, DeviceStart};
 use litellm_cli::store::{CredentialStore as _, FileStore, StoredCredentials};
 use litellm_client::{Client, ClientBuilder};
+use litellm_test_suite::http_fixture::{LocalHttp, LocalReply};
 use litellm_test_suite::server::{ServerProcess, free_port};
 use rand::RngCore as _;
 use reqwest::header::SET_COOKIE;
@@ -162,12 +164,8 @@ impl Gateway {
     }
 }
 
-fn plain_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
+fn plain_client() -> LocalHttp {
+    LocalHttp::new(Duration::from_secs(60)).unwrap()
 }
 
 fn form(pairs: &[(&str, &str)]) -> String {
@@ -180,7 +178,7 @@ fn form(pairs: &[(&str, &str)]) -> String {
 
 /// The browser of a user: it keeps the cookies of the gateway and follows no redirect itself.
 struct Browser {
-    http: reqwest::Client,
+    http: LocalHttp,
     base: Url,
     cookies: Vec<(String, String)>,
 }
@@ -214,8 +212,8 @@ impl Browser {
             .unwrap_or_else(|| panic!("the gateway set no `{name}` cookie"))
     }
 
-    fn absorb(&mut self, response: &reqwest::Response) {
-        for header in response.headers().get_all(SET_COOKIE) {
+    fn absorb(&mut self, response: &LocalReply) {
+        for header in response.headers.get_all(SET_COOKIE) {
             let pair = header.to_str().unwrap().split(';').next().unwrap();
             let (name, value) = pair.split_once('=').unwrap();
             self.cookies.retain(|(n, _)| n != name);
@@ -227,14 +225,15 @@ impl Browser {
     async fn try_sign_in(&mut self, email: &str, password: &str) -> u16 {
         let response = self
             .http
-            .post(self.url("/auth/v1/local/login"))
-            .header("content-type", "application/json")
-            .body(json!({"email": email, "password": password}).to_string())
-            .send()
+            .post(
+                &self.url("/auth/v1/local/login"),
+                &[("content-type", "application/json")],
+                json!({"email": email, "password": password}).to_string(),
+            )
             .await
             .unwrap();
         self.absorb(&response);
-        response.status().as_u16()
+        response.status
     }
 
     async fn sign_in(&mut self) {
@@ -246,30 +245,26 @@ impl Browser {
     async fn authorize(&mut self, authorize_url: &str) -> String {
         let started = self
             .http
-            .get(authorize_url)
-            .header("cookie", self.jar())
-            .send()
+            .get(authorize_url, &[("cookie", self.jar().as_str())])
             .await
             .unwrap();
-        assert_eq!(started.status().as_u16(), 303, "authorize: {started:?}");
+        assert_eq!(started.status, 303, "authorize: {started:?}");
         self.absorb(&started);
         let csrf = self.cookie("litellm_csrf");
         let done = self
             .http
-            .post(self.url("/authorize/complete"))
-            .header("cookie", self.jar())
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(form(&[("csrf", csrf.as_str())]))
-            .send()
+            .post(
+                &self.url("/authorize/complete"),
+                &[
+                    ("cookie", self.jar().as_str()),
+                    ("content-type", "application/x-www-form-urlencoded"),
+                ],
+                form(&[("csrf", csrf.as_str())]),
+            )
             .await
             .unwrap();
-        assert_eq!(done.status().as_u16(), 303, "complete: {done:?}");
-        done.headers()
-            .get("location")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned()
+        assert_eq!(done.status, 303, "complete: {done:?}");
+        done.header("location").unwrap().to_owned()
     }
 
     /// Answers the device verification page for `user_code`.
@@ -277,18 +272,21 @@ impl Browser {
         let csrf = self.cookie("litellm_csrf");
         let answered = self
             .http
-            .post(self.url("/authorize/device"))
-            .header("cookie", self.jar())
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(form(&[
-                ("csrf", csrf.as_str()),
-                ("user_code", user_code),
-                ("decision", decision),
-            ]))
-            .send()
+            .post(
+                &self.url("/authorize/device"),
+                &[
+                    ("cookie", self.jar().as_str()),
+                    ("content-type", "application/x-www-form-urlencoded"),
+                ],
+                form(&[
+                    ("csrf", csrf.as_str()),
+                    ("user_code", user_code),
+                    ("decision", decision),
+                ]),
+            )
             .await
             .unwrap();
-        assert_eq!(answered.status().as_u16(), 200, "device: {answered:?}");
+        assert_eq!(answered.status, 200, "device: {answered:?}");
     }
 }
 
@@ -313,7 +311,7 @@ async fn login_pkce(gateway: &Gateway) -> StoredCredentials {
             let mut browser = Browser::new(&base);
             browser.sign_in().await;
             let callback = browser.authorize(&authorize_url).await;
-            browser.http.get(callback).send().await.unwrap();
+            browser.http.get(&callback, &[]).await.unwrap();
         });
     };
     tokio::time::timeout(
@@ -349,20 +347,23 @@ async fn login_device(gateway: &Gateway) -> StoredCredentials {
 
 async fn bearer(gateway: &Gateway, method: &str, path: &str, token: &str, body: &str) -> u16 {
     let url = format!("{}{path}", gateway.base.as_str().trim_end_matches('/'));
-    let client = plain_client();
-    let request = match method {
-        "POST" => client.post(url),
-        _ => client.get(url),
+    let method = match method {
+        "POST" => Method::POST,
+        _ => Method::GET,
     };
-    request
-        .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "application/json")
-        .body(body.to_owned())
-        .send()
+    plain_client()
+        .send(
+            method,
+            &url,
+            &[
+                ("authorization", format!("Bearer {token}").as_str()),
+                ("content-type", "application/json"),
+            ],
+            body.to_owned(),
+        )
         .await
         .unwrap()
-        .status()
-        .as_u16()
+        .status
 }
 
 async fn me_status(gateway: &Gateway, token: &str) -> u16 {
@@ -373,18 +374,18 @@ async fn me_status(gateway: &Gateway, token: &str) -> u16 {
 async fn refresh_raw(gateway: &Gateway, creds: &StoredCredentials, refresh: &str) -> (u16, Value) {
     let url = format!("{}/token", gateway.base.as_str().trim_end_matches('/'));
     let response = plain_client()
-        .post(url)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-            ("client_id", creds.client_id.as_str()),
-        ]))
-        .send()
+        .post(
+            &url,
+            &[("content-type", "application/x-www-form-urlencoded")],
+            form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", creds.client_id.as_str()),
+            ]),
+        )
         .await
         .unwrap();
-    let status = response.status().as_u16();
-    let body = response.text().await.unwrap();
+    let (status, body) = (response.status, response.text());
     (status, serde_json::from_str(&body).unwrap_or(Value::Null))
 }
 

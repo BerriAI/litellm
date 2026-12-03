@@ -104,16 +104,15 @@ pub enum TargetRefusal {
 }
 
 fn decoded(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(segment.len());
     let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%' {
+    while let Some(&byte) = segment.as_bytes().get(at) {
+        if byte == b'%' {
             let pair = segment.get(at + 1..at + 3)?;
             out.push(u8::from_str_radix(pair, 16).ok()?);
             at += 3;
         } else {
-            out.push(bytes[at]);
+            out.push(byte);
             at += 1;
         }
     }

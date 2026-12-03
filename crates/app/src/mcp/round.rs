@@ -859,8 +859,6 @@ fn split_headers(headers: &[(String, String)]) -> (http::HeaderMap, HashSet<http
     (forwardable, consumed)
 }
 
-/// Serves chat requests that name MCP tools of the gateway with the model and tool loop.
-
 /// Serves the chat and Responses requests that name MCP tools of the gateway with the model and
 /// tool loop.
 pub struct ToolLoopService<A: ApiAuthentication + 'static> {

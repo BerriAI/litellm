@@ -28,11 +28,13 @@ impl CanarySet {
     /// The canary string of `label`. Panics on a label the set was not built with: that is a
     /// test bug, not a runtime condition.
     pub fn value(&self, label: &str) -> &str {
-        self.entries
+        let found = self
+            .entries
             .iter()
             .find(|(candidate, _)| *candidate == label)
-            .map(|(_, value)| value.as_str())
-            .unwrap_or_else(|| panic!("no canary labelled `{label}`"))
+            .map(|(_, value)| value.as_str());
+        assert!(found.is_some(), "no canary labelled `{label}`");
+        found.unwrap_or_default()
     }
 
     /// Every canary value, in label order.

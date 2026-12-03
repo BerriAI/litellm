@@ -169,7 +169,7 @@ fn a_model_in_two_tiers_is_inside_a_bound_when_any_of_its_tiers_is() {
     case.hard_floor = Some("MEDIUM");
 
     assert_eq!(
-        case.picked(&[straddling.clone()]).as_deref(),
+        case.picked(std::slice::from_ref(&straddling)).as_deref(),
         Some("straddling")
     );
 

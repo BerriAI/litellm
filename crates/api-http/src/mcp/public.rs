@@ -151,7 +151,9 @@ impl<S: Send + Sync + 'static> FromRequestParts<PublicState<S>> for Admitted {
         parts: &mut Parts,
         state: &PublicState<S>,
     ) -> Result<Admitted, Response> {
-        admit_public(parts, &state.edge, &state.limiter).map(|()| Admitted)
+        admit_public(parts, &state.edge, &state.limiter)
+            .map(|()| Admitted)
+            .map_err(|refused| *refused)
     }
 }
 
@@ -162,8 +164,8 @@ pub(crate) fn admit_public(
     parts: &Parts,
     edge: &PublicEdge,
     limiter: &IpLimiter,
-) -> Result<(), Response> {
-    let ctx = public_context(parts, edge, parts.uri.path()).map_err(|early| *early)?;
+) -> Result<(), Box<Response>> {
+    let ctx = public_context(parts, edge, parts.uri.path())?;
     if limiter.admit(ctx.client_ip, Instant::now()) {
         Ok(())
     } else {
@@ -172,7 +174,7 @@ pub(crate) fn admit_public(
             http::header::RETRY_AFTER,
             http::HeaderValue::from(limiter.limit.window.as_secs().max(1)),
         );
-        Err(reply)
+        Err(Box::new(reply))
     }
 }
 

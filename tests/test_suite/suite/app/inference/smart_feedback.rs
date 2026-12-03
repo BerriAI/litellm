@@ -104,9 +104,12 @@ impl AdaptiveStore for Recording {
     }
 }
 
+/// The sealed bytes and the lifetime of each stored session, by owner and key.
+type SessionEntries = BTreeMap<(String, String), (Vec<u8>, Duration)>;
+
 #[derive(Default)]
 struct MemSessions {
-    entries: Mutex<BTreeMap<(String, String), (Vec<u8>, Duration)>>,
+    entries: Mutex<SessionEntries>,
     failing: AtomicBool,
 }
 

@@ -334,17 +334,19 @@ impl RoutingTestBody {
                 ));
             }
         };
-        let mut body = json!({ "model": self.model, "messages": messages });
+        let mut body = serde_json::Map::new();
+        body.insert("model".to_owned(), json!(self.model));
+        body.insert("messages".to_owned(), json!(messages));
         if let Some(system) = self.system {
-            body["system"] = system;
+            body.insert("system".to_owned(), system);
         }
         if let Some(tools) = self.tools {
-            body["tools"] = Value::Array(tools);
+            body.insert("tools".to_owned(), Value::Array(tools));
         }
         Ok(RoutingTestQuery {
             router: self.model,
             team: parsed::<TeamId>(&self.team_id, "team_id")?,
-            body,
+            body: Value::Object(body),
         })
     }
 }

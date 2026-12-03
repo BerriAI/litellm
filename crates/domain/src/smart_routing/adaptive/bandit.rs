@@ -200,11 +200,7 @@ pub fn sample_pick<'a>(
 }
 
 /// The models that may be picked: all of them, or those whose tier reaches `min_quality_tier`.
-pub fn eligible<'a, M>(
-    models: &'a [M],
-    tier_of: impl Fn(&M) -> u8,
-    min: Option<i64>,
-) -> Vec<&'a M> {
+pub fn eligible<M>(models: &[M], tier_of: impl Fn(&M) -> u8, min: Option<i64>) -> Vec<&M> {
     models
         .iter()
         .filter(|model| min.is_none_or(|floor| i64::from(tier_of(model)) >= floor))

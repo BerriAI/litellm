@@ -77,7 +77,9 @@ impl AppendedSpecs {
     /// Records which names the built adapters serve and hands over the registry they are in.
     pub fn built(&self, registry: &Arc<ProviderRegistry>) {
         *lock(&self.adapters) = lock(&self.current).names();
-        let _ = self.registry.set(Arc::clone(registry));
+        if self.registry.set(Arc::clone(registry)).is_err() {
+            tracing::debug!("the adapter registry was already handed over; keeping the first");
+        }
     }
 
     /// Reads the directories again with the attestations in force. The ids of the built-in

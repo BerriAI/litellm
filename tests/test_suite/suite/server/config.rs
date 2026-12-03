@@ -762,7 +762,8 @@ async fn object_cache_section_validates_bucket_region_and_credentials() {
     let (code, stderr) = cache_config("server_cache_object_s3", s3);
     assert_eq!(code, Some(0), "{stderr}");
 
-    let refused: Vec<(&str, Box<dyn Fn(&mut toml::Table)>, &str)> = vec![
+    type RefusedConfig = (&'static str, Box<dyn Fn(&mut toml::Table)>, &'static str);
+    let refused: Vec<RefusedConfig> = vec![
         (
             "region_missing",
             Box::new(|c| {

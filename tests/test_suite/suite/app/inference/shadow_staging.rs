@@ -74,17 +74,18 @@ async fn a_chat_call_of_a_shadowed_target_stages_its_request_and_its_real_reply(
         outcome.unwrap();
 
         until("the call is staged", || staging.count() == 1).await;
-        let turns = staging.turns.lock().unwrap();
-        assert_eq!(turns[0].request_id, request);
-        let Staged::Turn(turn) = &turns[0].staged else {
-            panic!("a turn was expected: {:?}", turns[0].staged);
-        };
-        assert_eq!(turn.chat["model"], "chat");
-        assert_eq!(turn.requested_model, "chat");
-        assert_eq!(turn.served_model, "chat");
-        assert_eq!(turn.router, None, "no router routed it");
-        assert!(!turn.real_reply.is_empty());
-        drop(turns);
+        {
+            let turns = staging.turns.lock().unwrap();
+            assert_eq!(turns[0].request_id, request);
+            let Staged::Turn(turn) = &turns[0].staged else {
+                panic!("a turn was expected: {:?}", turns[0].staged);
+            };
+            assert_eq!(turn.chat["model"], "chat");
+            assert_eq!(turn.requested_model, "chat");
+            assert_eq!(turn.served_model, "chat");
+            assert_eq!(turn.router, None, "no router routed it");
+            assert!(!turn.real_reply.is_empty());
+        }
         rig.close().await;
     })
     .await;

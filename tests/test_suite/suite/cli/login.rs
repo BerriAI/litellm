@@ -8,6 +8,7 @@ use litellm_cli::oauth::{
     parse_callback, refresh,
 };
 use litellm_cli::store::{CredentialStore, FileStore, StoredCredentials};
+use litellm_test_suite::http_fixture::LocalHttp;
 use litellm_util::secret::SecretValue;
 use url::Url;
 
@@ -145,7 +146,8 @@ async fn login_with_browser(
                 parsed.query_pairs().into_owned().collect();
             let state = state_override.unwrap_or_else(|| pairs["state"].clone());
             let callback = format!("{}?code=the-code&state={state}", pairs["redirect_uri"]);
-            if let Err(error) = reqwest::Client::new().get(callback).send().await {
+            let browser = LocalHttp::new(Duration::from_secs(30)).unwrap();
+            if let Err(error) = browser.get(&callback, &[]).await {
                 eprintln!("test browser: {error}");
             }
         });

@@ -774,19 +774,24 @@ fn chat_request(request: &AssistRequest) -> Result<chat::Request, AssistFailure>
         messages.push(json!({"role": "system", "content": system}));
     }
     messages.push(json!({"role": "user", "content": request.user}));
-    let mut body = json!({
-        "model": request.model,
-        "messages": messages,
-        "temperature": request.temperature,
-    });
+    let mut body = serde_json::Map::new();
+    body.insert("model".to_owned(), json!(request.model));
+    body.insert("messages".to_owned(), json!(messages));
+    body.insert("temperature".to_owned(), json!(request.temperature));
     if let Some(tool) = &request.tool {
-        body["tools"] = json!([{
-            "type": "function",
-            "function": {"name": tool.name, "parameters": tool.parameters},
-        }]);
-        body["tool_choice"] = json!({"type": "function", "function": {"name": tool.name}});
+        body.insert(
+            "tools".to_owned(),
+            json!([{
+                "type": "function",
+                "function": {"name": tool.name, "parameters": tool.parameters},
+            }]),
+        );
+        body.insert(
+            "tool_choice".to_owned(),
+            json!({"type": "function", "function": {"name": tool.name}}),
+        );
     }
-    serde_json::from_value(body).map_err(|error| {
+    serde_json::from_value(Value::Object(body)).map_err(|error| {
         tracing::error!(event = "policy_assist_request_invalid", %error);
         AssistFailure::Failed
     })

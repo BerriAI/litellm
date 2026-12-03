@@ -124,12 +124,12 @@ pub async fn up(ctx: &Ctx, args: &UpArgs) -> Result<(), CliError> {
 /// Restores what a crashed `up` left. A live `up` is never touched.
 pub fn down(ctx: &Ctx) -> Result<(), CliError> {
     let lock = std::fs::read_to_string(lock_path(ctx)).ok();
-    if let Some(pid) = lock.as_deref().and_then(lock_pid) {
-        if is_alive(pid) {
-            return Err(CliError::usage(format!(
-                "`litellm up` is still running (pid {pid}); stop it first (Ctrl-C)"
-            )));
-        }
+    if let Some(pid) = lock.as_deref().and_then(lock_pid)
+        && is_alive(pid)
+    {
+        return Err(CliError::usage(format!(
+            "`litellm up` is still running (pid {pid}); stop it first (Ctrl-C)"
+        )));
     }
     if undo::load(ctx.config.dir(), RECORD)
         .map_err(|e| CliError::other(e.to_string()))?

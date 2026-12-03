@@ -4,23 +4,28 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, header};
 use axum::routing::{get, post};
 use axum::serve::ListenerExt;
 use bytes::Bytes;
 use futures_util::stream;
-use litellm_infra_http::{Lookup, NameResolver};
+use ipnet::IpNet;
+use litellm_infra_http::{
+    HttpClients, HttpConfig, Lookup, NameResolver, PoolKey, TlsProfile, UrlPolicy,
+};
 use tokio::sync::Semaphore;
 
 use crate::SupportError;
+use crate::browser::exchange;
 
 /// Length of the `/big` response body.
 pub const BIG_BODY_LEN: usize = 2048;
@@ -203,4 +208,100 @@ pub fn generate_identity(dir: &Path, name: &str) -> Result<(Vec<u8>, String), Su
         )));
     }
     Ok((std::fs::read(cert)?, std::fs::read_to_string(key)?))
+}
+
+/// What a [`LocalHttp`] request got back: the status, the headers and the whole body.
+#[derive(Debug)]
+pub struct LocalReply {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl LocalReply {
+    /// The body as text; bytes that are not UTF-8 are replaced.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// The value of the header `name`, when it is present and text.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+}
+
+/// A client for the gateway under test, which runs on this host: it reaches the loopback
+/// addresses and no other internal network, follows no redirect and reads every reply to the end.
+#[derive(Clone)]
+pub struct LocalHttp {
+    clients: HttpClients,
+}
+
+impl LocalHttp {
+    /// A client whose requests give up after `timeout`.
+    pub fn new(timeout: Duration) -> Result<LocalHttp, SupportError> {
+        let clients = HttpClients::new(HttpConfig {
+            request_timeout: timeout,
+            ..HttpConfig::default()
+        })?;
+        Ok(LocalHttp { clients })
+    }
+
+    /// One GET of `url` with `headers`.
+    pub async fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<LocalReply, SupportError> {
+        self.send(Method::GET, url, headers, Bytes::new()).await
+    }
+
+    /// One POST of `body` to `url` with `headers`.
+    pub async fn post(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<Bytes>,
+    ) -> Result<LocalReply, SupportError> {
+        self.send(Method::POST, url, headers, body.into()).await
+    }
+
+    /// One request of `method`.
+    pub async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<Bytes>,
+    ) -> Result<LocalReply, SupportError> {
+        let target = url::Url::parse(url)?;
+        let origin = PoolKey::origin_of(&target)
+            .ok_or_else(|| SupportError::Fixture(format!("`{url}` has no host or port")))?;
+        let loopback = vec![
+            IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            IpNet::from(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        ];
+        let client = self.clients.client(
+            PoolKey {
+                purpose: "test-local".to_owned(),
+                origin,
+                tls: TlsProfile::Default,
+                credential: None,
+            },
+            UrlPolicy::with_allowed(loopback),
+        )?;
+        let mut builder = Request::builder().method(method).uri(url);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder
+            .body(body.into())
+            .map_err(|error| SupportError::Fixture(format!("request to `{url}`: {error}")))?;
+        let (status, headers, body) = exchange(&client, request).await?;
+        Ok(LocalReply {
+            status: status.as_u16(),
+            headers,
+            body,
+        })
+    }
 }

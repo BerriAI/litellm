@@ -1111,10 +1111,9 @@ pub fn resolve_model(
             let cost_scores = normalised(&costs, true);
             let intelligence_scores = normalised(&outputs, false);
             let mut best: Option<(f64, &str)> = None;
-            for (index, candidate) in priced.iter().enumerate() {
-                let score = cost * cost_scores[index]
-                    + speed * 0.5
-                    + intelligence * intelligence_scores[index];
+            let scores = cost_scores.iter().zip(&intelligence_scores);
+            for (candidate, (cost_score, intelligence_score)) in priced.iter().zip(scores) {
+                let score = cost * cost_score + speed * 0.5 + intelligence * intelligence_score;
                 if best.is_none_or(|(top, _)| score > top) {
                     best = Some((score, candidate.name.as_str()));
                 }
@@ -2146,12 +2145,15 @@ impl<L: UpstreamLogging> LoggingRelay<L> {
 // for the call it belongs to.
 // ---------------------------------------------------------------------------------------------
 
+/// The peer of a session and the number of requests in flight that registered it.
+type SessionPeers = std::collections::HashMap<String, (Arc<dyn DownstreamPeer>, usize)>;
+
 /// The downstream clients of the sessions with a request in flight on this instance. A peer is
 /// registered for the duration of a request and found by the session id the ownership layer has
 /// already proved belongs to the caller.
 #[derive(Default)]
 pub struct PeerRegistry {
-    peers: std::sync::Mutex<std::collections::HashMap<String, (Arc<dyn DownstreamPeer>, usize)>>,
+    peers: std::sync::Mutex<SessionPeers>,
 }
 
 /// Keeps a peer registered until the request that registered it ends.

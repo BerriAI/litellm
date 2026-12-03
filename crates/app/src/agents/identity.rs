@@ -202,7 +202,7 @@ where
             .into_iter()
             .find(|provider| match &provider.config {
                 ProviderConfig::Jwt(cfg) => {
-                    cfg.issuer == issuer && audiences.iter().any(|a| *a == cfg.audience)
+                    cfg.issuer == issuer && audiences.contains(&cfg.audience)
                 }
                 _ => false,
             })

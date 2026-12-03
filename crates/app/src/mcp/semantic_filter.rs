@@ -158,6 +158,15 @@ impl FilterAlerts for LogAlerts {
     }
 }
 
+/// The collaborators of the filter, in the order its fields name them.
+type FilterParts = (
+    Arc<dyn AttachedRuntime>,
+    Arc<dyn FilterSettings>,
+    Arc<dyn McpToolSource>,
+    Arc<dyn ToolEmbedder>,
+    Arc<dyn FilterAlerts>,
+);
+
 /// The filter, mounted in front of the attached runtime `inner` it delegates every other
 /// operation to.
 pub struct SemanticFilterAttached<I> {
@@ -205,17 +214,7 @@ enum Decision {
 }
 
 impl<I: EmbeddingIndex> SemanticFilterAttached<I> {
-    pub fn new(
-        parts: (
-            Arc<dyn AttachedRuntime>,
-            Arc<dyn FilterSettings>,
-            Arc<dyn McpToolSource>,
-            Arc<dyn ToolEmbedder>,
-            Arc<dyn FilterAlerts>,
-        ),
-        index: I,
-        limits: FilterLimits,
-    ) -> SemanticFilterAttached<I> {
+    pub fn new(parts: FilterParts, index: I, limits: FilterLimits) -> SemanticFilterAttached<I> {
         let (inner, settings, tools, embedder, alerts) = parts;
         SemanticFilterAttached {
             inner,
@@ -554,7 +553,7 @@ fn narrowed(
         .map(|(_, tool)| tool.clone())
         .collect();
     let mut changed = request.clone();
-    changed["tools"] = Value::Array(remaining);
+    *changed.get_mut("tools")? = Value::Array(remaining);
     Some(changed)
 }
 

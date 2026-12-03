@@ -134,7 +134,10 @@ async fn lower_priority_number_is_served_first_when_a_deployment_recovers() {
             let (fx, done) = (Arc::clone(&fx), done.clone());
             tokio::spawn(async move {
                 let outcome = wait(&fx, g, 4_000, Some(priority), false).await;
-                let _ = done.send((label, outcome.is_ok()));
+                if done.send((label, outcome.is_ok())).is_err() {
+                    // The test stopped listening: nothing is left to report.
+                    return;
+                }
                 drop(outcome);
             });
             // Arrival order is background first.
@@ -189,7 +192,7 @@ async fn client_cancel_removes_the_member_from_the_queue() {
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         waiting.abort();
-        let _ = waiting.await;
+        drop(waiting.await);
         tokio::time::sleep(Duration::from_millis(300)).await;
         // The single place is free again: the next request waits instead of being refused.
         let next = wait(&fx, g, 300, None, false).await;

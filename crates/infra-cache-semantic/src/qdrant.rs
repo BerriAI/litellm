@@ -258,14 +258,14 @@ impl SemanticStore for QdrantSemanticStore {
 
     fn flush_team<'a>(&'a self, team: TeamId) -> BoxFuture<'a, Result<u64, SemanticError>> {
         Box::pin(async move {
-            let team_filter = json!({"filter": {"must": [
+            let filter = json!({"must": [
                 {"key": "team", "match": {"value": team.to_string()}},
-            ]}});
+            ]});
             let counted = self
                 .call(
                     Method::POST,
                     "/points/count",
-                    Some(&json!({"filter": team_filter["filter"], "exact": true})),
+                    Some(&json!({"filter": filter, "exact": true})),
                 )
                 .await?;
             if counted.status == 404 {
@@ -278,8 +278,12 @@ impl SemanticStore for QdrantSemanticStore {
                 .pointer("/result/count")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| SemanticError::Backend("the answer has no count".into()))?;
-            self.ok_json(Method::POST, "/points/delete?wait=true", Some(&team_filter))
-                .await?;
+            self.ok_json(
+                Method::POST,
+                "/points/delete?wait=true",
+                Some(&json!({"filter": filter})),
+            )
+            .await?;
             Ok(count)
         })
     }

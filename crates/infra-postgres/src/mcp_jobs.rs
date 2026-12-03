@@ -211,7 +211,7 @@ async fn purge_upstream_clients(
                     actor_id: lease.job.0.to_owned(),
                 };
                 write_audit_details(
-                    &mut **tx,
+                    tx,
                     &audit,
                     Audited {
                         action: "mcp_oauth_client.expire",

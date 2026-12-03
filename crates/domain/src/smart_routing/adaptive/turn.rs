@@ -35,7 +35,7 @@ pub fn tool_results_of(body: &Value) -> Vec<Value> {
         .rposition(|item| is_assistant(item))
         .map_or(0, |at| at + 1);
     let mut results = Vec::new();
-    for item in &items[start..] {
+    for item in items.get(start..).unwrap_or_default() {
         if item.get("role").and_then(Value::as_str) == Some("tool") {
             results.push(json!({
                 "content": item.get("content").cloned().unwrap_or(Value::Null),

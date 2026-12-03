@@ -27,9 +27,12 @@ use litellm_ports::tokenizer::{Tokenizer, TokenizerError};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+/// The sealed bytes and the lifetime of each stored blob, by team and key.
+type StoredEntries = BTreeMap<(TeamId, String), (Vec<u8>, Duration)>;
+
 #[derive(Default)]
 struct Store {
-    entries: Mutex<BTreeMap<(TeamId, String), (Vec<u8>, Duration)>>,
+    entries: Mutex<StoredEntries>,
     fail: Mutex<bool>,
 }
 
@@ -395,12 +398,12 @@ async fn retrieve_tool_returns_only_content_of_the_callers_own_call_id() {
     foreign.principal.org_id = ctx.principal.org_id;
     let mut out = retrieval_response("message_0");
     rig.plugin.post_call(&foreign, &mut out).await.unwrap();
-    let requests = rig.rerun.requests.lock().unwrap();
-    let result = tool_result_of(&requests[0].0);
-    assert_eq!(result["is_error"], true);
-    assert!(!result["content"].as_str().unwrap().contains("build system"));
-
-    drop(requests);
+    {
+        let requests = rig.rerun.requests.lock().unwrap();
+        let result = tool_result_of(&requests[0].0);
+        assert_eq!(result["is_error"], true);
+        assert!(!result["content"].as_str().unwrap().contains("build system"));
+    }
     let mut own = retrieval_response("not_a_key");
     rig.plugin.post_call(&ctx, &mut own).await.unwrap();
     let requests = rig.rerun.requests.lock().unwrap();
