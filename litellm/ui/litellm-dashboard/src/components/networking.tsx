@@ -155,6 +155,7 @@ import type {
   ExportType,
   ModelTopKeysResponse,
 } from "./UsagePage/dailyActivityApi";
+import { fetchDailyActivityPages } from "./UsagePage/dailyActivityApi";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
 import {
   registerAuthHeaderNameGetter,
@@ -1416,14 +1417,24 @@ const dailyActivityQuery = (
 export const dailyActivityAggregatedCall = (
   entity: DailyActivityEntity,
   req: DailyActivityRequest,
-): Promise<DailyActivityAggregatedResponse> =>
-  apiClient.get<DailyActivityAggregatedResponse>(`/${entity}/daily/activity/aggregated`, {
-    accessToken: req.accessToken,
-    query: dailyActivityQuery(entity, req, {
-      api_key_limit: req.apiKeyLimit,
-      include_entity_breakdown: req.includeEntityBreakdown,
-    }),
-  });
+): Promise<DailyActivityAggregatedResponse> => {
+  const baseUrl = getProxyBaseUrl();
+  const fetchPage = async (page?: number) => {
+    if (getProxyBaseUrl() !== baseUrl) {
+      throw new Error("The API base changed while loading daily activity. Please retry.");
+    }
+    return apiClient.get<DailyActivityAggregatedResponse>(`/${entity}/daily/activity/aggregated`, {
+      accessToken: req.accessToken,
+      signal: req.signal,
+      query: dailyActivityQuery(entity, req, {
+        page,
+        api_key_limit: req.apiKeyLimit,
+        include_entity_breakdown: req.includeEntityBreakdown,
+      }),
+    });
+  };
+  return req.apiKey == null ? fetchDailyActivityPages(fetchPage) : fetchPage();
+};
 
 export const subscriptionUsageCall = (
   accessToken: string,
