@@ -1296,6 +1296,9 @@ if MCP_AVAILABLE:
         if decision is None:
             return result
         await verify_connected_resource(decision)
+        return _connected_mcp_tool_list(result)
+
+    def _connected_mcp_tool_list(result: dict[str, object]) -> dict[str, object]:
         tools: Final = TypeAdapter(list[ListMCPToolsRestAPIResponseObject]).validate_python(result["tools"])
         return {
             "tools": [
@@ -1303,7 +1306,7 @@ if MCP_AVAILABLE:
                     **tool.model_dump(
                         mode="json",
                         by_alias=True,
-                        include={"name", "title", "description", "inputSchema", "outputSchema", "annotations"},
+                        include={"name", "title", "description", "input_schema", "output_schema", "annotations"},
                     ),
                     "mcp_info": {
                         key: value

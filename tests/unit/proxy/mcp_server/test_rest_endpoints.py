@@ -35,6 +35,40 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 _OK_TOOL_RESULT: Final = CallToolResult(content=[TextContent(type="text", text='{"result": "ok"}')], is_error=False)
 
 
+def test_connected_mcp_list_serializes_tool_schemas_with_wire_aliases():
+    input_schema = {"type": "object", "properties": {"path": {"type": "string"}}}
+    output_schema = {"type": "object", "properties": {"content": {"type": "string"}}}
+    result = rest_endpoints._connected_mcp_tool_list(
+        {
+            "tools": [
+                {
+                    "name": "read_file",
+                    "inputSchema": input_schema,
+                    "outputSchema": output_schema,
+                    "mcp_info": {"server_id": "filesystem"},
+                }
+            ],
+            "error": None,
+            "message": "Successfully retrieved tools",
+        }
+    )
+    assert result == {
+        "tools": [
+            {
+                "name": "read_file",
+                "title": None,
+                "description": None,
+                "inputSchema": input_schema,
+                "outputSchema": output_schema,
+                "annotations": None,
+                "mcp_info": {"server_id": "filesystem"},
+            }
+        ],
+        "error": None,
+        "message": "Successfully retrieved tools",
+    }
+
+
 @pytest.mark.asyncio
 async def test_connected_mcp_call_refuses_caller_routing_fields():
     payload = b'{"server_id":"server","name":"tool","metadata":{"api_key":"override"}}'

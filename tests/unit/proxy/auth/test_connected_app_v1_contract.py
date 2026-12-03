@@ -61,10 +61,16 @@ def test_agent_listing_has_native_array_envelope_and_only_projected_fields():
 
 def test_connected_mcp_list_omits_backend_metadata_and_skills_keep_native_envelope():
     server = {"server_id": "weather", "server_name": "Weather", "alias": None}
-    tool = {"name": "forecast", "inputSchema": {"type": "object"}, "mcp_info": server}
+    tool = {
+        "name": "forecast",
+        "inputSchema": {"type": "object"},
+        "outputSchema": {"type": "object"},
+        "mcp_info": server,
+    }
     reply = {"tools": [tool], "error": None, "message": "Successfully retrieved tools"}
     tools = _validator("MCPToolListResponse")
     tools.validate(reply)
+    assert not tools.is_valid({**reply, "tools": [{key: value for key, value in tool.items() if key != "inputSchema"}]})
     assert not tools.is_valid({**reply, "tools": [{**tool, "mcp_info": {**server, "url": "https://backend.test"}}]})
     _validator("MCPCallResponse").validate({"content": [{"type": "text", "text": "Rain"}], "isError": False})
     _validator("SkillHubList").validate({"skills": [], "count": 0, "next_offset": None, "tags": []})

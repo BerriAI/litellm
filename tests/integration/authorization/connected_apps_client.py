@@ -328,10 +328,12 @@ def run(
             listing = check(http.get(list_path, headers=headers("GET", list_path, access)), 200).json()
             assert set(listing) == {"tools", "error", "message"} and listing["error"] is None
             assert listing["tools"] and all(
-                tool["mcp_info"]["server_id"] == "qualification-filesystem"
+                isinstance(tool["inputSchema"], dict)
+                and tool["mcp_info"]["server_id"] == "qualification-filesystem"
                 and set(tool["mcp_info"]) <= {"server_id", "server_name", "alias"}
                 for tool in listing["tools"]
             )
+            logger.info("Connected filesystem MCP tools with inputSchema: %d", len(listing["tools"]))
             tools = {tool["name"].rsplit("-", 1)[-1]: tool["name"] for tool in listing["tools"]}
             target = filesystem / f"{installation}.txt"
             denied_target = filesystem / f"{installation}-denied.txt"
