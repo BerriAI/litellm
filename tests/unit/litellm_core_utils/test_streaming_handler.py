@@ -3150,6 +3150,65 @@ async def test_gemini_stream_reset_after_both_candidates_finish_ends_cleanly(
     assert received[-1].choices[0].finish_reason == "stop"
 
 
+def _openai_choice_chunk(index: int, content: str | None, finish_reason: Literal["stop"] | None) -> ChatCompletionChunk:
+    return ChatCompletionChunk.model_validate(
+        {
+            "id": "chatcmpl-cut",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-5.4-mini",
+            "choices": [{"index": index, "delta": {"content": content}, "finish_reason": finish_reason}],
+        }
+    )
+
+
+def _two_openai_choices_then_connection_reset(finished: Sequence[int]) -> Iterator[ChatCompletionChunk]:
+    yield _openai_choice_chunk(0, "A", None)
+    yield _openai_choice_chunk(1, "B", None)
+    yield from (_openai_choice_chunk(index, None, "stop") for index in finished)
+    raise httpx.ReadError("Response payload is not completed")
+
+
+def _openai_two_choice_stream_cut_after(
+    finished: Sequence[int], logging_obj: Logging, sync_stream: bool
+) -> CustomStreamWrapper:
+    chunks: Final = _two_openai_choices_then_connection_reset(finished)
+    return CustomStreamWrapper(
+        completion_stream=chunks if sync_stream else _as_async(chunks),
+        model="gpt-5.4-mini",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_openai_two_choice_stream_reset_after_only_one_finishes_still_fails(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    wrapper: Final = _openai_two_choice_stream_cut_after((0,), logging_obj, sync_stream)
+
+    with pytest.raises(MidStreamFallbackError, match="Response payload is not completed"):
+        await _drain(wrapper, sync_stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_openai_two_choice_stream_reset_after_both_finish_ends_cleanly(
+    sync_stream: bool, logging_obj: Logging
+) -> None:
+    wrapper: Final = _openai_two_choice_stream_cut_after((0, 1), logging_obj, sync_stream)
+
+    received: Final = list(wrapper) if sync_stream else [chunk async for chunk in wrapper]
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in received))
+    assert {index: "".join(c.delta.content or "" for c in choices if c.index == index) for index in (0, 1)} == {
+        0: "A",
+        1: "B",
+    }
+    assert received[-1].choices[0].finish_reason == "stop"
+
+
 def test_streaming_handler_with_created_time_propagation(
     initialized_custom_stream_wrapper: CustomStreamWrapper, logging_obj: Logging
 ):

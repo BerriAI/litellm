@@ -2494,9 +2494,9 @@ class CustomStreamWrapper:
         return model_response
 
     def _upstream_finished_every_choice(self) -> bool:
-        return self.received_finish_reason is not None or (
-            bool(self.received_finish_reasons) and self.streamed_choice_indices.issubset(self.received_finish_reasons)
-        )
+        if self.streamed_choice_indices:
+            return self.streamed_choice_indices.issubset(self.received_finish_reasons)
+        return self.received_finish_reason is not None
 
     def _warn_connection_lost_after_finish(self, error: httpx.HTTPError) -> None:
         verbose_logger.warning(
