@@ -18,8 +18,14 @@ export function LensExclusions({ adminId }: { adminId: string }) {
   const queryClient = useQueryClient();
   const [userId, setUserId] = useState("");
   const queryKey = ["lens-privacy", "exclusions", adminId];
-  const loadPage = async ({ pageParam, signal }: { pageParam: string | undefined; signal: AbortSignal }) =>
-    (await backgroundFetchClient.GET(exclusionsPath, { params: { query: { cursor: pageParam } }, signal })).data;
+  const loadPage = async ({ pageParam, signal }: { pageParam: string | undefined; signal: AbortSignal }) => {
+    const { data } = await backgroundFetchClient.GET(exclusionsPath, {
+      params: { query: { cursor: pageParam } },
+      signal,
+    });
+    if (!data) throw new Error(t("lensPrivacy.loadExclusionsFailed"));
+    return data;
+  };
   const queryOptions = {
     queryKey,
     initialPageParam: undefined as string | undefined,
