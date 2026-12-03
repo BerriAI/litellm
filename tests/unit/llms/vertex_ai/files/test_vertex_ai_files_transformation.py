@@ -27,7 +27,7 @@ from litellm.llms.base_llm.files.transformation import BaseFileUploadStream
 from litellm.llms.vertex_ai.files.transformation import (
     VertexAIFilesConfig,
     _get_litellm_batch_custom_id_from_labels,
-    _openai_batch_jsonl_entry_to_vertex_rows,
+    _openai_batch_jsonl_entry_to_vertex_line,
     _sanitize_gcp_label_value,
 )
 from litellm.types.llms.openai import HttpxBinaryResponseContent, OpenAIFileObject
@@ -1049,7 +1049,7 @@ def _wrap_entries(openai_jsonl_content):
     return [
         row
         for entry in openai_jsonl_content
-        for row in _openai_batch_jsonl_entry_to_vertex_rows(entry, cfg._map_openai_to_vertex_params)
+        for row in _openai_batch_jsonl_entry_to_vertex_line(entry, cfg._map_openai_to_vertex_params).rows
     ]
 
 
@@ -2253,7 +2253,7 @@ class TestVertexClaudeBatch:
             "body": {"model": "claude-sonnet-4-6", "input": "hi"},
         }
         with pytest.raises(VertexAIError) as exc_info:
-            _openai_batch_jsonl_entry_to_vertex_rows(entry, VertexAIFilesConfig()._map_openai_to_vertex_params)
+            _openai_batch_jsonl_entry_to_vertex_line(entry, VertexAIFilesConfig()._map_openai_to_vertex_params)
         assert exc_info.value.status_code == 400
 
     def test_claude_output_rows_become_openai_batch_rows(self, config):
@@ -3035,6 +3035,111 @@ def _chat_entry_with_tool(custom_id: str, name: str, parameters: Mapping[str, ob
             "tools": [{"type": "function", "function": {"name": name, "parameters": parameters}}],
         },
     }
+
+
+def _string_properties_schema(*names: str) -> Mapping[str, object]:
+    return {"type": "object", "properties": {name: {"type": "string"} for name in names}}
+
+
+def _upload_status(config: VertexAIFilesConfig, entry: Mapping[str, object]) -> int:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    try:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [entry])
+    except VertexAIError as e:
+        return e.status_code
+    return 200
+
+
+def test_json_schema_keys_differing_only_in_case_across_rows_answer_400(config: VertexAIFilesConfig) -> None:
+    """Vertex loads every row of a batch file into one BigQuery table, so `name` on one row and `Name` on another
+    failed the whole batch at import with "Duplicate(Case Insensitive) field names: name and Name" and errors=None"""
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    entries: Final = [
+        _schema_entry(_string_properties_schema("name")),
+        _schema_entry(_string_properties_schema("city")),
+        _schema_entry(_string_properties_schema("Name")),
+    ]
+
+    with pytest.raises(VertexAIError, match=r"^Batch input file line 3 .*keys \['Name'\].*\['name'\]") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+    assert exc_info.value.status_code == 400
+
+
+def test_rows_spelling_a_column_one_way_or_putting_a_case_variant_elsewhere_reach_vertex(
+    config: VertexAIFilesConfig,
+) -> None:
+    schemas: Final = (
+        _string_properties_schema("name"),
+        _string_properties_schema("name", "city"),
+        {"type": "object", "properties": {"home": _string_properties_schema("Name")}},
+    )
+
+    rows: Final = _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema) for schema in schemas])
+
+    assert [_request_of(row)["generation_config"]["response_json_schema"] for row in rows] == list(schemas)
+
+
+def test_one_400_names_every_line_with_a_key_bigquery_refuses(config: VertexAIFilesConfig) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    names: Final = ("ok", "@type", "ok", "@type", "a.b")
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_string_properties_schema(name)) for name in names])
+    problems: Final = exc_info.value.message.splitlines()
+    assert exc_info.value.status_code == 400
+    assert [problem.split(":")[0] for problem in problems] == [
+        "Batch input file lines 2, 4 could not be converted to a Vertex AI request",
+        "Batch input file line 5 could not be converted to a Vertex AI request",
+    ]
+    assert "keys ['@type']" in problems[0]
+    assert "keys ['a.b']" in problems[1]
+
+
+@pytest.mark.parametrize(
+    ("names", "listed"),
+    [
+        (("@type",) * 25, ["Batch input file lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10"]),
+        (tuple(f"@key{index}" for index in range(12)), [f"Batch input file line {line}" for line in range(1, 11)]),
+    ],
+    ids=["one_problem_on_many_lines", "many_problems"],
+)
+def test_a_400_for_many_bad_lines_stays_short_and_counts_the_lines_it_does_not_list(
+    config: VertexAIFilesConfig, names: tuple[str, ...], listed: list[str]
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_string_properties_schema(name)) for name in names])
+    problems: Final = exc_info.value.message.splitlines()
+    assert [problem.split(" could not be converted")[0] for problem in problems[:-1]] == listed
+    assert problems[-1] == (
+        f"Batch input file has {len(names) - 10} more lines that could not be converted to a Vertex AI request"
+    )
+
+
+def test_long_keys_bigquery_refuses_are_not_kept_in_memory_after_their_uploads_fail(
+    config: VertexAIFilesConfig,
+) -> None:
+    import gc
+    import tracemalloc
+
+    def long_key_entry(index: int) -> Mapping[str, object]:
+        return _schema_entry(_string_properties_schema(f"{index}" + "k" * 1_000_000))
+
+    assert _upload_status(config, long_key_entry(0)) == 400
+    tracemalloc.start()
+    try:
+        statuses: Final = tuple(_upload_status(config, long_key_entry(index)) for index in range(1, 6))
+        gc.collect()
+        retained: Final = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+
+    assert statuses == (400,) * 5
+    assert retained < 1_000_000
 
 
 def _tool_history_entry(arguments: Mapping[str, object]) -> Mapping[str, object]:
