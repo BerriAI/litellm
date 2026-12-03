@@ -66,7 +66,7 @@ proxy = [
     "uvicorn>=0.33.0,<1.0",
     "granian>=2.7.4,<3.0; python_version < '3.15'",
     "granian>=2.8.0,<3.0; python_version >= '3.15'",
-    "uvloop>=0.22.1,<1.0; sys_platform != 'win32'",
+    "uvloop>=0.23.0,<1.0; sys_platform != 'win32'",
     "fastapi>=0.136.3,<1.0",
     "opentelemetry-api==1.45.2",
     "opentelemetry-sdk==1.45.2",
@@ -122,6 +122,7 @@ cli = [
     "InquirerPy>=0.3.4,<1.0",
     "keyring>=25.6.0,<26.0",
     "tomlkit>=0.13.3,<1.0",
+    "truststore>=0.10.4,<1.0",
 ]
 extra_proxy = [
     "prisma>=0.11.0,<1.0",
@@ -268,7 +269,7 @@ e2e-dev = [
     "mcp>=2.3.0,<3",
 ]
 admin-mcp = [
-    "litellm-admin-mcp @ https://github.com/BerriAI/liteadmin-mcp/archive/31fb096904ae05684c0779110a93b135b5601182.tar.gz#sha256=5803a20a00a18177f4591706956f31be311879543049b8b38143ad90bb1cb0a6 ; python_version >= '3.12'",
+    "litellm-admin-mcp @ https://github.com/BerriAI/liteadmin-mcp/archive/fcd6f9cb64d84a2ed6d3ff2d37741b2806f039fa.tar.gz#sha256=4b79452473363ed7b88442a0e9f2d202f4860e0dd14fda36e237357c4e395aed ; python_version >= '3.12'",
 ]
 proxy-dev = [
     "sqlalchemy==2.0.49",

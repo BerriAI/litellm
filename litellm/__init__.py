@@ -706,6 +706,7 @@ nvidia_nim_models: Set[str] = set()
 nvidia_riva_models: Set[str] = set()
 gnani_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 soniox_models: Set[str] = set()
+zoom_ai_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 sambanova_models: Set[str] = set()
 scaledown_models: Final[Set[str]] = set()  # Price reloads update this registry through existing references.
 sambanova_embedding_models: Set[str] = set()
@@ -887,6 +888,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "nvidia_riva": nvidia_riva_models,
             "gnani": gnani_models,
             "soniox": soniox_models,
+            "zoom_ai": zoom_ai_models,
             "sambanova": sambanova_models,
             "scaledown": scaledown_models,
             "sambanova-embedding-models": sambanova_embedding_models,
@@ -1199,6 +1201,7 @@ def _known_models() -> frozenset[str]:
         | nvidia_riva_models
         | gnani_models
         | soniox_models
+        | zoom_ai_models
         | sambanova_models
         | scaledown_models
         | azure_text_models
@@ -1337,6 +1340,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "nvidia_riva": nvidia_riva_models,
         "gnani": gnani_models,
         "soniox": soniox_models,
+        "zoom_ai": zoom_ai_models,
         "sambanova": sambanova_models | sambanova_embedding_models,
         "scaledown": scaledown_models,
         "novita": novita_models,
@@ -1566,7 +1570,6 @@ from .exceptions import (
     ModelNotMappedError as ModelNotMappedError,
 )
 from .budget_manager import BudgetManager
-from .router import Router
 from .assistants.main import *
 from .batches.main import *
 from .images.main import *
@@ -1628,7 +1631,6 @@ from .tool_loop import ToolLoopMaxRoundsExceeded, arun_tool_loop, run_tool_loop
 from .search.main import *
 from .responses.main import _aresponses_websocket
 
-from .files.main import *
 from .vector_store_files.main import (
     acreate as avector_store_file_create,
     adelete as avector_store_file_delete,
@@ -1707,6 +1709,7 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 if TYPE_CHECKING:
     from . import fine_tuning as fine_tuning
+    from .router import Router as Router
     from . import anthropic_interface as anthropic
     from . import anthropic_interface as anthropic_interface
     from . import guardrails as guardrails
@@ -1714,6 +1717,38 @@ if TYPE_CHECKING:
     from .messages.dispatch import (
         anthropic_messages as anthropic_messages,
         anthropic_messages_handler as anthropic_messages_handler,
+    )
+    from .files.main import (
+        AzureOpenAIFilesAPI as AzureOpenAIFilesAPI,
+        BedrockFilesHandler as BedrockFilesHandler,
+        FILE_CONTENT_STREAMING_PROVIDERS as FILE_CONTENT_STREAMING_PROVIDERS,
+        FileContentProvider as FileContentProvider,
+        FileContentStreamingResponse as FileContentStreamingResponse,
+        FileContentStreamingResult as FileContentStreamingResult,
+        FileCreateProvider as FileCreateProvider,
+        FileDeleteProvider as FileDeleteProvider,
+        FileDeleted as FileDeleted,
+        FileListProvider as FileListProvider,
+        FileRetrieveProvider as FileRetrieveProvider,
+        OpenAIFilesAPI as OpenAIFilesAPI,
+        acreate_file as acreate_file,
+        afile_content as afile_content,
+        afile_delete as afile_delete,
+        afile_list as afile_list,
+        afile_retrieve as afile_retrieve,
+        azure_files_instance as azure_files_instance,
+        bedrock_files_instance as bedrock_files_instance,
+        create_file as create_file,
+        file_content as file_content,
+        file_content_streaming as file_content_streaming,
+        file_delete as file_delete,
+        file_list as file_list,
+        file_retrieve as file_retrieve,
+        get_azure_credentials as get_azure_credentials,
+        is_xai_batch_results_id as is_xai_batch_results_id,
+        openai_files_instance as openai_files_instance,
+        uuid_module as uuid_module,
+        xai_batch_results_instance as xai_batch_results_instance,
     )
     from .fine_tuning.main import (
         acancel_fine_tuning_job as acancel_fine_tuning_job,

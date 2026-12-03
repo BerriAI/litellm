@@ -8597,6 +8597,7 @@ async def test_resolve_active_litellm_key_db_outage_is_unavailable(proxy_globals
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.mcp_server.bridge_token_flow import (
         _resolve_active_litellm_key,
+        resolve_mcp_request_auth,
     )
 
     rust_auth_stores.key.rows[hash_token("sk-during-outage")] = ConnectionError("connection refused")
@@ -8606,6 +8607,10 @@ async def test_resolve_active_litellm_key_db_outage_is_unavailable(proxy_globals
 
     request = _token_request({"x-litellm-api-key": "sk-during-outage"})
     assert await _resolve_active_litellm_key(request) == "unavailable"
+    assert await resolve_mcp_request_auth(request) is None
+    with pytest.raises(HTTPException) as unavailable:
+        await resolve_mcp_request_auth(request, report_outages=True)
+    assert unavailable.value.status_code == 503
 
 
 @pytest.mark.asyncio
@@ -12315,7 +12320,7 @@ def test_gateway_authorize_requires_live_browser_session(
     else:
         assert response.status_code == 303, response.text
         assert urlparse(response.headers["location"]).path == (
-            "/ui/connect" if session_state == "valid" else "/sso/key/generate"
+            "/ui/connect/" if session_state == "valid" else "/sso/key/generate"
         )
 
 
@@ -12538,7 +12543,7 @@ def test_root_discovery_origin_authorizes_mcp_session(monkeypatch, redirect_uri,
     )
     assert response.status_code == 303
     target = urlparse(response.headers["location"])
-    assert target.path == ("/ui/connect" if signed_in else "/sso/key/generate")
+    assert target.path == ("/ui/connect/" if signed_in else "/sso/key/generate")
     if signed_in:
         flow = parse_qs(target.query)["connect_flow"][0]
         described = client.get("/authorize/flow", params={"flow": flow})
