@@ -23,6 +23,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.router_api import ChangeSet
 from litellm.router_rust.core import RustCore
@@ -1061,6 +1062,70 @@ async def test_stream_ttft_miss_runs_the_failure_callbacks(
     router: Final = _ttft_router(messages=endpoint == "messages")
     assert await _ttft_answer_text(router, endpoint, litellm_logging_obj=request_logging("primary")) == "fallback"
     await stream_clock.elapse(1.0)
+    assert failure_log.failures == (("ttft-primary", "Timeout"),)
+
+
+class _TTFTSuccessLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.successes: tuple[tuple[object, object, object], ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
+        self.successes = (
+            *self.successes,
+            (payload.get("model_id"), payload.get("prompt_tokens"), payload.get("completion_tokens")),
+        )
+
+
+def _ttft_messages_answer(text: str, input_tokens: int) -> tuple[bytes, bytes]:
+    opening: Final = _ttft_anthropic_frame(
+        "message_start",
+        message={
+            "id": f"msg-{text}",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "usage": {"input_tokens": input_tokens, "output_tokens": 1},
+        },
+    )
+    rest: Final = (
+        _ttft_anthropic_frame("content_block_start", index=0, content_block={"type": "text", "text": ""})
+        + _ttft_anthropic_frame("content_block_delta", index=0, delta={"type": "text_delta", "text": text})
+        + _ttft_anthropic_frame("content_block_stop", index=0)
+        + _ttft_anthropic_frame("message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 7})
+        + _ttft_anthropic_frame("message_stop")
+    )
+    return opening, rest
+
+
+@pytest.mark.asyncio
+async def test_stream_ttft_miss_after_message_start_logs_only_the_fallback_success(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log: Final = _TTFTSuccessLog()
+    failure_log: Final = _TTFTFailureLog()
+    monkeypatch.setattr(litellm, "_async_success_callback", [success_log])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [failure_log])
+    primary_opening, primary_rest = _ttft_messages_answer("primary", 500)
+    fallback_opening, fallback_rest = _ttft_messages_answer("fallback", 50)
+
+    async def opens_then_stalls(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_TTFTByteStream(stream_clock, ((0.0, primary_opening), (0.3, primary_rest))))
+
+    _ = respx_mock.post("https://ttft.invalid/v1/messages").mock(
+        side_effect=[opens_then_stalls, httpx.Response(200, content=fallback_opening + fallback_rest)]
+    )
+    router: Final = _ttft_router(messages=True)
+    assert await _ttft_answer_text(router, "messages", litellm_logging_obj=request_logging("primary")) == "fallback"
+    await stream_clock.elapse(1.0)
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert success_log.successes == (("ttft-fallback", 50, 7),)
     assert failure_log.failures == (("ttft-primary", "Timeout"),)
 
 

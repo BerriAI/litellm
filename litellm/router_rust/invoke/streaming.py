@@ -78,7 +78,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, first_output_read
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.surface.health import failure_already_logged, logged_call
@@ -351,7 +351,7 @@ async def _anext_before(
     """``items``' next item, or the router's expiry once ``deadline`` passes first. Any other error,
     a provider's own ``TimeoutError`` included, propagates unchanged."""
     scope: Final = anyio.CancelScope(deadline=deadline)
-    with scope:
+    with first_output_read(scope), scope:
         return await items.__anext__()
     raise expired()
 
