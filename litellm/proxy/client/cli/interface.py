@@ -7,6 +7,7 @@ from typing import Final, TypeAlias
 import click
 
 from .commands.auth import cli_context_obj, context_secret_vault
+from .presentation import ACCENT, show_banner
 
 ShellScope: TypeAlias = tuple[str, ...]
 SHELL_WORD: Final = re.compile(r"""(?P<prefix>[\w-]+=)?(?P<quoted>"[^"]*"|'[^']*')(?P<rest>\S*)|\S+""")
@@ -15,16 +16,8 @@ OPENING_QUOTE: Final = re.compile(r"""(?:[\w-]+=)?["']""")
 
 def styled_prompt(scope: ShellScope = ()) -> str:
     label: Final = " ".join(scope) if scope else "lite"
-    click.echo(f"{click.style(label, bold=True)} {click.style('>', fg='bright_cyan', bold=True)} ", nl=False)
+    click.echo(f"{click.style(label, bold=True)} {click.style('>', fg=ACCENT, bold=True)} ", nl=False)
     return input().strip()
-
-
-def _show_cli_mark() -> None:
-    click.echo()
-    click.secho("  ██", fg="bright_blue")
-    click.echo(f"{click.style('  ██', fg='bright_cyan')}    {click.style('LiteLLM', bold=True)}")
-    click.echo(f"{click.style('  ████', fg='bright_cyan')}  {click.style('Gateway console', dim=True)}")
-    click.echo()
 
 
 def show_commands():
@@ -62,10 +55,8 @@ def show_commands():
 
 
 def setup_shell(ctx: click.Context) -> None:
-    _show_cli_mark()
-    base_url: Final = cli_context_obj(ctx).get("base_url")
-    click.echo(f"  {click.style('Gateway', dim=True)}  {base_url}")
-    click.echo(f"  {click.style('Start', dim=True)}    models list   |   configure   |   help")
+    show_banner("Gateway console", cli_context_obj(ctx).get("base_url"))
+    click.echo(f"  {click.style('Start', dim=True)}    login   |   models list   |   configure   |   help")
     click.echo()
 
 
@@ -80,7 +71,7 @@ def handle_special_commands(user_input: str) -> bool:
         return True
     elif user_input.lower() == "clear":
         click.clear()
-        _show_cli_mark()
+        show_banner("Gateway console")
         show_commands()
         return True
 

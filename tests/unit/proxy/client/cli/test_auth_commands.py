@@ -1953,7 +1953,7 @@ class TestPkceLoginCommand:
 
         assert result.exit_code == 0, result.output
         assert "Login successful!" in result.output
-        assert "JWT Token: sk-cli-fresh..." in result.output
+        assert "JWT Token:" not in result.output
         sso_start.assert_not_called()
         assert run.call_args.args[0] == f"{PKCE_BASE_URL}/"
         saved = save.call_args.args[0]
@@ -1966,6 +1966,57 @@ class TestPkceLoginCommand:
         assert saved["resource"] == PKCE_BASE_URL
         assert saved["user_id"] == "u1"
         assert saved["team_id"] == "team-b"
+
+    def test_terminal_login_offers_tools_and_launches_antigravity_with_the_selected_gateway_model(self):
+        from litellm.proxy.client.cli.commands import antigravity_setup
+        from litellm.proxy.client.cli.presentation import inquirer
+
+        api_key = _pkce_credential().access_token
+        mock_response = requests.Response()
+        mock_response.status_code = 200
+        mock_response._content = b'{"data":[{"id":"other"},{"id":"gemini-team"}]}'
+        with (
+            patch("litellm.proxy.client.cli.commands.auth.interactive_terminal", return_value=True),
+            patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
+            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()),
+            patch.object(inquirer, "select") as picker,
+            patch.object(antigravity_setup.requests, "get", return_value=mock_response) as models,
+            patch.object(antigravity_setup.subprocess, "run") as launch,
+        ):
+            picker.return_value.execute.side_effect = ["antigravity", "back", "antigravity", "gateway", "0"]
+            launch.return_value.returncode = 0
+            result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
+
+        assert result.exit_code == 0, result.output
+        assert api_key not in result.output
+        assert [
+            (call.kwargs["message"], [choice.value for choice in call.kwargs["choices"]])
+            for call in picker.call_args_list
+        ] == [
+            ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("Choose your Gemini model on the gateway", ["0", "1", "back"]),
+        ]
+        assert [choice.name for choice in picker.call_args.kwargs["choices"]] == ["gemini-team", "other", "‹  Back"]
+        models.assert_called_once_with(
+            f"{PKCE_BASE_URL}/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=10,
+            allow_redirects=False,
+        )
+        assert launch.call_args.args == (("agy",),)
+        env = launch.call_args.kwargs["env"]
+        assert tuple(
+            env[name]
+            for name in (
+                "AGY_LLM_GATEWAY_URL",
+                "AGY_LLM_GATEWAY_API_KEY",
+                "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+                "AGY_LLM_GATEWAY_MODELS",
+            )
+        ) == (PKCE_BASE_URL, api_key, "genai", "gemini-team")
 
     def test_pkce_login_failure_is_reported_and_nothing_is_saved(self):
         from litellm.proxy.client.cli.commands.pkce_login import PkceFailure

@@ -9,7 +9,8 @@ from InquirerPy import inquirer
 
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
-from .antigravity_setup import launch_antigravity
+from ..presentation import interactive_terminal
+from .antigravity_setup import choose_antigravity_auth, choose_antigravity_model, launch_antigravity
 from .auth import CliContextObj
 from .claude_settings import (
     ClaudeSettingsError,
@@ -195,11 +196,16 @@ def configure_antigravity(
     agy_args: tuple[str, ...],
 ) -> None:
     """Choose Antigravity authentication. Pass extra agy arguments after --."""
-    if auth is None:
+    terminal: Final = interactive_terminal()
+    if auth is None and not terminal:
         click.secho("Antigravity setup", fg="bright_cyan", bold=True)
         click.echo("  gateway       Use a LiteLLM key. Subscription quota does not apply.")
         click.echo("  subscription  Keep Google sign-in and your included quota. Calls stay direct.")
-    mode: Final = auth or click.prompt("Antigravity auth", type=click.Choice(("gateway", "subscription")))
+    mode: Final = auth or (
+        choose_antigravity_auth()
+        if terminal
+        else click.prompt("Antigravity auth", type=click.Choice(("gateway", "subscription")))
+    )
     if mode == "subscription":
         click.echo(
             "No settings or credentials changed. Start agy with Google sign-in to keep your Antigravity subscription "
@@ -215,8 +221,11 @@ def configure_antigravity(
     )
     supplied_key: Final = settings.get("api_key")
     key: Final = supplied_key if supplied_key is not None else click.prompt("LiteLLM virtual key", hide_input=True)
-    selected_model: Final = model or click.prompt("Gemini model name on the gateway")
-    launch_antigravity(url, key, selected_model, agy_args)
+    selected_model: Final = model or (
+        choose_antigravity_model(url, key) if terminal else click.prompt("Gemini model name on the gateway")
+    )
+    if selected_model is not None:
+        launch_antigravity(url, key, selected_model, agy_args)
 
 
 @reconfigure_group.command(name="claude")

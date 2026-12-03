@@ -34,7 +34,7 @@ def test_welcome_shows_the_configured_gateway_and_keeps_the_command_catalog_behi
     assert welcome.exit_code == help_screen.exit_code == 0
     assert "Gateway console" in welcome.output
     assert GATEWAY in welcome.output
-    assert "models list   |   configure   |   help" in welcome.output
+    assert "login   |   models list   |   configure   |   help" in welcome.output
     assert "lite > " in welcome.output
     assert "Available commands:" not in welcome.output
     assert "Set up Claude Code, Codex, or Antigravity" in help_screen.output
