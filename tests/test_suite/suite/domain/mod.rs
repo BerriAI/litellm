@@ -81,6 +81,7 @@ mod smart_complexity;
 mod smart_quality;
 mod smart_routing_profile;
 mod smart_semantic;
+mod shadow_replay;
 mod smart_session_rules;
 mod state_key;
 mod state_lifecycle;
