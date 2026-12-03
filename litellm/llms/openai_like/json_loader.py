@@ -96,6 +96,9 @@ class SimpleProviderConfig:
             if "model_base_urls" in data
             else MappingProxyType({})
         )
+        self.messages_base_url: Final[str | None] = (
+            _STR_ADAPTER.validate_python(data["messages_base_url"]) if "messages_base_url" in data else None
+        )
         self.model_special_handling: Final[Mapping[str, Mapping[str, bool]]] = (
             _MODEL_SPECIAL_HANDLING_ADAPTER.validate_python(data["model_special_handling"])
             if "model_special_handling" in data
@@ -112,6 +115,9 @@ class SimpleProviderConfig:
         if model is None:
             return self.base_url
         return self.model_base_urls.get(model.removeprefix(f"{self.slug}/"), self.base_url)
+
+    def default_messages_base_url(self, model: str | None) -> str:
+        return self.messages_base_url or self.default_base_url(model)
 
     def special_handling_for(self, model: str) -> Mapping[str, bool]:
         key: Final = _matching_model_key(self.model_special_handling, model.removeprefix(f"{self.slug}/"))
