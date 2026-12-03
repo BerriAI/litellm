@@ -14,7 +14,6 @@ from typing import Final
 
 import httpx
 import openai
-import pytest
 from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import read_rows
 from integration._support.responses_vendor import same_response
@@ -36,8 +35,8 @@ COMPACT_USAGE: Final[Mapping[str, JsonValue]] = MappingProxyType(
         "total_tokens": 10,
     }
 )
-INPUT_COST_PER_TOKEN: Final = 0.001
-OUTPUT_COST_PER_TOKEN: Final = 0.002
+# gpt-5 bills 1.25e-06 per input token and 1e-05 per output token
+COMPACT_COST: Final = 7 * 1.25e-06 + 3 * 1e-05
 JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 PROXY_WORKERS: Final = max(1, int(os.environ.get("INTEGRATION_PROXY_WORKERS", "1")))
 SPEND_MARKER_HEADER: Final = "x-litellm-spend-logs-metadata"
@@ -223,13 +222,7 @@ class Tenants:
 
 
 def deployment(scenario: Scenario, wire: Wire) -> str:
-    model: Final = scenario.model(
-        model=f"openai/{MODEL}",
-        api_key=API_KEY,
-        api_base=f"{wire.url}/v1",
-        input_cost_per_token=INPUT_COST_PER_TOKEN,
-        output_cost_per_token=OUTPUT_COST_PER_TOKEN,
-    )
+    model: Final = scenario.model(model=f"openai/{MODEL}", api_key=API_KEY, api_base=f"{wire.url}/v1")
     wait_for_worker_readiness(scenario.gateway, model, 1, PROXY_WORKERS)
     return model
 
@@ -331,10 +324,7 @@ def assert_compacted(compacted: CompactedResponse, model: str, text: str) -> Non
                 "encrypted_content": COMPACT_STATE,
             }
         ],
-        "usage": {
-            **COMPACT_USAGE,
-            "cost": pytest.approx(7 * INPUT_COST_PER_TOKEN + 3 * OUTPUT_COST_PER_TOKEN),
-        },
+        "usage": {**COMPACT_USAGE, "cost": COMPACT_COST},
     }, compacted.model_dump_json()
 
 
