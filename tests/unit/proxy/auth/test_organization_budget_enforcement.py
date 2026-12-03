@@ -23,7 +23,15 @@ from litellm.proxy._types import (
     LiteLLM_TeamTable,
     UserAPIKeyAuth,
 )
+from litellm.caching.caching import DualCache
+from litellm.proxy import proxy_server
+from litellm.proxy._types import LiteLLM_ProjectTableCachedObj, LiteLLM_TagTable, Litellm_EntityType
+from litellm.proxy.auth import auth_checks
 from litellm.proxy.auth.auth_checks import common_checks
+from litellm.proxy.hooks.model_max_budget_limiter import (
+    PROXY_VirtualKeyModelMaxBudgetLimiter,
+    model_budget_spend_cache_key,
+)
 from litellm.proxy.utils import ProxyLogging
 
 
@@ -347,3 +355,87 @@ async def test_both_team_and_org_budget_enforced():
                 assert "Organization" in str(exc_info.value.message)
                 assert exc_info.value.current_cost == 150.0
                 assert exc_info.value.max_budget == 100.0
+
+
+@pytest.mark.parametrize(
+    ("scope", "entity_type", "refusal"),
+    [
+        ("organization", Litellm_EntityType.ORGANIZATION, "LiteLLM Organization: org-1"),
+        ("project", Litellm_EntityType.PROJECT, "LiteLLM Project: project-1"),
+        ("tag", Litellm_EntityType.TAG, "LiteLLM Tag: tag-1"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_spent_model_max_budget_on_an_organization_project_or_tag_blocks_only_that_model(
+    scope: str, entity_type: Litellm_EntityType, refusal: str, monkeypatch: pytest.MonkeyPatch
+):
+    model_max_budget = {"gpt-4": {"budget_limit": 0.5, "time_period": "1d"}}
+    budget_table = LiteLLM_BudgetTable(model_max_budget=model_max_budget)
+    entity_id = {"organization": "org-1", "project": "project-1", "tag": "tag-1"}[scope]
+    limiter = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(
+            entity_type=entity_type, entity_id=entity_id, budget_model="gpt-4", budget_duration="1d"
+        ),
+        value=0.75,
+    )
+    monkeypatch.setattr(proxy_server, "model_max_budget_limiter", limiter)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(
+        auth_checks,
+        "get_org_object",
+        AsyncMock(
+            return_value=LiteLLM_OrganizationTable(
+                organization_id="org-1",
+                budget_id="budget-1",
+                models=[],
+                created_by="test",
+                updated_by="test",
+                litellm_budget_table=budget_table if scope == "organization" else None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        auth_checks,
+        "get_tag_objects_batch",
+        AsyncMock(
+            return_value={
+                "tag-1": LiteLLM_TagTable(tag_name="tag-1", litellm_budget_table=budget_table if scope == "tag" else None)
+            }
+        ),
+    )
+    proxy_logging = MagicMock(spec=ProxyLogging)
+    proxy_logging.budget_alerts = AsyncMock()
+    request = MagicMock()
+    request.url.path = "/v1/chat/completions"
+
+    async def call(model: str) -> UserAPIKeyAuth:
+        valid_token = UserAPIKeyAuth(token="hashed-token", team_id="team-1")
+        await common_checks(
+            request_body={"model": model, "metadata": {"tags": ["tag-1"]}},
+            team_object=LiteLLM_TeamTable(team_id="team-1", organization_id="org-1"),
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/chat/completions",
+            llm_router=None,
+            proxy_logging_obj=proxy_logging,
+            valid_token=valid_token,
+            request=request,
+            project_object=LiteLLM_ProjectTableCachedObj(
+                project_id="project-1", team_id="team-1", litellm_budget_table=budget_table if scope == "project" else None
+            ),
+        )
+        return valid_token
+
+    with pytest.raises(litellm.BudgetExceededError, match=refusal) as exc_info:
+        await call("gpt-4")
+    assert (exc_info.value.current_cost, exc_info.value.max_budget) == (0.75, 0.5)
+
+    admitted = await call("gpt-4o-mini")
+    assert (
+        admitted.organization_model_max_budgets,
+        admitted.project_model_max_budgets,
+        admitted.tag_model_max_budgets,
+    ) == tuple({entity_id: model_max_budget} if scope == name else None for name in ("organization", "project", "tag"))

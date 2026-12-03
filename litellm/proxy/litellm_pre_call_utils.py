@@ -3504,6 +3504,13 @@ async def add_litellm_data_to_request(
     data[_metadata_variable_name][  # rebind-ok: adds member budget for spend tracking
         "user_api_key_team_member_model_max_budget"
     ] = user_api_key_dict.team_member_model_max_budget
+    data[_metadata_variable_name].update(  # rebind-ok: adds org, project, and tag model budgets for spend tracking
+        {
+            "user_api_key_organization_model_max_budgets": user_api_key_dict.organization_model_max_budgets,
+            "user_api_key_project_model_max_budgets": user_api_key_dict.project_model_max_budgets,
+            "user_api_key_tag_model_max_budgets": user_api_key_dict.tag_model_max_budgets,
+        }
+    )
     data[_metadata_variable_name].update(carried_budget_metadata(user_api_key_dict))
 
     data[_metadata_variable_name]["user_api_key_metadata"] = strip_callback_config(user_api_key_dict.metadata)
