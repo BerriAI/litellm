@@ -294,6 +294,12 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     def apply_user_semantic_cache_params(self, params: SemanticCacheParams | None) -> None:
         self.user_semantic_cache_params = params
 
+    def apply_user_model_max_budget(self, budget: Mapping[str, object] | None) -> None:
+        self.user_model_max_budget = budget
+
+    def apply_object_permission(self, permission: LiteLLM_ObjectPermissionTable | None) -> None:
+        self.object_permission = permission
+
     @model_validator(mode="before")
     @classmethod
     def check_api_key(cls, values: object) -> object:

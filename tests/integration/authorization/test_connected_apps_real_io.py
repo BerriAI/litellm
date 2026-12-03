@@ -14,7 +14,9 @@ import pytest
 import pytest_asyncio
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from litellm.proxy.auth.auth_checks import OrganizationNotFoundError, get_org_object_for_request
 from litellm.proxy.auth.connected_app_proofs import sha256_b64
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.connected_app_model_policy import read_model_policy, read_registry_rows, registry_generation
 from litellm.proxy.db.connected_app_tokens import (
     InvalidGrant,
@@ -34,6 +36,7 @@ from litellm.proxy.db.connected_apps import (
     PublicKey,
 )
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.database import Database
 from tests.integration._support.database import scratch_database
 
 if TYPE_CHECKING:
@@ -49,6 +52,44 @@ _CLIENT = "llmca_client_" + "A" * 43
 class Writer:
     def __init__(self, db: "Prisma") -> None:
         self.writer_db = db
+
+
+@pytest.mark.asyncio
+async def test_strict_organization_policy_reads_committed_primary_over_warm_cache(database: str) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    with psycopg.connect(database) as conn:
+        conn.execute(
+            """CREATE TABLE "LiteLLM_BudgetTable" (
+                   budget_id text PRIMARY KEY, budget_reset_count int NOT NULL DEFAULT 0,
+                   created_at timestamp NOT NULL DEFAULT now(), updated_at timestamp NOT NULL DEFAULT now(),
+                   created_by text NOT NULL DEFAULT 'owner', updated_by text NOT NULL DEFAULT 'owner');
+               CREATE TABLE "LiteLLM_OrganizationTable" (
+                   organization_id text PRIMARY KEY, organization_alias text, budget_id text, metadata jsonb,
+                   models text[], spend float, model_spend jsonb, object_permission_id text,
+                   created_by text NOT NULL, updated_by text NOT NULL);
+               INSERT INTO "LiteLLM_BudgetTable" VALUES ('budget');
+               INSERT INTO "LiteLLM_OrganizationTable" VALUES (
+                   'org', 'before', 'budget', '{}', '{}', 0, '{}', NULL, 'owner', 'owner');"""
+        )
+    prisma = PrismaClient(database_url=database, proxy_logging_obj=proxy_logging_obj)
+    db = await Database.open(prisma, database, None, writer_connections=2, reader_connections=0)
+    cache = UserApiKeyCache()
+    try:
+        before = await get_org_object_for_request("org", prisma, cache, None, None)
+        assert before is not None and before.organization_alias == "before"
+        with psycopg.connect(database) as conn:
+            conn.execute("""UPDATE "LiteLLM_OrganizationTable" SET organization_alias = 'after'""")
+        fresh = await get_org_object_for_request("org", prisma, cache, None, None, check_db_only=True)
+        assert fresh is not None and fresh.organization_alias == "after"
+        cached = await get_org_object_for_request("org", prisma, cache, None, None)
+        assert cached is not None and cached.organization_alias == "before"
+        with psycopg.connect(database) as conn:
+            conn.execute('DELETE FROM "LiteLLM_OrganizationTable"')
+        with pytest.raises(OrganizationNotFoundError, match="Referenced organization"):
+            await get_org_object_for_request("org", prisma, cache, None, None, check_db_only=True)
+    finally:
+        await db.aclose()
 
 
 @pytest.fixture

@@ -5529,6 +5529,135 @@ async def test_centralized_common_checks_runs_for_oauth2_fallback_token():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lookup_error",
+    [
+        RuntimeError("primary unreachable"),
+        HTTPException(status_code=404, detail="team does not exist"),
+    ],
+    ids=["outage", "missing"],
+)
+async def test_strict_centralized_checks_do_not_fall_back_to_token_team(monkeypatch, lookup_error):
+    token = UserAPIKeyAuth(team_id="selected-team", team_models=["model"])
+    token.requires_fresh_policy = True
+    request = Request(scope={"type": "http", "method": "POST", "headers": []})
+    for name, value in _proxy_attrs_for_centralized_checks(user_custom_auth=None).items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    with (
+        patch("litellm.proxy.auth.user_api_key_auth.get_team_object", side_effect=lookup_error) as read_team,
+        patch("litellm.proxy.auth.user_api_key_auth.common_checks") as check,
+    ):
+        with pytest.raises(type(lookup_error)) as error:
+            await run_centralized_common_checks(token, request, {}, "/v1/models", strict_policy=True)
+        assert error.value is lookup_error
+        assert read_team.call_args.kwargs["check_db_only"] is True
+        check.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["user", "access group", "object permission"])
+async def test_strict_centralized_checks_deny_missing_named_policy(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, missing: str
+) -> None:
+    auth = UserAPIKeyAuth(
+        user_id="strict-user",
+        access_group_ids=["removed-group"] if missing == "access group" else [],
+        object_permission_id="removed-permission" if missing == "object permission" else None,
+    )
+    auth.requires_fresh_policy = True
+    rust_auth_stores.user.rows["strict-user"] = {"user_id": "strict-user"}
+    rust_auth_stores.user.writer = {} if missing == "user" else dict(rust_auth_stores.user.rows)
+    attrs = {**_proxy_attrs_for_centralized_checks(), "prisma_client": prisma_with_empty_config()}
+    for name, value in attrs.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    with pytest.raises(HTTPException) as error:
+        await run_centralized_common_checks(auth, _chat_request(), {}, "/v1/models", strict_policy=True)
+
+    assert error.value.status_code in {403, 404}
+    [(identity, writer)] = rust_auth_stores.user.sign_ins
+    assert writer is True
+    assert identity["user_id"] == "strict-user"
+    assert identity["sso_user_id"] is None
+    assert identity["user_email"] is None
+    assert rust_auth_stores.user.inserts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_kind", ["project", "end_user"])
+async def test_strict_centralized_checks_reject_primary_policy_read_failure(
+    policy_kind: str, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    auth = UserAPIKeyAuth()
+    auth.requires_fresh_policy = True
+    cache = UserApiKeyCache()
+    failure = RuntimeError("Policy writer unavailable")
+    if policy_kind == "project":
+        auth.project_id = "named-policy"
+        cache.set_cache(key=AuthObject.project("named-policy"), value={"project_id": "named-policy"})
+        rust_auth_stores.project.writer["named-policy"] = failure
+    else:
+        auth.end_user_id = "named-policy"
+        cache.set_cache(key=AuthObject.end_user("named-policy"), value={"user_id": "named-policy", "blocked": False})
+        rust_auth_stores.end_user.writer = {"named-policy": failure}
+    for name, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+        "user_api_key_cache": cache,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    await run_centralized_common_checks(auth, _chat_request(), {"model": "gpt-4o"}, "/chat/completions")
+    with pytest.raises(RuntimeError, match="Policy writer unavailable") as denied:
+        await run_centralized_common_checks(
+            auth, _chat_request(), {"model": "gpt-4o"}, "/chat/completions", strict_policy=True
+        )
+    assert denied.value is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redis_available", [True, False])
+async def test_strict_centralized_checks_enforce_user_model_budget_from_writer(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, redis_available: bool
+) -> None:
+    auth = UserAPIKeyAuth(user_id="strict-user")
+    auth.requires_fresh_policy = True
+    rust_auth_stores.user.rows["strict-user"] = {"user_id": "strict-user"}
+    caps = {"gpt-4o": {"max_budget": 0.0, "budget_duration": "1d"}}
+    rust_auth_stores.user.writer = {"strict-user": {"user_id": "strict-user", "model_max_budget": caps}}
+    cache = UserApiKeyCache()
+    cache.set_cache(key=AuthObject.user("strict-user"), value=LiteLLM_UserTable(user_id="strict-user"))
+    spend_cache = DualCache()
+    if not redis_available:
+        async def redis_get(*_args: object, raise_on_error: bool = False, **_kwargs: object) -> None:
+            if raise_on_error:
+                raise RuntimeError("Model spend store unavailable")
+
+        monkeypatch.setattr(spend_cache, "redis_cache", SimpleNamespace(async_get_cache=redis_get))
+    attrs = {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": prisma_with_empty_config(),
+        "user_api_key_cache": cache,
+        "model_max_budget_limiter": PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=spend_cache),
+    }
+    for name, value in attrs.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    await run_centralized_common_checks(auth, _chat_request(), {"model": "gpt-4o"}, "/chat/completions")
+    error = (
+        pytest.raises(litellm.BudgetExceededError, match=r"strict-user.*gpt-4o")
+        if redis_available
+        else pytest.raises(RuntimeError, match="Model spend store unavailable")
+    )
+    with error:
+        await run_centralized_common_checks(
+            auth, _chat_request(), {"model": "gpt-4o"}, "/chat/completions", strict_policy=True
+        )
+
+    assert auth.user_model_max_budget == caps
+
+
+@pytest.mark.asyncio
 async def test_centralized_common_checks_tolerates_db_errors_when_fetching_context():
     """DB-outage scenario: the fallback UserAPIKeyAuth is issued when the
     DB is down, then the gate tries to fetch team/user/etc. Those fetches

@@ -52,6 +52,7 @@ impl ModelAccessGroupRepository {
     pub async fn find_budgets(
         &self,
         names: &[String],
+        side: Side,
     ) -> Result<Vec<ModelAccessGroupBudget>, litellm_db::Error> {
         if names.is_empty() {
             return Ok(Vec::new());
@@ -59,7 +60,7 @@ impl ModelAccessGroupRepository {
         let rows = self
             .database
             .run(GROUP_BUDGETS, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
+                let mut session = self.database.open_session(side).await?;
                 queries::find_model_access_group_budgets(session.executor(), names).await
             })
             .await?;

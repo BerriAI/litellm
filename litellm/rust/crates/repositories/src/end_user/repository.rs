@@ -33,9 +33,17 @@ impl EndUserRepository {
         &self,
         end_user_id: &str,
     ) -> Result<Option<EndUserRecord>, litellm_db::Error> {
+        self.find_with_budget_and_object_permission_on_side(end_user_id, Side::Read).await
+    }
+
+    pub async fn find_with_budget_and_object_permission_on_side(
+        &self,
+        end_user_id: &str,
+        side: Side,
+    ) -> Result<Option<EndUserRecord>, litellm_db::Error> {
         self.database
             .run(GET_END_USER_OBJECT, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
+                let mut session = self.database.open_session(side).await?;
                 queries::find_end_user_record(session.executor(), end_user_id).await
             })
             .await

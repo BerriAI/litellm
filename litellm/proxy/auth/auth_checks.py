@@ -1331,6 +1331,8 @@ async def common_checks(
     request: Request,
     skip_budget_checks: bool | None = None,
     project_object: LiteLLM_ProjectTableCachedObj | None = None,
+    *,
+    strict_policy: bool = False,
 ) -> bool:
     """
     Common checks across jwt + key-based auth.
@@ -1380,7 +1382,7 @@ async def common_checks(
     opaque_cursor: Final = route.startswith(f"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/")
     membership_user_id: Final = (
         valid_token.user_id
-        if valid_token is not None and (bool(_model) or not skip_all_budget_checks or opaque_cursor)
+        if valid_token is not None and (bool(_model) or not skip_all_budget_checks or opaque_cursor or strict_policy)
         else None
     )
     team_membership_loaded: Final = team_object is not None and membership_user_id is not None
@@ -1391,6 +1393,7 @@ async def common_checks(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
+            check_db_only=strict_policy,
         )
         if team_object is not None and membership_user_id is not None
         else None
@@ -1486,6 +1489,7 @@ async def common_checks(
                     llm_router=llm_router,
                     team_model_aliases=(valid_token.team_model_aliases if valid_token else None),
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+                    check_db_only=strict_policy,
                 )
             except ProxyException as team_denial:
                 if team_denial.type != ProxyErrorTypes.team_model_access_denied:
@@ -1496,6 +1500,7 @@ async def common_checks(
                     team_object=team_object,
                     llm_router=llm_router,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+                    **({"check_db_only": True} if strict_policy else {}),
                 ):
                     raise
 
@@ -1689,6 +1694,7 @@ async def common_checks(
         proxy_logging_obj=proxy_logging_obj,
         team_membership=loaded_team_membership,
         team_membership_loaded=team_membership_loaded,
+        **({"check_db_only": True} if strict_policy else {}),
     )
 
     # Run before apply_key_tags_pre_auth injects key metadata.tags into request_body.
@@ -1786,6 +1792,7 @@ async def common_checks(
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
+                    **({"check_db_only": True} if strict_policy else {}),
                 ),
                 _tag_max_budget_check(
                     request_body=request_body,
@@ -1793,11 +1800,13 @@ async def common_checks(
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
                     valid_token=valid_token,
+                    **({"check_db_only": True} if strict_policy else {}),
                 ),
                 _model_access_group_max_budget_check(
                     matched_model_access_groups=matched_model_access_groups,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
+                    **({"check_db_only": True} if strict_policy else {}),
                 )
                 if matched_model_access_groups
                 else None,
@@ -1811,6 +1820,7 @@ async def common_checks(
                     proxy_logging_obj=proxy_logging_obj,
                     team_membership=loaded_team_membership,
                     team_membership_loaded=team_membership_loaded,
+                    **({"check_db_only": True} if strict_policy else {}),
                 ),
                 check_end_user_budget(end_user_obj=end_user_object, route=route)
                 if end_user_object is not None and end_user_object.litellm_budget_table is not None
@@ -1868,6 +1878,7 @@ async def common_checks(
             user_object=user_object,
             deny_by_default=_vector_store_deny_by_default(_typed_request_body(general_settings)),
             llm_router=llm_router,
+            **({"check_db_only": True} if strict_policy else {}),
         )
 
     # 12. [OPTIONAL] Tool allowlist - key/team allowed_tools (no DB in hot path)
@@ -1993,6 +2004,8 @@ async def get_default_end_user_budget(
     user_api_key_cache: UserApiKeyCache,
     parent_otel_span: Span | None = None,
     budget_id: str | None = None,
+    *,
+    check_db_only: bool = False,
 ) -> LiteLLM_BudgetTable | None:
     """
     Fetches the default end user budget from the database.
@@ -2006,11 +2019,21 @@ async def get_default_end_user_budget(
         user_api_key_cache: Cache for storing/retrieving budget data
         parent_otel_span: Optional OpenTelemetry span for tracing
         budget_id: Budget row to load instead of the proxy-wide default
+        check_db_only: Require the named budget from the writer.
 
     Returns:
         LiteLLM_BudgetTable if configured and found, None otherwise
     """
     default_budget_id: Final = budget_id if budget_id is not None else litellm.max_end_user_budget_id
+    if check_db_only and default_budget_id is not None:
+        if prisma_client is None:
+            _raise_no_db_connected()
+        primary_budget: Final = await bounded_db_lookup(
+            BudgetRepository(prisma_client).find_end_user_default(default_budget_id, use_writer=True), name="budget"
+        )
+        if primary_budget is None:
+            raise HTTPException(status_code=403, detail="Default end user budget not found")
+        return reject_windowed_budget(primary_budget)
     if prisma_client is None or default_budget_id is None:
         return None
 
@@ -2061,6 +2084,8 @@ async def get_team_member_default_budget(
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     raise_on_lookup_error: bool = False,
+    *,
+    check_db_only: bool = False,
 ) -> LiteLLM_BudgetTable | None:
     """
     Fetches the team-level default per-member budget referenced by team.metadata["team_member_budget_id"].
@@ -2073,12 +2098,24 @@ async def get_team_member_default_budget(
         budget_id: The budget_id pulled from team.metadata["team_member_budget_id"]
         prisma_client: Database client instance
         user_api_key_cache: Cache for storing/retrieving budget data
+        raise_on_lookup_error: Propagate backend failures on the ordinary lookup path.
+        check_db_only: Require a primary lookup and an existing budget row.
 
     Returns:
         LiteLLM_BudgetTable if found, None otherwise
     """
     if prisma_client is None:
+        if check_db_only:
+            _raise_no_db_connected()
         return None
+
+    if check_db_only:
+        primary_budget: Final = await bounded_db_lookup(
+            BudgetRepository(prisma_client).find_team_member_default(budget_id, use_writer=True), name="budget"
+        )
+        if primary_budget is None:
+            raise HTTPException(status_code=403, detail="Referenced team member default budget does not exist")
+        return reject_windowed_budget(primary_budget)
 
     cache_key: Final = AuthObject.team_member_default_budget(budget_id)
 
@@ -2136,6 +2173,8 @@ async def resolve_default_end_user_budget(
     user_api_key_cache: UserApiKeyCache,
     key_end_user_budget_id: str | None,
     parent_otel_span: Span | None = None,
+    *,
+    check_db_only: bool = False,
 ) -> LiteLLM_BudgetTable | None:
     """
     The default budget for an end user with no budget of its own.
@@ -2150,6 +2189,7 @@ async def resolve_default_end_user_budget(
             user_api_key_cache=user_api_key_cache,
             parent_otel_span=parent_otel_span,
             budget_id=key_end_user_budget_id,
+            **({"check_db_only": True} if check_db_only else {}),
         )
         if key_budget is not None:
             return key_budget
@@ -2161,6 +2201,7 @@ async def resolve_default_end_user_budget(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         parent_otel_span=parent_otel_span,
+        **({"check_db_only": True} if check_db_only else {}),
     )
 
 
@@ -2170,6 +2211,8 @@ async def _apply_default_budget_to_end_user(
     user_api_key_cache: UserApiKeyCache,
     parent_otel_span: Span | None = None,
     key_end_user_budget_id: str | None = None,
+    *,
+    check_db_only: bool = False,
 ) -> LiteLLM_EndUserTable:
     """
     Returns the end user with the resolved default budget when it has no budget of its own.
@@ -2185,6 +2228,7 @@ async def _apply_default_budget_to_end_user(
         user_api_key_cache: Cache for storing/retrieving data
         parent_otel_span: Optional OpenTelemetry span for tracing
         key_end_user_budget_id: The requesting key's ``end_user_budget_id``, if any
+        check_db_only: Require the default budget from the writer.
     """
     if end_user_obj.budget_id is not None and end_user_obj.litellm_budget_table is not None:
         return end_user_obj
@@ -2197,6 +2241,7 @@ async def _apply_default_budget_to_end_user(
         user_api_key_cache=user_api_key_cache,
         key_end_user_budget_id=key_end_user_budget_id,
         parent_otel_span=parent_otel_span,
+        **({"check_db_only": True} if check_db_only else {}),
     )
 
     if default_budget is None:
@@ -2440,6 +2485,8 @@ async def get_end_user_object(
     proxy_logging_obj: ProxyLogging | None = None,
     token_end_user_max_budget: float | None = None,
     key_end_user_budget_id: str | None = None,
+    *,
+    check_db_only: bool = False,
 ) -> LiteLLM_EndUserTable | None:
     """
     Returns end user object from database or cache.
@@ -2458,6 +2505,7 @@ async def get_end_user_object(
             token. Budget enforcement reads the row's spend, so a row that restricts nothing on
             its own must still be loaded when the token carries a budget for it.
         key_end_user_budget_id: The requesting key's default end-user budget, if any
+        check_db_only: Require current policy for a named end user from the writer.
 
     Returns:
         LiteLLM_EndUserTable if found, None otherwise
@@ -2467,6 +2515,26 @@ async def get_end_user_object(
 
     if end_user_id is None:
         return None
+
+    if check_db_only:
+        primary_user: Final = await bounded_db_lookup(
+            EndUserRepository(prisma_client).find_with_budget_and_object_permission(end_user_id, use_writer=True),
+            name="end_user",
+        )
+        if primary_user is None:
+            raise HTTPException(status_code=403, detail="End user policy not found")
+        if primary_user.budget_id is not None and primary_user.litellm_budget_table is None:
+            raise HTTPException(status_code=403, detail="End user budget not found")
+        if primary_user.object_permission_id is not None and primary_user.object_permission is None:
+            raise HTTPException(status_code=403, detail="End user object permission not found")
+        return await _apply_default_budget_to_end_user(
+            end_user_obj=primary_user,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=parent_otel_span,
+            key_end_user_budget_id=key_end_user_budget_id,
+            check_db_only=True,
+        )
 
     _key: Final = AuthObject.end_user(end_user_id)
 
@@ -2734,6 +2802,8 @@ async def get_model_access_group_budgets_batch(
     access_group_names: Sequence[str],
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    check_db_only: bool = False,
 ) -> dict[str, ModelAccessGroupBudget]:
     """Budget rows for the given model access groups, served from cache where possible.
 
@@ -2741,7 +2811,17 @@ async def get_model_access_group_budgets_batch(
     reservation counters when reservations are on, and :func:`_model_access_group_max_budget_check`
     when ``disable_budget_reservation`` turns them off.
     """
-    if prisma_client is None or not access_group_names:
+    if not access_group_names:
+        return {}
+    if check_db_only:
+        if prisma_client is None:
+            _raise_no_db_connected()
+        primary_budgets: Final = await bounded_db_lookup(
+            ModelAccessGroupBudgetRepository(prisma_client).budgets_for_auth(access_group_names, use_writer=True),
+            name="model_access_group_budgets",
+        )
+        return {budget.access_group_name: _model_access_group_budget(budget) for budget in primary_budgets}
+    if prisma_client is None:
         return {}
 
     probed: Final = [
@@ -2839,6 +2919,8 @@ async def get_tag_objects_batch(
     user_api_key_cache: UserApiKeyCache,
     parent_otel_span: Span | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
+    *,
+    check_db_only: bool = False,
 ) -> dict[str, LiteLLM_TagTable]:
     """
     Batch fetch multiple tag objects from cache and db.
@@ -2854,11 +2936,25 @@ async def get_tag_objects_batch(
         user_api_key_cache: Cache for storing tag objects
         parent_otel_span: Optional OpenTelemetry span for tracing
         proxy_logging_obj: Optional proxy logging object
+        check_db_only: Read tag budget policy from the writer without using the registry.
 
     Returns:
         Dictionary mapping tag_name to LiteLLM_TagTable object
     """
-    if prisma_client is None or not tag_names:
+    if not tag_names:
+        return {}
+    if check_db_only:
+        if prisma_client is None:
+            _raise_no_db_connected()
+        primary_tags: Final = await bounded_db_lookup(
+            TagRepository(prisma_client).find_many_with_budgets(list(dict.fromkeys(tag_names)), use_writer=True),
+            name="tag",
+        )
+        for tag in primary_tags:
+            if tag.budget_id is not None and tag.litellm_budget_table is None:
+                raise HTTPException(status_code=403, detail="Tag budget not found")
+        return {tag.tag_name: tag for tag in primary_tags}
+    if prisma_client is None:
         return {}
 
     found, error = await _probe_and_fetch_tags(tag_names, prisma_client, user_api_key_cache)
@@ -3000,7 +3096,7 @@ async def get_team_membership(
     if check_db_only:
         if prisma_client is None:
             _raise_no_db_connected()
-        return await _fetch_team_membership_from_db(
+        membership: Final = await _fetch_team_membership_from_db(
             user_id=user_id,
             team_id=team_id,
             prisma_client=prisma_client,
@@ -3009,6 +3105,9 @@ async def get_team_membership(
             proxy_logging_obj=proxy_logging_obj,
             use_writer=True,
         )
+        if membership is not None and membership.budget_id is not None and membership.litellm_budget_table is None:
+            raise HTTPException(status_code=403, detail="Referenced team membership budget does not exist")
+        return membership
 
     l1_cached: Final = await _raw_cache(user_api_key_cache).async_get_cache(key=_key, local_only=True)
     l1_membership: Final = _membership_from_cached_payload(l1_cached)
@@ -3775,7 +3874,7 @@ async def _get_team_object_from_user_api_key_cache(
     use_writer: bool = False,
 ) -> LiteLLM_TeamTableCachedObj:
     db_access_time_key: Final = key
-    should_check_db: Final = _should_check_db(
+    should_check_db: Final = use_writer or _should_check_db(
         key=db_access_time_key,
         last_db_access_time=last_db_access_time,
         db_cache_expiry=db_cache_expiry,
@@ -4731,6 +4830,8 @@ async def get_org_object(
     parent_otel_span: Span | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     include_budget_table: bool = False,
+    *,
+    check_db_only: bool = False,
 ) -> LiteLLM_OrganizationTable | None:
     """
     - Check if org id in proxy Org Table
@@ -4744,11 +4845,29 @@ async def get_org_object(
         parent_otel_span: Optional OpenTelemetry span
         proxy_logging_obj: Optional proxy logging object
         include_budget_table: If True, includes litellm_budget_table in the query
+        check_db_only: Require a primary lookup and reject missing policy.
     """
     if prisma_client is None:
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
     if not isinstance(org_id, str):
         return None
+
+    if check_db_only:
+        primary_org: Final = await bounded_db_lookup(
+            OrganizationRepository(prisma_client).find_with_optional_budget(
+                org_id, include_budget_table=include_budget_table, use_writer=True
+            ),
+            name="organization",
+        )
+        if primary_org is None:
+            raise OrganizationNotFoundError("Referenced organization does not exist")
+        if include_budget_table and primary_org.litellm_budget_table is None:
+            raise HTTPException(status_code=403, detail="Referenced organization budget does not exist")
+        if primary_org.object_permission_id is not None:
+            primary_org.object_permission = await get_object_permission(
+                primary_org.object_permission_id, prisma_client, user_api_key_cache, check_db_only=True
+            )
+        return primary_org
 
     # Use different cache key if budget table is included
     cache_key: Final = AuthObject.org_with_budget(org_id) if include_budget_table else AuthObject.org(org_id)
@@ -4807,7 +4926,19 @@ async def get_org_object_for_request(
     user_api_key_cache: UserApiKeyCache,
     parent_otel_span: Span | None,
     proxy_logging_obj: ProxyLogging | None,
+    *,
+    check_db_only: bool = False,
 ) -> LiteLLM_OrganizationTable | None:
+    if check_db_only:
+        return await get_org_object(
+            org_id=org_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            include_budget_table=True,
+            check_db_only=True,
+        )
     try:
         org: Final = await get_org_object(
             org_id=org_id,
@@ -4938,6 +5069,8 @@ async def get_models_from_access_groups(
     prisma_client: DatabaseClient | None = None,
     user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
+    *,
+    check_db_only: bool = False,
 ) -> list[str]:
     """
     Collect model names from unified access groups.
@@ -4949,6 +5082,8 @@ async def get_models_from_access_groups(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+        check_db_only=check_db_only,
+        strict_errors=check_db_only,
     )
 
 
@@ -5491,6 +5626,8 @@ async def _org_granted_models(
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    *,
+    check_db_only: bool = False,
 ) -> Sequence[str]:
     """The org allowlist reached through the key, or through its team when the key names no org."""
     org_id: Final = valid_token.org_id or (team_object.organization_id if team_object is not None else None)
@@ -5503,8 +5640,11 @@ async def _org_granted_models(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
+            check_db_only=check_db_only,
         )
     except Exception as e:  # noqa: BLE001  # fail-safe: attribution degrades to "no org grant", it must never break auth
+        if check_db_only:
+            raise
         verbose_proxy_logger.debug("access group attribution: org lookup failed: %s", e)
         return ()
     return org_object.models if org_object is not None else ()
@@ -5519,6 +5659,8 @@ async def _granted_model_lists(
     proxy_logging_obj: ProxyLogging,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
+    *,
+    check_db_only: bool = False,
 ) -> tuple[Sequence[str], ...]:
     """One model allowlist per level that participates in authorizing the request."""
     return (
@@ -5540,6 +5682,7 @@ async def _granted_model_lists(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
+            check_db_only=check_db_only,
         ),
     )
 
@@ -5555,6 +5698,8 @@ async def collect_matched_model_access_groups(
     proxy_logging_obj: ProxyLogging,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
+    *,
+    check_db_only: bool = False,
 ) -> tuple[str, ...]:
     """
     The budgeted model access groups that authorized this request, sorted and deduplicated.
@@ -5575,9 +5720,13 @@ async def collect_matched_model_access_groups(
     if model is None or valid_token is None or llm_router is None or prisma_client is None:
         return ()
 
-    registry: Final = await _load_model_access_group_registry(
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
+    registry: Final = (
+        None
+        if check_db_only
+        else await _load_model_access_group_registry(
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+        )
     )
     if registry is not None and not registry:
         return ()
@@ -5602,10 +5751,17 @@ async def collect_matched_model_access_groups(
             proxy_logging_obj=proxy_logging_obj,
             team_membership=team_membership,
             team_membership_loaded=team_membership_loaded,
+            check_db_only=check_db_only,
         )
         for granted_model in granted_models
     )
-    return tuple(sorted(budgeted_groups & granted))
+    matched: Final = tuple(sorted(budgeted_groups & granted))
+    if check_db_only:
+        primary_budgets: Final = await get_model_access_group_budgets_batch(
+            matched, prisma_client, user_api_key_cache, check_db_only=True
+        )
+        return tuple(group for group in matched if group in primary_budgets)
+    return matched
 
 
 async def stamp_matched_model_access_groups(
@@ -5619,6 +5775,8 @@ async def stamp_matched_model_access_groups(
     proxy_logging_obj: ProxyLogging,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
+    *,
+    check_db_only: bool = False,
 ) -> tuple[str, ...]:
     """Record the groups that authorized this request on its auth object, for the post-call spend
     writer and the reservation counters, and hand them back for the budget check."""
@@ -5637,8 +5795,11 @@ async def stamp_matched_model_access_groups(
             proxy_logging_obj=proxy_logging_obj,
             team_membership=team_membership,
             team_membership_loaded=team_membership_loaded,
+            **({"check_db_only": True} if check_db_only else {}),
         )
     except Exception as e:  # noqa: BLE001  # fail-safe: attribution is spend telemetry, it must never break auth
+        if check_db_only:
+            raise
         verbose_proxy_logger.debug("model access group attribution failed: %s", e)
         return ()
     if not matched:
@@ -5917,6 +6078,8 @@ async def can_team_access_model(
     team_model_aliases: dict[str, str] | None = None,
     key_model_aliases: Mapping[str, str] | None = None,
     prisma_client: DatabaseClient | None = None,
+    *,
+    check_db_only: bool = False,
 ) -> Literal[True]:
     """
     Returns True if the team can access a specific model.
@@ -5941,6 +6104,7 @@ async def can_team_access_model(
             models_from_groups: Final = await get_models_from_access_groups(
                 access_group_ids=team_access_group_ids,
                 prisma_client=prisma_client,
+                check_db_only=check_db_only,
             )
             if models_from_groups:
                 return can_object_call_model(
@@ -6024,6 +6188,8 @@ async def key_access_group_grants_model(
     team_object: LiteLLM_TeamTable | None,
     llm_router: RegistryReader | None,
     key_model_aliases: Mapping[str, str] | None = None,
+    *,
+    check_db_only: bool = False,
 ) -> bool:
     """
     Returns True if the key's `access_group_ids` expand to models that grant
@@ -6034,6 +6200,7 @@ async def key_access_group_grants_model(
         valid_token=valid_token,
         team_object=team_object,
         resource_field="access_model_names",
+        **({"check_db_only": True, "strict_errors": True} if check_db_only else {}),
     )
     if not authorized_models:
         return False
@@ -7509,6 +7676,8 @@ async def _check_team_member_budget(
     proxy_logging_obj: ProxyLogging,
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
+    *,
+    check_db_only: bool = False,
 ):
     """Check if team member is over their max budget within the team."""
     if (
@@ -7537,6 +7706,7 @@ async def _check_team_member_budget(
                 budget_id=default_budget_id,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
+                **({"check_db_only": True} if check_db_only else {}),
             )
             if (member_budget_row is None or member_budget_row.max_budget is None)
             and isinstance(default_budget_id, str)
@@ -7976,6 +8146,8 @@ async def get_project_object(
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None = None,
+    *,
+    check_db_only: bool = False,
 ) -> LiteLLM_ProjectTableCachedObj | None:
     """
     Fetch project object from cache or DB.
@@ -7984,6 +8156,26 @@ async def get_project_object(
 
     Returns LiteLLM_ProjectTableCachedObj or None if not found.
     """
+    if check_db_only:
+        if prisma_client is None:
+            _raise_no_db_connected()
+        primary_project: Final = await bounded_db_lookup(
+            ProjectRepository(prisma_client).find_with_budget(project_id, use_writer=True), name="project"
+        )
+        if primary_project is None:
+            raise HTTPException(status_code=403, detail="Project policy not found")
+        if primary_project.budget_id is not None and primary_project.litellm_budget_table is None:
+            raise HTTPException(status_code=403, detail="Project budget not found")
+        project_data: Final = primary_project.model_dump()
+        if primary_project.object_permission_id is not None:
+            project_data["object_permission"] = await get_object_permission(
+                object_permission_id=primary_project.object_permission_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                check_db_only=True,
+            )
+        return LiteLLM_ProjectTableCachedObj.model_validate(project_data)
     if prisma_client is None:
         return None
 
@@ -8040,6 +8232,8 @@ async def organization_max_budget_check(
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    *,
+    check_db_only: bool = False,
 ) -> None:
     """
     Check if the organization is over its max budget.
@@ -8077,8 +8271,11 @@ async def organization_max_budget_check(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
             include_budget_table=True,
+            check_db_only=check_db_only,
         )
     except Exception:
+        if check_db_only:
+            raise
         # If organization lookup fails, skip the check
         return
 
@@ -8139,6 +8336,8 @@ async def _tag_max_budget_check(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
     valid_token: UserAPIKeyAuth | None,
+    *,
+    check_db_only: bool = False,
 ):
     """
     Check if any tags in the request are over their max budget.
@@ -8155,6 +8354,7 @@ async def _tag_max_budget_check(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
         valid_token=valid_token,
+        **({"check_db_only": True} if check_db_only else {}),
     )
 
 
@@ -8164,8 +8364,10 @@ async def tag_max_budget_check_for_tags(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
     valid_token: UserAPIKeyAuth | None,
+    *,
+    check_db_only: bool = False,
 ) -> None:
-    if prisma_client is None or not tags:
+    if not tags or (prisma_client is None and not check_db_only):
         return
 
     tag_objects: Final = await get_tag_objects_batch(
@@ -8173,6 +8375,7 @@ async def tag_max_budget_check_for_tags(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+        **({"check_db_only": True} if check_db_only else {}),
     )
 
     # Check budget for each tag
@@ -8207,6 +8410,8 @@ async def _model_access_group_max_budget_check(
     matched_model_access_groups: Sequence[str],
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    check_db_only: bool = False,
 ) -> None:
     """Block the request when a model access group that authorized it is over its max budget.
 
@@ -8232,6 +8437,7 @@ async def _model_access_group_max_budget_check(
         access_group_names=matched_model_access_groups,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
+        **({"check_db_only": True} if check_db_only else {}),
     )
 
     from litellm.proxy.proxy_server import get_current_spend
@@ -8532,14 +8738,23 @@ async def access_group_vector_stores(
     valid_token: UserAPIKeyAuth | None,
     team_object: LiteLLM_TeamTable | None,
     unreadable: Literal["skip", "raise"] = "skip",
+    *,
+    check_db_only: bool = False,
 ) -> Mapping[GrantLayer, tuple[str, ...]]:
     """The stores the key's and its team's access groups list, per layer.
     A deleted group lists nothing. So does a group that cannot be read, unless `unreadable` is "raise"."""
+    missing: Final[Literal["skip", "raise"]] = "raise" if check_db_only else "skip"
     key_groups: Final = await get_access_group_tables(
-        (valid_token.access_group_ids or ()) if valid_token is not None else (), unreadable=unreadable
+        (valid_token.access_group_ids or ()) if valid_token is not None else (),
+        unreadable=unreadable,
+        check_db_only=check_db_only,
+        missing=missing,
     )
     team_groups: Final = await get_access_group_tables(
-        (team_object.access_group_ids or ()) if team_object is not None else (), unreadable=unreadable
+        (team_object.access_group_ids or ()) if team_object is not None else (),
+        unreadable=unreadable,
+        check_db_only=check_db_only,
+        missing=missing,
     )
     listed_key_groups: Final = (
         tuple(group for group in key_groups if _group_grants_key(group, valid_token, team_object))
@@ -8598,6 +8813,8 @@ async def _vector_store_grants(
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     strict_layers: frozenset[GrantLayer] = frozenset(),
+    *,
+    check_db_only: bool = False,
 ) -> tuple[tuple[GrantLayer, _VectorStorePermissionsRow | None], ...]:
     """Each identity's own grant. The stores its access groups list count as if they were on its own list.
     A strict team layer can only lose grants without its groups, so it keeps auth's stand-in team."""
@@ -8607,7 +8824,9 @@ async def _vector_store_grants(
             if "team" in strict_layers or prisma_client is None
             else await _team_read_again(valid_token, team_object)
         )
-        group_stores: Final = await access_group_vector_stores(valid_token, team, unreadable="raise")
+        group_stores: Final = await access_group_vector_stores(
+            valid_token, team, unreadable="raise", **({"check_db_only": True} if check_db_only else {})
+        )
     except Exception as e:
         # Skipping an unreadable team or group could empty a list and lift the restriction.
         raise ProxyException(
@@ -8689,6 +8908,7 @@ async def vector_store_access_check(
     user_object: LiteLLM_UserTable | None = None,
     deny_by_default: bool = False,
     llm_router: Router | None = None,
+    check_db_only: bool = False,
 ):
     """
     Checks whether the caller may use every vector store the request names.
@@ -8739,7 +8959,9 @@ async def vector_store_access_check(
     )
     if isinstance(requested_ids, _UnreadableVectorStoreIds):
         if _restricts_vector_stores(
-            await _vector_store_grants(valid_token, team_object, None, prisma_client, user_api_key_cache)
+            await _vector_store_grants(
+                valid_token, team_object, None, prisma_client, user_api_key_cache, check_db_only=check_db_only
+            )
         ):
             raise _malformed_vector_store_ids()
         return True
@@ -8760,6 +8982,7 @@ async def vector_store_access_check(
         prisma_client,
         user_api_key_cache,
         strict_layers,
+        check_db_only=check_db_only,
     )
     for layer, grant in grants:
         if layer in strict_layers:

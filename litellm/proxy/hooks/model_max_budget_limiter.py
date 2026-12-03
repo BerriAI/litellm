@@ -1063,6 +1063,8 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         user_model_max_budget: Mapping[str, object],
         model: str,
         team_id: str | None = None,
+        *,
+        strict: bool = False,
     ) -> bool:
         """
         Check if the internal user is within the model budget
@@ -1070,6 +1072,8 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         Raises:
             BudgetExceededError: If the user has exceeded the model budget
         """
+        if strict:
+            self._validate_primary_model_budgets(user_model_max_budget)
         return await self._is_entity_within_model_budget(
             entity_type=Litellm_EntityType.USER,
             entity_id=user_id,
@@ -1077,6 +1081,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             model_max_budget=user_model_max_budget,
             model=model,
             exceeded_message=f"LiteLLM User: {user_id}, exceeded budget for model={model}",
+            strict=strict,
         )
 
     @with_service_target("model_budgets")
@@ -1234,9 +1239,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         model_max_budget: Mapping[str, object],
         model: str,
     ) -> None:
-        for value in model_max_budget.values():
-            if BudgetConfig.model_validate(value).max_budget is not None and not is_enforced_budget_entry(value):
-                raise ValueError("Invalid connected per-model budget")
+        self._validate_primary_model_budgets(model_max_budget)
         await self._is_entity_within_model_budget(
             entity_type=entity_type,
             entity_id=entity_id,
@@ -1246,6 +1249,12 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             exceeded_message=f"Connected model budget exceeded for {model}",
             strict=True,
         )
+
+    @staticmethod
+    def _validate_primary_model_budgets(model_max_budget: Mapping[str, object]) -> None:
+        for value in model_max_budget.values():
+            if BudgetConfig.model_validate(value).max_budget is not None and not is_enforced_budget_entry(value):
+                raise ValueError("Invalid connected per-model budget")
 
     async def _get_spend_for_model_budget(
         self,

@@ -285,6 +285,7 @@ async def reserve_budget_for_request(
     path_params: Mapping[str, object] | None = None,
     request: Request | None = None,
     connected_policy: ConnectedModelPolicy | None = None,
+    strict_policy: bool = False,
 ) -> dict[str, object] | None:
     if valid_token is None or not RouteChecks.runs_inference_checks(route=route):
         return None
@@ -314,6 +315,7 @@ async def reserve_budget_for_request(
         end_user_object=end_user_object,
         apply_user_budget_to_team_keys=apply_user_budget_to_team_keys,
         connected_policy=connected_policy,
+        strict_policy=strict_policy,
     )
     if not counters:
         return None
@@ -700,6 +702,7 @@ async def _get_budget_counters(
     end_user_object: object = None,
     apply_user_budget_to_team_keys: bool = False,
     connected_policy: ConnectedModelPolicy | None = None,
+    strict_policy: bool = False,
 ) -> list[_BudgetCounter]:
     if connected_policy is not None:
         return list(_connected_budget_counters(connected_policy))
@@ -799,6 +802,7 @@ async def _get_budget_counters(
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
+            strict_policy=strict_policy,
         )
     )
 
@@ -807,6 +811,7 @@ async def _get_budget_counters(
             valid_token=valid_token,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
+            strict_policy=strict_policy,
         )
     )
 
@@ -815,6 +820,8 @@ async def _get_budget_counters(
         team_object=team_object,
         user_object=user_object,
         user_api_key_cache=user_api_key_cache,
+        prisma_client=prisma_client,
+        strict_policy=strict_policy,
     )
     if team_member_counter is not None:
         counters.append(team_member_counter)
@@ -823,6 +830,8 @@ async def _get_budget_counters(
         valid_token=valid_token,
         team_object=team_object,
         user_api_key_cache=user_api_key_cache,
+        prisma_client=prisma_client,
+        strict_policy=strict_policy,
     )
     if org_counter is not None:
         counters.append(org_counter)
@@ -830,6 +839,8 @@ async def _get_budget_counters(
     project_counter: Final = await _get_project_budget_counter(
         valid_token=valid_token,
         user_api_key_cache=user_api_key_cache,
+        prisma_client=prisma_client,
+        strict_policy=strict_policy,
     )
     if project_counter is not None:
         counters.append(project_counter)
@@ -905,6 +916,8 @@ async def _get_tag_budget_counters(
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    *,
+    strict_policy: bool = False,
 ) -> list[_BudgetCounter]:
     from litellm.proxy.auth.auth_checks import get_tag_objects_batch
     from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
@@ -918,6 +931,7 @@ async def _get_tag_budget_counters(
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+        **({"check_db_only": True} if strict_policy else {}),
     )
 
     counters: Final[list[_BudgetCounter]] = []
@@ -946,6 +960,8 @@ async def _get_model_access_group_budget_counters(
     valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    strict_policy: bool = False,
 ) -> list[_BudgetCounter]:
     """Reservation counters for the model access groups that authorized this request.
 
@@ -963,6 +979,7 @@ async def _get_model_access_group_budget_counters(
         access_group_names=group_names,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
+        **({"check_db_only": True} if strict_policy else {}),
     )
     candidates: Final = (_model_access_group_counter(group, budgets.get(group)) for group in group_names)
     return [counter for counter in candidates if counter is not None]
@@ -999,6 +1016,9 @@ async def _get_team_member_budget_counter(
     team_object: LiteLLM_TeamTable | None,
     user_object: LiteLLM_UserTable | None,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    prisma_client: PrismaClient | None = None,
+    strict_policy: bool = False,
 ) -> _BudgetCounter | None:
     if team_object is None or team_object.team_id is None or user_object is None or valid_token.user_id is None:
         return None
@@ -1006,8 +1026,14 @@ async def _get_team_member_budget_counter(
     membership_cache_key: Final = AuthObject.team_membership_reservation(
         user_id=valid_token.user_id, team_id=team_object.team_id
     )
-    cached_team_membership: Final = _CACHED_VALUE.validate_python(
-        await user_api_key_cache.async_get_cache(key=membership_cache_key)
+    from litellm.proxy.auth.auth_checks import get_team_member_default_budget, get_team_membership
+
+    cached_team_membership: Final = (
+        await get_team_membership(
+            valid_token.user_id, team_object.team_id, prisma_client, user_api_key_cache, check_db_only=True
+        )
+        if strict_policy
+        else _CACHED_VALUE.validate_python(await user_api_key_cache.async_get_cache(key=membership_cache_key))
     )
     team_membership: LiteLLM_TeamMembership | None = None
     if isinstance(cached_team_membership, LiteLLM_TeamMembership):
@@ -1023,8 +1049,16 @@ async def _get_team_member_budget_counter(
     else:
         default_budget_id: Final = (team_object.metadata or {}).get("team_member_budget_id")
         if isinstance(default_budget_id, str):
-            default_budget: Final = _CACHED_VALUE.validate_python(
-                await user_api_key_cache.async_get_cache(key=AuthObject.team_member_default_budget(default_budget_id))
+            default_budget: Final = (
+                await get_team_member_default_budget(
+                    default_budget_id, prisma_client, user_api_key_cache, check_db_only=True
+                )
+                if strict_policy
+                else _CACHED_VALUE.validate_python(
+                    await user_api_key_cache.async_get_cache(
+                        key=AuthObject.team_member_default_budget(default_budget_id)
+                    )
+                )
             )
             default_cap: Final = _to_float(_get_value(default_budget, "max_budget"))
             if default_cap is not None and default_cap > 0:
@@ -1051,6 +1085,9 @@ async def _get_org_budget_counter(
     valid_token: UserAPIKeyAuth,
     team_object: LiteLLM_TeamTable | None,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    prisma_client: PrismaClient | None = None,
+    strict_policy: bool = False,
 ) -> _BudgetCounter | None:
     org_id: str | None = None
     if valid_token.org_id is not None:
@@ -1060,8 +1097,14 @@ async def _get_org_budget_counter(
     if org_id is None:
         return None
 
-    org_table: Final = _CACHED_VALUE.validate_python(
-        await user_api_key_cache.async_get_cache(key=AuthObject.org_with_budget(org_id))
+    from litellm.proxy.auth.auth_checks import get_org_object
+
+    org_table: Final = (
+        await get_org_object(org_id, prisma_client, user_api_key_cache, include_budget_table=True, check_db_only=True)
+        if strict_policy
+        else _CACHED_VALUE.validate_python(
+            await user_api_key_cache.async_get_cache(key=AuthObject.org_with_budget(org_id))
+        )
     )
     if org_table is None:
         return None
@@ -1089,13 +1132,25 @@ async def _get_org_budget_counter(
 async def _get_project_budget_counter(
     valid_token: UserAPIKeyAuth,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    prisma_client: PrismaClient | None = None,
+    strict_policy: bool = False,
 ) -> _BudgetCounter | None:
+    from litellm.proxy.auth.auth_checks import get_project_object
+
     if valid_token.project_id is None:
         return None
 
     source_cache_key: Final = AuthObject.project(valid_token.project_id)
-    project_object: Final = _CACHED_VALUE.validate_python(
-        await user_api_key_cache.async_get_cache(key=source_cache_key)
+    project_object: Final = (
+        await get_project_object(
+            project_id=valid_token.project_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        if strict_policy
+        else _CACHED_VALUE.validate_python(await user_api_key_cache.async_get_cache(key=source_cache_key))
     )
     if project_object is None:
         return None
