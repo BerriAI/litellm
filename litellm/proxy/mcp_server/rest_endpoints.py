@@ -673,7 +673,7 @@ if MCP_AVAILABLE:
                     permission: Final = await MCPRequestHandler.key_object_permission_hydrated(auth)
                     if permission is None:
                         raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
-                    auth.object_permission = permission
+                    auth.apply_object_permission(permission)
                 access: Final = await MCPRequestHandler.get_mcp_server_access(auth, require_readable_team_policy=True)
             except Exception as exc:
                 raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc

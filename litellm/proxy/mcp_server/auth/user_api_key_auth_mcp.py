@@ -3928,6 +3928,8 @@ class MCPRequestHandler:
             verbose_logger.debug("MCP org ceiling: org %r does not exist: %s", user_api_key_auth.org_id, e)
             return None
 
+        if strict and org_obj is not None:
+            return org_obj.object_permission
         return await MCPRequestHandler._load_org_permission(
             user_api_key_auth, prisma_client, org_obj.object_permission_id if org_obj is not None else None
         )
