@@ -881,6 +881,17 @@ impl Billed {
         .await
         .unwrap()
     }
+
+    /// How many operations the ledger holds for `request`, whatever their resource.
+    async fn operations_of(&self, request: RequestId) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations WHERE request_id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(request.ulid())
+        )
+        .fetch_one(self.rig.pg())
+        .await
+        .unwrap()
+    }
 }
 
 #[tokio::test]
@@ -1245,7 +1256,7 @@ async fn a_key_over_its_hard_budget_gets_no_check_while_its_org_and_team_are_und
         assert_eq!(written[0].status, GuardrailStatus::NotRun);
         assert_eq!(b.calls.load(Ordering::SeqCst), 0, "the check did not run");
         assert_eq!(
-            b.operations().await,
+            b.operations_of(request).await,
             1,
             "only the main operation is in the ledger"
         );
@@ -1296,7 +1307,7 @@ async fn an_end_user_over_its_hard_budget_gets_no_check_while_key_team_and_org_a
         assert_eq!(written[0].status, GuardrailStatus::NotRun);
         assert_eq!(b.calls.load(Ordering::SeqCst), 0, "the check did not run");
         assert_eq!(
-            b.operations().await,
+            b.operations_of(request).await,
             1,
             "only the main operation is in the ledger"
         );

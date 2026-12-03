@@ -1164,7 +1164,7 @@ async fn a_saved_servers_client_needs_write_on_the_owner_and_is_stored_once_with
         Some(litellm_infra_postgres::ids::to_uuid(org.ulid()))
     );
     let audited = sqlx::query_scalar!(
-        "SELECT action FROM audit_log WHERE action IN ('mcp_server.oauth_client_register', 'credential.create') ORDER BY id"
+        "SELECT action FROM audit_log WHERE action IN ('mcp_server.oauth_client_register', 'credential.create') ORDER BY at, id"
     )
     .fetch_all(&w.pool)
     .await

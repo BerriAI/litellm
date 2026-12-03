@@ -808,7 +808,7 @@ impl P8 {
         let exports = Arc::new(PgExports::new(&self.pools));
         let detectors = &self.detectors;
         let spend_settings = &self.spend;
-        vec![
+        let mut jobs: Vec<Box<dyn DynJob>> = vec![
             Box::new(OutboxSequencer::new(
                 PgEventLog::new(&self.pools, clock()).with_retention(self.event_log_retention),
                 Arc::clone(&self.metrics),
@@ -878,20 +878,6 @@ impl P8 {
                 clock(),
                 spend_settings,
             )),
-            Box::new(SpendCaptureCheck::new(
-                spend(),
-                self.openai_bill
-                    .iter()
-                    .map(|source| ProviderBill {
-                        provider: OPENAI_PROVIDER.to_owned(),
-                        source: Some(Arc::clone(source)),
-                    })
-                    .collect(),
-                ops(),
-                Arc::clone(&self.metrics),
-                clock(),
-                SPEND_CAPTURE_THRESHOLD,
-            )),
             Box::new(
                 ExportJob::new(
                     Arc::new(self.integrations.clone()) as Arc<dyn IntegrationRepo>,
@@ -921,7 +907,22 @@ impl P8 {
                 clock(),
                 ROUTER_NAME,
             ))),
-        ]
+        ];
+        // Only a configured provider bill gives the capture check something to compare.
+        if let Some(source) = &self.openai_bill {
+            jobs.push(Box::new(SpendCaptureCheck::new(
+                spend(),
+                vec![ProviderBill {
+                    provider: OPENAI_PROVIDER.to_owned(),
+                    source: Some(Arc::clone(source)),
+                }],
+                ops(),
+                Arc::clone(&self.metrics),
+                clock(),
+                SPEND_CAPTURE_THRESHOLD,
+            )));
+        }
+        jobs
     }
 
     /// Starts the per-instance loops: the sidecar's snapshot refresh and flush on every role, the

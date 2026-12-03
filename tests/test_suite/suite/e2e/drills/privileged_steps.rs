@@ -159,7 +159,7 @@ async fn rehearsal_privileged_steps_leave_audit_rows() {
     let listed = master_call(
         &server,
         "GET",
-        "/admin/v1/billing-operations?state=uncertain",
+        "/admin/v1/billing-operations?state=uncertain&from=2020-01-01",
         &[],
         &json!({}),
     )

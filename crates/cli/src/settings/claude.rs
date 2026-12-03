@@ -72,7 +72,23 @@ pub fn unmerge(
     let mut doc = JsonDoc::parse(path, current)?;
     let backup = JsonDoc::parse(path, backup_text)?;
     let kept = restore_json(&mut doc, record, &backup)?;
-    Ok((doc.render()?, kept))
+    let restored = doc.render()?;
+    // Putting every key back leaves the user's own document: hand back its text as it was, not
+    // a re-rendering that would lose the spacing of the objects the edit went through.
+    if kept.is_empty() && same_json(&restored, backup_text) {
+        return Ok((backup_text.to_owned(), kept));
+    }
+    Ok((restored, kept))
+}
+
+fn same_json(left: &str, right: &str) -> bool {
+    match (
+        serde_json::from_str::<Value>(left),
+        serde_json::from_str::<Value>(right),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// The JSON value of a key in a settings text, for tests and for `up`.

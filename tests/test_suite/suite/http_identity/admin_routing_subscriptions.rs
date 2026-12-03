@@ -1820,7 +1820,7 @@ async fn benchmarks_sum_the_days_of_the_window_per_router_group() {
         &format!("{PROFILES}/{mine}/benchmarks?start_date=2026-11-05&end_date=2026-11-01"),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let (status, _, _) = get(
         &rig,
         &oa,

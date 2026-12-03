@@ -306,19 +306,12 @@ async fn the_proxy_carries_a_logged_in_administrators_request_and_nobody_elses()
             .any(|(name, _)| name == "x-litellm-user-role"),
         "{wire}"
     );
-    // Read the last forwarded call in place: taking it out would change the count below.
-    let claim_forwarded = rig
-        .plugins
-        .upstream
-        .sent
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .headers
-        .iter()
-        .any(|(name, _)| name == "x-litellm-plugin-claim");
-    assert!(!claim_forwarded, "the claim never goes on to the plugin");
+    assert!(
+        sent.headers
+            .iter()
+            .all(|(name, _)| name != "x-litellm-plugin-claim"),
+        "the claim never goes on to the plugin"
+    );
 
     let org = org_admin(&rig).await;
     let look = viewer(&rig).await;
@@ -394,14 +387,19 @@ async fn a_write_through_the_cookie_needs_the_csrf_header_or_a_claim_for_that_pl
         .await;
     assert_eq!(with_claim.status(), StatusCode::OK);
     assert_eq!(sent(), 2);
-    let forwarded = rig.plugins.upstream.sent.lock().unwrap().pop().unwrap();
-    assert!(
-        forwarded
-            .headers
-            .iter()
-            .all(|(name, _)| name != "x-litellm-plugin-claim"),
-        "the claim never goes on to the plugin"
-    );
+    // Read in place: taking the call out would change the count below.
+    let claim_forwarded = rig
+        .plugins
+        .upstream
+        .sent
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .headers
+        .iter()
+        .any(|(name, _)| name == "x-litellm-plugin-claim");
+    assert!(!claim_forwarded, "the claim never goes on to the plugin");
 
     for bad in [token("two").await, "not-a-claim".to_owned(), String::new()] {
         let refused = post("one")

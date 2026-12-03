@@ -407,7 +407,9 @@ describe('top', () => {
     expect(within(section).queryByRole('checkbox')).toBeNull();
   });
 
-  it('chat::mcp_attach_offers_the_tools_of_the_checked_servers_and_returns_their_results_to_the_model', async () => {
+  // The declared case of the section: the tools of the checked servers are offered and their
+  // results go back to the model.
+  it('chat::mcp_attach', async () => {
     const { user } = await openChat();
     stubVisibleServers(['docs', 'billing']);
     model.tools = [{ name: 'docs-search', description: 'search the docs', inputSchema: { type: 'object' } }];
