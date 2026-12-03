@@ -25,7 +25,7 @@ from litellm.types.integrations.custom_logger_v2 import BudgetPlan, BudgetReserv
 from litellm.types.proxy.native_budgets import BudgetCheck, NativeSettlement
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import NativeBudgets
+    from litellm.rust_bridge._rust import Budgets
 
 
 def new_reservation_id() -> str:
@@ -150,20 +150,20 @@ async def observed_counter_spend(plan: BudgetPlan) -> tuple[Mapping[str, object]
         )
 
 
-_engine: Final[list[tuple[SpendCounterStore, NativeBudgets]]] = []  # mutable-ok: the engine for the proxy's store
+_engine: Final[list[tuple[SpendCounterStore, Budgets]]] = []  # mutable-ok: the engine for the proxy's store
 
 
-def native_budgets() -> NativeBudgets | None:
+def native_budgets() -> Budgets | None:
     from litellm.proxy.proxy_server import spend_counter_store
 
     if _engine and _engine[0][0] is spend_counter_store:
         return _engine[0][1]
-    from litellm.rust_bridge._native import NativeBudgets, NativeSpendCounters
+    from litellm.rust_bridge._rust import Budgets, SpendCounters
 
     handle: Final = spend_counter_store.handle
-    if not isinstance(handle, NativeSpendCounters):
+    if not isinstance(handle, SpendCounters):
         return None
-    budgets: Final = NativeBudgets(handle)
+    budgets: Final = Budgets(handle)
     _engine[:] = [(spend_counter_store, budgets)]
     return budgets
 
@@ -233,6 +233,15 @@ def _held_counter_key(entry: object) -> str | None:
     held: Final = mapping(entry)
     counter_key: Final = None if held is None else held.get("counter_key")
     return counter_key if isinstance(counter_key, str) else None
+
+
+def reservation_inputs(
+    reservation: Mapping[str, object] | None,
+) -> tuple[BudgetReservation | None, tuple[str | None, ...]]:
+    """The reservation as the typed record the Rust engine reads, and each entry's window reset."""
+    if not reservation:
+        return None, ()
+    return _reservation_record(reservation), tuple(map(_window_reset, _held_entries(reservation.get("entries") or ())))
 
 
 async def _observed_spend(counter_key: str | None) -> float | None:
@@ -315,6 +324,6 @@ class BudgetDecision(BaseModel):
 
 
 def native_budget_decision(check: Mapping[str, object]) -> BudgetDecision:
-    from litellm.rust_bridge._native import budget_check_decision
+    from litellm.rust_bridge._rust import budget_check_decision
 
     return BudgetDecision.model_validate(budget_check_decision(_CHECK.validate_python(check)))

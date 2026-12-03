@@ -124,6 +124,12 @@ pub struct MessagesSettings {
     /// Python's async client retries a request whose connection failed to open, once.
     #[serde(default)]
     pub connect_retry: bool,
+    /// The deployment facts the route prices the call with. Absent when the host prices the call itself
+    #[serde(default)]
+    pub pricing: Option<crate::pricing::PricingIdentity>,
+    /// Each streamed usage event carries its cost as `usage.cost`
+    #[serde(default)]
+    pub inject_stream_cost: bool,
 }
 
 impl MessagesSettings {
@@ -131,6 +137,7 @@ impl MessagesSettings {
         MessagesShapeOptions {
             reasoning_auto_summary: self.reasoning_auto_summary,
             presanitized: self.presanitized,
+            drops_unsupported_params: self.drops_unsupported_params,
         }
     }
 
@@ -226,12 +233,14 @@ mod tests {
                 supports_reasoning: true,
                 supports_adaptive_thinking: true,
                 thinking_always_on: false,
+                supports_between_tools_thinking: false,
                 thinking_on_by_default: false,
                 supports_legacy_thinking: false,
                 supports_output_config: true,
                 supports_sampling_params: false,
                 supports_speed: true,
                 supports_mid_conversation_system: false,
+                supports_per_turn_effort: false,
                 bedrock: Default::default(),
                 effort_tiers: SupportedEffortTiers {
                     minimal: false,

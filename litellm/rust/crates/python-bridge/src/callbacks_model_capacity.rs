@@ -4,7 +4,7 @@ use futures_util::future::BoxFuture;
 use litellm_callbacks::{CallFacts, Callback, ErasedCallback, FieldValues, HookInput};
 use litellm_callbacks_model_capacity::{
     CapacityError, Facts, Frame, HostTransport, JsonHost, KeyFacts, KeyInputs, ModelCapacity,
-    SharedStash, StoreLimiter,
+    SharedStash, StoreLimiter, UsageTokens,
 };
 use litellm_callbacks_parallel_request_limiter::{Engine, Settings};
 use litellm_callbacks_python::RustCallback;
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
     parallel_request_limiter::{limiter_admission, python_clock, system_now},
-    redis::store::{rate_limits::NativeRateLimits, relabel, request::NativeRequestRedis},
+    redis::store::{rate_limits::PyRateLimits, relabel, request::PyRequestRedis},
 };
 
 struct PyHostTransport(Py<PyAny>);
@@ -50,17 +50,17 @@ impl HostTransport for PyHostTransport {
     }
 }
 
-#[pyclass(frozen, name = "NativeModelCapacity")]
-pub struct NativeModelCapacity {
+#[pyclass(frozen, name = "ModelCapacity")]
+pub struct PyModelCapacity {
     inner: Arc<ModelCapacity>,
     rate_limits: Arc<RateLimits>,
 }
 
-#[pyclass(frozen, name = "NativeModelCapacityState")]
-pub struct NativeModelCapacityState(SharedStash);
+#[pyclass(frozen, name = "ModelCapacityState")]
+pub struct ModelCapacityState(SharedStash);
 
 #[pymethods]
-impl NativeModelCapacityState {
+impl ModelCapacityState {
     fn take_output_cap(&self) -> Option<(i64, Option<String>)> {
         self.0.lock().output_cap.take()
     }
@@ -83,12 +83,12 @@ fn named<T: DeserializeOwned>(name: &str) -> PyResult<T> {
 }
 
 #[pymethods]
-impl NativeModelCapacity {
+impl PyModelCapacity {
     #[new]
     #[pyo3(signature = (delegate, rate_limits, window_size, tpm_reservation_enabled, now = None))]
     fn new(
         delegate: Py<PyAny>,
-        rate_limits: PyRef<'_, NativeRateLimits>,
+        rate_limits: PyRef<'_, PyRateLimits>,
         window_size: i64,
         tpm_reservation_enabled: bool,
         now: Option<Py<PyAny>>,
@@ -119,8 +119,8 @@ impl NativeModelCapacity {
         Ok(RustCallback::new(callback)?)
     }
 
-    fn request_state(&self) -> NativeModelCapacityState {
-        NativeModelCapacityState(SharedStash::default())
+    fn request_state(&self) -> ModelCapacityState {
+        ModelCapacityState(SharedStash::default())
     }
 
     #[pyo3(signature = (hook, fields, call, state, facts, /, request = None))]
@@ -131,9 +131,9 @@ impl NativeModelCapacity {
         hook: &str,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
-        state: Option<PyRef<'py, NativeModelCapacityState>>,
+        state: Option<PyRef<'py, ModelCapacityState>>,
         facts: &Bound<'py, PyAny>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let facts = self::facts(facts)?;
         let hook = named(hook)?;
@@ -176,12 +176,12 @@ impl NativeModelCapacity {
     fn fallback_target_allowed<'py>(
         &self,
         py: Python<'py>,
-        state: PyRef<'py, NativeModelCapacityState>,
+        state: PyRef<'py, ModelCapacityState>,
         key: &Bound<'py, PyAny>,
         model: String,
         commit: bool,
         facts: &Bound<'py, PyAny>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let key = key_facts(key)?;
         let facts = self::facts(facts)?;
@@ -190,14 +190,14 @@ impl NativeModelCapacity {
         let redis = request.map(|request| request.0.clone());
         let in_memory = !self.rate_limits.has_redis();
         limiter_admission(py, in_memory, async move {
-            let answer = match inner
+            let response = match inner
                 .fallback_target_allowed(&stash, &key, &model, commit, redis.as_ref(), &facts)
                 .await
             {
                 Ok(allowed) => json!({"allowed": allowed}),
                 Err(error) => failure(&error),
             };
-            Ok(Pythonized(answer))
+            Ok(Pythonized(response))
         })
     }
 
@@ -205,11 +205,11 @@ impl NativeModelCapacity {
     fn enforce_frame<'py>(
         &self,
         py: Python<'py>,
-        connection: Option<PyRef<'py, NativeModelCapacityState>>,
+        connection: Option<PyRef<'py, ModelCapacityState>>,
         key: &Bound<'py, PyAny>,
         model: String,
         facts: &Bound<'py, PyAny>,
-        request: Option<PyRef<'py, NativeRequestRedis>>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let key = key_facts(key)?;
         let facts = self::facts(facts)?;
@@ -218,7 +218,7 @@ impl NativeModelCapacity {
         let redis = request.map(|request| request.0.clone());
         let in_memory = !self.rate_limits.has_redis();
         limiter_admission(py, in_memory, async move {
-            let answer = match inner
+            let response = match inner
                 .enforce_frame(connection.as_ref(), &key, &model, redis.as_ref(), &facts)
                 .await
             {
@@ -230,13 +230,57 @@ impl NativeModelCapacity {
                     "model": refusal.model,
                 }}),
                 Ok(Frame::Unverifiable(error)) => {
-                    let mut answer = failure(&error);
-                    answer["unverifiable"] = json!(true);
-                    answer
+                    let mut response = failure(&error);
+                    response["unverifiable"] = json!(true);
+                    response
                 }
                 Err(error) => failure(&error),
             };
-            Ok(Pythonized(answer))
+            Ok(Pythonized(response))
+        })
+    }
+
+    #[pyo3(signature = (connection, key, model, usage, facts, request = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn charge_turn<'py>(
+        &self,
+        py: Python<'py>,
+        connection: Option<PyRef<'py, ModelCapacityState>>,
+        key: &Bound<'py, PyAny>,
+        model: String,
+        usage: (i64, i64, i64, i64),
+        facts: &Bound<'py, PyAny>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let key = key_facts(key)?;
+        let facts = self::facts(facts)?;
+        let inner = Arc::clone(&self.inner);
+        let connection = connection.map(|state| Arc::clone(&state.0));
+        let redis = request.map(|request| request.0.clone());
+        let in_memory = !self.rate_limits.has_redis();
+        let (prompt_tokens, completion_tokens, total_tokens, cached_tokens) = usage;
+        let used = UsageTokens {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cached_tokens,
+        };
+        limiter_admission(py, in_memory, async move {
+            let response = match inner
+                .charge_turn(
+                    connection.as_ref(),
+                    &key,
+                    &model,
+                    &used,
+                    redis.as_ref(),
+                    &facts,
+                )
+                .await
+            {
+                Ok(()) => json!({}),
+                Err(error) => failure(&error),
+            };
+            Ok(Pythonized(response))
         })
     }
 }

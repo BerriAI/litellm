@@ -9,8 +9,8 @@ use crate::{
     error::CapacityError,
     host::{CapacityHost, CounterStore, Estimate, Facts, Published, Throttle, Touched},
     model::{
-        BORROWER_KINDS, BorrowerKind, BorrowingLimits, Counter, CounterKind, Descriptor, GroupInfo,
-        Increment, KeyFacts, LimiterResponse, LoggedGroup, MODEL_SATURATION_CHECK,
+        BORROWER_KINDS, BorrowerKind, BorrowingLimits, Charge, Counter, CounterKind, Descriptor,
+        GroupInfo, Increment, KeyFacts, LimiterResponse, LoggedGroup, MODEL_SATURATION_CHECK,
         PRIORITY_CLASS_SHARE_AT_SATURATION, PRIORITY_MODEL, Priority, RateLimit, ReservationOp,
         Settings, Status, TeamShare, TokenRateLimitType, Window,
     },
@@ -46,10 +46,15 @@ pub enum Frame {
 }
 
 const UNCOUNTABLE_GROUP: &str = "failed to extract field PyIncrement.counter";
+const UNLICENSED_PRIORITY: &str = "PREMIUM FEATURE: Reserving tpm/rpm by priority is a premium feature. Please add a 'LITELLM_LICENSE' to your .env to enable this.\nGet a license: https://docs.litellm.ai/docs/enterprise.";
 
-const SOCKET_TURN_UNCOUNTED: [&str; 3] = [
+const SOCKET_TURN_UNCOUNTED: [&str; 7] = [
     "model_per_project_itpm",
     "model_per_project_otpm",
+    "model_per_key_itpm",
+    "model_per_key_otpm",
+    "model_per_team_itpm",
+    "model_per_team_otpm",
     "model_per_team_ptu",
 ];
 
@@ -96,7 +101,7 @@ pub struct BorrowingShare {
 }
 
 impl BorrowingShare {
-    pub fn enforced(&self, saturated: bool) -> Option<&Descriptor> {
+    pub fn enforced_share(&self, saturated: bool) -> Option<&Descriptor> {
         saturated.then_some(&self.share)
     }
 
@@ -148,7 +153,7 @@ fn held_shares(borrowing: &[BorrowingShare], saturated: bool, reservation: i64) 
         .map(|share| HeldShare {
             kind: share.kind(),
             share: share.share.clone(),
-            enforced: share.enforced(saturated).cloned(),
+            enforced: share.enforced_share(saturated).cloned(),
             cap: share.ceiling.clone(),
             reservation: if (saturated || share.ceiling.is_some())
                 && share.share.tokens_per_unit().is_some()
@@ -329,38 +334,89 @@ fn capped_idle_share(
     Some((cap?.clone(), tokens))
 }
 
+/// What a settlement just did: the holds it released and the operations still queued behind the response.
+#[derive(Clone, Copy)]
+pub struct Settled<'a> {
+    pub holds: &'a Holds,
+    pub queued: &'a [ReservationOp],
+}
+
+/// Where a counter value came from. This worker's copy already holds a queued plain increment, Redis holds no
+/// queued write until the request's post-call batch is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFrom {
+    Redis,
+    WorkerCopy,
+}
+
+fn queued_tokens(queued: &[ReservationOp], counter: &Counter, source: ReadFrom) -> i64 {
+    queued
+        .iter()
+        .filter_map(|operation| match operation {
+            ReservationOp::Increment {
+                counter: queued,
+                amount,
+                ..
+            } => (queued == counter && source == ReadFrom::Redis).then_some(*amount),
+            ReservationOp::Guarded {
+                counter: queued,
+                amount,
+                ..
+            } => (queued == counter).then_some(*amount),
+        })
+        .fold(0, i64::saturating_add)
+}
+
 fn team_settlement(
     state: &ShareState,
     served: Option<&Hold>,
-    total_tokens: i64,
+    charge: Charge,
     ttl: i64,
 ) -> Vec<ReservationOp> {
-    let own_usage = if served.is_none() { total_tokens } else { 0 };
+    let own_usage = |reserved: i64| {
+        if served.is_none() {
+            charge.against(reserved)
+        } else {
+            0
+        }
+    };
     let mut operations = window_guarded(
-        team_increment(state.limit.as_ref(), own_usage - state.reserved_tokens, ttl),
+        team_increment(
+            state.limit.as_ref(),
+            own_usage(state.reserved_tokens) - state.reserved_tokens,
+            ttl,
+        ),
         state.reserved_window.as_ref(),
     );
     operations.extend(window_guarded(
         team_increment(
             state.cap.as_ref(),
-            own_usage - state.cap_reserved_tokens,
+            own_usage(state.cap_reserved_tokens) - state.cap_reserved_tokens,
             ttl,
         ),
         state.cap_reserved_window.as_ref(),
     ));
     if let Some(hold) = served {
-        operations.extend(hold_settlement(hold, total_tokens, ttl));
+        operations.extend(hold_settlement(hold, charge, ttl));
     }
     operations
 }
 
-fn hold_settlement(hold: &Hold, used: i64, ttl: i64) -> Vec<ReservationOp> {
+fn hold_settlement(hold: &Hold, charge: Charge, ttl: i64) -> Vec<ReservationOp> {
     let mut operations = window_guarded(
-        team_increment(hold.descriptor.as_ref(), used - hold.reserved_tokens, ttl),
+        team_increment(
+            hold.descriptor.as_ref(),
+            charge.against(hold.reserved_tokens) - hold.reserved_tokens,
+            ttl,
+        ),
         hold.window.as_ref(),
     );
     operations.extend(window_guarded(
-        team_increment(hold.cap.as_ref(), used - hold.cap_reserved_tokens, ttl),
+        team_increment(
+            hold.cap.as_ref(),
+            charge.against(hold.cap_reserved_tokens) - hold.cap_reserved_tokens,
+            ttl,
+        ),
         hold.cap_window.as_ref(),
     ));
     operations
@@ -370,7 +426,7 @@ fn hold_settlement(hold: &Hold, used: i64, ttl: i64) -> Vec<ReservationOp> {
 fn borrowing_settlement(
     stash: &Stash,
     served: &Holds,
-    total_tokens: i64,
+    charge: Charge,
     ttl: i64,
 ) -> Vec<ReservationOp> {
     BORROWER_KINDS
@@ -379,11 +435,80 @@ fn borrowing_settlement(
             team_settlement(
                 stash.share(kind),
                 served[kind.index()].as_deref(),
-                total_tokens,
+                charge,
                 ttl,
             )
         })
         .collect()
+}
+
+fn turn_borrowing_operations(
+    stash: &Stash,
+    served: &Holds,
+    tokens: i64,
+    ttl: i64,
+) -> Vec<ReservationOp> {
+    BORROWER_KINDS
+        .into_iter()
+        .flat_map(|kind| {
+            let state = stash.share(kind);
+            let (limit, cap) = match served[kind.index()].as_deref() {
+                Some(hold) => (hold.descriptor.as_ref(), hold.cap.as_ref()),
+                None => (state.limit.as_ref(), state.cap.as_ref()),
+            };
+            [
+                team_increment(limit, tokens, ttl),
+                team_increment(cap, tokens, ttl),
+            ]
+        })
+        .flatten()
+        .collect()
+}
+
+fn unsettled_usage(stash: &mut Stash, used: i64) -> i64 {
+    stash.session_settled |= used != 0;
+    match std::mem::take(&mut stash.turn_settled_tokens) {
+        0 => used,
+        settled => (used - settled).max(0),
+    }
+}
+
+fn model_usage_operations(
+    settings: &Settings,
+    model_group: &str,
+    priority: Option<&str>,
+    class_share: Option<&Descriptor>,
+    holder: Option<String>,
+    tokens: i64,
+) -> [ReservationOp; 2] {
+    let ttl = settings.window_size;
+    let priority_key = match settings.reserves_name(priority) {
+        Some(explicit) => format!("{model_group}:{explicit}"),
+        None => format!("{model_group}:default_pool"),
+    };
+    let priority_counter = match class_share {
+        None => scope(PRIORITY_MODEL, &priority_key),
+        Some(share) => scope(
+            &share.key,
+            &holder.map_or_else(
+                || share.value.clone(),
+                |holder| counter_value(model_group, &holder),
+            ),
+        ),
+    }
+    .with_kind(CounterKind::Tokens);
+    [
+        ReservationOp::Increment {
+            counter: scope(MODEL_SATURATION_CHECK, model_group).with_kind(CounterKind::Tokens),
+            amount: tokens,
+            ttl: Some(ttl),
+        },
+        ReservationOp::Increment {
+            counter: priority_counter,
+            amount: tokens,
+            ttl: Some(ttl),
+        },
+    ]
 }
 
 fn served_holds(stash: &Stash, model_group: Option<&str>) -> Holds {
@@ -396,6 +521,13 @@ fn release_holds(stash: &mut Stash, served: &Holds) {
         state.clear_reservation();
         state.drop_hold(served[kind.index()].as_ref());
     }
+}
+
+pub struct TurnCharge<'a> {
+    pub model_group: &'a str,
+    pub priority: Option<&'a str>,
+    pub team_id: Option<&'a str>,
+    pub tokens: i64,
 }
 
 pub struct Settlement<'a> {
@@ -428,11 +560,10 @@ impl Engine {
         match self.read_saturation(settings, model, group).await {
             Ok(saturation) => saturation,
             Err(error) => {
-                let message = format!(
+                tracing::error!(
                     "Error checking saturation for {model}: {}",
                     error.python_message()
                 );
-                let _ = self.host.log("error", &message);
                 0.0
             }
         }
@@ -466,18 +597,31 @@ impl Engine {
         counter: &Counter,
         ttl: &Value,
     ) -> Result<Option<Value>, CapacityError> {
-        let value = match self.limiter.read_counter(counter, ttl).await {
-            Ok(value) => value,
+        Ok(self.sourced_counter_value(counter, ttl).await?.0)
+    }
+
+    async fn sourced_counter_value(
+        &self,
+        counter: &Counter,
+        ttl: &Value,
+    ) -> Result<(Option<Value>, ReadFrom), CapacityError> {
+        let (value, source) = match self.limiter.read_counter(counter, ttl).await {
+            Ok(value) => (value, ReadFrom::Redis),
             Err(error) => {
-                let message = format!(
+                tracing::warn!(
                     "Saturation read failed in Redis, using this worker's copy: {}",
                     error.python_message()
                 );
-                let _ = self.host.log("warning", &message);
-                self.limiter.read_local_counter(counter)?
+                (
+                    self.limiter.read_local_counter(counter)?,
+                    ReadFrom::WorkerCopy,
+                )
             }
         };
-        Ok(value.filter(|value| !value.is_null() && !value.is_object()))
+        Ok((
+            value.filter(|value| !value.is_null() && !value.is_object()),
+            source,
+        ))
     }
 
     fn model_wide(settings: &Settings, model: &str, group: &GroupInfo) -> Descriptor {
@@ -514,18 +658,17 @@ impl Engine {
             .touch(model, &member, &class, settings.window_size)
         {
             Ok(Touched::Members(members)) => Ok(members),
-            Ok(Touched::Pending(pending)) => self.host.touched(pending).await,
+            Ok(Touched::Pending(pending)) => self.host.finish_touch(pending).await,
             Err(error) => Err(error),
         };
         let members = match touched {
             Ok(members) => members,
             Err(error) if error.is_registry_unavailable() => {
-                let message = format!(
+                tracing::warn!(
                     "Active team registry unavailable for {model}, holding team {} to the class pool: {}",
                     python_optional(request.key.team_text().as_deref()),
                     error.python_message()
                 );
-                let _ = self.host.log("warning", &message);
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -555,7 +698,7 @@ impl Engine {
         let weights = normalized_weights(settings, group)?;
         let allocated = allocation(settings, model, request.priority(), &weights, group)?;
         if allocated.unlicensed {
-            self.host.unlicensed_priority()?;
+            tracing::error!("{UNLICENSED_PRIORITY}");
         }
         let weight = share.map_or(allocated.weight, |share| share.fraction);
         let floor = if share.is_some() { 1 } else { 0 };
@@ -634,12 +777,26 @@ impl Engine {
         Ok(
             match self
                 .host
-                .estimate_tokens(tpm_share, model, call_type)
+                .estimate_tokens(tpm_share, Some(model), call_type)
                 .await?
             {
-                Estimate::NoBody => 0,
+                Estimate::NoBody | Estimate::Unpriced => 0,
                 Estimate::Failed => 1,
                 Estimate::Tokens(tokens) => tokens.max(1),
+            },
+        )
+    }
+
+    pub async fn settled_estimate(
+        &self,
+        model: Option<&str>,
+        call_type: Option<&str>,
+    ) -> Result<Option<i64>, CapacityError> {
+        Ok(
+            match self.host.estimate_tokens(0, model, call_type).await? {
+                Estimate::Tokens(tokens) => Some(tokens.max(0)),
+                Estimate::NoBody | Estimate::Failed => Some(0),
+                Estimate::Unpriced => None,
             },
         )
     }
@@ -686,10 +843,9 @@ impl Engine {
 
     async fn fallback_requested(&self, fallback: &SaturationFallback) -> bool {
         if let Some(invalid) = &fallback.invalid {
-            let message = format!(
+            tracing::warn!(
                 "router_settings.fallback_on_saturation={invalid} is not a boolean, treating it as disabled"
             );
-            let _ = self.host.log("warning", &message);
         }
         fallback.enabled && fallback.armed
     }
@@ -840,7 +996,9 @@ impl Engine {
         for kind in BORROWER_KINDS {
             let share = borrower_of(borrowing, kind);
             let state = stash.share_mut(kind);
-            let enforced = share.and_then(|share| share.enforced(saturated)).cloned();
+            let enforced = share
+                .and_then(|share| share.enforced_share(saturated))
+                .cloned();
             if admitting || enforced.is_some() || state.reserved_tokens == 0 {
                 state.limit = enforced;
             }
@@ -919,23 +1077,22 @@ impl Engine {
         match self.admit(request, model, group).await {
             Ok(published) => PreCall::Allow(Some(published)),
             Err(AdmitError::Refused(refusal)) => {
-                self.throttled(&refusal, model, request).await;
+                self.report_throttle(&refusal, model, request).await;
                 PreCall::Refuse(refusal)
             }
             Err(AdmitError::Failed(error)) if error.is_http() => PreCall::Raise(error),
             Err(AdmitError::Failed(error)) => {
-                let message = format!(
+                tracing::error!(
                     "Error in dynamic rate limiter: {}, allowing request",
                     error.python_message()
                 );
-                let _ = self.host.log("error", &message);
                 PreCall::Allow(None)
             }
         }
     }
 
     /// Count a refusal that reaches the caller under the reason its `rate_limited_by` header carries.
-    async fn throttled(&self, refusal: &Refusal, model: &str, request: &Request<'_>) {
+    async fn report_throttle(&self, refusal: &Refusal, model: &str, request: &Request<'_>) {
         let Some(reason) = refusal.header("rate_limited_by").map(loaded_str) else {
             return;
         };
@@ -955,7 +1112,7 @@ impl Engine {
             rate_limit_type: loaded_str(&or_default(refusal.header("rate_limit_type"), "tokens")),
             reason,
         };
-        let _ = self.host.throttled(&event).await;
+        let _ = self.host.record_throttle(&event).await;
     }
 
     pub async fn enforce_frame(
@@ -1004,7 +1161,7 @@ impl Engine {
             Vec::new()
         };
         for share in &borrowing {
-            descriptors.extend(share.enforced(saturated).cloned());
+            descriptors.extend(share.enforced_share(saturated).cloned());
             descriptors.extend(share.ceiling.clone());
         }
         if descriptors.is_empty() {
@@ -1040,7 +1197,7 @@ impl Engine {
             (_, Some(borrower)) => context.team_share(over_limit, &borrower.borrower),
             _ => return Ok(Frame::Refuse(context.unknown(Some(over_limit)))),
         };
-        self.throttled(&refusal, model, request).await;
+        self.report_throttle(&refusal, model, request).await;
         Ok(Frame::Refuse(refusal))
     }
 
@@ -1227,41 +1384,40 @@ impl Engine {
         stash: Option<&SharedStash>,
         settlement: &Settlement<'_>,
         priority: Option<&str>,
-        total_tokens: i64,
+        charge: Charge,
         redis: Option<&RequestRedis>,
     ) -> Result<(), CapacityError> {
         let ttl = settings.window_size;
+        let total_tokens = charge.tokens();
         let group = settlement.model_group;
-        let (team_tokens, served) = match stash {
-            None => (Vec::new(), Holds::default()),
+        let (team_tokens, served, unsettled, charged_by_turns) = match stash {
+            None => (Vec::new(), Holds::default(), total_tokens, false),
             Some(stash) => {
                 let mut stash = stash.lock();
                 let served = match group {
                     Some(group) => served_holds(&stash, group.key()?),
                     None => Holds::default(),
                 };
-                let team_tokens = borrowing_settlement(&stash, &served, total_tokens, ttl);
+                let charged_by_turns = stash.turn_settled_tokens != 0;
+                let unsettled = charge.map(|used| unsettled_usage(&mut stash, used));
+                let team_tokens = borrowing_settlement(&stash, &served, unsettled, ttl);
                 release_holds(&mut stash, &served);
-                (team_tokens, served)
+                (team_tokens, served, unsettled.tokens(), charged_by_turns)
             }
         };
         let Some(model_group) = group.filter(|group| group.truthy) else {
             if !team_tokens.is_empty() {
-                self.limiter.apply(&team_tokens, redis).await?;
+                let _queued = self.limiter.apply(&team_tokens, redis).await?;
             }
             return Ok(());
         };
-        if total_tokens == 0 && team_tokens.is_empty() {
+        if unsettled == 0 && team_tokens.is_empty() && !charged_by_turns {
             return Ok(());
         }
-        if total_tokens != 0 && !model_group.keyed {
+        if unsettled != 0 && !model_group.keyed {
             return Err(CapacityError::Type(UNCOUNTABLE_GROUP.into()));
         }
         let model_group = model_group.text.as_str();
-        let priority_key = match settings.reserves_name(priority) {
-            Some(explicit) => format!("{model_group}:{explicit}"),
-            None => format!("{model_group}:default_pool"),
-        };
         let (class_share, class_holder) = stash.map_or((None, None), |stash| {
             let stash = stash.lock();
             (
@@ -1270,37 +1426,78 @@ impl Engine {
             )
         });
         let settled_holder = class_holder.or_else(|| settlement.team_id.map(str::to_owned));
-        let priority_counter = match &class_share {
-            None => scope(PRIORITY_MODEL, &priority_key),
-            Some(share) => scope(
-                &share.key,
-                &settled_holder.map_or_else(
-                    || share.value.clone(),
-                    |holder| counter_value(model_group, &holder),
-                ),
-            ),
-        }
-        .with_kind(CounterKind::Tokens);
         let mut operations = Vec::new();
-        if total_tokens != 0 {
-            operations.push(ReservationOp::Increment {
-                counter: scope(MODEL_SATURATION_CHECK, model_group).with_kind(CounterKind::Tokens),
-                amount: total_tokens,
-                ttl: Some(ttl),
-            });
-            operations.push(ReservationOp::Increment {
-                counter: priority_counter,
-                amount: total_tokens,
-                ttl: Some(ttl),
-            });
+        if unsettled != 0 {
+            operations.extend(model_usage_operations(
+                settings,
+                model_group,
+                priority,
+                class_share.as_ref(),
+                settled_holder,
+                unsettled,
+            ));
         }
         operations.extend(team_tokens);
-        if !operations.is_empty() {
-            self.limiter.apply(&operations, redis).await?;
-            self.record_team_share(settings, stash, Some(model_group), settlement, &served)
+        let queued = if operations.is_empty() {
+            Vec::new()
+        } else {
+            self.limiter.apply(&operations, redis).await?
+        };
+        if !operations.is_empty() || charged_by_turns {
+            let settled = Settled {
+                holds: &served,
+                queued: &queued,
+            };
+            self.record_team_share(settings, stash, Some(model_group), settlement, settled)
                 .await;
         }
         Ok(())
+    }
+
+    pub async fn charge_turn(
+        &self,
+        settings: &Settings,
+        stash: &SharedStash,
+        turn: &TurnCharge<'_>,
+        redis: Option<&RequestRedis>,
+    ) -> Result<(), CapacityError> {
+        if turn.tokens <= 0 {
+            return Ok(());
+        }
+        let operations = {
+            let mut stash = stash.lock();
+            if stash.session_settled {
+                return Ok(());
+            }
+            stash.turn_model_group = Some(turn.model_group.to_owned());
+            stash.turn_settled_tokens = stash.turn_settled_tokens.saturating_add(turn.tokens);
+            let served = served_holds(&stash, Some(turn.model_group));
+            let holder = stash
+                .priority_class_share_holder
+                .clone()
+                .or_else(|| turn.team_id.map(str::to_owned));
+            let mut operations = Vec::from(model_usage_operations(
+                settings,
+                turn.model_group,
+                turn.priority,
+                stash.priority_class_share.as_ref(),
+                holder,
+                turn.tokens,
+            ));
+            operations.extend(turn_borrowing_operations(
+                &stash,
+                &served,
+                turn.tokens,
+                settings.window_size,
+            ));
+            operations
+        };
+        let applied = self.limiter.apply(&operations, redis).await.map(|_| ());
+        if applied.is_err() {
+            let mut stash = stash.lock();
+            stash.turn_settled_tokens = stash.turn_settled_tokens.saturating_sub(turn.tokens);
+        }
+        applied
     }
 
     /// Settle a failed attempt: a borrower's admitting reservation is refunded or charged the usage the attempt
@@ -1312,21 +1509,24 @@ impl Engine {
         failed_group: Option<&LoggedGroup>,
         used: i64,
         redis: Option<&RequestRedis>,
-    ) -> Result<[Option<Arc<Hold>>; 3], CapacityError> {
+    ) -> Result<(Holds, Vec<ReservationOp>), CapacityError> {
         let (refund, failed) = {
             let mut stash = stash.lock();
             let failed = match failed_group {
                 Some(group) => served_holds(&stash, group.key()?),
                 None => Holds::default(),
             };
-            let refund = borrowing_settlement(&stash, &failed, used, settings.window_size);
+            let unsettled = Charge::Reported(unsettled_usage(&mut stash, used));
+            let refund = borrowing_settlement(&stash, &failed, unsettled, settings.window_size);
             release_holds(&mut stash, &failed);
             (refund, failed)
         };
-        if !refund.is_empty() {
-            self.limiter.apply(&refund, redis).await?;
-        }
-        Ok(failed)
+        let queued = if refund.is_empty() {
+            Vec::new()
+        } else {
+            self.limiter.apply(&refund, redis).await?
+        };
+        Ok((failed, queued))
     }
 
     pub async fn release_admission(
@@ -1338,7 +1538,8 @@ impl Engine {
         let refund = {
             let mut stash = stash.lock();
             let none = Holds::default();
-            let refund = borrowing_settlement(&stash, &none, 0, settings.window_size);
+            let refund =
+                borrowing_settlement(&stash, &none, Charge::Reported(0), settings.window_size);
             for kind in BORROWER_KINDS {
                 stash.share_mut(kind).clear_reservation();
             }
@@ -1347,7 +1548,7 @@ impl Engine {
         if refund.is_empty() {
             return Ok(());
         }
-        self.limiter.apply(&refund, redis).await
+        self.limiter.apply(&refund, redis).await.map(|_| ())
     }
 
     pub async fn record_team_share(
@@ -1356,17 +1557,16 @@ impl Engine {
         stash: Option<&SharedStash>,
         model_group: Option<&str>,
         settlement: &Settlement<'_>,
-        holds: &[Option<Arc<Hold>>; 3],
+        settled: Settled<'_>,
     ) {
         if let Err(error) = self
-            .try_record_team_share(settings, stash, model_group, settlement, holds)
+            .try_record_team_share(settings, stash, model_group, settlement, settled)
             .await
         {
-            let message = format!(
+            tracing::warn!(
                 "Dynamic rate limiter share metrics failed: {}",
                 error.python_message()
             );
-            let _ = self.host.log("warning", &message);
         }
     }
 
@@ -1378,8 +1578,9 @@ impl Engine {
         stash: Option<&SharedStash>,
         model_group: Option<&str>,
         settlement: &Settlement<'_>,
-        holds: &[Option<Arc<Hold>>; 3],
+        settled: Settled<'_>,
     ) -> Result<(), CapacityError> {
+        let holds = settled.holds;
         if !self.host.metrics_enabled().await? {
             return Ok(());
         }
@@ -1431,16 +1632,16 @@ impl Engine {
             Value::from("default")
         };
         for (holder, (descriptor, share_tokens)) in shares {
-            let used = self
-                .counter_value(
-                    &descriptor.counter(CounterKind::Tokens),
-                    &settings.saturation_check_cache_ttl,
-                )
+            let counter = descriptor.counter(CounterKind::Tokens);
+            let (used, source) = self
+                .sourced_counter_value(&counter, &settings.saturation_check_cache_ttl)
                 .await?;
-            let used_tokens = match used {
+            let stored_tokens = match used {
                 None => 0,
                 Some(value) => number::float_of(&value)? as i64,
             };
+            let used_tokens =
+                stored_tokens.saturating_add(queued_tokens(settled.queued, &counter, source));
             let gauge = crate::host::ShareGauge {
                 model_group: model_group.to_owned(),
                 holder_kind: holder.kind,
@@ -1504,6 +1705,7 @@ mod tests {
     use serde_json::{Number, Value, json};
 
     use litellm_callbacks_parallel_request_limiter::{Ctx, PolicyFacts};
+    use litellm_tracing::{Level, Logger, Metadata, Record, Sink};
 
     use crate::{
         host::{Fact, SeamFuture, ShareGauge},
@@ -1584,21 +1786,34 @@ mod tests {
             _skip_parallel_check: bool,
             _ctx: Ctx<'a>,
         ) -> SeamFuture<'a, LimiterResponse> {
-            Box::pin(async move { Ok(answer("OK", Vec::new())) })
+            Box::pin(async move { Ok(limiter_response("OK", Vec::new())) })
         }
 
         fn apply<'a>(
             &'a self,
             _operations: &'a [ReservationOp],
             _redis: Option<&'a RequestRedis>,
-        ) -> SeamFuture<'a, ()> {
-            Box::pin(async move { Ok(()) })
+        ) -> SeamFuture<'a, Vec<ReservationOp>> {
+            Box::pin(async move { Ok(Vec::new()) })
         }
     }
 
     #[derive(Default)]
-    struct FakeHost {
-        logged: Mutex<Vec<(String, String)>>,
+    struct FakeHost;
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<(Level, String)>>>);
+
+    impl Sink for Lines {
+        fn is_enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn emit(&self, record: &Record) {
+            self.0
+                .lock()
+                .push((*record.metadata.level(), record.message.clone()));
+        }
     }
 
     fn done<'a, T: Send + 'a>(value: T) -> SeamFuture<'a, T> {
@@ -1616,7 +1831,7 @@ mod tests {
             Ok(Touched::Members(Vec::new()))
         }
 
-        fn touched(&self, _pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
+        fn finish_touch(&self, _pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
             done(Vec::new())
         }
 
@@ -1624,23 +1839,12 @@ mod tests {
             done(false)
         }
 
-        fn throttled<'a>(&'a self, _event: &'a Throttle) -> SeamFuture<'a, ()> {
+        fn record_throttle<'a>(&'a self, _event: &'a Throttle) -> SeamFuture<'a, ()> {
             done(())
         }
 
         fn set_share<'a>(&'a self, _gauge: &'a ShareGauge) -> SeamFuture<'a, ()> {
             done(())
-        }
-
-        fn unlicensed_priority(&self) -> Result<(), CapacityError> {
-            Ok(())
-        }
-
-        fn log(&self, level: &'static str, message: &str) -> Result<(), CapacityError> {
-            self.logged
-                .lock()
-                .push((level.to_owned(), message.to_owned()));
-            Ok(())
         }
 
         fn model_group<'a>(&'a self, model: &'a str) -> SeamFuture<'a, String> {
@@ -1650,7 +1854,7 @@ mod tests {
         fn estimate_tokens<'a>(
             &'a self,
             _tpm_share: i64,
-            _model: &'a str,
+            _model: Option<&'a str>,
             _call_type: Option<&'a str>,
         ) -> SeamFuture<'a, Estimate> {
             done(Estimate::NoBody)
@@ -1687,7 +1891,7 @@ mod tests {
         }
     }
 
-    fn answer(code: &str, statuses: Vec<Status>) -> LimiterResponse {
+    fn limiter_response(code: &str, statuses: Vec<Status>) -> LimiterResponse {
         LimiterResponse {
             overall_code: code.into(),
             statuses,
@@ -1777,8 +1981,12 @@ mod tests {
     #[tokio::test]
     async fn saturation_check_cache_ttl_configuration_backfills_each_read_for_its_ttl_like_python()
     {
-        let limiter = Arc::new(FakeLimiter::new(Ok(None), None, answer("OK", Vec::new())));
-        let host = Arc::new(FakeHost::default());
+        let limiter = Arc::new(FakeLimiter::new(
+            Ok(None),
+            None,
+            limiter_response("OK", Vec::new()),
+        ));
+        let host = Arc::new(FakeHost);
         let engine = engine(&limiter, &host);
         let model_group = group(Some(1000), Some(100));
         engine
@@ -1807,17 +2015,22 @@ mod tests {
         let limiter = Arc::new(FakeLimiter::new(
             Err("redis down".into()),
             Some(json!(3)),
-            answer("OK", Vec::new()),
+            limiter_response("OK", Vec::new()),
         ));
-        let host = Arc::new(FakeHost::default());
-        let saturation = engine(&limiter, &host)
-            .saturation(&settings(json!(60)), "down", &group(None, Some(4)))
+        let host = Arc::new(FakeHost);
+        let lines = Lines::default();
+        let saturation = Logger::new(lines.clone())
+            .instrument(engine(&limiter, &host).saturation(
+                &settings(json!(60)),
+                "down",
+                &group(None, Some(4)),
+            ))
             .await;
         assert!((saturation - 0.75).abs() < f64::EPSILON);
         assert_eq!(
-            *host.logged.lock(),
+            *lines.0.lock(),
             vec![(
-                "warning".to_owned(),
+                Level::WARN,
                 "Saturation read failed in Redis, using this worker's copy: redis down".to_owned()
             )]
         );
@@ -1864,9 +2077,9 @@ mod tests {
         let limiter = Arc::new(FakeLimiter::new(
             Ok(None),
             None,
-            answer("OVER_LIMIT", vec![unknown]),
+            limiter_response("OVER_LIMIT", vec![unknown]),
         ));
-        let host = Arc::new(FakeHost::default());
+        let host = Arc::new(FakeHost);
         let PreCall::Refuse(refusal) = pre_call(
             &engine(&limiter, &host),
             &settings(json!(60)),
@@ -1914,14 +2127,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_priority_counter_is_reported_and_the_rest_are_still_counted_without_it() {
-        let limiter = Arc::new(FakeLimiter::new(Ok(None), None, answer("OK", Vec::new())));
+        let limiter = Arc::new(FakeLimiter::new(
+            Ok(None),
+            None,
+            limiter_response("OK", Vec::new()),
+        ));
         let full = status("OVER_LIMIT", PRIORITY_MODEL, "m:high", "tokens");
         let counted = status("OK", PRIORITY_MODEL, "m:high", "requests");
         limiter.script.lock().extend([
-            answer("OVER_LIMIT", vec![counted.clone(), full.clone()]),
-            answer("OK", vec![counted.clone()]),
+            limiter_response("OVER_LIMIT", vec![counted.clone(), full.clone()]),
+            limiter_response("OK", vec![counted.clone()]),
         ]);
-        let host = Arc::new(FakeHost::default());
+        let host = Arc::new(FakeHost);
         let engine = engine(&limiter, &host);
         let settings = settings(json!(60));
         let key = KeyFacts::default();
@@ -2088,6 +2305,107 @@ mod tests {
         );
     }
 
+    fn refund(descriptor: Option<&Descriptor>, amount: i64) -> ReservationOp {
+        ReservationOp::Increment {
+            counter: descriptor.unwrap().counter(CounterKind::Tokens),
+            amount,
+            ttl: Some(60),
+        }
+    }
+
+    fn guarded(descriptor: &Descriptor, amount: i64) -> ReservationOp {
+        ReservationOp::Guarded {
+            counter: descriptor.counter(CounterKind::Tokens),
+            amount,
+            ttl: Some(60),
+            expected_window_start: "100".into(),
+            backend: "redis".into(),
+        }
+    }
+
+    #[rstest]
+    #[case::nothing_queued(Vec::new(), ReadFrom::Redis, 0)]
+    #[case::the_settled_request(vec![refund(Some(&tokens("team", Some(100))), 60)], ReadFrom::Redis, 60)]
+    #[case::a_guarded_refund_nets_against_the_charge(
+        vec![refund(Some(&tokens("team", Some(100))), 60), guarded(&tokens("team", Some(100)), -15)],
+        ReadFrom::Redis,
+        45
+    )]
+    #[case::another_holders_counter_is_left_out(
+        vec![refund(Some(&tokens("key", Some(100))), 60)],
+        ReadFrom::Redis,
+        0
+    )]
+    #[case::the_workers_copy_already_holds_the_plain_increment(
+        vec![refund(Some(&tokens("team", Some(100))), 60), guarded(&tokens("team", Some(100)), -15)],
+        ReadFrom::WorkerCopy,
+        -15
+    )]
+    fn the_share_gauge_counts_what_is_still_queued_on_its_own_counter(
+        #[case] queued: Vec<ReservationOp>,
+        #[case] source: ReadFrom,
+        #[case] expected: i64,
+    ) {
+        let counter = tokens("team", Some(100)).counter(CounterKind::Tokens);
+        assert_eq!(queued_tokens(&queued, &counter, source), expected);
+    }
+
+    #[rstest]
+    fn an_estimated_charge_keeps_each_borrowers_reservation_where_a_reported_zero_refunds_it(
+        #[values(BorrowerKind::Team, BorrowerKind::Key, BorrowerKind::CustomerOrg)]
+        kind: BorrowerKind,
+    ) {
+        let share = borrower(kind, Some(100), Some(2.0));
+        let mut stash = Stash::default();
+        *stash.share_mut(kind) = ShareState {
+            limit: Some(share.share.clone()),
+            reserved_tokens: 30,
+            cap: share.ceiling.clone(),
+            cap_reserved_tokens: 30,
+            ..ShareState::default()
+        };
+        let none = Holds::default();
+        assert_eq!(
+            borrowing_settlement(&stash, &none, Charge::Estimated(500), 60),
+            vec![]
+        );
+        assert_eq!(
+            borrowing_settlement(&stash, &none, Charge::Reported(0), 60),
+            vec![
+                refund(Some(&share.share), -30),
+                refund(share.ceiling.as_ref(), -30)
+            ]
+        );
+    }
+
+    #[rstest]
+    fn an_estimated_charge_keeps_the_fallback_targets_hold_where_a_reported_zero_refunds_it() {
+        let share = borrower(BorrowerKind::Team, Some(100), Some(2.0));
+        let hold = Hold {
+            descriptor: Some(share.share.clone()),
+            reserved_tokens: 30,
+            cap: share.ceiling.clone(),
+            cap_reserved_tokens: 30,
+            ..Hold::empty()
+        };
+        let state = ShareState {
+            fallback_holds: vec![("fallback".into(), Arc::new(hold))],
+            ..ShareState::default()
+        };
+        let served = state.hold("fallback");
+        assert_eq!(
+            team_settlement(&state, served.as_deref(), Charge::Estimated(500), 60),
+            vec![]
+        );
+        assert_eq!(
+            team_settlement(&state, served.as_deref(), Charge::Reported(0), 60),
+            vec![
+                refund(Some(&share.share), -30),
+                refund(share.ceiling.as_ref(), -30)
+            ]
+        );
+    }
+
     #[rstest]
     fn a_borrower_without_a_share_on_the_served_target_settles_nothing_to_its_admitting_share() {
         let mut state = ShareState {
@@ -2097,7 +2415,7 @@ mod tests {
         };
         state.put_hold("other", &Arc::new(Hold::empty()));
         let served = state.hold("other");
-        let operations = team_settlement(&state, served.as_deref(), 90, 60);
+        let operations = team_settlement(&state, served.as_deref(), Charge::Reported(90), 60);
         assert_eq!(
             operations,
             vec![ReservationOp::Increment {

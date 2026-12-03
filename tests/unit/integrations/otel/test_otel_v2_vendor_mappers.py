@@ -18,6 +18,7 @@ from litellm.integrations.otel.mappers import (
     GenAIMapper,
     LangfuseMapper,
     LangtraceMapper,
+    MixpanelMapper,
     OpenInferenceMapper,
     WeaveMapper,
     resolve_mappers,
@@ -1055,13 +1056,15 @@ def test_langfuse_mapper_redacts_user_api_key_fields(monkeypatch: pytest.MonkeyP
         {
             "user_api_key_alias": "prod-key",
             "user_api_key_team_id": "team-9",
+            "user_api_key_team_alias": "team nine",
             "requester_ip_address": "10.0.0.1",
         }
     )
 
     assert "langfuse.observation.metadata" not in attrs
     assert not [key for key in attrs if key.startswith("langfuse.trace.metadata.user_api_key_")]
-    assert attrs["langfuse.trace.metadata.team_id"] == "team-9"
+    assert "langfuse.trace.metadata.team_id" not in attrs
+    assert "langfuse.trace.metadata.team_alias" not in attrs
 
 
 def test_langfuse_mapper_omits_observation_metadata_without_payload_metadata():
@@ -1111,3 +1114,41 @@ def test_langfuse_root_trace_attributes_derive_the_name_only_when_the_caller_gav
     trace: TraceControls, call_type: str | None, expected: Mapping[str, object]
 ) -> None:
     assert LangfuseMapper.trace_attributes(trace, call_type) == expected
+
+
+def test_mixpanel_mapper_stamps_user_id_and_omits_when_absent() -> None:
+    from litellm.integrations.otel.model.payloads import MCPToolCallSpanData
+
+    with_named_user: Final = _llm_call(identity=RequestIdentity(call_id="c1", user_id="user_123"))
+    assert MixpanelMapper().map(with_named_user) == {"user.id": "user_123"}
+
+    with_trace_user: Final = _llm_call(trace=TraceControls(user_id="trace_user_456"))
+    assert MixpanelMapper().map(with_trace_user) == {"user.id": "trace_user_456"}
+
+    mcp_span: Final = MCPToolCallSpanData(
+        operation=GenAIOperation.EXECUTE_TOOL,
+        method="tools/call",
+        tool_name="search",
+        server_name="srv",
+        server_address=None,
+        server_port=None,
+        session_id=None,
+        arguments_json=None,
+        result_json=None,
+        error=None,
+        response_cost=None,
+        identity=RequestIdentity(call_id="c2", user_id="mcp_user"),
+    )
+    assert MixpanelMapper().map(mcp_span) == {}
+    assert MixpanelMapper().map(_llm_call()) == {}
+
+    from litellm.integrations.otel.model.metadata import LLMCallEvent
+
+    sdk_event: Final = LLMCallEvent.from_dict(
+        {
+            "litellm_params": {"metadata": {"user.id": "sdk_user_789", "ignored_key": "x"}},
+            "standard_logging_object": {"id": "c3", "model": "gpt-4o", "metadata": {}},
+        }
+    )
+    assert sdk_event.caller_user_id == "sdk_user_789"
+    assert LLMCallEvent.from_dict({}).caller_user_id is None

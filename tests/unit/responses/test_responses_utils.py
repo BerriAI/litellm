@@ -1,16 +1,19 @@
 from importlib import import_module
 import base64
+import json
 from typing import Final
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 
 import litellm
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
-from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
+from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils, held_by_a_provider
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
 from litellm.types.utils import ModelInfo, Usage
 from litellm.litellm_core_utils.model_cost_table import publish
@@ -146,6 +149,28 @@ class TestResponsesAPIRequestUtils:
         assert result["temperature"] == 0.7
         assert result["max_output_tokens"] == 100
         assert result["prompt"] == {"id": "pmpt_456"}
+
+    def test_background_options_reach_the_openai_responses_request(self):
+        """`background_options` picks the completion window of a background response
+        (https://github.com/openai/openai-python/commit/720bcb501dff, fetched 2026-11-22)."""
+        sent: Final[dict[str, object]] = {
+            "background": True,
+            "background_options": {"completion_window": "2h", "continuation_id": "cont_123"},
+            "invalid_param": "value",
+        }
+
+        result: Final[dict[str, object]] = ResponsesAPIRequestUtils.get_optional_params_responses_api(
+            model="gpt-5",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            response_api_optional_params=ResponsesAPIRequestUtils.get_requested_response_api_optional_param(
+                dict(sent)
+            ),
+        )
+
+        assert result == {
+            "background": True,
+            "background_options": {"completion_window": "2h", "continuation_id": "cont_123"},
+        }
 
     def test_get_requested_response_api_optional_param_drops_nested_path(self):
         """Nested additional_drop_params paths like reasoning.summary must be honored"""
@@ -366,6 +391,22 @@ class TestResponseAPILoggingUtils:
         assert result.prompt_tokens == 15
         assert result.completion_tokens == 25
         assert result.total_tokens == 40  # 15 + 25
+
+    def test_video_output_tokens_keep_their_own_detail_instead_of_counting_as_text(self) -> None:
+        """Gemini Live Avatar bills video output at its own rate, so the tokens must not fold into text."""
+        usage: Final = {
+            "input_tokens": 10,
+            "output_tokens": 30000,
+            "total_tokens": 30010,
+            "output_tokens_details": {"audio_tokens": 100, "text_tokens": 20, "video_tokens": 29880},
+        }
+
+        details: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+            usage
+        ).completion_tokens_details
+
+        assert details is not None
+        assert (details.video_tokens, details.audio_tokens, details.text_tokens) == (29880, 100, 20)
 
     def test_transform_response_api_usage_with_image_tokens(self):
         """Test transformation handles image_tokens from image generation responses.
@@ -788,36 +829,35 @@ class TestResponsesAPIProviderSpecificParams:
         assert "temperature" in result
 
 
-def test_responses_extra_body_forwarded_to_completion_transformation_handler():
-    """
-    Regression test: extra_body must be forwarded to response_api_handler
-    when responses_api_provider_config is None (completion transformation path).
+def test_responses_extra_body_reaches_the_chat_completions_request_of_the_bridge(respx_mock: respx.MockRouter):
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
 
-    Before the fix, extra_body was a named parameter of responses() but was
-    not passed to litellm_completion_transformation_handler.response_api_handler(),
-    so it was silently dropped.
-    """
-    with (
-        patch.object(
-            import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config",
-            return_value=None,
-        ),
-        patch.object(
-            import_module("litellm.responses.main").litellm_completion_transformation_handler, "response_api_handler",
-        ) as mock_handler,
+    with patch.object(
+        import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config",
+        return_value=None,
     ):
-        mock_handler.return_value = MagicMock()
-
         litellm.responses(
             model="openai/gpt-4o",
             input="Hello",
             extra_body={"custom_key": "custom_value"},
+            api_key="fake-provider-api-key",
+            num_retries=0,
         )
 
-        mock_handler.assert_called_once()
-        call_kwargs = mock_handler.call_args
-        # extra_body can be a positional or keyword arg; check both
-        assert call_kwargs.kwargs.get("extra_body") == {"custom_key": "custom_value"}
+    assert upstream.call_count == 1
+    assert json.loads(upstream.calls[0].request.read())["custom_key"] == "custom_value"
 
 
 def test_responses_maps_reasoning_effort_from_litellm_params_to_reasoning():
@@ -1037,3 +1077,47 @@ def test_responses_object_bills_an_explicit_cache_hit_at_the_explicit_rate():
         else:
             litellm.model_cost[model] = previous_row
         publish(litellm.model_cost)
+
+@pytest.mark.parametrize(
+    "response_id, held",
+    [
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "native-1", "resp_abc"),
+            True,
+            id="native-openai-turn",
+        ),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("azure", "native-2", "resp_def"),
+            True,
+            id="native-azure-turn",
+        ),
+        pytest.param("resp_abc", True, id="unwrapped-native-turn"),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id(
+                "xai", "native-3", "3f1c6a2e-8b4d-4e7a-9c1f-2d5b7e9a0c13"
+            ),
+            True,
+            id="native-xai-turn",
+        ),
+        pytest.param("3f1c6a2e-8b4d-4e7a-9c1f-2d5b7e9a0c13", False, id="unwrapped-id-from-an-unknown-provider"),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "bridged-1", "chatcmpl-abc"),
+            False,
+            id="openai-chat-bridge-turn",
+        ),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("gemini", "bridged-2", "ZJ8uaPqXOd2N1PIPrIK6sQk"),
+            False,
+            id="gemini-chat-bridge-turn",
+        ),
+        pytest.param(
+            ResponsesAPIRequestUtils._build_responses_api_response_id("anthropic", "bridged-3", "msg_01abc"),
+            False,
+            id="anthropic-chat-bridge-turn",
+        ),
+    ],
+)
+def test_held_by_a_provider_is_true_only_for_a_turn_a_responses_api_provider_stored(
+    response_id: str, held: bool
+) -> None:
+    assert held_by_a_provider(response_id) is held
