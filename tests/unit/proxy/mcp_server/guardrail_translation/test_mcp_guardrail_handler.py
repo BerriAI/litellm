@@ -55,7 +55,6 @@ async def test_process_input_messages_updates_content():
     assert guardrail.call_count == 1
     # Guardrail received tools with the tool definition
     assert guardrail.last_inputs is not None
-    assert "mcp_tool_call" not in guardrail.last_inputs
     tools = guardrail.last_inputs.get("tools", [])
     assert len(tools) == 1
     assert tools[0]["function"]["name"] == "weather"

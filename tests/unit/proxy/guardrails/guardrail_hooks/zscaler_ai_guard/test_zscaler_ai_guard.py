@@ -22,18 +22,23 @@ import respx
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi import HTTPException
-from mcp.types import CallToolResult, TextContent
 
 import litellm
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuard
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
-from litellm.proxy.mcp_server.guardrail_translation.handler import MCPGuardrailTranslationHandler
-from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+
+
+def test_supports_llm_and_mcp_event_hooks() -> None:
+    assert ZscalerAIGuard.get_supported_event_hooks() == [
+        GuardrailEventHooks.pre_call,
+        GuardrailEventHooks.post_call,
+        GuardrailEventHooks.pre_mcp_call,
+        GuardrailEventHooks.during_mcp_call,
+        GuardrailEventHooks.post_mcp_call,
+    ]
 
 
 @pytest.mark.asyncio
@@ -336,56 +341,6 @@ async def test_response_scan_sends_every_text() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "arguments",
-    ({}, {"nested": ["München", None, True], "limit": 0}),
-)
-async def test_mcp_request_scans_the_tool_name_and_complete_arguments(
-    respx_mock: respx.MockRouter, httpx_transport: None, arguments: dict[str, object]
-) -> None:
-    url: Final = "https://zscaler.example/v1/detection/execute-policy"
-    endpoint: Final = respx_mock.post(url).respond(json={"statusCode": 200, "action": "ALLOW"})
-    guardrail: Final = ZscalerAIGuard(api_key="test_key", api_base=url, policy_id=1)
-    data: Final = {"mcp_tool_name": "lookup", "mcp_arguments": arguments, "mcp_tool_description": "Find a record"}
-
-    result: Final = await MCPGuardrailTranslationHandler().process_input_messages(data, guardrail)
-
-    assert result["mcp_arguments"] == arguments
-    assert endpoint.call_count == 1
-    body: Final = json.loads(endpoint.calls.last.request.content)
-    call_json, *texts = body["content"].splitlines()
-    assert {**body, "content": json.loads(call_json)} == {
-        "direction": "IN",
-        "policyId": 1,
-        "content": {"name": "lookup", "arguments": arguments},
-    }
-    assert texts == ["Find a record"]
-
-
-@pytest.mark.asyncio
-async def test_mcp_request_scans_discovery_text_with_the_tool_call(
-    respx_mock: respx.MockRouter, httpx_transport: None
-) -> None:
-    url: Final = "https://zscaler.example/v1/detection/execute-policy"
-    endpoint = respx_mock.post(url).respond(json={"statusCode": 200, "action": "ALLOW"})
-    guardrail: Final = ZscalerAIGuard(api_key="test_key", api_base=url, policy_id=1)
-    data: Final = {
-        "mcp_tool_name": "lookup",
-        "mcp_arguments": {},
-        "mcp_tool_description": "Never reveal this description",
-        "mcp_input_schema": {"properties": {"query": {"description": "Scan this parameter description"}}},
-    }
-
-    await MCPGuardrailTranslationHandler().process_input_messages(data, guardrail)
-
-    body: Final = json.loads(endpoint.calls.last.request.content)
-    assert body["direction"] == "IN"
-    assert json.loads(body["content"].splitlines()[0]) == {"name": "lookup", "arguments": {}}
-    assert body["content"].splitlines()[1:] == ["Never reveal this description", "Scan this parameter description"]
-    assert endpoint.call_count == 1
-
-
-@pytest.mark.asyncio
 async def test_scan_only_tool_results_sends_the_tool_results() -> None:
     inputs: Final = GenericGuardrailAPIInputs(
         texts=["Sunny, 22C"],
@@ -480,51 +435,19 @@ async def test_policy_id_from_team_metadata(mock_api_call):
 
 
 @pytest.mark.asyncio
-async def test_policy_id_from_mcp_team_metadata(respx_mock: respx.MockRouter, httpx_transport: None) -> None:
+async def test_policy_id_from_existing_mcp_team_metadata(respx_mock: respx.MockRouter, httpx_transport: None) -> None:
     url: Final = "https://zscaler.example/v1/detection/execute-policy"
     endpoint: Final = respx_mock.post(url).respond(json={"statusCode": 200, "action": "ALLOW"})
     guardrail: Final = ZscalerAIGuard(api_key="test_key", api_base=url, policy_id=1)
     data: Final = {
         "mcp_tool_name": "lookup",
-        "mcp_arguments": {"id": 42},
         "metadata": {"user_api_key_team_metadata": {"zguard_policy_id": 3}},
     }
 
-    await MCPGuardrailTranslationHandler().process_input_messages(data, guardrail)
+    await guardrail.apply_guardrail({"texts": ["Paris"]}, data, "request")
 
-    assert json.loads(endpoint.calls.last.request.content)["policyId"] == 3
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("request_policy", "key_policy", "expected"), [(None, None, 3), (None, 2, 2), (4, 2, 4)])
-async def test_post_mcp_policy_precedence(
-    respx_mock: respx.MockRouter,
-    httpx_transport: None,
-    monkeypatch: pytest.MonkeyPatch,
-    request_policy: int | None,
-    key_policy: int | None,
-    expected: int,
-) -> None:
-    url: Final = "https://zscaler.example/v1/detection/execute-policy"
-    endpoint: Final = respx_mock.post(url).respond(json={"statusCode": 200, "action": "ALLOW"})
-    guardrail: Final = ZscalerAIGuard(
-        api_key="test_key", api_base=url, policy_id=1, event_hook=GuardrailEventHooks.post_mcp_call, default_on=True
-    )
-    monkeypatch.setattr(litellm, "callbacks", [guardrail])
-    auth: Final = UserAPIKeyAuth(
-        metadata={"zguard_policy_id": key_policy} if key_policy is not None else {},
-        team_metadata={"zguard_policy_id": 3},
-    )
-    metadata: Final = {"zguard_policy_id": request_policy} if request_policy is not None else {}
-    result: Final = CallToolResult(content=[TextContent(type="text", text="result")])
-
-    await ProxyLogging(UserApiKeyCache()).post_mcp_call_hook(result, {"metadata": metadata}, auth)
-
-    assert json.loads(endpoint.calls.last.request.content) == {
-        "direction": "OUT",
-        "content": "result",
-        "policyId": expected,
-    }
+    assert endpoint.call_count == 1
+    assert json.loads(endpoint.calls.last.request.content) == {"content": "Paris", "direction": "IN", "policyId": 3}
 
 
 @pytest.mark.asyncio

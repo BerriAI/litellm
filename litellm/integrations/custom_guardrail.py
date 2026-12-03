@@ -440,7 +440,6 @@ class CustomGuardrail(CustomLogger):
     use_native_lifecycle_hooks: ClassVar[bool] = False
 
     records_own_guardrail_information: ClassVar[bool] = False
-    include_mcp_tool_call: ClassVar[bool] = False
     logging_only_scope: LoggingOnlyScope | None
     logging_only_continue_on_input_failure: bool
     scan_tool_descriptions_as_text: bool | None = None
@@ -1783,17 +1782,6 @@ class CustomGuardrail(CustomLogger):
 
         """
         return inputs
-
-    async def apply_mcp_result_guardrail(
-        self,
-        inputs: GenericGuardrailAPIInputs,
-        request_data: dict[str, object],  # mutable-ok: guardrails record their scan in the request data
-        user_api_key_dict: Optional["UserAPIKeyAuth"],
-        logging_obj: Optional["LiteLLMLoggingObj"] = None,
-    ) -> GenericGuardrailAPIInputs:
-        return await self.apply_guardrail(
-            inputs=inputs, request_data=request_data, input_type="response", logging_obj=logging_obj
-        )
 
     def _process_response(
         self,

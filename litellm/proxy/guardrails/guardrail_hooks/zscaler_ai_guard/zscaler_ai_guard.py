@@ -3,17 +3,10 @@
 #           Use Zscaler AI Guard for your LLM calls
 #
 # +-------------------------------------------------------------+
-import json
 import os
 from collections.abc import Mapping, Sequence
 from itertools import chain, dropwhile, takewhile
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    Literal,
-    Optional,
-    cast,  # noqa: TID251  # UserAPIKeyAuth.metadata is declared as an unparameterized dict
-)
+from typing import TYPE_CHECKING, Final, Literal, Optional
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter
@@ -31,7 +24,6 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-from litellm.proxy.mcp_server.utils import json_string_leaves
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -40,7 +32,6 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.guardrails import LitellmParams
-    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.types.proxy.guardrails.guardrail_hooks.zscaler_ai_guard import ZscalerAIGuardConfigModel
 
 DEFAULT_GUARDRAIL_TIMEOUT: Final = 5.0
@@ -48,8 +39,6 @@ _ZSCALER_RESPONSE: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(s
 
 
 class ZscalerAIGuard(CustomGuardrail):
-    include_mcp_tool_call = True
-
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
         return [
@@ -173,21 +162,6 @@ class ZscalerAIGuard(CustomGuardrail):
 
         return None
 
-    async def apply_mcp_result_guardrail(
-        self,
-        inputs: GenericGuardrailAPIInputs,
-        request_data: dict[str, object],  # mutable-ok: guardrails record their scan in the request data
-        user_api_key_dict: Optional["UserAPIKeyAuth"],
-        logging_obj: Optional["LiteLLMLoggingObj"] = None,
-    ) -> GenericGuardrailAPIInputs:
-        return await self.apply_guardrail(
-            inputs=inputs,
-            request_data=request_data,
-            input_type="response",
-            logging_obj=logging_obj,
-            policy_auth=user_api_key_dict,
-        )
-
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -195,8 +169,6 @@ class ZscalerAIGuard(CustomGuardrail):
         request_data: dict,
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
-        *,
-        policy_auth: Optional["UserAPIKeyAuth"] = None,
     ) -> "GenericGuardrailAPIInputs":
         """
         Apply Zscaler AI Guard guardrail to batch of texts.
@@ -206,7 +178,6 @@ class ZscalerAIGuard(CustomGuardrail):
             request_data: Request data dictionary containing metadata
             input_type: Whether this is a "request" or "response"
             logging_obj: Optional logging object
-            policy_auth: Authenticated key and team context for MCP results
 
         Returns:
             GenericGuardrailAPIInputs - texts unchanged if passed, images unchanged
@@ -218,40 +189,29 @@ class ZscalerAIGuard(CustomGuardrail):
         texts: Final = inputs.get("texts", [])
         try:
             verbose_proxy_logger.debug("ZscalerAIGuard: Checking %s text(s)", len(texts))
-            metadata_value: Final[object] = request_data.get("metadata", {})
-            metadata: Final = as_str_mapping(metadata_value) or {}
+            metadata: Final = request_data.get("metadata", {})
 
-            user_api_key_metadata: Final = as_str_mapping(metadata.get("user_api_key_metadata")) or {}
-            team_metadata: Final = (
-                as_str_mapping(metadata.get("team_metadata"))
-                or as_str_mapping(metadata.get("user_api_key_team_metadata"))
-                or {}
+            user_api_key_metadata: Final = metadata.get("user_api_key_metadata", {}) or {}
+            mcp_team_metadata: Final = (
+                metadata.get("user_api_key_team_metadata") if request_data.get("mcp_tool_name") else None
             )
-            auth_key_metadata: Final = (
-                cast(Mapping[object, object], policy_auth.metadata)  # cast-ok: auth metadata is an untyped dict
-                if policy_auth is not None
-                else None
-            )
-            auth_team_metadata: Final[object] = policy_auth.team_metadata if policy_auth is not None else None
+            team_metadata: Final = metadata.get("team_metadata") or mcp_team_metadata or {}
 
             # Precedence for policy_id:
             # 1. metadata.zguard_policy_id # request level
             # 2. user_api_key_metadata.zguard_policy_id # Key level
             # 3. team_metadata.zguard_policy_id # Team level
             # 4. self.policy_id (from environment) # Global
-            policy_id: Final = next(
-                (
-                    source["zguard_policy_id"]
-                    for source in (
-                        metadata,
-                        as_str_mapping(auth_key_metadata),
-                        user_api_key_metadata,
-                        as_str_mapping(auth_team_metadata),
-                        team_metadata,
+            policy_id: Final = (
+                metadata.get("zguard_policy_id")
+                if "zguard_policy_id" in metadata
+                else (
+                    user_api_key_metadata.get("zguard_policy_id")
+                    if "zguard_policy_id" in user_api_key_metadata
+                    else (
+                        team_metadata.get("zguard_policy_id") if "zguard_policy_id" in team_metadata else self.policy_id
                     )
-                    if source is not None and "zguard_policy_id" in source
-                ),
-                self.policy_id,
+                )
             )
             verbose_proxy_logger.info("policy_id applied: %s", policy_id)
 
@@ -303,19 +263,6 @@ class ZscalerAIGuard(CustomGuardrail):
         inputs: GenericGuardrailAPIInputs,
         input_type: Literal["request", "response"],
     ) -> str | None:
-        input_fields: Final[Mapping[str, object]] = inputs
-        mcp_tool_call: Final = input_fields.get("mcp_tool_call")
-        if input_type == "request" and (call := as_str_mapping(mcp_tool_call)) is not None:
-            call_json: Final = json.dumps(call, ensure_ascii=False)
-            argument_texts: Final = tuple(text for _, text in json_string_leaves(call.get("arguments")) or ())
-            mcp_texts: Final = tuple(inputs.get("texts", []))
-            extra_texts: Final = (
-                mcp_texts[: -len(argument_texts)]
-                if argument_texts and mcp_texts[-len(argument_texts) :] == argument_texts
-                else mcp_texts
-            )
-            return "\n".join((call_json, *extra_texts))
-
         structured_messages: Final = inputs.get("structured_messages") or []
         scans_last_user_turn: Final = (
             input_type == "request"
