@@ -847,7 +847,7 @@ def _key_generation_required_param_check(data: GenerateKeyRequest, required_para
 
     data_dict: Final = data.model_dump(exclude_unset=True)
     for param in required_params:
-        if param not in data_dict:
+        if data_dict.get(param) is None:
             raise HTTPException(
                 status_code=400,
                 detail=f"Required param {param} not in data",
