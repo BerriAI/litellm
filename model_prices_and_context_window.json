@@ -46111,9 +46111,6 @@
         "supports_vision": true
     },
     "mistral/mistral-large-3": {
-        "successor_model": "mistral/mistral-large-4",
-        "deprecation_source": "https://docs.mistral.ai/getting-started/models/models_overview",
-        "deprecation_date": "2027-04-30",
         "cache_read_input_token_cost": 5e-08,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "mistral",
@@ -51853,7 +51850,6 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
         "supports_vision": false
     },
     "scx-ai/GLM-5.2": {
@@ -51884,7 +51880,6 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },

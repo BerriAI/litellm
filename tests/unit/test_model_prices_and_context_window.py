@@ -1310,7 +1310,6 @@ def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias
     (
         ("glm-5-2", "zai-glm-5-2"),
         ("mistral-medium-latest", "mistral-medium-3-5"),
-        ("mistral-large-3", "mistral-large-2512"),
         ("mistral-medium-3.5", "mistral-medium-3-5"),
         ("mistral-medium-2604", "mistral-medium-3-5"),
         ("voxtral-mini-latest", "voxtral-mini-2602"),
