@@ -24484,9 +24484,35 @@
         "alias_of": "databricks/databricks-kimi-k3"
     },
     "databricks/system.ai.kimi-k3": {
+        "cache_creation_input_token_cost": 2.99999e-06,
+        "cache_creation_input_token_cost_priority": 5.25e-06,
+        "cache_read_input_token_cost": 3.0002e-07,
+        "cache_read_input_token_cost_priority": 5.25e-07,
+        "input_cost_per_token": 2.99999e-06,
+        "input_cost_per_token_priority": 5.25e-06,
+        "input_dbu_cost_per_token": 4.2857e-05,
         "litellm_provider": "databricks",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 1048576,
+        "metadata": {"notes":"Kimi K3 on Databricks has the model service name system.ai.kimi-k3 and the endpoint name databricks-kimi-k3, so this row carries the same rates and limits as databricks/databricks-kimi-k3. Input/output cost per token is dbu cost * $0.070. Billing reads the per-token dollar fields; the '*_dbu_cost_per_token' fields are the published Databricks rates, kept for reference."},
         "mode": "chat",
-        "token_count_framing": 100
+        "output_cost_per_token": 1.500002e-05,
+        "output_cost_per_token_priority": 2.625e-05,
+        "output_dbu_cost_per_token": 0.000214286,
+        "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "token_count_framing": 100.0
     },
     "databricks/databricks-llama-4-maverick": {
         "cache_creation_input_token_cost": 5.0001e-07,
