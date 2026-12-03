@@ -273,6 +273,26 @@ def test_hosted_vllm_reasoning_content_kept_and_thinking_blocks_removed():
     assert assistant_msg["reasoning_content"] == "Let me reason about this..."
 
 
+def test_hosted_vllm_sends_empty_content_for_an_assistant_turn_with_only_signed_thinking_blocks() -> None:
+    transformed = HostedVLLMChatConfig().transform_request(
+        model="hosted_vllm/llama-3.1-70b-instruct",
+        messages=[
+            {"role": "user", "content": "Hello"},
+            {
+                "role": "assistant",
+                "content": None,
+                "thinking_blocks": [{"type": "thinking", "thinking": "", "signature": "abc123"}],
+            },
+            {"role": "user", "content": "Follow up question"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert transformed["messages"][1] == {"role": "assistant", "content": ""}, transformed["messages"]
+
+
 @pytest.mark.parametrize(
     ("reasoning_content", "expected"),
     [

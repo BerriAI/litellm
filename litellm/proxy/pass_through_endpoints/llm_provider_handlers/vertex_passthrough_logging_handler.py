@@ -72,6 +72,8 @@ else:
     LiteLLMBatch = Any
 
 _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/?$")
+_INTERACTION_ITEM_PATH: Final = re.compile(r"/interactions/([^/]+)/?$")
+_PENDING_INTERACTION_STATUSES: Final = frozenset({"queued", "in_progress"})
 _INTERACTIONS_RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
@@ -92,15 +94,19 @@ def _interactions_model(
     return None
 
 
-def _interaction_with_usage(chunk: str) -> Mapping[str, object] | None:
+def _interaction_of_event(chunk: str) -> Mapping[str, object] | None:
     payload: Final = chunk.strip().removeprefix("data:").strip()
     if not payload.startswith("{"):
         return None
     try:
-        interaction: Final = _JSON_OBJECT.validate_python(_JSON_OBJECT.validate_json(payload).get("interaction"))
+        return _JSON_OBJECT.validate_python(_JSON_OBJECT.validate_json(payload).get("interaction"))
     except ValidationError:
         return None
-    return interaction if interaction.get("usage") else None
+
+
+def _interaction_with_usage(chunk: str) -> Mapping[str, object] | None:
+    interaction: Final = _interaction_of_event(chunk)
+    return interaction if interaction is not None and interaction.get("usage") else None
 
 
 def _last_interaction_with_usage(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
@@ -151,6 +157,55 @@ class VertexPassthroughLoggingHandler:
     @staticmethod
     def is_vertex_interactions_route(url_route: str) -> bool:
         return _VERTEX_INTERACTIONS_PATH.search(urlparse(url_route).path) is not None
+
+    @staticmethod
+    def interactions_provider(url_route: str, custom_llm_provider: str | None) -> Literal["vertex_ai", "gemini"] | None:
+        if not VertexPassthroughLoggingHandler.is_interactions_route(url_route):
+            return None
+        if custom_llm_provider == "gemini":
+            return "gemini"
+        return "vertex_ai" if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route) else None
+
+    @staticmethod
+    def interaction_id_of_item_route(url_route: str) -> str | None:
+        match: Final = _INTERACTION_ITEM_PATH.search(urlparse(url_route).path)
+        return None if match is None else match.group(1)
+
+    @staticmethod
+    def creates_pollable_background_interaction(
+        method: str,
+        url_route: str,
+        request_body: Mapping[str, object],
+        response_body: Mapping[str, object],
+    ) -> bool:
+        return (
+            method == "POST"
+            and VertexPassthroughLoggingHandler.is_interactions_route(url_route)
+            and request_body.get("background") is True
+            and response_body.get("status") in _PENDING_INTERACTION_STATUSES
+            and isinstance(response_body.get("id"), str)
+        )
+
+    @staticmethod
+    def background_interaction_left_unfinished_by_stream(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
+        if _last_interaction_with_usage(all_chunks) is not None:
+            return None
+        return next(
+            (
+                interaction
+                for interaction in (_interaction_of_event(chunk) for chunk in all_chunks)
+                if interaction is not None and interaction.get("status") in _PENDING_INTERACTION_STATUSES
+            ),
+            None,
+        )
+
+    @staticmethod
+    def is_finished_interaction(response_body: Mapping[str, object]) -> bool:
+        return response_body.get(
+            "status"
+        ) not in _PENDING_INTERACTION_STATUSES and InteractionsUsageObjectTransformation.is_interactions_usage_object(
+            response_body.get("usage")
+        )
 
     @staticmethod
     def interactions_passthrough_handler(

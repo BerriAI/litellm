@@ -2653,6 +2653,12 @@ class TestProxyBaseLLMRequestProcessing:
                 "llm_provider-x-amzn-requestid": "req-1",
                 "llm_provider-x-provider-region": "東京リージョン",
                 "llm_provider-x-provider-city": "Zürich",
+                "llm_provider-x-provider-note": "a\tb",
+                "x-litellm-model-group": "openai/gpt-5.4-mini\nfoo",
+                "llm_provider-x-provider-split": "a\r\nX-Injected: 1",
+                "llm_provider-x-provider-nul": "a\x00b",
+                "llm_provider-x-provider-del": "a\x7fb",
+                "llm_provider-x-provider-padded": " a b\t",
             },
         )
         response: Final = Response()
@@ -2660,7 +2666,16 @@ class TestProxyBaseLLMRequestProcessing:
 
         assert response.headers["llm_provider-x-amzn-requestid"] == "req-1"
         assert response.headers["llm_provider-x-provider-city"] == "Zürich"
-        assert "llm_provider-x-provider-region" not in response.headers
+        assert response.headers["llm_provider-x-provider-note"] == "a\tb"
+        assert response.headers["llm_provider-x-provider-del"] == "a\x7fb"
+        assert response.headers["llm_provider-x-provider-padded"] == "a b"
+        assert {
+            "llm_provider-x-provider-region",
+            "x-litellm-model-group",
+            "llm_provider-x-provider-split",
+            "x-injected",
+            "llm_provider-x-provider-nul",
+        }.isdisjoint(response.headers.keys())
 
     def test_get_cost_breakdown_from_logging_obj_prefers_finalized_cost_on_cache_hit(self):
         from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj

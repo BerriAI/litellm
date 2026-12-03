@@ -2111,6 +2111,42 @@ def test_input_examples_empty_list_not_added():
 # ============ Effort Parameter Tests ============
 
 
+@pytest.mark.parametrize(
+    ("model", "sent_thinking"),
+    [
+        pytest.param("claude-sonnet-5-5", {"type": "between_tools"}, id="between_tools"),
+        pytest.param("claude-haiku-5-5", {"type": "disabled"}, id="disabled"),
+    ],
+)
+@pytest.mark.parametrize("modify_params", [False, True])
+def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, modify_params: bool, model: str, sent_thinking: dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    config: Final = AnthropicConfig()
+    optional_params: Final = config.map_openai_params(
+        {"reasoning_effort": "none"}, {}, model, False
+    )
+    result: Final = config.transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Get the weather"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "call_weather", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_weather", "content": "Sunny"},
+        ],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert result["thinking"] == sent_thinking
+    assert "output_config" not in result
+
+
 def test_effort_output_config_preservation():
     """Test that output_config with effort is preserved in transformation."""
     config = AnthropicConfig()
@@ -2827,6 +2863,73 @@ def test_validate_effort_for_model_centralises_per_model_gating(model, effort, e
         assert model in err
     else:
         assert err is None
+
+
+def _request_for_reasoning_effort(config: AnthropicConfig, model: str, effort: str) -> Mapping[str, object]:
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": effort}, optional_params={}, model=model, drop_params=False
+    )
+    return config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("config_class", "model"),
+    [
+        (AnthropicConfig, "claude-newfamily-7"),
+        (AnthropicConfig, "claude-newfamily-7.1"),
+        (AzureAnthropicConfig, "claude-newfamily-7"),
+        (AmazonAnthropicClaudeConfig, "us.anthropic.claude-newfamily-7-v1:0"),
+        (VertexAIAnthropicConfig, "claude-newfamily-7@20270101"),
+    ],
+)
+def test_unmapped_claude_5_and_later_forwards_reasoning_effort_xhigh(
+    local_model_cost_map: None, config_class: type[AnthropicConfig], model: str
+) -> None:
+    assert model not in litellm.model_cost
+    request: Final = _request_for_reasoning_effort(config_class(), model, "xhigh")
+    assert request["output_config"] == {"effort": "xhigh"}
+
+
+def test_unmapped_claude_5_and_later_keeps_its_effort_when_drop_params_is_on(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    request: Final = _request_for_reasoning_effort(AnthropicConfig(), "claude-newfamily-7", "high")
+    assert request["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize(
+    ("model", "rows"),
+    [
+        ("claude-newfamily-4-6", {}),
+        (
+            "claude-newfamily-8",
+            {
+                "claude-newfamily-8": {
+                    "litellm_provider": "anthropic",
+                    "mode": "chat",
+                    "supports_xhigh_reasoning_effort": False,
+                }
+            },
+        ),
+    ],
+)
+def test_xhigh_stays_rejected_where_the_map_does_not_grant_it(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    rows: Mapping[str, Mapping[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, **rows})
+    litellm.get_model_info.cache_clear()
+    with pytest.raises(litellm.exceptions.BadRequestError, match="effort='xhigh' is not supported"):
+        _request_for_reasoning_effort(AnthropicConfig(), model, "xhigh")
 
 
 def test_transform_request_injects_dummy_tool_without_tools_param():
@@ -7223,29 +7326,26 @@ def test_is_anthropic_usage_object_rejects_responses_api_usage():
 
 
 @pytest.mark.parametrize(
-    "model, expected_dropped",
+    "model, expected",
     [
-        # always-on-thinking models reject thinking.type=disabled with a 400
-        ("claude-fable-5", True),
-        ("claude-fable-5-1", True),
-        ("claude-mythos-5", True),
-        # unmapped future family member -> claude-always-on-thinking fallback rule
-        ("claude-fable-6-1", True),
-        # adaptive-capable models that ACCEPT disabled must keep it verbatim
-        ("claude-opus-5", False),
-        ("claude-sonnet-5", False),
-        ("claude-opus-4-8", False),
-        # legacy models keep it verbatim
-        ("claude-sonnet-4-5-20250929", False),
+        ("claude-fable-5", None),
+        ("claude-fable-5-1", None),
+        ("claude-mythos-5", None),
+        ("claude-fable-6-1", None),
+        ("claude-opus-5-5", None),
+        ("claude-sonnet-5-5", {"type": "between_tools"}),
+        ("claude-sonnet-5-6", {"type": "between_tools"}),
+        ("claude-opus-5", {"type": "disabled"}),
+        ("claude-sonnet-5", {"type": "disabled"}),
+        ("claude-opus-4-8", {"type": "disabled"}),
+        ("claude-sonnet-4-5-20250929", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_omitted_only_for_always_on_models(local_model_cost_map, model, expected_dropped):
-    """``thinking={"type": "disabled"}`` is omitted for always-on-thinking models
-    (Fable/Mythos, which 400 on it: the API remedy is to omit the param) and is
-    forwarded verbatim for every model that accepts it."""
-    config = AnthropicConfig()
-
-    request = config.transform_request(
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_on_always_thinking_models(
+    local_model_cost_map, model, expected, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    request = AnthropicConfig().transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         optional_params={"max_tokens": 64, "thinking": {"type": "disabled"}},
@@ -7253,10 +7353,7 @@ def test_disabled_thinking_omitted_only_for_always_on_models(local_model_cost_ma
         headers={},
     )
 
-    if expected_dropped:
-        assert "thinking" not in request
-    else:
-        assert request["thinking"] == {"type": "disabled"}
+    assert request.get("thinking") == expected
 
 
 @pytest.mark.parametrize(
@@ -7470,7 +7567,7 @@ def test_response_format_tool_is_forced_only_when_the_model_will_not_think(
         },
         optional_params={},
         model=model,
-        drop_params=False,
+        drop_params=True,
     )
 
     request: Final = config.transform_request(
