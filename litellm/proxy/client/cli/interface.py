@@ -55,7 +55,8 @@ def show_commands():
 
 
 def setup_shell(ctx: click.Context) -> None:
-    show_banner("Gateway console", cli_context_obj(ctx).get("base_url"))
+    show_banner("Gateway console")
+    click.echo(f"Connected to LiteLLM server: {cli_context_obj(ctx).get('base_url')}")
     click.echo(f"  {click.style('Start', dim=True)}    login   |   models list   |   configure   |   help")
     click.echo()
 

@@ -1,5 +1,6 @@
 import os
 import subprocess
+from collections.abc import Mapping
 from functools import partial
 from typing import Final
 from urllib.parse import urlparse
@@ -12,10 +13,10 @@ from .config import normalize_base_url
 from .pi import PiSyncError, fetch_model_listing
 
 _AUTH_CHOICES: Final = (
-    ("subscription", "Keep my Google subscription   ·  Direct to Google, no LiteLLM logs"),
-    ("gateway", "Route through LiteLLM         ·  LiteLLM logs, pay-as-you-go"),
+    ("subscription", "Keep my Google subscription   \u00b7  Direct to Google, no LiteLLM logs"),
+    ("gateway", "Route through LiteLLM         \u00b7  LiteLLM logs, pay-as-you-go"),
 )
-_BACK: Final = "‹  Back"
+_BACK: Final = "\u2039  Back"
 
 
 def choose_antigravity_auth(*, back: bool = False) -> str:
@@ -77,7 +78,7 @@ def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...]) ->
     _run_agy(args, env)
 
 
-def _run_agy(args: tuple[str, ...], env: dict[str, str]) -> None:
+def _run_agy(args: tuple[str, ...], env: Mapping[str, str]) -> None:
     try:
         result: Final = subprocess.run(("agy", *args), env=env, check=False)
     except FileNotFoundError as e:

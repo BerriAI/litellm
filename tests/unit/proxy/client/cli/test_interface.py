@@ -40,6 +40,14 @@ def test_welcome_shows_the_configured_gateway_and_keeps_the_command_catalog_behi
     assert "Set up Claude Code, Codex, or Antigravity" in help_screen.output
 
 
+def test_welcome_remains_readable_on_a_legacy_windows_encoding():
+    result: Final = CliRunner(charset="cp1252").invoke(cli, ["--base-url", GATEWAY], input="quit\n")
+
+    assert result.exit_code == 0, result.output
+    assert "##########" in result.output
+    assert f"Connected to LiteLLM server: {GATEWAY}" in result.output
+
+
 def test_a_group_typed_alone_prints_its_own_usage_and_opens_a_prompt_inside_it(credentials_endpoint):
     result: Final = _shell("credentials", "list")
 
