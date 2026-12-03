@@ -341,6 +341,8 @@ class CallInfo(LiteLLMPydanticObjectBase):
     organization_id: str | None = None
     user_email: str | None = None
     key_alias: str | None = None
+    tag: str | None = None
+    model_access_group: str | None = None
     projected_exceeded_date: str | None = None
     projected_spend: float | None = None
     event_group: Litellm_EntityType

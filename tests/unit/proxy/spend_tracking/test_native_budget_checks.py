@@ -351,6 +351,43 @@ def _tag(max_budget: float) -> Check:
     return run
 
 
+def _tag_soft(soft_budget: float) -> Check:
+    async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
+        await cache.async_set_cache(
+            key=AuthObject.tag("tag-checks"),
+            value=LiteLLM_TagTable(
+                tag_name="tag-checks", litellm_budget_table=LiteLLM_BudgetTable(soft_budget=soft_budget)
+            ),
+            model_type=LiteLLM_TagTable,
+        )
+        await auth_checks.tag_max_budget_check_for_tags(
+            tags=["tag-checks"],
+            prisma_client=_NoDatabase(),  # pyright: ignore[reportArgumentType]  # the cached tag means the DB is never read
+            user_api_key_cache=cache,
+            proxy_logging_obj=alerts,
+            valid_token=_key(),
+        )
+
+    return run
+
+
+def _access_group_soft(soft_budget: float) -> Check:
+    async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
+        await cache.async_set_cache(
+            key=AuthObject.model_access_group("group-checks"),
+            value=ModelAccessGroupBudget(access_group_name="group-checks", soft_budget=soft_budget),
+            model_type=ModelAccessGroupBudget,
+        )
+        await auth_checks._model_access_group_soft_budget_check(  # pyright: ignore[reportPrivateUsage]  # the group check has no public alias
+            matched_model_access_groups=["group-checks"],
+            prisma_client=_NoDatabase(),  # pyright: ignore[reportArgumentType]  # the cached group means the DB is never read
+            user_api_key_cache=cache,
+            proxy_logging_obj=alerts,
+        )
+
+    return run
+
+
 def _access_group(max_budget: float) -> Check:
     async def run(_alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
         await cache.async_set_cache(
@@ -434,10 +471,18 @@ CASES: Final[Mapping[str, Case]] = {
     "tag_passes_at_the_boundary": Case({"spend:tag:tag-checks": 3.0}, _tag(3.0)),
     "tag_refuses_over": Case({"spend:tag:tag-checks": 3.5}, _tag(3.0)),
     "tag_refuses_a_nan_budget": Case({"spend:tag:tag-checks": 1.0}, _tag(NAN)),
+    "tag_soft_stays_quiet_under": Case({"spend:tag:tag-checks": 1.0}, _tag_soft(2.0)),
+    "tag_soft_alerts_at_the_boundary": Case({"spend:tag:tag-checks": 2.0}, _tag_soft(2.0)),
     "access_group_passes": Case({"spend:model_access_group:group-checks": 1.0}, _access_group(3.0)),
     "access_group_refuses_at_the_boundary": Case({"spend:model_access_group:group-checks": 3.0}, _access_group(3.0)),
     "access_group_skips_a_non_positive_budget": Case(
         {"spend:model_access_group:group-checks": 9.0}, _access_group(0.0)
+    ),
+    "access_group_soft_stays_quiet_under": Case(
+        {"spend:model_access_group:group-checks": 1.0}, _access_group_soft(2.0)
+    ),
+    "access_group_soft_alerts_at_the_boundary": Case(
+        {"spend:model_access_group:group-checks": 2.0}, _access_group_soft(2.0)
     ),
     "end_user_passes_at_the_boundary": Case({"spend:end_user:customer-checks": 4.0}, _end_user(4.0)),
     "end_user_refuses_over": Case({"spend:end_user:customer-checks": 4.5}, _end_user(4.0)),

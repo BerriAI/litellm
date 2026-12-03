@@ -1801,6 +1801,14 @@ async def common_checks(
                 )
                 if matched_model_access_groups
                 else None,
+                _model_access_group_soft_budget_check(
+                    matched_model_access_groups=matched_model_access_groups,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
+                )
+                if matched_model_access_groups
+                else None,
                 _user_max_budget_check(),
                 _check_team_member_budget(
                     team_object=team_object,
@@ -2729,7 +2737,10 @@ def _model_access_group_budget(budget: ModelAccessGroupBudgetForAuth) -> ModelAc
 
         reject_budget_windows({"budget_limits": budget.has_budget_windows})
     return ModelAccessGroupBudget(
-        access_group_name=budget.access_group_name, spend=budget.spend, max_budget=budget.max_budget
+        access_group_name=budget.access_group_name,
+        spend=budget.spend,
+        max_budget=budget.max_budget,
+        soft_budget=budget.soft_budget,
     )
 
 
@@ -8187,25 +8198,80 @@ async def tag_max_budget_check_for_tags(
             continue
 
         # Check if tag has budget limits
-        if tag_object.litellm_budget_table is not None and tag_object.litellm_budget_table.max_budget is not None:
-            from litellm.proxy.proxy_server import get_current_spend
+        budget = tag_object.litellm_budget_table
+        if budget is None or (budget.max_budget is None and budget.soft_budget is None):
+            continue
 
-            tag_spend = await get_current_spend(
-                counter_key=tag_counter(tag_name),
-                fallback_spend=tag_object.spend or 0.0,
-                max_budget=tag_object.litellm_budget_table.max_budget,
-                fallback_authoritative=True,
-            )
+        from litellm.proxy.proxy_server import get_current_spend
+
+        tag_spend = await get_current_spend(
+            counter_key=tag_counter(tag_name),
+            fallback_spend=tag_object.spend or 0.0,
+            max_budget=budget.max_budget,
+            fallback_authoritative=True,
+        )
+        if budget.max_budget is not None:
             native = _native_budget_decision(
-                {
-                    "check": "tag",
-                    "spend": tag_spend,
-                    "max_budget": tag_object.litellm_budget_table.max_budget,
-                    "tag": tag_name,
-                }
+                {"check": "tag", "spend": tag_spend, "max_budget": budget.max_budget, "tag": tag_name}
             )
             if native.refused:
                 raise native.error()
+        _alert_if_soft_budget_crossed(
+            check="tag_soft",
+            call_info=CallInfo(
+                spend=tag_spend, soft_budget=budget.soft_budget, tag=tag_name, event_group=Litellm_EntityType.TAG
+            ),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+
+def _alert_if_soft_budget_crossed(
+    check: Literal["tag_soft", "model_access_group_soft"], call_info: CallInfo, proxy_logging_obj: ProxyLogging
+) -> None:
+    native: Final = _native_budget_decision(
+        {"check": check, "spend": call_info.spend, "soft_budget": call_info.soft_budget}
+    )
+    if native.alerts:
+        asyncio.create_task(proxy_logging_obj.budget_alerts(type="soft_budget", user_info=call_info))
+
+
+async def _model_access_group_soft_budget_check(
+    matched_model_access_groups: Sequence[str],
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    """Send the soft budget alert for each model access group that authorized the request and is over its
+    soft budget. The request is never refused."""
+    if prisma_client is None or not matched_model_access_groups:
+        return
+
+    budgets: Final = await get_model_access_group_budgets_batch(
+        access_group_names=matched_model_access_groups,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    )
+
+    from litellm.proxy.proxy_server import get_current_spend
+
+    for group in matched_model_access_groups:
+        budget = budgets.get(group)
+        if budget is None or budget.soft_budget is None:
+            continue
+        _alert_if_soft_budget_crossed(
+            check="model_access_group_soft",
+            call_info=CallInfo(
+                spend=await get_current_spend(
+                    counter_key=model_access_group_counter(group),
+                    fallback_spend=budget.spend,
+                    fallback_authoritative=True,
+                ),
+                soft_budget=budget.soft_budget,
+                model_access_group=group,
+                event_group=Litellm_EntityType.MODEL_ACCESS_GROUP,
+            ),
+            proxy_logging_obj=proxy_logging_obj,
+        )
 
 
 async def _model_access_group_max_budget_check(
