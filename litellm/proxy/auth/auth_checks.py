@@ -8219,7 +8219,14 @@ async def tag_max_budget_check_for_tags(
 
 
 def _model_max_budget_of(budget_table: LiteLLM_BudgetTable | None) -> Mapping[str, object] | None:
-    return (budget_table.model_max_budget if budget_table is not None else None) or None
+    return (
+        as_str_mapping(
+            budget_table.model_max_budget  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_BudgetTable.model_max_budget is an untyped dict
+        )
+        or None
+        if budget_table is not None
+        else None
+    )
 
 
 async def _organization_model_max_budgets(
@@ -8247,7 +8254,7 @@ async def _organization_model_max_budgets(
 
 
 async def _organization_project_tag_model_budget_check(
-    model: str | list[str] | None,
+    model: str | Sequence[str] | None,
     request_body: Mapping[str, object],
     valid_token: UserAPIKeyAuth | None,
     team_object: LiteLLM_TeamTable | None,
@@ -8256,10 +8263,6 @@ async def _organization_project_tag_model_budget_check(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
 ) -> None:
-    """Block the request when its organization, project, or one of its tags is over its `model_max_budget`.
-
-    The budgets found are carried on the token so the spend of the call is charged to the same counters.
-    """
     if valid_token is None or prisma_client is None:
         return
     from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body

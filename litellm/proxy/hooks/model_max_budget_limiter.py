@@ -912,6 +912,13 @@ def _entity_budgets_for(
     )
 
 
+def _id_keyed_entity_budgets(entity_type: Litellm_EntityType, budgets_by_id: object) -> _EntityBudgets:
+    return tuple(
+        (entity_type, entity_id, model_max_budget)
+        for entity_id, model_max_budget in (as_str_mapping(budgets_by_id) or {}).items()
+    )
+
+
 def _live_delegated_costs(kwargs: Mapping[str, object], response_obj: object) -> tuple[tuple[str, float], ...]:
     """What each model a GPT-Live session delegated to cost, which that model's budget pays, not the session's."""
     if not isinstance(response_obj, LiteLLMRealtimeStreamLoggingObject):
@@ -1427,10 +1434,15 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                     "user_api_key_team_member_model_max_budget",
                 ),
             ),
-            *(
-                (entity_type, entity_id, model_max_budget)
+            *itertools.chain.from_iterable(
+                _id_keyed_entity_budgets(
+                    entity_type,
+                    _metadata_value(
+                        _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                        metadata_key,
+                    ),
+                )
                 for entity_type, metadata_key in _ID_KEYED_MODEL_BUDGET_METADATA
-                for entity_id, model_max_budget in (as_str_mapping(_metadata.get(metadata_key)) or {}).items()
             ),
         )
 
