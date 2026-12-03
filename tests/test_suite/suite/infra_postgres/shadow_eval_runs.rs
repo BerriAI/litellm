@@ -215,9 +215,11 @@ async fn funnel_adds_of_two_instances_accumulate() {
         shed: 2,
         withheld: 3,
     };
+    let first_deltas = [(leg, delta.clone())];
+    let second_deltas = [(leg, delta)];
     let (a, b) = tokio::join!(
-        first.add_funnel(&[(leg, delta.clone())]),
-        second.add_funnel(&[(leg, delta)])
+        first.add_funnel(&first_deltas),
+        second.add_funnel(&second_deltas)
     );
     a.unwrap();
     b.unwrap();
