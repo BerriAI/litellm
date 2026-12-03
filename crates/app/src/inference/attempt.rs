@@ -32,7 +32,7 @@ use rust_decimal::prelude::ToPrimitive;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::bridged::ChatBridge;
+use super::bridged::{BridgedRequest, TargetBridge};
 use super::continuation::Resume;
 use super::continuity::{carries_opaque, strip_opaque, wrap_response};
 use super::controls::{byok, injected_fault, unsupported_policy};
@@ -824,18 +824,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
-    /// The chat request of an attempt whose adapter does not serve the endpoint's protocol but
-    /// chat (§7.5): the endpoint's request converted for the deployment's model under the
-    /// attempt's unsupported-parameter policy. `None` when the adapter serves the protocol itself
-    /// or the endpoint has no bridge to chat. A request the bridge refuses is the client's error.
-    fn chat_bridge(
+    /// The request of an attempt whose adapter does not serve the endpoint's protocol but another
+    /// of chat, messages and responses (§7.5): the endpoint's request converted for the
+    /// deployment's model under the attempt's unsupported-parameter policy, by the bridge the router
+    /// chooses for the adapter's protocols. `None` when the adapter serves the protocol itself or
+    /// the endpoint does not serve that bridge. A request the bridge refuses is the client's error.
+    fn target_bridge(
         &self,
         f: &Frozen<E>,
         row: &DeploymentRow,
         base: &url::Url,
         target: &ResolvedModel,
         request: &E::Req,
-    ) -> Result<Option<ChatBridge>, AppError> {
+    ) -> Result<Option<TargetBridge>, AppError> {
         let svc = &*self.svc;
         let Some(ports) = svc.providers.get(&ProviderId(row.provider.clone())) else {
             return Ok(None);
@@ -847,19 +848,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             provider_params: &row.params.provider,
             flags: None,
         };
-        if ports
-            .provider()
-            .capabilities(&view)
-            .native
-            .contains(E::PROTOCOL)
-        {
-            return Ok(None);
-        }
-        let Some(bridge) = crate::bridge::Bridge::between(E::PROTOCOL, Protocol::Chat)
-            .filter(|bridge| E::serves_bridge(*bridge))
+        let native = ports.provider().capabilities(&view).native;
+        let Some((protocol, Some(bridge))) = crate::bridge::select_target(E::PROTOCOL, native)
         else {
             return Ok(None);
         };
+        if !E::serves_bridge(bridge) {
+            return Ok(None);
+        }
         let model = upstream_model_of(row, target.captured.as_deref()).into_owned();
         let entry = f
             .snapshot
@@ -877,11 +873,21 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             catalog_max_output,
             effort_table: &svc.effort,
         };
-        let converted = E::to_chat(request, &cx)
-            .ok_or(AppError::Internal("the endpoint has no bridge to chat"))?;
+        let converted = match protocol {
+            Protocol::Chat => E::to_chat(request, &cx)
+                .map(|made| made.map(|(made, report)| (BridgedRequest::Chat(made), report))),
+            Protocol::Messages => E::to_messages(request, &cx)
+                .map(|made| made.map(|(made, report)| (BridgedRequest::Messages(made), report))),
+            Protocol::Responses => E::to_responses(request, &cx)
+                .map(|made| made.map(|(made, report)| (BridgedRequest::Responses(made), report))),
+            _ => None,
+        }
+        .ok_or(AppError::Internal(
+            "the endpoint has no bridge to the protocol of the deployment",
+        ))?;
         let (converted, report) = converted?;
         report.record(bridge, &*svc.metrics);
-        Ok(Some(ChatBridge {
+        Ok(Some(TargetBridge {
             bridge,
             request: converted,
             ids: crate::bridge::b7::IdRestore::default(),
@@ -952,7 +958,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let bridge = if divided {
             None
         } else {
-            self.chat_bridge(f, &row, &base, target, &request)?
+            self.target_bridge(f, &row, &base, target, &request)?
         };
         Ok(Prepared {
             row,
@@ -973,8 +979,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         target: &ResolvedModel,
         prepared: &Prepared<E>,
         request: &E::Req,
-    ) -> Result<Option<ChatBridge>, AppError> {
-        self.chat_bridge(f, &prepared.row, &prepared.base, target, request)
+    ) -> Result<Option<TargetBridge>, AppError> {
+        self.target_bridge(f, &prepared.row, &prepared.base, target, request)
     }
 
     /// Starts what runs beside an upstream call: the `during_call` plugins, which stop it through
@@ -1025,7 +1031,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
-        (prepared, bridge): (&Prepared<E>, Option<&ChatBridge>),
+        (prepared, bridge): (&Prepared<E>, Option<&TargetBridge>),
         request: E::Req,
         attempt: u16,
         cancel: &CancellationToken,
@@ -1060,13 +1066,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             "gen_ai.usage.output_tokens" = tracing::field::Empty,
         );
         if let Some(bridge) = bridge {
-            let port = svc
+            let ports = svc
                 .providers
                 .get(&ProviderId(prepared.row.provider.clone()))
-                .and_then(|ports| ports.chat.as_ref())
                 .ok_or_else(internal_failure)?;
-            let chat_call = Call {
-                request: bridge.request.clone(),
+            let shell = Call {
+                request: (),
                 deployment: &view,
                 credentials: &prepared.credentials,
                 timeouts: f.policy.timeouts,
@@ -1077,7 +1082,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 session_id: f.controls.session_id.as_deref(),
                 client_headers: f.client_headers.clone(),
             };
-            let outcome = port.chat(chat_call).await?;
+            let outcome = bridge
+                .call(ports, shell)
+                .ok_or_else(internal_failure)?
+                .await?;
             return bridge.open::<E>(outcome, f.streaming, &svc.effort, &svc.metrics);
         }
         let call = Call {
@@ -1547,7 +1555,7 @@ pub(super) struct Prepared<E: CallEndpoint> {
     pub(super) request: E::Req,
     pub(super) family: String,
     /// The chat request this attempt sends, when the adapter serves chat only (§7.5).
-    pub(super) bridge: Option<ChatBridge>,
+    pub(super) bridge: Option<TargetBridge>,
 }
 
 /// The provider that serves the Anthropic wire dialect of `cache_control` breakpoints.

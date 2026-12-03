@@ -13,10 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::StreamExt;
+use litellm_app::bridge::BridgeError;
 use litellm_app::error::AppError;
 use litellm_app::inference::count_tokens::CountTokens;
 use litellm_app::inference::{CallResponse, GenerateContentEndpoint, ResponseBody};
 use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::billing::SettlementBasis;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServerToolKind, Usage};
 use litellm_ports::provider::{
@@ -27,8 +29,11 @@ use litellm_ports::provider::{
 use litellm_protocol::generate_content::{Chunk, Invocation, Response};
 use serde_json::{Value, json};
 
-use super::rig::{COUNTED, Rig, STUB, STUB_COUNT, TOKENIZING, closed_base};
-use super::stream::{all_frames, quick, usage_of, written};
+use super::rig::{
+    COUNTED, Rig, STUB, STUB_COUNT, STUB_MESSAGES, STUB_RESPONSES, Scripted, TOKENIZING,
+    closed_base, default_script, delta, finish, usage_chunk,
+};
+use super::stream::{all_frames, basis_of, quick, settled_operations, usage_of, written};
 use super::success::PRICED_MODEL;
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
@@ -276,18 +281,37 @@ async fn generate_content_native_and_bridged_bill_like_chat() {
             "the same usage costs the same through generateContent and chat"
         );
 
-        let bridged = run(&rig, generate("chatg")).await.unwrap_err();
-        assert!(
-            matches!(
-                bridged,
-                AppError::BridgeUnavailable {
-                    from: Protocol::GenerateContent,
-                    to: Protocol::Chat
-                }
-            ),
-            "{bridged:?}: a chat-only deployment needs the bridge response direction, which the pipeline does not have yet"
+        let bridged = run(&rig, generate("chatg")).await.unwrap();
+        assert_eq!(
+            native_cost, bridged.headers.response_cost,
+            "the same usage costs the same through generateContent bridged to chat"
         );
-        assert_eq!(rig.stub_gemini.calls(), 1);
+        let body = serde_json::to_value(complete(bridged)).unwrap();
+        assert_eq!(
+            body["candidates"][0]["content"]["parts"][0]["text"], "original",
+            "{body}"
+        );
+        assert_eq!(
+            rig.stub_gemini.calls(),
+            1,
+            "only the native call reached Gemini"
+        );
+        let sent = rig.stub.seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "the chat call and the bridged call");
+        assert_eq!(sent[1].messages[0].role, "user");
+        assert!(
+            sent[1].max_tokens.is_some() || sent[1].max_completion_tokens.is_some(),
+            "the gateway's output cap goes upstream through the bridge"
+        );
+        settled_operations(&rig, 3).await;
+        let items = written(&rig);
+        assert_eq!(items.len(), 3, "one settlement per call");
+        let (chat_usage, bridged_usage) = (usage_of(&items[1]), usage_of(&items[2]));
+        assert_eq!(
+            (chat_usage.input_uncached, chat_usage.output_text),
+            (bridged_usage.input_uncached, bridged_usage.output_text),
+            "the bridged call settles the usage the chat adapter reported"
+        );
         rig.close().await;
     })
     .await;
@@ -864,6 +888,387 @@ async fn repeated_keys_are_refused_at_every_entry_point() {
             1,
             "a body without repeated keys is served"
         );
+        rig.close().await;
+    })
+    .await;
+}
+
+async fn group_on(rig: &mut Rig, name: &str, provider: &str) {
+    let group = rig.group(name, ModelGroupKind::Exact, quick(|_| {})).await;
+    rig.deployment(group, provider, closed_base(), PRICED_MODEL)
+        .await;
+    rig.publish().await;
+}
+
+/// The JSON of every `data:` line of the frames.
+fn payloads(frames: &[String]) -> Vec<Value> {
+    frames
+        .iter()
+        .flat_map(|frame| frame.lines())
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str(data).ok())
+        .collect()
+}
+
+fn parts(chunks: &[Value]) -> Vec<&Value> {
+    chunks
+        .iter()
+        .filter_map(|chunk| chunk["candidates"][0]["content"]["parts"].as_array())
+        .flatten()
+        .collect()
+}
+
+fn text_of(chunks: &[Value]) -> String {
+    parts(chunks)
+        .into_iter()
+        .filter(|part| part["thought"] != true)
+        .filter_map(|part| part["text"].as_str())
+        .collect()
+}
+
+fn with_thoughts(mut body: Value) -> Value {
+    body["generationConfig"] = json!({ "thinkingConfig": { "includeThoughts": true } });
+    body
+}
+
+fn reported() -> Usage {
+    Usage {
+        input_uncached: 11,
+        output_text: 5,
+        ..Usage::estimated()
+    }
+}
+
+fn assert_settled_once(rig: &Rig, expected: &Usage) {
+    let items = written(rig);
+    assert_eq!(items.len(), 1, "one settlement");
+    let settled = usage_of(&items[0]);
+    assert_eq!(
+        (settled.input_uncached, settled.output_text),
+        (expected.input_uncached, expected.output_text),
+        "the ledger settles what the adapter reported"
+    );
+    assert_eq!(basis_of(&items[0]), SettlementBasis::Authoritative);
+}
+
+fn messages_answer(text: &str, usage: &Usage) -> Vec<Scripted> {
+    vec![
+        Scripted::Chunk(json!({
+            "type": "message_start",
+            "message": {"id": "msg_up", "type": "message", "role": "assistant", "model": "claude",
+                        "content": [], "stop_reason": null,
+                        "usage": {"input_tokens": 11, "output_tokens": 1}},
+        })),
+        Scripted::Chunk(json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        })),
+        Scripted::Chunk(json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text},
+        })),
+        Scripted::Chunk(json!({"type": "content_block_stop", "index": 0})),
+        Scripted::Chunk(json!({
+            "type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 5},
+        })),
+        Scripted::Chunk(json!({"type": "message_stop"})),
+        Scripted::Usage(usage.clone()),
+    ]
+}
+
+fn responses_answer(text: &str, usage: &Usage) -> Vec<Scripted> {
+    let message = json!({
+        "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    });
+    vec![
+        Scripted::Chunk(json!({
+            "type": "response.created",
+            "response": {"id": "resp_up", "object": "response", "status": "in_progress",
+                         "model": "stub", "output": []},
+        })),
+        Scripted::Chunk(json!({
+            "type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0,
+            "content_index": 0, "delta": text,
+        })),
+        Scripted::Chunk(json!({
+            "type": "response.output_item.done", "output_index": 0, "item": message,
+        })),
+        Scripted::Chunk(json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_up", "object": "response", "created_at": 1, "model": "stub",
+                "status": "completed", "output": [message],
+                "usage": {"input_tokens": 11, "output_tokens": 5, "total_tokens": 16},
+            },
+        })),
+        Scripted::Usage(usage.clone()),
+    ]
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn stream_generate_content_through_a_chat_deployment_is_chunked_and_settles_the_reported_usage()
+ {
+    bounded(async {
+        let mut rig = Rig::open("gc_bridge_chat_stream", Setup::default()).await;
+        group_on(&mut rig, "chatg", STUB).await;
+        let usage = reported();
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(default_script(&usage));
+        let frames = all_frames(frames_of(run(&rig, streamed("chatg")).await.unwrap())).await;
+        let chunks = payloads(&frames);
+        assert_eq!(text_of(&chunks), "hello", "{frames:?}");
+        assert!(
+            !frames.iter().any(|frame| frame.contains("[DONE]")),
+            "a Gemini stream has no terminator: {frames:?}"
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk["candidates"][0]["finishReason"] == "STOP"),
+            "{frames:?}"
+        );
+        let metadata = chunks
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.get("usageMetadata"))
+            .unwrap_or_else(|| panic!("no usageMetadata: {frames:?}"));
+        assert_eq!(metadata["promptTokenCount"], usage.input_uncached);
+        assert_eq!(metadata["candidatesTokenCount"], usage.output_text);
+        assert_eq!(rig.stub_gemini.calls(), 0);
+        assert_eq!(rig.stub.seen.lock().unwrap()[0].stream, Some(true));
+        settled_operations(&rig, 1).await;
+        assert_settled_once(&rig, &usage);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn stream_generate_content_gets_the_usage_a_chat_upstream_reports_out_of_band() {
+    bounded(async {
+        let mut rig = Rig::open("gc_bridge_out_of_band", Setup::default()).await;
+        group_on(&mut rig, "chatg", STUB).await;
+        let usage = reported();
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({"role": "assistant", "content": ""})),
+            delta(json!({"content": "hello"})),
+            finish(),
+            Scripted::Usage(usage.clone()),
+        ]);
+        let frames = all_frames(frames_of(run(&rig, streamed("chatg")).await.unwrap())).await;
+        let chunks = payloads(&frames);
+        let metadata = chunks
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.get("usageMetadata"))
+            .unwrap_or_else(|| panic!("no usageMetadata: {frames:?}"));
+        assert_eq!(
+            metadata["candidatesTokenCount"], usage.output_text,
+            "the client's figure is the ledger's: {frames:?}"
+        );
+        settled_operations(&rig, 1).await;
+        assert_settled_once(&rig, &usage);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn thought_parts_reach_the_client_only_when_the_request_includes_thoughts() {
+    bounded(async {
+        let mut rig = Rig::open("gc_bridge_thoughts", Setup::default()).await;
+        group_on(&mut rig, "chatg", STUB).await;
+        let usage = reported();
+        let thinking = || {
+            vec![
+                delta(json!({"role": "assistant", "content": ""})),
+                delta(json!({"reasoning_content": "pondering"})),
+                delta(json!({"content": "hello"})),
+                finish(),
+                usage_chunk(usage.input_uncached, usage.output_text),
+                Scripted::Usage(usage.clone()),
+            ]
+        };
+        rig.stub.scripts.lock().unwrap().push_back(thinking());
+        let frames = all_frames(frames_of(run(&rig, streamed("chatg")).await.unwrap())).await;
+        let chunks = payloads(&frames);
+        assert_eq!(text_of(&chunks), "hello");
+        assert!(
+            !parts(&chunks).iter().any(|part| part["thought"] == true)
+                && !frames.iter().any(|frame| frame.contains("pondering")),
+            "thoughts nobody asked for are dropped: {frames:?}"
+        );
+
+        rig.stub.scripts.lock().unwrap().push_back(thinking());
+        let frames = all_frames(frames_of(
+            run(&rig, with_thoughts(streamed("chatg"))).await.unwrap(),
+        ))
+        .await;
+        let chunks = payloads(&frames);
+        assert!(
+            parts(&chunks)
+                .iter()
+                .any(|part| part["thought"] == true && part["text"] == "pondering"),
+            "includeThoughts brings the thought part back: {frames:?}"
+        );
+        assert_eq!(text_of(&chunks), "hello");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_cut_bridged_generate_content_stream_ends_with_a_google_error_and_settles_partial() {
+    bounded(async {
+        let mut rig = Rig::open("gc_bridge_cut", Setup::default()).await;
+        group_on(&mut rig, "chatg", STUB).await;
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({"role": "assistant", "content": ""})),
+            delta(json!({"content": "hello world"})),
+            Scripted::Fail(overloaded()),
+        ]);
+        let frames = all_frames(frames_of(run(&rig, streamed("chatg")).await.unwrap())).await;
+        let last = frames.last().unwrap();
+        assert!(
+            last.contains("\"error\"") && last.contains("\"status\""),
+            "the stream ends with a Google-shaped error: {last}"
+        );
+        settled_operations(&rig, 1).await;
+        let items = written(&rig);
+        assert_eq!(items.len(), 1);
+        assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_upstream_failure_of_a_bridged_generate_content_call_is_an_upstream_error() {
+    bounded(async {
+        let mut rig = Rig::open("gc_bridge_failure", Setup::default()).await;
+        group_on(&mut rig, "chatg", STUB).await;
+        *rig.stub.fail.lock().unwrap() = Some(overloaded());
+        let error = run(&rig, generate("chatg")).await.unwrap_err();
+        assert!(matches!(error, AppError::Upstream(_)), "{error:?}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn generate_content_through_a_responses_deployment_is_answered_whole_and_streamed() {
+    bounded(async {
+        let mut rig = Rig::open("gc_bridge_responses", Setup::default()).await;
+        group_on(&mut rig, "respg", STUB_RESPONSES).await;
+        let body =
+            serde_json::to_value(complete(run(&rig, generate("respg")).await.unwrap())).unwrap();
+        assert_eq!(
+            body["candidates"][0]["content"]["parts"][0]["text"], "hello",
+            "{body}"
+        );
+        assert_eq!(rig.stub_responses.requests().len(), 1);
+        settled_operations(&rig, 1).await;
+        assert_settled_once(&rig, &rig.stub_responses.usage);
+
+        let usage = reported();
+        rig.stub_responses
+            .script(responses_answer("streamed", &usage));
+        let frames = all_frames(frames_of(run(&rig, streamed("respg")).await.unwrap())).await;
+        let chunks = payloads(&frames);
+        assert_eq!(text_of(&chunks), "streamed", "{frames:?}");
+        assert_eq!(
+            rig.stub_responses.requests()[1].stream,
+            Some(true),
+            "the stream flag of streamGenerateContent reaches the target"
+        );
+        settled_operations(&rig, 2).await;
+        let items = written(&rig);
+        assert_eq!(items.len(), 2, "one settlement per call");
+        let settled = usage_of(&items[1]);
+        assert_eq!(
+            (settled.input_uncached, settled.output_text),
+            (usage.input_uncached, usage.output_text)
+        );
+        assert_eq!(rig.stub_gemini.calls(), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn stream_generate_content_through_a_messages_deployment_maps_top_k_and_settles_the_reported_usage()
+ {
+    bounded(async {
+        let mut rig = Rig::open("gc_bridge_messages", Setup::default()).await;
+        group_on(&mut rig, "msgg", STUB_MESSAGES).await;
+        let usage = reported();
+        rig.stub_messages
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(messages_answer("hello", &usage));
+        let mut body = streamed("msgg");
+        body["generationConfig"] = json!({ "topK": 5 });
+        let frames = all_frames(frames_of(run(&rig, body).await.unwrap())).await;
+        let chunks = payloads(&frames);
+        assert_eq!(text_of(&chunks), "hello", "{frames:?}");
+        let sent = rig.stub_messages.seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].top_k,
+            Some(5),
+            "topK is mapped on a messages target"
+        );
+        assert_eq!(sent[0].stream, Some(true));
+        settled_operations(&rig, 1).await;
+        assert_settled_once(&rig, &usage);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_generate_content_request_the_bridge_refuses_is_the_clients_error_and_nothing_is_sent() {
+    bounded(async {
+        let mut rig = Rig::open("gc_bridge_refused", Setup::default()).await;
+        group_on(&mut rig, "chatg", STUB).await;
+        group_on(&mut rig, "msgg", STUB_MESSAGES).await;
+        let refused = |error: &AppError, expected: &str| {
+            assert!(
+                matches!(error, AppError::Bridge(BridgeError::Unsupported { field }) if field == expected),
+                "{error:?}"
+            );
+        };
+
+        let mut body = generate("chatg");
+        body["safetySettings"] =
+            json!([{ "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE" }]);
+        refused(&run(&rig, body).await.unwrap_err(), "safetySettings");
+
+        let mut body = generate("chatg");
+        body["generationConfig"] = json!({ "topK": 5 });
+        refused(&run(&rig, body).await.unwrap_err(), "generationConfig.topK");
+
+        let mut body = streamed("msgg");
+        body["safetySettings"] =
+            json!([{ "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE" }]);
+        refused(&run(&rig, body).await.unwrap_err(), "safetySettings");
+
+        assert_eq!(rig.stub.seen.lock().unwrap().len(), 0, "no chat call");
+        assert_eq!(rig.stub_messages.calls.load(Ordering::SeqCst), 0);
         rig.close().await;
     })
     .await;
