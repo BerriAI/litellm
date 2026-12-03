@@ -795,15 +795,15 @@ class Deployment(LiteLLMBaseModel):
         self,
         model_name: str,
         litellm_params: LiteLLM_Params,
-        model_info: ModelInfo | dict | None = None,
+        model_info: ModelInfo | Mapping[str, object] | None = None,
         **params,
     ) -> None:
         own_model_info: Final = (
             ModelInfo()
             if model_info is None
-            else ModelInfo(**model_info)
-            if isinstance(model_info, dict)
             else model_info.model_copy()
+            if isinstance(model_info, ModelInfo)
+            else ModelInfo(**model_info)  # pyright: ignore[reportArgumentType]  # pydantic validates a mapping's id
         )
 
         for key in SPECIAL_MODEL_INFO_PARAMS:  # ensures custom pricing info is consistently in 'model_info'

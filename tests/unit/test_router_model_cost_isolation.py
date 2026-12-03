@@ -17,7 +17,7 @@ import re
 import sys
 import threading
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock, patch
@@ -4900,8 +4900,16 @@ def test_models_sharing_one_model_info_dict_subclass_each_get_their_own_id(
     assert len({d["model_info"]["id"] for d in router.get_model_list() or []}) == 3
 
 
-def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices() -> None:
-    shared_info: Final = ModelInfo(mode="chat")
+@pytest.mark.parametrize(
+    "shared_info",
+    (
+        pytest.param(ModelInfo(mode="chat"), id="ModelInfo"),
+        pytest.param(MappingProxyType({"mode": "chat"}), id="read-only mapping"),
+    ),
+)
+def test_deployments_built_on_one_model_info_object_each_keep_their_own_prices(
+    shared_info: ModelInfo | Mapping[str, str],
+) -> None:
     opus: Final = Deployment(
         model_name="claude-opus-5-5",
         litellm_params=LiteLLM_Params(model="anthropic/claude-opus-5-5", api_key="sk-fake", input_cost_per_token=0.000004),
