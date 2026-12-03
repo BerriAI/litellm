@@ -86,7 +86,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.http_parsing_utils import get_client_requested_model
+from litellm.proxy.common_utils.http_parsing_utils import cache_form_as_served_body, get_client_requested_model
 from litellm.proxy.auth.user_api_key_auth import (
     check_key_model_budget_with_fallback,
     _check_team_member_model_budget_with_fallback,
@@ -8817,6 +8817,39 @@ class TestCheckTeamMemberModelBudgetWithFallback:
         assert [
             call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
         ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6"])
+
+    @pytest.mark.asyncio
+    async def test_multipart_body_served_from_its_parsed_form_reaches_the_member_fallback(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["claude-sonnet-4-6", "claude-haiku-4-5"],
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={"claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final = {"model": "claude-sonnet-4-6", "state": {"photo": "photo-1"}}
+        request: Final = Request(
+            scope={
+                "type": "http",
+                "path_params": {},
+                "headers": [(b"content-type", b"multipart/form-data; boundary=test")],
+            }
+        )
+        cache_form_as_served_body(request, request_data)
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["claude-sonnet-4-6"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router([{"claude-sonnet-4-6": ["claude-haiku-4-5"]}]),
+        )
+
+        assert request_data["model"] == "claude-haiku-4-5"
+        assert request.scope["parsed_body"][1] == {"model": "claude-haiku-4-5", "state": {"photo": "photo-1"}}
 
     @pytest.mark.asyncio
     async def test_provider_scoped_resource_keeps_member_budget_error_without_fallback(self) -> None:

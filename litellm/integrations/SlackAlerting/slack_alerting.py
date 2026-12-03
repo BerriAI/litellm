@@ -633,6 +633,8 @@ class SlackAlerting(CustomBatchLogger):
                     organization_id=user_info.organization_id,
                     user_email=user_info.user_email,
                     key_alias=user_info.key_alias,
+                    tag=user_info.tag,
+                    model_access_group=user_info.model_access_group,
                     projected_exceeded_date=user_info.projected_exceeded_date,
                     projected_spend=user_info.projected_spend,
                     event_group=user_info.event_group,
