@@ -241,7 +241,7 @@ async def test_a_provider_failure_after_a_guardrail_masked_the_query_logs_the_ma
 
     await rerank_order(QUERY, DOCUMENTS, _allowed_reranker(AsyncMock(side_effect=PROVIDER_DOWN), CALLER, key_limits))
 
-    assert key_limits.post_call_failure_hook.await_args.kwargs["request_data"] is masked
+    assert key_limits.post_call_failure_hook.await_args.kwargs["request_data"] == masked
 
 
 @pytest.mark.asyncio
@@ -259,6 +259,75 @@ async def test_a_rerank_provider_slower_than_the_timeout_keeps_the_base_order_wi
 
     assert outcome == RerankFailed(reason="rerank call failed: TimeoutError")
     assert isinstance(key_limits.post_call_failure_hook.await_args.kwargs["original_exception"], asyncio.TimeoutError)
+
+
+async def _hang(*args: object, **kwargs: object) -> CallerModelVerdict:
+    await asyncio.sleep(60)
+    return "allowed"
+
+
+@pytest.mark.parametrize(
+    ("caller_gate", "pre_call", "failure_reported"),
+    (
+        (_hang, lambda user_api_key_dict, data, call_type: data, False),
+        (_allow_every_model, _hang, True),
+    ),
+    ids=("caller-checks", "guardrail"),
+)
+@pytest.mark.asyncio
+async def test_a_hanging_check_before_the_provider_call_keeps_the_base_order_within_the_timeout(
+    caller_gate: Callable[[str], Awaitable[CallerModelVerdict]],
+    pre_call: Callable[..., object],
+    failure_reported: bool,
+) -> None:
+    key_limits = _key_limits(pre_call)
+    route = _rerank_route()
+    reranker: Final = router_reranker(
+        route, caller_gate, "rerank-2.5", CALLER, key_limits, {}, {}, timeout_seconds=0.05
+    )
+
+    outcome: Final = await asyncio.wait_for(rerank_order(QUERY, DOCUMENTS, reranker), timeout=5)
+
+    assert outcome == RerankFailed(reason="rerank call failed: TimeoutError")
+    route.assert_not_awaited()
+    assert key_limits.post_call_failure_hook.await_count == int(failure_reported)
+
+
+@pytest.mark.asyncio
+async def test_a_search_cancelled_mid_rerank_still_frees_the_rate_limit_slot() -> None:
+    hook_started = asyncio.Event()
+    hook_finished = asyncio.Event()
+
+    async def slow_failure_hook(**kwargs: object) -> None:
+        hook_started.set()
+        await asyncio.sleep(0.05)
+        hook_finished.set()
+
+    provider_called = asyncio.Event()
+
+    async def never_answers(request: Mapping[str, object]) -> object:
+        provider_called.set()
+        await asyncio.sleep(60)
+        return None
+
+    key_limits = _pass_through_key_limits()
+    key_limits.post_call_failure_hook = AsyncMock(side_effect=slow_failure_hook)
+    search: Final = asyncio.ensure_future(
+        rerank_order(QUERY, DOCUMENTS, _allowed_reranker(AsyncMock(side_effect=never_answers), CALLER, key_limits))
+    )
+    await asyncio.wait_for(provider_called.wait(), timeout=5)
+
+    search.cancel()
+    await asyncio.wait_for(hook_started.wait(), timeout=5)
+    search.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await search
+    await asyncio.wait_for(hook_finished.wait(), timeout=5)
+
+    reported: Final = key_limits.post_call_failure_hook.await_args.kwargs
+    assert reported["original_exception"].status_code == 499
+    assert reported["user_api_key_dict"] is CALLER
+    assert reported["dispatched_call_type"] == "arerank"
 
 
 @pytest.mark.asyncio

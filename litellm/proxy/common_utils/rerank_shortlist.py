@@ -6,10 +6,11 @@ import asyncio
 import math
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
 from pydantic import ConfigDict
 
+from litellm.constants import LITELLM_CLIENT_DISCONNECT_DETAIL
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
 from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import ProxyLogging
     from litellm.router import Router
+
+_T = TypeVar("_T")
 
 RERANK_SHORTLIST_SIZE: Final = 50
 """Fewest base-ranked candidates one rerank call sees, so it can promote ones below top_k.
@@ -203,14 +206,53 @@ def router_reranker(
     logging_fields: Mapping[str, object],
     timeout_seconds: float = RERANK_TIMEOUT_SECONDS,
 ) -> Reranker:
-    """Reranks once the caller may use the model, running the pre-call and failure hooks /rerank runs."""
+    """Reranks once the caller may use the model, running the pre-call and failure hooks /rerank runs.
+
+    One timeout covers the caller checks, the guardrails and the provider call together."""
+
+    async def report_failure(error: Exception, request_data: Mapping[str, object]) -> None:
+        await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+            user_api_key_dict=user_api_key_dict,
+            original_exception=error,
+            request_data=dict(request_data),
+            dispatched_call_type=CallTypes.arerank.value,
+        )
+
+    async def report_disconnect(request_data: Mapping[str, object]) -> None:
+        from fastapi import HTTPException
+
+        from litellm.responses.streaming_iterator import spawn_logging_task
+
+        await asyncio.shield(
+            spawn_logging_task(
+                asyncio.get_running_loop(),
+                report_failure(HTTPException(status_code=499, detail=LITELLM_CLIENT_DISCONNECT_DETAIL), request_data),
+                task_name="tool search rerank failure report",
+            )
+        )
+
+    async def reported(step: Awaitable[_T], request_data: Mapping[str, object]) -> _T:
+        try:
+            return await step
+        except Exception as exc:
+            await report_failure(exc, request_data)
+            raise
+        except asyncio.CancelledError:
+            await report_disconnect(request_data)
+            raise
 
     async def rerank(query: str, documents: Sequence[str]) -> Sequence[RerankScore] | RerankFailed:
         from litellm.proxy.litellm_pre_call_utils import (
             move_guardrails_to_metadata,  # pyright: ignore[reportUnknownVariableType]  # it takes an untyped request dict
         )
 
-        verdict: Final = await caller_gate(rerank_model)
+        loop: Final = asyncio.get_running_loop()
+        deadline: Final = loop.time() + timeout_seconds
+
+        def remaining() -> float:
+            return max(deadline - loop.time(), 0.0)
+
+        verdict: Final = await asyncio.wait_for(caller_gate(rerank_model), remaining())
         if verdict != "allowed":
             return RerankFailed(reason=f"the caller may not use {rerank_model} ({verdict})")
         request: Final = {
@@ -224,25 +266,26 @@ def router_reranker(
                 **_caller_request_metadata(user_api_key_dict, request_headers),
             },
         }
-        await move_guardrails_to_metadata(
-            data=request, _metadata_variable_name="metadata", user_api_key_dict=user_api_key_dict
+        await asyncio.wait_for(
+            move_guardrails_to_metadata(
+                data=request, _metadata_variable_name="metadata", user_api_key_dict=user_api_key_dict
+            ),
+            remaining(),
         )
-        try:
-            hooked: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # its overloads take and return an untyped dict
-                user_api_key_dict=user_api_key_dict, data=request, call_type="arerank"
-            )
-        except Exception as exc:
-            await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
-                user_api_key_dict=user_api_key_dict,
-                original_exception=exc,
-                request_data=request,
-                dispatched_call_type=CallTypes.arerank.value,
-            )
-            raise
-        try:
+        hooked: Final = await reported(  # pyright: ignore[reportUnknownVariableType]  # pre_call_hook returns an untyped dict
+            asyncio.wait_for(
+                proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # its overloads take and return an untyped dict
+                    user_api_key_dict=user_api_key_dict, data=request, call_type="arerank"
+                ),
+                remaining(),
+            ),
+            request,
+        )
+
+        async def call_route() -> object:
             processed: Final = _RerankRequest.model_validate(hooked)
             region: Final = user_api_key_dict.allowed_model_region
-            response: Final = await asyncio.wait_for(
+            return await asyncio.wait_for(
                 route(
                     {
                         **logging_fields,
@@ -254,16 +297,10 @@ def router_reranker(
                         **({} if region is None else {"allowed_model_region": region}),
                     }
                 ),
-                timeout=timeout_seconds,
+                remaining(),
             )
-        except Exception as exc:
-            await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
-                user_api_key_dict=user_api_key_dict,
-                original_exception=exc,
-                request_data=hooked,
-                dispatched_call_type=CallTypes.arerank.value,
-            )
-            raise
+
+        response: Final = await reported(call_route(), hooked)  # pyright: ignore[reportUnknownArgumentType]  # pre_call_hook returns an untyped dict
         return tuple(
             RerankScore(index=result.index, score=result.relevance_score)
             for result in _RerankData.model_validate(response).results
