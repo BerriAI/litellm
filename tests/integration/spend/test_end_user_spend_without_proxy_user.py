@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -812,6 +811,9 @@ def test_cold_end_user_counter_is_invalidated_after_redis_seed_reply_is_lost(gat
             assert eventually(lambda: redis.get(counter_key), lambda value: value is None, seconds=15) is None
 
 
+_SLOT_BOUNDS: Final = (0, 5461, 10923, 16384)
+
+
 @pytest.mark.parametrize("redirect", ("ASK", "MOVED"))
 def test_cold_end_user_charges_survive_redis_slot_migration(gateway: Gateway, tmp_path: Path, redirect: str) -> None:
     if redirect == "ASK":
@@ -819,18 +821,12 @@ def test_cold_end_user_charges_survive_redis_slot_migration(gateway: Gateway, tm
     with ExitStack() as stack:
         nodes: Final = tuple(stack.enter_context(owned_redis(tmp_path, cluster=True)) for _ in range(3))
         clients: Final = tuple(stack.enter_context(Redis(host=node.host, port=node.port)) for node in nodes)
-        cli: Final = (
-            (shutil.which("redis-cli") or "redis-cli",)
-            if nodes[0].host == "127.0.0.1"
-            else ("docker", "exec", "redis-cache", "redis-cli")
-        )
-        subprocess.run(
-            (*cli, "--cluster", "create", *(f"{node.host}:{node.port}" for node in nodes), "--cluster-yes"),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        for index, client in enumerate(clients):
+            client.execute_command("CLUSTER", "ADDSLOTSRANGE", _SLOT_BOUNDS[index], _SLOT_BOUNDS[index + 1] - 1)
+            client.execute_command("CLUSTER", "SET-CONFIG-EPOCH", index + 1)
+        for node, client in zip(nodes[1:], clients[1:], strict=True):
+            bus_port = int(client.config_get("cluster-port")["cluster-port"]) or node.port + 10000
+            clients[0].execute_command("CLUSTER", "MEET", node.host, node.port, bus_port)
         eventually(
             lambda: tuple(client.cluster("INFO")["cluster_state"] for client in clients),
             lambda states: states == ("ok",) * 3,
