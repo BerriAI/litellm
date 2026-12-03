@@ -34,16 +34,16 @@ use super::delivery::{Env, Rig, WIDE, setup, start};
 use crate::support::bounded;
 
 const JOB: JobName = JobName("event_log_retention");
-const SEVEN_DAYS: Duration = Duration::from_secs(7 * 86_400);
+pub(crate) const SEVEN_DAYS: Duration = Duration::from_secs(7 * 86_400);
 
-pub(super) struct Clk(AtomicI64);
+pub(crate) struct Clk(AtomicI64);
 
 impl Clk {
-    pub(super) fn at(t: Timestamp) -> Arc<Clk> {
+    pub(crate) fn at(t: Timestamp) -> Arc<Clk> {
         Arc::new(Clk(AtomicI64::new(t.as_microsecond())))
     }
 
-    pub(super) fn set(&self, t: Timestamp) {
+    pub(crate) fn set(&self, t: Timestamp) {
         self.0.store(t.as_microsecond(), Ordering::SeqCst);
     }
 }
@@ -54,19 +54,19 @@ impl Clock for Clk {
     }
 }
 
-pub(super) fn ts(text: &str) -> Timestamp {
+pub(crate) fn ts(text: &str) -> Timestamp {
     text.parse().unwrap()
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Window {
+pub(crate) enum Window {
     Feb2026,
     YearEnd,
     Leap2028,
 }
 
 impl Window {
-    pub(super) fn days(self) -> Vec<Date> {
+    pub(crate) fn days(self) -> Vec<Date> {
         let (from, to) = match self {
             Window::Feb2026 => (date(2026, 2, 20), date(2026, 3, 10)),
             Window::YearEnd => (date(2026, 12, 20), date(2027, 1, 10)),
@@ -83,7 +83,7 @@ impl Window {
 }
 
 /// Creates the `event_log` partitions of every day of `window`.
-pub(super) async fn attach(pool: &PgPool, window: Window) {
+pub(crate) async fn attach(pool: &PgPool, window: Window) {
     match window {
         Window::Feb2026 => {
             sqlx::query!(
@@ -124,13 +124,13 @@ pub(super) async fn attach(pool: &PgPool, window: Window) {
     }
 }
 
-pub(super) fn log_partition(day: Date) -> String {
+pub(crate) fn log_partition(day: Date) -> String {
     format!("event_log_p{}", day.strftime("%Y%m%d"))
 }
 
 /// Writes `per_day` events into each day's partition, numbering the seqs from 1 in day order,
 /// and moves the watermark to the last one. Returns the last seq of each day.
-pub(super) async fn seed_days(pool: &PgPool, days: &[Date], per_day: i64) -> Vec<i64> {
+pub(crate) async fn seed_days(pool: &PgPool, days: &[Date], per_day: i64) -> Vec<i64> {
     let mut last = Vec::new();
     for (index, day) in days.iter().enumerate() {
         let from = i64::try_from(index).unwrap() * per_day + 1;
@@ -156,7 +156,7 @@ pub(super) async fn seed_days(pool: &PgPool, days: &[Date], per_day: i64) -> Vec
     last
 }
 
-pub(super) async fn log_partitions(pool: &PgPool) -> Vec<String> {
+pub(crate) async fn log_partitions(pool: &PgPool) -> Vec<String> {
     sqlx::query_scalar!(
         r#"SELECT c.relname::text AS "name!"
              FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid
@@ -168,7 +168,7 @@ pub(super) async fn log_partitions(pool: &PgPool) -> Vec<String> {
     .unwrap()
 }
 
-pub(super) async fn elect(pool: &PgPool, epoch: i64) -> LeaderLease {
+pub(crate) async fn elect(pool: &PgPool, epoch: i64) -> LeaderLease {
     sqlx::query!(
         "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, $2)
          ON CONFLICT (job_name) DO UPDATE SET leader_epoch = EXCLUDED.leader_epoch",
@@ -186,7 +186,7 @@ pub(super) async fn elect(pool: &PgPool, epoch: i64) -> LeaderLease {
     }
 }
 
-pub(super) fn job(
+pub(crate) fn job(
     pools: &PgPools,
     clock: Arc<Clk>,
     retention: Duration,
@@ -199,7 +199,7 @@ pub(super) fn job(
     )
 }
 
-async fn set_cursor(pool: &PgPool, id: IntegrationId, seq: i64, state: &str) {
+pub(crate) async fn set_cursor(pool: &PgPool, id: IntegrationId, seq: i64, state: &str) {
     sqlx::query!(
         "UPDATE integration_cursors SET cursor_seq = $2, state = $3 WHERE integration_id = $1",
         to_uuid(id.ulid()),
@@ -211,7 +211,7 @@ async fn set_cursor(pool: &PgPool, id: IntegrationId, seq: i64, state: &str) {
     .unwrap();
 }
 
-async fn stalled_alerts(pool: &PgPool) -> Vec<String> {
+pub(crate) async fn stalled_alerts(pool: &PgPool) -> Vec<String> {
     sqlx::query_scalar!(
         r#"SELECT metadata->>'summary' AS "summary!" FROM event_outbox
             WHERE kind = 'ops' AND metadata->>'alert_type' = 'integration_stalled'
@@ -222,26 +222,26 @@ async fn stalled_alerts(pool: &PgPool) -> Vec<String> {
     .unwrap()
 }
 
-fn mentions(alerts: &[String], id: IntegrationId) -> bool {
+pub(crate) fn mentions(alerts: &[String], id: IntegrationId) -> bool {
     alerts
         .iter()
         .any(|summary| summary.contains(&id.to_string()))
 }
 
-async fn add(env: &Env, name: &str) -> IntegrationId {
+pub(crate) async fn add(env: &Env, name: &str) -> IntegrationId {
     env.add(name, IntegrationScope::Global, "http://127.0.0.1:9/ingest")
         .await
 }
 
 /// The February 2026 window with ten events a day: seqs 1..=190, the first six days (to seq 60)
 /// ended at least seven days before 2026-03-05 12:00 UTC.
-async fn seeded_february(env: &Env) -> Vec<i64> {
+pub(crate) async fn seeded_february(env: &Env) -> Vec<i64> {
     attach(&env.pool, Window::Feb2026).await;
     seed_days(&env.pool, &Window::Feb2026.days(), 10).await
 }
 
-const MARCH_5_NOON: &str = "2026-03-05T12:00:00Z";
-const DROPPED_HIGH: i64 = 60;
+pub(crate) const MARCH_5_NOON: &str = "2026-03-05T12:00:00Z";
+pub(crate) const DROPPED_HIGH: i64 = 60;
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
