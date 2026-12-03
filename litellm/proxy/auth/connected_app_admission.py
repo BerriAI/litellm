@@ -33,6 +33,8 @@ class ConnectedRoute(Enum):
     CHAT = ("POST", "/v1/chat/completions", "models:invoke")
     RESPONSES = ("POST", "/v1/responses", "models:invoke")
     COMPACT = ("POST", "/v1/responses/compact", "models:invoke")
+    MCP_LIST = ("GET", "/mcp-rest/tools/list", "mcp:read")
+    MCP_CALL = ("POST", "/mcp-rest/tools/call", "mcp:invoke")
     SKILLS = ("GET", "/skill-hub/skills", "skills:read")
     SKILL = ("GET", "/skill-hub/skills/{name}", "skills:read")
     SKILL_ARCHIVE = ("GET", "/skill-hub/skills/{name}/archive", "skills:read")
@@ -47,6 +49,7 @@ CONNECTED_MODEL_ROUTES: Final = frozenset(
     {ConnectedRoute.MODELS, ConnectedRoute.CHAT, ConnectedRoute.RESPONSES, ConnectedRoute.COMPACT}
 )
 CONNECTED_SKILL_ROUTES: Final = frozenset({ConnectedRoute.SKILLS, ConnectedRoute.SKILL, ConnectedRoute.SKILL_ARCHIVE})
+CONNECTED_MCP_ROUTES: Final = frozenset({ConnectedRoute.MCP_LIST, ConnectedRoute.MCP_CALL})
 _ALTERNATE_HEADERS: Final = SpecialHeaders.litellm_credential_header_names() - {"authorization"}
 _PROTOCOL_PATHS: Final = frozenset({"/connected_apps/pairing/verify", "/token", "/revoke"})
 _RESERVED_RESPONSE_HEADERS: Final = frozenset({b"x-litellm-connected-app-admission", b"dpop-nonce"})
@@ -133,12 +136,19 @@ async def authenticate_connected_resource(
         if not connected_execution_enabled():
             raise ConnectedAdmissionError("gateway_capability_unsupported", 404)
         decision: Final = await admit_connected_request(request, route, custom_header)
-        return UserAPIKeyAuth(
+        auth = UserAPIKeyAuth(
             user_id=str(decision.record["user_id"]),
             team_id=str(team_id) if (team_id := decision.record["team_id"]) is not None else None,
+            org_id=org_id if isinstance(org_id := decision.record.get("organization_id"), str) else None,
             user_role=LitellmUserRoles.INTERNAL_USER,
             request_route=route.value[1],
         )
+        auth.requires_fresh_policy = True
+        auth.mcp_explicit_grants_only = route in CONNECTED_MCP_ROUTES
+        if route in CONNECTED_MCP_ROUTES and auth.team_id is None:
+            permission_id: Final = decision.record.get("user_object_permission_id")
+            auth.object_permission_id = permission_id if isinstance(permission_id, str) else None
+        return auth
     except Exception as exc:
         error: Final = connected_admission_error(exc)
         if error is not None:
@@ -154,6 +164,11 @@ async def verify_connected_resource(decision: ConnectedDecision) -> None:
         if error is not None:
             raise error from exc
         raise
+
+
+def connected_resource_decision(request: Request) -> ConnectedDecision | None:
+    decision: Final = getattr(request.state, "connected_app_decision", None)
+    return decision if isinstance(decision, ConnectedDecision) else None
 
 
 def _carrier_names(custom_header: str | None) -> frozenset[str]:

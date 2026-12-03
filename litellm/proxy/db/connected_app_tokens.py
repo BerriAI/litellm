@@ -136,6 +136,8 @@ async def read_access_identity(
                   g.team_incarnation_id::text, g.issuer, g.resource, g.expires_at::text, g.dpop_jkt,
                   to_json(g.scopes) AS scopes, gw.authorization_revision, gw.approved_config_digest,
                   u.user_alias AS display_name,
+                  COALESCE(team.organization_id, u.organization_id) AS organization_id,
+                  u.object_permission_id AS user_object_permission_id,
                   transaction_timestamp()::text AS validated_at,
                   LEAST(a.expires_at, g.expires_at, g.idle_expires_at)::text AS admission_expires_at
            FROM "LiteLLM_ConnectedAppAccessToken" a

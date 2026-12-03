@@ -41,4 +41,27 @@ Add `--model qualification-openai` to require real list, chat, Responses and com
 
 For stale-registry qualification, start a second proxy from the same checkout and with the same environment, database, issuer, configuration and certificate, changing only the listening port to `45444`. Pass `--peer https://localhost:45444` along with `--model qualification-openai`. The client changes a router setting in the disposable database and requires each stale process to return an admission-marked 503 before reloading.
 
-This setup does not qualify MCP, skill, or agent dispatch.
+### Official filesystem MCP server
+
+In a copy of the local YAML, add the following native server registration. Replace the last argument
+with an existing absolute directory created exclusively for this run. Do not use your home directory,
+checkout, or any path holding credentials. Start with a fresh qualification database for this config.
+
+```yaml
+mcp_servers:
+  qualification_filesystem:
+    server_id: qualification-filesystem
+    transport: stdio
+    command: npx
+    args:
+      - --yes
+      - "@modelcontextprotocol/server-filesystem@2.4.1"
+      - /absolute/path/to/isolated-files
+```
+
+The proxy needs Node.js and `npx` on its PATH and `LITELLM_ENABLE_MCP_STDIO=true`. No upstream credential environment variables are
+needed. Launch the proxy with the copied YAML and run the same client command with
+`--filesystem /absolute/path/to/isolated-files`. The client binds the grant to an explicit team,
+lists the tools, writes and reads a unique file, verifies the bytes on disk, removes the team's
+server grant without sending an invalidation, and checks that the next write is denied and creates
+no file. It does not retry the write. This does not qualify remote Datadog, Skills Hub, or A2A.

@@ -94,6 +94,7 @@ from litellm.proxy._types import (
     is_per_server_oauth_discovery_eligible,
 )
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
@@ -106,7 +107,12 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
 )
-from litellm.proxy.mcp_server.catalog import _configuration_identity, _DiscoveryCache, _DiscoveryKey
+from litellm.proxy.mcp_server.catalog import (
+    _configuration_identity,
+    _DiscoveryCache,
+    _DiscoveryKey,
+    connected_mcp_dispatch_guard,
+)
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.elicitation_handler import (
     MCP_ELICITATION_AVAILABLE,
@@ -4865,7 +4871,7 @@ class MCPServerManager:
                 ) from e
             verbose_logger.warning("Failed to get tools from server %s: %s", server.name, e)
             raise MCPServerListError(ServerListFault(tag="internal", status_code=e.status_code), server.name) from e
-        except MCPServerListError:
+        except (MCPServerListError, ConnectedAdmissionError):
             raise
         except Exception as e:
             verbose_logger.warning(
@@ -4904,6 +4910,8 @@ class MCPServerManager:
         fetch_page: Final = self._tools_fetch(client, server, params)
 
         async def fetch() -> _UpstreamToolListing:
+            if (guard := connected_mcp_dispatch_guard.get()) is not None:
+                await guard()
             return _UpstreamToolListing.fetched_by(client, await fetch_page())
 
         listing: Final = await self._cached_or_upstream_tools(
@@ -7102,7 +7110,8 @@ class MCPServerManager:
             request_state=request_state,
         )
 
-        if _obo_retry_applies(mcp_server, subject_token):
+        dispatch_guard: Final = connected_mcp_dispatch_guard.get()
+        if dispatch_guard is None and _obo_retry_applies(mcp_server, subject_token):
             # OBO / ID-JAG: the exchanged token may have been revoked/rotated upstream since it was
             # cached, so an upstream 401 gets one invalidate + re-mint + retry. Gated to these modes;
             # all others keep the plain single call below.
@@ -7131,6 +7140,8 @@ class MCPServerManager:
 
             async def _call_tool_via_client(client: MCPClient, params: MCPCallToolRequestParams):
                 async with self._outbound_limit(mcp_server, persistent_session):
+                    if dispatch_guard is not None:
+                        await dispatch_guard()
                     if not relays_upstream_auth and not managed_per_user:
                         return await client.call_tool(
                             params,
@@ -7594,6 +7605,8 @@ class MCPServerManager:
                 resolved_token: Final = request_resolved_auth_headers.set(resolved_auth_headers)
                 try:
                     async with self._limit_outbound_concurrency(mcp_server):
+                        if (guard := connected_mcp_dispatch_guard.get()) is not None:
+                            await guard()
                         return await self._call_openapi_tool_handler(mcp_server, name, arguments, wire_compat)
                 finally:
                     request_auth_header.reset(auth_token)

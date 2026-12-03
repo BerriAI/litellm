@@ -26,6 +26,10 @@ from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
 
+connected_mcp_dispatch_guard: Final[ContextVar[Callable[[], Awaitable[None]] | None]] = ContextVar(
+    "connected_mcp_dispatch_guard", default=None
+)
+
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
 
@@ -60,6 +64,7 @@ class CatalogSnapshot:
     identity: str
     tools: Mapping[str, MCPTool]
     routing: MutableMapping[str, str]
+    revision: int | None = None
 
 
 def _configuration_identity(server: MCPServer) -> str:
@@ -307,7 +312,7 @@ class CatalogSnapshots:
             self._completed_ticket = covered
             raise
         else:
-            self._shared_snapshot = _snapshot(self.manager, self._database_identity)
+            self._shared_snapshot = replace(_snapshot(self.manager, self._database_identity), revision=revision)
             self._applied_revision = revision
             self._refresh_complete = complete
             self._completed_ticket = covered

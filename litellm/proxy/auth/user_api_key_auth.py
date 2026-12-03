@@ -3732,6 +3732,7 @@ async def user_api_key_auth(
     """
 
     from litellm.proxy.auth.connected_app_admission import (
+        CONNECTED_MCP_ROUTES,
         CONNECTED_SKILL_ROUTES,
         authenticate_connected_resource,
         connected_route,
@@ -3744,7 +3745,7 @@ async def user_api_key_auth(
     custom_header: Final = configured_header if isinstance(configured_header, str) else None
     if is_connected_attempt(request, custom_header):
         route = connected_route(request)
-        if route is not None and route in CONNECTED_SKILL_ROUTES:
+        if route is not None and route in (CONNECTED_SKILL_ROUTES | CONNECTED_MCP_ROUTES):
             return await authenticate_connected_resource(request, route, custom_header)
         return await authenticate_connected_model(request, custom_header)
 

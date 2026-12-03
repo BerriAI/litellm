@@ -42,6 +42,9 @@ def test_connected_decision_rejects_dispatch_at_local_deadline():
         ("GET", "/skill-hub/skills/notes/archive", ConnectedRoute.SKILL_ARCHIVE),
         ("GET", "/skill-hub/skills/notes/versions", None),
         ("POST", "/skill-hub/skills/notes/archive", None),
+        ("GET", "/mcp-rest/tools/list", ConnectedRoute.MCP_LIST),
+        ("POST", "/mcp-rest/tools/call", ConnectedRoute.MCP_CALL),
+        ("POST", "/mcp", None),
     ],
 )
 def test_connected_resource_requires_exact_method_and_path_under_mount(method, path, route):

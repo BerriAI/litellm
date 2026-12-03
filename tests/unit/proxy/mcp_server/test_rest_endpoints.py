@@ -23,6 +23,7 @@ from litellm.proxy._types import (
     UpdateMCPServerRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, ConnectedDecision
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.mcp_server import rest_endpoints
 from litellm.proxy.mcp_server.auth import (
@@ -32,6 +33,23 @@ from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _OK_TOOL_RESULT: Final = CallToolResult(content=[TextContent(type="text", text='{"result": "ok"}')], is_error=False)
+
+
+@pytest.mark.asyncio
+async def test_connected_mcp_call_refuses_caller_routing_fields():
+    payload = b'{"server_id":"server","name":"tool","metadata":{"api_key":"override"}}'
+
+    async def receive():
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    request = Request(
+        {"type": "http", "path": "/mcp-rest/tools/call", "method": "POST", "headers": [], "query_string": b""},
+        receive,
+    )
+    request.state.connected_app_decision = ConnectedDecision({}, "gateway", 1, "", "", None, 25.0)
+    with pytest.raises(ConnectedAdmissionError) as denied:
+        await rest_endpoints.call_tool_rest_api(request, UserAPIKeyAuth(user_id="subject"))
+    assert (denied.value.error, denied.value.status) == ("invalid_request", 400)
 
 
 def _rendered_log_message(call):
