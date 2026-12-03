@@ -23,6 +23,7 @@ COMMENTLLM_MODELS: Final = (
     "commentllm/deepseek-v4.1-flash-abliterated-fast",
     "commentllm/glm-5.3-abliterated",
     "commentllm/glm-5.3-flash-abliterated",
+    "commentllm/kimi-k3.1-pro-abliterated",
 )
 
 
@@ -69,9 +70,10 @@ def test_commentllm_models_have_prices_and_limits(local_model_cost_map: None) ->
         assert row["max_output_tokens"] <= row["max_input_tokens"]
         assert row["cache_read_input_token_cost"] < row["input_cost_per_token"] < row["output_cost_per_token"]
         assert row["supports_function_calling"] is True
-        # The API refuses response_format and reasoning controls: https://commentllm.com/docs
-        assert "supports_response_schema" not in row
-        assert "supports_reasoning" not in row
+        assert row["supports_response_schema"] is True
+        assert row["supports_reasoning"] is True
+        # Only the DeepSeek models can answer without reasoning: https://commentllm.com/docs
+        assert ("none" in row["reasoning_effort_levels"]) == ("deepseek" in model)
 
 
 def test_commentllm_chat_sends_the_key_and_accounts_for_cache(local_model_cost_map: None) -> None:
@@ -84,7 +86,11 @@ def test_commentllm_chat_sends_the_key_and_accounts_for_cache(local_model_cost_m
                 "created": 1,
                 "model": "deepseek-v4.1-flash-abliterated",
                 "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "hello", "reasoning_content": "greet"},
+                        "finish_reason": "stop",
+                    }
                 ],
                 "usage": {
                     "prompt_tokens": 100,
@@ -98,12 +104,17 @@ def test_commentllm_chat_sends_the_key_and_accounts_for_cache(local_model_cost_m
             model="commentllm/deepseek-v4.1-flash-abliterated",
             api_key="fake-test-key",
             messages=[{"role": "user", "content": "Say hello"}],
+            reasoning_effort="low",
+            response_format={"type": "json_object"},
         )
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
     assert request.headers["authorization"] == "Bearer fake-test-key"
     assert body["model"] == "deepseek-v4.1-flash-abliterated"
+    assert body["reasoning_effort"] == "low"
+    assert body["response_format"] == {"type": "json_object"}
     assert response.choices[0].message.content == "hello"
+    assert response.choices[0].message.reasoning_content == "greet"
     rates: Final = litellm.model_cost["commentllm/deepseek-v4.1-flash-abliterated"]
     expected: Final = (
         20 * rates["input_cost_per_token"]
