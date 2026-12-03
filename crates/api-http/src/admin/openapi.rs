@@ -333,6 +333,7 @@ pub struct GrantBody {
         super::shadow_evals::stop,
         super::router_profiles::list,
         super::router_profiles::validate,
+        super::router_profiles::test_routing,
         super::router_profiles::read,
         super::router_profiles::create,
         super::router_profiles::update,

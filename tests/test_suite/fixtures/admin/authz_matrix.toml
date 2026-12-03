@@ -249,6 +249,8 @@ rows = [
   ["team_admin", "own_team", "RouterProfiles", "read", "deny"],
   ["team_admin", "own_team", "RouterProfiles", "write", "deny"],
   ["member", "own_object", "RouterProfiles", "write", "deny"],
+  ["viewer", "own_team", "RouterProfiles", "write", "deny"],
+  ["project_admin", "own_project", "RouterProfiles", "write", "deny"],
   ["viewer", "own_team", "RouterProfiles", "read", "deny"],
   ["billing_admin", "platform", "RouterProfiles", "read", "deny"],
 

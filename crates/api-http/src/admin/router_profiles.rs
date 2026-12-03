@@ -10,9 +10,10 @@ use axum::routing::{get, post};
 use http::HeaderValue;
 use http::header::ETAG;
 use litellm_app::router::smart::admin::{
-    Created, ProfilePatch, ProfileRow, ProfileSpec, RouterProfileFlows, issues_json, profile_json,
+    Created, ProfilePatch, ProfileRow, ProfileSpec, RouterProfileFlows, RoutingTestFlows,
+    RoutingTestQuery, issues_json, profile_json,
 };
-use litellm_domain::ids::OrgId;
+use litellm_domain::ids::{OrgId, TeamId};
 use litellm_domain::smart_routing::profile::RouterKind;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -279,4 +280,96 @@ async fn remove<Au: AdminAuthority, S: RouterProfileFlows>(
         .delete(&caller.actor, path_id(&id)?, if_match.0)
         .await?;
     Ok(super::no_content())
+}
+
+/// `POST /admin/v1/router-profiles/test-routing`: the routes behind a management session or key.
+pub fn routing_test_router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: RoutingTestFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/router-profiles/test-routing",
+            post(test_routing::<Au, S>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+/// A request to route without sending it: the conversation as `messages`, or one user turn as
+/// `prompt`, with the `system` prompt and `tools` a surface carries beside it.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct RoutingTestBody {
+    /// The router group, by the name a request would use.
+    model: String,
+    /// The team the test is made as; the caller must be able to act in it.
+    team_id: String,
+    #[schema(value_type = Option<Vec<Object>>)]
+    messages: Option<Vec<Value>>,
+    prompt: Option<String>,
+    #[schema(value_type = Option<Object>)]
+    system: Option<Value>,
+    #[schema(value_type = Option<Vec<Object>>)]
+    tools: Option<Vec<Value>>,
+}
+
+impl RoutingTestBody {
+    fn query(self) -> Result<RoutingTestQuery, AdminError> {
+        let messages = match (self.messages, self.prompt) {
+            (Some(messages), None) => messages,
+            (None, Some(prompt)) => vec![json!({ "role": "user", "content": prompt })],
+            (Some(_), Some(_)) => {
+                return Err(AdminError::bad_request(
+                    "send `messages` or `prompt`, not both",
+                ));
+            }
+            (None, None) => {
+                return Err(AdminError::bad_request(
+                    "`messages` or `prompt` is required",
+                ));
+            }
+        };
+        let mut body = json!({ "model": self.model, "messages": messages });
+        if let Some(system) = self.system {
+            body["system"] = system;
+        }
+        if let Some(tools) = self.tools {
+            body["tools"] = Value::Array(tools);
+        }
+        Ok(RoutingTestQuery {
+            router: self.model,
+            team: parsed::<TeamId>(&self.team_id, "team_id")?,
+            body,
+        })
+    }
+}
+
+/// Where the router sent the request.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct RoutingTestReply {
+    pub router: String,
+    pub routed_model: String,
+    /// The decision as a request would record it; no savings baseline is derived for a test.
+    #[schema(value_type = Object)]
+    pub routing_decision: Value,
+}
+
+#[utoipa::path(post, path = "/admin/v1/router-profiles/test-routing", tag = "router-profiles", operation_id = "router_profiles_test_routing", request_body = RoutingTestBody, responses((status = 200, description = "Where the router would send the request; nothing is sent to the target and the classifier's calls are billed to the team", body = RoutingTestReply), (status = 403, description = "The caller may not act in the team, or no target is allowed", body = crate::admin::openapi::ErrorEnvelope), (status = 404, description = "No router group of that name is usable by the team", body = crate::admin::openapi::ErrorEnvelope), (status = 422, body = crate::admin::openapi::ErrorEnvelope)))]
+async fn test_routing<Au: AdminAuthority, S: RoutingTestFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: RoutingTestBody = json_body(&parts.headers, body).await?;
+    let reply = st
+        .service
+        .test_routing(&caller.actor, body.query()?)
+        .await?;
+    Ok(ok(&reply))
 }

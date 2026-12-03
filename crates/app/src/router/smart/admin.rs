@@ -8,12 +8,15 @@
 
 use std::collections::BTreeMap;
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use litellm_domain::admin::{VisibleScope, visible_scope};
-use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::authz::{Action, AdminResource};
+use litellm_domain::admission::models::{ModelGroupKind, Resolution};
+use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use std::collections::BTreeSet;
 
-use litellm_domain::ids::{EventId, OrgId, RouterProfileId};
+use litellm_domain::ids::{EventId, OrgId, RequestId, RouterProfileId, TeamId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::smart_routing::ConfigIssue;
@@ -27,14 +30,19 @@ pub use litellm_ports::router_profiles::ProfileRow;
 use litellm_ports::router_profiles::{
     ProfileDraft, ProfileVisibility, RouterProfileAdminRepo, RouterProfileStoreError,
 };
-use litellm_ports::tenancy::Actor;
+use litellm_ports::tenancy::{Actor, LimitTarget, TenancyError, TenancyRepo};
 use serde_json::{Value, json};
 
 use crate::admin::failure::{AdminFailure, FieldError};
 use crate::admin::idempotent::{principal_id, request_digest};
 use crate::admin::tenancy::audit_entry;
+use crate::auth::{AuthError, DryRunSeats, resolve_requested_model};
 use crate::license::{Gate, GatedObject, LicenseError};
 use crate::platform::allowed;
+use crate::router::group_row;
+
+use super::hook::{SmartFailure, SmartRequest, SmartRouting};
+use tokio_util::sync::CancellationToken;
 
 const MAX_NAME_CHARS: usize = 128;
 const MAX_TAGS: usize = 32;
@@ -624,5 +632,193 @@ where
         expected_version: Option<u64>,
     ) -> Result<(), AdminFailure> {
         RouterProfileAdmin::delete(self, actor, id, expected_version).await
+    }
+}
+
+/// What a routing test asks: the router group by the name a request would use, the team the test
+/// is made as, and the request in the shape of a chat body.
+#[derive(Debug, Clone)]
+pub struct RoutingTestQuery {
+    pub router: String,
+    pub team: TeamId,
+    pub body: Value,
+}
+
+/// Whether `actor` may act in the team `at` names: the team is inside what the caller may see of
+/// teams, and the caller may mint keys for it. A routing test runs the router as that team, so it
+/// is held to what a key of the team would be, never wider; a member, a viewer and a caller
+/// outside the team's organization have no such right.
+fn may_act_in_team(actor: &Actor, at: &Target) -> bool {
+    let visible = match visible_scope(&actor.subject, AdminResource::Teams) {
+        VisibleScope::Platform => true,
+        VisibleScope::Orgs(orgs) => at.org.is_some_and(|org| orgs.contains(&org)),
+        VisibleScope::Teams(teams) => at.team.is_some_and(|team| teams.contains(&team)),
+        VisibleScope::Scoped { orgs, teams, .. } => {
+            at.org.is_some_and(|org| orgs.contains(&org))
+                || at.team.is_some_and(|team| teams.contains(&team))
+        }
+        VisibleScope::Projects(_) | VisibleScope::Own { .. } | VisibleScope::Nothing => false,
+    };
+    let team_level = Target {
+        org: at.org,
+        team: at.team,
+        ..Target::default()
+    };
+    visible
+        && matches!(
+            authorize(
+                &actor.subject,
+                &Action::Write(AdminResource::Keys),
+                &team_level
+            ),
+            Decision::Allow
+        )
+}
+
+fn seat_failure(error: AuthError) -> AdminFailure {
+    match error {
+        AuthError::Forbidden | AuthError::Unauthenticated => AdminFailure::Forbidden,
+        other => {
+            tracing::error!(error = %other, "the routing test has no seat");
+            AdminFailure::Persistence
+        }
+    }
+}
+
+fn smart_failure(failure: SmartFailure) -> AdminFailure {
+    match failure {
+        SmartFailure::TargetForbidden => AdminFailure::Forbidden,
+        SmartFailure::Unavailable => AdminFailure::StateConflict {
+            reason: "the router cannot route now",
+        },
+    }
+}
+
+/// The use case behind `POST /admin/v1/router-profiles/test-routing` (design §8.24.5): the
+/// router decides for one request, as a team the caller may act in, and nothing is sent to the
+/// target. The classifier and embedding calls of the router are real sub-calls of the team's
+/// principal: admitted, limited and billed to it like any other.
+pub struct RouterRoutingTest<S, T, G> {
+    seats: S,
+    tenancy: T,
+    smart: Arc<dyn SmartRouting>,
+    ids: G,
+    timeout: Duration,
+}
+
+impl<S, T, G> RouterRoutingTest<S, T, G>
+where
+    S: DryRunSeats,
+    T: TenancyRepo,
+    G: IdGen,
+{
+    pub fn new(
+        seats: S,
+        tenancy: T,
+        smart: Arc<dyn SmartRouting>,
+        ids: G,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            seats,
+            tenancy,
+            smart,
+            ids,
+            timeout,
+        }
+    }
+
+    /// Where the request would be routed. Every refusal before the router runs is the same
+    /// `Forbidden` for a team the caller may not act in, whether or not the team exists.
+    pub async fn test_routing(
+        &self,
+        actor: &Actor,
+        query: RoutingTestQuery,
+    ) -> Result<Value, AdminFailure> {
+        if super::params::messages_of(&query.body).is_empty() {
+            return Err(field("messages", "must hold at least one message"));
+        }
+        let at = match self
+            .tenancy
+            .load_target(LimitTarget::Team(query.team))
+            .await
+        {
+            Ok(at) => at,
+            Err(TenancyError::NotFound) => return Err(AdminFailure::Forbidden),
+            Err(error) => {
+                tracing::error!(%error, "the team of a routing test does not load");
+                return Err(AdminFailure::Persistence);
+            }
+        };
+        if !may_act_in_team(actor, &at) {
+            return Err(AdminFailure::Forbidden);
+        }
+        let seat = self
+            .seats
+            .seat(actor, query.team)
+            .await
+            .map_err(seat_failure)?;
+        let router =
+            match resolve_requested_model(&seat.snapshot, &seat.principal, &query.router) {
+                Resolution::Resolved(resolved) => {
+                    group_row(&seat.snapshot, &seat.principal, resolved.group)
+                        .filter(|row| row.kind == ModelGroupKind::SmartRouter)
+                }
+                _ => None,
+            }
+            .ok_or(AdminFailure::NotFound)?;
+        self.smart
+            .candidates(&seat.snapshot, &seat.principal, router)
+            .map_err(smart_failure)?;
+        let cancel = CancellationToken::new();
+        let outcome = self
+            .smart
+            .route(SmartRequest {
+                snapshot: &seat.snapshot,
+                principal: &seat.principal,
+                router,
+                body: &query.body,
+                tags: &[],
+                session_id: None,
+                headers: &[],
+                request_id: RequestId::from_ulid(self.ids.ulid()),
+                cancel: &cancel,
+                deadline: Instant::now() + self.timeout,
+                dry_run: true,
+            })
+            .await
+            .map_err(smart_failure)?;
+        let routed = group_row(&seat.snapshot, &seat.principal, outcome.target.group)
+            .map(|row| row.name.clone())
+            .ok_or(AdminFailure::Forbidden)?;
+        Ok(json!({
+            "router": router.name,
+            "routed_model": routed,
+            "routing_decision": outcome.decision,
+        }))
+    }
+}
+
+/// What the HTTP layer needs from the routing test.
+pub trait RoutingTestFlows: Send + Sync + 'static {
+    fn test_routing(
+        &self,
+        actor: &Actor,
+        query: RoutingTestQuery,
+    ) -> impl std::future::Future<Output = Result<Value, AdminFailure>> + Send;
+}
+
+impl<S, T, G> RoutingTestFlows for RouterRoutingTest<S, T, G>
+where
+    S: DryRunSeats,
+    T: TenancyRepo + 'static,
+    G: IdGen + 'static,
+{
+    async fn test_routing(
+        &self,
+        actor: &Actor,
+        query: RoutingTestQuery,
+    ) -> Result<Value, AdminFailure> {
+        RouterRoutingTest::test_routing(self, actor, query).await
     }
 }

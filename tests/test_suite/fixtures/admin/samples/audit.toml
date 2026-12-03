@@ -88,3 +88,12 @@ method = "DELETE"
 path = "/admin/v1/credentials/${credential}"
 status = 204
 audit_rows = 1
+
+# A routing test for a team that does not exist is refused as a team the caller may not act in,
+# and a test writes no audit row: it routes and sends nothing.
+[[step]]
+method = "POST"
+path = "/admin/v1/router-profiles/test-routing"
+body = { model = "closure-router", team_id = "00000000000000000000000001", prompt = "hello" }
+status = 403
+audit_rows = 0
