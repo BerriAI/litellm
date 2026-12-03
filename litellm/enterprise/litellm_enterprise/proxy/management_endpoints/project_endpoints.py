@@ -12,7 +12,7 @@ Endpoints for /project operations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, LiteralString, Protocol, cast
+from typing import TYPE_CHECKING, Final, Protocol, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from litellm_enterprise.proxy.management_endpoints.project_model_quota import (
@@ -20,6 +20,7 @@ from litellm_enterprise.proxy.management_endpoints.project_model_quota import (
     missing_project_model_quota,
 )
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
