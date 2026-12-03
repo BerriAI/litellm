@@ -855,3 +855,27 @@ async fn subcalls_are_counted_by_the_origin_of_their_usage_and_how_they_ended() 
     })
     .await;
 }
+
+#[tokio::test]
+async fn chat_reply_carries_the_cost_the_ledger_booked_for_that_sub_call() {
+    bounded(async {
+        let rig = stocked("subcall_reply_cost", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
+        let reply = runner(&rig)
+            .chat(&parent, request("chat"), opts())
+            .await
+            .unwrap();
+        let booked = sqlx::query_scalar!(
+            r#"SELECT coalesce(sum(cost), 0) AS "cost!" FROM spend_events WHERE kind = 'usage' AND origin = $1"#,
+            UsageOrigin::RouterClassifier.name()
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap();
+        let cost = reply.cost.expect("a priced sub-call reports its cost");
+        assert!(!booked.is_zero(), "the stocked chat group is priced");
+        assert_eq!(cost, litellm_domain::money::Money::new(booked));
+        rig.close().await;
+    })
+    .await;
+}
