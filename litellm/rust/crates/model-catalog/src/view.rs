@@ -6,9 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use litellm_cost::adjust::CostConfig;
-use litellm_cost::candidates::{
-    self, CandidateTable, CostProvider, Rates, Registered, Registration, RowRef,
-};
+use litellm_cost::candidates::{self, CandidateTable, Rates, Registered, Registration, RowRef};
 use litellm_cost::price::{Adjustments, Charge};
 use litellm_cost::row::RowFacts;
 use litellm_llms_types::providers::bedrock::is_bedrock_cross_region_profile_of;
@@ -189,9 +187,9 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
         self.table.contains(key).then(|| self.rates_at(key))
     }
 
-    fn lookup(&self, model: &str, provider: CostProvider) -> candidates::ModelInfoLookup {
+    fn lookup(&self, model: &str, provider: Option<&str>) -> candidates::ModelInfoLookup {
         let reads = CatalogReads::new(self.table, &self.context.rules);
-        let found = reads.model_info_of(model, Some(provider.into()));
+        let found = reads.model_info_of(model, provider);
         let declared = reads
             .fields_of(&found)
             .map_or(Rates::Undeclared, |fields| rates(&fields));
@@ -200,7 +198,10 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
                 key: row.key,
                 rates: declared,
             },
-            ModelInfoOf::Rule(_) => candidates::ModelInfoLookup::Rule(declared),
+            ModelInfoOf::Rule(rule) => candidates::ModelInfoLookup::Rule {
+                key: rule.key,
+                rates: declared,
+            },
             ModelInfoOf::Unmapped => candidates::ModelInfoLookup::Missing,
         }
     }
@@ -357,7 +358,7 @@ mod tests {
     )]
     #[case::a_rule(
         "anthropic.claude-unlisted-9",
-        candidates::ModelInfoLookup::Rule(Rates::Undeclared)
+        candidates::ModelInfoLookup::Rule { key: "bedrock/anthropic.claude-unlisted-9".to_owned(), rates: Rates::Undeclared }
     )]
     #[case::nothing("unlisted-9", candidates::ModelInfoLookup::Missing)]
     fn pricing_reads_the_catalog_lookup(
@@ -368,7 +369,7 @@ mod tests {
         let context = context(names(&["bedrock"]));
 
         assert_eq!(
-            CostLookup::new(&table, &context).lookup(model, CostProvider::Bedrock),
+            CostLookup::new(&table, &context).lookup(model, Some("bedrock")),
             expected
         );
     }

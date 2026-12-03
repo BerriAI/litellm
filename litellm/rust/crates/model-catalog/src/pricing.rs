@@ -25,7 +25,10 @@ impl<V: CatalogView + ?Sized> PricingTable for CostLookup<'_, V> {
     type Row = LoweredRow;
 
     fn find_lowered_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
-        let row = self.table.fields(key)?;
+        let Some(row) = self.table.fields(key) else {
+            let rule = self.context.rules.matching(key)?;
+            return Some(Arc::new(LoweredRow::lower(Arc::new(rule), provider)));
+        };
         let found = ModelInfoOf::Row(Found {
             key: key.to_owned(),
             provider: Some(provider.to_owned()),
@@ -36,6 +39,21 @@ impl<V: CatalogView + ?Sized> PricingTable for CostLookup<'_, V> {
             return self.table.lower_row(key, provider);
         }
         Some(Arc::new(LoweredRow::lower(Arc::new(filled), provider)))
+    }
+
+    fn over(&self, call: &LoweredRow, base: &LoweredRow) -> Arc<LoweredRow> {
+        let prices = match (&call.prices, &base.prices) {
+            (BilledPrices::Flat(call), BilledPrices::Flat(base)) => {
+                BilledPrices::Flat(call.over(base))
+            }
+            (_, _) => base.prices.clone(),
+        };
+        Arc::new(LoweredRow {
+            fields: Arc::clone(&base.fields),
+            prices,
+            adjustments: base.adjustments.clone(),
+            facts: base.facts.clone(),
+        })
     }
 
     fn row_at(&self, key: &str) -> Option<RowRef> {
@@ -287,12 +305,12 @@ mod tests {
         let context = discounted(0.0);
         let (rows, at) = rows(&CostLookup::new(&table, &context)).with_per_call(
             "requested_model_info_override",
-            LoweredRow::lower(
+            Arc::new(LoweredRow::lower(
                 Arc::new(fields(
                     json!({"input_cost_per_token": 1.0, "output_cost_per_token": 2.0}),
                 )),
                 "anthropic",
-            ),
+            )),
         );
 
         let priced = total(litellm_cost::price(
@@ -384,6 +402,32 @@ mod tests {
             panic!("a row is an object")
         };
         fields
+    }
+
+    #[rstest]
+    #[case::call_row_is_tiered(true)]
+    #[case::base_row_is_tiered(false)]
+    fn a_tiered_price_row_leaves_the_base_row_unchanged(#[case] call_row_is_tiered: bool) {
+        let table = Store::new(bundled_rows());
+        let context = context(names(&["mistral"]));
+        let lookup = CostLookup::new(&table, &context);
+        let flat = fields(json!({"ocr_cost_per_page": 0.004}));
+        let tiered = fields(json!({
+            "ocr_cost_per_page": 0.004,
+            "tiered_pricing": [{"range": [0, 100], "input_cost_per_token": 0.1}]
+        }));
+        let (call_fields, base_fields) = if call_row_is_tiered {
+            (tiered, flat)
+        } else {
+            (flat, tiered)
+        };
+        let call = LoweredRow::lower(Arc::new(call_fields), "mistral");
+        let base = LoweredRow::lower(Arc::new(base_fields), "mistral");
+
+        let merged = lookup.over(&call, &base);
+
+        assert_eq!(merged.prices, base.prices);
+        assert_eq!(merged.fields, base.fields);
     }
 
     #[rstest]

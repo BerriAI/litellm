@@ -35,12 +35,22 @@ pub enum InputUnit {
     Character,
     Image,
     Pixel,
-    Query { over_results: Option<NonZeroU64> },
+    Query {
+        over_results: Option<NonZeroU64>,
+    },
     Request,
     Second,
     TextMessage,
     AudioSecond,
-    VideoSecond { over_seconds: Option<NonZeroU64> },
+    VideoSecond {
+        over_seconds: Option<NonZeroU64>,
+    },
+    /// A document page an OCR call processed
+    OcrPage,
+    /// A page an OCR call annotated
+    AnnotationPage,
+    /// A credit a parsing provider, such as Reducto, charged for the call
+    OcrCredit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -73,12 +83,9 @@ pub enum CacheTtl {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Feature {
-    AnnotationPage,
     CitationToken,
     CodeInterpreterSession,
     GoogleMapsGroundingQuery,
-    OcrCredit,
-    OcrPage,
     /// `browser_open_cost_per_request`, Groq `browser.open`
     BrowserOpen,
     /// `cost_per_additional_result`, Parallel AI results past the ones the query price includes
@@ -122,11 +129,7 @@ impl Meter {
 
     pub fn charge(&self) -> Charge {
         match self {
-            Self::Input(_)
-            | Self::Output(_)
-            | Self::WallClockSecond
-            | Self::Guardrail(_)
-            | Self::Feature(Feature::OcrPage | Feature::OcrCredit | Feature::AnnotationPage) => {
+            Self::Input(_) | Self::Output(_) | Self::WallClockSecond | Self::Guardrail(_) => {
                 Charge::Call
             }
             Self::CacheRead { .. } | Self::CacheWrite { .. } => Charge::Cache,

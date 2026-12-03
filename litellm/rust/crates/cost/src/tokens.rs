@@ -166,7 +166,7 @@ fn quote_of<'a>(row: &'a impl LoweredRow, call: &CallContext, prompt_tokens: u64
 }
 
 /// Applies the discount and margin the query asks for and settles the total
-fn apply_adjustments<S: RowSource>(
+pub(crate) fn apply_adjustments<S: RowSource>(
     source: &S,
     header: &Header,
     candidate: &Candidate,

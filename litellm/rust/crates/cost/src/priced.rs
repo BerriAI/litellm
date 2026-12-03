@@ -47,10 +47,12 @@ pub struct Line {
 }
 
 /// A billed amount of one meter
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quantity {
     Count(u64),
     Duration(Duration),
+    /// A count a provider reports in fractions, such as Reducto's credits
+    Units(f64),
 }
 
 impl Quantity {
@@ -58,6 +60,7 @@ impl Quantity {
         match self {
             Self::Count(units) => units == 0,
             Self::Duration(duration) => duration.is_zero(),
+            Self::Units(units) => units == 0.0,
         }
     }
 }

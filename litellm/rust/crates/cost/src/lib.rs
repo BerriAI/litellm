@@ -6,6 +6,7 @@ pub mod candidates;
 mod engine;
 mod error;
 pub mod money;
+mod ocr;
 pub mod price;
 pub mod priced;
 pub mod query;

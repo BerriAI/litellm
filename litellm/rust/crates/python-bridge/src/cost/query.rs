@@ -173,7 +173,7 @@ pub(crate) fn bound<V: CatalogView + ?Sized>(
                 .unwrap_or_default()
                 .to_owned();
             let row = LoweredRow::lower(Arc::new(fields), &provider);
-            let (source, at) = source.with_per_call(&format!("bound-{index}"), row);
+            let (source, at) = source.with_per_call(&format!("bound-{index}"), Arc::new(row));
             Ok((source, refs.into_iter().chain([at]).collect::<Vec<_>>()))
         },
     )?;

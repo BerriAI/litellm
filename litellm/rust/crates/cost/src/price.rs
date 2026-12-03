@@ -1,6 +1,6 @@
 mod meter;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 pub use meter::*;
@@ -185,6 +185,10 @@ impl Price {
             when,
         }
     }
+
+    fn override_group_key(&self) -> (Meter, ServiceTier) {
+        (self.meter.clone(), self.when.tier)
+    }
 }
 
 impl Prices {
@@ -214,6 +218,26 @@ impl Prices {
 
     pub fn billing(&self) -> Billing {
         self.billing
+    }
+
+    pub fn over(&self, base: &Self) -> Self {
+        let overridden: BTreeSet<(Meter, ServiceTier)> =
+            self.rates.keys().map(Price::override_group_key).collect();
+        let rates = self
+            .rates
+            .iter()
+            .chain(
+                base.rates
+                    .iter()
+                    .filter(|(price, _)| !overridden.contains(&price.override_group_key())),
+            )
+            .map(|(price, rate)| (price.clone(), *rate))
+            .collect();
+        Self {
+            rates,
+            off_peak: base.off_peak.clone(),
+            billing: base.billing,
+        }
     }
 }
 
@@ -282,6 +306,178 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[rstest]
+    #[case::call_batch_channel_wins(
+        Meter::Input(InputUnit::OcrPage),
+        Channel::Batch,
+        When::default(),
+        Some(0.002)
+    )]
+    #[case::call_decisions_channel_wins(
+        Meter::Input(InputUnit::OcrPage),
+        Channel::Decisions,
+        When::default(),
+        Some(0.0005)
+    )]
+    #[case::call_band_wins(Meter::Input(InputUnit::OcrPage), Channel::Online, When { band: Band::OverPromptTokens(NonZeroU64::new(10).unwrap()), ..When::default() }, Some(0.001))]
+    #[case::base_online_channel_is_removed(
+        Meter::Input(InputUnit::OcrPage),
+        Channel::Online,
+        When::default(),
+        None
+    )]
+    #[case::base_tier_is_kept(Meter::Input(InputUnit::OcrPage), Channel::Online, When { tier: ServiceTier::Priority, ..When::default() }, Some(0.02))]
+    #[case::base_meter_is_kept(
+        Meter::Input(InputUnit::Token(TokenKind::Text)),
+        Channel::Online,
+        When::default(),
+        Some(0.01)
+    )]
+    fn a_price_override_replaces_all_channels_and_bands_for_its_meter_and_tier(
+        #[case] meter: Meter,
+        #[case] channel: Channel,
+        #[case] when: When,
+        #[case] expected: Option<f64>,
+    ) {
+        let page = Meter::Input(InputUnit::OcrPage);
+        let token = Meter::Input(InputUnit::Token(TokenKind::Text));
+        let priority = When {
+            tier: ServiceTier::Priority,
+            band: Band::Base,
+        };
+        let above = When {
+            tier: ServiceTier::Standard,
+            band: Band::OverPromptTokens(NonZeroU64::new(10).unwrap()),
+        };
+        let off_peak = OffPeak::new(
+            Schedule {
+                windows: Vec::new(),
+                weekday_timezone: None,
+            },
+            OffPeakRates {
+                input: UnitPrice::new(0.5),
+                ..OffPeakRates::default()
+            },
+        );
+        let billing = Billing {
+            text_unit: TextUnit::Character,
+            ..Billing::default()
+        };
+        let base = Prices::new(
+            BTreeMap::from([
+                (
+                    Price {
+                        meter: page.clone(),
+                        channel: Channel::Online,
+                        when: When::default(),
+                    },
+                    UnitPrice::new(0.004).unwrap(),
+                ),
+                (
+                    Price {
+                        meter: page.clone(),
+                        channel: Channel::Batch,
+                        when: When::default(),
+                    },
+                    UnitPrice::new(0.003).unwrap(),
+                ),
+                (
+                    Price {
+                        meter: page.clone(),
+                        channel: Channel::Decisions,
+                        when: When::default(),
+                    },
+                    UnitPrice::new(0.006).unwrap(),
+                ),
+                (
+                    Price {
+                        meter: page.clone(),
+                        channel: Channel::Online,
+                        when: above,
+                    },
+                    UnitPrice::new(0.025).unwrap(),
+                ),
+                (
+                    Price {
+                        meter: page.clone(),
+                        channel: Channel::Online,
+                        when: priority,
+                    },
+                    UnitPrice::new(0.02).unwrap(),
+                ),
+                (
+                    Price {
+                        meter: token.clone(),
+                        channel: Channel::Online,
+                        when: When::default(),
+                    },
+                    UnitPrice::new(0.01).unwrap(),
+                ),
+            ]),
+            off_peak,
+            billing,
+        );
+        let call = Prices::new(
+            BTreeMap::from([
+                (
+                    Price {
+                        meter: page.clone(),
+                        channel: Channel::Batch,
+                        when: When::default(),
+                    },
+                    UnitPrice::new(0.002).unwrap(),
+                ),
+                (
+                    Price {
+                        meter: page.clone(),
+                        channel: Channel::Online,
+                        when: above,
+                    },
+                    UnitPrice::new(0.001).unwrap(),
+                ),
+                (
+                    Price {
+                        meter: page.clone(),
+                        channel: Channel::Decisions,
+                        when: When::default(),
+                    },
+                    UnitPrice::new(0.0005).unwrap(),
+                ),
+            ]),
+            None,
+            Billing::default(),
+        );
+
+        let merged = call.over(&base);
+
+        assert_eq!(
+            merged.get(&Price {
+                meter,
+                channel,
+                when
+            }),
+            expected.and_then(UnitPrice::new)
+        );
+        assert_eq!(
+            merged.get(&Price {
+                meter: token,
+                channel: Channel::Online,
+                when: When::default(),
+            }),
+            UnitPrice::new(0.01)
+        );
+        assert_eq!(
+            merged.get(&Price {
+                meter: page,
+                channel: Channel::Online,
+                when: priority,
+            }),
+            UnitPrice::new(0.02)
+        );
+        assert_eq!(merged.billing(), billing);
+        assert_eq!(merged.off_peak(), base.off_peak());
     }
 
     #[rstest]

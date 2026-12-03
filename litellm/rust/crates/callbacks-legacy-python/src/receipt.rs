@@ -28,6 +28,8 @@ pub struct RustReceipt {
     reasoning_cost: f64,
     rates: Option<Py<PyBilledRates>>,
     cache_savings: Option<f64>,
+    /// A meter the call used had no rate on the row, so it billed 0.0
+    defaulted_to_zero: bool,
     total: f64,
 }
 
@@ -75,6 +77,7 @@ impl RustReceipt {
             reasoning_cost: receipt.breakdown.reasoning,
             rates,
             cache_savings: receipt.cache_savings,
+            defaulted_to_zero: !receipt.defaulted_to_zero.is_empty(),
             total: receipt.total,
         })
     }

@@ -26,6 +26,8 @@ pub enum Unpriced {
     NotPorted(Kind),
     /// The candidate walk hands the call to Python, which prices it by a path not ported here
     Refused(RustRefusal),
+    /// The row prices `meter`, but the call reported no quantity of it, where Python's pricing raises
+    MissingUsage { meter: Meter },
 }
 
 impl PriceOutcome {

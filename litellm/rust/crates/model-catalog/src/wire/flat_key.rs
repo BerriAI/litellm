@@ -116,7 +116,7 @@ fn meter(base: &str) -> Option<Meter> {
             kind: TokenKind::Text,
             mode: CacheReadMode::Explicit,
         }),
-        "annotation_cost_per_page" => Some(Meter::Feature(Feature::AnnotationPage)),
+        "annotation_cost_per_page" => Some(Meter::Input(InputUnit::AnnotationPage)),
         "citation_cost_per_token" => Some(Meter::Feature(Feature::CitationToken)),
         "code_interpreter_cost_per_session" => {
             Some(Meter::Feature(Feature::CodeInterpreterSession))
@@ -124,8 +124,8 @@ fn meter(base: &str) -> Option<Meter> {
         "google_maps_grounding_cost_per_query" => {
             Some(Meter::Feature(Feature::GoogleMapsGroundingQuery))
         }
-        "ocr_cost_per_credit" => Some(Meter::Feature(Feature::OcrCredit)),
-        "ocr_cost_per_page" => Some(Meter::Feature(Feature::OcrPage)),
+        "ocr_cost_per_credit" => Some(Meter::Input(InputUnit::OcrCredit)),
+        "ocr_cost_per_page" => Some(Meter::Input(InputUnit::OcrPage)),
         "browser_open_cost_per_request" => Some(Meter::Feature(Feature::BrowserOpen)),
         "cost_per_additional_result" => Some(Meter::Feature(Feature::AdditionalResult)),
         _ => None,
@@ -307,10 +307,10 @@ mod tests {
         "input_cost_per_video_per_second_above_8s_interval",
         key(Meter::Input(InputUnit::VideoSecond { over_seconds: NonZeroU64::new(8) }), Band::Base, None)
     )]
-    #[case::feature_batch(
+    #[case::ocr_page_batch(
         "ocr_cost_per_page_batches",
         key(
-            Meter::Feature(Feature::OcrPage),
+            Meter::Input(InputUnit::OcrPage),
             Band::Base,
             Some(TierSuffix::Batches)
         )
