@@ -12,6 +12,7 @@ import re
 import warnings
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
@@ -1533,7 +1534,12 @@ def anthropic_body_betas(value: object) -> frozenset[str]:
 
 
 def sent_anthropic_betas(headers: Mapping[str, object], body_betas: object) -> frozenset[str]:
-    return frozenset(get_anthropic_beta_from_headers(dict(headers))) | anthropic_body_betas(body_betas)
+    header_betas: Final = chain.from_iterable(
+        get_anthropic_beta_from_headers({"anthropic-beta": value})
+        for key, value in headers.items()
+        if key.lower() == "anthropic-beta"
+    )
+    return frozenset(header_betas) | anthropic_body_betas(body_betas)
 
 
 def without_safeguards_beta(betas: Iterable[str]) -> tuple[str, ...]:

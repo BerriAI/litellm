@@ -325,6 +325,7 @@ def _mantle_safeguards_request(model: str, drop_params: bool, **kwargs: object) 
 
 @pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
 @pytest.mark.parametrize("route", ("bedrock_mantle/", "bedrock/mantle/"))
+@pytest.mark.parametrize("beta_header", ("anthropic-beta", "Anthropic-Beta"))
 @pytest.mark.parametrize(
     ("model", "drop_params", "sends_beta", "forwarded"),
     [
@@ -335,7 +336,13 @@ def _mantle_safeguards_request(model: str, drop_params: bool, **kwargs: object) 
     ],
 )
 def test_mantle_claude_drops_safeguards_under_drop_params_when_bedrock_would_reject_them(
-    monkeypatch: pytest.MonkeyPatch, route: str, model: str, drop_params: bool, sends_beta: bool, forwarded: bool
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    beta_header: str,
+    model: str,
+    drop_params: bool,
+    sends_beta: bool,
+    forwarded: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
 
@@ -343,7 +350,7 @@ def test_mantle_claude_drops_safeguards_under_drop_params_when_bedrock_would_rej
         f"{route}{model}",
         drop_params,
         safeguards=_SAFEGUARDS,
-        extra_headers={"anthropic-beta": _DANGEROUS_TOOL_USE_BETA} if sends_beta else {},
+        extra_headers={beta_header: _DANGEROUS_TOOL_USE_BETA} if sends_beta else {},
     )
 
     assert json.loads(sent.content).get("safeguards") == (_SAFEGUARDS if forwarded else None)
