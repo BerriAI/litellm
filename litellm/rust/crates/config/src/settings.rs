@@ -1,6 +1,8 @@
 use std::{num::NonZeroUsize, time::Duration};
 
 use litellm_python_compat::{
+    Value as PyValue,
+    flags::lax_bool,
     lenient::{IsTrue, LaxBool, StrBool, Truthy},
     number::seconds,
     pydantic::{validate_float, validate_int},
@@ -125,6 +127,35 @@ fn lax_bool_with_presence<'de, D: Deserializer<'de>>(
     let value =
         serde_with::de::DeserializeAsWrap::<Option<bool>, LaxBool>::deserialize(deserializer)?;
     Ok(Some(value.into_inner()))
+}
+
+/// A flag the proxy turns on only when it `is True`, read here by `lax_bool` as every flag is.
+/// The two agree on a boolean and disagree on a value `lax_bool` reads as on, such as `"true"` or
+/// `1`, which the proxy reads as off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsTrueFlag {
+    Bool(bool),
+    Lax(Option<bool>),
+}
+
+impl IsTrueFlag {
+    pub fn is_on(self) -> bool {
+        matches!(self, Self::Bool(true) | Self::Lax(Some(true)))
+    }
+
+    /// On here, where the proxy reads it as off.
+    pub fn is_on_only_by_lax_bool(self) -> bool {
+        matches!(self, Self::Lax(Some(true)))
+    }
+}
+
+impl<'de> Deserialize<'de> for IsTrueFlag {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match PyValue::deserialize(deserializer).ok() {
+            Some(PyValue::Bool(on)) => Self::Bool(on),
+            written => Self::Lax(written.and_then(|value| lax_bool(&value))),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -360,6 +391,7 @@ pub struct LiteLlmSettings {
     pub set_verbose: Option<bool>,
     /// As written: the proxy leaves `/metrics` open only when this is exactly `false`.
     pub require_auth_for_metrics_endpoint: Option<Value>,
+    pub prometheus_emit_stream_label: Option<IsTrueFlag>,
     /// In the order written, which the proxy's dict keeps.
     #[serde_as(as = "Option<Map<_, _>>")]
     pub priority_reservation: Option<Vec<(String, PriorityReservation)>>,
@@ -379,7 +411,7 @@ mod tests {
 
     use std::{num::NonZeroUsize, time::Duration};
 
-    use super::{GeneralSettings, LiteLlmSettings, RetentionPeriod};
+    use super::{GeneralSettings, IsTrueFlag, LiteLlmSettings, RetentionPeriod};
     use crate::{Config, JwtAuthSettings, RouteList};
 
     #[rstest]
@@ -452,6 +484,31 @@ mod tests {
         assert_eq!(
             settings.store_prompts_in_spend_logs,
             store_prompts_in_spend_logs
+        );
+    }
+
+    #[rstest]
+    #[case::left_out("{}\n", (false, false))]
+    #[case::null("prometheus_emit_stream_label: null\n", (false, false))]
+    #[case::the_boolean_true("prometheus_emit_stream_label: true\n", (true, false))]
+    #[case::the_boolean_false("prometheus_emit_stream_label: false\n", (false, false))]
+    #[case::text_true("prometheus_emit_stream_label: \"true\"\n", (true, true))]
+    #[case::the_number_one("prometheus_emit_stream_label: 1\n", (true, true))]
+    #[case::text_false("prometheus_emit_stream_label: \"false\"\n", (false, false))]
+    #[case::a_word_that_is_no_flag("prometheus_emit_stream_label: maybe\n", (false, false))]
+    fn an_is_true_flag_is_read_by_lax_bool_and_knows_where_the_proxy_reads_it_off(
+        #[case] yaml: &str,
+        #[case] expected: (bool, bool),
+    ) {
+        let settings: LiteLlmSettings = serde_yaml_ng::from_str(yaml).unwrap();
+        let flag = settings.prometheus_emit_stream_label;
+
+        assert_eq!(
+            (
+                flag.is_some_and(IsTrueFlag::is_on),
+                flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            ),
+            expected
         );
     }
 

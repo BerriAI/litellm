@@ -3060,6 +3060,9 @@
       "ownership": "Key Ownership",
       "details": "Key Details",
       "optional": "Optional Settings",
+      "budget": "Budget Settings",
+      "rateLimit": "Rate Limit Settings",
+      "advancedBudget": "Advanced Budget Settings",
       "mcp": "MCP Settings",
       "agent": "Agent Settings",
       "skill": "Skill Settings",
@@ -3805,7 +3808,7 @@
     },
     "panel": {
       "title": "Budgets",
-      "description": "Spend, TPM and RPM limits you can assign to customers.",
+      "description": "Spend, TPM and RPM limits you can assign to keys, customers, organizations, projects and tags.",
       "createButton": "Create Budget",
       "tabs": {
         "budgets": "Budgets",
@@ -3826,11 +3829,24 @@
         "tpd": "TPD (batch)"
       },
       "examples": {
-        "intro": "How to use budget id",
+        "intro": "How to assign a budget, using its budget id",
         "tabs": {
-          "assignBudget": "Assign Budget to Customer",
-          "curl": "Test it (Curl)",
-          "openaiSdk": "Test it (OpenAI SDK)"
+          "key": "Keys",
+          "customer": "Customers",
+          "organization": "Organizations",
+          "project": "Projects",
+          "tag": "Tags"
+        },
+        "existing": {
+          "key": "Assign the budget to an existing key",
+          "customer": "Assign the budget to an existing customer"
+        },
+        "create": {
+          "key": "Or assign it when you create a key",
+          "customer": "Or assign it when you create a customer",
+          "organization": "Assign the budget when you create an organization",
+          "project": "Assign the budget when you create a project",
+          "tag": "Assign the budget when you create a tag"
         }
       }
     },
@@ -3844,7 +3860,7 @@
       "searchPlaceholder": "Search by budget ID…",
       "emptyState": {
         "title": "No budgets yet",
-        "description": "Create a budget to set spend, TPM and RPM limits for customers.",
+        "description": "Create a budget to set spend, TPM and RPM limits for keys, customers, organizations, projects and tags.",
         "noMatchTitle": "No matching budgets",
         "noMatchDescription": "No budget matches your search or filters."
       },
