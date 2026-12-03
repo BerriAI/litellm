@@ -17,7 +17,9 @@ use litellm_domain::smart_routing::complexity::post::{
     conversation_of, human_asks_newest_first, reminder_markers,
 };
 use litellm_domain::smart_routing::decision::Cause;
-use litellm_domain::smart_routing::profile::{ComplexityCfg, RouterProfileConfig, RouterProfileRow};
+use litellm_domain::smart_routing::profile::{
+    ComplexityCfg, RouterProfileConfig, RouterProfileRow,
+};
 use litellm_domain::smart_routing::tiers::{TierParams, TierTarget};
 
 use self::classification::{Conversation, classify};
@@ -120,7 +122,10 @@ impl SmartStrategy for ComplexityStrategy {
                 return default();
             };
             let scorer = self.scorer(cx.profile, cfg)?;
-            let conversation = Conversation { text: &text, messages: &messages };
+            let conversation = Conversation {
+                text: &text,
+                messages: &messages,
+            };
             let classified =
                 classify(cx, cfg, self.classifiers.as_ref(), &scorer, &conversation).await?;
             let cause = classified.cause;

@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use litellm_domain::smart_routing::complexity::post::{
     GroupFacts, Ladder, PlaceError, PlaceInput, detect_stalled_task, housekeeping_sentinel,
-    human_asks_newest_first, newest_turn_is_human_ask, place, plan_mode_sentinel,
-    reminder_markers, strip_reminder_blocks, tier_output_cap,
+    human_asks_newest_first, newest_turn_is_human_ask, place, plan_mode_sentinel, reminder_markers,
+    strip_reminder_blocks, tier_output_cap,
 };
 use litellm_domain::smart_routing::decision::Cause;
 use litellm_domain::smart_routing::profile::{ComplexityCfg, MaxTokensFromTier};
@@ -134,7 +134,10 @@ fn plan_mode_floor_raises_a_lower_tier_and_names_its_cause() {
 
     let placed = place("SIMPLE", Cause::HeuristicScorer, &input).unwrap();
 
-    assert_eq!((placed.group.as_str(), placed.cause), ("c", Cause::PlanMode));
+    assert_eq!(
+        (placed.group.as_str(), placed.cause),
+        ("c", Cause::PlanMode)
+    );
 }
 
 #[test]
@@ -162,7 +165,11 @@ fn a_group_with_an_unknown_window_is_never_moved_to_on_faith() {
         accepts_images: true,
         healthy: true,
     };
-    let case = Case::new(facts(&[("s", group(8_000)), ("m", unknown), ("c", group(200_000))]));
+    let case = Case::new(facts(&[
+        ("s", group(8_000)),
+        ("m", unknown),
+        ("c", group(200_000)),
+    ]));
     let mut input = case.input();
     input.needed_tokens = Some(50_000);
 
@@ -177,14 +184,21 @@ fn vision_request_moves_up_to_a_tier_that_supports_it() {
         accepts_images: false,
         ..group(1_000_000)
     };
-    let case = Case::new(facts(&[("s", text_only), ("m", text_only), ("c", group(1_000_000))]));
+    let case = Case::new(facts(&[
+        ("s", text_only),
+        ("m", text_only),
+        ("c", group(1_000_000)),
+    ]));
     let mut input = case.input();
     input.has_images = true;
     input.modality_routing = true;
 
     let placed = place("SIMPLE", Cause::HeuristicScorer, &input).unwrap();
 
-    assert_eq!((placed.group.as_str(), placed.cause), ("c", Cause::ModalityEscalation));
+    assert_eq!(
+        (placed.group.as_str(), placed.cause),
+        ("c", Cause::ModalityEscalation)
+    );
 }
 
 #[test]
@@ -239,7 +253,10 @@ fn an_unhealthy_group_is_replaced_by_a_healthy_peer_of_its_tier() {
 
     let placed = place("SIMPLE", Cause::HeuristicScorer, &input).unwrap();
 
-    assert_eq!((placed.group.as_str(), placed.cause), ("s2", Cause::HealthFailover));
+    assert_eq!(
+        (placed.group.as_str(), placed.cause),
+        ("s2", Cause::HealthFailover)
+    );
 }
 
 #[test]
@@ -260,29 +277,52 @@ fn no_floor_and_no_group_goes_to_the_default_target() {
 fn escalation_keyword_and_stall_window_6_threshold_3() {
     let mut messages = vec![json!({"role": "user", "content": "fix it"})];
     for n in 0..3 {
-        messages.extend(tool_turn("bash", json!({"cmd": "make"}), &format!("t{n}"), false));
+        messages.extend(tool_turn(
+            "bash",
+            json!({"cmd": "make"}),
+            &format!("t{n}"),
+            false,
+        ));
     }
     assert!(detect_stalled_task(&messages, 6, 3));
 
     let mut varied = vec![json!({"role": "user", "content": "fix it"})];
     for n in 0..3 {
-        varied.extend(tool_turn("bash", json!({"cmd": format!("make {n}")}), &format!("v{n}"), false));
+        varied.extend(tool_turn(
+            "bash",
+            json!({"cmd": format!("make {n}")}),
+            &format!("v{n}"),
+            false,
+        ));
     }
     assert!(!detect_stalled_task(&varied, 6, 3));
 
     let mut moved_on = vec![json!({"role": "user", "content": "fix it"})];
     for n in 0..3 {
-        moved_on.extend(tool_turn("bash", json!({"cmd": "make"}), &format!("m{n}"), false));
+        moved_on.extend(tool_turn(
+            "bash",
+            json!({"cmd": "make"}),
+            &format!("m{n}"),
+            false,
+        ));
     }
     moved_on.extend(tool_turn("read", json!({"path": "a"}), "last", false));
-    assert!(!detect_stalled_task(&moved_on, 6, 3), "anchored on the newest call");
+    assert!(
+        !detect_stalled_task(&moved_on, 6, 3),
+        "anchored on the newest call"
+    );
 }
 
 #[test]
 fn repeated_errors_across_different_calls_are_a_stall() {
     let mut messages = vec![json!({"role": "user", "content": "go"})];
     for n in 0..3 {
-        messages.extend(tool_turn("bash", json!({"cmd": format!("c{n}")}), &format!("e{n}"), true));
+        messages.extend(tool_turn(
+            "bash",
+            json!({"cmd": format!("c{n}")}),
+            &format!("e{n}"),
+            true,
+        ));
     }
 
     assert!(detect_stalled_task(&messages, 6, 3));
@@ -308,7 +348,10 @@ fn a_turn_that_is_only_reminders_has_no_human_ask() {
         json!({"role": "user", "content": "<system-reminder>x</system-reminder>"}),
     ];
 
-    assert_eq!(human_asks_newest_first(&messages, &markers), vec!["real ask"]);
+    assert_eq!(
+        human_asks_newest_first(&messages, &markers),
+        vec!["real ask"]
+    );
     assert!(!newest_turn_is_human_ask(&messages[1..], &markers));
 }
 
@@ -343,13 +386,25 @@ fn plan_mode_is_read_from_the_tool_the_system_text_and_the_tail_but_not_old_hist
 
 #[test]
 fn max_tokens_from_tier_model_true_clamp_false() {
-    assert_eq!(tier_output_cap(MaxTokensFromTier::On, None, Some(8192)), Some(8192));
-    assert_eq!(tier_output_cap(MaxTokensFromTier::On, Some(100_000), Some(8192)), None);
+    assert_eq!(
+        tier_output_cap(MaxTokensFromTier::On, None, Some(8192)),
+        Some(8192)
+    );
+    assert_eq!(
+        tier_output_cap(MaxTokensFromTier::On, Some(100_000), Some(8192)),
+        None
+    );
     assert_eq!(
         tier_output_cap(MaxTokensFromTier::Clamp, Some(100_000), Some(8192)),
         Some(8192)
     );
-    assert_eq!(tier_output_cap(MaxTokensFromTier::Clamp, Some(100), Some(8192)), None);
-    assert_eq!(tier_output_cap(MaxTokensFromTier::Off, None, Some(8192)), None);
+    assert_eq!(
+        tier_output_cap(MaxTokensFromTier::Clamp, Some(100), Some(8192)),
+        None
+    );
+    assert_eq!(
+        tier_output_cap(MaxTokensFromTier::Off, None, Some(8192)),
+        None
+    );
     assert_eq!(tier_output_cap(MaxTokensFromTier::On, None, None), None);
 }

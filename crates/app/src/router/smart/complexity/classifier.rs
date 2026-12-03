@@ -73,9 +73,9 @@ impl From<SubCallError> for ClassifierFailure {
         match error {
             SubCallError::Timeout => ClassifierFailure::Timeout,
             SubCallError::Cancelled => ClassifierFailure::Cancelled,
-            SubCallError::BudgetDenied(_) | SubCallError::Upstream(_) | SubCallError::Internal(_) => {
-                ClassifierFailure::Error
-            }
+            SubCallError::BudgetDenied(_)
+            | SubCallError::Upstream(_)
+            | SubCallError::Internal(_) => ClassifierFailure::Error,
         }
     }
 }
@@ -140,7 +140,9 @@ impl<A: ApiAuthentication + 'static> ClassifierCaller for SubCallRunner<A> {
 fn wall_clock_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// The classifier calls of a gateway: the caller of the model and the breakers around it.
@@ -241,7 +243,11 @@ impl Classifiers {
 /// caller's system prompt. Reminder blocks are removed everywhere; tool calls and tool results are
 /// never included, because only text parts are read. Each section is cut to the per-turn limit,
 /// and nothing exceeds `classifier_context_budget_chars` in total.
-pub fn context_payload(cfg: &ComplexityCfg, messages: &[Value], markers: &[(String, String)]) -> String {
+pub fn context_payload(
+    cfg: &ComplexityCfg,
+    messages: &[Value],
+    markers: &[(String, String)],
+) -> String {
     let budget = usize::try_from(cfg.classifier_context_budget_chars).unwrap_or(usize::MAX);
     let per_turn = cfg
         .classifier_context_per_turn_chars
@@ -254,12 +260,10 @@ pub fn context_payload(cfg: &ComplexityCfg, messages: &[Value], markers: &[(Stri
         left -= cut.chars().count();
         (!cut.is_empty()).then_some(cut)
     };
-    let newest = messages
-        .iter()
-        .rposition(|message| {
-            message.get("role").and_then(Value::as_str) == Some("user")
-                && !human_text(message.get("content"), markers).is_empty()
-        });
+    let newest = messages.iter().rposition(|message| {
+        message.get("role").and_then(Value::as_str) == Some("user")
+            && !human_text(message.get("content"), markers).is_empty()
+    });
     let current = newest
         .and_then(|index| messages.get(index))
         .and_then(|message| take(&human_text(message.get("content"), markers)))
@@ -270,7 +274,10 @@ pub fn context_payload(cfg: &ComplexityCfg, messages: &[Value], markers: &[(Stri
             if earlier.len() + 1 >= turns_wanted {
                 break;
             }
-            let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
+            let role = message
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let human = role == "user"
                 || (role == "assistant" && cfg.classifier_context_include_assistant_turns);
             if !human {
@@ -283,7 +290,8 @@ pub fn context_payload(cfg: &ComplexityCfg, messages: &[Value], markers: &[(Stri
         }
         earlier.reverse();
     }
-    let system = system_prompt_of(messages).and_then(|text| take(&strip_reminder_blocks(&text, markers)));
+    let system =
+        system_prompt_of(messages).and_then(|text| take(&strip_reminder_blocks(&text, markers)));
     let mut sections = Vec::new();
     if let Some(text) = system {
         sections.push(format!("Caller system prompt:\n{text}"));
