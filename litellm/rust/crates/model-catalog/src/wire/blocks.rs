@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use litellm_cost::money::UnitPrice;
 use litellm_cost::schedule::{UtcWindow, Weekday};
 use serde::Deserialize;
@@ -60,6 +62,16 @@ pub struct SearchContextCostPerQuery {
     pub search_context_size_low: Option<UnitPrice>,
     pub search_context_size_medium: Option<UnitPrice>,
     pub search_context_size_high: Option<UnitPrice>,
+}
+
+/// One `scheduled_pricing` entry as written. The JSON schema checks its date and price keys, and the Python host
+/// applies it to the row once its time has passed.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ScheduledChange {
+    pub effective_at: String,
+    pub source: Option<String>,
+    #[serde(flatten)]
+    pub prices: BTreeMap<String, Value>,
 }
 
 impl UtcHours {
