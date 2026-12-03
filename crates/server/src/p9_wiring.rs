@@ -1833,6 +1833,8 @@ pub(crate) async fn code_exec_runner(
 pub(crate) struct SmartRoutingParts<'a> {
     pub(crate) cfg: &'a BootstrapConfig,
     pub(crate) pools: &'a PgPools,
+    pub(crate) redis: litellm_infra_redis::RedisClient,
+    pub(crate) keys: litellm_infra_redis::KeySpace,
     /// Embeds through the pipeline the routing is part of, so it is bound after construction.
     pub(crate) embedder:
         litellm_app::plugins::runtime::Late<dyn litellm_app::router::smart::Embedder>,
@@ -1849,6 +1851,8 @@ pub(crate) fn smart_routing(
     let SmartRoutingParts {
         cfg,
         pools,
+        redis,
+        keys,
         embedder,
     } = parts;
     if !cfg.routing.smart_enabled {
@@ -1867,5 +1871,7 @@ pub(crate) fn smart_routing(
             cfg.smart_routing.semantic_query_timeout,
         )),
     );
-    Arc::new(SmartRuntime::new(strategies))
+    Arc::new(SmartRuntime::new(strategies).with_affinity(Arc::new(
+        litellm_infra_redis::RedisSmartAffinity::new(redis, keys),
+    )))
 }

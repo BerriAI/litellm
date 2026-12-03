@@ -2020,6 +2020,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         smart: p9_wiring::smart_routing(p9_wiring::SmartRoutingParts {
             cfg,
             pools,
+            redis: redis.clone(),
+            keys: keys.clone(),
             embedder: router_embedder.clone(),
         }),
     });

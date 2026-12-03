@@ -21,6 +21,7 @@ use litellm_domain::smart_routing::profile::{RouterKind, RouterProfileConfig};
 use litellm_domain::smart_routing::text::Message;
 use litellm_domain::smart_routing::tiers::TierParams;
 use litellm_ports::config::{DeploymentRow, ModelGroupRow, RouterProfileRow};
+use litellm_ports::smart_state::{AffinityEntry, SmartAffinity};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -236,6 +237,12 @@ pub trait SmartStrategy: Send + Sync {
         &'a self,
         cx: &'a SmartCtx<'a>,
     ) -> BoxFuture<'a, Result<StrategyDecision, SmartError>>;
+
+    /// The overrides of `tier` in the profile, for a call routed by a session pin that carries no
+    /// decision of its own.
+    fn tier_params(&self, _config: &RouterProfileConfig, _tier: &str) -> TierParams {
+        TierParams::default()
+    }
 }
 
 /// The group `name` names for `principal`, when the principal may use it (§6.3 resolution, then
@@ -277,11 +284,21 @@ pub fn serves(protocol: litellm_ports::provider::Protocol) -> bool {
 
 pub struct SmartRuntime {
     strategies: BTreeMap<RouterKind, Arc<dyn SmartStrategy>>,
+    affinity: Option<Arc<dyn SmartAffinity>>,
 }
 
 impl SmartRuntime {
     pub fn new(strategies: BTreeMap<RouterKind, Arc<dyn SmartStrategy>>) -> SmartRuntime {
-        SmartRuntime { strategies }
+        SmartRuntime {
+            strategies,
+            affinity: None,
+        }
+    }
+
+    /// Session pins live in `store`; without it no profile routes with affinity.
+    pub fn with_affinity(mut self, store: Arc<dyn SmartAffinity>) -> SmartRuntime {
+        self.affinity = Some(store);
+        self
     }
 
     fn strategy_of(
@@ -350,15 +367,53 @@ impl SmartRouting for SmartRuntime {
                 deadline: request.deadline,
                 dry_run: request.dry_run,
             };
-            let decided = strategy.route(&cx).await.map_err(|error| match error {
-                SmartError::Forbidden | SmartError::NoDefaultTarget => {
-                    SmartFailure::TargetForbidden
+            let pin = match (
+                &self.affinity,
+                request.session_id,
+                super::affinity::ttl_of(config),
+            ) {
+                (Some(store), Some(session), Some(ttl)) => Some((store.as_ref(), session, ttl)),
+                _ => None,
+            };
+            let reused = match pin {
+                Some((store, session, ttl)) => {
+                    super::affinity::pinned(
+                        store,
+                        strategy.as_ref(),
+                        &cx,
+                        request.router.id,
+                        session,
+                        ttl,
+                    )
+                    .await
                 }
-                SmartError::Config => SmartFailure::Unavailable,
-            })?;
+                None => None,
+            };
+            let reused_pin = reused.is_some();
+            let decided = match reused {
+                Some(decided) => decided,
+                None => strategy.route(&cx).await.map_err(|error| match error {
+                    SmartError::Forbidden | SmartError::NoDefaultTarget => {
+                        SmartFailure::TargetForbidden
+                    }
+                    SmartError::Config => SmartFailure::Unavailable,
+                })?,
+            };
             let target = cx
                 .resolve(&decided.target)
                 .ok_or(SmartFailure::TargetForbidden)?;
+            if let (Some((store, session, ttl)), false, false, false) = (
+                pin,
+                reused_pin,
+                request.dry_run,
+                super::affinity::is_stand_in(decided.cause),
+            ) {
+                let entry = AffinityEntry {
+                    target: target.group,
+                    tier: decided.tier.clone(),
+                };
+                super::affinity::remember(store, &cx, request.router.id, session, entry, ttl).await;
+            }
             Ok(SmartOutcome {
                 decision: RoutingDecision {
                     router_group_id: request.router.id,
