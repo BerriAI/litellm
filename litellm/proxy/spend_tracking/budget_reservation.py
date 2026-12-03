@@ -4,7 +4,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
@@ -596,14 +596,17 @@ def counter_settlement_adjustments(
     )
 
 
-def _keyed_entries(entries: object) -> Iterator[tuple[str, Mapping[str, object]]]:
+def _keyed_entries(entries: object) -> tuple[tuple[str, Mapping[str, object]], ...]:
     if not isinstance(entries, (list, tuple)):
-        return
-    for raw_entry in _ENTRY_LIST.validate_python(entries):
-        entry = as_str_mapping(raw_entry)
-        counter_key = None if entry is None else entry.get("counter_key")
-        if entry is not None and isinstance(counter_key, str):
-            yield counter_key, entry
+        return ()
+    keyed: Final = tuple(map(_keyed_entry, _ENTRY_LIST.validate_python(entries)))
+    return tuple(entry for entry in keyed if entry is not None)
+
+
+def _keyed_entry(raw_entry: object) -> tuple[str, Mapping[str, object]] | None:
+    entry: Final = as_str_mapping(raw_entry)
+    counter_key: Final = None if entry is None else entry.get("counter_key")
+    return (counter_key, entry) if entry is not None and isinstance(counter_key, str) else None
 
 
 def _entry_adjustment(

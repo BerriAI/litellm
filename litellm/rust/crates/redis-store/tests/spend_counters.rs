@@ -550,6 +550,7 @@ async fn a_confirmed_delete_drops_memory_only_once_redis_dropped_the_counter(
     assert_eq!(store.read(&counter).await.unwrap(), Reading::Redis(kept));
 }
 
+#[rstest]
 #[tokio::test]
 async fn without_redis_a_confirmed_delete_drops_the_local_counter() {
     let store = store(None);

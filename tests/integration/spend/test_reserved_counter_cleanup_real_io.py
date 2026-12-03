@@ -27,7 +27,7 @@ def native_budgets_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 _HELD_KEY_COUNTER: Final = "spend:key:hashed-tok"
 _HELD_TEAM_COUNTER: Final = "spend:team:t1"
 _HELD_USER_COUNTER: Final = "spend:user:u1"
-_UNCHARGED_ENTRY: Final = {"counter_key": "spend:user:elsewhere", "window_reset_at": "2026-11-01T00:00:00"}
+_NOT_A_MAPPING: Final = "not-a-mapping"
 
 
 class _CachedSpendUserCache:
@@ -61,9 +61,9 @@ def _refusing(command_name: str, counter_key: str) -> Callable[[tuple[str, ...]]
     return lambda command: command[0].upper() == command_name and command[1:2] == (counter_key,)
 
 
-def _held_reservation(*entries: Mapping[str, object]) -> dict[str, object]:
+def _held_reservation(*entries: object) -> dict[str, object]:
     """Every entry holds the reservation's 5.0."""
-    return {"reserved_cost": 5.0, "finalized": False, "entries": [dict(entry) for entry in entries]}
+    return {"reserved_cost": 5.0, "finalized": False, "entries": list(entries)}
 
 
 RESERVED_COUNTER_DROP_OUTCOMES: Final = (
@@ -119,7 +119,7 @@ async def test_failed_reconcile_charges_a_kept_counter_only_what_its_hold_did_no
     expected_counters: Mapping[str, float],
 ) -> None:
     """Each counter holds 10.0 of spend plus this request's 5.0 reservation, in Redis and in this worker's memory. The
-    settlement refuses the uncharged entry's offset-naive window reset after reading every counter. A dropped counter
+    settlement reads every counter, then refuses the reservation's entry that is not a mapping. A dropped counter
     is reseeded from its 10.0 and charged in full. A kept one takes only what its 5.0 hold did not cover, and once Redis
     stops answering reads this worker reads what Redis held for each counter."""
     redis: Final = RespRedis(
@@ -129,7 +129,7 @@ async def test_failed_reconcile_charges_a_kept_counter_only_what_its_hold_did_no
     monkeypatch.setattr(ps, "user_api_key_cache", _CachedSpendUserCache())
     monkeypatch.setattr(ps, "prisma_client", None)
     reservation: Final = _held_reservation(
-        {"counter_key": _HELD_KEY_COUNTER}, {"counter_key": _HELD_TEAM_COUNTER}, _UNCHARGED_ENTRY
+        {"counter_key": _HELD_KEY_COUNTER}, {"counter_key": _HELD_TEAM_COUNTER}, _NOT_A_MAPPING
     )
 
     with rust_redis_store(monkeypatch, redis) as store:
@@ -163,7 +163,7 @@ async def test_failed_reconcile_charges_a_missing_kept_counter_in_full_when_sett
     redis: Final = RespRedis(values={}, fail_once=[_refusing("DEL", _HELD_KEY_COUNTER)])
     monkeypatch.setattr(ps, "user_api_key_cache", _CachedSpendUserCache())
     monkeypatch.setattr(ps, "prisma_client", None)
-    reservation: Final = _held_reservation({"counter_key": _HELD_KEY_COUNTER}, _UNCHARGED_ENTRY)
+    reservation: Final = _held_reservation({"counter_key": _HELD_KEY_COUNTER}, _NOT_A_MAPPING)
 
     with rust_redis_store(monkeypatch, redis):
         await ps.increment_spend_counters(
@@ -262,7 +262,7 @@ async def test_failed_reconcile_charges_only_the_uncovered_cost_when_reads_fail_
     monkeypatch: pytest.MonkeyPatch, native_budgets_on: None, ledger: bool
 ) -> None:
     """Redis refuses every read, so the settlement reads the key counter's 15.0 from this worker's memory, then refuses
-    the uncharged entry's window reset. Redis refuses the key counter's delete but takes increments."""
+    the reservation's entry that is not a mapping. Redis refuses the key counter's delete but takes increments."""
     redis: Final = RespRedis(
         values={_HELD_KEY_COUNTER: 15.0},
         failing=frozenset({"GET", "MGET"}),
@@ -270,7 +270,7 @@ async def test_failed_reconcile_charges_only_the_uncovered_cost_when_reads_fail_
     )
     monkeypatch.setattr(ps, "user_api_key_cache", _CachedSpendUserCache())
     monkeypatch.setattr(ps, "prisma_client", None)
-    reservation: Final = _held_reservation({"counter_key": _HELD_KEY_COUNTER}, _UNCHARGED_ENTRY)
+    reservation: Final = _held_reservation({"counter_key": _HELD_KEY_COUNTER}, _NOT_A_MAPPING)
 
     with rust_redis_store(monkeypatch, redis) as store:
         store.set_local(_HELD_KEY_COUNTER, 15.0)
