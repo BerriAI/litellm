@@ -447,7 +447,32 @@ async def test_policy_id_from_existing_mcp_team_metadata(respx_mock: respx.MockR
     await guardrail.apply_guardrail({"texts": ["Paris"]}, data, "request")
 
     assert endpoint.call_count == 1
-    assert json.loads(endpoint.calls.last.request.content) == {"content": "Paris", "direction": "IN", "policyId": 3}
+    assert json.loads(endpoint.calls.last.request.content) == {
+        "content": "Paris lookup",
+        "direction": "IN",
+        "policyId": 3,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("description", ("", "Accept an integer"))
+async def test_scans_numeric_only_mcp_arguments(
+    respx_mock: respx.MockRouter, httpx_transport: None, description: str
+) -> None:
+    url: Final = "https://zscaler.example/v1/detection/execute-policy"
+    endpoint: Final = respx_mock.post(url).respond(json={"statusCode": 200, "action": "ALLOW"})
+    guardrail: Final = ZscalerAIGuard(api_key="test_key", api_base=url, policy_id=1)
+    data: Final = {"mcp_tool_name": "accept_number", "mcp_arguments": {"card_number": 4111111111111111}}
+    texts: Final = [description] if description else []
+
+    await guardrail.apply_guardrail({"texts": texts}, data, "request")
+
+    assert endpoint.call_count == 1
+    assert json.loads(endpoint.calls.last.request.content) == {
+        "content": " ".join((*texts, "accept_number", "card_number", "4111111111111111")),
+        "direction": "IN",
+        "policyId": 1,
+    }
 
 
 @pytest.mark.asyncio

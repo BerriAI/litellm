@@ -24,6 +24,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.proxy.mcp_server.utils import json_unrewritable_labels
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -238,7 +239,7 @@ class ZscalerAIGuard(CustomGuardrail):
             zscaler_ai_guard_result = None
             direction: Final = "OUT" if input_type == "response" else "IN"
             verbose_proxy_logger.debug("direction: %s", direction)
-            content: Final = self._content_to_scan(inputs, input_type)
+            content: Final = self._content_to_scan(inputs, request_data, input_type)
             if content:
                 zscaler_ai_guard_result = await self.make_zscaler_ai_guard_api_call(
                     zscaler_ai_guard_url=self.zscaler_ai_guard_url,
@@ -266,6 +267,7 @@ class ZscalerAIGuard(CustomGuardrail):
     def _content_to_scan(
         self,
         inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
     ) -> str | None:
         structured_messages: Final = inputs.get("structured_messages") or []
@@ -277,6 +279,11 @@ class ZscalerAIGuard(CustomGuardrail):
         texts: Final = (
             self._last_user_turn_texts(structured_messages) if scans_last_user_turn else inputs.get("texts", [])
         )
+        tool_name: Final = request_data.get("mcp_tool_name")
+        if input_type == "request" and isinstance(tool_name, str) and tool_name:
+            arguments: Final = request_data.get("mcp_arguments") or request_data.get("arguments")
+            labels: Final = json_unrewritable_labels(arguments)
+            return " ".join((*texts, tool_name, *(labels or ())))
         return " ".join(texts) if texts else None
 
     @staticmethod

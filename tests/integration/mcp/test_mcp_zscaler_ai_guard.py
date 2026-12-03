@@ -26,6 +26,7 @@ POLICY_ID: Final = 27
 TEAM_POLICY_ID: Final = 91
 BLOCKED_DESCRIPTION: Final = "Blocked tool description"
 BLOCKED_INPUT: Final = "block-input"
+BLOCKED_NUMBER: Final = 4111111111111111
 MISSING_POLICY_INPUT: Final = "missing-policy"
 ECHO_DESCRIPTION: Final = "Echo a string"
 
@@ -35,12 +36,16 @@ def _verdict(request: Request) -> Reply:
     content: Final = payload["content"]
     if MISSING_POLICY_INPUT in content:
         return Reply(body=b'{"statusCode":404,"errorMsg":"Policy not found"}')
-    block: Final = BLOCKED_DESCRIPTION in content or BLOCKED_INPUT in content
+    block: Final = BLOCKED_DESCRIPTION in content or BLOCKED_INPUT in content or str(BLOCKED_NUMBER) in content
     return Reply(body=json.dumps({"statusCode": 200, "action": "BLOCK" if block else "ALLOW"}).encode())
 
 
 def _echo(params: JsonRpc) -> JsonRpc:
     return {"content": [{"type": "text", "text": params["arguments"]["text"]}]}
+
+
+def _accept_number(_: JsonRpc) -> JsonRpc:
+    return {"content": [{"type": "text", "text": "Number accepted"}]}
 
 
 def _config(url: str, root: Path) -> Path:
@@ -90,6 +95,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         scripted_peer(
             ScriptedTool("echo", _echo, ECHO_DESCRIPTION),
             ScriptedTool("hidden", _echo, BLOCKED_DESCRIPTION),
+            ScriptedTool("number", _accept_number, "Accept an integer"),
         ) as peer,
         owned_proxy_process(gateway, root, {}, config=_config(zscaler.url, root), workers=2) as owned,
         owned.gateway.scenario() as scenario,
@@ -143,6 +149,18 @@ def test_zscaler_scans_mcp_calls_and_applies_the_verdict(rig: Rig, entry: EntryP
     else:
         assert outcome.ok and outcome.text == marker, outcome.raw
         assert len(upstream_calls) == 1, upstream_calls
+
+
+@pytest.mark.parametrize("mode", ("pre_mcp_call", "during_mcp_call"))
+def test_zscaler_blocks_numeric_only_mcp_arguments(rig: Rig, mode: str) -> None:
+    caller: Final = rig.caller("mcp", mode)
+
+    outcome: Final = caller.call(f"{rig.alias}-number", {"number": BLOCKED_NUMBER}, server_id=rig.server_id)
+    recorded: Final = [json.loads(request.body) for request in rig.zscaler.drain()]
+    scans: Final = [payload for payload in recorded if str(BLOCKED_NUMBER) in payload["content"]]
+
+    assert len(scans) == 1 and scans[0]["direction"] == "IN", (outcome.raw, recorded)
+    assert not outcome.ok and "Content blocked by Zscaler AI Guard" in outcome.raw, outcome.raw
 
 
 def test_zscaler_does_not_scan_a_tool_call_when_the_key_does_not_select_it(rig: Rig) -> None:
