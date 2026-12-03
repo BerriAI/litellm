@@ -6,7 +6,7 @@
 import os
 from collections.abc import Mapping, Sequence
 from itertools import chain, dropwhile, takewhile
-from typing import TYPE_CHECKING, Final, Literal, Optional
+from typing import TYPE_CHECKING, Final, Literal, Optional, cast
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter
@@ -192,10 +192,17 @@ class ZscalerAIGuard(CustomGuardrail):
             metadata: Final = request_data.get("metadata", {})
 
             user_api_key_metadata: Final = metadata.get("user_api_key_metadata", {}) or {}
-            mcp_team_metadata: Final = (
-                metadata.get("user_api_key_team_metadata") if request_data.get("mcp_tool_name") else None
+            request_mapping: Final = cast("Mapping[str, object]", request_data)
+            metadata_mapping: Final = cast("Mapping[str, object]", metadata)
+            team_metadata: Final = (
+                metadata.get("team_metadata", {})
+                or (
+                    as_str_mapping(metadata_mapping.get("user_api_key_team_metadata"))
+                    if request_mapping.get("mcp_tool_name")
+                    else None
+                )
+                or {}
             )
-            team_metadata: Final = metadata.get("team_metadata") or mcp_team_metadata or {}
 
             # Precedence for policy_id:
             # 1. metadata.zguard_policy_id # request level
