@@ -11,8 +11,7 @@ use litellm_api_http::admin::{
     agent_identity, agents, beta_headers, claude_code_plugins, compliance as admin_compliance,
     mcp_settings, memories, policies, policy_templates, prompts, provider_budgets, router_insight,
     router_profiles, sandbox, search_tools, shadow_evals, skills, subscription_accounts,
-    vector_stores,
-    workflows as admin_workflows,
+    vector_stores, workflows as admin_workflows,
 };
 use litellm_api_http::claude_code::{self, MarketplaceApi};
 use litellm_api_http::claude_code_gateway::{self, TelemetryApi};
@@ -1828,4 +1827,45 @@ pub(crate) async fn code_exec_runner(
     Ok(Some(Arc::new(
         runner_client(settings, resolver, Arc::new(NoStdioSpecs)).await?,
     )))
+}
+
+/// What the smart routing of the pipeline is assembled from.
+pub(crate) struct SmartRoutingParts<'a> {
+    pub(crate) cfg: &'a BootstrapConfig,
+    pub(crate) pools: &'a PgPools,
+    /// Embeds through the pipeline the routing is part of, so it is bound after construction.
+    pub(crate) embedder:
+        litellm_app::plugins::runtime::Late<dyn litellm_app::router::smart::Embedder>,
+}
+
+/// Step 0 of the pipeline (design §8.24.1): one strategy per profile kind. With
+/// `[routing] smart_enabled = false` every router group is unavailable.
+pub(crate) fn smart_routing(
+    parts: SmartRoutingParts<'_>,
+) -> Arc<dyn litellm_app::router::smart::hook::SmartRouting> {
+    use litellm_app::router::smart::hook::{NoSmartRouting, SmartRuntime, SmartStrategy};
+    use litellm_app::router::smart::semantic::{SemanticRouter, SemanticStrategy};
+    use litellm_domain::smart_routing::profile::RouterKind;
+    let SmartRoutingParts {
+        cfg,
+        pools,
+        embedder,
+    } = parts;
+    if !cfg.routing.smart_enabled {
+        return Arc::new(NoSmartRouting);
+    }
+    let mut strategies: std::collections::BTreeMap<RouterKind, Arc<dyn SmartStrategy>> =
+        std::collections::BTreeMap::new();
+    strategies.insert(
+        RouterKind::Semantic,
+        Arc::new(SemanticStrategy::new(
+            SemanticRouter::new(
+                litellm_infra_postgres::router_embeddings::PgRouterEmbeddings::new(pools),
+                embedder,
+                cfg.smart_routing.embeddings_pending_recheck,
+            ),
+            cfg.smart_routing.semantic_query_timeout,
+        )),
+    );
+    Arc::new(SmartRuntime::new(strategies))
 }
