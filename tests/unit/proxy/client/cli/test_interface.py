@@ -7,6 +7,7 @@ from click.testing import CliRunner, Result
 
 from litellm.proxy.client.cli import cli
 from litellm.proxy.client.cli.interface import run_shell_line
+from litellm.proxy.client.cli.presentation import _color_tool_marks
 
 GATEWAY: Final = "https://gateway.example.com"
 
@@ -46,6 +47,21 @@ def test_welcome_remains_readable_on_a_legacy_windows_encoding():
     assert result.exit_code == 0, result.output
     assert "##########" in result.output
     assert f"Connected to LiteLLM server: {GATEWAY}" in result.output
+
+
+def test_tool_mark_colors_preserve_the_selected_row_style():
+    assert _color_tool_marks(
+        [("class:pointer", "✻  Claude Code"), ("", "◎  Codex"), ("", "◭  Antigravity"), ("", "◇  OpenCode")]
+    ) == [
+        ("class:pointer #d97757", "✻"),
+        ("class:pointer", "  Claude Code"),
+        (" #e8e8e8", "◎"),
+        ("", "  Codex"),
+        (" #749bff", "◭"),
+        ("", "  Antigravity"),
+        (" #cfcecd", "◇"),
+        ("", "  OpenCode"),
+    ]
 
 
 def test_a_group_typed_alone_prints_its_own_usage_and_opens_a_prompt_inside_it(credentials_endpoint):
