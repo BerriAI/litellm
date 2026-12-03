@@ -352,6 +352,28 @@ def _tag(max_budget: float, soft_budget: float | None = None) -> Check:
     return run
 
 
+def _tag_refused_before_soft_tag() -> Check:
+    async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
+        for name, budget in (
+            ("tag-blocked", LiteLLM_BudgetTable(max_budget=3.0)),
+            ("tag-checks", LiteLLM_BudgetTable(soft_budget=1.0)),
+        ):
+            await cache.async_set_cache(
+                key=AuthObject.tag(name),
+                value=LiteLLM_TagTable(tag_name=name, litellm_budget_table=budget),
+                model_type=LiteLLM_TagTable,
+            )
+        await auth_checks.tag_max_budget_check_for_tags(
+            tags=["tag-blocked", "tag-checks"],
+            prisma_client=_NoDatabase(),  # pyright: ignore[reportArgumentType]  # the cached tags mean the DB is never read
+            user_api_key_cache=cache,
+            proxy_logging_obj=alerts,
+            valid_token=_key(),
+        )
+
+    return run
+
+
 def _tag_soft(soft_budget: float, recorded_spend: float = 0.0) -> Check:
     async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
         await cache.async_set_cache(
@@ -475,6 +497,9 @@ CASES: Final[Mapping[str, Case]] = {
     "organization_zero_budget_refuses": Case({"spend:org:org-checks": 0.0}, _organization(0.0)),
     "tag_passes_at_the_boundary": Case({"spend:tag:tag-checks": 3.0}, _tag(3.0)),
     "tag_refuses_over": Case({"spend:tag:tag-checks": 3.5}, _tag(3.0)),
+    "tag_refuses_over_after_alerting_a_later_tag": Case(
+        {"spend:tag:tag-blocked": 3.5, "spend:tag:tag-checks": 2.0}, _tag_refused_before_soft_tag()
+    ),
     "tag_refuses_over_and_still_sends_the_soft_alert": Case({"spend:tag:tag-checks": 3.5}, _tag(3.0, soft_budget=1.0)),
     "tag_refuses_a_nan_budget": Case({"spend:tag:tag-checks": 1.0}, _tag(NAN)),
     "tag_soft_stays_quiet_under": Case({"spend:tag:tag-checks": 1.0}, _tag_soft(2.0)),

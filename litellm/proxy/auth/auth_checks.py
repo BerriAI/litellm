@@ -8184,25 +8184,27 @@ async def tag_max_budget_check_for_tags(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    # Check budget for each tag
-    for tag_name in tags:
-        tag_object = tag_objects.get(tag_name)
-        if tag_object is None:
-            continue
+    from litellm.proxy.proxy_server import get_current_spend
 
-        # Check if tag has budget limits
-        budget = tag_object.litellm_budget_table
-        if budget is None or (budget.max_budget is None and budget.soft_budget is None):
-            continue
-
-        from litellm.proxy.proxy_server import get_current_spend
-
-        tag_spend = await get_current_spend(
-            counter_key=tag_counter(tag_name),
-            fallback_spend=tag_object.spend or 0.0,
-            max_budget=max((b for b in (budget.max_budget, budget.soft_budget) if b is not None), default=None),
-            fallback_authoritative=True,
-        )
+    budgeted: Final = tuple(
+        (tag_name, tag_object, budget)
+        for tag_name in tags
+        if (tag_object := tag_objects.get(tag_name)) is not None
+        and (budget := tag_object.litellm_budget_table) is not None
+        and (budget.max_budget is not None or budget.soft_budget is not None)
+    )
+    spends: Final = tuple(
+        [
+            await get_current_spend(
+                counter_key=tag_counter(tag_name),
+                fallback_spend=tag_object.spend or 0.0,
+                max_budget=max((b for b in (budget.max_budget, budget.soft_budget) if b is not None), default=None),
+                fallback_authoritative=True,
+            )
+            for tag_name, tag_object, budget in budgeted
+        ]
+    )
+    for (tag_name, _, budget), tag_spend in zip(budgeted, spends, strict=True):
         _alert_if_soft_budget_crossed(
             check="tag_soft",
             call_info=CallInfo(
@@ -8210,6 +8212,7 @@ async def tag_max_budget_check_for_tags(
             ),
             proxy_logging_obj=proxy_logging_obj,
         )
+    for (tag_name, _, budget), tag_spend in zip(budgeted, spends, strict=True):
         if budget.max_budget is not None:
             native = _native_budget_decision(
                 {"check": "tag", "spend": tag_spend, "max_budget": budget.max_budget, "tag": tag_name}
