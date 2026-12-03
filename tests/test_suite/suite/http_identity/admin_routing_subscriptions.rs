@@ -2,6 +2,7 @@
 //! §8.11.4, §8.11.7) over the real authentication chain and the real tables.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use http::{Method, StatusCode};
@@ -10,21 +11,23 @@ use litellm_api_http::admin::{
     agent_identity, router_insight, router_profiles, shadow_evals, subscription_accounts,
 };
 use litellm_api_http::session::PublicEdge;
-use litellm_app::{SystemClock, UlidGen};
 use litellm_app::agents::identity::{AgentIdentityAdmin, TrustedProviders};
+use litellm_app::auth::{AuthError, DryRunSeat, DryRunSeats};
 use litellm_app::identity::directory::LoadedProvider;
 use litellm_app::license::{Gate, GateCounters};
 use litellm_app::platform::subscription_accounts::SubscriptionAccountAdmin;
 use litellm_app::router::smart::adaptive::AdaptiveAccumulator;
-use litellm_app::router::smart::admin::RouterProfileAdmin;
+use litellm_app::router::smart::admin::{RouterProfileAdmin, RouterRoutingTest};
+use litellm_app::router::smart::hook::NoSmartRouting;
 use litellm_app::router::smart::insight::RouterProfileInsight;
 use litellm_app::router::smart::shadow_evals::ShadowEvalAdmin;
+use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::authz::Role;
 use litellm_domain::identity::mapping::RoleSync;
 use litellm_domain::identity::provider::{
     JwtClaimMap, JwtConfig, ProviderConfig, ProviderKind, ProviderMode, Unregistered,
 };
-use litellm_domain::ids::{OrgId, RouterProfileId, UserId};
+use litellm_domain::ids::{OrgId, RouterProfileId, TeamId, UserId};
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_router_profiles::PgRouterProfileAdminRepo;
 use litellm_infra_postgres::agent_identities::PgAgentIdentityRepo;
@@ -34,8 +37,9 @@ use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::shadow_evals::PgShadowEvalAdminRepo;
 use litellm_infra_postgres::smart_insight::PgSmartInsightRepo;
 use litellm_infra_postgres::subscription_accounts::PgSubscriptionAdminRepo;
+use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_ports::identity::ProviderRow;
-use litellm_ports::tenancy::{NewMembership, NewOrg};
+use litellm_ports::tenancy::{Actor, NewMembership, NewOrg, NewTeam};
 use serde_json::{Value, json};
 use ulid::Ulid;
 use url::Url;
@@ -79,7 +83,19 @@ pub(super) fn routes<Au: AdminAuthority>(base: &Base, auth: Au, edge: PublicEdge
         UlidGen,
         SystemClock,
     ));
+    let routing_test = Arc::new(RouterRoutingTest::new(
+        NoSeats,
+        PgTenancyRepo::new(&base.pools),
+        Arc::new(NoSmartRouting),
+        UlidGen,
+        Duration::from_secs(5),
+    ));
     router_profiles::router(auth.clone(), profiles, edge.clone())
+        .merge(router_profiles::routing_test_router(
+            auth.clone(),
+            routing_test,
+            edge.clone(),
+        ))
         .merge(shadow_evals::router(auth.clone(), shadow, edge.clone()))
         .merge(router_insight::router(auth.clone(), insight, edge.clone()))
         .merge(subscription_accounts::router(
@@ -1926,13 +1942,22 @@ async fn shadow_eval_start_holds_the_target_until_stop_and_creates_the_budget_ac
     assert_eq!(budget, rust_decimal::Decimal::from(10));
 
     let (status, _) = post_plain(&rig, &admin, SHADOW, &start_body("auto", team)).await;
-    assert_eq!(status, StatusCode::CONFLICT, "the target already has an active leg");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "the target already has an active leg"
+    );
     let id = job["id"].as_str().unwrap();
-    let (status, stopped) = post_plain(&rig, &admin, &format!("{SHADOW}/{id}/stop"), &json!({})).await;
+    let (status, stopped) =
+        post_plain(&rig, &admin, &format!("{SHADOW}/{id}/stop"), &json!({})).await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     assert_eq!(stopped["active"], false);
     let (status, _) = post_plain(&rig, &admin, SHADOW, &start_body("auto", team)).await;
-    assert_eq!(status, StatusCode::CREATED, "a stopped leg frees its target");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a stopped leg frees its target"
+    );
 }
 
 /// The start rules: an unknown router, a router as judge, the refused `max_turns`, and a reverse
@@ -1952,11 +1977,23 @@ async fn shadow_eval_start_refuses_invalid_requests_without_writing() {
     };
     for (what, body) in [
         ("unknown router", with("router_names", json!(["nope"]))),
-        ("judge is a router", with("judge_model", json!("other-router"))),
+        (
+            "judge is a router",
+            with("judge_model", json!("other-router")),
+        ),
         ("max_turns", with("max_turns", json!(5))),
-        ("reverse without baseline", with("direction", json!("reverse"))),
+        (
+            "reverse without baseline",
+            with("direction", json!("reverse")),
+        ),
         ("percentage", with("shadow_percentage", json!("0"))),
-        ("unknown team", with("team_ids", json!([litellm_domain::ids::TeamId::new(Ulid::new()).to_string()]))),
+        (
+            "unknown team",
+            with(
+                "team_ids",
+                json!([litellm_domain::ids::TeamId::new(Ulid::new()).to_string()]),
+            ),
+        ),
     ] {
         let (status, reply) = post_plain(&rig, &admin, SHADOW, &body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {reply}");
@@ -1984,24 +2021,46 @@ async fn shadow_eval_access_follows_the_router_owner_and_the_visible_scope() {
     let foreign_team = team_of(&rig, other).await;
 
     let (status, _) = post_plain(&rig, &oa, SHADOW, &start_body("global-auto", own_team)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "a gateway-wide router is the platform's");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a gateway-wide router is the platform's"
+    );
     let mut body = start_body("private-auto", foreign_team);
     body["org_id"] = json!(org.to_string());
     let (status, _) = post_plain(&rig, &oa, SHADOW, &body).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a target of another organization");
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a target of another organization"
+    );
     let mut own = start_body("private-auto", own_team);
     own["org_id"] = json!(org.to_string());
     let (status, mine) = post_plain(&rig, &oa, SHADOW, &own).await;
     assert_eq!(status, StatusCode::CREATED, "{mine}");
 
-    let (status, theirs) =
-        post_plain(&rig, &admin, SHADOW, &start_body("global-auto", foreign_team)).await;
+    let (status, theirs) = post_plain(
+        &rig,
+        &admin,
+        SHADOW,
+        &start_body("global-auto", foreign_team),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{theirs}");
     let platform_id = theirs["id"].as_str().unwrap();
     let (status, _, _) = get(&rig, &oa, &format!("{SHADOW}/{platform_id}")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "the platform's job is out of the org's reach");
-    let (status, _) =
-        post_plain(&rig, &oa, &format!("{SHADOW}/{platform_id}/stop"), &json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the platform's job is out of the org's reach"
+    );
+    let (status, _) = post_plain(
+        &rig,
+        &oa,
+        &format!("{SHADOW}/{platform_id}/stop"),
+        &json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (_, list, _) = get(&rig, &oa, SHADOW).await;
     let ids: Vec<&str> = list["items"]
@@ -2010,9 +2069,172 @@ async fn shadow_eval_access_follows_the_router_owner_and_the_visible_scope() {
         .iter()
         .map(|job| job["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, [mine["id"].as_str().unwrap()], "only the organization's own job");
+    assert_eq!(
+        ids,
+        [mine["id"].as_str().unwrap()],
+        "only the organization's own job"
+    );
     let (_, all, _) = get(&rig, &admin, SHADOW).await;
     assert_eq!(all["items"].as_array().unwrap().len(), 2);
     let anonymous = super::Req::new(Method::GET, SHADOW).send(&rig.app).await;
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A rig without a data plane has no seat to give: every test below that is refused before the
+/// seat is asked sees 403, and one that is let through to it sees the 503 of this refusal.
+struct NoSeats;
+
+impl DryRunSeats for NoSeats {
+    fn seat<'a>(
+        &'a self,
+        _: &'a Actor,
+        _: TeamId,
+    ) -> futures_util::future::BoxFuture<'a, Result<DryRunSeat, AuthError>> {
+        Box::pin(async { Err(AuthError::Unavailable) })
+    }
+}
+
+const TEST_ROUTING: &str = "/admin/v1/router-profiles/test-routing";
+
+fn routing_test_body(team: impl std::fmt::Display) -> Value {
+    json!({ "model": "any-router", "team_id": team.to_string(), "prompt": "hello" })
+}
+
+async fn team_of_org(rig: &AdminRig, org: OrgId, name: &str) -> TeamId {
+    rig.base
+        .tenancy
+        .create_team(
+            &rig.base.root,
+            NewTeam {
+                org,
+                name: name.to_owned(),
+                limit_policy: None,
+                allowed_models: None,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// `POST /auto_router/test_routing` at `POST /admin/v1/router-profiles/test-routing`: who may test
+/// is decided before any seat is taken (the team is visible to the caller and the caller holds the
+/// routing test right at the team), and a refusal never says whether the team exists.
+#[tokio::test]
+async fn routing_test_is_refused_for_callers_that_may_not_act_in_the_team() {
+    let rig = AdminRig::new("rt_refused").await;
+    let team = rig.base.team;
+    let foreign_org = second_org(&rig).await;
+    let foreign_team = team_of_org(&rig, foreign_org, "foreign").await;
+    let oa = org_admin(&rig).await;
+
+    for (email, role) in [
+        ("rt-member@example.test", Role::Member),
+        ("rt-viewer@example.test", Role::Viewer),
+    ] {
+        let who = super::admin_audit::member_of_fixture_team(&rig, email, role).await;
+        let (status, _) = post_plain(&rig, &who, TEST_ROUTING, &routing_test_body(team)).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{email} may not act in the team"
+        );
+    }
+
+    let (status, _) = post_plain(&rig, &oa, TEST_ROUTING, &routing_test_body(foreign_team)).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "an org admin does not act in another organization's team"
+    );
+    let team_admin =
+        super::admin_audit::member_of_fixture_team(&rig, "rt-ta@example.test", Role::TeamAdmin)
+            .await;
+    let other_team = team_of_org(&rig, rig.base.org, "not-mine").await;
+    let (status, _) = post_plain(
+        &rig,
+        &team_admin,
+        TEST_ROUTING,
+        &routing_test_body(other_team),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a team admin does not act in a team it does not administer"
+    );
+
+    let (admin, _) = platform(&rig).await;
+    let unknown = TeamId::new(Ulid::new());
+    let (status, _) = post_plain(&rig, &admin, TEST_ROUTING, &routing_test_body(unknown)).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a team that does not exist reads as one the caller may not act in"
+    );
+
+    let anonymous = super::Req::new(Method::POST, TEST_ROUTING)
+        .json(&routing_test_body(team))
+        .send(&rig.app)
+        .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// The callers that hold the routing test right at the team (the platform admin, the org admin of its
+/// organization, the team admin of the team itself) pass the authorization and are stopped only at
+/// the seat, which this rig does not have.
+#[tokio::test]
+async fn routing_test_reaches_the_seat_for_the_administrators_of_the_team() {
+    let rig = AdminRig::new("rt_allowed").await;
+    let team = rig.base.team;
+    let (admin, _) = platform(&rig).await;
+    let oa = org_admin(&rig).await;
+    let team_admin =
+        super::admin_audit::member_of_fixture_team(&rig, "rt-ta-ok@example.test", Role::TeamAdmin)
+            .await;
+    for (who, label) in [
+        (&admin, "platform admin"),
+        (&oa, "org admin"),
+        (&team_admin, "team admin of the team"),
+    ] {
+        let (status, body) = post_plain(&rig, who, TEST_ROUTING, &routing_test_body(team)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}");
+        assert_eq!(code(&body), "persistence_unavailable", "{label}");
+    }
+}
+
+/// The request is checked before the team is looked up: a body with neither or both of
+/// `messages` and `prompt`, an unknown member, and a team id that is not an id are refused.
+#[tokio::test]
+async fn routing_test_refuses_a_malformed_request() {
+    let rig = AdminRig::new("rt_malformed").await;
+    let (admin, _) = platform(&rig).await;
+    let team = rig.base.team.to_string();
+    for (case, body) in [
+        ("neither", json!({ "model": "r", "team_id": team })),
+        (
+            "both",
+            json!({ "model": "r", "team_id": team, "prompt": "a", "messages": [{"role": "user", "content": "b"}] }),
+        ),
+        (
+            "empty messages",
+            json!({ "model": "r", "team_id": team, "messages": [] }),
+        ),
+        (
+            "unknown member",
+            json!({ "model": "r", "team_id": team, "prompt": "a", "dry_run": false }),
+        ),
+        (
+            "bad team id",
+            json!({ "model": "r", "team_id": "nope", "prompt": "a" }),
+        ),
+    ] {
+        let (status, _) = post_plain(&rig, &admin, TEST_ROUTING, &body).await;
+        assert!(
+            matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ),
+            "{case}: {status}"
+        );
+    }
 }

@@ -28,7 +28,7 @@ async fn list(rig: &AdminRig, who: &Browser, extra: &str) -> (StatusCode, Value)
     (resp.status(), body_json(resp).await)
 }
 
-async fn member_of_fixture_team(rig: &AdminRig, email: &str, role: Role) -> Browser {
+pub(super) async fn member_of_fixture_team(rig: &AdminRig, email: &str, role: Role) -> Browser {
     let base = &rig.base;
     let user = base.user_with_password(email, PASSWORD).await;
     base.tenancy

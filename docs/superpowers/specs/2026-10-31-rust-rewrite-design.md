@@ -1921,6 +1921,8 @@ Responses 查缓存之前先验证 `previous_response_id` 的存在、有效期�
 
 **实现期回写（P9 Task 36、37，计划 OD-1、OD-2、D16，未编译）** **[设计方决定]**：
 - **语义缓存**在精确缓存未命中后查找（步骤 5b），流式、mock、BYOK、内部子调用不读不写。只有以纯文本用户轮结尾的请求有语义形态；命名空间 = team 与"最后一问被置空后的请求"的精确缓存键摘要（含 group、路由与插件版本、控制项、采样参数、其余历史），匹配只在同一命名空间内；阈值 `cache_policy.semantic.threshold_milli`（1 至 1000，必填，无默认）与 embedding model group 同在该子结构，缺省则该 group 不启用。条目值（含写入时刻）用 team DEK 加密并以命名空间与条目 id 作 AAD，向量明文不含正文。命中与精确缓存共用同一个逐次授权函数 `cache::authorize_entry` 与同一个保留期函数 `cache::entry_ttl`；任何失败（embedding、后端、解密、解码、授权）都是 miss。查询 embedding 作为已准入请求的子调用（`SubCallRunner::embed`，origin `system`）单独准入与结算，命中本身走精确缓存的零费用结算。后端：redis 与 valkey（每命名空间五个同 hash tag 的键，进程内排序，默认 1000 条，超限淘汰最旧，过期按服务器时间）、qdrant（REST，单 collection，payload 过滤命名空间与过期）。
+- **智能路由请求的缓存键与条目（实现期回写，smart-routing-feedback，用户裁定“按推荐”2026-12-03）**：⓪ 之后缓存键用目标组（`f.requested`），因此键原先不含客户端请求的路由器组，两个路由器组路由到同一目标且请求相同时会共用条目。现 `KeyedControls.router_group`（请求的路由器组，经路由器路由时有值）进入键的原像（`FORMAT_VERSION` 升为 2，旧摘要不再复用），`CacheProvenance.router_group` 记录写入该条目的路由器组（`#[serde(default)]`，直接点名目标组的请求为 `None`）；语义缓存的命名空间由同一键派生，随之分区。测试：`app::cache::entries_of_different_router_groups_never_mix_and_the_entry_records_its_router_group`。
+
 - **对象存储缓存**为 L2 `CacheStore` 的另一种实现，由 `[cache.object]` 选择并替代 Redis：对象键 `cache/<team>/<digest_hex>`，元数据携带 `stored_at_ms` 与 `ttl_s`，读取时的剩余 TTL 为权威，过期即 miss 并尽力删除，单对象不超过出口 1 MiB 上限，bucket、主机与凭证只来自引导配置。
 - **清空 team 命名空间（P10 Task 23）必须清空所有层**：`LayeredCacheAdmin` 在 Redis 的 `retire_namespace` 之外，对对象存储 L2（按 `cache/<team>/` 分页列出并限并发删除，页数有上界，到界未完成则报错、整体重试）与语义向量（redis：该 team 的全部命名空间键共用 team hash tag，qdrant：按 `team` payload 过滤删除）逐层调用 `flush_team`，返回的条数为各层之和；任一层失败则整体失败并释放幂等记录。L1 为进程内存，不在跨实例清空范围内。
 - **L1 不跨实例清空**：网关没有响应缓存 L1 的跨实例失效通道（MCP 凭证通道只载 MCP 凭证对，配置修订号推进只重建快照而不清缓存条目，P3 Task 14 未设计 L1 失效发布订阅）。清空 team 命名空间只清 Redis、对象存储与语义向量，各实例 L1 中该 team 的条目由其 TTL 自然过期：条目 TTL 在写入时取 `min(缓存 TTL, 组织请求日志保留期, team body_retention_days)`（§8.5 数据保留规则），即 L1 的陈旧窗口不超过该值（group 缓存 TTL 缺省 600 秒），且每次命中仍按当前 principal 与配置快照逐次授权，故被清空后残留的 L1 条目只会返回给仍被授权者，不会越权。需要立即清空时，等价手段是撤销授权或停用 group 的缓存。
@@ -6668,6 +6670,8 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 采样随机数用 `rand` 的 `StdRng`（每请求从系统熵初始化）。测试使用固定种子与旧实现做分布一致性检验（K-S 检验），不要求逐值一致。
 - 每个 profile 一个 adaptive 状态，**[设计方决定]** 允许多个 adaptive profile 并存（旧系统每个 Router 一个）。
 - state 接口：`GET /admin/v1/router-profiles/{id}/adaptive-state`，另有列出全部 profile 状态的 `GET /admin/v1/router-profiles/adaptive-state`（对等旧 `/adaptive_router/state`）。RBAC：platform_viewer，或对应组织的 org_admin 及以上。
+- **实现期回写（smart-routing-feedback，反馈生产者）**：`SmartRouting` 增加 `learns(kind)` 与 `observe(turn)`，管道在 step 0 路由过的 turn 完成后于派生任务中调用 `observe`（学习绝不阻塞或使调用失败）。Redis 键为 `lgw:ads:{profile:<id>}:<org>:<sha256 会话>`，正文由 `ChunkSealer` 以 team DEK 加密，AAD 绑定 profile、org、team 与会话；另一个 team 复用同一会话 id 时无法解密，视为无上下文并覆盖。TTL 取 `cache_ttl(24h, 保留期)`，保留期为零则不存。会话 id 取客户端会话 id（受 `bounded_session_id` 限长），缺省为身份加首条消息的 sha256。裁定：流式响应只记录状态不记录回复文本；上游失败只对失败的模型记 exhaustion 与终态，上下文保持不变；密封后超过 256 KiB 的上下文不保存；上下文存储失败则跳过该 turn 的学习。`adaptive_router_sessions` 由 `AdaptiveStore::record_session` 写入：计数相加，`last_processed_turn` 取 `GREATEST`，clean credit 取或，`terminal_status` 取 COALESCE。
+
 
 #### 8.24.5 quality_router
 
@@ -6708,6 +6712,11 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 参考请求：prompt 20,000 token（cache read 19,000、cache write 1,000）、completion 1,000 token，用价格目录与 deployment 的有效价格计价；价格 ≤ 0 或无法计价的候选排除；无候选或任何失败返回 None，不抛异常，节省驱动归零；
   - 每个路由器实例首次使用时计算一次并固定（创建或编辑路由器即换新实例重算；docstring 提到的 TTL 缓存在代码中不存在，不实现）；`test_routing` 的 dry-run 不派生。
 - 新设计：`domain::smart_routing::savings_baseline` 纯函数，输入为候选目标组集合（含 tier 集类型）与价格目录版本；同价按（价格、model、deployment_id，None 最小）取最大，确定性全序（旧实现同 model 一有一无 deployment_id 时比较抛 TypeError 被兜底为 None，不沿用）。结果按 `(profile_version, price_version)` 缓存，写入 `routing_decision.savings_baseline_model`（provider/model）与 `savings_baseline_deployment_id`（对等旧字段；旧基线是模型而不是组）。
+  - **实现期回写（smart-routing-feedback）**：基线池取 profile 所在作用域的组（不看调用者授权，是 profile 的事实，按 `(profile, profile_version, price_version)` 缓存）；tier 条目不匹配任何组时，仅当名称带 provider（`provider/model`）才按该名计价；通配 deployment 排除；候选没有 cache 单价时，cache token 按普通输入计价后重新报价；用 `apply_peak` 报价使结果与时段无关。complexity profile 在 `SmartRuntime::route` 中填入 `savings_baseline_model` 与 `savings_baseline_deployment_id`，dry-run 不派生。`AutorouterBaselineRecorder`（用户裁定（按推荐方案，2026-12-03）：管道自有钩子，对应 `observe_smart`，不扩展 `CallContextView`，插件不得看到更多）：complexity 路由器的 Messages 调用在 `SmartFeedback::learn` 中投影基线请求（`baseline_request`，调用者参数在 step 0 于 tier 覆盖前捕获，部署无请求参数默认值故传空）、按 `scope` 定 scope、仅当服务 deployment 的 provider 为 anthropic、状态 200 且为完整（非流）响应时经 provider `count_tokens`（并发 8、缓存 3600 s 与 4096 项、期限 2.25 s）计基线输入 token，经 `AutorouterBaselineStore::record_observation` 存摘要与计数；其余记 `uncertain` 与 reason。已知差异：流在交接时不知是否完整，一律记 `incomplete_response`；管道看不到 wire 字节，等价比较用已服务请求体与投影体的 `native_body_digest`；未移植 `parse_cache_plan` 与按断点的前缀计数（cache 计划，留给 rollup 的 baseline_usage 来源）。
+
+
+- **组价格视图（实现期回写，smart-routing-feedback，用户裁定“按推荐”2026-12-03）**：`router::smart::savings::input_cost_per_token(snapshot, rows)` 是智能路由器唯一的价格视图，与 savings baseline 同走 `apply_peak`（`PricingContext`）：对组内（调用者可用的）deployment 各报 1,000,000 个输入 token 的价，取最贵者（路由器可能落到任一个）再除以该 token 数；组无 deployment、含通配 deployment 或任一 deployment 无法计价则为 `None`，绝不当 0。quality 把它填入 `QualityModel.input_cost_per_token`（同 tier 的决胜：order、再价格升序，无价者排在所有有价者之后，再比名字）；adaptive 的成本项经 `bandit::without_cost_advantage`，无价候选取有价候选中最贵的成本（归一化后为 0，无优势），全部无价则成本相等、取中性项 0.5。
+
 - 净节省 `saved_spend = baseline_cost − actual_cost − classifier_cost`，**仅用于展示**，不进入预算（旧 `P/spend_tracking/savings.py:331-396`）：
   - `baseline_cost` 用基线路径的用量计价。请求含 cache token 而没有基线用量时不估计（`saved_spend` 为空，不为 0）；基线模型没有 cache read/write 单价时，对应 token 按普通输入计价；
   - 基线用量来源为 autorouter baseline cache 的观测（`observed_initial` 与 `modeled` 两种来源，`observed_initial` 仅当基线与所选完全等价才记 0）；
@@ -6729,6 +6738,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - token 计数通过 provider 的 count_tokens（不计费，§8.2）。
   - 表 `autorouter_baseline_comparisons`、`autorouter_baseline_observations` 结构对等，增加 `team_id`；按 §8.16 的"导出产物清理"同一个日任务清理，保留期可配。
   - 观测结果是 savings baseline 中基线用量（`baseline_usage`）的来源；基线晚到时按 `revision` 订正对应 rollup 行（同事务）。旧参数已核实：scope key `autorouter-baseline:v3:` + sha256（`P/hooks/autorouter_baseline_cache.py:173`）、token 计数并发 8、缓存 4096 项、TTL 3600s、期限 `optional_callback_budget(3.0, fraction=0.75)`、捕获上限 4 MiB / 32768 节点 / 深度 32（`litellm/router_strategy/auto_router/baseline_request.py:59-61`）。
+  - **实现回写（2026-12-03，缓存计划的计数）**：`baseline_recorder` 对基线请求先取 `cache_plan`（`domain::cache::prefix`），含 thinking 块时按目录 `supports_thinking_cache_preservation` 判定（目录无该模型或未声明则拒绝，原因 `unsupported_thinking_cache_semantics`）；随后对整条请求与每个断点前缀各做一次 provider `count_tokens`，并行执行，共用 recorder 已有的 8 槽信号量、同一个 2250ms 期限和计数缓存，不另设限流；`CachePlan::counted` 校验（缺数、前缀计数非单调）。任何拒绝或缺数使观测 `uncertain` 并写明原因，绝不按 0 计。观测的 `baseline_input_tokens` 取计划总数，`cache_plan`（总数、各断点指纹/TTL/前缀 token）随观测存储。指纹用 prompt-cache 指纹子密钥（与 `prompt_prefix` 同源，`pricing_wiring::baseline_fingerprint_key`）；子密钥不可派生时所有对比 `uncertain`（原因 `cache_fingerprint_key_unavailable`）。与旧实现的差异：旧实现计数失败仍记 complete 并带 reason，新实现按本条一律 uncertain。
 
 **shadow eval**（`auto_router_endpoints.py:1704-2057`，运行时在 `litellm/integrations/shadow_eval_logger.py`；P0-R R1-c 核实并更正）
 - 旧行为：
@@ -6763,7 +6773,15 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - `kind` 与归属者不可改；PATCH 的 `config` 是整份文档的替换，每次更新 `version` 加一并 bump 归属者的配置 revision（语义路由的 embedding 随 version 重建）。DELETE 在仍有未删除 model group 引用该 profile 时为 409 `cascade_conflict`（`model_groups`）。
 - `AutoRouter` 门控（用户裁定 2026-12-02，取推荐项）：`FeatureId::AutoRouter` 已存在，router-profile 的创建与更新经 `Gate::check_write(AutoRouter, ..)`（与 branding 同一模式）。受门控的能力由 `ComplexityCfg::licensed_capabilities()` 从有效配置推出：`heuristic_v2`（classifier_type 为 heuristic_v2、heuristic_first 或 hybrid 的 `local_heuristic = heuristic_v2`、或设置了 `heuristic_v2_success_threshold`）、`capability`（classifier_type 或 `capability_classifier_config`）、`llm_v2`（classifier_type 或 `llm_v2_config`）、`customization`（自定义维度、关键词、非默认的 dimension_weights、tier_boundaries、token_thresholds、tier_labels、tier_definitions、分类提示与示例、reasoning_override_min_score）。该函数是门控与运行时唯一应调用的判定；未授权时新增能力得 403 `license_required`（`feature_id = auto_router`），默认配置与收窄通过。其他 kind 不使用受门控能力。feature/smart-routing 在运行时选择分类器时须调用同一函数，不得另列字段。顺延：`test-routing`、`benchmarks`、`shadow-evals`、`adaptive-state`、`session`、`availability` 依赖 Task 45 与 46 的执行器与 rollup，等待 feature/smart-routing 合并后再做（依赖记录）。
 
+**实现回写（2026-12-03，P9 Task 44b `test-routing`）**
+- 路由与形状：`POST /admin/v1/router-profiles/test-routing`，请求体 `{model, team_id, messages | prompt, system?, tools?}`（`messages` 与 `prompt` 二选一，未知成员拒绝），`model` 是请求会用的 router 组名，按 team 的 principal 解析（模型访问即路由器访问），不是 `smart_router` 组一律 404。回复 `{router, routed_model, routing_decision}`，`routing_decision` 即 `RoutingDecision`（dry-run 不派生 savings baseline，其中 baseline 字段为空）。**仅测试已保存的 router**：旧 `test_routing` 接受尚未保存的 complexity 配置，新系统的策略运行在已发布的 snapshot 上，未保存配置的预览是 DESIGN-GAP，不在本次范围。
+- 授权（fail closed；**用户裁定（2026-12-03）**，依 P9 计划原文"该 team 的 admin"）：`team_id` 必填，管理员也必须指明 team（测试以该 team 的 principal 运行，分类器子调用计入它的预算与限额，没有 team 就没有可计费的主体；master key 无用户，拒绝）。权限是 `Action::Test(RouterProfiles)`（dry-run 动作，不是 `Write`；`domain::authz`：platform_admin、org_admin 于本组织、team_admin 于自己的 team 放行；member、viewer、project_admin、billing_admin 与 platform_viewer 拒绝）。调用者必须同时满足：team 在 `visible_scope(Teams)` 内（决定计费的是谁的席位），且 `Test(RouterProfiles)` 在 `Target{org: team 所在组织, team}` 放行；解析 router 之后再在 `Target{org: router.owner_org, team}` 检查一次（归属者是组所指 profile 所在的组织，全局 router 的归属者是平台）。因此 org_admin 不能测试平台全局 router，team_admin 只能测试它所属 team 的 principal 解析得到的 router；team 的 principal 看不到的 router 与不存在的 router 同为 404（解析先于第二步检查），team 不存在与无权同为 403（D3）。不要求 `Write(Keys)`：P9 计划与本节原文都没有为 team 签发 key 的要求。矩阵行见 `authz_matrix.toml`（`RouterProfiles test`）。**设计原文的"已被 team 开启自助的成员"没有数据源**：OD-19 已取消 `team_member_permissions`，member 角色权限集是只读静态集，没有 router 自助项，所以成员一律拒绝，需要时另行裁定（见 DESIGN-GAP）。
+- 运行：`auth::Authenticator::dry_run_seat` 取得 team 的无 key principal（只有 `inference` scope，`AuthMethod::System`，用户行读当前值，不要求在该 team 有 membership，team 不存在、被封锁或是系统 team 拒绝）与取它时的 snapshot，`SmartRouting::candidates` 再 `route(dry_run: true)`；分类器与 embedding 子调用是该 principal 的真实子调用（照常准入、限额、计费，未定价的计量单位在准入被拒），超时取 `[smart_routing] test_routing_timeout`（默认 30s，1 到 120s）。无数据面的实例（`role = admin`）的 `smart` 是 `NoSmartRouting`，测试得 409 `state_conflict`。
+- 审计：dry-run 不写审计行（与 `validate`、`availability` 同），样例 `samples/audit.toml` 以未知 team 的 403 步骤覆盖路由。
+
 #### 8.24.8 provider 预算路由、tag 路由、请求优先级、子调用计费
+
+- **实现期回写（smart-routing-feedback）**：`SubCallReply` 增加 `cost: Option<Money>`，取自调用响应头的 `response_cost`（账本已结算的金额）；`None` 表示未报告，绝不记作零。分类器须把它写入 `StrategyDecision.classifier_cost`，分类器花费才计入 `saved_spend` 的扣减。
 
 **provider-budget routing**（`litellm/router_strategy/budget_limiter.py`）
 - 旧行为：

@@ -11,7 +11,7 @@ use super::{CacheRequest, KeyedControls};
 use litellm_domain::ids::TeamId;
 
 /// Bumped whenever the preimage layout changes, so old digests are never reused.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 /// Body fields that shape only how the answer is delivered or who asked. `litellm` is removed
 /// whole: its result-affecting parts travel in [`KeyedControls`], never inside the body.
@@ -110,6 +110,7 @@ fn controls_value(c: &KeyedControls) -> Value {
             .collect::<std::collections::BTreeMap<_, _>>(),
         "semantic_filter": c.semantic_filter,
         "min_quality_tier": c.min_quality_tier,
+        "router_group": c.router_group.map(|id| id.to_string()),
     })
 }
 

@@ -237,3 +237,11 @@ pub fn min_quality_tier(header: Option<&str>, metadata: Option<&Value>) -> Optio
         .filter(|raw| !raw.is_null())
         .and_then(integer_of)
 }
+
+/// The costs a ranking uses when some candidates are unpriced: an unpriced candidate takes the
+/// dearest priced cost, so it gets no advantage over any priced one and is never ranked as free.
+/// With no priced candidate every cost is equal, which the normalisation maps to the neutral term.
+pub fn without_cost_advantage(costs: &[Option<f64>]) -> Vec<f64> {
+    let dearest = costs.iter().flatten().copied().fold(0.0, f64::max);
+    costs.iter().map(|cost| cost.unwrap_or(dearest)).collect()
+}

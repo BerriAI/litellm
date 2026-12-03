@@ -275,20 +275,32 @@ where
             let kind = request_type::classify(&text);
             let floor =
                 bandit::min_quality_tier(cx.header(MIN_TIER_HEADER), cx.body.get("metadata"));
-            let models: Vec<(String, Prefs)> = cfg
+            let models: Vec<(String, Prefs, Option<f64>)> = cfg
                 .available_models
                 .iter()
                 .filter_map(|name| {
                     let resolved = cx.resolve(name)?;
                     let row = crate::router::group_row(cx.snapshot, cx.principal, resolved.group)?;
-                    Some((name.clone(), prefs_of(row.routing_preferences.as_ref())))
+                    let price = super::savings::input_cost_per_token(
+                        cx.snapshot,
+                        &crate::router::group_deployments(
+                            cx.snapshot,
+                            cx.principal,
+                            resolved.group,
+                        ),
+                    );
+                    Some((
+                        name.clone(),
+                        prefs_of(row.routing_preferences.as_ref()),
+                        price,
+                    ))
                 })
                 .collect();
-            let eligible = bandit::eligible(&models, |(_, prefs)| prefs.quality_tier, floor);
+            let eligible = bandit::eligible(&models, |(_, prefs, _)| prefs.quality_tier, floor);
             let stored = self.cells_of(cx.profile.id).await;
-            let candidates: Vec<Candidate<'_>> = eligible
+            let cells: Vec<(&str, Beta, Option<f64>)> = eligible
                 .iter()
-                .filter_map(|(name, prefs)| {
+                .filter_map(|(name, prefs, price)| {
                     let prior = bandit::prior(prefs, kind).ok()?;
                     let learned = stored
                         .iter()
@@ -297,11 +309,17 @@ where
                         alpha: prior.alpha + cell.alpha_delta,
                         beta: prior.beta + cell.beta_delta,
                     });
-                    Some(Candidate {
-                        model: name.as_str(),
-                        cell,
-                        cost: 0.0,
-                    })
+                    Some((name.as_str(), cell, *price))
+                })
+                .collect();
+            let prices: Vec<Option<f64>> = cells.iter().map(|(_, _, price)| *price).collect();
+            let candidates: Vec<Candidate<'_>> = cells
+                .iter()
+                .zip(bandit::without_cost_advantage(&prices))
+                .map(|((model, cell, _), cost)| Candidate {
+                    model,
+                    cell: *cell,
+                    cost,
                 })
                 .collect();
             let picked = {

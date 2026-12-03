@@ -186,6 +186,34 @@ async fn a_keyword_tier_rule_forces_its_tier_before_the_scorer_is_asked() {
 }
 
 #[tokio::test]
+async fn a_decision_records_the_savings_baseline_of_the_hardest_tier() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_savings_baseline",
+            json!({"tiers": {
+                "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "mid", "REASONING": "mid"
+            }}),
+            &[("cheap", true), ("mid", true)],
+        )
+        .await;
+
+        rig.call(hello(), &[]).await.unwrap();
+
+        let decided = decision(&rig).await;
+        assert_eq!(
+            decided["savings_baseline_model"],
+            format!("{STUB}/{PRICED_MODEL}")
+        );
+        assert!(
+            decided["savings_baseline_deployment_id"].is_string(),
+            "{decided}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_housekeeping_ask_goes_to_the_cheapest_configured_tier() {
     bounded(async {
         let rig = open(
@@ -232,6 +260,52 @@ async fn the_plan_mode_floor_raises_the_tier_when_nothing_outranks_it() {
 
         assert_eq!(response.headers.model_group, "strong");
         assert_eq!(decision(&rig).await["cause"], "plan_mode");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_smart_routed_request_total_equals_the_sum_of_its_events_and_counts_one_request() {
+    bounded(async {
+        let rig = open(
+            "inf_complexity_aggregate",
+            json!({"tiers": {
+                "SIMPLE": "cheap", "MEDIUM": "cheap", "COMPLEX": "cheap", "REASONING": "cheap"
+            }}),
+            &[("cheap", true)],
+        )
+        .await;
+
+        rig.call(hello(), &[]).await.unwrap();
+
+        let pool = &rig.stack.fx.h.pool;
+        let event_cost = sqlx::query_scalar!(
+            r#"SELECT coalesce(sum(cost), 0) AS "cost!" FROM spend_events WHERE kind = 'usage'"#
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let rolled_up = sqlx::query_scalar!(
+            r#"SELECT coalesce(sum(cost), 0) AS "cost!" FROM spend_rollups
+               WHERE scope_type = 'team' AND period_type = 'month'"#
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rolled_up, event_cost,
+            "the team total is the sum of its events"
+        );
+        assert!(!event_cost.is_zero(), "the routed group is priced");
+        let requests = sqlx::query_scalar!(
+            r#"SELECT coalesce(sum(requests), 0)::bigint AS "n!" FROM spend_rollups
+               WHERE scope_type = 'team' AND period_type = 'month'"#
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(requests, 1);
         rig.close().await;
     })
     .await;

@@ -6,15 +6,17 @@
 pub mod bandit;
 pub mod request_type;
 pub mod signals;
+pub mod turn;
 
 use request_type::RequestType;
+use serde::{Deserialize, Serialize};
 use signals::{Signals, Turn, detect_response_signals, detect_user_feedback};
 
 /// How long what was said last turn is remembered for the next turn's feedback.
 pub const FEEDBACK_CONTEXT_TTL_SECONDS: u64 = 24 * 3600;
 
 /// What the previous turn left behind: who answered it and what was said.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackContext {
     pub model: String,
     pub request_type: RequestType,

@@ -12,6 +12,7 @@ use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::billing::{Slot, UsageOrigin};
 use litellm_domain::controls::RequestControls;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId, RequestId};
+use litellm_domain::money::Money;
 use litellm_domain::router::Timeouts;
 use litellm_domain::router::timeouts::RequestBudget;
 use litellm_domain::usage::Usage;
@@ -134,6 +135,9 @@ pub struct SubCallReply {
     pub tool_arguments: Option<String>,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    /// What the call cost as the ledger priced it (the response cost of the call). `None` when
+    /// the call did not report one: an unknown cost is never booked as zero.
+    pub cost: Option<Money>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -280,14 +284,27 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         request: chat::Request,
         opts: SubCallOpts,
     ) -> Result<chat::Response, SubCallError> {
+        self.priced_chat_completion(parent, request, opts)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// [`SubCallRunner::chat_completion`] with what the call cost.
+    async fn priced_chat_completion(
+        &self,
+        parent: &SubCallParent,
+        request: chat::Request,
+        opts: SubCallOpts,
+    ) -> Result<(chat::Response, Option<Money>), SubCallError> {
         if request.stream == Some(true) {
             return Err(SubCallError::Internal("streaming_not_supported"));
         }
-        let CallResponse { body, .. } = self.run::<ChatEndpoint>(parent, request, opts).await?;
+        let CallResponse { headers, body, .. } =
+            self.run::<ChatEndpoint>(parent, request, opts).await?;
         let ResponseBody::Complete(response) = body else {
             return Err(SubCallError::Internal("not_complete"));
         };
-        Ok(response)
+        Ok((response, headers.response_cost))
     }
 
     /// A non-streamed chat completion as a child of `parent`, reduced to its text and usage.
@@ -297,10 +314,12 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         request: chat::Request,
         opts: SubCallOpts,
     ) -> Result<SubCallReply, SubCallError> {
-        let response = self.chat_completion(parent, request, opts).await?;
+        let (response, cost) = self.priced_chat_completion(parent, request, opts).await?;
         let value = serde_json::to_value(response)
             .map_err(|_| SubCallError::Internal("unreadable_reply"))?;
-        reply_of(&value).ok_or(SubCallError::Internal("unreadable_reply"))
+        let mut reply = reply_of(&value).ok_or(SubCallError::Internal("unreadable_reply"))?;
+        reply.cost = cost;
+        Ok(reply)
     }
 
     /// The embeddings of `request.input` as floats, as a child of `parent`.
@@ -381,6 +400,7 @@ fn reply_of(response: &Value) -> Option<SubCallReply> {
         tool_arguments,
         tokens_in: count("/usage/prompt_tokens"),
         tokens_out: count("/usage/completion_tokens"),
+        cost: None,
     })
 }
 

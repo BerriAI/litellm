@@ -112,3 +112,25 @@ pub trait SmartSession: Send + Sync {
         ttl: Duration,
     ) -> BoxFuture<'a, Result<(), SmartStateError>>;
 }
+
+/// What a session of an adaptive router leaves for its next turn (design §8.24.4), per profile and
+/// organization. The bytes are sealed under the team data key by the caller; the store never sees
+/// content in the clear.
+pub trait AdaptiveSessions: Send + Sync {
+    fn get<'a>(
+        &'a self,
+        profile: RouterProfileId,
+        org: OrgId,
+        session: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, SmartStateError>>;
+
+    /// Stores `sealed`, replacing what the session had, for `ttl`.
+    fn set<'a>(
+        &'a self,
+        profile: RouterProfileId,
+        org: OrgId,
+        session: &'a str,
+        sealed: &'a [u8],
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<(), SmartStateError>>;
+}

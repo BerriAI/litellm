@@ -14,21 +14,24 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use litellm_domain::admission::models::{ModelGroupKind, Resolution, ResolvedModel};
 use litellm_domain::billing::UsageOrigin;
-use litellm_domain::ids::{ModelGroupId, RequestId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Money;
 use litellm_domain::smart_routing::decision::{Cause, ClassifierFailureReason, RoutingDecision};
 use litellm_domain::smart_routing::profile::{RouterKind, RouterProfileConfig};
 use litellm_domain::smart_routing::text::Message;
 use litellm_domain::smart_routing::tiers::TierParams;
 use litellm_ports::config::{DeploymentRow, ModelGroupRow, RouterProfileRow};
+use litellm_ports::provider::Protocol;
 use litellm_ports::smart_state::{AffinityEntry, SmartAffinity};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, resolve_requested_model};
 use crate::config::Snapshot;
 use crate::router::{group_deployments, group_row};
 use crate::subcall::SubCallParent;
+
+use super::savings::SavingsBaselines;
 
 /// Why step 0 gave no target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +73,31 @@ pub struct SmartOutcome {
     pub response_headers: Vec<(String, String)>,
 }
 
+/// What a call a smart router routed leaves for the router to learn from, owned so the learning
+/// runs after the response has left. A failed call has no `response`.
+#[derive(Debug, Clone)]
+pub struct SmartTurn {
+    pub principal: Arc<Principal>,
+    pub router: ModelGroupRow,
+    pub decision: RoutingDecision,
+    /// The name of the group that served the call.
+    pub served_group: String,
+    pub session_id: Option<String>,
+    /// The request as the endpoint's JSON, after the plugins ran.
+    pub body: Value,
+    /// The complete response; `None` for a stream, whose text is not kept, and for a failure.
+    pub response: Option<Value>,
+    pub status: u16,
+    pub request_id: RequestId,
+    pub protocol: Protocol,
+    pub started_at: jiff::Timestamp,
+    /// The deployment that served the call; `None` for a call no deployment answered.
+    pub served_deployment: Option<DeploymentId>,
+    /// The caller's request parameters as they were before the tier's overrides, kept only when
+    /// a recorder of the router's kind needs them (the savings baseline projection).
+    pub caller_parameters: Option<Map<String, Value>>,
+}
+
 /// The pipeline's view of smart routing.
 pub trait SmartRouting: Send + Sync {
     /// Every group the router may route to that `principal` may use, the default target included.
@@ -85,6 +113,18 @@ pub trait SmartRouting: Send + Sync {
         &'a self,
         request: SmartRequest<'a>,
     ) -> BoxFuture<'a, Result<SmartOutcome, SmartFailure>>;
+
+    /// Whether routers of `kind` learn from the calls they routed, so the call keeps what the
+    /// learning needs.
+    fn learns(&self, _kind: RouterKind) -> bool {
+        false
+    }
+
+    /// Lets the router learn from a finished call. Nothing it does reaches the client, and a
+    /// failure of the learning is never the call's.
+    fn observe<'a>(&'a self, _turn: SmartTurn) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Smart routing switched off: every router group is unavailable.
@@ -118,6 +158,9 @@ pub struct SmartState {
     /// caps the request again from it.
     pub max_tokens: Option<u64>,
     pub decision: Option<RoutingDecision>,
+    /// The caller's request parameters before the tier's overrides, taken at step 0 for a router
+    /// kind whose recorder projects the baseline request.
+    pub caller_parameters: Option<Map<String, Value>>,
 }
 
 /// The deployments the bound of a call is taken over: the group's own, or for a router group the
@@ -287,6 +330,13 @@ pub fn serves(protocol: litellm_ports::provider::Protocol) -> bool {
 pub struct SmartRuntime {
     strategies: BTreeMap<RouterKind, Arc<dyn SmartStrategy>>,
     affinity: Option<Arc<dyn SmartAffinity>>,
+    feedback: BTreeMap<RouterKind, Arc<dyn SmartFeedback>>,
+    savings: SavingsBaselines,
+}
+
+/// What learns from the calls a router of one profile kind routed.
+pub trait SmartFeedback: Send + Sync {
+    fn learn<'a>(&'a self, turn: SmartTurn) -> BoxFuture<'a, ()>;
 }
 
 impl SmartRuntime {
@@ -294,12 +344,24 @@ impl SmartRuntime {
         SmartRuntime {
             strategies,
             affinity: None,
+            feedback: BTreeMap::new(),
+            savings: SavingsBaselines::default(),
         }
     }
 
     /// Session pins live in `store`; without it no profile routes with affinity.
     pub fn with_affinity(mut self, store: Arc<dyn SmartAffinity>) -> SmartRuntime {
         self.affinity = Some(store);
+        self
+    }
+
+    /// Calls a router of `kind` routed are learned from by `feedback`.
+    pub fn with_feedback(
+        mut self,
+        kind: RouterKind,
+        feedback: Arc<dyn SmartFeedback>,
+    ) -> SmartRuntime {
+        self.feedback.insert(kind, feedback);
         self
     }
 
@@ -416,6 +478,9 @@ impl SmartRouting for SmartRuntime {
                 };
                 super::affinity::remember(store, &cx, request.router.id, session, entry, ttl).await;
             }
+            let baseline = (!request.dry_run)
+                .then(|| self.savings.of(request.snapshot, profile))
+                .flatten();
             Ok(SmartOutcome {
                 decision: RoutingDecision {
                     router_group_id: request.router.id,
@@ -425,8 +490,8 @@ impl SmartRouting for SmartRuntime {
                     tier: decided.tier,
                     classifier_model: decided.classifier_model,
                     classifier_cost: decided.classifier_cost,
-                    savings_baseline_model: None,
-                    savings_baseline_deployment_id: None,
+                    savings_baseline_model: baseline.as_ref().map(|b| b.model.clone()),
+                    savings_baseline_deployment_id: baseline.and_then(|b| b.deployment_id),
                     classifier_failure: decided.classifier_failure,
                 },
                 target,
@@ -435,5 +500,16 @@ impl SmartRouting for SmartRuntime {
                 response_headers: decided.response_headers,
             })
         })
+    }
+
+    fn learns(&self, kind: RouterKind) -> bool {
+        self.feedback.contains_key(&kind)
+    }
+
+    fn observe<'a>(&'a self, turn: SmartTurn) -> BoxFuture<'a, ()> {
+        match self.feedback.get(&turn.decision.router_type) {
+            Some(feedback) => feedback.learn(turn),
+            None => Box::pin(async {}),
+        }
     }
 }
