@@ -105,6 +105,10 @@ def gemini_media_capability(
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
 
 
+def gemini_follows_speech_style(model: str, custom_llm_provider: str | None) -> bool:
+    return _gemini_catalog_flag(model, "supports_speech_style", custom_llm_provider) is True
+
+
 def gemini_creates_explicit_context_caches(model: str, custom_llm_provider: str) -> bool:
     return _gemini_catalog_flag(model, "supports_explicit_context_caching", custom_llm_provider) is not False
 

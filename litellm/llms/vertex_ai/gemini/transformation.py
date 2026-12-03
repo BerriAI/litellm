@@ -86,6 +86,7 @@ from litellm.types.utils import LlmProviders
 from ..common_utils import (
     check_text_in_content,
     gemini_fetches_url_itself,
+    gemini_follows_speech_style,
     gemini_media_capability,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
@@ -1099,16 +1100,14 @@ def _is_blank_user_message(message: AllMessageValues) -> bool:
     return fields is not None and is_blank_content(fields.get("content"))
 
 
-def _gemini_user_text_part(element: ChatCompletionTextObject) -> PartType:
-    """
-    Build the Gemini part for a user text block.
-
-    A `speech_metadata.style` on the block becomes the part's `speechMetadata.style`: a direction for a
-    Gemini TTS model that the model follows and does not speak.
-    """
+def _gemini_user_text_part(
+    element: ChatCompletionTextObject, model: str | None, custom_llm_provider: str | None
+) -> PartType:
     speech_metadata: Final = element.get("speech_metadata")
     style: Final = speech_metadata.get("style") if isinstance(speech_metadata, Mapping) else None
-    if not isinstance(style, str) or not style:
+    if not isinstance(style, str) or not style or model is None:
+        return PartType(text=element["text"])
+    if not gemini_follows_speech_style(model, custom_llm_provider):
         return PartType(text=element["text"])
     return PartType(text=element["text"], speechMetadata=SpeechMetadataType(style=style))
 
@@ -1171,7 +1170,7 @@ def gemini_convert_messages_with_history(
                     for element_idx, element in enumerate(_message_content):
                         if element["type"] == "text" and "text" in element and len(element["text"]) > 0:
                             element = cast(ChatCompletionTextObject, element)
-                            _part = _gemini_user_text_part(element)
+                            _part = _gemini_user_text_part(element, model, custom_llm_provider)
                             _parts.append(_part)
                         elif (
                             media_part := _gemini_history_media_part(

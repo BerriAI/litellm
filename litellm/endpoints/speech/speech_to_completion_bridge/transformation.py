@@ -131,20 +131,41 @@ class SpeechToCompletionBridgeTransformationHandler:
         audio: Final[ChatAudioParam] = {"voice": voice, "format": audio_format}
         return audio
 
-    def _user_message(
-        self, model: str, input: str, optional_params: Mapping[str, object]
-    ) -> "ChatCompletionUserMessage":
-        """
-        Carry `instructions` to a Gemini TTS model as `speechMetadata.style` on the text part.
-
-        Vertex AI and Google AI Studio follow that field and do not speak it. No chat parameter holds a style
-        direction, so without this the bridge drops `instructions`.
-        """
+    def _speech_style(
+        self, model: str, custom_llm_provider: str, instructions: object, drop_params: bool
+    ) -> str | None:
         import litellm
 
-        instructions: Final = optional_params.get("instructions")
-        style: Final = instructions if isinstance(instructions, str) and instructions else None
-        if style is None or not self._is_gemini_tts_model(litellm.model_alias_map.get(model, model)):
+        tts_model: Final = litellm.model_alias_map.get(model, model)
+        if instructions is None or instructions == "" or not self._is_gemini_tts_model(tts_model):
+            return None
+        from litellm.exceptions import UnsupportedParamsError
+        from litellm.llms.vertex_ai.common_utils import gemini_follows_speech_style
+
+        if not isinstance(instructions, str):
+            if drop_params:
+                return None
+            raise UnsupportedParamsError(
+                message=f"{model} needs instructions to be a string. Send one, or set drop_params to ignore it.",
+                model=model,
+                llm_provider=custom_llm_provider,
+            )
+        catalog_provider: Final = "gemini" if custom_llm_provider == "gemini" else "vertex_ai"
+        if gemini_follows_speech_style(tts_model, catalog_provider):
+            return instructions
+        if drop_params:
+            return None
+        raise UnsupportedParamsError(
+            message=(
+                f"{model} on {custom_llm_provider} does not support instructions. "
+                "Remove them, or set drop_params to ignore them."
+            ),
+            model=model,
+            llm_provider=custom_llm_provider,
+        )
+
+    def _user_message(self, input: str, style: str | None) -> "ChatCompletionUserMessage":
+        if style is None:
             plain_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": input}
             return plain_message
         text_part: Final[ChatCompletionTextObject] = {
@@ -167,18 +188,14 @@ class SpeechToCompletionBridgeTransformationHandler:
         custom_llm_provider: str,
     ) -> dict[str, object]:
         self._validate_response_format(model, custom_llm_provider, optional_params)
+        drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+        style: Final = self._speech_style(model, custom_llm_provider, optional_params.get("instructions"), drop_params)
         return_kwargs: Final = {
             "model": model,
-            "messages": [self._user_message(model, input, optional_params)],
+            "messages": [self._user_message(input, style)],
             "modalities": ["audio"],
             **self._chat_completion_params(optional_params),
-            "audio": self._chat_audio_param(
-                model,
-                voice,
-                optional_params,
-                drops_unsupported_params(litellm_params.get("drop_params")),
-                custom_llm_provider,
-            ),
+            "audio": self._chat_audio_param(model, voice, optional_params, drop_params, custom_llm_provider),
             **litellm_params,
             "headers": headers,
             "litellm_logging_obj": litellm_logging_obj,
