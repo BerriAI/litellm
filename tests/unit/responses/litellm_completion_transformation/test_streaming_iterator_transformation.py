@@ -1893,7 +1893,7 @@ _GET_WEATHER: Final = {"type": "function", "name": "get_weather", "parameters": 
         ("anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock", {}, _COLLAPSED_RUNS),
         ("my-claude-deployment", None, {}, _COLLAPSED_RUNS),
         ("claude-sonnet-5-5", "anthropic", {"tools": [{"type": "web_search"}, _GET_WEATHER]}, _ONE_ITEM_PER_RUN),
-        ("claude-sonnet-5-5", "anthropic", {"text": {"format": {"type": "json_object"}}}, _COLLAPSED_RUNS),
+        ("claude-sonnet-5-5", "anthropic", {"text": {"format": {"type": "json_object"}}}, _ONE_ITEM_PER_RUN),
     ],
     ids=[
         "anthropic_with_client_tools",
@@ -1903,7 +1903,7 @@ _GET_WEATHER: Final = {"type": "function", "name": "get_weather", "parameters": 
         "bedrock_converse",
         "unknown_route",
         "hosted_web_search_declared",
-        "structured_output",
+        "native_structured_output",
     ],
 )
 @pytest.mark.asyncio
