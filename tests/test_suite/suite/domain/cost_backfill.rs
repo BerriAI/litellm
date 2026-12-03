@@ -431,3 +431,126 @@ fn organization_prices_are_read_per_organization_and_malformed_ones_refused_whol
         );
     }
 }
+
+#[test]
+fn adjustment_and_organization_content_that_is_not_an_object_is_refused() {
+    for content in [json!([]), json!("adjustments"), json!(null), json!(3)] {
+        assert_eq!(
+            CostAdjustments::parse(&content).unwrap_err(),
+            OverrideError::Shape,
+            "{content}"
+        );
+        assert_eq!(
+            parse_org_prices(&content).unwrap_err(),
+            OverrideError::Shape,
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn each_unreadable_part_of_an_adjustment_row_is_named_in_its_rejection() {
+    let valid = || {
+        json!({
+            "id": "row",
+            "provider": "openai",
+            "margin": "0.1",
+            "discount": "0",
+            "effective_from": "2026-01-01T00:00:00Z",
+        })
+    };
+    let with = |key: &str, value: Value| {
+        let mut row = valid();
+        row[key] = value;
+        row
+    };
+    let without = |key: &str| {
+        let mut row = valid();
+        row.as_object_mut().unwrap().remove(key);
+        row
+    };
+    let mut both_targets = valid();
+    both_targets["model_group_id"] = json!(group().to_string());
+    let cases = [
+        (without("margin"), "row", "`margin` is missing"),
+        (
+            with("discount", json!("half")),
+            "row",
+            "`discount` is not a decimal",
+        ),
+        (
+            without("effective_from"),
+            "row",
+            "`effective_from` is missing",
+        ),
+        (
+            with("effective_to", json!("tomorrow")),
+            "row",
+            "`effective_to` is not a timestamp",
+        ),
+        (
+            without("provider"),
+            "row",
+            "exactly one of `provider` and `model_group_id` is required",
+        ),
+        (
+            both_targets,
+            "row",
+            "exactly one of `provider` and `model_group_id` is required",
+        ),
+        (
+            {
+                let mut row = valid();
+                row.as_object_mut().unwrap().remove("provider");
+                row["model_group_id"] = json!("not-a-group");
+                row
+            },
+            "row",
+            "`model_group_id` is not a model group id",
+        ),
+        (without("id"), "?", "`id` is missing"),
+        (
+            json!("not an object"),
+            "?",
+            "exactly one of `provider` and `model_group_id` is required",
+        ),
+    ];
+    for (row, id, reason) in cases {
+        let parsed = adjustments_of(vec![row.clone()]);
+        assert!(parsed.is_empty(), "{row}");
+        assert_eq!(
+            parsed.rejected,
+            vec![(id.to_owned(), reason.to_owned())],
+            "{row}"
+        );
+    }
+    assert!(adjustments_of(vec![valid()]).rejected.is_empty());
+}
+
+#[test]
+fn a_discount_just_below_one_and_a_zero_margin_are_accepted() {
+    let rows = adjustments_of(vec![
+        adjustment_row(
+            "edge",
+            json!({"provider": "openai"}),
+            "0",
+            "0.9999",
+            "2026-01-01T00:00:00Z",
+            None,
+        ),
+        adjustment_row(
+            "over",
+            json!({"provider": "azure"}),
+            "0",
+            "1.0001",
+            "2026-01-01T00:00:00Z",
+            None,
+        ),
+    ]);
+    assert!(rows.rejected.iter().any(|(id, _)| id == "over"));
+    let found = rows
+        .resolve("openai", None, "2026-02-01T00:00:00Z".parse().unwrap())
+        .unwrap();
+    assert_eq!(found.discount, Decimal::new(9999, 4));
+    assert_eq!(found.margin, Decimal::ZERO);
+}

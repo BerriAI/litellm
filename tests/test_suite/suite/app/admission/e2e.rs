@@ -992,7 +992,7 @@ fn altered(p: &Principal, change: impl FnOnce(&mut Principal)) -> Principal {
     p
 }
 
-fn team_limits() -> LimitPolicy {
+pub(super) fn team_limits() -> LimitPolicy {
     policy(
         Some(monthly("10.00")),
         Some(rates(Some(100), Some(1_000_000), Some(5))),

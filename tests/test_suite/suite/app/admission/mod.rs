@@ -6,6 +6,7 @@
 
 pub(crate) mod e2e;
 mod live;
+mod refusals;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -29,12 +30,13 @@ use litellm_domain::ids::{DeploymentId, InstanceId, McpServerId, OperationId, Or
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{Enforce, LimitScope, RateLimits, ScopeKind};
 use litellm_domain::money::{Money, Quantity};
+use litellm_domain::ratelimit::RetryAfter;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::Usage;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::billing::{
-    AdmitError, BillingError, BillingRepo, EffectError, SettleItem, SettlementBatch,
+    AdmitError, BillingError, BillingRepo, EffectError, SettleItem, Settled, SettlementBatch,
 };
 use litellm_ports::end_users::EndUserError;
 use litellm_ports::jobs::JobError;
@@ -572,6 +574,287 @@ fn every_failure_has_its_p3_code() {
     for (failure, code) in cases {
         assert_eq!(failure.code(), code, "{failure:?}");
     }
+}
+
+fn rejection_of(kind: LimitKind, retry_after: Option<RetryAfter>) -> RateLimitRejection {
+    RateLimitRejection {
+        scope: LimitScope::owner(ScopeKind::Key, "key-1".to_owned()),
+        kind,
+        retry_after,
+        reset_at: None,
+        limit_is_zero: false,
+        headers: RateLimitHeaders::default(),
+        message: "rate limited".to_owned(),
+    }
+}
+
+/// `rate_limit_type` names the dimension that rejected: daily tokens read as tokens, and the two
+/// scopes that are not windows (priority share, iteration cap) have their own names.
+#[test]
+fn rate_limit_rejections_name_the_limit_that_rejected() {
+    for (kind, name) in [
+        (LimitKind::Requests, "requests"),
+        (LimitKind::Tokens, "tokens"),
+        (LimitKind::Concurrency, "concurrency"),
+        (LimitKind::DailyTokens, "tokens"),
+        (LimitKind::PriorityShare, "priority_share"),
+        (LimitKind::IterationCap, "iteration_cap"),
+    ] {
+        assert_eq!(rejection_of(kind, None).limit_type(), name, "{kind:?}");
+    }
+}
+
+/// Every failure a client can see maps to one domain error: a rate limit carries its retry time
+/// (0 when the limit never frees), blocked and expired entities are 403, and the refusals about a
+/// parent response or a batch input are invalid requests with their own message.
+#[test]
+fn failures_the_client_sees_map_to_their_domain_errors() {
+    let scope = LimitScope::owner(ScopeKind::Team, "team-1".to_owned());
+    let limited = |retry_after| {
+        AdmissionFailure::RateLimited(Box::new(rejection_of(LimitKind::Requests, retry_after)))
+    };
+    let key = LimitScope::owner(ScopeKind::Key, "key-1".to_owned());
+    assert_eq!(
+        limited(Some(RetryAfter { secs: 7 })).to_domain(),
+        Some(DomainError::RateLimited {
+            scope: key.clone(),
+            retry_after: RetryAfter { secs: 7 }
+        })
+    );
+    assert_eq!(
+        limited(None).to_domain(),
+        Some(DomainError::RateLimited {
+            scope: key,
+            retry_after: RetryAfter { secs: 0 }
+        }),
+        "a limit that never frees has no retry time"
+    );
+    assert_eq!(
+        AdmissionFailure::BudgetExceeded {
+            scope: scope.clone()
+        }
+        .to_domain(),
+        Some(DomainError::BudgetExceeded {
+            scope: scope.clone()
+        })
+    );
+    for forbidden in [
+        AdmissionFailure::Blocked(scope.clone()),
+        AdmissionFailure::Expired(scope.clone()),
+        AdmissionFailure::Forbidden,
+    ] {
+        assert_eq!(
+            forbidden.to_domain(),
+            Some(DomainError::Forbidden),
+            "{forbidden:?}"
+        );
+    }
+    let invalid = |failure: AdmissionFailure, reason: &str| {
+        assert_eq!(
+            failure.to_domain(),
+            Some(DomainError::InvalidRequest {
+                reason: reason.to_owned()
+            })
+        );
+    };
+    invalid(
+        AdmissionFailure::TagNotAllowed {
+            tag: "gpu".to_owned(),
+        },
+        "tag_not_allowed: gpu",
+    );
+    invalid(
+        AdmissionFailure::PreviousResponseNotFound,
+        "previous response not found",
+    );
+    invalid(
+        AdmissionFailure::BatchInputChanged,
+        "the batch input changed",
+    );
+    assert_eq!(
+        AdmissionFailure::PreviousResponseNotCompleted.to_domain(),
+        Some(DomainError::PreviousResponseNotCompleted)
+    );
+    assert_eq!(
+        AdmissionFailure::InvalidPlan("x".to_owned()).to_domain(),
+        None,
+        "a caller defect has no client-facing error"
+    );
+}
+
+/// The codes of the refusals about a parent response, a batch input and an agent session budget,
+/// which the table of every code does not reach.
+#[test]
+fn response_batch_and_session_refusals_have_their_codes() {
+    let session = LimitScope::owner(ScopeKind::AgentSession, "org:session".to_owned());
+    for (failure, code, unavailable) in [
+        (
+            AdmissionFailure::PreviousResponseNotFound,
+            "previous_response_not_found",
+            false,
+        ),
+        (
+            AdmissionFailure::PreviousResponseNotCompleted,
+            "previous_response_not_completed",
+            false,
+        ),
+        (
+            AdmissionFailure::BatchInputChanged,
+            "batch_input_changed",
+            false,
+        ),
+        (
+            AdmissionFailure::BudgetExceeded { scope: session },
+            "session_budget_exceeded",
+            false,
+        ),
+    ] {
+        assert_eq!(failure.code(), code, "{failure:?}");
+        assert_eq!(failure.unavailable(), unavailable, "{failure:?}");
+    }
+    let team = LimitScope::owner(ScopeKind::Team, "team-1".to_owned());
+    assert_eq!(
+        AdmissionFailure::from_admit(AdmitError::Effect(EffectError::BatchInputChanged), &team),
+        AdmissionFailure::BatchInputChanged
+    );
+}
+
+/// A batch over its cap of queued tokens is a 429 on the owner's own enqueued-tokens scope, with
+/// no retry time (only a batch that ends frees room); a cap of 0 is `limit_is_zero`.
+#[test]
+fn a_batch_over_its_queued_token_cap_is_refused_without_a_retry_time() {
+    let owner = LimitScope::owner(ScopeKind::Team, "team-1".to_owned());
+    for (cap, zero, code) in [
+        (0_u64, true, "limit_is_zero"),
+        (5_000, false, "rate_limited"),
+    ] {
+        let failure = AdmissionFailure::from_admit(
+            AdmitError::Effect(EffectError::EnqueuedExceeded {
+                scope: owner.clone(),
+                cap,
+            }),
+            &owner,
+        );
+        let AdmissionFailure::RateLimited(rejection) = &failure else {
+            panic!("{failure:?}")
+        };
+        assert_eq!(rejection.kind, LimitKind::Tokens);
+        assert_eq!(
+            rejection.scope,
+            LimitScope::owner(
+                ScopeKind::EnqueuedTokens,
+                format!("{}:{}", owner.kind, owner.id)
+            )
+        );
+        assert_eq!((rejection.retry_after, rejection.reset_at), (None, None));
+        assert_eq!(rejection.limit_is_zero, zero);
+        assert!(
+            rejection.message.contains(&format!("Limit: {cap}")),
+            "{}",
+            rejection.message
+        );
+        assert!(rejection.message.contains(&rejection.scope.to_string()));
+        assert_eq!(rejection.limit_type(), "tokens");
+        assert_eq!(failure.code(), code);
+        assert!(!failure.unavailable());
+    }
+}
+
+/// Each failure reads as the message its log line and error body carry.
+#[test]
+fn failures_read_as_their_messages() {
+    let scope = LimitScope::owner(ScopeKind::Team, "team-1".to_owned());
+    let table = [
+        (
+            AdmissionFailure::ModelNotAllowed,
+            "model not allowed".to_owned(),
+        ),
+        (AdmissionFailure::Forbidden, "forbidden".to_owned()),
+        (
+            AdmissionFailure::EndUserCapacityExceeded,
+            "end_user_capacity_exceeded".to_owned(),
+        ),
+        (
+            AdmissionFailure::EndUserAutoCreateDisabled,
+            "end-user auto-creation is disabled".to_owned(),
+        ),
+        (
+            AdmissionFailure::ConcurrencyUnavailable,
+            "concurrency_unavailable".to_owned(),
+        ),
+        (
+            AdmissionFailure::RateLimiterUnavailable,
+            "rate limiter unavailable".to_owned(),
+        ),
+        (
+            AdmissionFailure::PersistenceUnavailable,
+            "persistence unavailable".to_owned(),
+        ),
+        (
+            AdmissionFailure::NotReady,
+            "configuration not ready".to_owned(),
+        ),
+        (AdmissionFailure::Maintenance, "maintenance".to_owned()),
+        (
+            AdmissionFailure::LeaseLost,
+            "the billing lease was lost".to_owned(),
+        ),
+        (
+            AdmissionFailure::PreviousResponseNotFound,
+            "previous response not found".to_owned(),
+        ),
+        (
+            AdmissionFailure::PreviousResponseNotCompleted,
+            "previous response is not completed".to_owned(),
+        ),
+        (
+            AdmissionFailure::BatchInputChanged,
+            "the batch input changed".to_owned(),
+        ),
+        (
+            AdmissionFailure::InvalidPlan("x".to_owned()),
+            "invalid call plan: x".to_owned(),
+        ),
+        (
+            AdmissionFailure::TagNotAllowed {
+                tag: "gpu".to_owned(),
+            },
+            "tag_not_allowed: gpu".to_owned(),
+        ),
+        (
+            AdmissionFailure::BudgetExceeded {
+                scope: scope.clone(),
+            },
+            format!("budget exceeded for {scope}"),
+        ),
+        (
+            AdmissionFailure::Blocked(scope.clone()),
+            format!("{scope} is blocked"),
+        ),
+        (
+            AdmissionFailure::Expired(scope.clone()),
+            format!("{scope} has expired"),
+        ),
+        (
+            AdmissionFailure::RateLimited(Box::new(rejection_of(LimitKind::Requests, None))),
+            "rate limited".to_owned(),
+        ),
+    ];
+    for (failure, message) in table {
+        assert_eq!(failure.to_string(), message, "{failure:?}");
+    }
+    let uncertain = SettleError::Uncertain {
+        settled: Settled { items: Vec::new() },
+        uncertain: vec![OperationId::new(Ulid::new()), OperationId::new(Ulid::new())],
+    };
+    assert_eq!(
+        uncertain.to_string(),
+        "2 operations left uncertain after the lease was lost"
+    );
+    assert_eq!(
+        SettleError::Failed(BillingError::LeaseLost).to_string(),
+        BillingError::LeaseLost.to_string()
+    );
 }
 
 /// One model-group scope of the degraded limiter (D34): a `low` class of half the group's
