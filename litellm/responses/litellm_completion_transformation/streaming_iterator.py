@@ -59,7 +59,6 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
-    asks_for_structured_output,
 )
 from litellm.responses.streaming_iterator import (
     SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
@@ -287,9 +286,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
-        self._splits_interleaved_runs: Final = compaction_summary is None and not asks_for_structured_output(
-            responses_api_request
-        )
+        self._splits_interleaved_runs: Final = compaction_summary is None
         self._route_builds_anthropic_request: bool | None = None
         self._rolled_message_slots: tuple[tuple[str, int], ...] = ()
         self._rolled_reasoning_slots: tuple[tuple[str, int], ...] = ()

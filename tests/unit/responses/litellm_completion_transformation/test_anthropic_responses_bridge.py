@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 import litellm
 from litellm import CustomLLM
-from litellm.constants import REDACTED_BY_LITELLM
+from litellm.constants import REDACTED_BY_LITELLM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.litellm_core_utils.thinking_text_layout import THINKING_TEXT_LAYOUT_KEY
@@ -3143,44 +3143,77 @@ def test_responses_over_anthropic_keep_one_reasoning_and_one_message_item_when_r
     assert [item.content[0].text for item in output if item.type == "message"] == ["".join(texts)]
 
 
+_STORY_JSON_HALVES: Final = ('{"title": "The Mark",', ' "ending": "She opened her mouth to apologize."}')
+_STORY_FORMAT: Final = {
+    "format": {
+        "type": "json_schema",
+        "name": "story",
+        "schema": {
+            "type": "object",
+            "properties": {"title": {"type": "string"}, "ending": {"type": "string"}},
+            "required": ["title", "ending"],
+            "additionalProperties": False,
+        },
+    }
+}
+
+
+def _structured_story(model: str, stream: bool, reasoning: Mapping[str, object] | None = None) -> Sequence[BaseModel]:
+    result: Final = litellm.responses(
+        model=model,
+        input=list(_STORY_REQUEST),
+        text=_STORY_FORMAT,
+        stream=stream,
+        api_key="mock_api_key",
+        **({} if reasoning is None else {"reasoning": reasoning}),
+    )
+    return tuple(result)[-1].response.output if stream else result.output
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
-def test_responses_over_anthropic_keep_structured_output_in_one_message_when_thinking_interleaves(
+def test_responses_over_anthropic_split_native_structured_output_and_send_it_back_in_order(
     respx_mock: respx.MockRouter, stream: bool
 ) -> None:
-    json_halves: Final = ('{"title": "The Mark",', ' "ending": "She opened her mouth to apologize."}')
+    content: Final = (
+        _FIRST_THINKING,
+        {"type": "text", "text": _STORY_JSON_HALVES[0]},
+        _TWIST_THINKING,
+        {"type": "text", "text": _STORY_JSON_HALVES[1]},
+    )
+    route: Final = _story_output(respx_mock, content, stream)
+
+    output: Final = _structured_story(_MODEL, stream)
+    first_request: Final = json.loads(route.calls[0].request.content)
+    litellm.responses(model=_MODEL, input=_replayed_story(output), text=_STORY_FORMAT, api_key="mock_api_key")
+
+    assert "tools" not in first_request
+    assert [item.type for item in output] == ["reasoning", "message", "reasoning", "message"]
+    assert "".join(item.content[0].text for item in output if item.type == "message") == "".join(_STORY_JSON_HALVES)
+    assert _sent_assistant_content(route) == list(content)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_over_anthropic_keep_json_tool_output_in_one_message_when_thinking_interleaves(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    story: Final = json.loads("".join(_STORY_JSON_HALVES))
     _story_output(
         respx_mock,
         (
             _FIRST_THINKING,
-            {"type": "text", "text": json_halves[0]},
+            _FIRST_TEXT,
             _TWIST_THINKING,
-            {"type": "text", "text": json_halves[1]},
+            {"type": "tool_use", "id": "toolu_01Story", "name": RESPONSE_FORMAT_TOOL_NAME, "input": story},
         ),
         stream,
     )
 
-    result: Final = litellm.responses(
-        model=_MODEL,
-        input=list(_STORY_REQUEST),
-        text={
-            "format": {
-                "type": "json_schema",
-                "name": "story",
-                "schema": {
-                    "type": "object",
-                    "properties": {"title": {"type": "string"}, "ending": {"type": "string"}},
-                    "required": ["title", "ending"],
-                    "additionalProperties": False,
-                },
-            }
-        },
-        stream=stream,
-        api_key="mock_api_key",
-    )
-    output: Final = tuple(result)[-1].response.output if stream else result.output
+    output: Final = _structured_story("anthropic/claude-sonnet-4-20250514", stream, {"effort": "high"})
+    first_request: Final = json.loads(respx_mock.calls[0].request.content)
 
+    assert [tool["name"] for tool in first_request["tools"]] == [RESPONSE_FORMAT_TOOL_NAME]
     assert [item.type for item in output] == ["reasoning", "message"]
-    assert json.loads(output[1].content[0].text) == json.loads("".join(json_halves))
+    assert json.loads(output[-1].content[0].text) == story
 
 
 def _stored_story_turn(content: Sequence[Mapping[str, object]], stream: bool) -> Mapping[str, object]:

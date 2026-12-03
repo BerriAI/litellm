@@ -295,14 +295,6 @@ class _ToolCallStatusField(Protocol):
     def get(self, key: Literal["status"], /) -> Literal["in_progress", "completed", "incomplete"] | None: ...
 
 
-def asks_for_structured_output(responses_api_request: Mapping[str, object] | None) -> bool:
-    match responses_api_request:
-        case {"text": {"format": {"type": str() as format_type}}}:
-            return format_type != "text"
-        case _:
-            return False
-
-
 def _tool_call_status(function_definition: object) -> Literal["in_progress", "completed", "incomplete"]:
     return require_attributes(function_definition, _ToolCallStatusField, "get").get("status") or "completed"
 
@@ -4169,9 +4161,7 @@ class LiteLLMCompletionResponsesConfig:
         ] = []
 
         reasoning_and_message_items: Final = LiteLLMCompletionResponsesConfig._reasoning_and_message_output_items(
-            chat_completion_response,
-            choices,
-            asks_for_structured_output(responses_api_request),
+            chat_completion_response, choices
         )
         placed_web_search_ids: Final = frozenset(
             item.id for item in reasoning_and_message_items if isinstance(item, ResponseFunctionWebSearch)
@@ -4219,13 +4209,9 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _reasoning_and_message_output_items(
-        chat_completion_response: ModelResponse, choices: Sequence[Choices], keeps_one_message: bool
+        chat_completion_response: ModelResponse, choices: Sequence[Choices]
     ) -> Sequence[GenericResponseOutputItem | OutputImageGenerationCall | ResponseFunctionWebSearch]:
-        interleaved: Final = (
-            None
-            if keeps_one_message
-            else LiteLLMCompletionResponsesConfig._interleaved_output_items(chat_completion_response, choices)
-        )
+        interleaved: Final = LiteLLMCompletionResponsesConfig._interleaved_output_items(chat_completion_response, choices)
         if interleaved is not None:
             return interleaved
         return (
