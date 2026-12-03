@@ -4430,7 +4430,6 @@ def _build_streaming_passthrough_response(
                         url=url,
                         builtin_provider_route=builtin_provider_route,
                     ),
-                    logging_obj=logging_obj,
                 ),
                 managed_id_provider=managed_id_provider,
                 request=request,
