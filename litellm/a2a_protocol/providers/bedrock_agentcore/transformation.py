@@ -5,6 +5,7 @@ Constructs JSON-RPC envelopes, derives AgentCore URLs from model ARNs,
 and signs requests via AmazonAgentCoreConfig (SigV4 or JWT).
 """
 
+import hashlib
 import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Final, Protocol
@@ -46,6 +47,10 @@ _RESERVED_PREFIX_HEADERS: Final[tuple[str, ...]] = (
     "x-amzn-bedrock-agentcore-runtime-",
     "x-amz-",
 )
+
+
+class KeylessAgentCoreSessionPrincipal(str):
+    """A verified custom-auth principal whose context has the unprefixed length budget."""
 
 
 class _SSELineSource(Protocol):
@@ -101,7 +106,13 @@ def _request_scoped_runtime_session_id(
     context_id: Final = get_session_id_from_a2a_params(params)
     if not isinstance(context_id, str) or not context_id:
         return None
-    return scope_session_to_principal(context_id, _calling_key_hash(litellm_params))
+    principal: Final = _calling_key_hash(litellm_params)
+    if isinstance(principal, KeylessAgentCoreSessionPrincipal):
+        if not RUNTIME_SESSION_ID_MIN_LENGTH <= len(context_id) <= RUNTIME_SESSION_ID_MAX_LENGTH:
+            return context_id
+        context_hash: Final = hashlib.sha256(context_id.encode("utf-8")).hexdigest()
+        return scope_session_to_principal(context_hash, principal)
+    return scope_session_to_principal(context_id, principal)
 
 
 def _validate_runtime_session_id(session_id: str, model: str) -> str:
@@ -110,9 +121,8 @@ def _validate_runtime_session_id(session_id: str, model: str) -> str:
     raise BadRequestError(
         message=(
             f"Invalid AgentCore runtime session id {session_id!r}: AWS requires "
-            f"{RUNTIME_SESSION_ID_MIN_LENGTH}-{RUNTIME_SESSION_ID_MAX_LENGTH} characters. It is built from the A2A "
-            "message.contextId (prefixed with a 16-hex-char hash of the calling key and '-') when set, "
-            "otherwise from the agent's configured runtimeSessionId."
+            f"{RUNTIME_SESSION_ID_MIN_LENGTH}-{RUNTIME_SESSION_ID_MAX_LENGTH} characters. It is derived from the A2A "
+            "message.contextId when set, otherwise from the agent's configured runtimeSessionId."
         ),
         model=model,
         llm_provider="bedrock",
@@ -162,7 +172,7 @@ class BedrockAgentCoreA2ATransformation:
                 ``api_key`` / ``runtimeUserId`` / ``runtimeSessionId`` in litellm_params
                 (not ``agent_extra_headers``) to override those values. The runtime
                 session id is taken from ``params["message"]["contextId"]`` (scoped to
-                the calling key) when present, then ``runtimeSessionId``, else generated.
+                the authenticated principal) when present, then ``runtimeSessionId``, else generated.
 
         Returns:
             Tuple of (url, signed_headers, signed_body_bytes)

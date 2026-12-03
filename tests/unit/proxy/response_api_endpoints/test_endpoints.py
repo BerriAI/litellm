@@ -5580,6 +5580,54 @@ def test_cursor_chat_completions_input_body_uses_responses_pipeline_and_strips_s
     assert followup_body.get("input") == [{"role": "user", "content": "hello"}]
 
 
+@pytest.mark.parametrize("upstream_cost", [None, 0.5])
+def test_cursor_chat_completions_input_body_answers_with_the_upstream_usage_cost_not_the_litellm_bill(
+    upstream_cost: float | None,
+):
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    import litellm.proxy.proxy_server as ps
+
+    billed: Final = ResponsesAPIResponse(
+        id="resp_cursor_billed",
+        created_at=1234567890,
+        model="gpt-4o",
+        object="response",
+        output=[
+            ResponseOutputMessage(
+                id="msg_billed",
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[ResponseOutputText(type="output_text", text="agent reply", annotations=[])],
+            )
+        ],
+        usage={"input_tokens": 4, "output_tokens": 3, "total_tokens": 7, "cost": upstream_cost},
+    )
+    stamp_litellm_bill_on_usage(billed, billed.usage, 0.25)
+    mock_router: Final = MagicMock()
+    mock_router.aresponses = AsyncMock(return_value=billed)
+
+    app.dependency_overrides[user_api_key_auth] = _auth_override
+    try:
+        with patch.object(ps, "llm_router", mock_router):
+            response = TestClient(app).post(
+                "/cursor/chat/completions",
+                json={"model": "gpt-4o", "input": [{"role": "user", "content": "hello"}]},
+                headers={"Authorization": "Bearer sk-test-cursor"},
+            )
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["usage"].get("cost") == upstream_cost, response.text
+    assert billed.usage.cost == 0.25
+
+
 def test_cursor_models_route_delegates_to_model_list():
     """Clients pointed at <proxy>/cursor as an OpenAI-compatible base URL resolve and
     verify keys via GET {base}/models (the OpenAI SDK contract). Without a dedicated
