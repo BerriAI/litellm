@@ -4205,6 +4205,7 @@ async def _read_or_relay_passthrough_response(
                 litellm_call_id=litellm_call_id,
                 proxy_logging_obj=proxy_logging_obj,
                 log_body=log_body,
+                report_upstream_failures=_is_json_or_unknown_media_type(response),
             ),
             requires_body_inspection,
         )
@@ -4235,11 +4236,22 @@ async def _read_or_relay_passthrough_response(
                     log_body=False,
                     prefix_bytes=overflow_prefix,
                     remaining_iter=overflow_iter,
+                    report_upstream_failures=True,
                 ),
                 requires_body_inspection,
             )
         return buffered_content or b"", None, requires_body_inspection
     return await response.aread(), None, requires_body_inspection
+
+
+def _is_json_or_unknown_media_type(response: httpx.Response) -> bool:
+    content_type_header: Final[str] = _content_type_header(response)
+    media_type: Final = content_type_header.split(";")[0].strip().lower()
+    return (
+        media_type in ("", "application/json")
+        or media_type.endswith("+json")
+        or media_type.startswith("application/x-amz-json")
+    )
 
 
 def _should_buffer_passthrough_response(
@@ -4266,14 +4278,7 @@ def _should_buffer_passthrough_response(
     """
     if response.status_code >= 400:
         return True
-    content_type_header: Final[str] = _content_type_header(response)
-    media_type: Final = content_type_header.split(";")[0].strip().lower()
-    is_json_or_unknown: Final = (
-        media_type in ("", "application/json")
-        or media_type.endswith("+json")
-        or media_type.startswith("application/x-amz-json")
-    )
-    if not is_json_or_unknown:
+    if not _is_json_or_unknown_media_type(response):
         return False
     if requires_body_inspection:
         return True
@@ -4321,6 +4326,7 @@ async def _build_relayed_passthrough_response(
     log_body: bool,
     prefix_bytes: bytes | None = None,
     remaining_iter: AsyncIterator[bytes] | None = None,
+    report_upstream_failures: bool = False,
 ) -> StreamingResponse:
     relay_custom_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
         user_api_key_dict=user_api_key_dict,
@@ -4338,19 +4344,40 @@ async def _build_relayed_passthrough_response(
     if relay_callback_headers:
         relay_custom_headers.update(relay_callback_headers)
 
+    body_dict: Final = dict(parsed_body) if parsed_body is not None else {}
+    kwargs_dict: Final = dict(kwargs)
+    relay_stream: Final = _relay_passthrough_response_bytes(
+        response=response,
+        request_body=body_dict,
+        url_route=str(url),
+        start_time=start_time,
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+        success_handler_kwargs=kwargs_dict,
+        log_body=log_body,
+        prefix_bytes=prefix_bytes,
+        remaining_iter=remaining_iter,
+        suppress_success_on_upstream_error=report_upstream_failures,
+    )
+    wrapped_stream: Final = (
+        _relay_reporting_failures(
+            stream=relay_stream,
+            upstream_status=response.status_code,
+            user_api_key_dict=user_api_key_dict,
+            request_payload=_build_passthrough_failure_request_payload(
+                parsed_body=body_dict,
+                kwargs=kwargs_dict,
+                logging_obj=logging_obj,
+                custom_llm_provider=custom_llm_provider,
+                url=url,
+                builtin_provider_route=False,
+            ),
+        )
+        if report_upstream_failures
+        else relay_stream
+    )
     return StreamingResponse(
-        _relay_passthrough_response_bytes(
-            response=response,
-            request_body=dict(parsed_body) if parsed_body is not None else {},
-            url_route=str(url),
-            start_time=start_time,
-            logging_obj=logging_obj,
-            custom_llm_provider=custom_llm_provider,
-            success_handler_kwargs=dict(kwargs),
-            log_body=log_body,
-            prefix_bytes=prefix_bytes,
-            remaining_iter=remaining_iter,
-        ),
+        wrapped_stream,
         status_code=response.status_code,
         headers=HttpPassThroughEndpointHelpers.get_response_headers(
             headers=response.headers,
@@ -4428,6 +4455,7 @@ async def _relay_passthrough_response_bytes(
     max_logged_bytes: int | None = -1,
     prefix_bytes: bytes | None = None,
     remaining_iter: AsyncIterator[bytes] | None = None,
+    suppress_success_on_upstream_error: bool = False,
 ) -> AsyncGenerator[bytes, None]:
     """
     Yield upstream bytes to the client without accumulating unbounded memory,
@@ -4479,7 +4507,9 @@ async def _relay_passthrough_response_bytes(
                 bytes_relayed,
             )
         await response.aclose()
-        if response.status_code < 400 and (not raw_response or not upstream_failed):
+        if response.status_code < 400 and not (
+            (raw_response or suppress_success_on_upstream_error) and upstream_failed
+        ):
             captured_text: Final = (
                 captured.decode("utf-8", errors="replace") if (captured is not None and upstream_fully_relayed) else ""
             )

@@ -14751,3 +14751,67 @@ async def test_read_passthrough_response_bounded_switches_to_streaming_when_chun
     async for rest in remaining_iter:
         relayed.append(rest)
     assert b"".join(relayed) == b"".join(chunks_sent)
+
+
+@pytest.mark.asyncio
+async def test_json_overflow_relay_reports_upstream_failure_and_suppresses_success() -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        EndpointType,
+        _read_or_relay_passthrough_response,
+    )
+
+    class _OverflowThenTimeoutStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"data":"' + (b"X" * 64)
+            raise httpx.ReadTimeout("upstream dropped mid-json")
+
+    response: Final = httpx.Response(
+        200,
+        headers={"content-type": "application/json"},
+        stream=_OverflowThenTimeoutStream(),
+        request=httpx.Request("POST", "https://upstream.test/overflow"),
+    )
+    proxy_logging_stub: Final = MagicMock()
+    proxy_logging_stub.post_call_response_headers_hook = AsyncMock(return_value={})
+    logging_obj: Final = MagicMock()
+    logging_obj.model_call_details = {}
+    logging_obj.litellm_call_id = "call-overflow-err"
+
+    _, relayed_response, _ = await _read_or_relay_passthrough_response(
+        response=response,
+        request=_request_with_body("application/json", b"{}"),
+        parsed_body={},
+        url=httpx.URL("https://upstream.test/overflow"),
+        start_time=datetime(2026, 1, 1, 0, 0, 0),
+        logging_obj=logging_obj,
+        custom_llm_provider=None,
+        kwargs={},
+        user_api_key_dict=UserAPIKeyAuth(),
+        litellm_call_id="call-overflow-err",
+        proxy_logging_obj=proxy_logging_stub,
+        endpoint_type=EndpointType.GENERIC,
+        guardrails_to_run=None,
+        managed_id_provider=None,
+        passthrough_managed_object_ids=False,
+        log_body=True,
+        max_logged_response_bytes=32,
+    )
+    assert relayed_response is not None
+
+    with (
+        patch(  # test-quality-ok: proxy_logging_obj is a module global notified by _relay_reporting_failures
+            "litellm.proxy.proxy_server.proxy_logging_obj.post_call_failure_hook",
+            new=AsyncMock(),
+        ) as failure_hook,
+        patch.object(  # test-quality-ok: verify no success coroutine is enqueued after upstream error
+            GLOBAL_LOGGING_WORKER,
+            "ensure_initialized_and_enqueue",
+        ) as enqueue_mock,
+        pytest.raises(httpx.ReadTimeout),
+    ):
+        async for _ in relayed_response.body_iterator:
+            pass
+
+    assert failure_hook.await_count == 1
+    assert enqueue_mock.call_count == 0

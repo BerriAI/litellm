@@ -68,11 +68,15 @@ _RESPONSE_ID_RE: Final = re.compile(rb'"id"\s*:\s*"(resp_[^"\\]{1,200})"')
 _USAGE_KEY_RE: Final = re.compile(rb'"usage"\s*:\s*\{')
 
 
-def _extract_balanced_json_object(buf: bytes, open_brace_idx: int) -> bytes | None:
+_MAX_USAGE_JSON_BYTES: Final = 4096
+
+
+def _extract_balanced_json_object(buf: bytes, open_brace_idx: int) -> tuple[bytes | None, int]:
     depth = 0  # rebind-ok: JSON brace nesting counter
     in_string = False  # rebind-ok: tracks whether scanner is inside a JSON string literal
     escaped = False  # rebind-ok: tracks backslash escape inside a JSON string literal
-    for idx in range(open_brace_idx, len(buf)):
+    end_limit: Final = min(len(buf), open_brace_idx + _MAX_USAGE_JSON_BYTES)
+    for idx in range(open_brace_idx, end_limit):
         ch = buf[idx]
         if in_string:
             if escaped:
@@ -89,8 +93,8 @@ def _extract_balanced_json_object(buf: bytes, open_brace_idx: int) -> bytes | No
         elif ch == 125:  # '}'
             depth -= 1
             if depth == 0:
-                return buf[open_brace_idx : idx + 1]
-    return None
+                return buf[open_brace_idx : idx + 1], idx + 1
+    return None, end_limit
 
 
 class _BoundedStreamBuffer:
@@ -160,8 +164,13 @@ class _BoundedStreamBuffer:
             if id_match is not None:
                 self._last_response_id = id_match.group(1).decode("utf-8", errors="ignore")
 
+        scan_pos = 0  # rebind-ok: single-pass cursor over window
         for match in _USAGE_KEY_RE.finditer(window):
-            raw_usage = _extract_balanced_json_object(window, match.end() - 1)
+            open_idx = match.end() - 1
+            if open_idx < scan_pos:
+                continue
+            raw_usage, next_pos = _extract_balanced_json_object(window, open_idx)
+            scan_pos = next_pos
             if raw_usage is not None:
                 self._last_usage_json = raw_usage
 
@@ -401,7 +410,7 @@ class PassThroughStreamingHandler:
         raw_bytes: list[bytes],  # mutable-ok: downstream logging protocol expects list[bytes]
         log_body: bool,
     ) -> Coroutine[None, None, None]:
-        end_time: Final = datetime.now(timezone.utc)
+        end_time: Final = datetime.now(tz=start_time.tzinfo)
         if route_streaming_logging is not None:
             return route_streaming_logging(
                 litellm_logging_obj=litellm_logging_obj,

@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Iterator, Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -729,3 +729,55 @@ def test_bounded_stream_buffer_preserves_usage_when_response_completed_exceeds_c
     assert response_obj["id"] == "resp_img_1"
     assert response_obj["model"] == "gpt-5.4"
     assert response_obj["usage"] == {"input_tokens": 120, "output_tokens": 450, "total_tokens": 570}
+
+
+def test_bounded_stream_buffer_usage_scanner_stays_linear_on_nested_usage_keys() -> None:
+    from litellm.proxy.pass_through_endpoints.streaming_handler import _BoundedStreamBuffer
+
+    buf: Final = _BoundedStreamBuffer(max_bytes=256)
+    nested_noise: Final = (b'"usage":{' * 2000) + (b"}" * 2000)
+    tail_usage: Final = b'data: {"model":"gpt-5.4","usage":{"input_tokens":10,"output_tokens":20}}\n\n'
+    buf.append(nested_noise + tail_usage)
+
+    assert buf.truncated is True
+    lines: Final = PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(buf.to_chunks())
+    parsed_usage: Final = [
+        json.loads(line[len("data: ") :])["usage"] for line in lines if line.startswith("data: ") and '"usage"' in line
+    ]
+    assert parsed_usage[-1] == {"input_tokens": 10, "output_tokens": 20}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tz", [None, timezone.utc])
+async def test_build_stream_logging_coroutine_matches_start_time_tzinfo(tz: timezone | None) -> None:
+    start_time: Final = datetime(2026, 1, 1, 0, 0, 0, tzinfo=tz)
+    observed: list[datetime] = []
+
+    async def _capture_route(
+        *,
+        litellm_logging_obj: object,
+        passthrough_success_handler_obj: object,
+        url_route: str,
+        request_body: object,
+        endpoint_type: EndpointType,
+        start_time: datetime,
+        raw_bytes: list[bytes],
+        end_time: datetime,
+    ) -> None:
+        observed.append(end_time)
+
+    coro: Final = PassThroughStreamingHandler._build_stream_logging_coroutine(
+        route_streaming_logging=_capture_route,  # pyright: ignore[reportArgumentType]  # test double
+        litellm_logging_obj=MagicMock(),
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="https://upstream.test/stream",
+        request_body={},
+        endpoint_type=EndpointType.GENERIC,
+        start_time=start_time,
+        raw_bytes=[],
+        log_body=True,
+    )
+    await coro
+    assert len(observed) == 1
+    assert observed[0].tzinfo == start_time.tzinfo
+    assert (observed[0] - start_time).total_seconds() >= 0
