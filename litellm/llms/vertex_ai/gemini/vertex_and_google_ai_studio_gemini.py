@@ -3522,6 +3522,7 @@ class VertexLLM(VertexBase):
             vertex_project=vertex_project,
             vertex_location=vertex_location,
             vertex_auth_header=auth_header,
+            stream=stream is True,
         )
 
         ## LOGGING
@@ -3623,6 +3624,7 @@ class VertexLLM(VertexBase):
             vertex_project=vertex_project,
             vertex_location=vertex_location,
             vertex_auth_header=auth_header,
+            stream=stream is True,
         )
 
         _async_client_params: Final = {}
@@ -3805,6 +3807,7 @@ class VertexLLM(VertexBase):
             vertex_project=vertex_project,
             vertex_location=vertex_location,
             vertex_auth_header=auth_header,
+            stream=stream is True,
         )
 
         ## LOGGING
