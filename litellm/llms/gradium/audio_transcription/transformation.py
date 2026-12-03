@@ -134,7 +134,22 @@ class _Chunk:
     stream_id: int
 
 
-_SENTENCE_ENDINGS: Final = (".", "?", "!", "\u2026", "\u3002", "\uff1f", "\uff01")
+_PHRASE_ENDINGS: Final = (
+    ".",
+    "?",
+    "!",
+    ",",
+    ";",
+    ":",
+    "\u2026",
+    "\u3001",
+    "\u3002",
+    "\uff01",
+    "\uff0c",
+    "\uff1a",
+    "\uff1b",
+    "\uff1f",
+)
 
 
 def _with_stop(later_stops: Mapping[int, float], message: _Message) -> Mapping[int, float]:
@@ -165,7 +180,7 @@ def _opens_segment(chunks: Sequence[_Chunk], index: int) -> bool:
     if index == 0:
         return True
     previous: Final = chunks[index - 1]
-    return previous.text.endswith(_SENTENCE_ENDINGS) or previous.stream_id != chunks[index].stream_id
+    return previous.text.endswith(_PHRASE_ENDINGS) or previous.stream_id != chunks[index].stream_id
 
 
 def _segment(segment_id: int, chunks: Sequence[_Chunk]) -> _Segment:
@@ -178,6 +193,8 @@ def _segment(segment_id: int, chunks: Sequence[_Chunk]) -> _Segment:
 
 
 def _segments(chunks: Sequence[_Chunk]) -> tuple[_Segment, ...]:
+    if not chunks:
+        return ()
     starts: Final = tuple(index for index in range(len(chunks)) if _opens_segment(chunks, index))
     return tuple(
         _segment(segment_id, chunks[start:end])
@@ -530,17 +547,15 @@ class GradiumAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             raw_response.request.content
         )
         billed_seconds: Final = _metered_seconds(messages) or audio_seconds
-        return TranscriptionResponse(
-            text=" ".join(segment.text for segment in segments),
-            segments=tuple(segment.model_dump() for segment in segments),
-            words=_words(chunks),
-            duration=audio_seconds,
-            usage=(
-                TranscriptionUsageDurationObject(type="duration", seconds=billed_seconds)
-                if billed_seconds is not None
-                else None
-            ),
-        )
+        response: Final = TranscriptionResponse(text=" ".join(segment.text for segment in segments))
+        response["segments"] = tuple(segment.model_dump() for segment in segments)
+        response["words"] = _words(chunks)
+        response["duration"] = audio_seconds
+        if audio_seconds:
+            response.usage = TranscriptionUsageDurationObject(type="duration", seconds=audio_seconds)
+        if billed_seconds is not None:
+            response.set_audio_transcription_billed_seconds(billed_seconds)
+        return response
 
     @staticmethod
     def _raw_audio_seconds(request: httpx.Request) -> float | None:

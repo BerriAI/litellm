@@ -155,7 +155,7 @@ def test_gives_every_word_of_a_chunk_gradium_times_as_one_the_chunks_timing(grad
     )
 
 
-def test_groups_the_chunks_gradium_times_into_one_segment_per_sentence(gradium_asr: respx.Route):
+def test_groups_the_chunks_gradium_times_into_one_segment_per_phrase(gradium_asr: respx.Route):
     """Gradium times about one word per chunk, while OpenAI callers read a segment as a phrase they can caption."""
     gradium_asr.mock(
         return_value=httpx.Response(
@@ -170,8 +170,10 @@ def test_groups_the_chunks_gradium_times_into_one_segment_per_sentence(gradium_a
                     {"type": "end_text", "stop_s": 1.7},
                     {"type": "text", "text": " are you?", "start_s": 1.8},
                     {"type": "end_text", "stop_s": 2.4},
-                    {"type": "text", "text": " Fine", "start_s": 3.0},
+                    {"type": "text", "text": " Fine,", "start_s": 3.0},
                     {"type": "end_text", "stop_s": 3.3},
+                    {"type": "text", "text": " thanks", "start_s": 3.4},
+                    {"type": "end_text", "stop_s": 3.8},
                     {"type": "end_of_stream"},
                 )
             ),
@@ -180,13 +182,40 @@ def test_groups_the_chunks_gradium_times_into_one_segment_per_sentence(gradium_a
 
     response: Final = _transcribe(response_format="verbose_json")
 
-    assert response.text == "Hello world. How are you? Fine"
+    assert response.text == "Hello world. How are you? Fine, thanks"
     assert response.get("segments") == (
         {"id": 0, "start": 0.0, "end": 0.8, "text": "Hello world."},
         {"id": 1, "start": 1.5, "end": 2.4, "text": "How are you?"},
-        {"id": 2, "start": 3.0, "end": 3.3, "text": "Fine"},
+        {"id": 2, "start": 3.0, "end": 3.3, "text": "Fine,"},
+        {"id": 3, "start": 3.4, "end": 3.8, "text": "thanks"},
     )
-    assert [word["word"] for word in response.get("words")] == ["Hello", "world.", "How", "are", "you?", "Fine"]
+    assert [word["word"] for word in response.get("words")] == [
+        "Hello", "world.", "How", "are", "you?", "Fine,", "thanks"
+    ]
+
+
+def test_returns_an_empty_transcript_billed_like_gradium_for_audio_without_speech(gradium_asr: respx.Route):
+    """Gradium answers silence with a full stream and no text, and still charges for the audio it processed."""
+    gradium_asr.mock(
+        return_value=httpx.Response(
+            200,
+            text=_ndjson(
+                (
+                    {"type": "ready"},
+                    {"type": "step", "total_duration_s": 0.0},
+                    {"type": "step", "total_duration_s": 2.96},
+                    {"type": "end_of_stream"},
+                )
+            ),
+        )
+    )
+
+    response: Final = _transcribe(response_format="verbose_json")
+
+    assert response.text == ""
+    assert response.get("segments") == ()
+    assert response.get("words") == ()
+    assert response._hidden_params["response_cost"] == pytest.approx(4 * _per_second_rate("default"))
 
 
 def test_matches_each_segment_end_to_its_own_stream(gradium_asr: respx.Route):
@@ -384,7 +413,7 @@ def test_bills_the_seconds_gradium_meters_after_its_last_step(
 
     response: Final = _transcribe(model="gradium/stt-translate")
 
-    assert response.usage is not None and response.usage.seconds == metered_seconds
+    assert response.usage is not None and response.usage.seconds == pytest.approx(3.0)
     assert response.get("duration") == pytest.approx(3.0)
     assert response._hidden_params["response_cost"] == pytest.approx(
         metered_seconds * _per_second_rate("stt-translate")
