@@ -1,6 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
+from litellm.models.team import LiteLLM_ModelTable
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
     LiteLLM_ObjectPermissionTable,
@@ -10,7 +11,6 @@ from litellm.proxy._types import (
     Member,
     UserAPIKeyAuth,
 )
-from litellm.models.team import LiteLLM_ModelTable
 from litellm.proxy.auth.team_grants import team_grants, team_model_aliases
 
 TEAM_ID = "team-grants"

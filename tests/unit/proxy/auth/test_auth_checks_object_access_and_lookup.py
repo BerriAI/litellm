@@ -507,6 +507,54 @@ async def test_can_user_call_model_no_default_models_returns_forbidden():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delegated,user_models,model,allowed",
+    [
+        (True, ["model-a"], "model-a", True),
+        (True, ["model-a"], "model-b", False),
+        (True, ["no-default-models", "model-a"], "model-b", False),
+        (True, ["no-default-models"], "model-b", True),
+        (False, ["model-a"], "model-b", True),
+    ],
+)
+async def test_only_delegated_team_requests_intersect_user_models(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    delegated: bool,
+    user_models: list[str],
+    model: str,
+    allowed: bool,
+) -> None:
+    cache = UserApiKeyCache()
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    token = UserAPIKeyAuth(user_id="user", team_id="selected-team", user_role=LitellmUserRoles.INTERNAL_USER)
+    token.requires_delegated_model_scope = delegated
+    request = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
+
+    check = common_checks(
+        request_body={"model": model},
+        team_object=LiteLLM_TeamTable(team_id="selected-team", models=["model-a", "model-b"]),
+        user_object=LiteLLM_UserTable(user_id="user", models=user_models, user_role=LitellmUserRoles.INTERNAL_USER),
+        end_user_object=None,
+        global_proxy_spend=None,
+        general_settings={},
+        route="/v1/chat/completions",
+        llm_router=None,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=cache),
+        valid_token=token,
+        request=request,
+        skip_budget_checks=True,
+    )
+    if allowed:
+        assert await check is True
+    else:
+        with pytest.raises(ModelAccessDeniedProxyException) as error:
+            await check
+        assert error.value.code == "403"
+
+
+@pytest.mark.asyncio
 async def test_can_key_call_model_all_team_models_uses_team_allowlist():
     from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.auth.auth_checks import can_key_call_model

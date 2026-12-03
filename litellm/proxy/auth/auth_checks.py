@@ -1625,6 +1625,21 @@ async def common_checks(
         proxy_logging_obj=proxy_logging_obj,
     )
 
+    if (
+        _model
+        and team_object is not None
+        and user_object is not None
+        and valid_token is not None
+        and valid_token.requires_delegated_model_scope
+    ):
+        can_object_call_model(
+            model=_model,
+            llm_router=llm_router,
+            models=[name for name in user_object.models if name != SpecialModelNames.no_default_models.value],
+            team_id=team_object.team_id,
+            object_type="user",
+        )
+
     ## 2.1 If user can call model (if personal key)
     if (
         _model
