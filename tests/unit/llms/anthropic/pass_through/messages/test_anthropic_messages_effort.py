@@ -379,6 +379,7 @@ def test_clear_thinking_edit_dropped_exactly_when_thinking_is(
             **params,
             "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
         },
+        GenericLiteLLMParams(drop_params=True),
     )
 
     assert ("thinking" in result) is keeps_thinking
@@ -417,11 +418,32 @@ def test_reasoning_effort_none_keeps_clear_thinking_edit_exactly_when_the_model_
         pytest.param({"thinking": {"type": "disabled"}}, id="disabled-thinking"),
     ],
 )
-def test_between_tools_thinking_drops_clear_thinking_edit(params: dict[str, object]) -> None:
+def test_between_tools_thinking_drops_clear_thinking_edit_with_drop_params(params: dict[str, object]) -> None:
     result: Final = _transform(
         "claude-sonnet-5-5",
         {"max_tokens": 8192, **params, "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}},
+        GenericLiteLLMParams(drop_params=True),
     )
 
     assert result["thinking"] == {"type": "between_tools"}
     assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+
+
+@pytest.mark.parametrize(
+    ("model", "params"),
+    [
+        pytest.param("claude-sonnet-4-5", {"reasoning_effort": "none"}, id="reasoning-effort-none"),
+        pytest.param("claude-sonnet-5", {"reasoning_effort": "none"}, id="reasoning-effort-none-disables-thinking"),
+        pytest.param("claude-sonnet-5-5", {"reasoning_effort": "none"}, id="reasoning-effort-none-to-between-tools"),
+        pytest.param("claude-sonnet-5-5", {"thinking": {"type": "disabled"}}, id="disabled-thinking-to-between-tools"),
+    ],
+)
+def test_client_turning_thinking_off_keeps_clear_thinking_edit_without_drop_params(
+    model: str, params: dict[str, object]
+) -> None:
+    result: Final = _transform(
+        model,
+        {"max_tokens": 8192, **params, "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}},
+    )
+
+    assert result["context_management"] == {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}

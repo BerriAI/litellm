@@ -10826,11 +10826,37 @@ def test_map_openai_params_drops_clear_thinking_edit_exactly_when_thinking_is(
         else {**rest, **context_management},
         optional_params={},
         model=model,
-        drop_params=False,
+        drop_params=True,
     )
 
     assert ("thinking" in result) is keeps_thinking
     assert result["context_management"] == {"edits": _edits_for(keeps_thinking)}
+
+
+@pytest.mark.parametrize(
+    ("params", "keeps_edit"),
+    [
+        pytest.param({"thinking": {"type": "adaptive"}, "max_tokens": 1000}, False, id="litellm-drops-unfit-thinking"),
+        pytest.param({"reasoning_effort": "none"}, True, id="client-reasoning-effort-none"),
+        pytest.param({"reasoning_effort": {"effort": "none"}}, True, id="client-reasoning-effort-dict-none"),
+    ],
+)
+def test_map_openai_params_without_drop_params_keeps_the_edit_when_the_client_turned_thinking_off(
+    params: dict[str, object], keeps_edit: bool
+) -> None:
+    result: Final = AnthropicConfig().map_openai_params(
+        non_default_params={
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+            "max_tokens": 8192,
+            **params,
+        },
+        optional_params={},
+        model="claude-haiku-4-5",
+        drop_params=False,
+    )
+
+    assert "thinking" not in result
+    assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
 
 
 @pytest.mark.parametrize(
@@ -10855,6 +10881,33 @@ def test_map_openai_params_keeps_clear_thinking_edit_when_thinking_was_not_dropp
     )
 
     assert result["context_management"] == {"edits": [CLEAR_THINKING_EDIT]}
+
+
+@pytest.mark.parametrize(
+    ("thinking", "drop_params", "keeps_edit"),
+    [
+        pytest.param(None, True, False, id="reasoning-effort-none-with-drop-params"),
+        pytest.param(None, False, True, id="reasoning-effort-none-without-drop-params"),
+        pytest.param({"type": "disabled"}, True, True, id="caller-disabled-thinking-left-as-sent"),
+    ],
+)
+def test_map_openai_params_drops_clear_thinking_edit_for_reasoning_effort_none_only_with_drop_params(
+    thinking: dict[str, str] | None, drop_params: bool, keeps_edit: bool
+) -> None:
+    thinking_or_effort: Final = {"reasoning_effort": "none"} if thinking is None else {"thinking": thinking}
+    result: Final = AnthropicConfig().map_openai_params(
+        non_default_params={
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+            "max_tokens": 8192,
+            **thinking_or_effort,
+        },
+        optional_params={},
+        model="claude-sonnet-5",
+        drop_params=drop_params,
+    )
+
+    assert result["thinking"] == {"type": "disabled"}
+    assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
 
 
 @pytest.mark.parametrize(
@@ -10892,7 +10945,10 @@ def test_transform_request_drops_clear_thinking_edit_with_thinking_for_tool_turn
     assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
 
 
-def test_map_openai_params_drops_clear_thinking_edit_when_reasoning_effort_none_maps_to_between_tools() -> None:
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_map_openai_params_drops_clear_thinking_edit_when_reasoning_effort_none_maps_to_between_tools(
+    drop_params: bool,
+) -> None:
     result: Final = AnthropicConfig().map_openai_params(
         non_default_params={
             "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
@@ -10901,22 +10957,31 @@ def test_map_openai_params_drops_clear_thinking_edit_when_reasoning_effort_none_
         },
         optional_params={},
         model="claude-sonnet-5-5",
-        drop_params=False,
+        drop_params=drop_params,
     )
 
     assert result["thinking"] == {"type": "between_tools"}
-    assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+    assert result["context_management"] == {"edits": _edits_for(not drop_params)}
 
 
 @pytest.mark.parametrize(
-    ("model", "thinking", "keeps_edit"),
+    ("model", "drop_params", "thinking", "keeps_edit"),
     [
-        pytest.param("claude-sonnet-5-5", {"type": "between_tools"}, False, id="disabled-mapped-to-between-tools"),
-        pytest.param("claude-fable-5", None, True, id="disabled-dropped-on-always-on-model"),
+        pytest.param(
+            "claude-sonnet-5-5", True, {"type": "between_tools"}, False, id="disabled-mapped-to-between-tools"
+        ),
+        pytest.param(
+            "claude-sonnet-5-5",
+            False,
+            {"type": "between_tools"},
+            True,
+            id="disabled-mapped-to-between-tools-without-drop-params",
+        ),
+        pytest.param("claude-fable-5", True, None, True, id="disabled-dropped-on-always-on-model"),
     ],
 )
 def test_transform_request_drops_clear_thinking_edit_when_disabled_thinking_maps_to_between_tools(
-    model: str, thinking: dict[str, str] | None, keeps_edit: bool
+    model: str, drop_params: bool, thinking: dict[str, str] | None, keeps_edit: bool
 ) -> None:
     result: Final = AnthropicConfig().transform_request(
         model=model,
@@ -10926,7 +10991,7 @@ def test_transform_request_drops_clear_thinking_edit_when_disabled_thinking_maps
             "thinking": {"type": "disabled"},
             "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
         },
-        litellm_params={},
+        litellm_params={"drop_params": drop_params},
         headers={},
     )
 

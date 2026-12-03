@@ -2060,8 +2060,10 @@ def drop_clear_thinking_edits_for_model(
     model: str,
     custom_llm_provider: str,
 ) -> None:
-    if _thinking_keeps_clear_thinking_edits(params, model, custom_llm_provider) or not drop_clear_thinking_edits(
-        params
+    if (
+        not _has_clear_thinking_edit(params)
+        or _thinking_keeps_clear_thinking_edits(params, model, custom_llm_provider)
+        or not drop_clear_thinking_edits(params)
     ):
         return
     litellm.verbose_logger.warning(
@@ -2092,7 +2094,7 @@ def drop_clear_thinking_edits_for_dropped_thinking(
     model: str,
     custom_llm_provider: str,
 ) -> None:
-    if _effort_decides_thinking(params, model, custom_llm_provider):
+    if not _has_clear_thinking_edit(params) or _effort_decides_thinking(params, model, custom_llm_provider):
         return
     drop_clear_thinking_edits_for_model(params, model, custom_llm_provider)
 
