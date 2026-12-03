@@ -15,6 +15,7 @@ from typing import Final, Literal, cast
 
 import httpx
 from openai import AsyncOpenAI, OpenAI
+from pydantic import TypeAdapter
 
 # Type aliases for provider parameters
 FileCreateProvider = Literal[
@@ -114,6 +115,7 @@ openai_files_instance: Final = OpenAIFilesAPI()
 azure_files_instance: Final = AzureOpenAIFilesAPI()
 bedrock_files_instance: Final = BedrockFilesHandler()
 xai_batch_results_instance: Final = XAIBatchesHandler()
+_LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 #################################################
 
 
@@ -382,9 +384,7 @@ def file_retrieve(
             timeout = 600.0
 
         _is_async: Final = kwargs.pop("is_async", False) is True
-        litellm_params_dict: Final[dict[str, object]] = get_litellm_params(  # mutable-ok: provider config sets api_key
-            **kwargs
-        )
+        litellm_params_dict: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
 
         if custom_llm_provider == LlmProviders.XAI.value and is_xai_batch_results_id(file_id):
             response = xai_batch_results_instance.batch_results_file(  # rebind-ok: shares the result slot with the provider branches below
@@ -424,6 +424,7 @@ def file_retrieve(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 file_id=file_id,
+                client=_openai_client_of(kwargs.get("client")),
                 litellm_params=litellm_params_dict,
             )
         else:
@@ -734,9 +735,7 @@ def file_list(
             timeout = 600.0
 
         _is_async: Final = kwargs.pop("is_async", False) is True
-        litellm_params_dict: Final[dict[str, object]] = get_litellm_params(  # mutable-ok: provider config sets api_key
-            **kwargs
-        )
+        litellm_params_dict: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
 
         # Check if provider has a custom files config (e.g., Manus, Bedrock, Vertex AI)
         provider_config: Final = ProviderConfigManager.get_provider_files_config(
@@ -806,6 +805,7 @@ def file_list(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 purpose=purpose,
+                client=_openai_client_of(kwargs.get("client")),
                 litellm_params=litellm_params_dict,
             )
         else:

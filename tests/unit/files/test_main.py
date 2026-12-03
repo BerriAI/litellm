@@ -554,3 +554,42 @@ async def test_azure_file_reads_authenticate_with_entra_credentials_passed_as_kw
 
     assert file_ids == ("file-abc123",)
     assert {call.request.headers["authorization"] for call in azure_route.calls} == {f"Bearer {bearer_token}"}
+
+
+@pytest.mark.parametrize("operation, path, answer", _AZURE_FILE_READS)
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_azure_file_reads_go_through_the_client_the_caller_passed(
+    sync_mode: bool,
+    operation: str,
+    path: str,
+    answer: Mapping[str, object],
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for env_var in _AZURE_CREDENTIAL_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = f"https://caller-client-{request.node.callspec.id.lower()}.openai.azure.test"
+    azure_route: Final = respx_mock.get(f"{api_base}{path}", params={"api-version": _AZURE_FILES_API_VERSION}).respond(
+        200, json=answer
+    )
+    client_class: Final = openai.AzureOpenAI if sync_mode else openai.AsyncAzureOpenAI
+    caller_client: Final = client_class(
+        api_key="caller-client-key", api_version=_AZURE_FILES_API_VERSION, azure_endpoint=api_base
+    )
+
+    file_ids: Final = await _read_azure_files(
+        operation,
+        sync_mode,
+        {
+            "custom_llm_provider": "azure",
+            "api_base": api_base,
+            "api_version": _AZURE_FILES_API_VERSION,
+            "api_key": "litellm-built-client-key",
+            "client": caller_client,
+        },
+    )
+
+    assert file_ids == ("file-abc123",)
+    assert {call.request.headers["api-key"] for call in azure_route.calls} == {"caller-client-key"}
