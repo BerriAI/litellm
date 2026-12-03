@@ -9492,3 +9492,83 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
         if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
     ]
     assert outputs == expected
+
+
+@pytest.mark.parametrize(
+    ("input_items", "expected_outputs"),
+    (
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_output("stale"), _shell_output("a")],
+            [("tool", "output of a"), ("user", "output of stale")],
+            id="stale_output_before_the_answer",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _heartbeat_output(None), _shell_output("a")],
+            [("tool", "output of a"), ("user", _HEARTBEAT)],
+            id="heartbeat_before_the_answer",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_call("b"), _shell_output("a"), _heartbeat_output(None)]
+            + [_shell_output("stale"), _shell_output("b")],
+            [("tool", "output of a"), ("tool", "output of b"), ("user", _HEARTBEAT), ("user", "output of stale")],
+            id="unpaired_outputs_between_two_answers_keep_their_order",
+        ),
+    ),
+)
+def test_an_unpaired_tool_output_reaches_the_model_after_the_tool_results_of_its_turn(
+    input_items: list[dict[str, object]], expected_outputs: list[tuple[str, str]]
+) -> None:
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=cast(ResponseInputParam, input_items),
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    assert _roles_and_texts(chat_request["messages"]) == [
+        ("user", "list the files"),
+        ("assistant", ""),
+        *expected_outputs,
+    ]
+
+
+def test_an_unpaired_tool_output_on_a_stored_follow_up_reaches_the_model_after_the_answered_call() -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[
+                {"role": "user", "content": "list the files"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "a", "type": "function", "function": {"name": "shell", "arguments": "{}"}},
+                    ],
+                },
+            ],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(ResponseInputParam, [_shell_output("stale"), _shell_output("a")])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored"},
+        custom_llm_provider="anthropic",
+    )
+
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "list the files"),
+        ("assistant", ""),
+        ("tool", "output of a"),
+        ("user", "output of stale"),
+    ]

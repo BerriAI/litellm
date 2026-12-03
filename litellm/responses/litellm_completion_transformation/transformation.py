@@ -983,6 +983,45 @@ def with_unpaired_tool_outputs_as_user_turns(
     )
 
 
+def _is_tool_output_pair(pair: tuple[object, object]) -> bool:
+    return _message_field(pair[0], "role") == "tool"
+
+
+def _answered_tool_outputs_first(run: Iterable[tuple[object, _MessageT]]) -> tuple[_MessageT, ...]:
+    pairs: Final = tuple(run)
+    return (
+        *(sent for original, sent in pairs if sent is original),
+        *(sent for original, sent in pairs if sent is not original),
+    )
+
+
+def _with_converted_tool_outputs_after_answered_ones(
+    messages: Sequence[object], sent: Sequence[_MessageT]
+) -> tuple[_MessageT, ...]:
+    runs: Final = groupby(zip(messages, sent, strict=True), key=_is_tool_output_pair)
+    return tuple(chain.from_iterable(_answered_tool_outputs_first(run) for _, run in runs))
+
+
+def with_unpaired_tool_outputs_after_answered_ones(
+    messages: Sequence[_MessageT],
+) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
+    return _with_converted_tool_outputs_after_answered_ones(
+        messages, with_unpaired_tool_outputs_as_user_turns(messages)
+    )
+
+
+def with_callless_tool_outputs_after_answered_ones(
+    messages: Sequence[_MessageT],
+) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
+    sent: Final = tuple(
+        _tool_output_as_user_turn(message)
+        if _message_field(message, "role") == "tool" and not _tool_output_call_id(message)
+        else message
+        for message in messages
+    )
+    return _with_converted_tool_outputs_after_answered_ones(messages, sent)
+
+
 def _call_ids_with_a_tool_output(messages: Sequence[object]) -> frozenset[str]:
     return frozenset(filter(None, map(_tool_output_call_id, messages)))
 
@@ -1681,7 +1720,7 @@ class LiteLLMCompletionResponsesConfig:
         converted_messages: Final = (
             input_messages
             if responses_api_request.get("previous_response_id")
-            else with_unpaired_tool_outputs_as_user_turns(input_messages)
+            else with_unpaired_tool_outputs_after_answered_ones(input_messages)
         )
         malformed_field_error: Final = (
             _first_invalid_input_type(
@@ -2031,7 +2070,7 @@ class LiteLLMCompletionResponsesConfig:
         combined_messages = [*leading_system_messages, *session_messages, *marked_request_messages]
 
         combined_messages = list(
-            with_unpaired_tool_outputs_as_user_turns(
+            with_unpaired_tool_outputs_after_answered_ones(
                 LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
                     messages=combined_messages, tools=request_tools
                 )
