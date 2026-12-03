@@ -27,6 +27,7 @@ from litellm.llms.custom_httpx.http_handler import (
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.auth_checks import check_model_access_helper, check_tools_allowlist
+from litellm.proxy.auth.chatgpt_bearer_auth import bind_chatgpt_bearer, chatgpt_bearer
 from litellm.proxy.auth.core import proxy_settings
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -331,11 +332,6 @@ def _gateway_token(request: Request) -> str:
     )
 
 
-def _chatgpt_bearer(request: Request) -> str:
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    return token.strip() if scheme.lower() == "bearer" else ""
-
-
 def _forwarded_headers(request: Request) -> Mapping[str, str]:
     return MappingProxyType({name: value for name, value in request.headers.items() if name in _HEADERS})
 
@@ -343,9 +339,9 @@ def _forwarded_headers(request: Request) -> Mapping[str, str]:
 async def native_turn_serves_through_litellm(
     model: str, llm_router: "Router", request: Request, user_api_key_dict: UserAPIKeyAuth
 ) -> bool:
-    chatgpt_bearer: Final = _chatgpt_bearer(request)
+    bearer: Final = chatgpt_bearer(request)
     gateway_token: Final = _gateway_token(request)
-    if not chatgpt_bearer or not gateway_token or hmac.compare_digest(chatgpt_bearer.encode(), gateway_token.encode()):
+    if not bearer or not gateway_token or hmac.compare_digest(bearer.encode(), gateway_token.encode()):
         return False
     return await _serves_through_litellm(
         model,
@@ -650,6 +646,7 @@ async def _catalog(
     caller: str,
     headers: Mapping[str, str],
     cache: _SharedCache,
+    gateway_token: str,
 ) -> Response:
     from litellm.proxy.proxy_server import llm_router
 
@@ -661,6 +658,7 @@ async def _catalog(
         custom_llm_provider=_CHATGPT_PROVIDER,
         upstream_headers_filter=lambda _: headers,
     )
+    await bind_chatgpt_bearer(request, gateway_token, user_api_key_dict, upstream.status_code)
     if upstream.status_code != 200 or isinstance(upstream, StreamingResponse):
         return upstream
     upstream_body: Final = bytes(upstream.body)
@@ -694,6 +692,7 @@ async def _responses(
     caller: str,
     headers: Mapping[str, str],
     cache: _SharedCache,
+    gateway_token: str,
 ) -> object:
     from litellm.proxy.proxy_server import llm_router
 
@@ -721,6 +720,7 @@ async def _responses(
         custom_llm_provider=_CHATGPT_PROVIDER,
         upstream_headers_filter=lambda _: headers,
     )
+    await bind_chatgpt_bearer(request, gateway_token, user_api_key_dict, upstream.status_code)
     upstream_models_etag: Final = upstream.headers.get(_MODELS_ETAG_HEADER)
     if upstream_models_etag is not None:
         upstream.headers[_MODELS_ETAG_HEADER] = await _key_models_etag(
@@ -763,19 +763,19 @@ async def codex_passthrough_route(
     if request.method != expected_method:
         raise HTTPException(status_code=405, detail="Method not allowed", headers={"Allow": expected_method})
 
-    chatgpt_bearer: Final = _chatgpt_bearer(request)
+    bearer: Final = chatgpt_bearer(request)
     gateway_token: Final = _gateway_token(request)
-    if not chatgpt_bearer or not gateway_token:
+    if not bearer or not gateway_token:
         raise HTTPException(
             status_code=401,
             detail="Send the ChatGPT bearer in Authorization and the LiteLLM key in x-litellm-api-key",
         )
-    if hmac.compare_digest(chatgpt_bearer.encode(), gateway_token.encode()):
+    if hmac.compare_digest(bearer.encode(), gateway_token.encode()):
         raise HTTPException(status_code=401, detail="ChatGPT and LiteLLM credentials must be separate")
 
     headers: Final = _forwarded_headers(request)
     caller: Final = _models_etag_caller(user_api_key_dict, gateway_token)
     access: Final = _litellm_responses_access(user_api_key_dict, request)
     if endpoint == "models":
-        return await _catalog(request, user_api_key_dict, access, caller, headers, cache)
-    return await _responses(request, fastapi_response, user_api_key_dict, access, caller, headers, cache)
+        return await _catalog(request, user_api_key_dict, access, caller, headers, cache, gateway_token)
+    return await _responses(request, fastapi_response, user_api_key_dict, access, caller, headers, cache, gateway_token)

@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from typing import Final
+from unittest.mock import AsyncMock
 
 import httpx
 import jwt
@@ -488,6 +489,31 @@ def test_litellm_model_on_native_route_streams_like_v1_without_chatgpt_credentia
     assert native_route == v1_route == "/v1/responses"
     assert _CHATGPT_JWT not in native_call
     assert "account-a" not in native_call
+
+
+def test_litellm_model_success_does_not_bind_chatgpt_bearer(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    mixed_router: Router,
+    restricted_key: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database: Final = prisma_with_empty_config()
+    database.writer_db.execute_raw = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    key: Final = restricted_key(["open-weights"])
+    _account_catalog(respx_mock)
+    chatgpt: Final = _chatgpt_responses(respx_mock)
+    provider: Final = _open_weights_provider(respx_mock)
+    response: Final = client.post(
+        "/backend-api/codex/responses",
+        json={"model": "open-weights", "input": "Say hi", "store": False},
+        headers={**_ACCOUNT_HEADERS, "x-litellm-api-key": key},
+    )
+    assert response.status_code == 200, response.text
+    assert provider.called
+    assert not chatgpt.called
+    database.writer_db.execute_raw.assert_not_awaited()
 
 
 def test_litellm_model_on_native_route_keeps_chatgpt_credentials_out_of_hook_raw_headers(
