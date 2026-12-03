@@ -6701,6 +6701,14 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 管理 API：`/admin/v1/shadow-evals`（start、list、get、stop），校验规则逐条对等。RBAC：全局路由器需 platform_admin，组织私有路由器需 org_admin；目标必须在其管理范围内。
   - 汇总（按 tier、模型、leg、路由器）在读取时从 attempts 计算（对等）。
 
+**实现回写（2026-12-03，shadow-eval-consumer，P9 Task 46 执行半）**
+- 消费者 `smart_router_shadow_eval` 只处理 `origin = user`、已结算、LLM 明细的 `usage` 事件；活动 leg 每 10 s 读一次（连续 3 次读取失败后丢弃，宁可停止采样也不为可能已停止的任务继续）。采样公式只有一处实现，管道暂存与消费者共用。转发 leg 重放"候选路由器都没有服务过"的请求（受 `models` 过滤），经每个候选路由器各一臂；反向 leg 重放"其路由器服务过"的请求，用 `baseline_model` 一臂。
+- 漏斗：`not_sampled` 同时计入方向、路由器或模型过滤不适用于该请求的 leg（**[设计方决定]**）；暂存正文缺失、过期、租户不符、账本无计费范围、被预算拒绝都计 `withheld`；流式、无可判回复、托管 web search 在暂存时标为 `Unjudgeable`，计 `unjudgeable`；每实例并发上限溢出计 `shed`。各实例内存累加、每 10 s 加到漏斗行（加法可交换，不选主）。
+- 暂存：管道在调用前取走请求（调用会消耗请求），调用结束后在独立任务中封装并写入 Redis（团队 DEK，AAD 绑定组织、团队、请求），键 `lgw:shs:{org:<id>}:<request>`，TTL = min(10 分钟, 保留期)；保留期为 0、`no_log`、输入或输出被脱敏、不在采样切片、封装后超过 1 MiB 的请求不暂存。管道自身产生的内部子调用（含重放与 judge）永不暂存。暂存失败不影响调用。
+- 执行：`[smart_routing] shadow_eval_concurrency`（默认 16）与 `shadow_eval_call_timeout`（默认 60 s）；重放与 judge 是被采样请求的子调用，以账本重建的计费主体运行，`origin = shadow_eval | judge`，每次调用经准入并同时受 `budget_accounts(shadow_eval_job)` 的硬限额约束（`JobBudget`，拒绝而非截断）；被预算拒绝的调用不写 attempt 行、计 `withheld`。没有上报成本的调用记为 error attempt（`cost_unreported`），不按 0 计。judge 温度 0、`max_tokens` 4096、严格 `{preference, confidence}`，A/B 随机交换后还原；无法解析记 error attempt 并保留已花费的成本。`shadow_eval_attempts` 对 `(job_id, request_id, router_group_id)` 唯一，同一臂不重复写。
+- 收尾任务 `shadow_eval_close`：每分钟（§8.16 表原为每小时，改为每分钟以便预算耗尽的 leg 及时释放目标与方向），`admin_only`，经 `leader_epoch` 围栏；Redis 暂存正文各自 10 分钟到期，不需要清理。
+- **DESIGN-GAP**：重放的计费主体由账本重建（组织、团队、项目、key 谱系限额），不含 key 自身的模型允许列表，所以重放不受它限制；`real_classifier_cost` 与 `shadow_classifier_cost` 可空，分类器没有上报成本时为空而不是 0，影子臂的分类器成本记在该臂的子调用下、不单独拆出。
+
 **其他 auto_router 管理路由**
 - `POST /auto_router/validate_complexity_router_config`：domain 校验，返回逐项错误。
 - `POST /auto_router/test_routing`：dry-run，执行 ⓪ 但不调用目标组（旧 dry-run 不派生 savings baseline，`derive_savings_baseline=False`）。分类器子调用照常计费并计入调用者。
