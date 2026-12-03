@@ -18,6 +18,7 @@ from litellm.types.proxy.policy_engine import (
     PolicyAttachmentDBResponse,
     PolicyMatchContext,
 )
+from litellm.types.proxy.policy_engine.pipeline_types import VALID_PIPELINE_MODES
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -54,6 +55,10 @@ def _attachment_sort_key(attachment: PolicyAttachment) -> tuple[int, int, int, i
     if attachment.priority is not None:
         return (0, attachment.priority, *specificity)
     return (1, 0, *specificity)
+
+
+def _every_hook(_policy_name: str) -> frozenset[str]:
+    return VALID_PIPELINE_MODES
 
 
 class AttachmentRegistry:
@@ -129,6 +134,7 @@ class AttachmentRegistry:
         self,
         context: PolicyMatchContext,
         policy_applies: Callable[[str], bool] | None = None,
+        policy_hooks: Callable[[str], frozenset[str]] | None = None,
     ) -> list[str]:
         """
         Get list of policy names attached to the given context.
@@ -136,16 +142,20 @@ class AttachmentRegistry:
         Args:
             context: The request context to match against
             policy_applies: Optional predicate; attachments whose policy does not apply are ignored
+            policy_hooks: Optional lookup of the hooks each policy runs on; without it every policy claims every hook
 
         Returns:
             List of policy names that are attached to matching scopes
         """
-        return [r["policy_name"] for r in self.get_attached_policies_with_reasons(context, policy_applies)]
+        return [
+            r["policy_name"] for r in self.get_attached_policies_with_reasons(context, policy_applies, policy_hooks)
+        ]
 
     def get_attached_policies_with_reasons(
         self,
         context: PolicyMatchContext,
         policy_applies: Callable[[str], bool] | None = None,
+        policy_hooks: Callable[[str], frozenset[str]] | None = None,
     ) -> list[PolicyAttachmentMatch]:
         """
         Get list of policy names and match reasons for the given context.
@@ -153,18 +163,26 @@ class AttachmentRegistry:
         Returns a list of dicts with 'policy_name' and 'matched_via' keys.
         The 'matched_via' describes which dimension caused the match.
         Attachments whose policy fails `policy_applies` are dropped before defaults are considered.
+        A default attachment is dropped only when a matching non-default attachment runs on one of its hooks.
         """
         from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
 
+        hooks_of: Final = policy_hooks or _every_hook
         in_scope: Final = tuple(
             attachment
             for attachment in self._attachments
             if PolicyMatcher.scope_matches(scope=attachment.to_policy_scope(), context=context)
             and (policy_applies is None or policy_applies(attachment.policy))
         )
-        non_default: Final = tuple(attachment for attachment in in_scope if not attachment.default)
+        claimed_hooks: Final = frozenset[str]().union(
+            *(hooks_of(attachment.policy) for attachment in in_scope if not attachment.default)
+        )
         matching_attachments: Final = sorted(
-            non_default or tuple(attachment for attachment in in_scope if attachment.default),
+            (
+                attachment
+                for attachment in in_scope
+                if not attachment.default or hooks_of(attachment.policy).isdisjoint(claimed_hooks)
+            ),
             key=_attachment_sort_key,
         )
         broadest_attachment_by_policy: Final = MappingProxyType(

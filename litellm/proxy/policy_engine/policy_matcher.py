@@ -7,13 +7,14 @@ apply to a given request based on team alias, key alias, and model.
 Policies are matched via policy_attachments which define WHERE each policy applies.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
 from litellm.types.proxy.policy_engine import Policy, PolicyMatchContext, PolicyScope
+from litellm.types.proxy.policy_engine.pipeline_types import VALID_PIPELINE_MODES
 
 
 class PolicyMatcher:
@@ -115,7 +116,10 @@ class PolicyMatcher:
             verbose_proxy_logger.debug("AttachmentRegistry not initialized, returning empty list")
             return []
 
-        return registry.get_attached_policies(context, PolicyMatcher.policy_applies(context))
+        policies: Final = PolicyMatcher._registry_policies()
+        return registry.get_attached_policies(
+            context, PolicyMatcher.policy_applies(context, policies), PolicyMatcher.policy_hooks(policies)
+        )
 
     @staticmethod
     def get_matching_policies_from_registry(
@@ -162,6 +166,22 @@ class PolicyMatcher:
             return bool(applying)
 
         return applies
+
+    @staticmethod
+    def policy_hooks(policies: Mapping[str, Policy] | None = None) -> Callable[[str], frozenset[str]]:
+        """
+        Lookup of the hooks a policy runs on: its pipeline's mode, or every hook for a policy
+        without a pipeline or missing from `policies`.
+        """
+        resolved: Final = policies if policies is not None else PolicyMatcher._registry_policies()
+
+        def hooks(policy_name: str) -> frozenset[str]:
+            policy: Final = resolved.get(policy_name)
+            if policy is None or policy.pipeline is None:
+                return VALID_PIPELINE_MODES
+            return frozenset({policy.pipeline.mode})
+
+        return hooks
 
     @staticmethod
     def _applying_chain_members(

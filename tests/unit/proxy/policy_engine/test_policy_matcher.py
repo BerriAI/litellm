@@ -258,6 +258,31 @@ def _inherited_registries(monkeypatch, parent_condition=None):
     return policies
 
 
+def _pipeline_registries(monkeypatch):
+    policies = PolicyRegistry()
+    policies.load_policies(
+        {
+            "default-output": {
+                "guardrails": {"add": ["output-scan"]},
+                "pipeline": {"mode": "post_call", "steps": [{"guardrail": "output-scan"}]},
+            },
+            "custom-input": {
+                "guardrails": {"add": ["custom-input-scan"]},
+                "pipeline": {"mode": "pre_call", "steps": [{"guardrail": "custom-input-scan"}]},
+            },
+        }
+    )
+    attachments = AttachmentRegistry()
+    attachments.load_attachments(
+        [
+            {"policy": "default-output", "scope": "*", "default": True},
+            {"policy": "custom-input", "tags": ["custom"]},
+        ]
+    )
+    monkeypatch.setattr(policy_registry_module, "get_policy_registry", lambda: policies)
+    monkeypatch.setattr(attachment_registry_module, "get_attachment_registry", lambda: attachments)
+
+
 class TestGetMatchingPoliciesFallback:
     def test_condition_failing_opt_in_falls_back_to_default(self, monkeypatch):
         _global_registries(monkeypatch)
@@ -270,6 +295,12 @@ class TestGetMatchingPoliciesFallback:
         context = PolicyMatchContext(team_alias="t", key_alias="k", model="claude-haiku", tags=["opt-in"])
 
         assert PolicyMatcher.get_matching_policies(context=context) == ["guardrail-x"]
+
+    def test_default_post_call_pipeline_survives_a_pre_call_opt_in(self, monkeypatch):
+        _pipeline_registries(monkeypatch)
+        context = PolicyMatchContext(team_alias="t", key_alias="k", model="gpt-5.5", tags=["custom"])
+
+        assert PolicyMatcher.get_matching_policies(context=context) == ["default-output", "custom-input"]
 
     def test_policy_applies_reads_registry_once(self, monkeypatch):
         policies = _global_registries(monkeypatch)

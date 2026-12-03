@@ -86,7 +86,7 @@ def _retrieval_context(
 
 def _post_call_pipelines_for_context(context: PolicyMatchContext) -> tuple[PolicyPipelines, Mapping[str, str]]:
     matches: Final = get_attachment_registry().get_attached_policies_with_reasons(
-        context, PolicyMatcher.policy_applies(context)
+        context, PolicyMatcher.policy_applies(context), PolicyMatcher.policy_hooks()
     )
     if not matches:
         return (), MappingProxyType({})
