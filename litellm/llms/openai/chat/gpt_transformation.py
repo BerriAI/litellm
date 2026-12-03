@@ -16,7 +16,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
-from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS
+from litellm.constants import OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     drops_unsupported_params,
@@ -255,7 +255,7 @@ def _http_get_with_ssl_verify(url: str, headers: Mapping[str, str], ssl_verify: 
     )
 
     client: Final = get_httpx_client(params={"ssl_verify": ssl_verify})
-    return client.client.get(url=url, headers=headers, timeout=NON_LLM_CONNECTION_TIMEOUT)
+    return client.client.get(url=url, headers=headers, timeout=litellm.request_timeout)
 
 
 class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
@@ -1057,6 +1057,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             return super().discover_models(litellm_params)
         api_key: Final = _litellm_params_str(litellm_params, "api_key")
         api_base: Final = _litellm_params_str(litellm_params, "api_base")
+        resolved_api_base: Final = self.get_api_base(api_base)
         extra_headers: Final = _litellm_params_mapping(litellm_params, "extra_headers") or _litellm_params_mapping(
             litellm_params, "headers"
         )
@@ -1066,15 +1067,15 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         )
         if workload_identity_config is not None:
             return self._fetch_model_ids(
-                api_base=api_base,
+                api_base=resolved_api_base,
                 bearer_token=get_workload_identity_bearer_token(workload_identity_config),
                 extra_headers=extra_headers,
                 ssl_verify=ssl_verify,
             )
         if extra_headers is None and ssl_verify is None:
-            return self.get_models(api_key=api_key, api_base=api_base)
+            return self.get_models(api_key=api_key, api_base=resolved_api_base)
         return self._fetch_model_ids(
-            api_base=self.get_api_base(api_base),
+            api_base=resolved_api_base,
             bearer_token=self.get_api_key(api_key),
             extra_headers=extra_headers,
             ssl_verify=ssl_verify,
@@ -1092,7 +1093,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         response: Final = (
             _http_get_with_ssl_verify(url=url, headers=headers, ssl_verify=ssl_verify)
             if ssl_verify is not None
-            else litellm.module_level_client.get(url=url, headers=headers, timeout=NON_LLM_CONNECTION_TIMEOUT)
+            else litellm.module_level_client.get(url=url, headers=headers)
         )
         if response.status_code != 200:
             raise Exception(f"Failed to get models: {response.text}")

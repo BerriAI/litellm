@@ -3198,3 +3198,21 @@ def test_openai_discover_models_uses_ssl_verify_client_when_configured(
     assert stub_holder[0].params == {"ssl_verify": False}
     assert stub_holder[0].url == "https://gw.test/subpath/v1/models"
     assert dict(stub_holder[0].headers or {}) == {"Authorization": "Bearer gw-key"}
+
+
+@pytest.mark.parametrize("env_var", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+def test_openai_discover_models_asks_the_gateway_set_in_the_env(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, env_var: str
+) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.setenv(env_var, "http://gw.test:8317/gw/v1")
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    models: Final = OpenAIGPTConfig().discover_models({"api_key": "gw-key"})
+
+    assert models == ["gemini-4-example"]
+    assert route.calls.last.request.headers["authorization"] == "Bearer gw-key"

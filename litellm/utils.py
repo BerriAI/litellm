@@ -9860,24 +9860,6 @@ def _resolve_check_provider_endpoint(
     return bool(litellm.check_provider_endpoint)
 
 
-def _resolve_custom_openai_api_base(litellm_params: LiteLLM_Params) -> str | None:
-    from litellm.secret_managers.main import get_secret_str
-
-    raw_api_base: Final = litellm_params.api_base
-    if isinstance(raw_api_base, str) and raw_api_base.strip():
-        return get_secret_str(raw_api_base) if raw_api_base.startswith("os.environ/") else raw_api_base
-    return litellm.api_base or get_secret_str("OPENAI_BASE_URL") or get_secret_str("OPENAI_API_BASE")
-
-
-def _has_custom_openai_api_base(litellm_params: LiteLLM_Params) -> bool:
-    from litellm.llms.openai.common_utils import is_openai_backed_api_base
-
-    resolved_api_base: Final = _resolve_custom_openai_api_base(litellm_params)
-    if not isinstance(resolved_api_base, str) or not resolved_api_base.strip():
-        return False
-    return not is_openai_backed_api_base(resolved_api_base.strip())
-
-
 def get_valid_models(
     check_provider_endpoint: bool | None = None,
     custom_llm_provider: str | None = None,
@@ -9944,8 +9926,6 @@ def get_valid_models(
                         litellm_params,
                     )
                 )
-            elif provider == LlmProviders.OPENAI.value and _has_custom_openai_api_base(litellm_params):
-                continue
             else:
                 valid_models.extend(bundled_provider_models(provider))
 
