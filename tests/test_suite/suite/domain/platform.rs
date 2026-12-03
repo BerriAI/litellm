@@ -256,10 +256,12 @@ fn policy_test_action_requires_org_admin_or_above() {
 }
 
 #[test]
-fn test_action_is_defined_for_policies_only() {
+fn test_action_is_defined_for_policies_and_router_profiles_only() {
+    // A routing test is a dry run of a router profile (user ruling 2026-12-03); every other
+    // resource still has no Test action.
     for resource in NEW_RESOURCES
         .into_iter()
-        .filter(|r| *r != AdminResource::Policies)
+        .filter(|r| !matches!(r, AdminResource::Policies | AdminResource::RouterProfiles))
     {
         assert!(
             !allowed(authorize(
