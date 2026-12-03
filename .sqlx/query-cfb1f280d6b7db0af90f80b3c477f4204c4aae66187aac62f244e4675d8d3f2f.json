@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE shadow_eval_jobs j SET stopped_at = now()\n             WHERE j.stopped_at IS NULL AND (j.ends_at <= now() OR j.id = ANY($1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cfb1f280d6b7db0af90f80b3c477f4204c4aae66187aac62f244e4675d8d3f2f"
+}

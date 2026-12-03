@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE router_profiles SET default_target = $2 WHERE name = $1 AND owner_org IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4295f16a35eec8ffe9fecc324f8e64c1dfb83dad0afa4c82d3e275aabe2b69eb"
+}

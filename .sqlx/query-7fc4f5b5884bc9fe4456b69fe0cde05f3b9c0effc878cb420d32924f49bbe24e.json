@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT settlement_basis::text AS \"basis!\", (agent_target_id IS NOT NULL) AS \"agent!\" FROM spend_events",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "basis!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "agent!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "7fc4f5b5884bc9fe4456b69fe0cde05f3b9c0effc878cb420d32924f49bbe24e"
+}
