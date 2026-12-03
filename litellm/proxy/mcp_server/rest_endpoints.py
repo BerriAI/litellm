@@ -57,6 +57,7 @@ from litellm.proxy.mcp_server.ui_session_utils import (
     acting_user_auth,
     build_effective_auth_contexts,
 )
+from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 from litellm.proxy.mcp_server.utils import (
     MCPMissingUserEnvVarsError,
     add_server_prefix_to_name,
@@ -245,6 +246,8 @@ if MCP_AVAILABLE:
         _UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
         UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES,
         ListedToolsCaller,
+        caller_authorization_fans_out,
+        client_forwarded_authorization_headers,
         global_mcp_server_manager,
     )
     from litellm.proxy.mcp_server.oauth_utils import (
@@ -256,6 +259,7 @@ if MCP_AVAILABLE:
         MCPServer,
         _aggregate_server_key,
         _fire_mcp_tool_call_logging,
+        _get_byok_credential,
         execute_mcp_tool,
         filter_tools_by_allowed_tools,
         filter_tools_by_key_team_permissions,
@@ -495,6 +499,23 @@ if MCP_AVAILABLE:
             for sid in allowed_server_ids
             if _is_v1_resolved_oauth2_server(global_mcp_server_manager.get_mcp_server_by_id(sid))
         }
+
+    def _checked_caller_headers(
+        server: MCPServer,
+        caller_oauth2_headers: Mapping[str, str] | None,
+        raw_headers: Mapping[str, str],
+        user_api_key_dict: UserAPIKeyAuth,
+        scope_servers: Sequence[MCPServer] | None = None,
+    ) -> dict[str, str] | None:  # mutable-ok: extra_headers keeps the plain-dict header contract
+        if (
+            not caller_oauth2_headers
+            or not checks_forwarded_token(server)
+            or caller_authorization_fans_out(server, scope_servers)
+        ):
+            return None
+        return client_forwarded_authorization_headers(
+            server, dict(caller_oauth2_headers), dict(raw_headers), user_api_key_dict
+        )
 
     async def _get_user_oauth_extra_headers(
         server: MCPServer,
@@ -757,10 +778,15 @@ if MCP_AVAILABLE:
         record_listing: bool,
         use_tool_list_cache: bool,
     ) -> list[MCPTool]:
+        mcp_auth_header: Final = (
+            server_auth_header
+            if server_auth_header is not None or not checks_forwarded_token(server)
+            else await _get_byok_credential(server, user_api_key_auth)
+        )
         return list(
             await global_mcp_server_manager.get_tools_from_server(
                 server=server,
-                mcp_auth_header=server_auth_header,
+                mcp_auth_header=mcp_auth_header,
                 extra_headers=extra_headers,
                 add_prefix=False,
                 raw_headers=raw_headers,
@@ -837,20 +863,26 @@ if MCP_AVAILABLE:
     ) -> dict[str, PinnedMCPTool]:
         from litellm.proxy.proxy_server import proxy_logging_obj
 
-        mcp_auth_header, mcp_server_auth_headers, raw_headers, _ = _extract_mcp_headers_from_request(
-            request, user_api_key_dict
+        mcp_auth_header, mcp_server_auth_headers, raw_headers, caller_oauth2_headers = (
+            _extract_mcp_headers_from_request(request, user_api_key_dict)
         )
-        upstream: Final = await _list_server_tools(
-            server.model_copy(update={"pinned_tools": None, "tool_name_to_description": None}),
-            _get_server_auth_header(server, mcp_server_auth_headers, mcp_auth_header),
-            raw_headers,
-            user_api_key_dict,
-            await _get_user_oauth_extra_headers(server, user_api_key_dict),
-            IPAddressUtils.get_mcp_client_ip(request),
-            None,
-            record_listing=False,
-            use_tool_list_cache=False,
-        )
+        try:
+            upstream: Final = await _list_server_tools(
+                server.model_copy(update={"pinned_tools": None, "tool_name_to_description": None}),
+                _get_server_auth_header(server, mcp_server_auth_headers, mcp_auth_header),
+                raw_headers,
+                user_api_key_dict,
+                await _get_user_oauth_extra_headers(server, user_api_key_dict)
+                or _checked_caller_headers(server, caller_oauth2_headers, raw_headers, user_api_key_dict),
+                IPAddressUtils.get_mcp_client_ip(request),
+                None,
+                record_listing=False,
+                use_tool_list_cache=False,
+            )
+        except MCPUpstreamAuthError as e:
+            if not checks_forwarded_token(server):
+                raise
+            raise _relay_upstream_auth_http_exception(e, request) from e
         scan: Final = await scan_tool_descriptions(
             apply_description_overrides(upstream, server),
             server,
@@ -899,6 +931,7 @@ if MCP_AVAILABLE:
         raw_headers_from_request: dict[str, str],
         user_api_key_dict: UserAPIKeyAuth,
         apply_tool_filters: bool = True,
+        caller_oauth2_headers: Mapping[str, str] | None = None,
     ) -> dict[str, object]:
         """Handle tool listing for a single server_id request."""
         # Resolve a server name to its UUID if needed
@@ -951,7 +984,8 @@ if MCP_AVAILABLE:
                 server_auth_header,
                 raw_headers_from_request,
                 user_api_key_dict,
-                extra_headers=user_oauth_extra_headers,
+                extra_headers=user_oauth_extra_headers
+                or _checked_caller_headers(server, caller_oauth2_headers, raw_headers_from_request, user_api_key_dict),
                 apply_tool_filters=apply_tool_filters,
                 client_ip=rest_client_ip,
             )
@@ -1084,8 +1118,8 @@ if MCP_AVAILABLE:
                     "message": "Successfully retrieved tools",
                 }
 
-            mcp_auth_header, mcp_server_auth_headers, raw_headers_from_request, _ = _extract_mcp_headers_from_request(
-                request, user_api_key_dict
+            mcp_auth_header, mcp_server_auth_headers, raw_headers_from_request, caller_oauth2_headers = (
+                _extract_mcp_headers_from_request(request, user_api_key_dict)
             )
 
             auth_contexts: Final = await build_effective_auth_contexts(user_api_key_dict)
@@ -1117,6 +1151,7 @@ if MCP_AVAILABLE:
                     raw_headers_from_request=raw_headers_from_request,
                     user_api_key_dict=user_api_key_dict,
                     apply_tool_filters=apply_tool_filters,
+                    caller_oauth2_headers=caller_oauth2_headers,
                 )
             else:
                 if not allowed_server_ids:
@@ -1166,7 +1201,14 @@ if MCP_AVAILABLE:
                             server_auth_header,
                             raw_headers_from_request,
                             user_api_key_dict,
-                            extra_headers=user_oauth_extra_headers,
+                            extra_headers=user_oauth_extra_headers
+                            or _checked_caller_headers(
+                                server,
+                                caller_oauth2_headers,
+                                raw_headers_from_request,
+                                user_api_key_dict,
+                                scope_servers=queried_servers,
+                            ),
                             apply_tool_filters=apply_tool_filters,
                             client_ip=_rest_client_ip,
                         )
@@ -1725,6 +1767,10 @@ if MCP_AVAILABLE:
                 registration_url=request.registration_url,
                 oauth2_flow=_oauth2_flow,
                 instructions=request.instructions,
+                accepted_audiences=request.accepted_audiences,
+                accepted_scopes=request.accepted_scopes,
+                required_scopes=request.required_scopes,
+                scopes_jwt_field=request.scopes_jwt_field,
             )
 
             stdio_env: Final = global_mcp_server_manager.build_stdio_env(server_model, raw_headers)

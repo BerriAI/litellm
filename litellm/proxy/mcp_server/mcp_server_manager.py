@@ -59,7 +59,7 @@ from mcp.types import (
     ResourceTemplate,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, SecretStr, StrictStr, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Self, assert_never
 
 import litellm
@@ -198,11 +198,14 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
     record_mcp_guardrail_evaluations as _record_mcp_guardrail_evaluations,
 )
 from litellm.proxy.mcp_server.upstream import (
+    check_forwarded_token,
+    format_byok_openapi_auth_header,
     passthrough_token_from_mcp_auth_header,
     prepare_upstream_client,
     resolve_upstream_auth,
     take_forwarded_authorization,
     to_server_spec_fail_closed,
+    warn_if_claims_unenforced,
 )
 from litellm.proxy.mcp_server.utils import (
     MCP_SERVERS_TARGET,
@@ -449,6 +452,10 @@ class MCPServerConfig(TypedDict, total=False):
     token_endpoint_auth_method: MCPTokenEndpointAuthMethod
     scopes: str | Sequence[str]
     dcr_bridge: object
+    accepted_audiences: ReadOnly[_StringList]
+    accepted_scopes: ReadOnly[_StringList]
+    required_scopes: ReadOnly[_StringList]
+    scopes_jwt_field: ReadOnly[object]
     per_server_oauth_discovery: ReadOnly[object]
     extra_headers: _StringList
     allowed_tools: _StringList
@@ -544,6 +551,33 @@ def _config_per_server_oauth_discovery(
             "auth_type oauth2 with oauth2_flow authorization_code and without delegate_auth_to_upstream."
         )
     return enabled
+
+
+def _config_scopes_jwt_field(server_config: MCPServerConfig, server_ref: str) -> str | None:
+    match server_config.get("scopes_jwt_field"):
+        case None | str() as field:
+            return field
+        case other:
+            raise ValueError(
+                f"Invalid config for MCP server '{server_ref}': scopes_jwt_field must be a string (got {other!r})."
+            )
+
+
+_CONFIG_CLAIM_LIST: Final[TypeAdapter[Sequence[str]]] = TypeAdapter(list[StrictStr] | tuple[StrictStr, ...])
+
+
+def _config_claim_list(
+    server_config: MCPServerConfig,
+    field: Literal["accepted_audiences", "accepted_scopes", "required_scopes"],
+    server_ref: str,
+) -> tuple[str, ...]:
+    value: Final = server_config.get(field) or ()
+    try:
+        return tuple(_CONFIG_CLAIM_LIST.validate_python(value, strict=True))
+    except ValidationError as e:
+        raise ValueError(
+            f"Invalid config for MCP server '{server_ref}': {field} must be a list of strings (got {value!r})."
+        ) from e
 
 
 def _pinned_config_server_id(raw_server_id: object, server_name: str) -> str | None:
@@ -1482,18 +1516,7 @@ def _admission_identity(
     return auth.api_key, auth.user_id, auth.team_id, auth.org_id, credential
 
 
-def _format_byok_openapi_auth_header(mcp_server: MCPServer, mcp_auth_header: str) -> str:
-    """Format a raw BYOK credential for OpenAPI tool ``Authorization`` injection.
-
-    A non-BYOK server short-circuits ``_resolve_byok_mcp_auth_header``, so the value here can also
-    be the deprecated global ``x-mcp-auth``, which is a complete header value and would otherwise
-    be given a second scheme.
-    """
-    if mcp_server.auth_type == MCPAuth.api_key:
-        return f"ApiKey {strip_auth_scheme(mcp_auth_header, 'ApiKey')}"
-    if mcp_server.auth_type == MCPAuth.basic:
-        return f"Basic {strip_auth_scheme(mcp_auth_header, 'Basic')}"
-    return f"Bearer {strip_auth_scheme(mcp_auth_header, 'Bearer')}"
+_format_byok_openapi_auth_header: Final = format_byok_openapi_auth_header
 
 
 def _openapi_forwarded_extra_headers(
@@ -1561,13 +1584,13 @@ def resolve_openapi_tool_auth(
             extra_headers=forwarded, static_headers=without_header(per_server, DEFAULT_CREDENTIAL_HEADER)
         )
         if authorization is None:
-            byok: Final = _format_byok_openapi_auth_header(mcp_server, mcp_auth_header) if mcp_auth_header else None
+            byok: Final = format_byok_openapi_auth_header(mcp_server, mcp_auth_header) if mcp_auth_header else None
             return byok, merged, mcp_auth_header
         return authorization, merged, per_server
     if isinstance(per_server, str) and per_server:
         return per_server, forwarded, per_server
     if mcp_auth_header:
-        return _format_byok_openapi_auth_header(mcp_server, mcp_auth_header), forwarded, mcp_auth_header
+        return format_byok_openapi_auth_header(mcp_server, mcp_auth_header), forwarded, mcp_auth_header
     return None, forwarded, None
 
 
@@ -3085,6 +3108,10 @@ class MCPServerManager:
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
                 forward_client_meta=_config_forward_client_meta(server_config, server_name or server_id),
                 dcr_bridge=config_dcr_bridge,
+                accepted_audiences=_config_claim_list(server_config, "accepted_audiences", server_name or server_id),
+                accepted_scopes=_config_claim_list(server_config, "accepted_scopes", server_name or server_id),
+                required_scopes=_config_claim_list(server_config, "required_scopes", server_name or server_id),
+                scopes_jwt_field=_config_scopes_jwt_field(server_config, server_name or server_id),
                 per_server_oauth_discovery=config_per_server_oauth_discovery,
                 # AWS SigV4 fields
                 aws_access_key_id=server_config.get("aws_access_key_id", None),
@@ -3126,6 +3153,7 @@ class MCPServerManager:
             self.assign_unique_short_prefix(new_server)
             _warn_overlapping_tool_policies(new_server)
             _warn_legacy_delegate_auth_if_applicable(new_server, source="config")
+            warn_if_claims_unenforced(new_server)
             _warn_config_id_jag_server_outruns_sso(new_server)
             self.invalidate_server_definition_caches(server_id)
             self.config_mcp_servers[server_id] = new_server
@@ -3657,6 +3685,10 @@ class MCPServerManager:
             delegate_auth_to_upstream=bool(getattr(mcp_server, "delegate_auth_to_upstream", False)),
             oauth_passthrough=bool(getattr(mcp_server, "oauth_passthrough", False)),
             dcr_bridge=getattr(mcp_server, "dcr_bridge", None),
+            accepted_audiences=mcp_server.accepted_audiences,
+            accepted_scopes=mcp_server.accepted_scopes,
+            required_scopes=mcp_server.required_scopes,
+            scopes_jwt_field=mcp_server.scopes_jwt_field,
             per_server_oauth_discovery=bool(getattr(mcp_server, "per_server_oauth_discovery", False)),
             forward_client_meta=bool(getattr(mcp_server, "forward_client_meta", False)),
             created_at=getattr(mcp_server, "created_at", None),
@@ -3718,6 +3750,7 @@ class MCPServerManager:
             events=_stored_events_config(getattr(mcp_server, "events", None)),
         )
         _warn_legacy_delegate_auth_if_applicable(new_server, source="database")
+        warn_if_claims_unenforced(new_server)
         if register_oauth_discovery:
             self._set_oauth_discovery_deferred(
                 new_server.server_id,
@@ -7446,6 +7479,7 @@ class MCPServerManager:
         mcp_auth_header: str | dict[str, str] | None,
         user_api_key_auth: UserAPIKeyAuth | None,
         forwarded_headers: dict[str, str] | None,
+        authorization: str | None = None,
     ) -> tuple[dict[str, str] | None, dict[str, str] | None]:
         """Resolve the gateway-owned upstream credential for a spec_path (OpenAPI) tool call.
 
@@ -7469,6 +7503,7 @@ class MCPServerManager:
         """
         spec: Final = to_server_spec(mcp_server)
         if spec is None:
+            await check_forwarded_token(mcp_server, authorization or take_forwarded_authorization(forwarded_headers)[0])
             if oauth2_headers:
                 return None, forwarded_headers
             stored_headers = await self._resolve_oauth2_headers_for_tool_call(mcp_server, None, user_api_key_auth)
@@ -7659,6 +7694,7 @@ class MCPServerManager:
                 mcp_auth_header=upstream_credential,
                 user_api_key_auth=user_api_key_auth,
                 forwarded_headers=openapi_forwarded_headers,
+                authorization=auth_header_value,
             )
 
             async def _call_openapi_via_handler():
@@ -8299,6 +8335,10 @@ class MCPServerManager:
             delegate_auth_to_upstream=server.delegate_auth_to_upstream,
             oauth_passthrough=getattr(server, "oauth_passthrough", False),
             dcr_bridge=server.dcr_bridge,
+            accepted_audiences=server.accepted_audiences,
+            accepted_scopes=server.accepted_scopes,
+            required_scopes=server.required_scopes,
+            scopes_jwt_field=server.scopes_jwt_field,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             forward_client_meta=server.forward_client_meta,
             is_byok=server.is_byok,

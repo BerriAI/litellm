@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
+from functools import reduce
+from itertools import chain
 from typing import Final
 
 import httpx2
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_NPM_CACHE_DIR, MCP_STDIO_ALLOWED_COMMANDS
-from litellm.mcp_client.client import MCPClient, MCPSigV4Auth
+from litellm.mcp_client.client import MCPClient, MCPSigV4Auth, strip_auth_scheme
 from litellm.proxy._types import MCPTransport, UserAPIKeyAuth
+from litellm.proxy.auth import jwt as proxy_jwt
+from litellm.proxy.auth.core import proxy_settings
+from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.legacy_callbacks import ElicitationCallback, SamplingCallback
 from litellm.proxy.mcp_server.lens import BuiltinLensServer, lens_upstream_auth
 from litellm.proxy.mcp_server.mcp_debug import record_auth_resolution
@@ -95,6 +103,133 @@ def to_server_spec_fail_closed(server: MCPServer) -> ServerSpec | None:
     return spec
 
 
+_OBJECTS: Final = TypeAdapter(list[object])
+_CLAIMS: Final = TypeAdapter(Mapping[str, object])
+_STATIC_AUTHORIZATION_REPLACES_TOKEN: Final = "its static Authorization header replaces the caller's token"
+
+
+def _claim_words(value: object) -> tuple[str, ...]:
+    match value:
+        case str():
+            return tuple(value.split())
+        case list():
+            return tuple(word for word in _OBJECTS.validate_python(value) if isinstance(word, str))
+        case _:
+            return ()
+
+
+def _claim_at(claims: Mapping[str, object], path: str) -> object:
+    if path in claims:
+        return claims[path]
+    *parents, leaf = path.split(".")
+
+    def descend(state: tuple[Mapping[str, object], str], segment: str) -> tuple[Mapping[str, object], str]:
+        scope, pending = state
+        key: Final = f"{pending}.{segment}" if pending else segment
+        nested: Final = scope.get(key)
+        return (_CLAIMS.validate_python(nested), "") if isinstance(nested, Mapping) else (scope, key)
+
+    scope, pending = reduce(descend, parents, (claims, ""))
+    return scope.get(f"{pending}.{leaf}" if pending else leaf)
+
+
+def _granted_scopes(claims: Mapping[str, object], scopes_jwt_field: str | None) -> frozenset[str]:
+    if not scopes_jwt_field:
+        return frozenset(chain.from_iterable(_claim_words(claims.get(claim)) for claim in ("scope", "scp", "roles")))
+    return frozenset(_claim_words(_claim_at(claims, scopes_jwt_field)))
+
+
+def _audiences(server: MCPServer, token: str) -> tuple[str, ...]:
+    if server.accepted_audiences:
+        return server.accepted_audiences
+    claims: Final = proxy_jwt.unverified_claims(token)
+    return _claim_words(claims.get("aud")) if claims else ()
+
+
+async def _verified_claims(
+    server: MCPServer, credential: str | None
+) -> Mapping[str, object] | proxy_jwt.AssertionRejection:
+    if has_header(server.static_headers, DEFAULT_CREDENTIAL_HEADER):
+        return proxy_jwt.AssertionRejection(reason=_STATIC_AUTHORIZATION_REPLACES_TOKEN)
+    scheme, _, token = (credential or "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return proxy_jwt.AssertionRejection(reason="no bearer token")
+    return await proxy_jwt.verify_assertion(proxy_settings(), token, _audiences(server, token), ("exp",))
+
+
+def checks_forwarded_token(server: MCPServer) -> bool:
+    return server.is_client_forwarded_token and _sets_claim_checks(server)
+
+
+def _sets_claim_checks(server: MCPServer) -> bool:
+    return bool(server.accepted_audiences or server.accepted_scopes or server.required_scopes)
+
+
+def _missing_scopes(server: MCPServer, granted: frozenset[str]) -> tuple[str, ...]:
+    missing_required: Final = tuple(scope for scope in server.required_scopes if scope not in granted)
+    no_accepted_scope: Final = bool(server.accepted_scopes) and granted.isdisjoint(server.accepted_scopes)
+    return tuple(dict.fromkeys(missing_required + (server.accepted_scopes if no_accepted_scope else ())))
+
+
+async def _forwarded_token_refusal(server: MCPServer, credential: str | None) -> MCPUpstreamAuthError | None:
+    if not checks_forwarded_token(server):
+        return None
+    verified: Final = await _verified_claims(server, credential)
+    if isinstance(verified, proxy_jwt.AssertionRejection):
+        verbose_proxy_logger.info("MCP server %s refused a forwarded token: %s", server.server_id, verified.reason)
+        return MCPUpstreamAuthError(401, 'Bearer error="invalid_token"', server.name, server_id=server.server_id)
+    missing: Final = _missing_scopes(server, _granted_scopes(verified, server.scopes_jwt_field))
+    if not missing:
+        return None
+    verbose_proxy_logger.info("MCP server %s refused a forwarded token missing scopes %s", server.server_id, missing)
+    return MCPUpstreamAuthError(403, None, server.name, required_scope=" ".join(missing), server_id=server.server_id)
+
+
+async def check_forwarded_token(server: MCPServer, credential: str | None) -> None:
+    if refusal := await _forwarded_token_refusal(server, credential):
+        raise refusal
+
+
+# interface-ok: shared by the OpenAPI tool call and the listing check so both read the same Authorization
+def format_byok_openapi_auth_header(mcp_server: MCPServer, mcp_auth_header: str) -> str:
+    """The ``Authorization`` an OpenAPI tool call injects for a stored or ``x-mcp-auth`` credential.
+    A value that already carries the scheme (the global ``x-mcp-auth`` is a full header) keeps one."""
+    if mcp_server.auth_type == MCPAuth.api_key:
+        return f"ApiKey {strip_auth_scheme(mcp_auth_header, 'ApiKey')}"
+    if mcp_server.auth_type == MCPAuth.basic:
+        return f"Basic {strip_auth_scheme(mcp_auth_header, 'Basic')}"
+    return f"Bearer {strip_auth_scheme(mcp_auth_header, 'Bearer')}"
+
+
+async def _check_sent_authorization(server: MCPServer, client: MCPClient, openapi_injected: str | None) -> None:
+    if not checks_forwarded_token(server):
+        return
+    sent: Final = (
+        [openapi_injected]
+        if openapi_injected
+        else (await client.prepare_request_auth()).headers.get_list("authorization")
+    )
+    for credential in sent or [None]:
+        await check_forwarded_token(server, credential)
+
+
+def warn_if_claims_unenforced(server: MCPServer) -> None:
+    if not _sets_claim_checks(server):
+        return
+    if not server.is_client_forwarded_token:
+        verbose_proxy_logger.warning(
+            "MCP server %s ignores its audience and scope checks: they apply only to true_passthrough and "
+            "oauth_delegate servers",
+            server.name,
+        )
+    elif has_header(server.static_headers, DEFAULT_CREDENTIAL_HEADER):
+        verbose_proxy_logger.warning(
+            "MCP server %s refuses every call: %s, so its audience and scope checks cannot run",
+            server.name,
+            _STATIC_AUTHORIZATION_REPLACES_TOKEN,
+        )
+
+
 async def resolve_upstream_auth(
     *,
     server: MCPServer,
@@ -111,6 +246,7 @@ async def resolve_upstream_auth(
     (authorization_code's browser-OAuth 401, token_exchange's RFC 9728 challenge) or maps any
     other ``CredError`` onto its public HTTP status; it never returns an error as a value.
     """
+    await check_forwarded_token(server, subject_token)
     match await resolve_credentials_with_source(provider, to_subject(user_api_key_auth, subject_token), spec):
         case Ok(credential):
             auth: Final = credential.auth
@@ -236,6 +372,12 @@ async def prepare_upstream_client(
     auth_header_name: Final = resolved_token_header(server, mcp_auth_header) if spec is None else None
     timeout: Final = server.timeout if server.timeout is not None else MCP_CLIENT_TIMEOUT
     if transport == MCPTransport.stdio:
+        supplied: Final = (
+            take_forwarded_authorization(extra_headers)[0],
+            passthrough_token_from_mcp_auth_header(mcp_auth_header),
+        )
+        for credential in [c for c in supplied if c] or [None]:
+            await check_forwarded_token(server, credential)
         config: Final = _stdio_config(server, stdio_env)
         record_auth_resolution(server.server_id, AuthResolution.not_applicable)
         return MCPClient(
@@ -314,23 +456,28 @@ async def prepare_upstream_client(
         if extra_headers
         else AuthResolution.no_auth
     )
-    record_auth_resolution(server.server_id, source)
-    return await prepare_mcp_client(
-        server,
-        MCPClient(
-            server_url=server.url or "",
-            transport_type=transport,
-            protocol_version=protocol_version,
-            skip_tool_output_validation=server.skip_tool_output_validation,
-            upstream_transport=upstream_transport,
-            auth_type=server.auth_type,
-            auth_value=auth_value,
-            auth_header_name=auth_header_name,
-            timeout=timeout,
-            extra_headers=extra_headers,
-            aws_auth=aws_auth,
-            sampling_callback=sampling_callback,
-            elicitation_callback=elicitation_callback,
-        ),
-        for_tool_listing=for_tool_listing,
+    client: Final = MCPClient(
+        server_url=server.url or "",
+        transport_type=transport,
+        protocol_version=protocol_version,
+        skip_tool_output_validation=server.skip_tool_output_validation,
+        upstream_transport=upstream_transport,
+        auth_type=server.auth_type,
+        auth_value=auth_value,
+        auth_header_name=auth_header_name,
+        timeout=timeout,
+        extra_headers=extra_headers,
+        aws_auth=aws_auth,
+        sampling_callback=sampling_callback,
+        elicitation_callback=elicitation_callback,
     )
+    openapi_injected: Final = (
+        None
+        if not server.spec_path
+        else format_byok_openapi_auth_header(server, mcp_auth_header)
+        if isinstance(mcp_auth_header, str) and mcp_auth_header
+        else passthrough_token_from_mcp_auth_header(mcp_auth_header)
+    )
+    await _check_sent_authorization(server, client, openapi_injected)
+    record_auth_resolution(server.server_id, source)
+    return await prepare_mcp_client(server, client, for_tool_listing=for_tool_listing)

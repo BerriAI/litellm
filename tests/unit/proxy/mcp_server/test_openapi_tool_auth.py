@@ -22,7 +22,7 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
 @pytest.mark.asyncio
-async def test_openapi_local_tool_runs_pre_call_tool_check():
+async def test_openapi_local_tool_runs_pre_call_tool_check() -> None:
     """When `execute_mcp_tool` resolves a local-registry (OpenAPI) tool
     AND a server, the pre-call hook must fire before the local handler
     runs. Pre-fix this path skipped the hook entirely."""
@@ -38,6 +38,7 @@ async def test_openapi_local_tool_runs_pre_call_tool_check():
     fake_server.name = "openapi-petstore"
     fake_server.is_byok = False
     fake_server.auth_type = None
+    fake_server.is_client_forwarded_token = False
     fake_server.mcp_info = None
     fake_server.server_id = "srv-1"
     fake_server.server_name = "openapi-petstore"

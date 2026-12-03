@@ -70,6 +70,13 @@ def _validate_event_callback_base(value: str) -> str:
 MCPEventCallbackBase: TypeAlias = Annotated[str, AfterValidator(_validate_event_callback_base)]
 
 
+def _blank_claim_name_to_none(value: str | None) -> str | None:
+    return (value or "").strip() or None
+
+
+JwtClaimPath: TypeAlias = Annotated[str | None, AfterValidator(_blank_claim_name_to_none)]
+
+
 class MCPOAuthMetadata(LiteLLMBaseModel):
     authorization_server_metadata: Mapping[str, object] | None = Field(default=None, exclude=True)
     scopes: list[str] | None = None
@@ -291,6 +298,10 @@ class MCPServer(LiteLLMBaseModel):
     # forwarded; see ``client_meta_for_upstream``.
     forward_client_meta: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    required_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default=[])

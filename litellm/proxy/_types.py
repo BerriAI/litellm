@@ -79,7 +79,12 @@ from litellm.types.mcp import (
     MCPUpstreamProtocol,
     validate_mcp_protocol_transport,
 )
-from litellm.types.mcp_server.mcp_server_manager import MCPEventCallbackBase, MCPInfo, MCPServerEventsConfig
+from litellm.types.mcp_server.mcp_server_manager import (
+    JwtClaimPath,
+    MCPEventCallbackBase,
+    MCPInfo,
+    MCPServerEventsConfig,
+)
 from litellm.types.proxy.agent_identity import OKTA_ISSUER_PATTERN, ManagedAgentContext
 from litellm.types.proxy.auth.special_headers import (
     SpecialHeaders as SpecialHeaders,  # noqa: PLC0414  # public re-export
@@ -1510,6 +1515,10 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    required_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
     is_byok: bool = False
@@ -1628,6 +1637,10 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    required_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
     is_byok: bool = False

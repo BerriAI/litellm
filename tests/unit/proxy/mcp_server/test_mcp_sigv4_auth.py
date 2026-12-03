@@ -849,6 +849,7 @@ class TestSigV4BuildFromTable:
         )
         table_record.extra_headers = None
         table_record.static_headers = None
+        table_record.scopes_jwt_field = None
         table_record.command = None
         table_record.args = []
         table_record.env = None
@@ -911,6 +912,7 @@ class TestSigV4BuildFromTable:
         table_record.credentials = json.dumps({"auth_value": "enc:tok"})
         table_record.extra_headers = None
         table_record.static_headers = None
+        table_record.scopes_jwt_field = None
         table_record.command = None
         table_record.args = []
         table_record.env = None
