@@ -402,9 +402,12 @@ class RealTimeStreaming:
         except (AttributeError, TypeError):
             pass
 
-    def _flush_unbilled_transcription_usage(self) -> None:
+    def _flush_unbilled_session_usage(self) -> None:
         if self.provider_config is None:
             return
+        unbilled_response: Final = self.provider_config.unbilled_response_on_session_close(self.model)
+        if unbilled_response is not None:
+            self.store_message(unbilled_response)
         usage: Final = self.provider_config.unbilled_usage_on_session_close(self.model)
         if usage is None:
             return
@@ -1196,16 +1199,16 @@ class RealTimeStreaming:
         except websockets.exceptions.ConnectionClosed as e:
             verbose_logger.exception("Connection closed in backend to client send messages - %s", e)
             close: Final = backend_close_from(e)
-            self._flush_unbilled_transcription_usage()
+            self._flush_unbilled_session_usage()
             await self._log_session_end(e if self._backend_refused_session(close) else None)
             return close
         except asyncio.CancelledError:
-            self._flush_unbilled_transcription_usage()
+            self._flush_unbilled_session_usage()
             await self._log_session_end(None)
             raise
         except Exception as e:
             verbose_logger.exception("Error in backend to client send messages: %s", e)
-            self._flush_unbilled_transcription_usage()
+            self._flush_unbilled_session_usage()
             await self._log_session_end(None)
             return BackendClose(code=1011, reason="proxy failed while relaying the upstream websocket")
 
