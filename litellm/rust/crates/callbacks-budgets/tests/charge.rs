@@ -833,6 +833,86 @@ async fn a_pipeline_that_fails_drops_every_counter_it_carried_and_reports_the_fa
     assert!(snapshot(&store).is_empty());
 }
 
+async fn held_in_redis(server: &RedisServer, key: &str) -> Option<f64> {
+    redis(server, None)
+        .read(&counter(key))
+        .await
+        .unwrap()
+        .value()
+        .map(|spend| spend.as_f64())
+}
+
+/// Each counter holds 10.0 of stored spend plus this request's 5.0 reservation, and the request
+/// costs 2.0. The ACL rule decides which counters Redis refuses to drop. A dropped counter is
+/// reseeded from its stored spend and charged, ending at 12.0. One Redis refused to drop still
+/// holds the reservation and is left at 15.0 rather than charged again.
+#[rstest]
+#[case::every_drop_succeeds(&["+del"], true, true)]
+#[case::every_drop_fails(&["-del"], false, false)]
+#[case::only_the_key_drop_fails(&["-del", "(+del ~spend:team:*)"], false, true)]
+#[case::only_the_team_drop_fails(&["-del", "(+del ~spend:key:*)"], true, false)]
+#[tokio::test]
+async fn a_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_be_dropped(
+    #[case] drop_rule: &[&str],
+    #[case] key_dropped: bool,
+    #[case] team_dropped: bool,
+) {
+    let expected_spend = |dropped: bool| Some(if dropped { 12.0 } else { 15.0 });
+    let server = RedisServer::start().await.unwrap();
+    let store = redis(&server, None);
+    store
+        .set(&counter("spend:key:k"), Number::Float(15.0), None)
+        .await
+        .unwrap();
+    store
+        .set(&counter("spend:team:t"), Number::Float(15.0), None)
+        .await
+        .unwrap();
+    server
+        .cli(&[&["ACL", "SETUSER", "default"][..], drop_rule].concat())
+        .await
+        .unwrap();
+    let drops_allowed = (
+        server
+            .cli(&["ACL", "DRYRUN", "default", "DEL", "spend:key:k"])
+            .await
+            .unwrap()
+            .trim()
+            == "OK",
+        server
+            .cli(&["ACL", "DRYRUN", "default", "DEL", "spend:team:t"])
+            .await
+            .unwrap()
+            .trim()
+            == "OK",
+    );
+    assert_eq!(drops_allowed, (key_dropped, team_dropped));
+    let proxy = Proxy {
+        stored: values(&[("spend:key:k", 10.0), ("spend:team:t", 10.0)]),
+        ..Proxy::default()
+    };
+    let mut held = reservation(&[("spend:key:k", 0.0), ("spend:team:t", 0.0)], 5.0);
+    held.entries.as_mut().unwrap().push(None);
+    let charged = CounterStep {
+        token: Some("k".into()),
+        team_id: Some("t".into()),
+        ..step(2.0)
+    };
+
+    let Run { outcome, .. } = run(&store, &proxy, charged, Some(held), None).await;
+
+    assert!(outcome.error.is_none());
+    assert!(outcome.finalized);
+    assert_eq!(
+        (
+            held_in_redis(&server, "spend:key:k").await,
+            held_in_redis(&server, "spend:team:t").await
+        ),
+        (expected_spend(key_dropped), expected_spend(team_dropped)),
+        "a counter still holding its reservation must not take the cost again"
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn two_pods_charging_one_cold_counter_hold_its_cached_spend_once() {

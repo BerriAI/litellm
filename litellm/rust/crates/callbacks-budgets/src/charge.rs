@@ -170,8 +170,9 @@ type Reads = HashMap<SpendCounter, Read>;
 pub(crate) type Held = Vec<(String, SpendCounter)>;
 
 /// What the reconcile left: the Redis keys of the counters the reservation still holds, which the
-/// charge skips, and the adjustments still to be written. Both are empty when the reconcile
-/// failed. The charge compares keys, as the Python step does, because a key such as
+/// charge skips, and the adjustments still to be written. When the reconcile failed there are no
+/// adjustments, and only the counters that could not be dropped are still held. The charge
+/// compares keys, as the Python step does, because a key such as
 /// `spend:team_member:alice:org:engineering` parses back to other ids than the planned counter.
 #[derive(Default)]
 struct Reconciled {
@@ -517,10 +518,12 @@ impl Run<'_> {
     }
 
     /// `_reconcile_budget_reservation_for_counter_update`: settle the open reservation against the
-    /// counters it holds, with its adjustments left for the pipeline. On failure the reserved
-    /// counters are dropped and marked cold in `reads`, so the charge reseeds them before it
-    /// increments them directly, as the proxy's next warm check would. Without an open reservation
-    /// there is nothing to settle.
+    /// counters it holds, with its adjustments left for the pipeline. On failure each reserved
+    /// counter is dropped on its own: one that dropped is marked cold in `reads`, so the charge
+    /// reseeds it before it increments it directly, as the proxy's next warm check would. One whose
+    /// drop failed may still hold the reservation, so it stays reserved and the charge skips it
+    /// rather than adding the actual cost on top. Without an open reservation there is nothing to
+    /// settle.
     async fn reconcile_reservation(
         &self,
         open: Option<&BudgetReservation>,
@@ -569,15 +572,31 @@ impl Run<'_> {
             }
         };
         let Some(settlement) = settlement else {
-            let dropped: Vec<SpendCounter> =
-                held.iter().map(|(_, counter)| counter.clone()).collect();
-            self.store.invalidate(&dropped).await;
+            let deletes = join_all(
+                held.iter()
+                    .map(|(_, counter)| self.store.delete(std::slice::from_ref(counter))),
+            )
+            .await;
             let cold = Read {
                 value: None,
                 authoritative: self.store.has_redis(),
             };
-            reads.extend(dropped.into_iter().map(|counter| (counter, cold)));
-            return Reconciled::default();
+            let mut kept = HashSet::new();
+            for ((key, counter), deleted) in held.iter().zip(deletes) {
+                match deleted {
+                    Ok(()) => {
+                        reads.insert(counter.clone(), cold);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, counter = key.as_str(), "{RESERVED_COUNTER_KEPT}");
+                        kept.insert(key.clone());
+                    }
+                }
+            }
+            return Reconciled {
+                reserved: kept,
+                pending: Vec::new(),
+            };
         };
         for (stamp, adjustment) in outcome.stamps.iter_mut().zip(settlement.adjustments) {
             if adjustment.is_some() {
@@ -691,6 +710,7 @@ fn held_counter<'a>(held: &'a Held, key: &str) -> Option<&'a SpendCounter> {
 }
 
 const RECONCILE_FAILED: &str = "Failed to reconcile budget reservation after persisted spend; invalidating reserved counters and falling back to direct increment";
+const RESERVED_COUNTER_KEPT: &str = "Failed to invalidate a reserved counter after reservation reconciliation failed; skipping its direct increment while it may still hold the reservation";
 
 /// `reseed_reserved_counter`: raise a counter the reconcile found inconsistent to its stored spend,
 /// then charge it the settled cost.

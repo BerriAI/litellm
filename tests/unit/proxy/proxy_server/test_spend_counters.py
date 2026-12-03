@@ -916,35 +916,66 @@ async def test_reconcile_budget_reservation_for_counter_update_returns_empty_set
     assert result.pending == ()
 
 
+_HELD_KEY_COUNTER: Final = "spend:key:hashed-tok"
+_HELD_TEAM_COUNTER: Final = "spend:team:t1"
+
+
+def _refuse_redis_delete_of(refused: frozenset[str]) -> Callable[[tuple[str, ...]], None]:
+    def refuse(counters: tuple[str, ...]) -> None:
+        if refused & set(counters):
+            raise RedisStoreError("transport", "Redis did not answer")
+
+    return refuse
+
+
 @pytest.mark.asyncio
-async def test_reconcile_budget_reservation_for_counter_update_failure_invalidates(
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("refused_deletes", "expected_counters"),
+    [
+        pytest.param(frozenset(), {_HELD_KEY_COUNTER: 12.0, _HELD_TEAM_COUNTER: 12.0}, id="every_delete_succeeds"),
+        pytest.param(
+            frozenset({_HELD_KEY_COUNTER, _HELD_TEAM_COUNTER}),
+            {_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
+            id="every_delete_fails",
+        ),
+        pytest.param(
+            frozenset({_HELD_KEY_COUNTER}),
+            {_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 12.0},
+            id="only_the_key_delete_fails",
+        ),
+        pytest.param(
+            frozenset({_HELD_TEAM_COUNTER}),
+            {_HELD_KEY_COUNTER: 12.0, _HELD_TEAM_COUNTER: 15.0},
+            id="only_the_team_delete_fails",
+        ),
+    ],
+)
+async def test_failed_reconcile_never_charges_a_counter_whose_reservation_could_not_be_dropped(
+    monkeypatch, refused_deletes: frozenset[str], expected_counters: dict[str, float]
 ):
-    """Reservation reconcile raising must invalidate reserved counters, swallow
-    the exception, and return an empty set so the caller falls back to the
-    direct spend-counter increment instead of skipping it."""
+    """Each counter holds 10.0 of spend plus this request's 5.0 reservation, and the request cost 2.0."""
     import litellm.proxy.spend_tracking.budget_reservation as br
 
-    monkeypatch.setattr(
-        br,
-        "get_reserved_counter_keys",
-        MagicMock(return_value={"spend:key:abc"}),
+    spend: Final = _spend_counters(
+        monkeypatch,
+        redis={_HELD_KEY_COUNTER: 15.0, _HELD_TEAM_COUNTER: 15.0},
+        on_delete=_refuse_redis_delete_of(refused_deletes),
     )
-    monkeypatch.setattr(
-        br,
-        "reconcile_budget_reservation",
-        AsyncMock(side_effect=RuntimeError("boom")),
-    )
-    fake_invalidate = AsyncMock()
-    monkeypatch.setattr(br, "invalidate_budget_reservation_counters", fake_invalidate)
+    monkeypatch.setattr(br, "reconcile_budget_reservation", AsyncMock(side_effect=RedisStoreError("transport", "")))
+    monkeypatch.setattr(ps, "user_api_key_cache", _make_user_api_key_cache(get_value={"spend": 10.0}))
+    monkeypatch.setattr(ps, "prisma_client", None)
+    reservation: Final[dict[str, object]] = {
+        "reserved_cost": 5.0,
+        "finalized": False,
+        "entries": [{"counter_key": _HELD_KEY_COUNTER}, {"counter_key": _HELD_TEAM_COUNTER}],
+    }
 
-    result = await legacy_spend_counters._reconcile_budget_reservation_for_counter_update(
-        budget_reservation={"foo": "bar"}, response_cost=1.0
+    await ps.increment_spend_counters(
+        token="hashed-tok", team_id="t1", user_id=None, response_cost=2.0, budget_reservation=reservation
     )
 
-    assert result.reserved_counter_keys == frozenset()
-    assert result.pending == ()
-    assert fake_invalidate.called is True
+    assert spend.redis == expected_counters, "a counter still holding its reservation must not take the cost again"
+    assert reservation["finalized"] is True
 
 
 @pytest.mark.asyncio
