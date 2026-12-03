@@ -37,4 +37,8 @@ python tests/e2e/access_control/connected_apps_client.py \
 
 The client checks admin approval, pairing, browser DB login and resume, personal context, the issuer and state in the callback, code exchange, bearer downgrade, proof replay, refresh, and revocation. Chromium ignores the self-signed certificate only in its isolated local context; the HTTP client validates it against the provided certificate. Chromium intercepts only the registered callback, so this does not qualify the Moyai callback handler or live IdP SSO. To run against the real Moyai application, trust the local certificate in the browser and Moyai broker, and use Moyai's registered callback instead of this client.
 
-After connected model dispatch is implemented, add `--model qualification-openai` to require real list, chat, Responses and compact results. This mode performs paid provider calls and fails if any route is not implemented. The setup does not yet qualify membership-removal or two-process freshness, MCP, skills, or agent dispatch.
+Add `--model qualification-openai` to require real list, chat, Responses and compact results. This mode performs paid provider calls. Add `--team` to grant access in a named team, warm model discovery, remove membership directly in PostgreSQL without sending a cache invalidation, and require the next model request to be denied. Run once without `--team` to isolate explicit revocation from membership-triggered revocation.
+
+For stale-registry qualification, start a second proxy from the same checkout and with the same environment, database, issuer, configuration and certificate, changing only the listening port to `45444`. Pass `--peer https://localhost:45444` along with `--model qualification-openai`. The client changes a router setting in the disposable database and requires each stale process to return an admission-marked 503 before reloading.
+
+This setup does not qualify MCP, skill, or agent dispatch.
