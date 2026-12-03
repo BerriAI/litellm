@@ -96,7 +96,7 @@ def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> 
 
 
 def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...]:
-    if set(returned_texts) <= set(sent_texts):
+    if returned_texts == sent_texts[: len(returned_texts)]:
         return sent_texts
     return _aligned_texts(sent_texts, returned_texts)
 
