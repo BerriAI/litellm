@@ -331,12 +331,13 @@ def _organization(max_budget: float) -> Check:
     return run
 
 
-def _tag(max_budget: float, soft_budget: float | None = None) -> Check:
+def _tag(max_budget: float, soft_budget: float | None = None, recorded_spend: float = 0.0) -> Check:
     async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
         await cache.async_set_cache(
             key=AuthObject.tag("tag-checks"),
             value=LiteLLM_TagTable(
                 tag_name="tag-checks",
+                spend=recorded_spend,
                 litellm_budget_table=LiteLLM_BudgetTable(max_budget=max_budget, soft_budget=soft_budget),
             ),
             model_type=LiteLLM_TagTable,
@@ -496,6 +497,9 @@ CASES: Final[Mapping[str, Case]] = {
     "organization_refuses_and_alerts_at_the_boundary": Case({"spend:org:org-checks": 5.0}, _organization(5.0)),
     "organization_zero_budget_refuses": Case({"spend:org:org-checks": 0.0}, _organization(0.0)),
     "tag_passes_at_the_boundary": Case({"spend:tag:tag-checks": 3.0}, _tag(3.0)),
+    "tag_passes_at_the_boundary_when_a_higher_soft_budget_is_set": Case(
+        {"spend:tag:tag-checks": 3.0}, _tag(3.0, soft_budget=10.0, recorded_spend=5.0)
+    ),
     "tag_refuses_over": Case({"spend:tag:tag-checks": 3.5}, _tag(3.0)),
     "tag_refuses_over_after_alerting_a_later_tag": Case(
         {"spend:tag:tag-blocked": 3.5, "spend:tag:tag-checks": 2.0}, _tag_refused_before_soft_tag()

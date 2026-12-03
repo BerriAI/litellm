@@ -839,6 +839,11 @@
       "error": null,
       "throttle_pct": null
     },
+    "tag_passes_at_the_boundary_when_a_higher_soft_budget_is_set": {
+      "alerts": [],
+      "error": null,
+      "throttle_pct": null
+    },
     "tag_refuses_a_nan_budget": {
       "alerts": [],
       "error": [

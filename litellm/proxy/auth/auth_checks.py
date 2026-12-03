@@ -8198,17 +8198,20 @@ async def tag_max_budget_check_for_tags(
             await get_current_spend(
                 counter_key=tag_counter(tag_name),
                 fallback_spend=tag_object.spend or 0.0,
-                max_budget=max((b for b in (budget.max_budget, budget.soft_budget) if b is not None), default=None),
+                max_budget=budget.max_budget,
                 fallback_authoritative=True,
             )
             for tag_name, tag_object, budget in budgeted
         ]
     )
-    for (tag_name, _, budget), tag_spend in zip(budgeted, spends, strict=True):
+    for (tag_name, tag_object, budget), tag_spend in zip(budgeted, spends, strict=True):
         _alert_if_soft_budget_crossed(
             check="tag_soft",
             call_info=CallInfo(
-                spend=tag_spend, soft_budget=budget.soft_budget, tag=tag_name, event_group=Litellm_EntityType.TAG
+                spend=max(tag_spend, tag_object.spend or 0.0),
+                soft_budget=budget.soft_budget,
+                tag=tag_name,
+                event_group=Litellm_EntityType.TAG,
             ),
             proxy_logging_obj=proxy_logging_obj,
         )
