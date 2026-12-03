@@ -59,6 +59,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     without_prompt_cache_breakpoints,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.base_utils import (
     BaseLLMModelInfo,
@@ -1074,12 +1075,16 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
                 extra_headers=extra_headers,
                 ssl_verify=ssl_verify,
             )
-        if extra_headers is None and ssl_verify is None:
-            return self.get_models(api_key=api_key, api_base=resolved_api_base)
+        oauth_token: Final = provider_oauth_token(
+            litellm_params or {},
+            api_base=resolved_api_base,
+            provider="openai",
+            model=_litellm_params_str(litellm_params, "model") or "openai",
+        )
         return self._fetch_model_ids(
             api_base=resolved_api_base,
-            bearer_token=self.get_api_key(api_key),
-            extra_headers=extra_headers,
+            bearer_token=oauth_token or self.get_api_key(api_key),
+            extra_headers=extra_headers if oauth_token is None else oauth_credential_free_headers(extra_headers),
             ssl_verify=ssl_verify,
         )
 

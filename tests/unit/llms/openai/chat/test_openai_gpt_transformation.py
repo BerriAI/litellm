@@ -3195,6 +3195,46 @@ def test_openai_discover_models_sends_both_headers_and_extra_headers(respx_mock:
     assert (sent["x-tenant"], sent["x-other"], sent["authorization"]) == ("t1", "o1", "Bearer gw-key")
 
 
+def test_openai_discover_models_sends_the_oauth_token_instead_of_static_key_headers(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://idp.example.com/oauth/token").mock(
+        return_value=Response(200, json={"access_token": "oauth-access-token", "expires_in": 300})
+    )
+    route: Final = respx_mock.get("https://gw.example.com/openai/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    models: Final = OpenAIGPTConfig().discover_models(
+        {
+            "api_base": "https://gw.example.com/openai/v1",
+            "oauth_client_credentials": True,
+            "oauth_token_url": "https://idp.example.com/oauth/token",
+            "oauth_client_id": "discovery-client",
+            "oauth_client_secret": "discovery-secret",
+            "extra_headers": {"api-key": "stale-static-key", "X-Tenant": "t1"},
+        }
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert models == ["gemini-4-example"]
+    assert (sent["authorization"], sent.get("api-key"), sent["x-tenant"]) == ("Bearer oauth-access-token", None, "t1")
+
+
+def test_openai_discover_models_sends_the_global_api_key_like_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "api_key", "proxy-global-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    route: Final = respx_mock.get("http://gw.test:8317/gw/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+
+    OpenAIGPTConfig().discover_models({"api_base": "http://gw.test:8317/gw/v1"})
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer proxy-global-key"
+
+
 @pytest.mark.parametrize("env_var", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
 def test_openai_discover_models_asks_the_gateway_set_in_the_env(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, env_var: str
