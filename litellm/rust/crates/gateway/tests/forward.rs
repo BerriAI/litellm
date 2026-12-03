@@ -115,6 +115,7 @@ async fn gateway(python: SocketAddr, admits: bool, root_path: &str) -> SocketAdd
                 metrics: litellm_gateway::Metrics::new(
                     &|_: &str| None::<String>,
                     &Environment::default(),
+                    &config,
                 )
                 .unwrap(),
             },

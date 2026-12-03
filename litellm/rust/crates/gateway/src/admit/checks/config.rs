@@ -4,8 +4,8 @@
 
 use axum::http::request::Parts;
 use litellm_config::{
-    Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
-    RouterSettings,
+    CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
+    PriorityReservationSettings, RouterSettings, Unread,
     db::switches::{DbObject, SupportedDbObjects},
 };
 
@@ -445,8 +445,10 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
-/// unless [`s3_log::python_hosted`] names them. The others the Rust app does not read only shape
-/// another route or the UI.
+/// unless [`s3_log::python_hosted`] names them. The Prometheus logger reads
+/// `prometheus_emit_stream_label` unless it is written as a value `lax_bool` reads as on and the
+/// proxy's `is True` as off, where the two would label the same requests differently. The others
+/// the Rust app does not read only shape another route or the UI.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
         ssl_verify: _,
@@ -464,6 +466,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         json_logs: _,
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
+        prometheus_emit_stream_label,
         enable_redis_auth_cache: _,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
@@ -492,23 +495,42 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         "litellm_settings.",
         [
             num_retries,
-            cache_params,
             anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
         ],
-        on: [cache, modify_params, enable_anthropic_prompt_caching],
+        on: [modify_params, enable_anthropic_prompt_caching],
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
-            model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config)
+            model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
+            prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
+                flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            }
         ]
     )
+    .chain(response_cache(*cache, cache_params.as_ref()))
     .chain(other(
         "litellm_settings.",
         additional_fields.keys(),
         &[s3_log::PARAMS],
     ))
     .map(|key| to_origin_name(config, key))
+}
+
+/// A `type: redis` `cache_params` is served from its Redis (see `redis::response_caching`), with
+/// `cache: true` or alone, unless a value in it is not read as `litellm.Cache` reads it. Any other
+/// cache type, and `cache: true` with no `cache_params`, which Python points at `REDIS_*`, is
+/// Python's.
+fn response_cache(cache: Option<bool>, params: Option<&CacheSettings>) -> Option<Box<str>> {
+    match (cache, params) {
+        (_, Some(CacheSettings::Redis(redis))) => redis
+            .response_cache()
+            .err()
+            .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into()),
+        (_, Some(CacheSettings::Other(_))) => Some("litellm_settings.cache_params".into()),
+        (Some(true), None) => Some("litellm_settings.cache".into()),
+        (_, None) => None,
+    }
 }
 
 fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
@@ -662,6 +684,14 @@ mod tests {
         "general_settings:\n  store_prompts_in_spend_logs: 1\n",
         "general_settings.store_prompts_in_spend_logs"
     )]
+    #[case::prometheus_emit_stream_label_is_true_text(
+        "litellm_settings:\n  prometheus_emit_stream_label: \"true\"\n",
+        "litellm_settings.prometheus_emit_stream_label"
+    )]
+    #[case::prometheus_emit_stream_label_is_one(
+        "litellm_settings:\n  prometheus_emit_stream_label: 1\n",
+        "litellm_settings.prometheus_emit_stream_label"
+    )]
     #[case::use_redis_transaction_buffer_is_false(
         "general_settings:\n  use_redis_transaction_buffer: false\n",
         "general_settings.use_redis_transaction_buffer"
@@ -810,7 +840,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n";
 
         assert_eq!(
             (
