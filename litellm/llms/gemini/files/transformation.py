@@ -1,27 +1,34 @@
 """
 Supports writing files to Google AI Studio Files API.
 
-For vertex ai, check out the vertex_ai/files/handler.py file.
+For vertex ai, check out the vertex_ai/files/transformation.py file.
 """
 
+import re
 import time
-from typing import Any, List, Literal, Optional
-from urllib.parse import urlparse
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Final, Literal, Protocol
 
 import httpx
 from openai.types.file_deleted import FileDeleted
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.url_utils import encode_url_path_segment
-from litellm.litellm_core_utils.prompt_templates.common_utils import extract_file_data
+from litellm.litellm_core_utils.core_helpers import int_of, require_attributes, require_get, subscript
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+    extract_file_data,
+)
+from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.files.transformation import (
     BaseFilesConfig,
     LiteLLMLoggingObj,
 )
-from litellm.types.llms.gemini import GeminiCreateFilesResponseObject
+from litellm.llms.gemini.files.utils import gemini_file_id
 from litellm.types.llms.openai import (
     AllMessageValues,
     CreateFileRequest,
+    FileContentRequest,
     HttpxBinaryResponseContent,
     OpenAICreateFileRequestOptionalParams,
     OpenAIFileObject,
@@ -29,6 +36,38 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import LlmProviders
 
 from ..common_utils import GeminiModelInfo
+
+_DECODED_JSON: Final = TypeAdapter(object)
+_RFC3339_PARTS: Final = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2}:\d{2})")
+
+
+class _ReplaceableText(Protocol):
+    def replace(self, old: str, new: str, /) -> str: ...
+
+
+def _gemini_timestamp(rfc3339: object) -> int:
+    """Gemini stamps files with up to nine fractional digits and a Z suffix; Python 3.10's
+    fromisoformat takes neither, so trim the fraction to microseconds and spell out UTC."""
+    parts: Final = _RFC3339_PARTS.fullmatch(
+        require_attributes(rfc3339, _ReplaceableText, "replace").replace("Z", "+00:00")
+    )
+    if parts is None:
+        raise ValueError(f"Unrecognized Gemini timestamp: {rfc3339}")
+    seconds, fraction, offset = parts.groups()
+    return int(datetime.fromisoformat(f"{seconds}{(fraction or '')[:7]}{offset}").timestamp())
+
+
+def gemini_file_name(file_id: str) -> str:
+    """
+    Normalize a file identifier into Gemini's `files/{id}` resource name.
+
+    Supports:
+    - `abc123`
+    - `files/abc123`
+    - `https://generativelanguage.googleapis.com/v1beta/files/abc123`
+    """
+    bare_id: Final = gemini_file_id(file_id)
+    return f"files/{encode_url_path_segment(bare_id, field_name='file_id')}"
 
 
 class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
@@ -41,35 +80,33 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
 
     def validate_environment(
         self,
-        headers: dict[Any, Any],
+        headers: dict[str, str],
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict[Any, Any],
-        litellm_params: dict[Any, Any],
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> dict[Any, Any]:
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, str]:
         """
         Validate environment and add Gemini API key to headers.
         Google AI Studio uses x-goog-api-key header for authentication.
         """
-        resolved_api_key = self.get_api_key(api_key)
+        resolved_api_key: Final = self.get_api_key(api_key)
         if not resolved_api_key:
-            raise ValueError(
-                "GEMINI_API_KEY is required for Google AI Studio file operations"
-            )
+            raise ValueError("GEMINI_API_KEY is required for Google AI Studio file operations")
 
         headers["x-goog-api-key"] = resolved_api_key
         return headers
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
     ) -> str:
         """
         OPTIONAL
@@ -78,40 +115,37 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
 
         Some providers need `model` in `api_base`
         """
-        endpoint = "upload/v1beta/files"
+        endpoint: Final = "upload/v1beta/files"
         api_base = self.get_api_base(api_base)
         if not api_base:
             raise ValueError("api_base is required")
 
         # Get API key from multiple sources
-        final_api_key = api_key or litellm_params.get("api_key") or self.get_api_key()
+        final_api_key: Final = api_key or litellm_params.get("api_key") or self.get_api_key()
         if not final_api_key:
             raise ValueError("api_key is required")
 
-        url = "{}/{}".format(api_base, endpoint)
-        return url
+        return join_api_base(api_base, endpoint)
 
-    def get_supported_openai_params(
-        self, model: str
-    ) -> List[OpenAICreateFileRequestOptionalParams]:
+    def get_supported_openai_params(self, model: str) -> list[OpenAICreateFileRequestOptionalParams]:
         return []
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         return optional_params
 
     def transform_create_file_request(
         self,
         model: str,
         create_file_data: CreateFileRequest,
-        optional_params: dict,
-        litellm_params: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+    ) -> dict[str, object]:
         """
         Transform the OpenAI-style file creation request into Gemini's format
 
@@ -119,18 +153,18 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
             dict: Contains both request data and headers for the two-step upload
         """
         # Extract the file information
-        file_data = create_file_data.get("file")
+        file_data: Final = create_file_data.get("file")
         if file_data is None:
             raise ValueError("File data is required")
 
         # Use the common utility function to extract file data
-        extracted_data = extract_file_data(file_data)
+        extracted_data: Final = extract_file_data(file_data)
 
         # Get file size
-        file_size = len(extracted_data["content"])
+        file_size: Final = len(extracted_data["content"])
 
         # Step 1: Initial resumable upload request
-        headers = {
+        headers: Final = {
             "X-Goog-Upload-Protocol": "resumable",
             "X-Goog-Upload-Command": "start",
             "X-Goog-Upload-Header-Content-Length": str(file_size),
@@ -140,14 +174,10 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
         headers.update(extracted_data["headers"])  # Add any custom headers
 
         # Initial metadata request body
-        initial_data = {
-            "file": {
-                "display_name": extracted_data["filename"] or str(int(time.time()))
-            }
-        }
+        initial_data: Final = {"file": {"display_name": extracted_data["filename"] or str(int(time.time()))}}
 
         # Step 2: Actual file upload data
-        upload_headers = {
+        upload_headers: Final = {
             "Content-Length": str(file_size),
             "X-Goog-Upload-Offset": "0",
             "X-Goog-Upload-Command": "upload, finalize",
@@ -163,52 +193,41 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
 
     def transform_create_file_response(
         self,
-        model: Optional[str],
+        model: str | None,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
     ) -> OpenAIFileObject:
         """
         Transform Gemini's file upload response into OpenAI-style FileObject
         """
         try:
-            response_json = raw_response.json()
-
-            response_object = GeminiCreateFilesResponseObject(
-                **response_json.get("file", {})  # type: ignore
-            )
+            response_object: Final = subscript(_DECODED_JSON.validate_python(raw_response.json()), "file")
 
             # Extract file information from Gemini response
 
-            return OpenAIFileObject(
-                id=response_object["uri"],  # Gemini uses URI as identifier
-                bytes=int(
-                    response_object["sizeBytes"]
-                ),  # Gemini doesn't return file size
-                created_at=int(
-                    time.mktime(
-                        time.strptime(
-                            response_object["createTime"].replace("Z", "+00:00"),
-                            "%Y-%m-%dT%H:%M:%S.%f%z",
-                        )
-                    )
-                ),
-                filename=response_object["displayName"],
-                object="file",
-                purpose="user_data",  # Default to assistants as that's the main use case
-                status="uploaded",
-                status_details=None,
+            return OpenAIFileObject.model_validate(
+                {
+                    "id": subscript(response_object, "uri"),  # Gemini uses URI as identifier
+                    "bytes": int_of(subscript(response_object, "sizeBytes")),  # Gemini doesn't return file size
+                    "created_at": _gemini_timestamp(subscript(response_object, "createTime")),
+                    "filename": subscript(response_object, "displayName"),
+                    "object": "file",
+                    "purpose": "user_data",  # Default to assistants as that's the main use case
+                    "status": "uploaded",
+                    "status_details": None,
+                }
             )
         except Exception as e:
-            verbose_logger.exception(f"Error parsing file upload response: {str(e)}")
-            raise ValueError(f"Error parsing file upload response: {str(e)}")
+            verbose_logger.exception("Error parsing file upload response: %s", e)
+            raise ValueError(f"Error parsing file upload response: {e}")
 
     def transform_retrieve_file_request(
         self,
         file_id: str,
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: dict,
-    ) -> tuple[str, dict]:
+    ) -> tuple[str, dict[str, object]]:
         """
         Get the URL to retrieve a file from Google AI Studio.
 
@@ -221,68 +240,40 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
         We expect file_id to be just the file identifier (e.g., files/abc123 or abc123)
         as returned by the upload response. (If it's a full URL, extract the file name.)
         """
-        api_key = litellm_params.get("api_key") or self.get_api_key()
+        api_key: Final = litellm_params.get("api_key") or self.get_api_key()
         if not api_key:
             raise ValueError("api_key is required")
 
-        file_part = self._normalize_gemini_file_id(file_id)
+        file_part: Final = self._normalize_gemini_file_id(file_id)
 
-        api_base = (
-            self.get_api_base(litellm_params.get("api_base"))
-            or "https://generativelanguage.googleapis.com"
+        api_base: Final = (
+            self.get_api_base(litellm_params.get("api_base")) or "https://generativelanguage.googleapis.com"
         )
-        api_base = api_base.rstrip("/")
 
-        url = f"{api_base}/v1beta/{file_part}"
+        url: Final = join_api_base(api_base, f"v1beta/{file_part}")
 
         # API key is passed via x-goog-api-key header (set in validate_environment)
         return url, {}
 
     def _normalize_gemini_file_id(self, file_id: str) -> str:
-        """
-        Normalize file identifier into `files/{id}` form.
-
-        Supports:
-        - `abc123`
-        - `files/abc123`
-        - `https://generativelanguage.googleapis.com/v1beta/files/abc123`
-        """
-        if file_id.startswith(("http://", "https://")):
-            parsed = urlparse(file_id)
-            path = parsed.path.lstrip("/")
-            files_index = path.find("files/")
-            if files_index != -1:
-                normalized_file_id = path[files_index:]
-            else:
-                normalized_file_id = path
-        else:
-            normalized_file_id = file_id
-
-        normalized_file_id = normalized_file_id.strip("/")
-        if normalized_file_id.startswith("files/"):
-            normalized_file_id = normalized_file_id.removeprefix("files/")
-
-        encoded_file_id = encode_url_path_segment(
-            normalized_file_id, field_name="file_id"
-        )
-
-        return f"files/{encoded_file_id}"
+        return gemini_file_name(file_id)
 
     def transform_retrieve_file_response(
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
     ) -> OpenAIFileObject:
         """
         Transform Gemini's file retrieval response into OpenAI-style FileObject
         """
         try:
-            verbose_logger.debug(f"Retrieve file response: {raw_response.text}")
-            response_json = raw_response.json()
-            verbose_logger.debug(f"Response JSON: {response_json}")
+            verbose_logger.debug("Retrieve file response: %s", raw_response.text)
+            decoded_response: Final = _DECODED_JSON.validate_python(raw_response.json())
+            verbose_logger.debug("Response JSON: %s", decoded_response)
+            response_json: Final = require_get(decoded_response)
             # Map Gemini state to OpenAI status
-            gemini_state = response_json.get("state", "STATE_UNSPECIFIED")
+            gemini_state: Final = response_json.get("state", "STATE_UNSPECIFIED")
             # Explicitly type status as the Literal union
             if gemini_state == "ACTIVE":
                 status: Literal["uploaded", "processed", "error"] = "processed"
@@ -291,37 +282,28 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
             else:
                 status = "uploaded"
 
-            return OpenAIFileObject(
-                id=response_json.get("uri", ""),
-                bytes=int(response_json.get("sizeBytes", 0)),
-                created_at=int(
-                    time.mktime(
-                        time.strptime(
-                            response_json["createTime"].replace("Z", "+00:00"),
-                            "%Y-%m-%dT%H:%M:%S.%f%z",
-                        )
-                    )
-                ),
-                filename=response_json.get("displayName", ""),
-                object="file",
-                purpose="user_data",
-                status=status,
-                status_details=(
-                    str(response_json.get("error", ""))
-                    if gemini_state == "FAILED"
-                    else None
-                ),
+            return OpenAIFileObject.model_validate(
+                {
+                    "id": response_json.get("uri", ""),
+                    "bytes": int_of(response_json.get("sizeBytes", 0)),
+                    "created_at": _gemini_timestamp(subscript(response_json, "createTime")),
+                    "filename": response_json.get("displayName", ""),
+                    "object": "file",
+                    "purpose": "user_data",
+                    "status": status,
+                    "status_details": (str(response_json.get("error", "")) if gemini_state == "FAILED" else None),
+                }
             )
         except Exception as e:
-            verbose_logger.exception(f"Error parsing file retrieve response: {str(e)}")
-            raise ValueError(f"Error parsing file retrieve response: {str(e)}")
+            verbose_logger.exception("Error parsing file retrieve response: %s", e)
+            raise ValueError(f"Error parsing file retrieve response: {e}")
 
     def transform_delete_file_request(
         self,
         file_id: str,
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: dict,
-    ) -> tuple[str, dict]:
+    ) -> tuple[str, dict[str, object]]:
         """
         Transform delete file request for Google AI Studio.
 
@@ -333,23 +315,23 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
         Returns:
             tuple[str, dict]: (url, params) for the DELETE request
         """
-        api_base = self.get_api_base(litellm_params.get("api_base"))
+        api_base: Final = self.get_api_base(litellm_params.get("api_base"))
         if not api_base:
             raise ValueError("api_base is required")
 
         # Get API key from multiple sources (same pattern as get_complete_url)
-        api_key = litellm_params.get("api_key") or self.get_api_key()
+        api_key: Final = litellm_params.get("api_key") or self.get_api_key()
         if not api_key:
             raise ValueError("api_key is required")
 
         # Normalize and encode the file name before interpolating it into the URL.
-        file_name = self._normalize_gemini_file_id(file_id)
+        file_name: Final = self._normalize_gemini_file_id(file_id)
 
         # Construct the delete URL
-        url = f"{api_base}/v1beta/{file_name}"
+        url: Final = join_api_base(api_base, f"v1beta/{file_name}")
 
         # Add API key as header (Google AI Studio uses x-goog-api-key header)
-        params: dict = {}
+        params: Final[dict[str, object]] = {}
 
         return url, params
 
@@ -357,7 +339,7 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
     ) -> FileDeleted:
         """
         Transform Gemini's file delete response into OpenAI-style FileDeleted.
@@ -370,7 +352,7 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
                 # Extract file ID from the request URL if possible
                 file_id = "deleted"
                 if hasattr(raw_response, "request") and raw_response.request:
-                    url = str(raw_response.request.url)
+                    url: Final = str(raw_response.request.url)
                     if "/files/" in url:
                         file_id = url.split("/files/")[-1].split("?")[0]
                         # Add the files/ prefix if not present
@@ -381,45 +363,45 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
             else:
                 raise ValueError(f"Failed to delete file: {raw_response.text}")
         except Exception as e:
-            verbose_logger.exception(f"Error parsing file delete response: {str(e)}")
-            raise ValueError(f"Error parsing file delete response: {str(e)}")
+            verbose_logger.exception("Error parsing file delete response: %s", e)
+            raise ValueError(f"Error parsing file delete response: {e}")
 
     def transform_list_files_request(
         self,
-        purpose: Optional[str],
-        optional_params: dict,
-        litellm_params: dict,
-    ) -> tuple[str, dict]:
-        raise NotImplementedError(
-            "GoogleAIStudioFilesHandler does not support file listing"
-        )
+        purpose: str | None,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+    ) -> tuple[str, dict[str, object]]:
+        raise NotImplementedError("GoogleAIStudioFilesHandler does not support file listing")
 
     def transform_list_files_response(
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        litellm_params: dict,
-    ) -> List[OpenAIFileObject]:
-        raise NotImplementedError(
-            "GoogleAIStudioFilesHandler does not support file listing"
-        )
+        litellm_params: dict[str, object],
+    ) -> list[OpenAIFileObject]:
+        raise NotImplementedError("GoogleAIStudioFilesHandler does not support file listing")
 
     def transform_file_content_request(
         self,
-        file_content_request,
-        optional_params: dict,
-        litellm_params: dict,
-    ) -> tuple[str, dict]:
-        raise NotImplementedError(
-            "GoogleAIStudioFilesHandler does not support file content retrieval"
+        file_content_request: FileContentRequest,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> tuple[str, dict[str, str]]:  # mutable-ok: BaseFilesConfig signature
+        file_id: Final = file_content_request.get("file_id")
+        if file_id is None:
+            raise ValueError("file_id is required to download file content")
+        api_base: Final = litellm_params.get("api_base")
+        url: Final = join_api_base(
+            self.get_api_base(api_base if isinstance(api_base, str) else None),
+            f"download/v1beta/{gemini_file_name(file_id)}:download",
         )
+        return url, {"alt": "media"}
 
     def transform_file_content_response(
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
     ) -> HttpxBinaryResponseContent:
-        raise NotImplementedError(
-            "GoogleAIStudioFilesHandler does not support file content retrieval"
-        )
+        return HttpxBinaryResponseContent(response=raw_response)

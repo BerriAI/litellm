@@ -4,11 +4,15 @@ Support for Scaleway's OpenAI-compatible `/v1/audio/transcriptions` endpoint.
 API reference: https://www.scaleway.com/en/developers/api/generative-apis/#path-audio-create-an-audio-transcription
 """
 
-from typing import List, Optional, Union
+from collections.abc import Mapping
+from typing import Final
 
 import httpx
+from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.audio_utils.utils import process_audio_file
+from litellm.litellm_core_utils.core_helpers import json_contains, require_get, subscript
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
     BaseAudioTranscriptionConfig,
@@ -21,15 +25,15 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import FileTypes, TranscriptionResponse
 
+_DECODED_JSON: Final = TypeAdapter(object)
+
 
 class ScalewayAudioTranscriptionException(BaseLLMException):
     pass
 
 
 class ScalewayAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
-    def get_supported_openai_params(
-        self, model: str
-    ) -> List[OpenAIAudioTranscriptionOptionalParams]:
+    def get_supported_openai_params(self, model: str) -> list[OpenAIAudioTranscriptionOptionalParams]:
         return [
             "language",
             "prompt",
@@ -40,12 +44,12 @@ class ScalewayAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
-        supported_params = self.get_supported_openai_params(model)
+    ) -> dict[str, object]:
+        supported_params: Final = self.get_supported_openai_params(model)
         for k, v in non_default_params.items():
             if k in supported_params:
                 optional_params[k] = v
@@ -53,20 +57,17 @@ class ScalewayAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
     ) -> str:
-        api_base = (
-            "https://api.scaleway.ai/v1" if api_base is None else api_base.rstrip("/")
-        )
-        return f"{api_base}/audio/transcriptions"
+        return join_api_base("https://api.scaleway.ai/v1" if api_base is None else api_base, "audio/transcriptions")
 
     def get_error_class(
-        self, error_message: str, status_code: int, headers: Union[dict, httpx.Headers]
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
     ) -> BaseLLMException:
         return ScalewayAudioTranscriptionException(
             message=error_message,
@@ -76,28 +77,27 @@ class ScalewayAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, str],
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
+        messages: list[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, str]:
         if api_key is None:
             api_key = get_secret_str("SCW_SECRET_KEY")
 
         if not api_key:
             raise ScalewayAudioTranscriptionException(
                 message=(
-                    "Scaleway API key not found. Pass `api_key=...` or set the "
-                    "SCW_SECRET_KEY environment variable."
+                    "Scaleway API key not found. Pass `api_key=...` or set the SCW_SECRET_KEY environment variable."
                 ),
                 status_code=401,
                 headers={},
             )
 
-        default_headers = {
+        default_headers: Final = {
             "Authorization": f"Bearer {api_key}",
             "accept": "application/json",
         }
@@ -108,18 +108,18 @@ class ScalewayAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         self,
         model: str,
         audio_file: FileTypes,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
     ) -> AudioTranscriptionRequestData:
-        processed_audio = process_audio_file(audio_file)
+        processed_audio: Final = process_audio_file(audio_file)
 
-        form_fields: dict = {"model": model}
+        form_fields: Final[dict[str, object]] = {"model": model}
         for key in self.get_supported_openai_params(model):
             value = optional_params.get(key)
             if value is not None:
                 form_fields[key] = value
 
-        files = {
+        files: Final = {
             "file": (
                 processed_audio.filename,
                 processed_audio.file_content,
@@ -133,26 +133,30 @@ class ScalewayAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         self,
         raw_response: httpx.Response,
     ) -> TranscriptionResponse:
-        content_type = (raw_response.headers.get("content-type") or "").lower()
+        content_type: Final = (raw_response.headers.get("content-type") or "").lower()
         if "application/json" not in content_type:
             return TranscriptionResponse(text=raw_response.text)
 
         try:
-            response_json = raw_response.json()
+            response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
         except Exception:
             raise ScalewayAudioTranscriptionException(
-                message=raw_response.text,
+                message="Received non-JSON response from Scaleway audio transcription",
                 status_code=raw_response.status_code,
                 headers=raw_response.headers,
             )
 
-        text = response_json.get("text") or ""
-        response = TranscriptionResponse(text=text)
+        text: Final = require_get(response_json).get("text") or ""
+        response: Final = (
+            TranscriptionResponse(text=text)
+            if isinstance(text, str)
+            else TranscriptionResponse.model_validate({"text": text})
+        )
 
-        if "segments" in response_json:
-            response["segments"] = response_json["segments"]
-        if "language" in response_json:
-            response["language"] = response_json["language"]
+        if json_contains(response_json, "segments"):
+            response["segments"] = subscript(response_json, "segments")
+        if json_contains(response_json, "language"):
+            response["language"] = subscript(response_json, "language")
 
-        response._hidden_params = response_json
+        response.hidden_params = response_json  # pyright: ignore[reportAttributeAccessIssue]  # main stores the raw body
         return response

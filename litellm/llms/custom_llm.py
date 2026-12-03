@@ -8,18 +8,14 @@
 - async_streaming
 """
 
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from typing import (
     TYPE_CHECKING,
-    Any,
-    AsyncIterator,
-    Callable,
-    Coroutine,
-    Iterator,
-    Optional,
     Union,
 )
 
 import httpx
+from openai.types.audio.transcription_create_params import FileTypes
 
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.utils import GenericStreamingChunk
@@ -29,109 +25,139 @@ from .base import BaseLLM
 
 if TYPE_CHECKING:
     from litellm import CustomStreamWrapper
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.types.google_genai.main import GenerateContentResponse
+    from litellm.types.router import GenericLiteLLMParams
 
 
 class CustomLLMError(Exception):  # use this for all your exceptions
     def __init__(
         self,
-        status_code,
-        message,
+        status_code: int,
+        message: str,
     ):
         self.status_code = status_code
         self.message = message
-        super().__init__(
-            self.message
-        )  # Call the base class constructor with the parameters it needs
+        super().__init__(self.message)  # Call the base class constructor with the parameters it needs
 
 
 class CustomLLM(BaseLLM):
     def __init__(self) -> None:
         super().__init__()
 
+    def generate_content(
+        self,
+        model: str,
+        contents: object,
+        config: Mapping[str, object] | None,
+        tools: object | None,
+        litellm_params: "GenericLiteLLMParams",
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> "GenerateContentResponse | Mapping[str, object]":
+        raise CustomLLMError(status_code=500, message="Not implemented yet!")
+
+    async def agenerate_content(
+        self,
+        model: str,
+        contents: object,
+        config: Mapping[str, object] | None,
+        tools: object | None,
+        litellm_params: "GenericLiteLLMParams",
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> "GenerateContentResponse | Mapping[str, object]":
+        raise CustomLLMError(status_code=500, message="Not implemented yet!")
+
     def completion(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[object],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, object],
         model_response: ModelResponse,
-        print_verbose: Callable,
-        encoding,
-        api_key,
-        logging_obj,
-        optional_params: dict,
-        acompletion=None,
-        litellm_params=None,
-        logger_fn=None,
-        headers={},
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        client: Optional[HTTPHandler] = None,
+        print_verbose: Callable[[object], object],
+        encoding: object,
+        api_key: str | None,
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        acompletion: bool | None = None,
+        litellm_params: Mapping[str, object] | None = None,
+        logger_fn: Callable[..., object] | None = None,
+        headers: Mapping[str, object] = {},
+        timeout: float | httpx.Timeout | None = None,
+        client: HTTPHandler | None = None,
     ) -> Union[ModelResponse, "CustomStreamWrapper"]:
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
     def streaming(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[object],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, object],
         model_response: ModelResponse,
-        print_verbose: Callable,
-        encoding,
-        api_key,
-        logging_obj,
-        optional_params: dict,
-        acompletion=None,
-        litellm_params=None,
-        logger_fn=None,
-        headers={},
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        client: Optional[HTTPHandler] = None,
+        print_verbose: Callable[[object], object],
+        encoding: object,
+        api_key: str | None,
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        acompletion: bool | None = None,
+        litellm_params: Mapping[str, object] | None = None,
+        logger_fn: Callable[..., object] | None = None,
+        headers: Mapping[str, object] = {},
+        timeout: float | httpx.Timeout | None = None,
+        client: HTTPHandler | None = None,
     ) -> Iterator[GenericStreamingChunk]:
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
     async def acompletion(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[object],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, object],
         model_response: ModelResponse,
-        print_verbose: Callable,
-        encoding,
-        api_key,
-        logging_obj,
-        optional_params: dict,
-        acompletion=None,
-        litellm_params=None,
-        logger_fn=None,
-        headers={},
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        client: Optional[AsyncHTTPHandler] = None,
-    ) -> Union[
-        Coroutine[Any, Any, Union[ModelResponse, "CustomStreamWrapper"]],
-        Union[ModelResponse, "CustomStreamWrapper"],
-    ]:
+        print_verbose: Callable[[object], object],
+        encoding: object,
+        api_key: str | None,
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        acompletion: bool | None = None,
+        litellm_params: Mapping[str, object] | None = None,
+        logger_fn: Callable[..., object] | None = None,
+        headers: Mapping[str, object] = {},
+        timeout: float | httpx.Timeout | None = None,
+        client: AsyncHTTPHandler | None = None,
+    ) -> (
+        Coroutine[None, None, Union[ModelResponse, "CustomStreamWrapper"]] | Union[ModelResponse, "CustomStreamWrapper"]
+    ):
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
     async def astreaming(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[object],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, object],
         model_response: ModelResponse,
-        print_verbose: Callable,
-        encoding,
-        api_key,
-        logging_obj,
-        optional_params: dict,
-        acompletion=None,
-        litellm_params=None,
-        logger_fn=None,
-        headers={},
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        client: Optional[AsyncHTTPHandler] = None,
+        print_verbose: Callable[[object], object],
+        encoding: object,
+        api_key: str | None,
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        acompletion: bool | None = None,
+        litellm_params: Mapping[str, object] | None = None,
+        logger_fn: Callable[..., object] | None = None,
+        headers: Mapping[str, object] = {},
+        timeout: float | httpx.Timeout | None = None,
+        client: AsyncHTTPHandler | None = None,
     ) -> AsyncIterator[GenericStreamingChunk]:
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
@@ -139,13 +165,13 @@ class CustomLLM(BaseLLM):
         self,
         model: str,
         prompt: str,
-        api_key: Optional[str],
-        api_base: Optional[str],
+        api_key: str | None,
+        api_base: str | None,
         model_response: ImageResponse,
-        optional_params: dict,
-        logging_obj: Any,
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        client: Optional[HTTPHandler] = None,
+        optional_params: Mapping[str, object],
+        logging_obj: "LiteLLMLoggingObj",
+        timeout: float | httpx.Timeout | None = None,
+        client: HTTPHandler | None = None,
     ) -> ImageResponse:
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
@@ -154,83 +180,77 @@ class CustomLLM(BaseLLM):
         model: str,
         prompt: str,
         model_response: ImageResponse,
-        api_key: Optional[
-            str
-        ],  # dynamically set api_key - https://docs.litellm.ai/docs/set_keys#api_key
-        api_base: Optional[
-            str
-        ],  # dynamically set api_base - https://docs.litellm.ai/docs/set_keys#api_base
-        optional_params: dict,
-        logging_obj: Any,
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        client: Optional[AsyncHTTPHandler] = None,
+        api_key: str | None,  # dynamically set api_key - https://docs.litellm.ai/docs/set_keys#api_key
+        api_base: str | None,  # dynamically set api_base - https://docs.litellm.ai/docs/set_keys#api_base
+        optional_params: Mapping[str, object],
+        logging_obj: "LiteLLMLoggingObj",
+        timeout: float | httpx.Timeout | None = None,
+        client: AsyncHTTPHandler | None = None,
     ) -> ImageResponse:
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
     def embedding(
         self,
         model: str,
-        input: list,
+        input: Sequence[object],
         model_response: EmbeddingResponse,
-        print_verbose: Callable,
-        logging_obj: Any,
-        optional_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        litellm_params=None,
+        print_verbose: Callable[[object], object],
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> EmbeddingResponse:
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
     async def aembedding(
         self,
         model: str,
-        input: list,
+        input: Sequence[object],
         model_response: EmbeddingResponse,
-        print_verbose: Callable,
-        logging_obj: Any,
-        optional_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        litellm_params=None,
+        print_verbose: Callable[[object], object],
+        logging_obj: "LiteLLMLoggingObj",
+        optional_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> EmbeddingResponse:
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
     def image_edit(
         self,
         model: str,
-        image: Any,
-        prompt: Optional[str],
+        image: Sequence[FileTypes],
+        prompt: str | None,
         model_response: ImageResponse,
-        api_key: Optional[str],
-        api_base: Optional[str],
-        optional_params: dict,
-        logging_obj: Any,
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        client: Optional[HTTPHandler] = None,
+        api_key: str | None,
+        api_base: str | None,
+        optional_params: Mapping[str, object],
+        logging_obj: "LiteLLMLoggingObj",
+        timeout: float | httpx.Timeout | None = None,
+        client: HTTPHandler | None = None,
     ) -> ImageResponse:
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
     async def aimage_edit(
         self,
         model: str,
-        image: Any,
-        prompt: Optional[str],
+        image: Sequence[FileTypes],
+        prompt: str | None,
         model_response: ImageResponse,
-        api_key: Optional[str],
-        api_base: Optional[str],
-        optional_params: dict,
-        logging_obj: Any,
-        timeout: Optional[Union[float, httpx.Timeout]] = None,
-        client: Optional[AsyncHTTPHandler] = None,
+        api_key: str | None,
+        api_base: str | None,
+        optional_params: Mapping[str, object],
+        logging_obj: "LiteLLMLoggingObj",
+        timeout: float | httpx.Timeout | None = None,
+        client: AsyncHTTPHandler | None = None,
     ) -> ImageResponse:
         raise CustomLLMError(status_code=500, message="Not implemented yet!")
 
 
-def custom_chat_llm_router(
-    async_fn: bool, stream: Optional[bool], custom_llm: CustomLLM
-):
+def custom_chat_llm_router(async_fn: bool, stream: bool | None, custom_llm: CustomLLM):
     """
     Routes call to CustomLLM completion/acompletion/streaming/astreaming functions, based on call type
 

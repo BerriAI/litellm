@@ -6,14 +6,21 @@ completion bridge that would otherwise strip the envelope.
 """
 
 import json
-from typing import Any, AsyncIterator, Dict, cast
+from collections.abc import AsyncIterator, Mapping
+from typing import Final
+
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import (
     BedrockAgentCoreA2ATransformation,
 )
+from litellm.litellm_core_utils.core_helpers import json_contains, subscript
+from litellm.llms.bedrock.base_aws_llm import run_aws_signing
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.types.llms.custom_http import httpxSpecialProvider
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 class BedrockAgentCoreA2AHandler:
@@ -27,9 +34,10 @@ class BedrockAgentCoreA2AHandler:
     @staticmethod
     async def handle_non_streaming(
         request_id: str,
-        params: Dict[str, Any],
-        litellm_params: Dict[str, Any],
-    ) -> Dict[str, Any]:
+        params: Mapping[str, object],
+        litellm_params: dict[str, object],
+        agent_extra_headers: Mapping[str, str] | None = None,
+    ) -> dict[str, object]:
         """
         Handle non-streaming A2A request to AgentCore.
 
@@ -37,37 +45,38 @@ class BedrockAgentCoreA2AHandler:
             request_id: A2A JSON-RPC request ID
             params: A2A MessageSendParams containing the message
             litellm_params: Agent's litellm_params (model, api_key, etc.)
+            agent_extra_headers: Per-request headers (from x-a2a-{agent}-* rewrite and
+                admin extra_headers) to forward on the upstream HTTP call.
 
         Returns:
             A2A JSON-RPC response dict from the AgentCore agent
         """
-        url, headers, body = (
-            BedrockAgentCoreA2ATransformation.get_url_and_signed_request(
-                request_id=request_id,
-                params=params,
-                litellm_params=litellm_params,
-                method="message/send",
-            )
+        url, headers, body = await run_aws_signing(
+            BedrockAgentCoreA2ATransformation.get_url_and_signed_request,
+            request_id=request_id,
+            params=params,
+            litellm_params=litellm_params,
+            method="message/send",
+            agent_extra_headers=agent_extra_headers,
         )
 
-        verbose_logger.info(
-            f"BedrockAgentCore A2A: Sending non-streaming request to {url}"
-        )
+        verbose_logger.info("BedrockAgentCore A2A: Sending non-streaming request to %s", url)
 
-        client = get_async_httpx_client(
-            llm_provider=cast(Any, httpxSpecialProvider.A2AProvider),
+        client: Final = get_async_httpx_client(
+            llm_provider=httpxSpecialProvider.A2AProvider,
         )
-        response = await client.post(
+        response: Final = await client.post(
             url,
             headers=headers,
             data=body,
         )
         response.raise_for_status()
-        response_data = response.json()
+        response_data: Final = response.json()
+        decoded_response: Final = _DECODED_JSON.validate_python(response_data)
 
-        if "error" in response_data:
+        if json_contains(decoded_response, "error"):
             verbose_logger.warning(
-                f"BedrockAgentCore A2A: Agent returned error: {response_data['error']}"
+                "BedrockAgentCore A2A: Agent returned error: %s", subscript(decoded_response, "error")
             )
 
         return response_data
@@ -75,9 +84,10 @@ class BedrockAgentCoreA2AHandler:
     @staticmethod
     async def handle_streaming(
         request_id: str,
-        params: Dict[str, Any],
-        litellm_params: Dict[str, Any],
-    ) -> AsyncIterator[Dict[str, Any]]:
+        params: Mapping[str, object],
+        litellm_params: dict[str, object],
+        agent_extra_headers: Mapping[str, str] | None = None,
+    ) -> AsyncIterator[dict[str, object]]:
         """
         Handle streaming A2A request to AgentCore.
 
@@ -85,26 +95,28 @@ class BedrockAgentCoreA2AHandler:
             request_id: A2A JSON-RPC request ID
             params: A2A MessageSendParams containing the message
             litellm_params: Agent's litellm_params (model, api_key, etc.)
+            agent_extra_headers: Per-request headers (from x-a2a-{agent}-* rewrite and
+                admin extra_headers) to forward on the upstream HTTP call.
 
         Yields:
             A2A streaming response events from the AgentCore agent
         """
-        url, headers, body = (
-            BedrockAgentCoreA2ATransformation.get_url_and_signed_request(
-                request_id=request_id,
-                params=params,
-                litellm_params=litellm_params,
-                method="message/send",
-                stream=True,
-            )
+        url, headers, body = await run_aws_signing(
+            BedrockAgentCoreA2ATransformation.get_url_and_signed_request,
+            request_id=request_id,
+            params=params,
+            litellm_params=litellm_params,
+            method="message/stream",
+            stream=True,
+            agent_extra_headers=agent_extra_headers,
         )
 
-        verbose_logger.info(f"BedrockAgentCore A2A: Sending streaming request to {url}")
+        verbose_logger.info("BedrockAgentCore A2A: Sending streaming request to %s", url)
 
-        client = get_async_httpx_client(
-            llm_provider=cast(Any, httpxSpecialProvider.A2AProvider),
+        client: Final = get_async_httpx_client(
+            llm_provider=httpxSpecialProvider.A2AProvider,
         )
-        response = await client.post(
+        response: Final = await client.post(
             url,
             headers=headers,
             data=body,
@@ -113,20 +125,17 @@ class BedrockAgentCoreA2AHandler:
         response.raise_for_status()
 
         # Check content type — AgentCore may return JSON instead of SSE
-        content_type = response.headers.get("content-type", "").lower()
+        content_type: Final = ", ".join(response.headers.get_list("content-type")).lower()
 
         if "application/json" in content_type:
             # Single JSON response fallback (not SSE)
             verbose_logger.debug(
-                "BedrockAgentCore A2A streaming: received JSON instead of SSE, "
-                "yielding as single event"
+                "BedrockAgentCore A2A streaming: received JSON instead of SSE, yielding as single event"
             )
-            response_body = await response.aread()
-            response_data = json.loads(response_body)
+            response_body: Final = await response.aread()
+            response_data: Final = json.loads(response_body)
             yield response_data
         else:
             # SSE stream — parse data: lines
-            async for event in BedrockAgentCoreA2ATransformation.parse_sse_events(
-                response
-            ):
+            async for event in BedrockAgentCoreA2ATransformation.parse_sse_events(response):
                 yield event

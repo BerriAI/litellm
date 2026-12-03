@@ -1,50 +1,74 @@
 from __future__ import annotations
-from typing import Any, Callable, Dict, Final, List, Optional, Sequence, Tuple, Union
-from datetime import datetime, timedelta, timezone
-from threading import Lock
-from pathlib import Path
-from dataclasses import dataclass
+
 import json
 import os
 import tempfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
+from threading import Lock
+from typing import Final, Protocol
+
 import httpx
+from pydantic import TypeAdapter
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
-from litellm.llms.custom_httpx.http_handler import _get_httpx_client, HTTPHandler
-from litellm._logging import verbose_logger
 import litellm
+from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, iter_items, require_get
+from litellm.litellm_core_utils.url_utils import ensure_api_route
+from litellm.llms.custom_httpx.http_handler import HTTPHandler, get_httpx_client
 
-AUTH_ENDPOINT_SUFFIX = "/oauth/token"
+AUTH_ENDPOINT_SUFFIX: Final = "/oauth/token"
 
-CONFIG_FILE_ENV_VAR = "AICORE_CONFIG"
-HOME_PATH_ENV_VAR = "AICORE_HOME"
-PROFILE_ENV_VAR = "AICORE_PROFILE"
+CONFIG_FILE_ENV_VAR: Final = "AICORE_CONFIG"
+HOME_PATH_ENV_VAR: Final = "AICORE_HOME"
+PROFILE_ENV_VAR: Final = "AICORE_PROFILE"
 
-VCAP_SERVICES_ENV_VAR = "VCAP_SERVICES"
-VCAP_AICORE_SERVICE_NAME = "aicore"
-SERVICE_KEY_ENV_VAR = "AICORE_SERVICE_KEY"
+VCAP_SERVICES_ENV_VAR: Final = "VCAP_SERVICES"
+VCAP_AICORE_SERVICE_NAME: Final = "aicore"
+SERVICE_KEY_ENV_VAR: Final = "AICORE_SERVICE_KEY"
 
-DEFAULT_HOME_PATH = os.path.join(os.path.expanduser("~"), ".aicore")
+DEFAULT_HOME_PATH: Final = os.path.join(os.path.expanduser("~"), ".aicore")
+
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+class AICoreDeployment(TypedDict):
+    configurationId: ReadOnly[str]
+    scenarioId: ReadOnly[str]
+    deploymentUrl: ReadOnly[str]
+    createdAt: ReadOnly[str]
+
+
+class AICoreDeploymentList(TypedDict, total=False):
+    resources: ReadOnly[Sequence[AICoreDeployment]]
+
+
+class AICoreConfiguration(TypedDict):
+    executableId: ReadOnly[str]
 
 
 def _get_home() -> str:
     return os.getenv(HOME_PATH_ENV_VAR, DEFAULT_HOME_PATH)
 
 
-def _get_nested(d: Union[Dict[str, Any], str], path: Sequence[str]) -> Any:
-    cur: Any = d
+def _get_nested(d: object, path: Sequence[str]) -> object:
+    cur: object = d
     if isinstance(cur, str):
         # This shouldn't happen if service keys are pre-parsed correctly
         try:
-            cur = json.loads(cur)
+            cur = _DECODED_JSON.validate_python(json.loads(cur))
         except json.JSONDecodeError:
-            verbose_logger.warning(
-                "SAP service key or VCAP service is a string but not valid JSON."
-            )
+            verbose_logger.warning("SAP service key or VCAP service is a string but not valid JSON.")
             return None
     for k in path:
         if not isinstance(cur, dict):
             verbose_logger.warning(
-                f"SAP service key or VCAP service traversal hit non-dict type '{type(cur).__name__}' at key '{k}'."
+                "SAP service key or VCAP service traversal hit non-dict type '%s' at key '%s'.", type(cur).__name__, k
             )
             return None
         if k not in cur:
@@ -53,129 +77,127 @@ def _get_nested(d: Union[Dict[str, Any], str], path: Sequence[str]) -> Any:
     return cur
 
 
-def _load_json_env(var_name: str) -> Optional[Dict[str, Any]]:
-    raw = os.environ.get(var_name)
+def _load_json_env(var_name: str) -> object:
+    raw: Final = os.environ.get(var_name)
     if not raw:
         return None
     try:
-        return json.loads(raw)
+        return _DECODED_JSON.validate_python(json.loads(raw))
     except json.JSONDecodeError:
         return None
 
 
-def _str_or_none(value) -> Optional[str]:
+def _str_or_none(value: object) -> str | None:
     try:
         return str(value) if value is not None else None
     except Exception:
         return None
 
 
-def _load_vcap() -> Dict[str, Any]:
+def _load_vcap() -> object:
     return _load_json_env(VCAP_SERVICES_ENV_VAR) or {}
 
 
-def _get_vcap_service(label: str) -> Optional[Dict[str, Any]]:
-    for services in _load_vcap().values():
-        for svc in services:
-            if svc.get("label") == label:
-                return svc
+def _vcap_service_groups(vcap: object) -> Iterable[object]:
+    services_by_name: Final = as_str_mapping(vcap)
+    if services_by_name is not None:
+        return services_by_name.values()
+    raise AttributeError(f"'{type(vcap).__name__}' object has no attribute 'values'", name="values", obj=vcap)
+
+
+def _get_vcap_service(label: str) -> Mapping[str, object] | None:
+    for services in _vcap_service_groups(_load_vcap()):
+        for svc in iter_items(services):
+            service = decoded_json_object(svc)
+            if service.get("label") == label:
+                return service
     return None
 
 
 @dataclass
 class Source:
     name: str
-    get: Callable[[CredentialsValue], Optional[str]]
+    get: Callable[[CredentialsValue], str | None]
 
 
 @dataclass(frozen=True)
 class CredentialsValue:
     name: str
-    vcap_key: Optional[Tuple[str, ...]] = None
-    default: Optional[str] = None
-    transform_fn: Optional[Callable[[str], str]] = None
+    vcap_key: tuple[str, ...] | None = None
+    default: str | None = None
+    transform_fn: Callable[[str], str] | None = None
 
 
-CREDENTIAL_VALUES: Final[List[CredentialsValue]] = [
+CREDENTIAL_VALUES: Final[list[CredentialsValue]] = [
     CredentialsValue("client_id", ("clientid",)),
     CredentialsValue("client_secret", ("clientsecret",)),
     CredentialsValue(
         "auth_url",
         ("url",),
-        transform_fn=lambda url: url.rstrip("/")
-        + ("" if url.endswith(AUTH_ENDPOINT_SUFFIX) else AUTH_ENDPOINT_SUFFIX),
+        transform_fn=lambda url: url.rstrip("/") + ("" if url.endswith(AUTH_ENDPOINT_SUFFIX) else AUTH_ENDPOINT_SUFFIX),
     ),
     CredentialsValue(
         "base_url",
         ("serviceurls", "AI_API_URL"),
-        transform_fn=lambda url: url.rstrip("/")
-        + ("" if url.endswith("/v2") else "/v2"),
+        transform_fn=lambda url: ensure_api_route(url, "v2"),
     ),
     CredentialsValue(
         "cert_url",
         ("certurl",),
-        transform_fn=lambda url: url.rstrip("/")
-        + ("" if url.endswith(AUTH_ENDPOINT_SUFFIX) else AUTH_ENDPOINT_SUFFIX),
+        transform_fn=lambda url: url.rstrip("/") + ("" if url.endswith(AUTH_ENDPOINT_SUFFIX) else AUTH_ENDPOINT_SUFFIX),
     ),
     # file paths (kept for config compatibility)
     CredentialsValue("cert_file_path"),
     CredentialsValue("key_file_path"),
     # inline PEMs from VCAP
-    CredentialsValue(
-        "cert_str", ("certificate",), transform_fn=lambda s: s.replace("\\n", "\n")
-    ),
-    CredentialsValue(
-        "key_str", ("key",), transform_fn=lambda s: s.replace("\\n", "\n")
-    ),
+    CredentialsValue("cert_str", ("certificate",), transform_fn=lambda s: s.replace("\\n", "\n")),
+    CredentialsValue("key_str", ("key",), transform_fn=lambda s: s.replace("\\n", "\n")),
 ]
 
 
-def init_conf(profile: Optional[str] = None) -> Dict[str, Any]:
+def init_conf(profile: str | None = None) -> object:
     """
     Loads config JSON from:
       1) $AICORE_CONFIG if set, otherwise
       2) $AICORE_HOME/config.json (or config_<profile>.json when profile is given/not default)
     Returns {} when nothing is found.
     """
-    home = Path(_get_home())
+    home: Final = Path(_get_home())
     profile = profile or os.environ.get(PROFILE_ENV_VAR)
-    cfg_env = os.getenv(CONFIG_FILE_ENV_VAR)
-    cfg_path = (
+    cfg_env: Final = os.getenv(CONFIG_FILE_ENV_VAR)
+    cfg_path: Final = (
         Path(cfg_env)
         if cfg_env
-        else (
-            home
-            / (
-                "config.json"
-                if profile in (None, "", "default")
-                else f"config_{profile}.json"
-            )
-        )
+        else (home / ("config.json" if profile in (None, "", "default") else f"config_{profile}.json"))
     )
 
     if cfg_path and cfg_path.exists():
         try:
             with cfg_path.open(encoding="utf-8") as f:
-                return json.load(f)
+                return _DECODED_JSON.validate_python(json.load(f))
         except json.JSONDecodeError:
             raise KeyError(f"{cfg_path} is not valid JSON. Please fix or remove it!")
 
     # If an explicit non-default profile was requested but not found, raise.
     if cfg_env or (profile not in (None, "", "default")):
-        raise FileNotFoundError(
-            f"Unable to locate profile config file at '{cfg_path}' in AICORE_HOME '{home}'"
-        )
+        raise FileNotFoundError(f"Unable to locate profile config file at '{cfg_path}' in AICORE_HOME '{home}'")
 
     return {}
+
+
+def _config_credential(config: object, name: str) -> str | None:
+    values: Final = require_get(config)
+    prefixed: Final = f"AICORE_{name.upper()}"
+    return _str_or_none(values.get(prefixed) if values.get(prefixed) is not None else values.get(name))
 
 
 def _env_name(name: str) -> str:
     return f"AICORE_{name.upper()}"
 
 
-def extract_credentials(source: Source) -> Dict[str, str]:
+def extract_credentials(source: Source) -> dict[str, str]:
     """Extract all credentials from a source."""
-    credentials = {}
+    credentials: Final[dict[str, str]] = {}
     for cv in CREDENTIAL_VALUES:
         value = source.get(cv)
         if value is not None:
@@ -183,32 +205,30 @@ def extract_credentials(source: Source) -> Dict[str, str]:
     return credentials
 
 
-def resolve_credentials(sources: List[Source]) -> Dict[str, str]:
+def resolve_credentials(sources: list[Source]) -> dict[str, str]:
     """Extract credentials from the first source that has any defined."""
     for source in sources:
         credentials = extract_credentials(source)
         if credentials:
-            verbose_logger.debug(f"Resolved SAP credentials from source {source.name}")
+            verbose_logger.debug("Resolved SAP credentials from source %s", source.name)
             return credentials
     raise ValueError("No credentials found in any source")
 
 
-def resolve_resource_group(sources: List[Source]) -> Optional[str]:
+def resolve_resource_group(sources: list[Source]) -> str | None:
     """Find resource_group from the first source that defines it."""
-    rg_cred = CredentialsValue("resource_group", default="default")
+    rg_cred: Final = CredentialsValue("resource_group", default="default")
     for source in sources:
         value = source.get(rg_cred)
         if value is not None:
-            verbose_logger.debug(
-                f"Resolved GEN AI Hub resource_group from source {source.name}"
-            )
+            verbose_logger.debug("Resolved GEN AI Hub resource_group from source %s", source.name)
             return value
     return rg_cred.default
 
 
 def _parse_service_key_once(
-    service_key: Optional[Union[str, dict]]
-) -> Optional[Dict[str, Any]]:
+    service_key: str | Mapping[str, object] | None,
+) -> object:
     """
     Pre-parse service_key if it's a string to avoid repeated JSON parsing.
 
@@ -220,40 +240,30 @@ def _parse_service_key_once(
         return service_key
     if isinstance(service_key, str):
         try:
-            return json.loads(service_key)
+            return _DECODED_JSON.validate_python(json.loads(service_key))
         except json.JSONDecodeError:
-            verbose_logger.warning(
-                "SAP service key is a string but not valid JSON. Skipping this source."
-            )
+            verbose_logger.warning("SAP service key is a string but not valid JSON. Skipping this source.")
             return None
     verbose_logger.warning(
-        f"SAP service key has unexpected type '{type(service_key).__name__}'. Expected str or dict. Ignoring."
+        "SAP service key has unexpected type '%s'. Expected str or dict. Ignoring.", type(service_key).__name__
     )
     return None
 
 
-def _resolve_credential_from_service_key(
-    service_key: Optional[Union[str, dict]], cv: CredentialsValue
-) -> Optional[str]:
+def _resolve_credential_from_service_key(service_key: object, cv: CredentialsValue) -> str | None:
     if service_key is None:
         return None
-    val = _str_or_none(
-        _get_nested(
-            service_key, (("credentials",) + cv.vcap_key) if cv.vcap_key else (cv.name,)
-        )
-    )
+    val: Final = _str_or_none(_get_nested(service_key, (("credentials",) + cv.vcap_key) if cv.vcap_key else (cv.name,)))
     if val is None:
-        return _str_or_none(
-            _get_nested(service_key, cv.vcap_key if cv.vcap_key else (cv.name,))
-        )
+        return _str_or_none(_get_nested(service_key, cv.vcap_key if cv.vcap_key else (cv.name,)))
     return val
 
 
 def fetch_credentials(
-    service_key: Optional[Union[str, dict]] = None,
-    profile: Optional[str] = None,
-    **kwargs,
-) -> Dict[str, str]:
+    service_key: str | Mapping[str, object] | None = None,
+    profile: str | None = None,
+    **kwargs: object,
+) -> dict[str, str]:
     """
     Resolution order (first-source-wins):
 
@@ -273,31 +283,24 @@ def fetch_credentials(
       - This function does NOT validate the returned credentials just parsed it from the sources.
       - Callers MUST explicitly call validate_credentials() on the returned dict
     """
-    config = init_conf(profile)
+    config: Final = init_conf(profile)
 
-    service_key = _parse_service_key_once(
+    parsed_service_key: Final = _parse_service_key_once(
         service_key or litellm.sap_service_key or os.environ.get(SERVICE_KEY_ENV_VAR)
     )
-    vcap_service = _get_vcap_service(VCAP_AICORE_SERVICE_NAME)
+    vcap_service: Final = _get_vcap_service(VCAP_AICORE_SERVICE_NAME)
 
-    sources = [
+    sources: Final = [
         Source("kwargs", lambda cv: _str_or_none(kwargs.get(cv.name))),
         Source(
             "service key",
-            lambda cv: _resolve_credential_from_service_key(service_key, cv),
+            lambda cv: _resolve_credential_from_service_key(parsed_service_key, cv),
         ),
         Source(
             "environment variables",
             lambda cv: _str_or_none(os.environ.get(f"AICORE_{cv.name.upper()}")),
         ),
-        Source(
-            "config file",
-            lambda cv: _str_or_none(
-                config.get(f"AICORE_{cv.name.upper()}")
-                if config.get(f"AICORE_{cv.name.upper()}") is not None
-                else config.get(cv.name)
-            ),
-        ),
+        Source("config file", lambda cv: _config_credential(config, cv.name)),
         Source(
             "VCAP service",
             lambda cv: (
@@ -310,12 +313,12 @@ def fetch_credentials(
                 if vcap_service
                 else None
             ),
-        ),  # type: ignore[arg-type]
+        ),
     ]
 
-    credentials = resolve_credentials(sources)
+    credentials: Final = resolve_credentials(sources)
 
-    resource_group = resolve_resource_group(sources)
+    resource_group: Final = resolve_resource_group(sources)
     if resource_group is not None:
         credentials["resource_group"] = resource_group
 
@@ -325,14 +328,14 @@ def fetch_credentials(
 
 
 def validate_credentials(
-    auth_url: Optional[str] = None,
-    base_url: Optional[str] = None,
-    client_id: Optional[str] = None,
-    client_secret: Optional[str] = None,
-    cert_str: Optional[str] = None,
-    key_str: Optional[str] = None,
-    cert_file_path: Optional[str] = None,
-    key_file_path: Optional[str] = None,
+    auth_url: str | None = None,
+    base_url: str | None = None,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    cert_str: str | None = None,
+    key_str: str | None = None,
+    cert_file_path: str | None = None,
+    key_file_path: str | None = None,
 ) -> None:
     """
     Validate SAP AI Core credentials for completeness and consistency.
@@ -364,7 +367,7 @@ def validate_credentials(
             "(e.g. AICORE_CLIENT_ID, AICORE_CLIENT_SECRET, etc.)"
         )
 
-    modes = [
+    modes: Final = [
         bool(client_secret),
         bool(cert_str) and bool(key_str),
         bool(cert_file_path) and bool(key_file_path),
@@ -377,41 +380,137 @@ def validate_credentials(
         )
 
 
+class _TokenBody(TypedDict):
+    """Decoded body of the SAP AI Core OAuth2 token response."""
+
+    access_token: ReadOnly[str]
+    expires_in: ReadOnly[NotRequired[int]]
+
+
+class _TokenResponse(Protocol):
+    """The token endpoint's HTTP response, read for the decoded token body it carries."""
+
+    def json(self) -> _TokenBody: ...
+
+
+def _bearer_token_and_lifetime(response: _TokenResponse) -> tuple[str, timedelta]:
+    """Read a token response into the Authorization header value and how long the token stays valid."""
+    payload: Final = response.json()
+    expires_in: Final = int(payload.get("expires_in", 3600))
+    access_token: Final = payload["access_token"]
+    return f"Bearer {access_token}", timedelta(seconds=expires_in)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _request_token(
-    client_id: str, auth_url: str, timeout: float, cert_pair=None, client_secret=None
-) -> tuple[str, datetime]:
-    data = {"grant_type": "client_credentials", "client_id": client_id}
+    client_id: str,
+    auth_url: str,
+    timeout: float,
+    cert_pair: tuple[str, str] | None = None,
+    client_secret: str | None = None,
+) -> tuple[str, timedelta]:
+    data: Final = {"grant_type": "client_credentials", "client_id": client_id}
     if client_secret:
         data["client_secret"] = client_secret
 
-    resp: Optional[httpx.Response] = None
+    resp: httpx.Response | None = None
     try:
         if cert_pair:
             with httpx.Client(cert=cert_pair) as raw_client:
                 handler = HTTPHandler(client=raw_client)
-                resp = handler.post(auth_url, data=data, timeout=timeout)  # type: ignore[arg-type]
-                payload = resp.json()
-        else:
-            handler = _get_httpx_client()
-            resp = handler.post(auth_url, data=data, timeout=timeout)  # type: ignore[arg-type]
-            payload = resp.json()
-        access_token = payload["access_token"]
-        expires_in = int(payload.get("expires_in", 3600))
-        expiry_date = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
-        return f"Bearer {access_token}", expiry_date
+                resp = handler.post(auth_url, data=data, timeout=timeout)
+                return _bearer_token_and_lifetime(resp)
+        handler = get_httpx_client()
+        resp = handler.post(auth_url, data=data, timeout=timeout)
+        return _bearer_token_and_lifetime(resp)
     except Exception as e:
-        msg = resp.text if resp is not None else getattr(e, "text", str(e))
+        msg: Final = resp.text if resp is not None else getattr(e, "text", str(e))
         raise RuntimeError(f"Token request failed: {msg}") from e
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedToken:
+    value: str
+    refresh_at: datetime
+    expires_at: datetime
+
+
+class OAuthTokenCache:
+    """One OAuth token shared by every request made with the same credentials, refetched near expiry or after SAP rejects it."""
+
+    def __init__(
+        self,
+        fetch_token: Callable[[], tuple[str, timedelta]],
+        expiry_buffer: timedelta,
+        clock: Callable[[], datetime],
+        fetch_lock: AbstractContextManager[object],
+        state_lock: AbstractContextManager[object],
+    ) -> None:
+        self._fetch_token: Final = fetch_token
+        self._expiry_buffer: Final = expiry_buffer
+        self._clock: Final = clock
+        self._fetch_lock: Final = fetch_lock
+        self._state_lock: Final = state_lock
+        self._cached: _CachedToken | None = None
+        self._failed_fetches = 0
+        self._last_fetch_error: Exception | None = None
+
+    def __call__(self) -> str:
+        failed_fetches_before_waiting: Final = self._failed_fetches
+        with self._fetch_lock:
+            now: Final = self._clock()
+            cached: Final = self._cached
+            if cached is not None and now <= cached.refresh_at:
+                return cached.value
+            if self._last_fetch_error is not None and self._failed_fetches != failed_fetches_before_waiting:
+                raise RuntimeError(str(self._last_fetch_error)) from self._last_fetch_error
+            try:
+                token, lifetime = self._fetch_token()
+            except Exception as err:
+                self._failed_fetches += 1
+                self._last_fetch_error = err
+                still_valid_token: Final = self._back_off_refresh()
+                if still_valid_token is None:
+                    raise
+                verbose_logger.warning("SAP token refresh failed, reusing the cached token until it expires: %s", err)
+                return still_valid_token
+            self._last_fetch_error = None
+            with self._state_lock:
+                self._cached = _CachedToken(
+                    value=token,
+                    refresh_at=now + lifetime - min(self._expiry_buffer, lifetime / 2),
+                    expires_at=now + lifetime,
+                )
+            return token
+
+    def _back_off_refresh(self) -> str | None:
+        with self._state_lock:
+            cached: Final = self._cached
+            now: Final = self._clock()
+            if cached is None or now >= cached.expires_at:
+                return None
+            self._cached = replace(cached, refresh_at=now + (cached.expires_at - now) / 2)
+            return cached.value
+
+    def invalidate(self, rejected_token: str) -> None:
+        with self._state_lock:
+            cached: Final = self._cached
+            if cached is not None and cached.value == rejected_token:
+                self._cached = None
+
+
 def get_token_creator(
-    service_key: Optional[Union[str, dict]] = None,
-    profile: Optional[str] = None,
+    service_key: str | Mapping[str, object] | None = None,
+    profile: str | None = None,
     *,
     timeout: float = 30.0,
     expiry_buffer_minutes: int = 60,
-    **overrides,
-) -> Tuple[Callable[[], str], str, str]:
+    clock: Callable[[], datetime] = _utc_now,
+    **overrides: object,
+) -> tuple[OAuthTokenCache, str, str]:
     """
     Creates a callable that fetches and caches an OAuth2 bearer token
     using credentials from `fetch_credentials()`.
@@ -424,26 +523,24 @@ def get_token_creator(
     Args:
         profile: Optional AICore profile name
         timeout: Timeout for HTTP requests
-        expiry_buffer_minutes: Refresh the token this many minutes before expiry
+        expiry_buffer_minutes: Refresh the token this many minutes before expiry, or halfway through a shorter-lived token
         overrides: Any explicit credential overrides (client_id, client_secret, etc.)
 
     Returns:
-        Callable[[], str]: function returning a valid "Bearer <token>" string.
+        OAuthTokenCache: callable returning a valid "Bearer <token>" string.
     """
 
     # Resolve credentials using your helper
-    credentials: Dict[str, str] = fetch_credentials(
-        service_key=service_key, profile=profile, **overrides
-    )
+    credentials: Final[dict[str, str]] = fetch_credentials(service_key=service_key, profile=profile, **overrides)
 
-    auth_url = credentials.get("auth_url")
-    base_url = credentials.get("base_url")
-    client_id = credentials.get("client_id")
-    client_secret = credentials.get("client_secret")
-    cert_str = credentials.get("cert_str")
-    key_str = credentials.get("key_str")
-    cert_file_path = credentials.get("cert_file_path")
-    key_file_path = credentials.get("key_file_path")
+    auth_url: Final = credentials.get("auth_url")
+    base_url: Final = credentials.get("base_url")
+    client_id: Final = credentials.get("client_id")
+    client_secret: Final = credentials.get("client_secret")
+    cert_str: Final = credentials.get("cert_str")
+    key_str: Final = credentials.get("key_str")
+    cert_file_path: Final = credentials.get("cert_file_path")
+    key_file_path: Final = credentials.get("key_file_path")
 
     # Sanity check
     validate_credentials(
@@ -457,59 +554,69 @@ def get_token_creator(
         key_file_path,
     )
 
-    lock = Lock()
-    token: Optional[str] = None
-    token_expiry: Optional[datetime] = None
+    token_getter: Final = _cached_token_getter(
+        auth_url,
+        client_id,
+        client_secret,
+        cert_str,
+        key_str,
+        cert_file_path,
+        key_file_path,
+        timeout,
+        expiry_buffer_minutes,
+        clock,
+    )
+    return token_getter, credentials["base_url"], credentials["resource_group"]
 
-    def _fetch_token() -> tuple[str, datetime]:
+
+@lru_cache(maxsize=64)
+def _cached_token_getter(
+    auth_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+    cert_str: str | None,
+    key_str: str | None,
+    cert_file_path: str | None,
+    key_file_path: str | None,
+    timeout: float,
+    expiry_buffer_minutes: int,
+    clock: Callable[[], datetime],
+) -> OAuthTokenCache:
+    def _fetch_token() -> tuple[str, timedelta]:
         # Case 1: secret-based auth
         if client_secret:
             return _request_token(
-                auth_url=auth_url,  # type: ignore[arg-type]
-                client_id=client_id,  # type: ignore[arg-type]
+                auth_url=auth_url,
+                client_id=client_id,
                 timeout=timeout,
                 client_secret=client_secret,
             )
         # Case 2: cert/key strings
         if cert_str and key_str:
-            cert_str_fixed = cert_str.replace("\\n", "\n")
-            key_str_fixed = key_str.replace("\\n", "\n")
+            cert_str_fixed: Final = cert_str.replace("\\n", "\n")
+            key_str_fixed: Final = key_str.replace("\\n", "\n")
             with tempfile.TemporaryDirectory() as tmp:
-                cert_path = os.path.join(tmp, "cert.pem")
-                key_path = os.path.join(tmp, "key.pem")
+                cert_path: Final = os.path.join(tmp, "cert.pem")
+                key_path: Final = os.path.join(tmp, "key.pem")
                 with open(cert_path, "w") as f:
                     f.write(cert_str_fixed)
                 with open(key_path, "w") as f:
                     f.write(key_str_fixed)
                 return _request_token(
-                    auth_url=auth_url,  # type: ignore[arg-type]
-                    client_id=client_id,  # type: ignore[arg-type]
+                    auth_url=auth_url,
+                    client_id=client_id,
                     timeout=timeout,
                     cert_pair=(cert_path, key_path),
                 )
         # Case 3: file-based cert/key
         if cert_file_path is not None and key_file_path is not None:
             return _request_token(
-                auth_url=auth_url,  # type: ignore[arg-type]
-                client_id=client_id,  # type: ignore[arg-type]
+                auth_url=auth_url,
+                client_id=client_id,
                 timeout=timeout,
                 cert_pair=(cert_file_path, key_file_path),
             )
         # Defensive guard: should never reach here due to validate_credentials()
-        raise ValueError(
-            "Invalid authentication configuration: no valid credentials found. "
-        )
+        raise ValueError("Invalid authentication configuration: no valid credentials found. ")
 
-    def get_token() -> str:
-        nonlocal token, token_expiry
-        with lock:
-            now = datetime.now(timezone.utc)
-            if (
-                token is None
-                or token_expiry is None
-                or token_expiry - now < timedelta(minutes=expiry_buffer_minutes)
-            ):
-                token, token_expiry = _fetch_token()
-            return token
-
-    return get_token, credentials["base_url"], credentials["resource_group"]
+    return OAuthTokenCache(_fetch_token, timedelta(minutes=expiry_buffer_minutes), clock, Lock(), Lock())

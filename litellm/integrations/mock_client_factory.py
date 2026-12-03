@@ -6,14 +6,21 @@ API calls and return successful mock responses, allowing full code execution wit
 making actual network calls.
 """
 
-import httpx
-import json
 import asyncio
-from datetime import timedelta
-from typing import Dict, Optional, List, cast
+import json
+from collections.abc import AsyncIterable, Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import timedelta
+from typing import TYPE_CHECKING, Final, cast
+
+import httpx
+from httpx._types import RequestFiles
 
 from litellm._logging import verbose_logger
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 
 @dataclass
@@ -24,17 +31,13 @@ class MockClientConfig:
     env_var: str  # e.g., "GCS_MOCK", "LANGFUSE_MOCK"
     default_latency_ms: int = 100  # Default mock latency in milliseconds
     default_status_code: int = 200  # Default HTTP status code
-    default_json_data: Optional[Dict] = None  # Default JSON response data
-    url_matchers: Optional[List[str]] = (
-        None  # List of strings to match in URLs (e.g., ["storage.googleapis.com"])
-    )
+    default_json_data: Mapping[str, object] | None = None  # Default JSON response data
+    url_matchers: list[str] | None = None  # List of strings to match in URLs (e.g., ["storage.googleapis.com"])
     patch_async_handler: bool = True  # Whether to patch AsyncHTTPHandler.post
     patch_sync_client: bool = False  # Whether to patch httpx.Client.post
-    patch_http_handler: bool = (
-        False  # Whether to patch HTTPHandler.post (for sync calls that use HTTPHandler)
-    )
+    patch_http_handler: bool = False  # Whether to patch HTTPHandler.post (for sync calls that use HTTPHandler)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Ensure url_matchers is a list."""
         if self.url_matchers is None:
             self.url_matchers = []
@@ -46,10 +49,10 @@ class MockResponse:
     def __init__(
         self,
         status_code: int = 200,
-        json_data: Optional[Dict] = None,
-        url: Optional[str] = None,
+        json_data: Mapping[str, object] | None = None,
+        url: str | httpx.URL | None = None,
         elapsed_seconds: float = 0.0,
-    ):
+    ) -> None:
         self.status_code = status_code
         self._json_data = json_data or {"status": "success"}
         self.headers = httpx.Headers({})
@@ -71,7 +74,7 @@ class MockResponse:
         """Return response content."""
         return self._content
 
-    def json(self) -> Dict:
+    def json(self) -> Mapping[str, object]:
         """Return JSON response data."""
         return self._json_data
 
@@ -79,18 +82,18 @@ class MockResponse:
         """Read response content."""
         return self._content
 
-    def raise_for_status(self):
+    def raise_for_status(self) -> None:
         """Raise exception for error status codes."""
         if self.status_code >= 400:
             raise Exception(f"HTTP {self.status_code}")
 
 
-def _is_url_match(url, matchers: List[str]) -> bool:
+def _is_url_match(url: str | httpx.URL, matchers: list[str]) -> bool:
     """Check if URL matches any of the provided matchers."""
     try:
-        parsed_url = httpx.URL(url) if isinstance(url, str) else url
-        url_str = str(parsed_url).lower()
-        hostname = parsed_url.host or ""
+        parsed_url: Final = httpx.URL(url) if isinstance(url, str) else url
+        url_str: Final = str(parsed_url).lower()
+        hostname: Final = parsed_url.host or ""
 
         for matcher in matchers:
             if matcher.lower() in url_str or matcher.lower() in hostname.lower():
@@ -107,7 +110,7 @@ def _is_url_match(url, matchers: List[str]) -> bool:
         return False
 
 
-def create_mock_client_factory(config: MockClientConfig):  # noqa: PLR0915
+def create_mock_client_factory(config: MockClientConfig) -> tuple[Callable[[], None], Callable[[], bool]]:
     """
     Factory function that creates mock client functions based on configuration.
 
@@ -123,33 +126,31 @@ def create_mock_client_factory(config: MockClientConfig):  # noqa: PLR0915
     # Calculate mock latency
     import os
 
-    latency_env = f"{config.name.upper()}_MOCK_LATENCY_MS"
-    _MOCK_LATENCY_SECONDS = (
-        float(os.getenv(latency_env, str(config.default_latency_ms))) / 1000.0
-    )
+    latency_env: Final = f"{config.name.upper()}_MOCK_LATENCY_MS"
+    _MOCK_LATENCY_SECONDS: Final = float(os.getenv(latency_env, str(config.default_latency_ms))) / 1000.0
 
     # Create URL matcher function
-    def _is_mock_url(url) -> bool:
+    def _is_mock_url(url: str | httpx.URL) -> bool:
         # url_matchers is guaranteed to be a list after __post_init__
-        return _is_url_match(url, cast(List[str], config.url_matchers))
+        return _is_url_match(url, cast(list[str], config.url_matchers))
 
     # Create async handler mock
     async def _mock_async_handler_post(
-        self,
+        self: "AsyncHTTPHandler",
         url,
-        data=None,
-        json=None,
-        params=None,
-        headers=None,
-        timeout=None,
-        stream=False,
-        logging_obj=None,
-        files=None,
-        content=None,
+        data: dict[str, object] | str | bytes | None = None,
+        json: dict[str, object] | None = None,
+        params: dict[str, object] | None = None,
+        headers: dict[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        stream: bool = False,
+        logging_obj: "LiteLLMLoggingObject | None" = None,
+        files: RequestFiles | None = None,
+        content: str | bytes | Iterable[bytes] | AsyncIterable[bytes] | None = None,
     ):
         """Monkey-patched AsyncHTTPHandler.post that intercepts API calls."""
         if isinstance(url, str) and _is_mock_url(url):
-            verbose_logger.info(f"[{config.name} MOCK] POST to {url}")
+            verbose_logger.info("[%s MOCK] POST to %s", config.name, url)
             await asyncio.sleep(_MOCK_LATENCY_SECONDS)
             return MockResponse(
                 status_code=config.default_status_code,
@@ -174,10 +175,10 @@ def create_mock_client_factory(config: MockClientConfig):  # noqa: PLR0915
         raise RuntimeError("Original AsyncHTTPHandler.post not available")
 
     # Create sync client mock
-    def _mock_sync_client_post(self, url, **kwargs):
+    def _mock_sync_client_post(self: httpx.Client, url: httpx.URL | str, **kwargs):
         """Monkey-patched httpx.Client.post that intercepts API calls."""
         if _is_mock_url(url):
-            verbose_logger.info(f"[{config.name} MOCK] POST to {url} (sync)")
+            verbose_logger.info("[%s MOCK] POST to %s (sync)", config.name, url)
             return MockResponse(
                 status_code=config.default_status_code,
                 json_data=config.default_json_data,
@@ -189,21 +190,21 @@ def create_mock_client_factory(config: MockClientConfig):  # noqa: PLR0915
 
     # Create HTTPHandler mock (for sync calls that use HTTPHandler.post)
     def _mock_http_handler_post(
-        self,
+        self: "HTTPHandler",
         url,
-        data=None,
-        json=None,
-        params=None,
-        headers=None,
-        timeout=None,
-        stream=False,
-        files=None,
-        content=None,
-        logging_obj=None,
+        data: dict[str, object] | str | bytes | None = None,
+        json: dict[str, object] | str | list[object] | None = None,
+        params: dict[str, object] | None = None,
+        headers: dict[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        stream: bool = False,
+        files: dict[str, object] | RequestFiles | None = None,
+        content: str | bytes | Iterable[bytes] | AsyncIterable[bytes] | None = None,
+        logging_obj: "LiteLLMLoggingObject | None" = None,
     ):
         """Monkey-patched HTTPHandler.post that intercepts API calls."""
         if isinstance(url, str) and _is_mock_url(url):
-            verbose_logger.info(f"[{config.name} MOCK] POST to {url}")
+            verbose_logger.info("[%s MOCK] POST to %s", config.name, url)
             import time
 
             time.sleep(_MOCK_LATENCY_SECONDS)
@@ -230,42 +231,40 @@ def create_mock_client_factory(config: MockClientConfig):  # noqa: PLR0915
         raise RuntimeError("Original HTTPHandler.post not available")
 
     # Create mock client initialization function
-    def create_mock_client():
+    def create_mock_client() -> None:
         """Initialize the mock client by patching HTTP handlers."""
-        nonlocal _original_async_handler_post, _original_sync_client_post, _original_http_handler_post, _mocks_initialized
+        nonlocal \
+            _original_async_handler_post, \
+            _original_sync_client_post, \
+            _original_http_handler_post, \
+            _mocks_initialized
 
         if _mocks_initialized:
             return
 
-        verbose_logger.debug(
-            f"[{config.name} MOCK] Initializing {config.name} mock client..."
-        )
+        verbose_logger.debug("[%s MOCK] Initializing %s mock client...", config.name, config.name)
 
         if config.patch_async_handler and _original_async_handler_post is None:
             from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
             _original_async_handler_post = AsyncHTTPHandler.post
-            AsyncHTTPHandler.post = _mock_async_handler_post  # type: ignore
-            verbose_logger.debug(f"[{config.name} MOCK] Patched AsyncHTTPHandler.post")
+            AsyncHTTPHandler.post = _mock_async_handler_post
+            verbose_logger.debug("[%s MOCK] Patched AsyncHTTPHandler.post", config.name)
 
         if config.patch_sync_client and _original_sync_client_post is None:
             _original_sync_client_post = httpx.Client.post
-            httpx.Client.post = _mock_sync_client_post  # type: ignore
-            verbose_logger.debug(f"[{config.name} MOCK] Patched httpx.Client.post")
+            httpx.Client.post = _mock_sync_client_post
+            verbose_logger.debug("[%s MOCK] Patched httpx.Client.post", config.name)
 
         if config.patch_http_handler and _original_http_handler_post is None:
             from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
             _original_http_handler_post = HTTPHandler.post
-            HTTPHandler.post = _mock_http_handler_post  # type: ignore
-            verbose_logger.debug(f"[{config.name} MOCK] Patched HTTPHandler.post")
+            HTTPHandler.post = _mock_http_handler_post
+            verbose_logger.debug("[%s MOCK] Patched HTTPHandler.post", config.name)
 
-        verbose_logger.debug(
-            f"[{config.name} MOCK] Mock latency set to {_MOCK_LATENCY_SECONDS*1000:.0f}ms"
-        )
-        verbose_logger.debug(
-            f"[{config.name} MOCK] {config.name} mock client initialization complete"
-        )
+        verbose_logger.debug(f"[{config.name} MOCK] Mock latency set to {_MOCK_LATENCY_SECONDS * 1000:.0f}ms")
+        verbose_logger.debug("[%s MOCK] %s mock client initialization complete", config.name, config.name)
 
         _mocks_initialized = True
 
@@ -273,16 +272,15 @@ def create_mock_client_factory(config: MockClientConfig):  # noqa: PLR0915
     def should_use_mock() -> bool:
         """Determine if mock mode should be enabled."""
         import os
+
         from litellm.secret_managers.main import str_to_bool
 
-        mock_mode = os.getenv(config.env_var, "false")
+        mock_mode: Final = os.getenv(config.env_var, "false")
         result = str_to_bool(mock_mode)
         result = bool(result) if result is not None else False
 
         if result:
-            verbose_logger.info(
-                f"{config.name} Mock Mode: ENABLED - API calls will be mocked"
-            )
+            verbose_logger.info("%s Mock Mode: ENABLED - API calls will be mocked", config.name)
 
         return result
 

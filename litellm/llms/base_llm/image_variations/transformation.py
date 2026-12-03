@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from aiohttp import ClientResponse
@@ -18,6 +18,7 @@ from litellm.types.utils import (
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
     LiteLLMLoggingObj = _LiteLLMLoggingObj
 else:
@@ -26,19 +27,17 @@ else:
 
 class BaseImageVariationConfig(BaseConfig, ABC):
     @abstractmethod
-    def get_supported_openai_params(
-        self, model: str
-    ) -> List[OpenAIImageVariationOptionalParams]:
+    def get_supported_openai_params(self, model: str) -> list[OpenAIImageVariationOptionalParams]:
         pass
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        stream: bool | None = None,
     ) -> str:
         """
         OPTIONAL
@@ -52,65 +51,65 @@ class BaseImageVariationConfig(BaseConfig, ABC):
     @abstractmethod
     def transform_request_image_variation(
         self,
-        model: Optional[str],
+        model: str | None,
         image: FileTypes,
-        optional_params: dict,
-        headers: dict,
+        optional_params: dict[str, object],
+        headers: dict[str, object],
     ) -> HttpHandlerRequestFields:
         pass
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
         return {}
 
     @abstractmethod
     async def async_transform_response_image_variation(
         self,
-        model: Optional[str],
+        model: str | None,
         raw_response: ClientResponse,
         model_response: ImageResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         image: FileTypes,
-        optional_params: dict,
-        litellm_params: dict,
-        encoding: Any,
-        api_key: Optional[str] = None,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        encoding: "Tokenizer | None",
+        api_key: str | None = None,
     ) -> ImageResponse:
         pass
 
     @abstractmethod
     def transform_response_image_variation(
         self,
-        model: Optional[str],
+        model: str | None,
         raw_response: httpx.Response,
         model_response: ImageResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         image: FileTypes,
-        optional_params: dict,
-        litellm_params: dict,
-        encoding: Any,
-        api_key: Optional[str] = None,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        encoding: "Tokenizer | None",
+        api_key: str | None = None,
     ) -> ImageResponse:
         pass
 
     def transform_request(
         self,
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         raise NotImplementedError(
             "ImageVariationConfig implementa 'transform_request_image_variation' for image variation models"
         )
@@ -121,13 +120,13 @@ class BaseImageVariationConfig(BaseConfig, ABC):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        encoding: Any,
-        api_key: Optional[str] = None,
-        json_mode: Optional[bool] = None,
+        request_data: dict[str, object],
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        encoding: "Tokenizer | None",
+        api_key: str | None = None,
+        json_mode: bool | None = None,
     ) -> ModelResponse:
         raise NotImplementedError(
             "ImageVariationConfig implements 'transform_response_image_variation' for image variation models"

@@ -12,15 +12,17 @@ Module containing "timeout" decorator for sync and async callables.
 """
 
 import asyncio
+from collections.abc import Callable
 from concurrent import futures
 from functools import wraps
 from inspect import iscoroutinefunction
 from threading import Thread
+from typing import Final
 
 from litellm.exceptions import Timeout
 
 
-def timeout(timeout_duration: float = 0.0, exception_to_raise=Timeout):
+def timeout(timeout_duration: float = 0.0, exception_to_raise: Callable[..., BaseException] = Timeout):
     """
     Wraps a function to raise the specified exception if execution time
     is greater than the specified timeout.
@@ -37,23 +39,23 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise=Timeout):
 
     def decorator(func):
         @wraps(func)
-        def wrapper(*args, **kwargs):
+        def wrapper(*args: object, **kwargs):
             async def async_func():
                 return func(*args, **kwargs)
 
-            thread = _LoopWrapper()
+            thread: Final = _LoopWrapper()
             thread.start()
-            future = asyncio.run_coroutine_threadsafe(async_func(), thread.loop)
+            future: Final = asyncio.run_coroutine_threadsafe(async_func(), thread.loop)
             local_timeout_duration = timeout_duration
             if "force_timeout" in kwargs and kwargs["force_timeout"] is not None:
                 local_timeout_duration = kwargs["force_timeout"]
             elif "request_timeout" in kwargs and kwargs["request_timeout"] is not None:
                 local_timeout_duration = kwargs["request_timeout"]
             try:
-                result = future.result(timeout=local_timeout_duration)
+                result: Final = future.result(timeout=local_timeout_duration)
             except futures.TimeoutError:
                 thread.stop_loop()
-                model = args[0] if len(args) > 0 else kwargs["model"]
+                model: Final = args[0] if len(args) > 0 else kwargs["model"]
                 raise exception_to_raise(
                     f"A timeout error occurred. The function call took longer than {local_timeout_duration} second(s).",
                     model=model,  # [TODO]: replace with logic for parsing out llm provider from model name
@@ -63,19 +65,17 @@ def timeout(timeout_duration: float = 0.0, exception_to_raise=Timeout):
             return result
 
         @wraps(func)
-        async def async_wrapper(*args, **kwargs):
+        async def async_wrapper(*args: object, **kwargs: object):
             local_timeout_duration = timeout_duration
             if "force_timeout" in kwargs:
                 local_timeout_duration = kwargs["force_timeout"]
             elif "request_timeout" in kwargs and kwargs["request_timeout"] is not None:
                 local_timeout_duration = kwargs["request_timeout"]
             try:
-                value = await asyncio.wait_for(
-                    func(*args, **kwargs), timeout=timeout_duration
-                )
+                value: Final = await asyncio.wait_for(func(*args, **kwargs), timeout=timeout_duration)
                 return value
             except asyncio.TimeoutError:
-                model = args[0] if len(args) > 0 else kwargs["model"]
+                model: Final = args[0] if len(args) > 0 else kwargs["model"]
                 raise exception_to_raise(
                     f"A timeout error occurred. The function call took longer than {local_timeout_duration} second(s).",
                     model=model,  # [TODO]: replace with logic for parsing out llm provider from model name
@@ -97,7 +97,7 @@ class _LoopWrapper(Thread):
     timeout via :func:`asyncio.run_coroutine_threadsafe`.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(daemon=True)
         self.loop = asyncio.new_event_loop()
 
@@ -112,7 +112,7 @@ class _LoopWrapper(Thread):
             self.loop.close()
             asyncio.set_event_loop(None)
 
-    def stop_loop(self):
+    def stop_loop(self) -> None:
         for task in asyncio.all_tasks(self.loop):
             task.cancel()
         self.loop.call_soon_threadsafe(self.loop.stop)

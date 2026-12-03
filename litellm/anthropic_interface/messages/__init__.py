@@ -10,12 +10,12 @@ This is an __init__.py file to allow the following interface
 
 """
 
-from typing import Any, AsyncIterator, Coroutine, Dict, List, Optional, Union
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
 
-from litellm.llms.anthropic.experimental_pass_through.messages.handler import (
+from litellm.messages import (
     anthropic_messages as _async_anthropic_messages,
 )
-from litellm.llms.anthropic.experimental_pass_through.messages.handler import (
+from litellm.messages import (
     anthropic_messages_handler as _sync_anthropic_messages,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -25,21 +25,21 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
 
 async def acreate(
     max_tokens: int,
-    messages: List[Dict],
+    messages: Sequence[Mapping[str, object]],
     model: str,
-    metadata: Optional[Dict] = None,
-    stop_sequences: Optional[List[str]] = None,
-    stream: Optional[bool] = False,
-    system: Optional[str] = None,
-    temperature: Optional[float] = None,
-    thinking: Optional[Dict] = None,
-    tool_choice: Optional[Dict] = None,
-    tools: Optional[List[Dict]] = None,
-    top_k: Optional[int] = None,
-    top_p: Optional[float] = None,
-    container: Optional[Dict] = None,
-    **kwargs,
-) -> Union[AnthropicMessagesResponse, AsyncIterator]:
+    metadata: Mapping[str, object] | None = None,
+    stop_sequences: list[str] | None = None,
+    stream: bool | None = False,
+    system: str | None = None,
+    temperature: float | None = None,
+    thinking: Mapping[str, object] | None = None,
+    tool_choice: Mapping[str, object] | None = None,
+    tools: Sequence[Mapping[str, object]] | None = None,
+    top_k: int | None = None,
+    top_p: float | None = None,
+    container: Mapping[str, object] | None = None,
+    **kwargs: object,
+) -> AnthropicMessagesResponse | AsyncIterator[object]:
     """
     Async wrapper for Anthropic's messages API
 
@@ -84,25 +84,26 @@ async def acreate(
 
 def create(
     max_tokens: int,
-    messages: List[Dict],
+    messages: Sequence[Mapping[str, object]],
     model: str,
-    metadata: Optional[Dict] = None,
-    stop_sequences: Optional[List[str]] = None,
-    stream: Optional[bool] = False,
-    system: Optional[str] = None,
-    temperature: Optional[float] = None,
-    thinking: Optional[Dict] = None,
-    tool_choice: Optional[Dict] = None,
-    tools: Optional[List[Dict]] = None,
-    top_k: Optional[int] = None,
-    top_p: Optional[float] = None,
-    container: Optional[Dict] = None,
-    **kwargs,
-) -> Union[
-    AnthropicMessagesResponse,
-    AsyncIterator[Any],
-    Coroutine[Any, Any, Union[AnthropicMessagesResponse, AsyncIterator[Any]]],
-]:
+    metadata: Mapping[str, object] | None = None,
+    stop_sequences: list[str] | None = None,
+    stream: bool | None = False,
+    system: str | None = None,
+    temperature: float | None = None,
+    thinking: Mapping[str, object] | None = None,
+    tool_choice: Mapping[str, object] | None = None,
+    tools: Sequence[Mapping[str, object]] | None = None,
+    top_k: int | None = None,
+    top_p: float | None = None,
+    container: Mapping[str, object] | None = None,
+    **kwargs: object,
+) -> (
+    AnthropicMessagesResponse
+    | Iterator[bytes]
+    | AsyncIterator[object]
+    | Coroutine[object, object, AnthropicMessagesResponse | AsyncIterator[object] | Iterator[bytes]]
+):
     """
     Async wrapper for Anthropic's messages API
 

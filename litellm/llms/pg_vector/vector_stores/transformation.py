@@ -1,6 +1,6 @@
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Final
 
-from litellm.litellm_core_utils.url_utils import encode_url_path_segment
+from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
@@ -28,15 +28,15 @@ class PGVectorStoreConfig(OpenAIVectorStoreConfig):
     """
 
     def validate_environment(
-        self, headers: dict, litellm_params: Optional[GenericLiteLLMParams]
-    ) -> dict:
+        self, headers: dict[str, object], litellm_params: GenericLiteLLMParams | None
+    ) -> dict[str, object]:
         """
         Validate environment and set headers for PG vector service authentication
         """
         litellm_params = litellm_params or GenericLiteLLMParams()
 
         # Get API key from various sources
-        api_key = litellm_params.api_key or get_secret_str("PG_VECTOR_API_KEY")
+        api_key: Final = litellm_params.api_key or get_secret_str("PG_VECTOR_API_KEY")
 
         if not api_key:
             raise ValueError(
@@ -54,8 +54,8 @@ class PGVectorStoreConfig(OpenAIVectorStoreConfig):
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        litellm_params: dict,
+        api_base: str | None,
+        litellm_params: dict[str, object],
     ) -> str:
         """
         Get the complete URL for PG vector service endpoints
@@ -68,25 +68,20 @@ class PGVectorStoreConfig(OpenAIVectorStoreConfig):
                 "PG Vector API base URL is required. Set PG_VECTOR_API_BASE environment variable or pass api_base in litellm_params."
             )
 
-        # Remove trailing slashes
-        api_base = api_base.rstrip("/")
-
-        return f"{api_base}/v1/vector_stores"
+        return join_api_base(api_base, "v1/vector_stores")
 
     def transform_search_vector_store_request(
         self,
         vector_store_id: str,
-        query: Union[str, List[str]],
+        query: str | list[str],
         vector_store_search_optional_params: VectorStoreSearchOptionalRequestParams,
         api_base: str,
         litellm_logging_obj: LiteLLMLoggingObj,
-        litellm_params: dict,
-        extra_body: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[str, Dict]:
-        encoded_vector_store_id = encode_url_path_segment(
-            vector_store_id, field_name="vector_store_id"
-        )
-        url = f"{api_base}/{encoded_vector_store_id}/search"
+        litellm_params: dict[str, object],
+        extra_body: dict[str, object] | None = None,
+    ) -> tuple[str, dict[str, object]]:
+        encoded_vector_store_id: Final = encode_url_path_segment(vector_store_id, field_name="vector_store_id")
+        url: Final = join_api_base(api_base, f"{encoded_vector_store_id}/search")
         _, request_body = super().transform_search_vector_store_request(
             vector_store_id=vector_store_id,
             query=query,

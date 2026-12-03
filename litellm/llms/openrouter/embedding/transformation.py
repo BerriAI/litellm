@@ -7,10 +7,13 @@ OpenRouter is OpenAI-compatible and supports embeddings via the /v1/embeddings e
 Docs: https://openrouter.ai/docs
 """
 
-from typing import TYPE_CHECKING, Any, Optional
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
 from litellm.types.llms.openai import AllEmbeddingInputValues
 from litellm.types.utils import EmbeddingResponse
@@ -35,14 +38,14 @@ class OpenrouterEmbeddingConfig(BaseEmbeddingConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
-        messages: list,
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
+        messages: Sequence[object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
         """
         Validate environment and set up headers for OpenRouter API.
 
@@ -54,10 +57,10 @@ class OpenrouterEmbeddingConfig(BaseEmbeddingConfig):
         from litellm import get_secret
 
         # Get OpenRouter-specific headers
-        openrouter_site_url = get_secret("OR_SITE_URL") or "https://litellm.ai"
-        openrouter_app_name = get_secret("OR_APP_NAME") or "liteLLM"
+        openrouter_site_url: Final = get_secret("OR_SITE_URL") or "https://litellm.ai"
+        openrouter_app_name: Final = get_secret("OR_APP_NAME") or "liteLLM"
 
-        openrouter_headers = {
+        openrouter_headers: Final = {
             "HTTP-Referer": openrouter_site_url,
             "X-Title": openrouter_app_name,
             "Content-Type": "application/json",
@@ -68,39 +71,31 @@ class OpenrouterEmbeddingConfig(BaseEmbeddingConfig):
             openrouter_headers["Authorization"] = f"Bearer {api_key}"
 
         # Merge with existing headers (user's extra_headers take priority)
-        merged_headers = {**openrouter_headers, **headers}
+        merged_headers: Final = {**openrouter_headers, **headers}
 
         return merged_headers
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
     ) -> str:
         """
         Get the complete URL for OpenRouter Embedding API endpoint.
         """
-        # api_base is already set to https://openrouter.ai/api/v1 in main.py
-        # Remove trailing slashes
-        if api_base:
-            api_base = api_base.rstrip("/")
-        else:
-            api_base = "https://openrouter.ai/api/v1"
-
-        # Return the embeddings endpoint
-        return f"{api_base}/embeddings"
+        return join_api_base(api_base or "https://openrouter.ai/api/v1", "embeddings")
 
     def transform_embedding_request(
         self,
         model: str,
         input: AllEmbeddingInputValues,
-        optional_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         """
         Transform embedding request to OpenRouter format (OpenAI-compatible).
         """
@@ -125,10 +120,10 @@ class OpenrouterEmbeddingConfig(BaseEmbeddingConfig):
         raw_response: httpx.Response,
         model_response: EmbeddingResponse,
         logging_obj: LiteLLMLoggingObj,
-        api_key: Optional[str],
-        request_data: dict,
-        optional_params: dict,
-        litellm_params: dict,
+        api_key: str | None,
+        request_data: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
     ) -> EmbeddingResponse:
         """
         Transform embedding response from OpenRouter format (OpenAI-compatible).
@@ -136,7 +131,7 @@ class OpenrouterEmbeddingConfig(BaseEmbeddingConfig):
         logging_obj.post_call(original_response=raw_response.text)
 
         # OpenRouter returns standard OpenAI-compatible embedding response
-        response_json = raw_response.json()
+        response_json: Final = decoded_json(raw_response)
 
         return convert_to_model_response_object(
             response_object=response_json,
@@ -144,7 +139,7 @@ class OpenrouterEmbeddingConfig(BaseEmbeddingConfig):
             response_type="embedding",
         )
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get list of supported OpenAI parameters for OpenRouter embeddings.
         """
@@ -157,11 +152,11 @@ class OpenrouterEmbeddingConfig(BaseEmbeddingConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Map OpenAI parameters to OpenRouter format.
         """
@@ -171,8 +166,8 @@ class OpenrouterEmbeddingConfig(BaseEmbeddingConfig):
         return optional_params
 
     def get_error_class(
-        self, error_message: str, status_code: int, headers: Any
-    ) -> Any:
+        self, error_message: str, status_code: int, headers: dict[str, str] | httpx.Headers
+    ) -> OpenRouterException:
         """
         Get the error class for OpenRouter errors.
         """

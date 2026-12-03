@@ -1,29 +1,51 @@
 import os
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter
 
 import litellm
+from litellm.images.fan_out import image_request_count
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
-from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
+from litellm.llms.gemini.common_utils import (
+    get_gemini_image_web_search_requests,
+    map_gemini_image_tools_params,
+)
+from litellm.llms.gemini.empty_image_response import empty_image_response_error
+from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
+from litellm.llms.vertex_ai.common_utils import get_vertex_base_url, pop_vertex_request_labels
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
+from litellm.llms.vertex_ai.gemini_image_params import (
+    map_vertex_gemini_image_params,
+    raise_unsupported_image_param,
+    vertex_gemini_image_config,
+)
+from litellm.llms.vertex_ai.request_labels import caller_labels_header_names, vertex_request_label_fields
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.images.main import IMAGE_CONFIG_FIELDS, UnsupportedImageParam
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
     ImageObject,
     ImageResponse,
-    ImageUsage,
-    ImageUsageInputTokensDetails,
 )
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
     LiteLLMLoggingObj = _LiteLLMLoggingObj
 else:
     LiteLLMLoggingObj = Any
+
+_DECODED_JSON: Final = TypeAdapter(object)
+_JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_JSON_CONTAINER: Final[TypeAdapter[Mapping[str, object] | str | Sequence[object]]] = TypeAdapter(
+    Mapping[str, object] | str | Sequence[object], config=ConfigDict(hide_input_in_errors=True)
+)
 
 
 class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
@@ -48,54 +70,39 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         return [
             "n",
             "size",
+            *IMAGE_CONFIG_FIELDS,
             "aspectRatio",
             "aspect_ratio",
             "imageSize",
             "image_size",
+            "tools",
+            "web_search_options",
         ]
+
+    def get_request_count(self, model: str, optional_params: Mapping[str, object]) -> int:
+        return image_request_count(optional_params.get("n"), model=model, llm_provider="vertex_ai")
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: Mapping[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
-        supported_params = self.get_supported_openai_params(model)
-        mapped_params = {}
+    ) -> dict[str, object]:
+        requested: Final = _JSON_OBJECT.validate_python(non_default_params)
+        params: Final = {key: value for key, value in requested.items() if key not in optional_params}
+        image_params: Final = map_vertex_gemini_image_params(params, model, drop_params)
+        if isinstance(image_params, UnsupportedImageParam):
+            raise_unsupported_image_param(image_params, model)
+        return map_gemini_image_tools_params(
+            requested,
+            {**({"n": params["n"]} if "n" in params else {}), **image_params},
+        )
 
-        for k, v in non_default_params.items():
-            if k not in optional_params.keys():
-                if k in supported_params:
-                    # Map OpenAI parameters to Gemini format
-                    if k == "n":
-                        mapped_params["candidate_count"] = v
-                    elif k == "size":
-                        # Map OpenAI size format to Gemini aspectRatio
-                        mapped_params["aspectRatio"] = self._map_size_to_aspect_ratio(v)
-                    elif k in ("aspectRatio", "aspect_ratio"):
-                        mapped_params["aspectRatio"] = v
-                    elif k in ("imageSize", "image_size"):
-                        mapped_params["imageSize"] = v
-                    else:
-                        mapped_params[k] = v
-
-        return mapped_params
-
-    def _map_size_to_aspect_ratio(self, size: str) -> str:
-        """
-        Map OpenAI size format to Gemini aspect ratio format
-        """
-        aspect_ratio_map = {
-            "1024x1024": "1:1",
-            "1792x1024": "16:9",
-            "1024x1792": "9:16",
-            "1280x896": "4:3",
-            "896x1280": "3:4",
-        }
-        return aspect_ratio_map.get(size, "1:1")
-
-    def _resolve_vertex_project(self) -> Optional[str]:
+    def _resolve_vertex_project(self) -> str | None:
         return (
             getattr(self, "_vertex_project", None)
             or os.environ.get("VERTEXAI_PROJECT")
@@ -103,7 +110,7 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
             or get_secret_str("VERTEXAI_PROJECT")
         )
 
-    def _resolve_vertex_location(self) -> Optional[str]:
+    def _resolve_vertex_location(self) -> str | None:
         return (
             getattr(self, "_vertex_location", None)
             or os.environ.get("VERTEXAI_LOCATION")
@@ -113,7 +120,7 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
             or get_secret_str("VERTEX_LOCATION")
         )
 
-    def _resolve_vertex_credentials(self) -> Optional[str]:
+    def _resolve_vertex_credentials(self) -> str | None:
         return (
             getattr(self, "_vertex_credentials", None)
             or os.environ.get("VERTEXAI_CREDENTIALS")
@@ -124,12 +131,12 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: Mapping[str, object],
+        litellm_params: dict[str, object],
+        stream: bool | None = None,
     ) -> str:
         """
         Get the complete URL for Vertex AI Gemini generateContent API
@@ -146,52 +153,38 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
 
         # First check litellm_params (where vertex_ai_project/vertex_ai_location are passed)
         # then fall back to environment variables and other sources
-        vertex_project = (
-            self.safe_get_vertex_ai_project(litellm_params)
-            or self._resolve_vertex_project()
-        )
-        vertex_location = (
-            self.safe_get_vertex_ai_location(litellm_params)
-            or self._resolve_vertex_location()
-        )
+        vertex_project: Final = self.safe_get_vertex_ai_project(litellm_params) or self._resolve_vertex_project()
+        vertex_location: Final = self.safe_get_vertex_ai_location(litellm_params) or self._resolve_vertex_location()
 
         if not vertex_project or not vertex_location:
-            raise ValueError(
-                "vertex_project and vertex_location are required for Vertex AI"
-            )
+            raise ValueError("vertex_project and vertex_location are required for Vertex AI")
 
-        base_url = get_vertex_base_url(vertex_location)
+        base_url: Final = get_vertex_base_url(vertex_location)
 
         return f"{base_url}/v1/projects/{vertex_project}/locations/{vertex_location}/publishers/google/models/{model_name}:generateContent"
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
+        messages: list[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: dict[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
         headers = headers or {}
 
         # If a custom api_base is provided, skip credential validation
         # This allows users to use proxies or mock endpoints without needing Vertex AI credentials
-        _api_base = litellm_params.get("api_base") or api_base
+        _api_base: Final = litellm_params.get("api_base") or api_base
         if _api_base is not None:
             return headers
 
         # First check litellm_params (where vertex_ai_project/vertex_ai_credentials are passed)
         # then fall back to environment variables and other sources
-        vertex_project = (
-            self.safe_get_vertex_ai_project(litellm_params)
-            or self._resolve_vertex_project()
-        )
-        vertex_credentials = (
-            self.safe_get_vertex_ai_credentials(litellm_params)
-            or self._resolve_vertex_credentials()
-        )
+        vertex_project: Final = self.safe_get_vertex_ai_project(litellm_params) or self._resolve_vertex_project()
+        vertex_credentials = self.safe_get_vertex_ai_credentials(litellm_params) or self._resolve_vertex_credentials()
         access_token, _ = self._ensure_access_token(
             credentials=vertex_credentials,
             project_id=vertex_project,
@@ -203,72 +196,44 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         self,
         model: str,
         prompt: str,
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, str],
+    ) -> dict[str, object]:
         """
         Transform the image generation request to Gemini format
 
         Uses generateContent API with responseModalities: ["IMAGE"]
         """
+        for name in caller_labels_header_names(headers):
+            del headers[name]  # rebind-ok: the handler posts this dict, so a caller-set labels header must go
         # Prepare messages with the prompt
-        contents = [{"role": "user", "parts": [{"text": prompt}]}]
+        contents: Final = [{"role": "user", "parts": [{"text": prompt}]}]
 
         # Prepare generation config
-        generation_config: Dict[str, Any] = {"responseModalities": ["IMAGE"]}
+        generation_config: Final[dict[str, object]] = {"responseModalities": ["IMAGE"]}
 
-        # Handle image-specific config parameters
-        image_config: Dict[str, Any] = {}
-
-        # Map aspectRatio
-        if "aspectRatio" in optional_params:
-            image_config["aspectRatio"] = optional_params["aspectRatio"]
-        elif "aspect_ratio" in optional_params:
-            image_config["aspectRatio"] = optional_params["aspect_ratio"]
-
-        # Map imageSize (for Gemini 3 Pro)
-        if "imageSize" in optional_params:
-            image_config["imageSize"] = optional_params["imageSize"]
-        elif "image_size" in optional_params:
-            image_config["imageSize"] = optional_params["image_size"]
-
+        params: Final = _JSON_OBJECT.validate_python(optional_params)
+        image_config: Final = vertex_gemini_image_config(params)
         if image_config:
             generation_config["imageConfig"] = image_config
 
-        # Handle candidate_count (n parameter)
         if "candidate_count" in optional_params:
             generation_config["candidateCount"] = optional_params["candidate_count"]
-        elif "n" in optional_params:
-            generation_config["candidateCount"] = optional_params["n"]
 
-        request_body: Dict[str, Any] = {
+        request_body: Final[dict[str, object]] = {
             "contents": contents,
             "generationConfig": generation_config,
         }
 
-        return request_body
-
-    def _transform_image_usage(self, usage: dict) -> ImageUsage:
-        input_tokens_details = ImageUsageInputTokensDetails(
-            image_tokens=0,
-            text_tokens=0,
-        )
-        tokens_details = usage.get("promptTokensDetails", [])
-        for details in tokens_details:
-            if isinstance(details, dict) and (modality := details.get("modality")):
-                token_count = details.get("tokenCount", 0)
-                if modality == "TEXT":
-                    input_tokens_details.text_tokens += token_count
-                elif modality == "IMAGE":
-                    input_tokens_details.image_tokens += token_count
-
-        return ImageUsage(
-            input_tokens=usage.get("promptTokenCount", 0),
-            input_tokens_details=input_tokens_details,
-            output_tokens=usage.get("candidatesTokenCount", 0),
-            total_tokens=usage.get("totalTokenCount", 0),
-        )
+        optional_fields: Final = {
+            "tools": params.get("tools"),
+            "toolConfig": params.get("toolConfig"),
+            "labels": pop_vertex_request_labels(optional_params, litellm_params)
+            if vertex_request_label_fields()
+            else None,
+        }
+        return {**request_body, **{key: value for key, value in optional_fields.items() if value}}
 
     def transform_image_generation_response(
         self,
@@ -276,18 +241,18 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         raw_response: httpx.Response,
         model_response: ImageResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
-        optional_params: dict,
-        litellm_params: dict,
-        encoding: Any,
-        api_key: Optional[str] = None,
-        json_mode: Optional[bool] = None,
+        request_data: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        encoding: "Tokenizer | None",
+        api_key: str | None = None,
+        json_mode: bool | None = None,
     ) -> ImageResponse:
         """
         Transform Gemini image generation response to litellm ImageResponse format
         """
         try:
-            response_data = raw_response.json()
+            response_data: Final = _DECODED_JSON.validate_python(raw_response.json())
         except Exception as e:
             raise self.get_error_class(
                 error_message=f"Error transforming image generation response: {e}",
@@ -299,29 +264,51 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
             model_response.data = []
 
         # Gemini image generation models return in candidates format
-        candidates = response_data.get("candidates", [])
+        response_object: Final = _JSON_OBJECT.validate_python(response_data)
+        candidates: Final = _JSON_CONTAINER.validate_python(response_object.get("candidates", []))
         for candidate in candidates:
-            content = candidate.get("content", {})
-            parts = content.get("parts", [])
-            for part in parts:
+            content = _JSON_OBJECT.validate_python(_JSON_OBJECT.validate_python(candidate).get("content", {}))
+            parts = _JSON_CONTAINER.validate_python(content.get("parts", []))
+            for raw_part in parts:
+                part = raw_part if isinstance(raw_part, str) else _JSON_CONTAINER.validate_python(raw_part)
                 # Look for inlineData with image
                 if "inlineData" in part:
-                    inline_data = part["inlineData"]
+                    part_object = _JSON_OBJECT.validate_python(part)
+                    inline_data = _JSON_CONTAINER.validate_python(part_object["inlineData"])
                     if "data" in inline_data:
-                        thought_sig = part.get("thoughtSignature")
+                        thought_sig = part_object.get("thoughtSignature")
                         model_response.data.append(
                             ImageObject(
-                                b64_json=inline_data["data"],
+                                b64_json=_JSON_OBJECT.validate_python(inline_data)["data"],
                                 url=None,
-                                provider_specific_fields=(
-                                    {"thought_signature": thought_sig}
-                                    if thought_sig
-                                    else None
-                                ),
+                                provider_specific_fields=({"thought_signature": thought_sig} if thought_sig else None),
                             )
                         )
 
-        if usage_metadata := response_data.get("usageMetadata", None):
-            model_response.usage = self._transform_image_usage(usage_metadata)
+        if usage_metadata := response_object.get("usageMetadata", None):
+            normalized_usage_metadata: Final = _JSON_DICT.validate_python(usage_metadata)
+            model_response.usage = transform_gemini_image_usage(normalized_usage_metadata)
+            traffic_type: Final = normalized_usage_metadata.get("trafficType")
+            if isinstance(traffic_type, str) and traffic_type:
+                hidden_params: Final = model_response.hidden_params
+                provider_specific_fields: Final[dict[str, object]] = (
+                    _JSON_DICT.validate_python(hidden_params.get("provider_specific_fields"))
+                    if isinstance(hidden_params.get("provider_specific_fields"), Mapping)
+                    else {}
+                )
+                model_response.hidden_params = {  # rebind-ok: transformation fills the caller-owned response metadata
+                    **hidden_params,
+                    "provider_specific_fields": {
+                        **provider_specific_fields,
+                        "traffic_type": traffic_type,
+                    },
+                }
+
+        web_search_requests: Final = get_gemini_image_web_search_requests(response_object)
+        if web_search_requests and model_response.usage is not None:
+            setattr(model_response.usage, "web_search_requests", web_search_requests)
+
+        if not model_response.data:
+            raise empty_image_response_error(response_object, model, "vertex_ai", raw_response, model_response)
 
         return model_response

@@ -1,8 +1,18 @@
-from typing import List, Optional, Union
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Final
+from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 from openai import OpenAI
 
 import litellm
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
+from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.azure_ai.common_utils import (
+    OPENAI_V1_PATH,
+    is_foundry_model_inference_base,
+    is_openai_v1_resource_base,
+)
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -15,21 +25,40 @@ from litellm.utils import convert_to_model_response_object
 
 from .cohere_transformation import AzureAICohereConfig
 
+if TYPE_CHECKING:
+    from aiohttp import ClientSession
+
+
+def _foundry_models_route_base(api_base: str | None) -> str | None:
+    if api_base is None or not is_foundry_model_inference_base(api_base):
+        return api_base
+    parts: Final = urlsplit(api_base)
+    path: Final = parts.path.rstrip("/")
+    if path.endswith("/models"):
+        return api_base
+    return urlunsplit((parts.scheme, parts.netloc, f"{path}/models", parts.query, parts.fragment))
+
+
+def _embedding_api_base(api_base: str | None) -> str | None:
+    if api_base is None:
+        return None
+    base_url: Final = httpx.URL(api_base)
+    if is_openai_v1_resource_base(base_url):
+        return str(base_url.copy_with(path="/" + "/".join(OPENAI_V1_PATH), params={}))
+    return _foundry_models_route_base(api_base)
+
 
 class AzureAIEmbedding(OpenAIChatCompletion):
     def _process_response(
         self,
-        image_embedding_responses: Optional[List],
-        text_embedding_responses: Optional[List],
-        image_embeddings_idx: List[int],
+        image_embedding_responses: list[object] | None,
+        text_embedding_responses: list[object] | None,
+        image_embeddings_idx: list[int],
         model_response: EmbeddingResponse,
-        input: List,
-    ):
-        combined_responses = []
-        if (
-            image_embedding_responses is not None
-            and text_embedding_responses is not None
-        ):
+        input: Sequence[object],
+    ) -> EmbeddingResponse:
+        combined_responses: Final[list[object]] = []
+        if image_embedding_responses is not None and text_embedding_responses is not None:
             # Combine and order the results
             text_idx = 0
             image_idx = 0
@@ -48,7 +77,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         elif text_embedding_responses is not None:
             model_response.data = text_embedding_responses
 
-        response = AzureAICohereConfig()._transform_response(response=model_response)  # type: ignore
+        response: Final = AzureAICohereConfig().transform_response(response=model_response)
 
         return response
 
@@ -57,30 +86,35 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         model: str,
         data: ImageEmbeddingRequest,
         timeout: float,
-        logging_obj,
+        logging_obj: object,
         model_response: EmbeddingResponse,
-        optional_params: dict,
-        api_key: Optional[str],
-        api_base: Optional[str],
-        client: Optional[Union[HTTPHandler, AsyncHTTPHandler]] = None,
+        optional_params: Mapping[str, object],
+        api_key: str | None,
+        api_base: str | None,
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
     ) -> EmbeddingResponse:
+        if api_base is None:
+            raise ValueError(
+                "api_base is None. Please set AZURE_AI_API_BASE or dynamically via `api_base` param, "
+                "to make the request."
+            )
         if client is None or not isinstance(client, AsyncHTTPHandler):
             client = get_async_httpx_client(
                 llm_provider=litellm.LlmProviders.AZURE_AI,
                 params={"timeout": timeout},
             )
 
-        url = "{}/images/embeddings".format(api_base)
+        url: Final = join_api_base(api_base, "images/embeddings")
 
-        response = await client.post(
+        response: Final = await client.post(
             url=url,
-            json=data,  # type: ignore
-            headers={"Authorization": "Bearer {}".format(api_key)},
+            json=data,
+            headers={"Authorization": f"Bearer {api_key}"},
         )
 
-        embedding_response = response.json()
-        embedding_headers = dict(response.headers)
-        returned_response: EmbeddingResponse = convert_to_model_response_object(  # type: ignore
+        embedding_response: Final = decoded_json(response)
+        embedding_headers: Final = dict(response.headers)
+        returned_response: Final[EmbeddingResponse] = convert_to_model_response_object(
             response_object=embedding_response,
             model_response_object=model_response,
             response_type="embedding",
@@ -94,12 +128,12 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         model: str,
         data: ImageEmbeddingRequest,
         timeout: float,
-        logging_obj,
+        logging_obj: object,
         model_response: EmbeddingResponse,
-        optional_params: dict,
-        api_key: Optional[str],
-        api_base: Optional[str],
-        client: Optional[Union[HTTPHandler, AsyncHTTPHandler]] = None,
+        optional_params: Mapping[str, object],
+        api_key: str | None,
+        api_base: str | None,
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
     ):
         if api_base is None:
             raise ValueError(
@@ -113,17 +147,17 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         if client is None or not isinstance(client, HTTPHandler):
             client = HTTPHandler(timeout=timeout, concurrent_limit=1)
 
-        url = "{}/images/embeddings".format(api_base)
+        url: Final = join_api_base(api_base, "images/embeddings")
 
-        response = client.post(
+        response: Final = client.post(
             url=url,
-            json=data,  # type: ignore
-            headers={"Authorization": "Bearer {}".format(api_key)},
+            json=data,
+            headers={"Authorization": f"Bearer {api_key}"},
         )
 
-        embedding_response = response.json()
-        embedding_headers = dict(response.headers)
-        returned_response: EmbeddingResponse = convert_to_model_response_object(  # type: ignore
+        embedding_response: Final = decoded_json(response)
+        embedding_headers: Final = dict(response.headers)
+        returned_response: Final[EmbeddingResponse] = convert_to_model_response_object(
             response_object=embedding_response,
             model_response_object=model_response,
             response_type="embedding",
@@ -135,28 +169,26 @@ class AzureAIEmbedding(OpenAIChatCompletion):
     async def async_embedding(
         self,
         model: str,
-        input: List,
+        input: list[str],
         timeout: float,
-        logging_obj,
+        logging_obj: object,
         model_response: EmbeddingResponse,
-        optional_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
+        optional_params: dict[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
         client=None,
     ) -> EmbeddingResponse:
         (
             image_embeddings_request,
             v1_embeddings_request,
             image_embeddings_idx,
-        ) = AzureAICohereConfig()._transform_request(
-            input=input, optional_params=optional_params, model=model
-        )
+        ) = AzureAICohereConfig().transform_request(input=input, optional_params=optional_params, model=model)
 
-        image_embedding_responses: Optional[List] = None
-        text_embedding_responses: Optional[List] = None
+        image_embedding_responses: list[object] | None = None
+        text_embedding_responses: list[object] | None = None
 
         if image_embeddings_request["input"]:
-            image_response = await self.async_image_embedding(
+            image_response: Final = await self.async_image_embedding(
                 model=model,
                 data=image_embeddings_request,
                 timeout=timeout,
@@ -164,7 +196,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 model_response=model_response,
                 optional_params=optional_params,
                 api_key=api_key,
-                api_base=api_base,
+                api_base=_foundry_models_route_base(api_base),
                 client=client,
             )
 
@@ -173,7 +205,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 raise Exception("/image/embeddings route returned None Embeddings.")
 
         if v1_embeddings_request["input"]:
-            response: EmbeddingResponse = await super().embedding(  # type: ignore
+            response: Final[EmbeddingResponse] = await super().embedding(
                 model=model,
                 input=input,
                 timeout=timeout,
@@ -181,7 +213,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 model_response=model_response,
                 optional_params=optional_params,
                 api_key=api_key,
-                api_base=api_base,
+                api_base=_embedding_api_base(api_base),
                 client=client,
                 aembedding=True,
             )
@@ -200,17 +232,18 @@ class AzureAIEmbedding(OpenAIChatCompletion):
     def embedding(
         self,
         model: str,
-        input: List,
+        input: list[str],
         timeout: float,
-        logging_obj,
+        logging_obj: object,
         model_response: EmbeddingResponse,
-        optional_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
+        optional_params: dict[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
         client=None,
-        aembedding=None,
-        max_retries: Optional[int] = None,
-        shared_session=None,
+        aembedding: object = None,
+        max_retries: int | None = None,
+        shared_session: "ClientSession | None" = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> EmbeddingResponse:
         """
         - Separate image url from text
@@ -220,7 +253,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         assemble result in-order, and return
         """
         if aembedding is True:
-            return self.async_embedding(  # type: ignore
+            return self.async_embedding(
                 model,
                 input,
                 timeout,
@@ -236,15 +269,13 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             image_embeddings_request,
             v1_embeddings_request,
             image_embeddings_idx,
-        ) = AzureAICohereConfig()._transform_request(
-            input=input, optional_params=optional_params, model=model
-        )
+        ) = AzureAICohereConfig().transform_request(input=input, optional_params=optional_params, model=model)
 
-        image_embedding_responses: Optional[List] = None
-        text_embedding_responses: Optional[List] = None
+        image_embedding_responses: list[object] | None = None
+        text_embedding_responses: list[object] | None = None
 
         if image_embeddings_request["input"]:
-            image_response = self.image_embedding(
+            image_response: Final = self.image_embedding(
                 model=model,
                 data=image_embeddings_request,
                 timeout=timeout,
@@ -252,7 +283,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 model_response=model_response,
                 optional_params=optional_params,
                 api_key=api_key,
-                api_base=api_base,
+                api_base=_foundry_models_route_base(api_base),
                 client=client,
             )
 
@@ -261,7 +292,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 raise Exception("/image/embeddings route returned None Embeddings.")
 
         if v1_embeddings_request["input"]:
-            response: EmbeddingResponse = super().embedding(  # type: ignore
+            response: Final[EmbeddingResponse] = super().embedding(
                 model,
                 input,
                 timeout,
@@ -269,12 +300,8 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 model_response,
                 optional_params,
                 api_key,
-                api_base,
-                client=(
-                    client
-                    if client is not None and isinstance(client, OpenAI)
-                    else None
-                ),
+                _embedding_api_base(api_base),
+                client=(client if client is not None and isinstance(client, OpenAI) else None),
                 aembedding=aembedding,
                 shared_session=shared_session,
             )

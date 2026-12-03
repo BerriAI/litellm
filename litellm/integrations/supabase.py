@@ -5,8 +5,25 @@ import os
 import subprocess
 import sys
 import traceback
+from collections.abc import Callable, Iterable, Mapping
+from datetime import datetime
+from typing import Final, Protocol
 
 import litellm
+
+
+class _SupabaseQuery(Protocol):
+    def execute(self) -> Iterable[object]: ...
+
+
+class _SupabaseTable(Protocol):
+    def insert(self, json: Mapping[str, object]) -> _SupabaseQuery: ...
+
+    def upsert(self, json: Mapping[str, object], *, on_conflict: str) -> _SupabaseQuery: ...
+
+
+class _SupabaseClient(Protocol):
+    def table(self, table_name: str) -> _SupabaseTable: ...
 
 
 class Supabase:
@@ -27,53 +44,47 @@ class Supabase:
             raise ValueError(
                 "LiteLLM Error, trying to use Supabase but url or key not passed. Create a table and set `litellm.supabase_url=<your-url>` and `litellm.supabase_key=<your-key>`"
             )
-        self.supabase_client = supabase.create_client(  # type: ignore
-            self.supabase_url, self.supabase_key
-        )
+        self.supabase_client: _SupabaseClient = supabase.create_client(self.supabase_url, self.supabase_key)
 
     def input_log_event(
-        self, model, messages, end_user, litellm_call_id, print_verbose
-    ):
+        self,
+        model: object,
+        messages: object,
+        end_user: object,
+        litellm_call_id: object,
+        print_verbose: Callable[[str], object],
+    ) -> None:
         try:
-            print_verbose(
-                f"Supabase Logging - Enters input logging function for model {model}"
-            )
-            supabase_data_obj = {
+            print_verbose(f"Supabase Logging - Enters input logging function for model {model}")
+            supabase_data_obj: Final = {
                 "model": model,
                 "messages": messages,
                 "end_user": end_user,
                 "status": "initiated",
                 "litellm_call_id": litellm_call_id,
             }
-            data, count = (
-                self.supabase_client.table(self.supabase_table_name)
-                .insert(supabase_data_obj)
-                .execute()
-            )
+            data, count = self.supabase_client.table(self.supabase_table_name).insert(supabase_data_obj).execute()
             print_verbose(f"data: {data}")
         except Exception:
             print_verbose(f"Supabase Logging Error - {traceback.format_exc()}")
-            pass
 
     def log_event(
         self,
-        model,
-        messages,
-        end_user,
+        model: object,
+        messages: object,
+        end_user: object,
         response_obj,
-        start_time,
+        start_time: datetime,
         end_time,
-        litellm_call_id,
-        print_verbose,
-    ):
+        litellm_call_id: object,
+        print_verbose: Callable[[str], object],
+    ) -> None:
         try:
-            print_verbose(
-                f"Supabase Logging - Enters logging function for model {model}, response_obj: {response_obj}"
-            )
+            print_verbose(f"Supabase Logging - Enters logging function for model {model}, response_obj: {response_obj}")
 
             total_cost = litellm.completion_cost(completion_response=response_obj)
 
-            response_time = (end_time - start_time).total_seconds()
+            response_time: Final = (end_time - start_time).total_seconds()
             if "choices" in response_obj:
                 supabase_data_obj = {
                     "response_time": response_time,
@@ -85,9 +96,7 @@ class Supabase:
                     "litellm_call_id": litellm_call_id,
                     "status": "success",
                 }
-                print_verbose(
-                    f"Supabase Logging - final data object: {supabase_data_obj}"
-                )
+                print_verbose(f"Supabase Logging - final data object: {supabase_data_obj}")
                 data, count = (
                     self.supabase_client.table(self.supabase_table_name)
                     .upsert(supabase_data_obj, on_conflict="litellm_call_id")
@@ -106,9 +115,7 @@ class Supabase:
                     "litellm_call_id": litellm_call_id,
                     "status": "failure",
                 }
-                print_verbose(
-                    f"Supabase Logging - final data object: {supabase_data_obj}"
-                )
+                print_verbose(f"Supabase Logging - final data object: {supabase_data_obj}")
                 data, count = (
                     self.supabase_client.table(self.supabase_table_name)
                     .upsert(supabase_data_obj, on_conflict="litellm_call_id")
@@ -117,4 +124,3 @@ class Supabase:
 
         except Exception:
             print_verbose(f"Supabase Logging Error - {traceback.format_exc()}")
-            pass

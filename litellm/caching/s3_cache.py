@@ -11,29 +11,35 @@ Has 4 methods:
 import ast
 import asyncio
 import json
+from collections.abc import Iterable
+from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Optional
-from datetime import datetime, timezone, timedelta
+from typing import Final
+
+from pydantic import TypeAdapter
 
 from litellm._logging import print_verbose, verbose_logger
+from litellm.litellm_core_utils.core_helpers import dict_from_pairs
 
 from .base_cache import BaseCache
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 class S3Cache(BaseCache):
     def __init__(
         self,
         s3_bucket_name,
-        s3_region_name=None,
-        s3_api_version=None,
-        s3_use_ssl: Optional[bool] = True,
-        s3_verify=None,
-        s3_endpoint_url=None,
-        s3_aws_access_key_id=None,
-        s3_aws_secret_access_key=None,
-        s3_aws_session_token=None,
+        s3_region_name: str | None = None,
+        s3_api_version: str | None = None,
+        s3_use_ssl: bool | None = True,
+        s3_verify: bool | str | None = None,
+        s3_endpoint_url: str | None = None,
+        s3_aws_access_key_id: str | None = None,
+        s3_aws_secret_access_key: str | None = None,
+        s3_aws_session_token: str | None = None,
         s3_config=None,
-        s3_path=None,
+        s3_path: str | None = None,
         **kwargs,
     ):
         import boto3
@@ -60,19 +66,19 @@ class S3Cache(BaseCache):
         """Convert cache key to S3 key"""
         return self.key_prefix + key.replace(":", "/")
 
-    def set_cache(self, key, value, **kwargs):
+    def set_cache(self, key: str, value: object, **kwargs):
         try:
             print_verbose(f"LiteLLM SET Cache - S3. Key={key}. Value={value}")
-            ttl = kwargs.get("ttl", None)
+            ttl: Final = kwargs.get("ttl", None)
             # Convert value to JSON before storing in S3
-            serialized_value = json.dumps(value)
+            serialized_value: Final = json.dumps(value)
             key = self._to_s3_key(key)
 
             if ttl is not None:
                 cache_control = f"immutable, max-age={ttl}, s-maxage={ttl}"
 
                 # Calculate expiration time
-                expiration_time = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+                expiration_time: Final = datetime.now(timezone.utc) + timedelta(seconds=ttl)
                 # Upload the data to S3 with the calculated expiration time
                 self.s3_client.put_object(
                     Bucket=self.bucket_name,
@@ -99,22 +105,20 @@ class S3Cache(BaseCache):
         except Exception as e:
             print_verbose(f"S3 Caching: set_cache() - Got exception from S3: {e}")
 
-    async def async_set_cache(self, key, value, **kwargs):
+    async def async_set_cache(self, key: str, value: object, **kwargs: object):
         """
         Asynchronously set cache using run_in_executor to avoid blocking the event loop.
         Compatible with Python 3.8+.
         """
         try:
-            verbose_logger.debug(f"Set ASYNC S3 Cache: Key={key}. Value={value}")
-            loop = asyncio.get_event_loop()
-            func = partial(self.set_cache, key, value, **kwargs)
+            verbose_logger.debug("Set ASYNC S3 Cache: Key=%s. Value=%s", key, value)
+            loop: Final = asyncio.get_event_loop()
+            func: Final = partial(self.set_cache, key, value, **kwargs)
             await loop.run_in_executor(None, func)
         except Exception as e:
-            verbose_logger.error(
-                f"S3 Caching: async_set_cache() - Got exception from S3: {e}"
-            )
+            verbose_logger.error("S3 Caching: async_set_cache() - Got exception from S3: %s", e)
 
-    def get_cache(self, key, **kwargs):
+    def get_cache(self, key: str, **kwargs: object) -> object:
         import botocore
 
         try:
@@ -122,62 +126,55 @@ class S3Cache(BaseCache):
 
             print_verbose(f"Get S3 Cache: key: {key}")
             # Download the data from S3
-            cached_response = self.s3_client.get_object(
-                Bucket=self.bucket_name, Key=key
-            )
+            cached_response = self.s3_client.get_object(Bucket=self.bucket_name, Key=key)
 
             if cached_response is not None:
                 if "Expires" in cached_response:
-                    expires_time = cached_response["Expires"]
-                    current_time = datetime.now(expires_time.tzinfo)
+                    expires_time: Final = cached_response["Expires"]
+                    current_time: Final = datetime.now(expires_time.tzinfo)
 
                     if current_time > expires_time:
                         return None
 
                 # cached_response is in `b{} convert it to ModelResponse
-                cached_response = (
-                    cached_response["Body"].read().decode("utf-8")
-                )  # Convert bytes to string
+                cached_response = cached_response["Body"].read().decode("utf-8")  # Convert bytes to string
                 try:
-                    cached_response = json.loads(
-                        cached_response
+                    cached_response = _DECODED_JSON.validate_python(
+                        json.loads(cached_response)
                     )  # Convert string to dictionary
                 except Exception:
-                    cached_response = ast.literal_eval(cached_response)
+                    cached_response = _DECODED_JSON.validate_python(ast.literal_eval(cached_response))
             if not isinstance(cached_response, dict):
-                cached_response = dict(cached_response)
+                cached_response = dict_from_pairs(cached_response)
             verbose_logger.debug(
-                f"Got S3 Cache: key: {key}, cached_response {cached_response}. Type Response {type(cached_response)}"
+                "Got S3 Cache: key: %s, cached_response %s. Type Response %s",
+                key,
+                cached_response,
+                type(cached_response),
             )
 
             return cached_response
-        except botocore.exceptions.ClientError as e:  # type: ignore
+        except botocore.exceptions.ClientError as e:
             if e.response["Error"]["Code"] == "NoSuchKey":
-                verbose_logger.debug(
-                    f"S3 Cache: The specified key '{key}' does not exist in the S3 bucket."
-                )
+                verbose_logger.debug("S3 Cache: The specified key '%s' does not exist in the S3 bucket.", key)
                 return None
 
         except Exception as e:
-            verbose_logger.error(
-                f"S3 Caching: get_cache() - Got exception from S3: {e}"
-            )
+            verbose_logger.error("S3 Caching: get_cache() - Got exception from S3: %s", e)
 
-    async def async_get_cache(self, key, **kwargs):
+    async def async_get_cache(self, key: str, **kwargs: object) -> object:
         """
         Asynchronously get cache using run_in_executor to avoid blocking the event loop.
         Compatible with Python 3.8+.
         """
         try:
-            verbose_logger.debug(f"Get ASYNC S3 Cache: key: {key}")
-            loop = asyncio.get_event_loop()
-            func = partial(self.get_cache, key, **kwargs)
-            result = await loop.run_in_executor(None, func)
+            verbose_logger.debug("Get ASYNC S3 Cache: key: %s", key)
+            loop: Final = asyncio.get_event_loop()
+            func: Final = partial(self.get_cache, key, **kwargs)
+            result: Final = await loop.run_in_executor(None, func)
             return result
         except Exception as e:
-            verbose_logger.error(
-                f"S3 Caching: async_get_cache() - Got exception from S3: {e}"
-            )
+            verbose_logger.error("S3 Caching: async_get_cache() - Got exception from S3: %s", e)
             return None
 
     def flush_cache(self):
@@ -186,8 +183,6 @@ class S3Cache(BaseCache):
     async def disconnect(self):
         pass
 
-    async def async_set_cache_pipeline(self, cache_list, **kwargs):
-        tasks = []
-        for val in cache_list:
-            tasks.append(self.async_set_cache(val[0], val[1], **kwargs))
+    async def async_set_cache_pipeline(self, cache_list: Iterable[tuple[str, object]], **kwargs: object):
+        tasks: Final = [self.async_set_cache(val[0], val[1], **kwargs) for val in cache_list]
         await asyncio.gather(*tasks)

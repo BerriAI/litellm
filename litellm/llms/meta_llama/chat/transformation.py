@@ -11,11 +11,13 @@ import warnings
 # Suppress Pydantic serialization warnings for Meta Llama responses
 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
+from typing import Final
+
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 
 
 class LlamaAPIConfig(OpenAIGPTConfig):
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Llama API has limited support for OpenAI parameters
 
@@ -23,19 +25,17 @@ class LlamaAPIConfig(OpenAIGPTConfig):
         response_format: only json_schema is working
         """
         # Function calling and tool choice are now supported on Llama API
-        optional_params = super().get_supported_openai_params(model)
+        optional_params: Final = super().get_supported_openai_params(model)
         return optional_params
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
-        mapped_openai_params = super().map_openai_params(
-            non_default_params, optional_params, model, drop_params
-        )
+    ) -> dict[str, object]:
+        mapped_openai_params: Final = super().map_openai_params(non_default_params, optional_params, model, drop_params)
 
         # Only json_schema is working for response_format
         if (

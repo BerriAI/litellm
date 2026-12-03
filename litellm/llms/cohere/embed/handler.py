@@ -1,9 +1,10 @@
 """
-Legacy /v1/embedding handler for Bedrock Cohere. 
+Legacy /v1/embedding handler for Bedrock Cohere.
 """
 
 import json
-from typing import Any, Callable, Optional, Union
+from collections.abc import Coroutine, Mapping
+from typing import TYPE_CHECKING, Final
 
 import httpx
 
@@ -19,11 +20,14 @@ from litellm.types.utils import EmbeddingResponse
 
 from .v1_transformation import CohereEmbeddingConfig
 
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
-def validate_environment(api_key, headers: dict):
+
+def validate_environment(api_key: str | None, headers: dict[str, str]) -> dict[str, str]:
     # Create a lowercase key lookup to avoid duplicate headers with different cases
     # This is important when headers come from AWS signed requests (which use Title-Case)
-    existing_keys_lower = {k.lower(): k for k in headers.keys()}
+    existing_keys_lower: Final = {k.lower(): k for k in headers}
 
     # Only add headers if they don't already exist (case-insensitive check)
     if "request-source" not in existing_keys_lower:
@@ -38,32 +42,28 @@ def validate_environment(api_key, headers: dict):
 
 
 class CohereError(Exception):
-    def __init__(self, status_code, message):
+    def __init__(self, status_code: int, message: object) -> None:
         self.status_code = status_code
         self.message = message
-        self.request = httpx.Request(
-            method="POST", url="https://api.cohere.ai/v1/generate"
-        )
+        self.request = httpx.Request(method="POST", url="https://api.cohere.ai/v1/generate")
         self.response = httpx.Response(status_code=status_code, request=self.request)
-        super().__init__(
-            self.message
-        )  # Call the base class constructor with the parameters it needs
+        super().__init__(self.message)  # Call the base class constructor with the parameters it needs
 
 
 async def async_embedding(
     model: str,
-    data: Union[dict, CohereEmbeddingRequest],
-    input: list,
+    data: dict[str, object] | CohereEmbeddingRequest,
+    input: list[str],
     model_response: litellm.utils.EmbeddingResponse,
-    timeout: Optional[Union[float, httpx.Timeout]],
+    timeout: float | httpx.Timeout | None,
     logging_obj: LiteLLMLoggingObj,
-    optional_params: dict,
+    optional_params: Mapping[str, object],
     api_base: str,
-    api_key: Optional[str],
-    headers: dict,
-    encoding: Callable,
-    client: Optional[AsyncHTTPHandler] = None,
-):
+    api_key: str | None,
+    headers: dict[str, str],
+    encoding: "Tokenizer | None",
+    client: AsyncHTTPHandler | None = None,
+) -> EmbeddingResponse:
     ## LOGGING
     logging_obj.pre_call(
         input=input,
@@ -83,7 +83,7 @@ async def async_embedding(
         )
 
     try:
-        response = await client.post(api_base, headers=headers, data=json.dumps(data))
+        response: Final = await client.post(api_base, headers=headers, data=json.dumps(data), timeout=timeout)
     except httpx.HTTPStatusError as e:
         ## LOGGING
         logging_obj.post_call(
@@ -104,7 +104,7 @@ async def async_embedding(
         raise e
 
     ## PROCESS RESPONSE ##
-    return CohereEmbeddingConfig()._transform_response(
+    return CohereEmbeddingConfig().transform_response(
         response=response,
         api_key=api_key,
         logging_obj=logging_obj,
@@ -118,21 +118,21 @@ async def async_embedding(
 
 def embedding(
     model: str,
-    input: list,
+    input: list[str],
     model_response: EmbeddingResponse,
     logging_obj: LiteLLMLoggingObj,
-    optional_params: dict,
-    headers: dict,
-    encoding: Any,
-    data: Optional[Union[dict, CohereEmbeddingRequest]] = None,
-    complete_api_base: Optional[str] = None,
-    api_key: Optional[str] = None,
-    aembedding: Optional[bool] = None,
-    timeout: Optional[Union[float, httpx.Timeout]] = httpx.Timeout(None),
-    client: Optional[Union[HTTPHandler, AsyncHTTPHandler]] = None,
-):
+    optional_params: dict[str, object],
+    headers: dict[str, str],
+    encoding: "Tokenizer | None",
+    data: dict[str, object] | CohereEmbeddingRequest | None = None,
+    complete_api_base: str | None = None,
+    api_key: str | None = None,
+    aembedding: bool | None = None,
+    timeout: float | httpx.Timeout | None = httpx.Timeout(None),
+    client: HTTPHandler | AsyncHTTPHandler | None = None,
+) -> EmbeddingResponse | Coroutine[object, object, EmbeddingResponse]:
     headers = validate_environment(api_key, headers=headers)
-    embed_url = complete_api_base or "https://api.cohere.ai/v1/embed"
+    embed_url: Final = complete_api_base or "https://api.cohere.ai/v1/embed"
     model = model
 
     data = data or CohereEmbeddingConfig()._transform_request(
@@ -153,11 +153,7 @@ def embedding(
             api_key=api_key,
             headers=headers,
             encoding=encoding,
-            client=(
-                client
-                if client is not None and isinstance(client, AsyncHTTPHandler)
-                else None
-            ),
+            client=(client if client is not None and isinstance(client, AsyncHTTPHandler) else None),
         )
 
     ## LOGGING
@@ -171,9 +167,9 @@ def embedding(
     if client is None or not isinstance(client, HTTPHandler):
         client = HTTPHandler(concurrent_limit=1)
 
-    response = client.post(embed_url, headers=headers, data=json.dumps(data))
+    response: Final = client.post(embed_url, headers=headers, data=json.dumps(data), timeout=timeout)
 
-    return CohereEmbeddingConfig()._transform_response(
+    return CohereEmbeddingConfig().transform_response(
         response=response,
         api_key=api_key,
         logging_obj=logging_obj,

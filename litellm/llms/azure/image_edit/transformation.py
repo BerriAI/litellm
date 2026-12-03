@@ -1,4 +1,5 @@
-from typing import Optional, cast
+from collections.abc import Mapping
+from typing import Final, cast
 
 import httpx
 
@@ -7,12 +8,15 @@ from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.openai.image_edit.transformation import OpenAIImageEditConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
-from litellm.utils import _add_path_to_api_base
+from litellm.utils import add_path_to_api_base
 
 
 class AzureImageEditConfig(OpenAIImageEditConfig):
+    def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: BaseImageEditConfig contract
+        return [param for param in super().get_supported_openai_params(model) if param != "markup"]
+
     @staticmethod
-    def azure_deployment_image_edit_form_data(data: dict, request_url: str) -> dict:
+    def azure_deployment_image_edit_form_data(data: dict[str, object], request_url: str) -> dict[str, object]:
         """
         Azure OpenAI ``.../openai/deployments/{deployment}/images/edits`` routes by
         deployment in the URL; including ``model`` in multipart fields can break
@@ -26,12 +30,12 @@ class AzureImageEditConfig(OpenAIImageEditConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
-        api_key: Optional[str] = None,
-        litellm_params: Optional[dict] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
+        api_key: str | None = None,
+        litellm_params: Mapping[str, object] | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
         """
         Validate Azure environment and set up authentication headers.
 
@@ -62,18 +66,16 @@ class AzureImageEditConfig(OpenAIImageEditConfig):
           the same ``litellm_params.api_key``, so the precedence only matters
           for direct callers of this method.
         """
-        params = GenericLiteLLMParams(**(litellm_params or {}))
+        params: Final = GenericLiteLLMParams(**(litellm_params or {}))
         if api_key is not None and params.api_key is None:
             params.api_key = api_key
-        return BaseAzureLLM._base_validate_azure_environment(
-            headers=headers, litellm_params=params
-        )
+        return BaseAzureLLM.base_validate_azure_environment(headers=headers, litellm_params=params)
 
     def get_complete_url(
         self,
         model: str,
-        api_base: Optional[str],
-        litellm_params: dict,
+        api_base: str | None,
+        litellm_params: Mapping[str, object],
     ) -> str:
         """
         Constructs a complete URL for the API request.
@@ -95,13 +97,28 @@ class AzureImageEditConfig(OpenAIImageEditConfig):
             raise ValueError(
                 f"api_base is required for Azure AI Studio. Please set the api_base parameter. Passed `api_base={api_base}`"
             )
-        original_url = httpx.URL(api_base)
+        # Resolve api_version: litellm_params > litellm.api_version > AZURE_API_VERSION env > default.
+        # Mirrors the fallback chain used by the Azure chat path in common_utils.py,
+        # so callers that set a global / env api_version don't get an unversioned URL.
+        api_version: Final = (
+            cast(str | None, litellm_params.get("api_version"))
+            or litellm.api_version
+            or get_secret_str("AZURE_API_VERSION")
+            or litellm.AZURE_DEFAULT_API_VERSION
+        )
 
-        # Extract api_version or use default
-        api_version = cast(Optional[str], litellm_params.get("api_version"))
+        v1_url: Final = BaseAzureLLM.get_azure_v1_image_url(
+            api_base=api_base,
+            api_version=api_version,
+            route="/openai/images/edits",
+        )
+        if v1_url is not None:
+            return v1_url
+
+        original_url: Final = httpx.URL(api_base)
 
         # Create a new dictionary with existing params
-        query_params = dict(original_url.params)
+        query_params: Final = dict(original_url.params)
 
         # Add api_version if needed
         if "api-version" not in query_params and api_version:
@@ -109,7 +126,7 @@ class AzureImageEditConfig(OpenAIImageEditConfig):
 
         # Add the path to the base URL using the model as deployment name
         if "/openai/deployments/" not in api_base:
-            new_url = _add_path_to_api_base(
+            new_url = add_path_to_api_base(
                 api_base=api_base,
                 ending_path=f"/openai/deployments/{model}/images/edits",
             )
@@ -117,11 +134,9 @@ class AzureImageEditConfig(OpenAIImageEditConfig):
             new_url = api_base
 
         # Use the new query_params dictionary
-        final_url = httpx.URL(new_url).copy_with(params=query_params)
+        final_url: Final = httpx.URL(new_url).copy_with(params=query_params)
 
         return str(final_url)
 
-    def finalize_image_edit_request_data(
-        self, data: dict, resolved_request_url: str
-    ) -> dict:
+    def finalize_image_edit_request_data(self, data: dict[str, object], resolved_request_url: str) -> dict[str, object]:
         return self.azure_deployment_image_edit_form_data(data, resolved_request_url)

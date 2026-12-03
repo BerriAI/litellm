@@ -5,20 +5,21 @@ This module provides cached import functionality to avoid repeated imports
 inside functions that are critical to performance.
 """
 
-from typing import TYPE_CHECKING, Callable, Optional, Type
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Optional
 
 # Type annotations for cached imports
 if TYPE_CHECKING:
-    from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.litellm_core_utils.coroutine_checker import CoroutineChecker
+    from litellm.litellm_core_utils.litellm_logging import Logging
 
 # Global cache variables
-_LiteLLMLogging: Optional[Type["Logging"]] = None
+_LiteLLMLogging: type["Logging"] | None = None
 _coroutine_checker: Optional["CoroutineChecker"] = None
-_set_callbacks: Optional[Callable] = None
+_set_callbacks: Callable[..., None] | None = None
 
 
-def get_litellm_logging_class() -> Type["Logging"]:
+def get_litellm_logging_class() -> type["Logging"]:
     """Get the cached LiteLLM Logging class, initializing if needed."""
     global _LiteLLMLogging
     if _LiteLLMLogging is not None:
@@ -40,7 +41,7 @@ def get_coroutine_checker() -> "CoroutineChecker":
     return _coroutine_checker
 
 
-def get_set_callbacks() -> Callable:
+def get_set_callbacks() -> Callable[..., None]:
     """Get the cached set_callbacks function, initializing if needed."""
     global _set_callbacks
     if _set_callbacks is not None:

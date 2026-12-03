@@ -2,10 +2,12 @@
 Handles the chat completion request for groq
 """
 
-from typing import Callable, List, Optional, Union, cast
+from collections.abc import Callable
+from typing import cast
 
 from httpx._config import Timeout
 
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CustomStreamingDecoder
@@ -16,7 +18,7 @@ from ...openai_like.chat.handler import OpenAILikeChatHandler
 
 
 class GroqChatCompletion(OpenAILikeChatHandler):
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: object):
         super().__init__(**kwargs)
 
     def completion(
@@ -28,24 +30,22 @@ class GroqChatCompletion(OpenAILikeChatHandler):
         custom_llm_provider: str,
         custom_prompt_dict: dict,
         model_response: ModelResponse,
-        print_verbose: Callable,
-        encoding,
-        api_key: Optional[str],
-        logging_obj,
-        optional_params: dict,
-        acompletion=None,
+        print_verbose: Callable[..., object],
+        encoding: object,
+        api_key: str | None,
+        logging_obj: LiteLLMLoggingObj,
+        optional_params: dict[str, object],
+        acompletion: object = None,
         litellm_params=None,
-        logger_fn=None,
-        headers: Optional[dict] = None,
-        timeout: Optional[Union[float, Timeout]] = None,
-        client: Optional[Union[HTTPHandler, AsyncHTTPHandler]] = None,
-        custom_endpoint: Optional[bool] = None,
-        streaming_decoder: Optional[CustomStreamingDecoder] = None,
+        logger_fn: object = None,
+        headers: dict[str, object] | None = None,  # mutable-ok: dict-typed callees take it
+        timeout: float | Timeout | None = None,
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
+        custom_endpoint: bool | None = None,
+        streaming_decoder: CustomStreamingDecoder | None = None,
         fake_stream: bool = False,
     ):
-        messages = GroqChatConfig()._transform_messages(
-            messages=cast(List[AllMessageValues], messages), model=model
-        )
+        messages = GroqChatConfig().transform_messages(messages=cast(list[AllMessageValues], messages), model=model)
 
         if optional_params.get("stream") is True:
             fake_stream = GroqChatConfig()._should_fake_stream(optional_params)

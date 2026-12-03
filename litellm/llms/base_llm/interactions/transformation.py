@@ -11,7 +11,8 @@ Per OpenAPI spec (https://ai.google.dev/static/api/interactions.openapi.json):
 
 import types
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
@@ -57,13 +58,13 @@ class BaseInteractionsAPIConfig(ABC):
     @abstractmethod
     def custom_llm_provider(self) -> LlmProviders:
         """Return the LLM provider identifier."""
-        pass
 
     @classmethod
     def get_config(cls):
+        class_attributes: Final[Mapping[str, object]] = types.MappingProxyType(cls.__dict__)
         return {
             k: v
-            for k, v in cls.__dict__.items()
+            for k, v in class_attributes.items()
             if not k.startswith("__")
             and not k.startswith("_abc")
             and not isinstance(
@@ -79,16 +80,15 @@ class BaseInteractionsAPIConfig(ABC):
         }
 
     @abstractmethod
-    def get_supported_params(self, model: str) -> List[str]:
+    def get_supported_params(self, model: str) -> list[str]:
         """
         Return the list of supported parameters for the given model.
         """
-        pass
 
     @abstractmethod
     def validate_environment(
-        self, headers: dict, model: str, litellm_params: Optional[GenericLiteLLMParams]
-    ) -> dict:
+        self, headers: dict[str, str], model: str, litellm_params: GenericLiteLLMParams | None
+    ) -> dict[str, str]:
         """
         Validate and prepare environment settings including headers.
         """
@@ -97,11 +97,11 @@ class BaseInteractionsAPIConfig(ABC):
     @abstractmethod
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        model: Optional[str],
-        agent: Optional[str] = None,
-        litellm_params: Optional[dict] = None,
-        stream: Optional[bool] = None,
+        api_base: str | None,
+        model: str | None,
+        agent: str | None = None,
+        litellm_params: dict | None = None,
+        stream: bool | None = None,
     ) -> str:
         """
         Get the complete URL for the interaction request.
@@ -122,16 +122,23 @@ class BaseInteractionsAPIConfig(ABC):
             raise ValueError("api_base is required")
         return api_base
 
+    def transform_top_level_request_fields(
+        self,
+        request_fields: Mapping[str, object] | None,
+        litellm_params: GenericLiteLLMParams,
+    ) -> Mapping[str, object] | None:
+        return request_fields
+
     @abstractmethod
     def transform_request(
         self,
-        model: Optional[str],
-        agent: Optional[str],
-        input: Optional[InteractionInput],
+        model: str | None,
+        agent: str | None,
+        input: InteractionInput | None,
         optional_params: InteractionsAPIOptionalRequestParams,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> Dict:
+        headers: dict[str, str],
+    ) -> dict:
         """
         Transform the input request into the provider's expected format.
 
@@ -150,12 +157,11 @@ class BaseInteractionsAPIConfig(ABC):
         Returns:
             The transformed request body as a dictionary
         """
-        pass
 
     @abstractmethod
     def transform_response(
         self,
-        model: Optional[str],
+        model: str | None,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
     ) -> InteractionsAPIResponse:
@@ -164,12 +170,11 @@ class BaseInteractionsAPIConfig(ABC):
 
         Per OpenAPI spec, the response is an Interaction object.
         """
-        pass
 
     @abstractmethod
     def transform_streaming_response(
         self,
-        model: Optional[str],
+        model: str | None,
         parsed_chunk: dict,
         logging_obj: LiteLLMLoggingObj,
     ) -> InteractionsAPIStreamingResponse:
@@ -178,7 +183,6 @@ class BaseInteractionsAPIConfig(ABC):
 
         Per OpenAPI spec, streaming uses SSE with various event types.
         """
-        pass
 
     # =========================================================
     # GET INTERACTION TRANSFORMATION
@@ -190,8 +194,8 @@ class BaseInteractionsAPIConfig(ABC):
         interaction_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> Tuple[str, Dict]:
+        headers: dict[str, str],
+    ) -> tuple[str, dict[str, object]]:
         """
         Transform the get interaction request into URL and query params.
 
@@ -200,7 +204,6 @@ class BaseInteractionsAPIConfig(ABC):
         Returns:
             Tuple of (URL, query_params)
         """
-        pass
 
     @abstractmethod
     def transform_get_interaction_response(
@@ -211,7 +214,6 @@ class BaseInteractionsAPIConfig(ABC):
         """
         Transform the get interaction response.
         """
-        pass
 
     # =========================================================
     # DELETE INTERACTION TRANSFORMATION
@@ -223,8 +225,8 @@ class BaseInteractionsAPIConfig(ABC):
         interaction_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> Tuple[str, Dict]:
+        headers: dict[str, str],
+    ) -> tuple[str, dict[str, object]]:
         """
         Transform the delete interaction request into URL and body.
 
@@ -233,7 +235,6 @@ class BaseInteractionsAPIConfig(ABC):
         Returns:
             Tuple of (URL, request_body)
         """
-        pass
 
     @abstractmethod
     def transform_delete_interaction_response(
@@ -245,7 +246,6 @@ class BaseInteractionsAPIConfig(ABC):
         """
         Transform the delete interaction response.
         """
-        pass
 
     # =========================================================
     # CANCEL INTERACTION TRANSFORMATION
@@ -257,15 +257,14 @@ class BaseInteractionsAPIConfig(ABC):
         interaction_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> Tuple[str, Dict]:
+        headers: dict[str, str],
+    ) -> tuple[str, dict[str, object]]:
         """
         Transform the cancel interaction request into URL and body.
 
         Returns:
             Tuple of (URL, request_body)
         """
-        pass
 
     @abstractmethod
     def transform_cancel_interaction_response(
@@ -276,15 +275,12 @@ class BaseInteractionsAPIConfig(ABC):
         """
         Transform the cancel interaction response.
         """
-        pass
 
     # =========================================================
     # ERROR HANDLING
     # =========================================================
 
-    def get_error_class(
-        self, error_message: str, status_code: int, headers: Union[dict, httpx.Headers]
-    ) -> BaseLLMException:
+    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         """
         Get the appropriate exception class for an error.
         """
@@ -298,9 +294,9 @@ class BaseInteractionsAPIConfig(ABC):
 
     def should_fake_stream(
         self,
-        model: Optional[str],
-        stream: Optional[bool],
-        custom_llm_provider: Optional[str] = None,
+        model: str | None,
+        stream: bool | None,
+        custom_llm_provider: str | None = None,
     ) -> bool:
         """
         Returns True if litellm should fake a stream for the given model.

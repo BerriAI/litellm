@@ -1,16 +1,35 @@
 import base64
+from collections.abc import Mapping, Sequence
 from io import BufferedReader, BytesIO
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 import httpx
 from httpx._types import RequestFiles
 
+import litellm
+from litellm.images.fan_out import image_request_count
 from litellm.images.utils import ImageEditRequestUtils
+from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
+from litellm.llms.gemini.common_utils import (
+    get_gemini_image_generation_config,
+    map_openai_image_params_to_gemini,
+)
+from litellm.llms.gemini.empty_image_response import empty_image_response_error
+from litellm.llms.gemini.image_usage_transformation import (
+    transform_gemini_image_usage,
+)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
+from litellm.types.llms.vertex_ai import GenerateContentResponseBody
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import FileTypes, ImageObject, ImageResponse, OpenAIImage
+from litellm.types.utils import (
+    FileTypes,
+    ImageObject,
+    ImageResponse,
+    OpenAIImage,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -20,11 +39,19 @@ else:
     LiteLLMLoggingObj = Any
 
 
+class _JsonResponse(Protocol):
+    def json(self) -> object: ...
+
+
+def _json_body(response: _JsonResponse) -> object:
+    return response.json()
+
+
 class GeminiImageEditConfig(BaseImageEditConfig):
     DEFAULT_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
-    SUPPORTED_PARAMS: List[str] = ["size"]
+    SUPPORTED_PARAMS: list[str] = ["n", "size", "imageConfig"]
 
-    def get_supported_openai_params(self, model: str) -> List[str]:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         return list(self.SUPPORTED_PARAMS)
 
     def map_openai_params(
@@ -32,32 +59,28 @@ class GeminiImageEditConfig(BaseImageEditConfig):
         image_edit_optional_params: ImageEditOptionalRequestParams,
         model: str,
         drop_params: bool,
-    ) -> Dict[str, Any]:
-        supported_params = self.get_supported_openai_params(model)
-        filtered_params = {
-            key: value
-            for key, value in image_edit_optional_params.items()
-            if key in supported_params
-        }
+    ) -> dict[str, object]:
+        return map_openai_image_params_to_gemini(
+            params=image_edit_optional_params,
+            model=model,
+            supported_params=self.get_supported_openai_params(model),
+            parse_image_config_string=True,
+        )
 
-        mapped_params: Dict[str, Any] = {}
-
-        if "size" in filtered_params:
-            mapped_params["aspectRatio"] = self._map_size_to_aspect_ratio(
-                filtered_params["size"]  # type: ignore[arg-type]
-            )
-
-        return mapped_params
+    def get_request_count(self, model: str, image_edit_optional_request_params: Mapping[str, object]) -> int:
+        return image_request_count(
+            image_edit_optional_request_params.get("sampleCount"), model=model, llm_provider="gemini"
+        )
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
-        api_key: Optional[str] = None,
-        litellm_params: Optional[dict] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
-        final_api_key: Optional[str] = api_key or get_secret_str("GEMINI_API_KEY")
+        api_key: str | None = None,
+        litellm_params: Mapping[str, object] | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
+        final_api_key: Final[str | None] = api_key or get_secret_str("GEMINI_API_KEY")
         if not final_api_key:
             raise ValueError("GEMINI_API_KEY is not set")
 
@@ -72,66 +95,59 @@ class GeminiImageEditConfig(BaseImageEditConfig):
     def get_complete_url(
         self,
         model: str,
-        api_base: Optional[str],
-        litellm_params: dict,
+        api_base: str | None,
+        litellm_params: Mapping[str, object],
     ) -> str:
-        base_url = (
-            api_base or get_secret_str("GEMINI_API_BASE") or self.DEFAULT_BASE_URL
-        )
-        base_url = base_url.rstrip("/")
-        return f"{base_url}/models/{model}:generateContent"
+        base_url: Final = api_base or get_secret_str("GEMINI_API_BASE") or self.DEFAULT_BASE_URL
+        return join_api_base(base_url, f"models/{model}:generateContent")
 
-    def transform_image_edit_request(  # type: ignore[override]
+    def transform_image_edit_request(
         self,
         model: str,
-        prompt: Optional[str],
-        image: Optional[FileTypes],
-        image_edit_optional_request_params: Dict[str, Any],
+        prompt: str | None,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        image_edit_optional_request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> Tuple[Dict[str, Any], Optional[RequestFiles]]:
-        inline_parts = self._prepare_inline_image_parts(image) if image else []
+        headers: Mapping[str, object],
+    ) -> tuple[dict[str, object], RequestFiles | None]:
+        inline_parts: Final = self._prepare_inline_image_parts(image) if image else []
         if not inline_parts:
-            raise ValueError("Gemini image edit requires at least one image.")
+            raise litellm.BadRequestError(
+                message="Gemini image edit requires at least one image.",
+                model=model,
+                llm_provider="gemini",
+            )
 
         # Build parts list with image and prompt (if provided)
-        parts = inline_parts.copy()
+        parts: Final = inline_parts.copy()
         if prompt is not None and prompt != "":
             parts.append({"text": prompt})
 
-        contents = [
+        contents: Final = [
             {
                 "parts": parts,
             }
         ]
 
-        request_body: Dict[str, Any] = {"contents": contents}
+        request_body: Final[dict[str, object]] = {"contents": contents}
 
-        generation_config: Dict[str, Any] = {}
+        request_body["generationConfig"] = get_gemini_image_generation_config(
+            model=model,
+            optional_params=image_edit_optional_request_params,
+        )
 
-        if "aspectRatio" in image_edit_optional_request_params:
-            # Move aspectRatio into imageConfig inside generationConfig
-            if "imageConfig" not in generation_config:
-                generation_config["imageConfig"] = {}
-            generation_config["imageConfig"]["aspectRatio"] = (
-                image_edit_optional_request_params["aspectRatio"]
-            )
-
-        if generation_config:
-            request_body["generationConfig"] = generation_config
-
-        empty_files = cast(RequestFiles, [])
+        empty_files: Final = cast(RequestFiles, [])
         return request_body, empty_files
 
     def transform_image_edit_response(
         self,
         model: str,
         raw_response: httpx.Response,
-        logging_obj: Any,
+        logging_obj: LiteLLMLoggingObj,
     ) -> ImageResponse:
-        model_response = ImageResponse()
+        model_response: Final = ImageResponse()
         try:
-            response_json = raw_response.json()
+            response_json: Final = _json_body(raw_response)
         except Exception as exc:
             raise self.get_error_class(
                 error_message=f"Error transforming image edit response: {exc}",
@@ -139,45 +155,41 @@ class GeminiImageEditConfig(BaseImageEditConfig):
                 headers=raw_response.headers,
             )
 
-        candidates = response_json.get("candidates", [])
-        data_list: List[ImageObject] = []
+        payload: Final = cast(  # cast-ok: the body passes through unvalidated, as before it was typed
+            GenerateContentResponseBody, response_json
+        )
+        candidates: Final = payload.get("candidates", [])
+        data_list: Final[list[ImageObject]] = []
 
         for candidate in candidates:
             content = candidate.get("content", {})
             parts = content.get("parts", [])
             for part in parts:
                 inline_data = part.get("inlineData")
-                if inline_data and inline_data.get("data"):
+                image_data = inline_data.get("data") if inline_data else None
+                if image_data:
                     data_list.append(
                         ImageObject(
-                            b64_json=inline_data["data"],
+                            b64_json=image_data,
                             url=None,
                         )
                     )
 
-        model_response.data = cast(List[OpenAIImage], data_list)
+        model_response.data = cast(list[OpenAIImage], data_list)
+        if "usageMetadata" in payload:
+            model_response.usage = transform_gemini_image_usage(dict(decoded_json_object(payload["usageMetadata"])))
+        if not data_list:
+            raise empty_image_response_error(payload, model, "gemini", raw_response, model_response)
         return model_response
 
-    def _map_size_to_aspect_ratio(self, size: str) -> str:
-        aspect_ratio_map = {
-            "1024x1024": "1:1",
-            "1792x1024": "16:9",
-            "1024x1792": "9:16",
-            "1280x896": "4:3",
-            "896x1280": "3:4",
-        }
-        return aspect_ratio_map.get(size, "1:1")
-
-    def _prepare_inline_image_parts(
-        self, image: Union[FileTypes, List[FileTypes]]
-    ) -> List[Dict[str, Any]]:
-        images: List[FileTypes]
+    def _prepare_inline_image_parts(self, image: FileTypes | Sequence[FileTypes | None]) -> list[dict[str, object]]:
+        images: Sequence[object]
         if isinstance(image, list):
             images = image
         else:
             images = [image]
 
-        inline_parts: List[Dict[str, Any]] = []
+        inline_parts: Final[list[dict[str, object]]] = []
         for img in images:
             if img is None:
                 continue
@@ -195,7 +207,7 @@ class GeminiImageEditConfig(BaseImageEditConfig):
 
         return inline_parts
 
-    def _read_all_bytes(self, image: FileTypes) -> bytes:
+    def _read_all_bytes(self, image: object) -> bytes:
         if isinstance(image, bytes):
             return image
         if isinstance(image, BytesIO):

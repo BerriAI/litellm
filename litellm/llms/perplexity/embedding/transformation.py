@@ -12,17 +12,38 @@ This module decodes them into float arrays for OpenAI-compatible responses.
 """
 
 import base64
+import builtins
 import struct
-from typing import Any, Dict, List, Optional, Union
+from collections.abc import Mapping, Sequence
+from typing import Final, Literal
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter, with_config
+from typing_extensions import ReadOnly, TypedDict
 
+from litellm.litellm_core_utils.core_helpers import provider_reported_usage_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, Usage
+
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_INT: Final = TypeAdapter(int)
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+@with_config(ConfigDict(extra="allow", strict=True))
+class _PerplexityEmbeddingResponse(TypedDict, total=False):
+    model: ReadOnly[str | None]
+    object: ReadOnly[Literal["list"]]
+    data: ReadOnly[Sequence[builtins.object] | Mapping[str, builtins.object] | Literal[""]]
+    usage: ReadOnly[builtins.object]
+
+
+_EMBEDDING_RESPONSE_ADAPTER: Final = TypeAdapter(_PerplexityEmbeddingResponse)
 
 
 class PerplexityEmbeddingError(BaseLLMException):
@@ -30,13 +51,11 @@ class PerplexityEmbeddingError(BaseLLMException):
         self,
         status_code: int,
         message: str,
-        headers: Union[dict, httpx.Headers] = {},
+        headers: dict | httpx.Headers = {},
     ):
         self.status_code = status_code
         self.message = message
-        self.request = httpx.Request(
-            method="POST", url="https://api.perplexity.ai/v1/embeddings"
-        )
+        self.request = httpx.Request(method="POST", url="https://api.perplexity.ai/v1/embeddings")
         self.response = httpx.Response(status_code=status_code, request=self.request)
         super().__init__(
             status_code=status_code,
@@ -55,20 +74,21 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
     ) -> str:
         if api_base:
-            if not api_base.endswith("/embeddings"):
-                api_base = f"{api_base}/v1/embeddings"
-            return api_base
+            clean_api_base: Final = api_base.rstrip("/")
+            if not clean_api_base.endswith("/embeddings"):
+                return join_api_base(clean_api_base, "v1/embeddings")
+            return clean_api_base
         return "https://api.perplexity.ai/v1/embeddings"
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         return [
             "dimensions",
             "encoding_format",
@@ -76,11 +96,11 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         for k, v in non_default_params.items():
             if k == "dimensions":
                 optional_params["dimensions"] = v
@@ -90,18 +110,16 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
-        messages: List[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        api_key: Optional[str] = None,
-        api_base: Optional[str] = None,
-    ) -> dict:
+        messages: list[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, str]:
         if api_key is None:
-            api_key = get_secret_str("PERPLEXITYAI_API_KEY") or get_secret_str(
-                "PERPLEXITY_API_KEY"
-            )
+            api_key = get_secret_str("PERPLEXITYAI_API_KEY") or get_secret_str("PERPLEXITY_API_KEY")
         return {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -111,9 +129,9 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
         self,
         model: str,
         input: AllEmbeddingInputValues,
-        optional_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         return {
             "model": model,
             "input": input,
@@ -121,7 +139,7 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
         }
 
     @staticmethod
-    def _decode_base64_embedding(embedding_value: Any) -> List[float]:
+    def _decode_base64_embedding(embedding_value: object) -> object:
         """
         Decode a Perplexity embedding into a list of floats.
 
@@ -132,9 +150,9 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
         if isinstance(embedding_value, list):
             return embedding_value
         if isinstance(embedding_value, str):
-            raw_bytes = base64.b64decode(embedding_value)
-            count = len(raw_bytes)
-            int8_values = struct.unpack(f"{count}b", raw_bytes)
+            raw_bytes: Final = base64.b64decode(embedding_value)
+            count: Final = len(raw_bytes)
+            int8_values: Final[tuple[int, ...]] = struct.unpack(f"{count}b", raw_bytes)
             return [float(v) / 127.0 for v in int8_values]
         return embedding_value
 
@@ -144,36 +162,38 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
         raw_response: httpx.Response,
         model_response: EmbeddingResponse,
         logging_obj: LiteLLMLoggingObj,
-        api_key: Optional[str] = None,
-        request_data: dict = {},
-        optional_params: dict = {},
-        litellm_params: dict = {},
+        api_key: str | None = None,
+        request_data: Mapping[str, object] = {},
+        optional_params: Mapping[str, object] = {},
+        litellm_params: Mapping[str, object] = {},
     ) -> EmbeddingResponse:
         try:
-            raw_response_json = raw_response.json()
+            raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
         except Exception:
-            raise PerplexityEmbeddingError(
-                message=raw_response.text, status_code=raw_response.status_code
-            )
+            raise PerplexityEmbeddingError(message=raw_response.text, status_code=raw_response.status_code)
 
-        model_response.model = raw_response_json.get("model", model)
-        model_response.object = raw_response_json.get("object", "list")
+        response_data: Final[_PerplexityEmbeddingResponse] = _EMBEDDING_RESPONSE_ADAPTER.validate_python(
+            raw_response_json
+        )
 
-        raw_data = raw_response_json.get("data", [])
-        decoded_data: List[Dict[str, Any]] = []
+        model_response.model = response_data.get("model", model)
+        model_response.object = response_data.get("object", "list")
+
+        raw_data: Final = response_data.get("data", [])
+        decoded_data: Final[list[dict[str, object]]] = []
         for item in raw_data:
-            decoded_item = dict(item)
-            decoded_item["embedding"] = self._decode_base64_embedding(
-                item.get("embedding")
-            )
+            decoded_item = dict(_JSON_OBJECT.validate_python(item))
+            decoded_item["embedding"] = self._decode_base64_embedding(decoded_item.get("embedding"))
             decoded_data.append(decoded_item)
         model_response.data = decoded_data
 
-        usage_data = raw_response_json.get("usage", {})
-        usage = Usage(
-            prompt_tokens=usage_data.get("prompt_tokens", 0)
-            or usage_data.get("total_tokens", 0),
-            total_tokens=usage_data.get("total_tokens", 0),
+        usage_data: Final = _JSON_OBJECT.validate_python(response_data.get("usage", {}))
+        usage: Final = Usage(
+            prompt_tokens=_INT.validate_python(
+                usage_data.get("prompt_tokens", 0) or usage_data.get("total_tokens", 0) or 0
+            ),
+            total_tokens=_INT.validate_python(usage_data.get("total_tokens", 0) or 0),
+            cost=provider_reported_usage_cost(usage_data, "perplexity"),
         )
         model_response.usage = usage
         return model_response
@@ -182,8 +202,6 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
         self,
         error_message: str,
         status_code: int,
-        headers: Union[dict, httpx.Headers],
+        headers: dict | httpx.Headers,
     ) -> BaseLLMException:
-        return PerplexityEmbeddingError(
-            message=error_message, status_code=status_code, headers=headers
-        )
+        return PerplexityEmbeddingError(message=error_message, status_code=status_code, headers=headers)
