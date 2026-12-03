@@ -12902,10 +12902,11 @@ async def _usage_counted_within_the_last_minute(monkeypatch: pytest.MonkeyPatch,
     settles, so a call that runs across the turn of a minute leaves each half in a different minute."""
     from litellm.router_rust.surface import model_info
 
-    this_minute: Final = await router.get_model_group_usage("m")
-    a_minute_ago: Final = model_info.get_utc_datetime() - datetime.timedelta(minutes=1)
+    now: Final = model_info.get_utc_datetime()
     with monkeypatch.context() as patched:
-        patched.setattr(model_info, "get_utc_datetime", lambda: a_minute_ago)
+        patched.setattr(model_info, "get_utc_datetime", lambda: now)
+        this_minute: Final = await router.get_model_group_usage("m")
+        patched.setattr(model_info, "get_utc_datetime", lambda: now - datetime.timedelta(minutes=1))
         last_minute: Final = await router.get_model_group_usage("m")
     return (this_minute[0] or 0) + (last_minute[0] or 0), (this_minute[1] or 0) + (last_minute[1] or 0)
 
