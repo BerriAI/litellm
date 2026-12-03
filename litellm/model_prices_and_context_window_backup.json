@@ -35930,6 +35930,8 @@
     },
     "github_copilot/mai-code-1.1-flash": {
         "cache_read_input_token_cost": 2e-08,
+        "deprecation_date": "2026-12-18",
+        "deprecation_source": "https://github.blog/changelog/2026-11-17-upcoming-deprecation-of-mai-code-1-1-flash-in-december",
         "input_cost_per_token": 2e-07,
         "litellm_provider": "github_copilot",
         "max_input_tokens": 128000,
@@ -35937,6 +35939,7 @@
         "mode": "responses",
         "output_cost_per_token": 1.2e-06,
         "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "successor_model": "github_copilot/mai-code-2-flash",
         "supported_endpoints": [
             "/v1/responses"
         ],
