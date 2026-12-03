@@ -12,7 +12,7 @@ Provides standalone functions with @client decorator for LiteLLM logging integra
 import asyncio
 import datetime
 import uuid
-from collections.abc import AsyncIterator, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, Optional, Protocol, cast
 
@@ -446,6 +446,7 @@ async def asend_message(
     litellm_params: dict[str, object] | None = None,
     agent_id: str | None = None,
     agent_extra_headers: dict[str, str] | None = None,
+    dispatch_guard: Callable[[], Awaitable[None]] | None = None,
     **kwargs: object,
 ) -> LiteLLMSendMessageResponse:
     """
@@ -509,6 +510,8 @@ async def asend_message(
     if custom_llm_provider:
         if request is None:
             raise ValueError("request is required for completion bridge")
+        if dispatch_guard is not None:
+            await dispatch_guard()
         bridge_response: Final = await _send_message_via_completion_bridge(
             request=request,
             custom_llm_provider=custom_llm_provider,
@@ -540,6 +543,8 @@ async def asend_message(
         # Overlay agent-level headers (agent headers take precedence over LiteLLM internal ones)
         if agent_extra_headers:
             extra_headers.update(agent_extra_headers)
+        if dispatch_guard is not None:
+            await dispatch_guard()
         a2a_client = await create_a2a_client(
             base_url=api_base,
             extra_headers=extra_headers,
@@ -558,14 +563,18 @@ async def asend_message(
     agent_card: Final = _get_a2a_client_agent_card(a2a_client)
     card_url: Final = get_agent_card_url(agent_card) if agent_card else None
 
-    a2a_response: Final = await _execute_a2a_send_with_retry(
-        a2a_client=a2a_client,
-        request=request,
-        agent_card=agent_card,
-        card_url=card_url,
-        api_base=api_base,
-        agent_name=agent_name,
-    )
+    if dispatch_guard is not None:
+        await dispatch_guard()
+        a2a_response = await _send_message(a2a_client, request)
+    else:
+        a2a_response = await _execute_a2a_send_with_retry(
+            a2a_client=a2a_client,
+            request=request,
+            agent_card=agent_card,
+            card_url=card_url,
+            api_base=api_base,
+            agent_name=agent_name,
+        )
 
     verbose_logger.info("A2A send_message completed, request_id=%s", request.id)
 

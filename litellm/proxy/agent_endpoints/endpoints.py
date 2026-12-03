@@ -457,7 +457,17 @@ async def get_agents(
     Returns: List[AgentResponse]
 
     """
+    from litellm.proxy.agent_endpoints.connected_apps import connected_agent_entry, connected_agents
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, connected_resource_decision
+
     await check_feature_access_for_user(user_api_key_dict, "agents")
+    decision: Final = connected_resource_decision(request)
+    if decision is not None:
+        from fastapi.responses import JSONResponse
+
+        if request.query_params:
+            raise ConnectedAdmissionError("invalid_request", 400)
+        return JSONResponse([connected_agent_entry(agent) for agent in await connected_agents(decision)])
 
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 

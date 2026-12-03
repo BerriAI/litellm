@@ -1,10 +1,12 @@
 import argparse
+import io
 import json
 import logging
 import os
 import secrets
 import ssl
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
@@ -12,6 +14,7 @@ from uuid import uuid4
 import httpx
 import jwt
 import psycopg
+from psycopg import sql
 from cryptography.hazmat.primitives.asymmetric import ec
 from playwright.sync_api import sync_playwright
 
@@ -37,7 +40,9 @@ def check(response, expected):
     return response
 
 
-def run(base, certificate, screenshots, model, *, peer=None, team_context=False, filesystem=None):
+def run(
+    base, certificate, screenshots, model, *, peer=None, team_context=False, filesystem=None, skills=False, agent=False
+):
     installation = str(uuid4())
     user = f"connected-qualification-{installation}"
     email = f"{user}@example.test"
@@ -48,6 +53,10 @@ def run(base, certificate, screenshots, model, *, peer=None, team_context=False,
     scopes = ["identity:read"] + (["models:read", "models:invoke"] if model else [])
     if filesystem is not None:
         scopes += ["mcp:read", "mcp:invoke"]
+    if skills:
+        scopes += ["skills:read"]
+    if agent:
+        scopes += ["agents:read", "agents:invoke"]
     assertion_key, assertion_jwk, assertion_jkt = key()
     proof_key, proof_jwk, proof_jkt = key()
 
@@ -83,6 +92,56 @@ def run(base, certificate, screenshots, model, *, peer=None, team_context=False,
 
     tls = ssl.create_default_context(cafile=certificate)
     with httpx.Client(base_url=base, verify=tls, timeout=60) as http:
+        admin = {"Authorization": "Bearer " + os.environ["LITELLM_MASTER_KEY"]}
+        skill_name = f"qualification-{installation}"
+        skill_text = f"---\nname: {skill_name}\ndescription: Connected qualification\n---\n# Local qualification\n"
+        if skills:
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as contents:
+                contents.writestr("SKILL.md", skill_text)
+            check(
+                http.post(
+                    "/skill-hub/skills/upload",
+                    headers=admin,
+                    files={"file": ("skill.zip", archive.getvalue(), "application/zip")},
+                ),
+                200,
+            )
+        if agent:
+            registered_agent = check(
+                http.post(
+                    "/v1/agents",
+                    headers=admin,
+                    json={
+                        "agent_name": f"qualification-{installation}",
+                        "agent_card_params": {
+                            "protocolVersion": "0.3",
+                            "name": "Qualification agent",
+                            "description": "Real model-backed agent",
+                            "version": "1.0.0",
+                            "skills": [
+                                {"id": "chat", "name": "Chat", "description": "Reply with text", "tags": ["chat"]}
+                            ],
+                        },
+                        "litellm_params": {"custom_llm_provider": "openai", "model": "gpt-4.1-mini"},
+                    },
+                ),
+                200,
+            ).json()["agent_id"]
+            with psycopg.connect(os.environ["DATABASE_URL"]) as db:
+                db.execute(
+                    """INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents)
+                       VALUES (%s, ARRAY[%s])
+                       ON CONFLICT (object_permission_id) DO UPDATE SET agents = excluded.agents""",
+                    (installation, registered_agent),
+                )
+                table, identity_field = ("LiteLLM_TeamTable", "team_id") if team else ("LiteLLM_UserTable", "user_id")
+                db.execute(
+                    sql.SQL("UPDATE {} SET object_permission_id = %s WHERE {} = %s").format(
+                        sql.Identifier(table), sql.Identifier(identity_field)
+                    ),
+                    (installation, team or user),
+                )
         local = os.environ.get("LITELLM_CONNECTED_APPS_QUALIFICATION_MODE") == "local"
         metadata = check(http.get("/.well-known/oauth-authorization-server"), 200).json()
         discovered = metadata.get("connected_apps")
@@ -205,6 +264,64 @@ def run(base, certificate, screenshots, model, *, peer=None, team_context=False,
         assert "invalid_dpop_proof" in replay.headers["www-authenticate"]
         assert identity["context_kind"] == ("team" if team else "personal") and identity["team_id"] == team
 
+        if skills:
+            path = "/skill-hub/skills"
+            listing = check(http.get(path, headers=headers("GET", path, access)), 200).json()
+            assert set(listing) == {"skills", "count", "next_offset", "tags"}
+            assert skill_name in {skill["name"] for skill in listing["skills"]}
+            detail = f"{path}/{skill_name}"
+            assert check(http.get(detail, headers=headers("GET", detail, access)), 200).json()["name"] == skill_name
+            archive_path = f"{detail}/archive"
+            proof_headers = headers("GET", archive_path, access)
+            response = check(http.get(archive_path, headers=proof_headers), 200)
+            assert response.headers["content-type"] == "application/zip"
+            assert response.headers["content-disposition"].startswith("attachment;") and response.headers["etag"]
+            with zipfile.ZipFile(io.BytesIO(response.content)) as contents:
+                assert b"# Local qualification" in contents.read("SKILL.md")
+            replay = check(http.get(archive_path, headers=proof_headers), 401)
+            assert "invalid_dpop_proof" in replay.headers["www-authenticate"]
+            assert replay.headers["x-litellm-connected-app-admission"] == "denied"
+            logger.info("Connected Skills Hub list, detail, ZIP, and proof replay denial passed")
+
+        if agent:
+            path = "/v1/agents"
+            listing = check(http.get(path, headers=headers("GET", path, access)), 200).json()
+            assert isinstance(listing, list)
+            entry = next(item for item in listing if item["agent_id"] == registered_agent)
+            assert set(entry) == {"agent_id", "name", "description", "card_url", "capabilities", "skills"}
+            card_path = entry["card_url"]
+            legacy_card_path = card_path.replace("agent-card.json", "agent.json")
+            card = check(http.get(card_path, headers=headers("GET", card_path, access)), 200).json()
+            assert (
+                card == check(http.get(legacy_card_path, headers=headers("GET", legacy_card_path, access)), 200).json()
+            )
+            send_path = f"/a2a/{registered_agent}"
+            assert card["url"] == base + send_path and card["protocolVersion"] == "0.3.0"
+            assert not any(card["capabilities"].values())
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "kind": "message",
+                        "role": "user",
+                        "messageId": installation,
+                        "parts": [{"kind": "text", "text": "Reply with one word: hello."}],
+                    }
+                },
+            }
+            refusal = check(
+                http.post(
+                    send_path, headers=headers("POST", send_path, access), json={**payload, "method": "message/stream"}
+                ),
+                400,
+            )
+            assert refusal.headers["x-litellm-connected-app-admission"] == "denied"
+            sent = check(http.post(send_path, headers=headers("POST", send_path, access), json=payload), 200).json()
+            assert sent["jsonrpc"] == "2.0" and sent["id"] == 1 and sent["result"]["kind"] in {"task", "message"}
+            logger.info("Connected A2A list, both cards, live model send, and stream denial passed")
+
         if filesystem is not None:
             list_path = "/mcp-rest/tools/list"
             call_path = "/mcp-rest/tools/call"
@@ -308,6 +425,10 @@ def main():
     parser.add_argument("--peer", help="Second HTTPS loopback listener configured with the first proxy's issuer")
     parser.add_argument("--team", action="store_true", help="Check team membership removal after warming model access")
     parser.add_argument("--filesystem", type=Path, help="Absolute directory shared with the official filesystem server")
+    parser.add_argument(
+        "--skills", action="store_true", help="Check upload, connected list, detail, archive and replay"
+    )
+    parser.add_argument("--agent", action="store_true", help="Register and invoke an actual OpenAI-backed agent")
     args = parser.parse_args()
     if args.filesystem is not None and (not args.filesystem.is_absolute() or not args.filesystem.is_dir()):
         parser.error("--filesystem must be an existing absolute directory")
@@ -340,6 +461,8 @@ def main():
         peer=args.peer.rstrip("/") if args.peer else None,
         team_context=args.team or args.filesystem is not None,
         filesystem=args.filesystem,
+        skills=args.skills,
+        agent=args.agent,
     )
 
 

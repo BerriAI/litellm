@@ -38,6 +38,12 @@ class ConnectedRoute(Enum):
     SKILLS = ("GET", "/skill-hub/skills", "skills:read")
     SKILL = ("GET", "/skill-hub/skills/{name}", "skills:read")
     SKILL_ARCHIVE = ("GET", "/skill-hub/skills/{name}/archive", "skills:read")
+    AGENTS = ("GET", "/v1/agents", "agents:read")
+    AGENT_CARD = ("GET", "/a2a/{agent_id}/.well-known/agent-card.json", "agents:read")
+    AGENT_LEGACY_CARD = ("GET", "/a2a/{agent_id}/.well-known/agent.json", "agents:read")
+    AGENT_SEND = ("POST", "/a2a/{agent_id}", "agents:invoke")
+    AGENT_MESSAGE_SEND = ("POST", "/a2a/{agent_id}/message/send", "agents:invoke")
+    AGENT_V1_MESSAGE_SEND = ("POST", "/v1/a2a/{agent_id}/message/send", "agents:invoke")
 
     @property
     def required_scope(self) -> str:
@@ -50,6 +56,16 @@ CONNECTED_MODEL_ROUTES: Final = frozenset(
 )
 CONNECTED_SKILL_ROUTES: Final = frozenset({ConnectedRoute.SKILLS, ConnectedRoute.SKILL, ConnectedRoute.SKILL_ARCHIVE})
 CONNECTED_MCP_ROUTES: Final = frozenset({ConnectedRoute.MCP_LIST, ConnectedRoute.MCP_CALL})
+CONNECTED_AGENT_ROUTES: Final = frozenset(
+    {
+        ConnectedRoute.AGENTS,
+        ConnectedRoute.AGENT_CARD,
+        ConnectedRoute.AGENT_LEGACY_CARD,
+        ConnectedRoute.AGENT_SEND,
+        ConnectedRoute.AGENT_MESSAGE_SEND,
+        ConnectedRoute.AGENT_V1_MESSAGE_SEND,
+    }
+)
 _ALTERNATE_HEADERS: Final = SpecialHeaders.litellm_credential_header_names() - {"authorization"}
 _PROTOCOL_PATHS: Final = frozenset({"/connected_apps/pairing/verify", "/token", "/revoke"})
 _RESERVED_RESPONSE_HEADERS: Final = frozenset({b"x-litellm-connected-app-admission", b"dpop-nonce"})
@@ -122,10 +138,21 @@ class ConnectedDecision:
 def connected_route(request: Request) -> ConnectedRoute | None:
     path: Final = get_request_route(request)
     if request.method == "GET":
+        if fullmatch(r"/a2a/[^/]+/\.well-known/agent-card\.json", path):
+            return ConnectedRoute.AGENT_CARD
+        if fullmatch(r"/a2a/[^/]+/\.well-known/agent\.json", path):
+            return ConnectedRoute.AGENT_LEGACY_CARD
         if fullmatch(r"/skill-hub/skills/[^/]+/archive", path):
             return ConnectedRoute.SKILL_ARCHIVE
         if fullmatch(r"/skill-hub/skills/[^/]+", path):
             return ConnectedRoute.SKILL
+    elif request.method == "POST":
+        if fullmatch(r"/a2a/[^/]+", path):
+            return ConnectedRoute.AGENT_SEND
+        if fullmatch(r"/a2a/[^/]+/message/send", path):
+            return ConnectedRoute.AGENT_MESSAGE_SEND
+        if fullmatch(r"/v1/a2a/[^/]+/message/send", path):
+            return ConnectedRoute.AGENT_V1_MESSAGE_SEND
     return _ROUTES.get((request.method, path))
 
 

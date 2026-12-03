@@ -39,12 +39,23 @@ from litellm.proxy.a2a.version_convert import (
     normalize_request_params,
     normalize_stream_event,
 )
+from litellm.proxy.agent_endpoints.connected_apps import (
+    connected_agent,
+    connected_agent_card,
+    connected_send_response,
+    validate_connected_send,
+)
 from litellm.proxy.agent_endpoints.databricks_oauth import (
     AgentBackendAuth,
     has_databricks_oauth,
     resolve_databricks_backend_auth,
 )
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
+from litellm.proxy.auth.connected_app_admission import (
+    ConnectedAdmissionError,
+    connected_resource_decision,
+    verify_connected_resource,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
@@ -346,7 +357,11 @@ class _JsonRpcRefusalRoute(APIRoute):
         async def answer_refusals_as_jsonrpc(request: Request) -> Response:
             try:
                 return await handler(request)
+            except ConnectedAdmissionError:
+                raise
             except (ProxyException, HTTPException) as refusal:
+                if connected_resource_decision(request) is not None:
+                    raise
                 return await _jsonrpc_refusal(request, refusal)
 
         return answer_refusals_as_jsonrpc
@@ -743,6 +758,11 @@ async def get_agent_card(
         AgentRequestHandler,
     )
 
+    if (decision := connected_resource_decision(request)) is not None:
+        if request.query_params:
+            raise ConnectedAdmissionError("invalid_request", 400)
+        return JSONResponse(connected_agent_card(await connected_agent(decision, agent_id)))
+
     try:
         agent: Final = await _get_agent(agent_id)
         if agent is None:
@@ -834,8 +854,15 @@ async def invoke_agent_a2a(
 
     body: dict[str, Any] = {}
     request_data: dict[str, object] = body
+    decision: Final = connected_resource_decision(request)
+    connected_send: Final = await validate_connected_send(request) if decision is not None else None
+
+    async def verify_dispatch() -> None:
+        if decision is not None:
+            await verify_connected_resource(decision)
+
     try:
-        body = await request.json()
+        body = connected_send.model_dump() if connected_send is not None else await request.json()
         request_data = body
 
         verbose_proxy_logger.debug("A2A request for agent '%s': %s", agent_id, body)
@@ -868,7 +895,7 @@ async def invoke_agent_a2a(
                 params.pop(key)
 
         # Find the agent
-        agent: Final = await _get_agent(agent_id)
+        agent: Final = await connected_agent(decision, agent_id) if decision is not None else await _get_agent(agent_id)
         if agent is None:
             await _log_agent_rejection(
                 proxy_logging_obj=proxy_logging_obj,
@@ -881,9 +908,9 @@ async def invoke_agent_a2a(
             )
             return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' not found", 404)
 
-        served_version: Final = _served_version(agent, request, original_method)
+        served_version: Final = "0.3" if decision is not None else _served_version(agent, request, original_method)
 
-        is_allowed: Final = await AgentRequestHandler.is_agent_allowed(
+        is_allowed: Final = decision is not None or await AgentRequestHandler.is_agent_allowed(
             agent_id=agent.agent_id,
             user_api_key_auth=user_api_key_dict,
         )
@@ -989,7 +1016,7 @@ async def invoke_agent_a2a(
         # Build merged headers for the backend agent
         static_headers: Final[Mapping[str, str]] = dict(agent.static_headers or {})
 
-        raw_headers: Final = dict(request.headers)
+        raw_headers: Final = {} if decision is not None else dict(request.headers)
         normalized: Final = {k.lower(): v for k, v in raw_headers.items()}
 
         dynamic_headers: Final[dict[str, str]] = {}
@@ -1016,6 +1043,7 @@ async def invoke_agent_a2a(
             dynamic_headers=dynamic_headers or None,
             static_headers=static_headers or None,
         )
+        await verify_dispatch()
         backend_auth: Final = await _resolve_backend_auth(litellm_params, custom_llm_provider, merged_agent_headers)
         agent_extra_headers: Final = _forwarding_headers(
             caller_identity=caller_identity,
@@ -1073,6 +1101,7 @@ async def invoke_agent_a2a(
                 proxy_server_request=data.get("proxy_server_request"),
                 litellm_logging_obj=logging_obj,
                 agent_extra_headers=agent_extra_headers,
+                dispatch_guard=verify_dispatch if decision is not None else None,
             )
 
             try:
@@ -1094,12 +1123,13 @@ async def invoke_agent_a2a(
                 if isinstance(response, dict)
                 else {}
             )
+            normalized_response: Final = normalize_jsonrpc_response(
+                response_dict, served_version, method="message/send"
+            )
             return JSONResponse(
-                content=normalize_jsonrpc_response(
-                    response_dict,
-                    served_version,
-                    method="message/send",
-                )
+                content=connected_send_response(connected_send.id, normalized_response)
+                if connected_send is not None
+                else normalized_response
             )
 
         elif method == "message/stream":
@@ -1216,7 +1246,7 @@ async def invoke_agent_a2a(
         else:
             return _jsonrpc_error(request_id, -32601, f"Method '{method}' not found")
 
-    except HTTPException:
+    except (HTTPException, ConnectedAdmissionError):
         raise
     except Exception as e:
         verbose_proxy_logger.exception("Error invoking agent: %s", e)
@@ -1228,6 +1258,8 @@ async def invoke_agent_a2a(
             )
         except Exception:
             pass
+        if connected_send is not None:
+            return _jsonrpc_error(connected_send.id, -32603, "Agent could not complete the request", 502)
         if isinstance(e, litellm.BadRequestError):
             return _jsonrpc_error(body.get("id"), -32602, e.message, 400)
         if isinstance(e, litellm.AuthenticationError) and caused_by_entra_rejection(e):

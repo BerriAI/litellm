@@ -160,7 +160,7 @@ from litellm.proxy.auth.auth_checks import (
     tag_max_budget_check_for_tags,
 )
 from litellm.proxy.auth.auth_utils import check_response_size_is_safe, client_side_s3_bucket_check, get_request_route
-from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError, connected_resource_decision
 from litellm.proxy.auth.connected_app_models import connected_model_processing_request, dispatch_connected_model
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -3507,7 +3507,7 @@ class ProxyBaseLLMRequestProcessing:
         logging_auth: UserAPIKeyAuth | None = None,
     ) -> tuple[dict, LiteLLMLoggingObj]:
         start_time: Final = datetime.now()  # start before calling guardrail hooks
-        connected: Final = getattr(request.state, "connected_app_decision", None) is not None
+        connected: Final = connected_resource_decision(request) is not None
         if connected:
             request = connected_model_processing_request(request)
 
@@ -4332,7 +4332,7 @@ class ProxyBaseLLMRequestProcessing:
             # Do not change this - it should be a constant time fetch - ALWAYS
             llm_call: Final = (
                 dispatch_connected_model(request, self.data, route_type, llm_router)
-                if getattr(request.state, "connected_app_decision", None) is not None
+                if connected_resource_decision(request) is not None
                 else await route_request(
                     data=self.data,
                     route_type=route_type,

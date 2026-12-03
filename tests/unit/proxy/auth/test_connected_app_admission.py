@@ -45,6 +45,13 @@ def test_connected_decision_rejects_dispatch_at_local_deadline():
         ("GET", "/mcp-rest/tools/list", ConnectedRoute.MCP_LIST),
         ("POST", "/mcp-rest/tools/call", ConnectedRoute.MCP_CALL),
         ("POST", "/mcp", None),
+        ("GET", "/v1/agents", ConnectedRoute.AGENTS),
+        ("GET", "/a2a/id/.well-known/agent-card.json", ConnectedRoute.AGENT_CARD),
+        ("GET", "/a2a/id/.well-known/agent.json", ConnectedRoute.AGENT_LEGACY_CARD),
+        ("POST", "/a2a/id", ConnectedRoute.AGENT_SEND),
+        ("POST", "/a2a/id/message/send", ConnectedRoute.AGENT_MESSAGE_SEND),
+        ("POST", "/v1/a2a/id/message/send", ConnectedRoute.AGENT_V1_MESSAGE_SEND),
+        ("POST", "/v1/a2a/id/message/stream", None),
     ],
 )
 def test_connected_resource_requires_exact_method_and_path_under_mount(method, path, route):
