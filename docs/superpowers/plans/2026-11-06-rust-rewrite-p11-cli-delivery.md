@@ -481,7 +481,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 **Files:** Create: `crates/cli/src/cmd/models.rs`；Test: `tests/test_suite/suite/cli/models.rs`
 
 **Interfaces:**
-- Produces: `litellm models list|get|add|update|delete|import`、`litellm model-groups list`，调用 `model-groups` 与 `deployments`。`import <seed.toml>` 解析与 §8.12 seed **同格式**的 TOML：CLI 不能依赖 `litellm-app`，故在 `crates/cli/src/cmd/models.rs` 内用自有的 serde 类型解析（只含 model groups 与 deployments 部分），并由契约测试保证两侧一致。
+- Produces: `litellm models list|get|add|update|delete|import`、`litellm model-groups list`，调用 `model-groups` 与 `deployments`。`import <seed.toml>` 解析与 §8.12 seed **同格式**的 TOML：CLI 不能依赖 `litellm-app`，所以 seed 文档类型与解析函数（`SeedDocument<E>`、`parse_seed`，端点类型为泛型）放在 `crates/util/src/seed.rs`，服务端（`litellm_app::config::seed`，`E = Endpoint`）与 CLI（`E = toml::Value`）共用同一份，单一权威实现；一致性用例仍保留，钉住两侧对同一文件给出同样的结果与同样的错误文字（回写 2026-12-03）。
 - [ ] **Step 1: 写失败测试**：`cli::models::seed_parse_agrees_with_server_parse_seed_on_the_same_fixture`（同一个测试用 seed 文件，`litellm_app::config::seed::parse_seed` 与 CLI 解析得到相同的 group 与 deployment 数与名称集合，`test_suite` 可依赖 app）、`cli::models::import_unknown_keys_are_rejected_like_the_server`、`cli::models::add_then_list_then_delete_roundtrip`、`cli::models::deployment_credentials_are_references_not_plaintext_in_output`。
 - [ ] **Step 2 至 5**：红灯、实现、过滤测试 `cli::models`、Commit `feat(cli): add model and model group commands`。
 
