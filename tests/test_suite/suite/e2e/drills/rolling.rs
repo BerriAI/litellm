@@ -20,7 +20,7 @@ use crate::server::{STARTUP, set};
 /// `[server] shutdown_grace` of the test fixture.
 const GRACE: Duration = Duration::from_secs(5);
 /// Worst shutdown time: two graces and a margin (P3 E-T26-3).
-const WORST_SHUTDOWN: Duration = Duration::from_secs(2 * GRACE.as_secs() + 5);
+pub(super) const WORST_SHUTDOWN: Duration = Duration::from_secs(2 * GRACE.as_secs() + 5);
 const UPSTREAM_DELAY: Duration = Duration::from_secs(2);
 const DRAIN_TOKEN: &str = "drain-token-for-the-rolling-drill";
 
