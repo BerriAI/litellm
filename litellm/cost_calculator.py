@@ -2064,15 +2064,19 @@ def _is_unbilled_anthropic_refusal(
 ) -> bool:
     if usage is None:
         return False
-    hidden_provider: Final = _hidden_params_of(completion_response).get("custom_llm_provider")
+    hidden_params: Final = _hidden_params_of(completion_response)
+    hidden_provider: Final = hidden_params.get("custom_llm_provider")
     provider: Final = _get_provider_for_cost_calc(
         model=model,
         custom_llm_provider=custom_llm_provider or (hidden_provider if isinstance(hidden_provider, str) else None),
     )
     if provider != "anthropic":
         return False
+    from litellm.litellm_core_utils.core_helpers import UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM
     from litellm.llms.anthropic.cost_calculation import is_unbilled_refusal as is_unbilled_anthropic_refusal
 
+    if hidden_params.get(UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM) is True:
+        return False
     try:
         attempts: Final = _USAGE_ITERATIONS.validate_python(attribute_or_none(usage, "iterations"))
     except ValidationError:
@@ -2630,6 +2634,7 @@ def completion_cost(
                     prompt_characters = _speech_billed_characters(
                         completion_response if isinstance(completion_response, HttpxBinaryResponseContent) else None,
                         prompt,
+                        custom_llm_provider,
                     )
                 elif call_type in _TRANSCRIPTION_CALL_TYPES:
                     audio_transcription_file_duration = _transcription_duration_for_cost(completion_response)
@@ -3069,9 +3074,15 @@ def response_cost_calculator(
         raise e
 
 
-def _speech_billed_characters(speech_response: HttpxBinaryResponseContent | None, prompt: str) -> int:
+def _speech_billed_characters(
+    speech_response: HttpxBinaryResponseContent | None, prompt: str, custom_llm_provider: str | None
+) -> int:
     reported: Final = speech_response.hidden_params.get("billed_characters") if speech_response is not None else None
-    return reported if isinstance(reported, int) else litellm.utils.count_characters(text=prompt)
+    if isinstance(reported, int):
+        return reported
+    if custom_llm_provider == "openai":
+        return len(prompt)
+    return litellm.utils.count_characters(text=prompt)
 
 
 _VIDEO_USAGE_NUMBER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)

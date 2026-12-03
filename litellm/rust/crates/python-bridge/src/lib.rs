@@ -47,7 +47,7 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
 mod _rust {
     #[pymodule_export]
     use litellm_host_python::{ForkedAfterRustRuntimeStarted, ProcessReservedForForking};
-    use pyo3::{prelude::*, types::PyModule};
+    use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyModule};
 
     #[pymodule_export]
     use crate::auth::{
@@ -188,6 +188,8 @@ mod _rust {
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
         let _ = crate::crypto_provider().install_default();
+        litellm_gateway_auth_core::authn::jwt::install_crypto_provider()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         let _ = crate::logger::process().install_global();
         module.add(
             "JWT_ID_JAG_TYP",
