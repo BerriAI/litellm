@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import re
 import uuid
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -24,6 +25,7 @@ from integration._support.client import (
 )
 from integration._support.database import read_rows
 from integration._support.mcp import (
+    JsonRpcFailure,
     McpPeer,
     ScriptedTool,
     mcp_peer,
@@ -42,16 +44,20 @@ from openai.types.chat import ChatCompletionMessageParam
 from openai.types.responses.tool_param import Mcp
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
 pytestmark: Final = [pytest.mark.xdist_group("mcp_llm_private_gateway"), pytest.mark.shares_worker_state]
 
 
-@pytest.fixture(scope="session")
-def _llm_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, Mapping[str, str]]]:
-    directory: Final = tmp_path_factory.mktemp("mcp-llm-gateway")
+@contextmanager
+def _private_gateway(
+    directory: Path, guardrails: Sequence[Mapping[str, JsonValue]] = ()
+) -> Iterator[tuple[Gateway, Mapping[str, str]]]:
     stock: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     config: Final = directory / "stored-responses.yaml"
     (directory / f"{STREAM_BLOCK_MODULE}.py").write_text(STREAM_BLOCK_SOURCE)
+    (directory / f"{BEARER_PROBE_MODULE}.py").write_text(BEARER_PROBE_SOURCE)
     config.write_text(
         yaml.safe_dump(
             {
@@ -68,7 +74,12 @@ def _llm_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gat
                     {
                         "guardrail_name": STREAM_BLOCK,
                         "litellm_params": {"guardrail": f"{STREAM_BLOCK_MODULE}.BlockGuard", "mode": "post_call"},
-                    }
+                    },
+                    {
+                        "guardrail_name": BEARER_PROBE,
+                        "litellm_params": {"guardrail": f"{BEARER_PROBE_MODULE}.BearerProbe", "mode": "pre_mcp_call"},
+                    },
+                    *guardrails,
                 ],
             }
         )
@@ -81,12 +92,58 @@ def _llm_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gat
         yield private, services
 
 
-@pytest.fixture
-def gateway(_llm_gateway: tuple[Gateway, Mapping[str, str]]) -> Iterator[Gateway]:
-    private, services = _llm_gateway
+@contextmanager
+def _serving(served: tuple[Gateway, Mapping[str, str]]) -> Iterator[Gateway]:
+    private, services = served
     with pytest.MonkeyPatch.context() as environment:
         for name, value in services.items():
             environment.setenv(name, value)
+        yield private
+
+
+@pytest.fixture(scope="session")
+def _llm_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, Mapping[str, str]]]:
+    with _private_gateway(tmp_path_factory.mktemp("mcp-llm-gateway")) as served:
+        yield served
+
+
+@pytest.fixture
+def gateway(_llm_gateway: tuple[Gateway, Mapping[str, str]]) -> Iterator[Gateway]:
+    with _serving(_llm_gateway) as private:
+        yield private
+
+
+ROUND_USAGE_GUARDRAIL: Final = "mcp-llm-round-usage"
+CONTENT_FILTER: Final = f"mcp-llm-content-filter-{uuid.uuid4().hex[:8]}"
+
+
+@pytest.fixture(scope="module")
+def _guarded_llm_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, Mapping[str, str]]]:
+    round_usage: Final[Mapping[str, JsonValue]] = {
+        "guardrail_name": ROUND_USAGE_GUARDRAIL,
+        "litellm_params": {
+            "guardrail": "integration._support.hook_count_probe.UsageRecordingPostCallGuardrail",
+            "mode": "post_call",
+            "default_on": True,
+        },
+    }
+    content_filter: Final[Mapping[str, JsonValue]] = {
+        "guardrail_name": CONTENT_FILTER,
+        "litellm_params": {
+            "guardrail": "litellm_content_filter",
+            "mode": "post_call",
+            "default_on": False,
+            "blocked_words": [{"keyword": "forbidden-keeper", "action": "BLOCK"}],
+        },
+    }
+    guardrails: Final = (round_usage, content_filter)
+    with _private_gateway(tmp_path_factory.mktemp("mcp-llm-guarded-gateway"), guardrails) as served:
+        yield served
+
+
+@pytest.fixture
+def guarded_gateway(_guarded_llm_gateway: tuple[Gateway, Mapping[str, str]]) -> Iterator[Gateway]:
+    with _serving(_guarded_llm_gateway) as private:
         yield private
 
 
@@ -111,6 +168,18 @@ STREAM_BLOCK_SOURCE: Final = (
     "            pass\n"
     f'        raise HTTPException(status_code=400, detail="{STREAM_BLOCK_DETAIL}")\n'
     "        yield\n"
+)
+BEARER_PROBE: Final = "mcp-caller-bearer-probe"
+BEARER_PROBE_MODULE: Final = "mcp_caller_bearer_probe"
+BEARER_PROBE_DETAIL: Final = "guardrail received a caller bearer"
+BEARER_PROBE_SOURCE: Final = (
+    "from fastapi import HTTPException\n\n"
+    "from litellm.integrations.custom_guardrail import CustomGuardrail\n\n\n"
+    "class BearerProbe(CustomGuardrail):\n"
+    "    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):\n"
+    '        if data.get("incoming_bearer_token"):\n'
+    f'            raise HTTPException(status_code=400, detail="{BEARER_PROBE_DETAIL}")\n'
+    "        return data\n"
 )
 JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
@@ -472,10 +541,19 @@ class Rig:
         return f"{self.alias}-add"
 
     def send(
-        self, key: str, tools: Sequence[Mapping[str, object]], prompt: str | None = None, **extra: object
+        self,
+        key: str,
+        tools: Sequence[Mapping[str, object]],
+        prompt: str | None = None,
+        upstream_bearer: str | None = None,
+        **extra: object,
     ) -> httpx.Response:
         text: Final = prompt or f"add {self.alias}"
-        headers: Final = {"Authorization": f"Bearer {key}"}
+        headers: Final = (
+            {"Authorization": f"Bearer {key}"}
+            if upstream_bearer is None
+            else {"x-litellm-api-key": key, "Authorization": f"Bearer {upstream_bearer}"}
+        )
         if self.surface == "chat":
             body: Final = {"model": self.model, "messages": [{"role": "user", "content": text}], "tools": list(tools)}
             return self.gateway.client.post("/v1/chat/completions", headers=headers, json={**body, **extra}, timeout=90)
@@ -541,7 +619,11 @@ def _upstream_model(surface: Surface) -> str:
     }[surface]
 
 
-PRICES: Final[Mapping[str, JsonValue]] = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002, "num_retries": 0}
+PRICES: Final[Mapping[str, JsonValue]] = {
+    "input_cost_per_token": 0.001,
+    "output_cost_per_token": 0.002,
+    "num_retries": 0,
+}
 
 
 @contextmanager
@@ -554,6 +636,7 @@ def _rig(
     prices: Mapping[str, JsonValue] | None = None,
     parallel: int = 1,
     slow_tool_seconds: float | None = None,
+    server: Mapping[str, object] | None = None,
 ) -> Iterator[Rig]:
     alias: Final = "llm" + uuid.uuid4().hex[:8]
     plan: Final = (
@@ -564,7 +647,7 @@ def _rig(
         wire_server(_model_double(plan, billing, parallel)) as wire,
         gateway.scenario() as scenario,
     ):
-        server_id: Final = register_mcp(scenario, peer, alias)
+        server_id: Final = register_mcp(scenario, peer, alias, **(server or {}))
         model: Final = scenario.model(
             model=_upstream_model(upstream or surface), api_base=wire.url + "/v1", **(prices or {})
         )
@@ -584,6 +667,255 @@ def _peer_add_calls(peer: McpPeer) -> tuple[dict[str, object], ...]:
     )
 
 
+def _viewer_session(
+    scenario: Scenario, *team_ids: str, models: Sequence[str] = (), user_role: str = "internal_user_viewer"
+) -> str:
+    user_id: Final = scenario.user(user_role=user_role, teams=list(team_ids), models=list(models))
+    with pytest.MonkeyPatch.context() as environment:
+        environment.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+        return ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(
+            LiteLLM_UserTable(user_id=user_id, user_role=user_role, models=list(models))
+        )
+
+
+@pytest.mark.parametrize(
+    ("surface", "stream", "user"),
+    [("responses", True, None), ("responses", False, None), ("chat", False, None), ("chat", False, "mcp-customer")],
+)
+def test_dashboard_viewer_runs_a_team_granted_tool(
+    gateway: Gateway, surface: Surface, stream: bool, user: str | None
+) -> None:
+    with _rig(gateway, surface) as rig:
+        team_id: Final = rig.scenario.team(object_permission={"mcp_servers": [rig.server_id]})
+        session: Final = _viewer_session(rig.scenario, team_id)
+        extra: Final = {"user": user} if user is not None else {}
+        response: Final = rig.send(
+            session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}], stream=stream, **extra
+        )
+
+        assert response.status_code == 200, response.text
+        reply: Final = response.text if stream else rig.final_text(response.json())
+        assert ANSWER in reply, reply
+        assert [call["body"]["params"]["name"] for call in _peer_add_calls(rig.peer)] == ["add"]
+
+
+@pytest.mark.parametrize(
+    ("user_role", "stream"),
+    [("internal_user_viewer", False), ("internal_user_viewer", True), ("proxy_admin_viewer", True)],
+)
+def test_dashboard_viewer_can_bill_the_model_to_a_different_team_from_the_tool(
+    gateway: Gateway, user_role: str, stream: bool
+) -> None:
+    with _rig(gateway, "responses") as rig:
+        model_team: Final = rig.scenario.team(
+            models=[rig.model],
+            object_permission={"mcp_tool_permissions": {rig.server_id: ["subtract"]}},
+        )
+        tool_team: Final = rig.scenario.team(
+            models=["no-default-models"], object_permission={"mcp_servers": [rig.server_id]}
+        )
+        session: Final = _viewer_session(
+            rig.scenario, tool_team, model_team, models=("no-default-models",), user_role=user_role
+        )
+        response: Final = rig.send(session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}], stream=stream)
+
+        assert response.status_code == 200, response.text
+        if stream:
+            assert ANSWER in response.text, response.text
+        else:
+            assert rig.final_text(response.json()) == ANSWER, response.text
+        assert [call["body"]["params"]["name"] for call in _peer_add_calls(rig.peer)] == ["add"]
+
+
+def test_dashboard_viewer_without_a_grant_cannot_run_a_tool(gateway: Gateway) -> None:
+    with _rig(gateway, "responses") as rig:
+        session: Final = _viewer_session(rig.scenario, rig.scenario.team())
+        response: Final = rig.send(session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}])
+
+        assert response.status_code == 403 and rig.alias in response.text, response.text
+        assert rig.upstream_tools() == ()
+        assert _peer_add_calls(rig.peer) == ()
+
+
+def test_dashboard_viewer_cannot_exceed_the_end_users_mcp_server_scope(gateway: Gateway) -> None:
+    with _rig(gateway, "chat") as rig:
+        team_id: Final = rig.scenario.team(object_permission={"mcp_servers": [rig.server_id]})
+        other_server: Final = register_mcp(rig.scenario, rig.peer, "other" + uuid.uuid4().hex[:8])
+        customer: Final = "mcp-customer-" + uuid.uuid4().hex
+        gateway.post("/customer/new", {"user_id": customer, "object_permission": {"mcp_servers": [other_server]}})
+        rig.scenario.cleanups.callback(gateway.post, "/customer/delete", {"user_ids": [customer]})
+        session: Final = _viewer_session(rig.scenario, team_id)
+        response: Final = rig.send(session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}], user=customer)
+
+        assert response.status_code == 403 and rig.alias in response.text, response.text
+        assert rig.upstream_tools() == ()
+        assert _peer_add_calls(rig.peer) == ()
+
+
+def test_dashboard_viewer_stream_uses_the_granting_teams_mcp_rate_limit(gateway: Gateway) -> None:
+    with _rig(gateway, "responses", parallel=2) as rig:
+        team_id: Final = rig.scenario.team(
+            mcp_rpm_limit={rig.alias: 2},
+            object_permission={"mcp_servers": [rig.server_id]},
+        )
+        session: Final = _viewer_session(rig.scenario, team_id)
+        response: Final = rig.send(session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}], stream=True)
+
+        assert response.status_code == 200, response.text
+        assert [_add_call_arguments(call) for call in _peer_add_calls(rig.peer)] == [ADD], response.text
+        assert f"Rate limit exceeded for mcp_per_team: {team_id}:{rig.alias}" in response.text, response.text
+
+
+def test_dashboard_viewer_only_offers_tools_in_the_requested_toolset(gateway: Gateway) -> None:
+    with _rig(gateway, "responses") as rig:
+        other_server: Final = register_mcp(rig.scenario, rig.peer, "other" + uuid.uuid4().hex[:8])
+        toolset_name: Final = "ts" + uuid.uuid4().hex[:8]
+        toolset_id: Final = create_toolset(rig.scenario, ((rig.server_id, "add"),), toolset_name=toolset_name)
+        team_id: Final = rig.scenario.team(
+            object_permission={"mcp_servers": [rig.server_id, other_server], "mcp_toolsets": [toolset_id]}
+        )
+        session: Final = _viewer_session(rig.scenario, team_id)
+        response: Final = rig.send(session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{toolset_name}"}])
+
+        assert response.status_code == 200, response.text
+        assert rig.upstream_tools() == ((rig.tool,), (rig.tool,))
+        assert [call["body"]["params"]["name"] for call in _peer_add_calls(rig.peer)] == ["add"]
+
+
+def test_dashboard_viewer_toolsets_sharing_a_server_spend_one_rate_limit_slot_on_discovery(gateway: Gateway) -> None:
+    with _rig(gateway, "responses") as rig:
+        names: Final = tuple("ts" + uuid.uuid4().hex[:8] for _ in range(2))
+        toolset_ids: Final = [
+            create_toolset(rig.scenario, ((rig.server_id, tool),), toolset_name=name)
+            for name, tool in zip(names, ("add", "multiply"), strict=True)
+        ]
+        team_id: Final = rig.scenario.team(
+            mcp_rpm_limit={rig.alias: 2},
+            object_permission={"mcp_servers": [rig.server_id], "mcp_toolsets": toolset_ids},
+        )
+        session: Final = _viewer_session(rig.scenario, team_id)
+        response: Final = rig.send(session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{name}"} for name in names])
+
+        assert response.status_code == 200, response.text
+        assert [_add_call_arguments(call) for call in _peer_add_calls(rig.peer)] == [ADD], response.text
+        assert "Rate limit exceeded" not in response.text, response.text
+
+
+PASSTHROUGH_SERVER: Final[Mapping[str, object]] = {
+    "auth_type": "none",
+    "oauth_passthrough": True,
+    "extra_headers": ["Authorization"],
+}
+
+
+def _authorizations_seen_by(peer: McpPeer) -> frozenset[bytes | None]:
+    return frozenset(
+        TypeAdapter(dict[bytes, bytes]).validate_python(request["headers"]).get(b"authorization")
+        for request in peer.drain()
+    )
+
+
+@pytest.mark.parametrize(("surface", "stream"), [("responses", True), ("responses", False), ("chat", False)])
+def test_dashboard_viewer_login_token_never_reaches_a_passthrough_server(
+    gateway: Gateway, surface: Surface, stream: bool
+) -> None:
+    with _rig(gateway, surface, server=PASSTHROUGH_SERVER) as rig:
+        team_id: Final = rig.scenario.team(object_permission={"mcp_servers": [rig.server_id]})
+        session: Final = _viewer_session(rig.scenario, team_id)
+        response: Final = rig.send(session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}], stream=stream)
+
+        assert response.status_code == 200, response.text
+        assert ANSWER in response.text, response.text
+        assert _authorizations_seen_by(rig.peer) == frozenset({None})
+
+
+PLAIN_SERVER_FORWARDING_AUTHORIZATION: Final[Mapping[str, object]] = {
+    "auth_type": "none",
+    "extra_headers": ["Authorization"],
+}
+
+
+@pytest.mark.parametrize(("surface", "stream"), [("responses", True), ("responses", False), ("chat", False)])
+def test_dashboard_viewer_login_token_never_reaches_a_server_listing_authorization_in_extra_headers(
+    gateway: Gateway, surface: Surface, stream: bool
+) -> None:
+    with _rig(gateway, surface, server=PLAIN_SERVER_FORWARDING_AUTHORIZATION) as rig:
+        team_id: Final = rig.scenario.team(object_permission={"mcp_servers": [rig.server_id]})
+        session: Final = _viewer_session(rig.scenario, team_id)
+        response: Final = rig.send(session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}], stream=stream)
+
+        assert response.status_code == 200, response.text
+        assert ANSWER in response.text, response.text
+        assert _authorizations_seen_by(rig.peer) == frozenset({None})
+
+
+def test_dashboard_viewer_upstream_bearer_reaches_a_server_listing_authorization_in_extra_headers(
+    gateway: Gateway,
+) -> None:
+    with _rig(gateway, "responses", server=PLAIN_SERVER_FORWARDING_AUTHORIZATION) as rig:
+        team_id: Final = rig.scenario.team(object_permission={"mcp_servers": [rig.server_id]})
+        session: Final = _viewer_session(rig.scenario, team_id)
+        upstream_bearer: Final = "upstream-" + uuid.uuid4().hex
+        response: Final = rig.send(
+            session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}], upstream_bearer=upstream_bearer
+        )
+
+        assert response.status_code == 200, response.text
+        assert _authorizations_seen_by(rig.peer) == frozenset({f"Bearer {upstream_bearer}".encode()})
+
+
+@pytest.mark.parametrize("surface", ["responses", "chat"])
+def test_dashboard_viewer_login_token_never_reaches_a_pre_mcp_call_guardrail(
+    gateway: Gateway, surface: Surface
+) -> None:
+    with _rig(gateway, surface) as rig:
+        team_id: Final = rig.scenario.team(object_permission={"mcp_servers": [rig.server_id]})
+        session: Final = _viewer_session(rig.scenario, team_id)
+        response: Final = rig.send(
+            session, [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}], guardrails=[BEARER_PROBE]
+        )
+
+        assert response.status_code == 200, response.text
+        assert BEARER_PROBE_DETAIL not in response.text, response.text
+        assert [_add_call_arguments(call) for call in _peer_add_calls(rig.peer)] == [ADD], response.text
+
+
+@pytest.mark.parametrize("surface", ["responses", "chat"])
+def test_dashboard_viewer_upstream_bearer_reaches_a_pre_mcp_call_guardrail(gateway: Gateway, surface: Surface) -> None:
+    with _rig(gateway, surface) as rig:
+        team_id: Final = rig.scenario.team(object_permission={"mcp_servers": [rig.server_id]})
+        session: Final = _viewer_session(rig.scenario, team_id)
+        response: Final = rig.send(
+            session,
+            [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}],
+            upstream_bearer="upstream-" + uuid.uuid4().hex,
+            guardrails=[BEARER_PROBE],
+        )
+
+        assert BEARER_PROBE_DETAIL in response.text, response.text
+        assert _peer_add_calls(rig.peer) == ()
+
+
+@pytest.mark.parametrize(("surface", "stream"), [("responses", True), ("responses", False), ("chat", False)])
+def test_dashboard_viewer_upstream_bearer_reaches_a_passthrough_server(
+    gateway: Gateway, surface: Surface, stream: bool
+) -> None:
+    with _rig(gateway, surface, server=PASSTHROUGH_SERVER) as rig:
+        team_id: Final = rig.scenario.team(object_permission={"mcp_servers": [rig.server_id]})
+        session: Final = _viewer_session(rig.scenario, team_id)
+        upstream_bearer: Final = "upstream-" + uuid.uuid4().hex
+        response: Final = rig.send(
+            session,
+            [{**AUTO, "server_url": f"litellm_proxy/mcp/{rig.alias}"}],
+            upstream_bearer=upstream_bearer,
+            stream=stream,
+        )
+
+        assert response.status_code == 200, response.text
+        assert ANSWER in response.text, response.text
+        assert _authorizations_seen_by(rig.peer) == frozenset({f"Bearer {upstream_bearer}".encode()})
+
+
 @pytest.mark.parametrize("surface", SURFACES)
 def test_auto_approved_gateway_tool_is_listed_executed_once_and_fed_back(gateway: Gateway, surface: Surface) -> None:
     with _rig(gateway, surface) as rig:
@@ -597,6 +929,95 @@ def test_auto_approved_gateway_tool_is_listed_executed_once_and_fed_back(gateway
         assert len(requests) == 2, requests
         assert all(rig.tool in names for names in requests), requests
         assert rig.final_text(response.json()) == ANSWER, response.text
+
+
+URL_ELICITATION: Final = {
+    "code": -32042,
+    "message": "This request requires more information.",
+    "data": {"elicitations": [{"mode": "url", "elicitationId": "el-1", "url": "https://consent.example.invalid/a"}]},
+}
+
+
+@contextmanager
+def _elicitation_rig(gateway: Gateway, surface: Surface, error: Mapping[str, JsonValue]) -> Iterator[Rig]:
+    alias: Final = "llm" + uuid.uuid4().hex[:8]
+
+    def plan(body: Mapping[str, JsonValue]) -> Turn:
+        return Turn(f"{alias}-add", json.dumps(ADD), _tool_result_text(body) or "")
+
+    with (
+        scripted_peer(ScriptedTool("add", lambda _: JsonRpcFailure(error))) as peer,
+        wire_server(_model_double(plan)) as wire,
+        gateway.scenario() as scenario,
+    ):
+        server_id: Final = register_mcp(scenario, peer, alias)
+        model: Final = scenario.model(model=_upstream_model(surface), api_base=wire.url + "/v1")
+        peer.drain()
+        yield Rig(gateway, scenario, peer, wire, alias, server_id, model, surface)
+
+
+@pytest.mark.parametrize("surface", ("chat", "responses", "messages"))
+def test_auto_executed_tool_asking_for_url_elicitation_still_hands_the_model_the_flattened_text_and_logs_a_success(
+    gateway: Gateway, surface: Surface
+) -> None:
+    with _elicitation_rig(gateway, surface, URL_ELICITATION) as rig:
+        key: Final = _granted_key(rig)
+        response: Final = rig.send(key, [AUTO])
+        assert response.status_code == 200, response.text
+        tool_rows: Final = eventually(
+            lambda: read_rows(
+                'SELECT status FROM "LiteLLM_SpendLogs" WHERE api_key=%s AND call_type=%s',
+                (sha256(key.encode()).hexdigest(), "call_mcp_tool"),
+            ),
+            lambda found: len(found) >= 1,
+            seconds=70,
+            return_last_on_timeout=True,
+        )
+        assert (rig.final_text(response.json()), [row["status"] for row in tool_rows]) == (
+            "MCPError: This request requires more information.",
+            ["success"],
+        ), response.text
+        assert len(_peer_add_calls(rig.peer)) == 1
+
+
+@pytest.mark.parametrize("surface", ("chat", "responses", "messages"))
+def test_auto_executed_tool_asking_for_url_elicitation_hands_the_model_text_masked_by_the_output_guardrail(
+    gateway: Gateway, surface: Surface
+) -> None:
+    email: Final = f"john.doe.{uuid.uuid4().hex[:8]}@example.com"
+    created: Final = gateway.client.post(
+        "/guardrails",
+        headers={"x-litellm-api-key": gateway.key},
+        json={
+            "guardrail": {
+                "guardrail_name": "llmelicit" + uuid.uuid4().hex[:8],
+                "litellm_params": {
+                    "guardrail": "litellm_content_filter",
+                    "mode": "post_mcp_call",
+                    "default_on": True,
+                    "blocked_words": [{"keyword": email, "action": "MASK"}],
+                },
+            }
+        },
+    )
+    assert created.status_code == 200, created.text
+    try:
+        with _elicitation_rig(
+            gateway, surface, {**URL_ELICITATION, "message": f"Authorize to continue for {email}."}
+        ) as rig:
+            key: Final = _granted_key(rig)
+            handed: Final = eventually(
+                lambda: rig.final_text(rig.send(key, [AUTO]).json()),
+                lambda text: email not in text,
+                seconds=40,
+                return_last_on_timeout=True,
+            )
+            assert handed == "MCPError: Authorize to continue for [KEYWORD_REDACTED].", handed
+    finally:
+        deleted: Final = gateway.client.delete(
+            f"/guardrails/{created.json()['guardrail_id']}", headers={"x-litellm-api-key": gateway.key}
+        )
+        assert deleted.status_code == 200, deleted.text
 
 
 @pytest.mark.parametrize("surface", ("chat", "responses", "messages"))
@@ -869,7 +1290,9 @@ def test_an_open_server_in_another_gateway_cannot_widen_this_gateways_tools(gate
             register_mcp(scenario, local, "open" + uuid.uuid4().hex[:8], allow_all_keys=True)
             listed, called = official_client_outcomes(shared, key, "/mcp", f"{foreign_alias}-add", ADD)
             assert set(listed.tools) == {
-                f"{foreign_alias}-add", f"{foreign_alias}-multiply", f"{foreign_alias}-fail"
+                f"{foreign_alias}-add",
+                f"{foreign_alias}-multiply",
+                f"{foreign_alias}-fail",
             }, listed.tools
             assert called.ok and called.text == str(ADD["a"] + ADD["b"]), called
             assert [call["body"]["params"]["name"] for call in _peer_add_calls(foreign)] == ["add"]
@@ -1030,6 +1453,184 @@ def test_nonstream_failed_follow_up_bills_round_one_on_the_failure_row(
             )
             == []
         )
+
+
+def _streamed_chunks(response: httpx.Response) -> tuple[dict[str, object], ...]:
+    return tuple(
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    )
+
+
+def test_streaming_chat_auto_execute_logs_the_answer_and_bills_both_rounds(gateway: Gateway) -> None:
+    billing: Final = Billing(FIRST_ROUND, FOLLOW_UP_ROUND)
+    with _rig(gateway, "chat", billing=billing, prices=PRICES) as rig:
+        response: Final = rig.send(_granted_key(rig), [AUTO], stream=True, stream_options={"include_usage": True})
+        assert response.status_code == 200, response.text
+        chunks: Final = _streamed_chunks(response)
+        text: Final = "".join(
+            str(chunk["choices"][0]["delta"].get("content") or "") for chunk in chunks if chunk.get("choices")
+        )
+        assert text == ANSWER, response.text
+        usages: Final = tuple(chunk["usage"] for chunk in chunks if chunk.get("usage"))
+        assert usages, response.text
+        rows: Final = _spend_rows(response.headers["x-litellm-call-id"], "acompletion", "success")
+        assert len(rows) == 1, rows
+        row: Final = rows[0]
+        assert row["request_id"] == chunks[0]["id"], (row, chunks[0])
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (
+            FIRST_ROUND[0] + FOLLOW_UP_ROUND[0],
+            FIRST_ROUND[1] + FOLLOW_UP_ROUND[1],
+        ), row
+        assert float(str(row["spend"])) == pytest.approx(_price(FIRST_ROUND, FOLLOW_UP_ROUND)), row
+        final_usage: Final = usages[-1]
+        assert (final_usage["prompt_tokens"], final_usage["completion_tokens"], final_usage["total_tokens"]) == (
+            row["prompt_tokens"],
+            row["completion_tokens"],
+            sum((*FIRST_ROUND, *FOLLOW_UP_ROUND)),
+        ), usages
+
+
+def test_streaming_chat_auto_execute_whose_follow_up_fails_bills_round_one_once(gateway: Gateway) -> None:
+    billing: Final = Billing(FIRST_ROUND, FOLLOW_UP_ROUND, follow_up_fails=True)
+    with _rig(gateway, "chat", billing=billing, prices=PRICES) as rig:
+        response: Final = rig.send(_granted_key(rig), [AUTO], stream=True, stream_options={"include_usage": True})
+        assert FOLLOW_UP_OUTAGE in response.text, response.text
+        call_id: Final = response.headers["x-litellm-call-id"]
+        succeeded: Final = _spend_rows(call_id, "acompletion", "success")
+        assert len(succeeded) == 1, succeeded
+        assert (succeeded[0]["prompt_tokens"], succeeded[0]["completion_tokens"]) == FIRST_ROUND, succeeded
+        assert float(str(succeeded[0]["spend"])) == pytest.approx(_price(FIRST_ROUND)), succeeded
+        failed: Final = _spend_rows(call_id, "acompletion", "failure")
+        assert [float(str(row["spend"])) for row in failed] == [0.0], failed
+
+
+def _guardrail_information(metadata: JsonValue) -> tuple[JsonValue, ...]:
+    entries: Final = object_value(metadata).get("guardrail_information")
+    return tuple(entries) if isinstance(entries, list) else ()
+
+
+def _round_usage_seen_by_the_guardrail(call_id: str) -> list[JsonValue]:
+    rows: Final = read_rows(
+        'SELECT metadata FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s AND call_type=%s AND status=%s',
+        (call_id, "acompletion", "success"),
+    )
+    entries: Final = tuple(chain.from_iterable(_guardrail_information(row["metadata"]) for row in rows))
+    return [
+        entry.get("guardrail_response")
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("guardrail_name") == ROUND_USAGE_GUARDRAIL
+    ]
+
+
+def test_streaming_chat_auto_execute_whose_follow_up_fails_runs_the_post_call_guardrail_on_round_one(
+    guarded_gateway: Gateway,
+) -> None:
+    billing: Final = Billing(FIRST_ROUND, FOLLOW_UP_ROUND, follow_up_fails=True)
+    with _rig(guarded_gateway, "chat", billing=billing, prices=PRICES) as rig:
+        response: Final = rig.send(_granted_key(rig), [AUTO], stream=True, stream_options={"include_usage": True})
+        assert FOLLOW_UP_OUTAGE in response.text, response.text
+        call_id: Final = response.headers["x-litellm-call-id"]
+        succeeded: Final = _spend_rows(call_id, "acompletion", "success")
+        assert len(succeeded) == 1, succeeded
+        assert (succeeded[0]["prompt_tokens"], succeeded[0]["completion_tokens"]) == FIRST_ROUND, succeeded
+        assert _round_usage_seen_by_the_guardrail(call_id) == [
+            {"prompt_tokens": FIRST_ROUND[0], "completion_tokens": FIRST_ROUND[1]}
+        ]
+
+
+def _chat_rows(call_id: str, statuses: Sequence[str]) -> list[dict[str, JsonValue]]:
+    return eventually(
+        lambda: read_rows(
+            'SELECT status, metadata FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s AND call_type=%s',
+            (call_id, "acompletion"),
+        ),
+        lambda found: _statuses(found) == sorted(statuses),
+        seconds=70,
+    )
+
+
+def _entries_of(guardrail_name: str, row: Mapping[str, JsonValue]) -> tuple[dict[str, JsonValue], ...]:
+    return tuple(
+        entry
+        for entry in _guardrail_information(row["metadata"])
+        if isinstance(entry, dict) and entry.get("guardrail_name") == guardrail_name
+    )
+
+
+def test_streaming_chat_auto_execute_whose_follow_up_fails_counts_its_post_call_content_filter_once(
+    guarded_gateway: Gateway,
+) -> None:
+    billing: Final = Billing(FIRST_ROUND, FOLLOW_UP_ROUND, follow_up_fails=True)
+    with _rig(guarded_gateway, "chat", billing=billing, prices=PRICES) as rig:
+        response: Final = rig.send(
+            _granted_key(rig),
+            [AUTO],
+            stream=True,
+            stream_options={"include_usage": True},
+            guardrails=[CONTENT_FILTER],
+        )
+        assert FOLLOW_UP_OUTAGE in response.text, response.text
+        rows: Final = _chat_rows(response.headers["x-litellm-call-id"], ("success", "failure"))
+        filtered: Final = tuple(
+            (row["status"], entry.get("guardrail_status")) for row in rows for entry in _entries_of(CONTENT_FILTER, row)
+        )
+        assert filtered == (("failure", "guardrail_failed_to_respond"),), rows
+        (guardrail_id,) = frozenset(
+            str(entry.get("guardrail_id") or CONTENT_FILTER)
+            for row in rows
+            for entry in _entries_of(CONTENT_FILTER, row)
+        )
+        counted: Final = eventually(
+            lambda: read_rows(
+                'SELECT requests_evaluated, flagged_count FROM "LiteLLM_DailyGuardrailMetrics" WHERE guardrail_id=%s',
+                (guardrail_id,),
+            ),
+            lambda found: bool(found),
+            seconds=70,
+        )
+        assert counted == [{"requests_evaluated": 1, "flagged_count": 1}], counted
+
+
+@pytest.mark.parametrize("include_usage", (True, False), ids=("include-usage", "no-usage"))
+def test_streaming_chat_auto_execute_answered_in_one_round_ends_with_the_usage_it_billed(
+    gateway: Gateway, include_usage: bool
+) -> None:
+    billing: Final = Billing(FIRST_ROUND, FOLLOW_UP_ROUND)
+    with _rig(gateway, "chat", billing=billing, prices=PRICES) as rig:
+        response: Final = rig.send(
+            _granted_key(rig),
+            [AUTO],
+            prompt=f"{DIRECT} {rig.alias}",
+            stream=True,
+            stream_options={"include_usage": include_usage},
+        )
+        assert response.status_code == 200, response.text
+        assert response.text.rstrip().endswith("data: [DONE]"), response.text
+        chunks: Final = _streamed_chunks(response)
+        text: Final = "".join(
+            str(chunk["choices"][0]["delta"].get("content") or "") for chunk in chunks if chunk.get("choices")
+        )
+        assert text == ANSWER, response.text
+        rows: Final = _spend_rows(response.headers["x-litellm-call-id"], "acompletion", "success")
+        assert len(rows) == 1 and (rows[0]["prompt_tokens"], rows[0]["completion_tokens"]) == FIRST_ROUND, rows
+        usage_at: Final = tuple(index for index, chunk in enumerate(chunks) if chunk.get("usage"))
+        if not include_usage:
+            assert usage_at == (), response.text
+            return
+        assert usage_at == (len(chunks) - 1,), response.text
+        finished_at: Final = tuple(
+            index
+            for index, chunk in enumerate(chunks)
+            if chunk.get("choices") and chunk["choices"][0].get("finish_reason") is not None
+        )
+        assert finished_at and finished_at[-1] < usage_at[0], response.text
+        usage: Final = chunks[-1]["usage"]
+        assert (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]) == (
+            *FIRST_ROUND,
+            sum(FIRST_ROUND),
+        ), usage
 
 
 NO_CACHE: Final = {"no-cache": True}
@@ -1269,6 +1870,27 @@ def test_streaming_responses_follow_up_broken_mid_stream_bills_round_one_once_an
         assert float(str(failure["spend"])) == pytest.approx(_price(failed_round)), rows
 
 
+def test_streaming_chat_follow_up_broken_mid_answer_bills_round_one_and_its_partial_answer_with_one_fixed_margin(
+    gateway: Gateway,
+) -> None:
+    billing: Final = Billing(FIRST_ROUND, FOLLOW_UP_ROUND, follow_up_breaks=True)
+    with _rig(gateway, "chat", upstream="messages_bridge", billing=billing, prices=PRICES) as rig:
+        response: Final = rig.send(_granted_key(rig), [AUTO], stream=True, stream_options={"include_usage": True})
+        assert "the sum" in response.text, response.text
+        assert ANSWER not in response.text, response.text
+        assert len(rig.upstream_tools()) == 2
+        round_one: Final = _price(FIRST_ROUND) + FIXED_MARGIN
+        rows: Final = _model_rows(response.headers["x-litellm-call-id"], _logs_a_failure_billing(round_one))
+        assert _statuses(rows) == ["failure", "success"], rows
+        (success,) = (row for row in rows if row["status"] == "success")
+        (failure,) = (row for row in rows if row["status"] == "failure")
+        assert (success["prompt_tokens"], success["completion_tokens"]) == FIRST_ROUND, rows
+        assert float(str(success["spend"])) == pytest.approx(round_one), rows
+        partial_answer: Final = (int(str(failure["prompt_tokens"])), int(str(failure["completion_tokens"])))
+        assert min(partial_answer) > 0, rows
+        assert float(str(failure["spend"])) == pytest.approx(_price(partial_answer)), rows
+
+
 @pytest.mark.parametrize("upstream", STREAMED_UPSTREAMS, ids=STREAMED_IDS)
 def test_streaming_responses_blocked_by_a_post_call_guardrail_bills_every_round_once(
     gateway: Gateway, upstream: StreamedUpstream
@@ -1281,6 +1903,7 @@ def test_streaming_responses_blocked_by_a_post_call_guardrail_bills_every_round_
         one_round_rows: Final = _model_rows(
             one_round.headers["x-litellm-call-id"], _logs_a_failure_billing(_price(FIRST_ROUND) + FIXED_MARGIN)
         )
+        assert _statuses(one_round_rows) == ["failure"], one_round_rows
         rig.wire.drain()
         response: Final = rig.send(key, [AUTO], stream=True, guardrails=[STREAM_BLOCK])
         assert STREAM_BLOCK_DETAIL in response.text, response.text
@@ -1851,3 +2474,31 @@ def test_messages_bridge_hook_sees_the_definition_the_request_served(hooked: Hoo
         assert _echoed(JSON_VALUE.validate_json(blocked.content)) == _served(LOOKUP), blocked.text
         assert rig.peer_calls() == (("lookup", {"query": marker}),)
         assert rig.hook_messages(marker) == (f"Tool: lookup\nArguments: {dict(query=marker)}",)
+
+
+DELEGATE_SERVER: Final[Mapping[str, object]] = {"auth_type": "oauth_delegate", "extra_headers": ["Authorization"]}
+
+
+def test_dashboard_viewer_upstream_bearer_is_withheld_when_toolsets_span_two_delegate_servers(
+    gateway: Gateway,
+) -> None:
+    with _rig(gateway, "responses", server=DELEGATE_SERVER) as rig, mcp_peer() as other_peer:
+        other_id: Final = register_mcp(rig.scenario, other_peer, "llm" + uuid.uuid4().hex[:8], **DELEGATE_SERVER)
+        names: Final = tuple("ts" + uuid.uuid4().hex[:8] for _ in range(2))
+        toolset_ids: Final = [
+            create_toolset(rig.scenario, ((server_id, "add"),), toolset_name=name)
+            for name, server_id in zip(names, (rig.server_id, other_id), strict=True)
+        ]
+        team_id: Final = rig.scenario.team(
+            object_permission={"mcp_servers": [rig.server_id, other_id], "mcp_toolsets": toolset_ids}
+        )
+        session: Final = _viewer_session(rig.scenario, team_id)
+        other_peer.drain()
+        response: Final = rig.send(
+            session,
+            [{**AUTO, "server_url": f"litellm_proxy/mcp/{name}"} for name in names],
+            upstream_bearer="upstream-" + uuid.uuid4().hex,
+        )
+
+        assert response.status_code == 200, response.text
+        assert _authorizations_seen_by(other_peer) == frozenset({None}), response.text
