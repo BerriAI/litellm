@@ -28,7 +28,7 @@ const (
 )
 
 var providerFactories = map[string]func() (tfprotov6.ProviderServer, error){
-	"litellm": providerserver.NewProtocol6WithError(provider.New("acceptance")),
+	"litellm": providerserver.NewProtocol6WithError(provider.New("acceptance")()),
 }
 
 func preCheck(t *testing.T) {

@@ -159,7 +159,7 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
-		if last := segs[len(segs)-1]; len(segs)%2 == 0 && (last == "revoke" || last == "block" || last == "unblock") {
+		if last := segs[len(segs)-1]; len(segs) >= 3 && len(segs)%2 == 1 && (last == "revoke" || last == "block" || last == "unblock") {
 			g.action(w, segs, last)
 			return
 		}

@@ -11,7 +11,7 @@ var routerProfileSpec = &Spec{
 		text("name", required, mutable),
 		text("kind", required),
 		text("org_id"),
-		object("config_json", required, mutable, wire("config")),
+		object("config_json", required, mutable, sensitive, wire("config")),
 		text("default_target", mutable),
 		list("tags", mutable),
 	},
