@@ -6470,7 +6470,16 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 旧系统依赖 Python 动态加载的扩展点没有对应实现：`classifier_type = custom`（写入时报 `unsupported`）、routing `plugins`、`classifier_plugin`、`classifier_plugin_timeout_ms` 不是字段。`heuristic_v2_artifact` 只接受内置的 `ultrafeedback`，不接受内联训练产物。oss 分类器的 `api_key`、`api_base` 不是字段（连接属于 deployment 与组，`deployment_name` 引用组名），`classifier_type = jev` 与 `jev_classifier_config`、`provider = typesafe` 作为别名读入。
   - 相对旧 `config.py` 更严的几处：`tier_boundaries` 须非递减，`dimension_weights` 的键限于七个内置维度，关键词与 pattern 列表里的空白项报错而不是静默丢弃，semantic 的 `score_threshold` 取 [0,1]、路由数 ≤ 64、每路由 utterance ≤ 256。自定义维度的正则在写入时先做 `regex` 编译检查，旧语法预算（重复 64、单 pattern 2048、总 8192、深度 16）由 Task 40 的 `custom_dims::validate` 补齐并并入同一入口。
   - `last_user_text` 无 user 消息或该消息没有文本时返回 `None`（旧实现返回空串），调用方按默认目标处理，不用空串去做 embedding。
-  - 路由器组没有 deployment：`validate_upstream_model` 对 `smart_router` 恒拒绝，`/v1/models` 把它与 exact 组一样按名字列出。在 Task 44 的 ⓪ 接入前，管道 `freeze` 对 `kind = smart_router` 的组返回 `ModelUnavailable`，不套用单 row 的空集合上界（Task 44 落地时删除该拒绝）。
+  - 路由器组没有 deployment：`validate_upstream_model` 对 `smart_router` 恒拒绝，`/v1/models` 把它与 exact 组一样按名字列出。管道 `freeze` 不对路由器组套用单 row 的空集合上界，接入见下一条（无对应策略时仍为 `ModelUnavailable`）。
+- **实现回写（P9 Task 44 ⓪ 接入，smart-routing 通道，未编译）**
+  - 接入点：管道只依赖 `router::smart::hook::SmartRouting`（`candidates`、`route`），`NoSmartRouting` 使所有路由器组不可用；`SmartRuntime` 按 `RouterKind` 注册 `SmartStrategy`（`candidate_groups`、`route`、`tier_params`）。`PipelineServices.smart` 是它的唯一入口。`[routing] smart_enabled = false` 时装配 `NoSmartRouting`。
+  - `freeze`：路由器组（`serves(E::PROTOCOL)` 即 Chat、Messages、Responses）的 rows 取候选组并集（只含调用者有权使用且不是路由器组的候选），`max_output` 取各候选最大值，准入上界按并集取，不低估；批量行（fanout）命名路由器组一律拒绝。⓪ 在 admission 与 `run_pre_phase` 之后、缓存与候选选择之前运行；同一张 ticket 带到目标组，结算时释放差额。
+  - 授权：目标由 `resolve_target`（即 `resolve_requested_model` 加 `group_row`）重新解析，路由器组与无权使用的目标一律 403 `PlatformError::SmartRouteTargetForbidden` 且不回显目标名；profile 加载失败或无对应策略为 `ModelUnavailable`；无可用 tier 时先用路由器组自己的 fallback。tier 的 `litellm_params` 只覆盖四个白名单参数，按协议落位（Responses 用 `max_output_tokens` 与 `reasoning.effort`），并按目标重新计算输出上限。
+  - provenance：`requested_group` 记路由器组，`served_group` 记目标组；`routing_decision` JSON 与 `served_group`、`deployment`、`attempt`、`fallback` 合并写入 `spend_events`。指标 `litellm_smart_route_total{router_type,cause}`。
+  - 会话亲和（Task 44c）：键 `lgw:saff:{router:<id>}:<org>:<session sha256>`，值 `<target_group_id>[|<tier>]`，不含内容、不加密；只有开启 `session_affinity` 的 complexity profile 使用，复用时刷新 TTL（`session_affinity_ttl_seconds`），复用的目标必须仍是候选且调用者仍有权使用，否则按新会话分类；存储读写失败退化为无状态分类；备用决策（分类器失败、健康回退、默认回退）不写入亲和。
+  - `[smart_routing]`：`semantic_query_timeout`（默认 3s，1 到 60s）、`embeddings_pending_recheck`（15s，1s 到 1h）、`adaptive_cells_refresh`（10s，1s 到 1h）、`session_state_ttl`（24h，60s 到 30d，预留给 adaptive 与 complexity 的会话状态）。
+  - `model_groups.routing_preferences` 现在读入快照（`GroupPreferences{quality_tier, keywords, order, strengths}`，解析失败记 `config_entry_isolated` 并视为未声明）；quality 与 adaptive 策略从目标组读取。已知缺口：quality 的 `input_cost_per_token` 决胜与 adaptive 的 cost 项还没有组级价格视图，前者按 order 与名字决胜，后者所有候选成本相等（成本项取 0.5）。
+  - 本通道已落地的策略：semantic、quality、adaptive（Thompson 抽样，下限头 `x-litellm-min-quality-tier`）、complexity（仅 `classifier_type = heuristic`，其余分类器类型使路由器组不可用，不静默换分类器）。
 
 #### 8.24.2 semantic auto_router
 
