@@ -95,7 +95,7 @@ export const useScopedDailyActivityRange = (
   );
 
   const { data, loading, failed } = useAggregatedDailyActivity({
-    fetch: () => dailyActivityAggregatedCall("user", request as DailyActivityRequest),
+    fetch: (signal) => dailyActivityAggregatedCall("user", { ...(request as DailyActivityRequest), signal }),
     enabled: request !== null,
     deps: [accessToken, startTime, endTime, userId, apiKey],
   });

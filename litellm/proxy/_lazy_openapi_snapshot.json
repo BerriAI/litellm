@@ -5237,6 +5237,39 @@
               }
             },
             {
+              "description": "Newest-first date page. Omit to return the entire range.",
+              "in": "query",
+              "name": "page",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Newest-first date page. Omit to return the entire range.",
+                "title": "Page"
+              }
+            },
+            {
+              "description": "Number of calendar days per page.",
+              "in": "query",
+              "name": "page_size",
+              "required": false,
+              "schema": {
+                "default": 7,
+                "description": "Number of calendar days per page.",
+                "maximum": 31,
+                "minimum": 1,
+                "title": "Page Size",
+                "type": "integer"
+              }
+            },
+            {
               "in": "query",
               "name": "agent_ids",
               "required": false,
