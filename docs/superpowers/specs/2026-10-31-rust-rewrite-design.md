@@ -4389,6 +4389,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 
 - `xtask gen-integrations` 读取 manifest 生成：① `crates/server/src/registry_gen.rs`（组合根中的 `match id → Box<dyn IntegrationDriver>` 构造表，§8.6）；② `domain::integrations::IntegrationKind` 枚举与 legacy 名映射表；③ 每个 `config_schema` 的 JSON Schema（管理 API 校验与 console 表单，经 `schemars`）；④ 附录 A.3.1 的验收表（每个旧名称必须映射到一个 manifest 项或 §8.19.2 E 表的显式归属，否则生成失败）。
 - CI 检查生成文件与 manifest 一致（`xtask gen-integrations --check`），并检查每个 driver 有契约测试（录制的 HTTP 夹具，§11）。
+- **[实现期回写，安全缺口，2026-12-03]** manifest 的 `scopes` 是创建时的准入条件：生成器输出 `IntegrationKind::scopes() -> &'static [ScopeLevel]`，`IntegrationKind::allows_scope(&IntegrationScope)` 在 `IntegrationAdmin::create` 里于解析作用域之后、license 门控之前判定，不在清单内的作用域返回 422 `scope_not_allowed`，不落库。此前该字段只被解析与校验非空，cloudzero、vantage 等 finops 种类（`scopes = ["global", "org"]`）可被创建在 team 或 key 作用域，只有导出任务在运行时跳过（`export_scope_unsupported`）。作用域不随 update 改变，所以 update 不需要这条判定。用例：`api_http::integrations::finops_exports::finops_export_at_team_or_key_scope_is_refused_and_stores_nothing`。
 - 驱动 trait（`ports::integration`）：
 
   ```rust
