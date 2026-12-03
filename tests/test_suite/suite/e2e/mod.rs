@@ -17,6 +17,7 @@ mod p5_device_live;
 mod p5_oci_live;
 mod p5_token_live;
 mod p8_exit;
+mod p8_stream_rows;
 mod record_plan;
 pub(crate) mod recorded;
 pub(crate) mod replay_all;

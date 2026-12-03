@@ -640,7 +640,7 @@ impl Gateway {
     }
 
     /// Operations of the ledger by state.
-    async fn operations(&self, states: &[&str]) -> i64 {
+    pub(crate) async fn operations(&self, states: &[&str]) -> i64 {
         let states: Vec<String> = states.iter().map(|state| (*state).to_owned()).collect();
         sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = ANY($1)"#,
@@ -662,7 +662,7 @@ impl Gateway {
 
     /// Waits until the ledger has an operation and none of them is open: nothing waits for lease
     /// recovery (`lease_ttl` is ten minutes).
-    async fn wait_until_settled(&self, within: Duration) {
+    pub(crate) async fn wait_until_settled(&self, within: Duration) {
         let deadline = Instant::now() + within;
         loop {
             let total = self
