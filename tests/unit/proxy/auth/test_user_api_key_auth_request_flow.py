@@ -5982,7 +5982,7 @@ def connected_model_entry(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: Rus
                     "approved_config_digest": "startup",
                     "user_id": user["user_id"],
                     "team_id": team["team_id"],
-                    "scopes": ["models:read", "models:invoke", "mcp:read"],
+                    "scopes": ["models:read", "models:invoke", "mcp:read", "skills:read"],
                 }
             raise AssertionError(sql)
 
@@ -6341,6 +6341,47 @@ async def test_connected_mcp_listing_uses_live_team_permission_with_model_config
     with pytest.raises(ConnectedAdmissionError, match="gateway_policy_unavailable"):
         await list_tools()
     upstream.assert_awaited_once()
+    assert len(entry.claims) == 2
+
+
+@pytest.mark.asyncio
+async def test_connected_skill_detail_uses_live_assigned_group_with_model_config(
+    connected_model_entry, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+):
+    from litellm.models.plugin_upload import PluginArchiveMetadata
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+    from litellm.proxy.discovery_endpoints.skill_hub_endpoints import get_skill
+
+    entry = connected_model_entry
+    entry.team.update(metadata={"model_config": {"model": "override"}})
+    entry.publish()
+    group = LiteLLM_AccessGroupTable(
+        access_group_id="assigned", access_group_name="Assigned", access_skill_names=["private-skill"]
+    )
+    rust_auth_stores.access_group.writer = {group.access_group_id: group}
+    assigned = AsyncMock(return_value=[group])
+    monkeypatch.setattr(
+        proxy_server.prisma_client.writer_db,
+        "litellm_accessgrouptable",
+        SimpleNamespace(find_many=assigned),
+        raising=False,
+    )
+    store = SimpleNamespace(
+        get_metadata=AsyncMock(return_value=PluginArchiveMetadata("private-skill", False, {}, None))
+    )
+
+    async def fetch():
+        request = entry.request(path="/skill-hub/skills/private-skill")
+        return await get_skill(request, "private-skill", store, await user_api_key_auth(request))
+
+    assert (await fetch()).name == "private-skill"
+    assigned.assert_awaited_once_with(where={"assigned_team_ids": {"has": "selected"}})
+
+    assigned.return_value = []
+    with pytest.raises(ConnectedAdmissionError, match="gateway_permission_denied"):
+        await fetch()
     assert len(entry.claims) == 2
 
 

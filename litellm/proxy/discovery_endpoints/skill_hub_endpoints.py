@@ -49,7 +49,6 @@ from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_marketp
     validate_plugin_source,
 )
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import (
-    SkillVisibility,
     resolve_skill_visibility,
 )
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints.skill_upload_archive import build_uploaded_skill_archive
@@ -195,7 +194,6 @@ async def list_skills(
     catalog: Final = await list_visible_plugins(
         enabled_only=enabled_only,
         user_api_key_dict=caller,
-        connected_visibility=_connected_visibility(decision) if decision is not None else None,
     )
     needle: Final = query.strip().casefold()
     selected_tag: Final = tag.strip().casefold()
@@ -271,7 +269,7 @@ async def get_skill(
     store: Final = _require_store(uploads)
     metadata: Final = await store.get_metadata(name)
     decision: Final = _connected_skill_decision(request)
-    if metadata is None or not (await _request_visibility(request, caller)).allows(metadata):
+    if metadata is None or not (await resolve_skill_visibility(caller)).allows(metadata):
         if decision is not None:
             raise ConnectedAdmissionError("gateway_permission_denied", 403)
         raise HTTPException(404, "Skill not found")
@@ -928,15 +926,6 @@ def _connected_skill_decision(request: Request) -> ConnectedDecision | None:
     return decision if isinstance(decision, ConnectedDecision) else None
 
 
-def _connected_visibility(decision: ConnectedDecision) -> SkillVisibility:
-    return SkillVisibility(granted=decision.skill_names, sees_private=False)
-
-
-async def _request_visibility(request: Request, caller: UserAPIKeyAuth | None) -> SkillVisibility:
-    decision: Final = _connected_skill_decision(request)
-    return _connected_visibility(decision) if decision is not None else await resolve_skill_visibility(caller)
-
-
 async def _visible_archive(request: Request, name: str, uploads: PluginUploadStore | None) -> VisibleSkillArchive:
     anonymous_allowed: Final = litellm.public_skills_index is True and not marketplace_auth_required()
     caller: Final = (
@@ -946,7 +935,7 @@ async def _visible_archive(request: Request, name: str, uploads: PluginUploadSto
     )
     store: Final = _require_store(uploads)
     metadata: Final = await store.get_metadata(name)
-    if metadata is None or not (await _request_visibility(request, caller)).allows(metadata):
+    if metadata is None or not (await resolve_skill_visibility(caller)).allows(metadata):
         if _connected_skill_decision(request) is not None:
             raise ConnectedAdmissionError("gateway_permission_denied", 403)
         raise HTTPException(404, "Skill not found")

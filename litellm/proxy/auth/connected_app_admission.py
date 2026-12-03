@@ -127,7 +127,6 @@ class ConnectedDecision:
     validated_at: str
     admission_expires_at: str
     local_deadline: float
-    skill_names: frozenset[str] = frozenset()
     database_generation: str | None = None
 
     @property
@@ -193,6 +192,7 @@ async def authenticate_connected_resource(
             request_route=route.value[1],
         )
         auth.requires_fresh_policy = True
+        auth.is_delegated = route in CONNECTED_SKILL_ROUTES
         auth.mcp_explicit_grants_only = route in CONNECTED_MCP_ROUTES
         if route in CONNECTED_MCP_ROUTES and auth.team_id is None:
             permission_id: Final = decision.record.get("user_object_permission_id")
@@ -292,10 +292,6 @@ class ConnectedAppBoundary:
 async def admit_connected_request(
     request: Request, route: ConnectedRoute, custom_header: str | None
 ) -> ConnectedDecision:
-    from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import (
-        read_connected_skill_names,
-    )
-
     local_deadline: Final = monotonic() + _MAX_DECISION_SECONDS
     if connected_route(request) is not route:
         raise InvalidGrant("Connected credential is not accepted on this route")
@@ -324,11 +320,6 @@ async def admit_connected_request(
             if route in CONNECTED_MODEL_ROUTES and route.required_scope in scopes
             else None
         )
-        skill_names: Final[frozenset[str]] = (
-            await read_connected_skill_names(tx, str(record["user_id"]), record["team_id"])
-            if route in CONNECTED_SKILL_ROUTES and route.required_scope in scopes
-            else frozenset()
-        )
     if route.required_scope not in scopes:
         raise ConnectedScopeDenied(route.required_scope)
     gateway_id: Final = record["gateway_id"]
@@ -346,7 +337,6 @@ async def admit_connected_request(
         validated_at,
         deadline,
         local_deadline,
-        skill_names,
         database_generation,
     )
     decision.require_unexpired(monotonic())

@@ -21,27 +21,6 @@ if TYPE_CHECKING:
     from prisma.types import LiteLLM_ClaudeCodePluginTableWhereInput
 
     from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable
-    from litellm.proxy.db.prisma_client import PrismaTransaction
-
-
-async def read_connected_skill_names(tx: "PrismaTransaction", user_id: str, team_id: object) -> frozenset[str]:
-    rows: Final = await tx.query_raw(
-        """SELECT unnest(op.skills) AS name
-           FROM "LiteLLM_UserTable" u
-           LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = $2
-           JOIN "LiteLLM_ObjectPermissionTable" op ON op.object_permission_id IN (
-               u.object_permission_id, t.object_permission_id)
-           WHERE u.user_id = $1
-           UNION
-           SELECT unnest(ag.access_skill_names) AS name
-           FROM "LiteLLM_TeamTable" t
-           JOIN "LiteLLM_AccessGroupTable" ag
-             ON ag.access_group_id = ANY(t.access_group_ids) OR t.team_id = ANY(ag.assigned_team_ids)
-           WHERE t.team_id = $2""",
-        user_id,
-        team_id,
-    )
-    return frozenset(str(row["name"]) for row in rows)
 
 
 class _SkillRecord(Protocol):
@@ -139,12 +118,22 @@ async def _team_object(user_api_key_dict: UserAPIKeyAuth, check_db_only: bool) -
     return None if team_obj.blocked else team_obj
 
 
-async def _team_group_skills(team: "LiteLLM_TeamTable | None", check_db_only: bool) -> frozenset[str]:
+async def _team_group_skills(
+    team: "LiteLLM_TeamTable | None", check_db_only: bool, *, include_assigned: bool = False
+) -> frozenset[str]:
     from litellm.proxy.auth.auth_checks import get_skill_names_from_access_groups
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+    from litellm.repositories.access_group_repository import AccessGroupRepository
 
+    if team is None:
+        return frozenset()
+    assigned: Final = (
+        await AccessGroupRepository(prisma_client, use_writer=check_db_only).find_ids_assigned_to_team(team.team_id)
+        if include_assigned and prisma_client is not None
+        else ()
+    )
     return await get_skill_names_from_access_groups(
-        access_group_ids=tuple(team.access_group_ids or ()) if team is not None else (),
+        access_group_ids=tuple(dict.fromkeys((*(team.access_group_ids or ()), *assigned))),
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
@@ -165,12 +154,14 @@ async def _ui_team_skills(caller: UserAPIKeyAuth, team_id: str) -> frozenset[str
     return _skills_of(team.object_permission) | inherited
 
 
-async def _ui_user_skills(user: "LiteLLM_UserTable", caller: UserAPIKeyAuth) -> frozenset[str]:
+async def _user_permission(
+    user: "LiteLLM_UserTable", caller: UserAPIKeyAuth, *, strict: bool = False
+) -> LiteLLM_ObjectPermissionTable | None:
     from litellm.proxy.auth.auth_checks import get_object_permission
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
     if not user.object_permission_id:
-        return _skills_of(user.object_permission)
+        return user.object_permission
     try:
         permission: Final = await get_object_permission(
             object_permission_id=user.object_permission_id,
@@ -181,9 +172,11 @@ async def _ui_user_skills(user: "LiteLLM_UserTable", caller: UserAPIKeyAuth) -> 
             check_db_only=True,
         )
     except Exception:  # noqa: BLE001  # an unreadable direct grant must not fall back to cached permission
+        if strict:
+            raise
         verbose_proxy_logger.warning("Cannot resolve dashboard user's skill permission")
-        return frozenset()
-    return _skills_of(permission)
+        return None
+    return permission
 
 
 async def _ui_skill_visibility(caller: UserAPIKeyAuth) -> SkillVisibility:
@@ -212,9 +205,39 @@ async def _ui_skill_visibility(caller: UserAPIKeyAuth) -> SkillVisibility:
     )
     if metadata.get("scim_active") is False:
         return PUBLIC_ONLY
-    own: Final = await _ui_user_skills(user, caller)
+    own: Final = _skills_of(await _user_permission(user, caller))
     teams: Final = [await _ui_team_skills(caller, team_id) for team_id in frozenset(user.teams) if team_id]
     return SkillVisibility(granted=own.union(*teams), sees_private=False)
+
+
+async def _delegated_skill_visibility(caller: UserAPIKeyAuth) -> SkillVisibility:
+    from litellm.proxy.auth.auth_checks import get_user_object
+    from litellm.proxy.auth.connected_app_admission import ConnectedAdmissionError
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    try:
+        user: Final = await get_user_object(
+            user_id=caller.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=caller.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=True,
+        )
+        team: Final = await _team_object(caller, check_db_only=True)
+        if user is None or (caller.team_id is not None and team is None):
+            raise ConnectedAdmissionError("gateway_policy_unavailable", 503)
+        permission: Final = await _user_permission(user, caller, strict=True)
+        inherited: Final = await _team_group_skills(team, check_db_only=True, include_assigned=True)
+        context_grants: Final = (
+            _skills_of(permission) | _skills_of(team.object_permission if team else None) | inherited
+        )
+        return skill_visibility(caller, AccessGroupSkills(key=context_grants))
+    except ConnectedAdmissionError:
+        raise
+    except Exception as exc:
+        raise ConnectedAdmissionError("gateway_policy_unavailable", 503) from exc
 
 
 async def access_group_skills(user_api_key_dict: UserAPIKeyAuth) -> AccessGroupSkills:
@@ -257,6 +280,8 @@ async def resolve_skill_visibility(
     load_access_group_skills: AccessGroupSkillsLoader = access_group_skills,
 ) -> SkillVisibility:
     """Resolve credential-scoped grants, or live user/team grants for a dashboard session."""
+    if user_api_key_dict is not None and user_api_key_dict.is_delegated:
+        return await _delegated_skill_visibility(user_api_key_dict)
     if user_api_key_dict is None or is_proxy_admin(user_api_key_dict):
         return skill_visibility(user_api_key_dict)
     if is_ui_session_credential(user_api_key_dict):

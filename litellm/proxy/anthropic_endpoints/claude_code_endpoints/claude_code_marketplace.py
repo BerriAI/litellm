@@ -705,16 +705,12 @@ async def list_plugins(
     )
 
 
-async def list_visible_plugins(
-    enabled_only: bool, user_api_key_dict: UserAPIKeyAuth, *, connected_visibility: SkillVisibility | None = None
-) -> ListPluginsResponse:
+async def list_visible_plugins(enabled_only: bool, user_api_key_dict: UserAPIKeyAuth) -> ListPluginsResponse:
     try:
         prisma_client: Final = await get_prisma_client()
 
-        visibility: Final = (
-            await resolve_skill_visibility(user_api_key_dict) if connected_visibility is None else connected_visibility
-        )
-        repository: Final = ClaudeCodePluginRepository(prisma_client, use_writer=connected_visibility is not None)
+        visibility: Final = await resolve_skill_visibility(user_api_key_dict)
+        repository: Final = ClaudeCodePluginRepository(prisma_client, use_writer=user_api_key_dict.is_delegated)
         plugins: Final[Sequence[_PluginRecord]] = await repository.table.find_many(
             where={"enabled": True} if enabled_only else visibility.where()
         )
@@ -760,7 +756,7 @@ async def list_visible_plugins(
             count=len(plugin_list),
         )
 
-    except HTTPException:
+    except (HTTPException, ConnectedAdmissionError):
         raise
     except Exception as e:
         verbose_proxy_logger.exception("Error listing plugins: %s", e)

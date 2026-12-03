@@ -16,6 +16,10 @@ class AccessGroupRepository(PrismaTableRepository["prisma_models.LiteLLM_AccessG
         row: Final = await self.table.find_unique(where={"access_group_name": name})
         return LiteLLM_AccessGroupTable.model_validate(row, from_attributes=True) if row is not None else None
 
+    async def find_ids_assigned_to_team(self, team_id: str) -> tuple[str, ...]:
+        rows: Final = await self.table.find_many(where={"assigned_team_ids": {"has": team_id}})
+        return tuple(row.access_group_id for row in rows)
+
     async def find_by_access_group_id(
         self, access_group_id: str, *, use_writer: bool = False
     ) -> LiteLLM_AccessGroupTable | None:
