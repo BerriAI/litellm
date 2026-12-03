@@ -616,10 +616,62 @@ impl SemanticLayer for SemanticSlot {
     }
 }
 
+/// The smart routing the rig serves with: none until a case sets one.
+pub(in crate::app) struct SwitchSmart {
+    inner: Mutex<Arc<dyn litellm_app::router::smart::hook::SmartRouting>>,
+}
+
+impl Default for SwitchSmart {
+    fn default() -> SwitchSmart {
+        SwitchSmart {
+            inner: Mutex::new(Arc::new(litellm_app::router::smart::hook::NoSmartRouting)),
+        }
+    }
+}
+
+impl SwitchSmart {
+    pub(in crate::app) fn set(
+        &self,
+        smart: Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
+    ) {
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = smart;
+    }
+
+    fn current(&self) -> Arc<dyn litellm_app::router::smart::hook::SmartRouting> {
+        Arc::clone(&self.inner.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl litellm_app::router::smart::hook::SmartRouting for SwitchSmart {
+    fn candidates(
+        &self,
+        snapshot: &litellm_app::config::Snapshot,
+        principal: &litellm_app::auth::Principal,
+        router: &litellm_ports::config::ModelGroupRow,
+    ) -> Result<Vec<ModelGroupId>, litellm_app::router::smart::hook::SmartFailure> {
+        self.current().candidates(snapshot, principal, router)
+    }
+
+    fn route<'a>(
+        &'a self,
+        request: litellm_app::router::smart::hook::SmartRequest<'a>,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            litellm_app::router::smart::hook::SmartOutcome,
+            litellm_app::router::smart::hook::SmartFailure,
+        >,
+    > {
+        let inner = self.current();
+        Box::pin(async move { inner.route(request).await })
+    }
+}
+
 pub(crate) struct Rig {
     pub(crate) stack: Stack,
     pub(in crate::app) pipe: Pipe,
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
+    pub(in crate::app) smart: Arc<SwitchSmart>,
     pub(in crate::app) attached: Arc<super::attached::ScriptedAttached>,
     pub(in crate::app) event_controls: Arc<EventControlSlot>,
     pub(in crate::app) content: Arc<ContentSlot>,
@@ -1231,6 +1283,7 @@ impl Rig {
             },
             litellm_app::jobs::async_jobs::JobsConfig::default(),
         ));
+        let smart = Arc::new(SwitchSmart::default());
         let svc = PipelineServices {
             auth: ApiAuthenticator::new(stack.running.authenticator()),
             admission,
@@ -1295,10 +1348,12 @@ impl Rig {
                     vec![zeroize::Zeroizing::new(PROMPT_CACHE_KEY)],
                 ),
             )),
+            smart: Arc::clone(&smart) as Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
         };
         let svc = Arc::new(svc);
         Rig {
             pipe: CallPipeline::new(Arc::clone(&svc)),
+            smart,
             attached,
             event_controls,
             content,
@@ -1477,6 +1532,18 @@ impl Rig {
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();
         self.stack.running.caught_up(&self.stack.fx).await;
+    }
+
+    /// The principal the rig's key authenticates as.
+    pub(in crate::app) async fn principal(&self) -> Arc<Principal> {
+        let inbound = self.inbound(json!({}), &[]);
+        litellm_app::identity::api_auth::ApiAuthentication::authenticate_inference(
+            &self.svc.auth,
+            inbound.creds.as_ref(),
+            &inbound.ctx,
+        )
+        .await
+        .unwrap()
     }
 
     pub(in crate::app) fn inbound(&self, body: Value, headers: &[(&str, &str)]) -> Inbound {
