@@ -904,6 +904,64 @@
       ],
       "throttle_pct": null
     },
+    "tag_refuses_over_and_still_sends_the_soft_alert": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "tag",
+            "key_alias": null,
+            "max_budget": null,
+            "max_budget_alert_emails": null,
+            "model_access_group": null,
+            "organization_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 1.0,
+            "spend": 3.5,
+            "tag": "tag-checks",
+            "team_alias": null,
+            "team_id": null,
+            "token": null,
+            "user_email": null,
+            "user_id": null
+          }
+        ]
+      ],
+      "error": [
+        "litellm.exceptions.BudgetExceededError",
+        "Budget has been exceeded! Tag=tag-checks Current cost: 3.5, Max budget: 3.0",
+        {
+          "current_cost": [
+            "builtins.float",
+            3.5
+          ],
+          "entity_id": [
+            "builtins.str",
+            "tag-checks"
+          ],
+          "entity_type": [
+            "builtins.str",
+            "tag"
+          ],
+          "max_budget": [
+            "builtins.float",
+            3.0
+          ],
+          "message": [
+            "builtins.str",
+            "Budget has been exceeded! Tag=tag-checks Current cost: 3.5, Max budget: 3.0"
+          ],
+          "status_code": [
+            "builtins.int",
+            422
+          ]
+        }
+      ],
+      "throttle_pct": null
+    },
     "tag_soft_alerts_at_the_boundary": {
       "alerts": [
         [

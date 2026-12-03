@@ -8203,12 +8203,6 @@ async def tag_max_budget_check_for_tags(
             max_budget=max((b for b in (budget.max_budget, budget.soft_budget) if b is not None), default=None),
             fallback_authoritative=True,
         )
-        if budget.max_budget is not None:
-            native = _native_budget_decision(
-                {"check": "tag", "spend": tag_spend, "max_budget": budget.max_budget, "tag": tag_name}
-            )
-            if native.refused:
-                raise native.error()
         _alert_if_soft_budget_crossed(
             check="tag_soft",
             call_info=CallInfo(
@@ -8216,6 +8210,12 @@ async def tag_max_budget_check_for_tags(
             ),
             proxy_logging_obj=proxy_logging_obj,
         )
+        if budget.max_budget is not None:
+            native = _native_budget_decision(
+                {"check": "tag", "spend": tag_spend, "max_budget": budget.max_budget, "tag": tag_name}
+            )
+            if native.refused:
+                raise native.error()
 
 
 def _alert_if_soft_budget_crossed(
@@ -8274,16 +8274,16 @@ async def _model_access_group_budget_checks(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
 ) -> None:
-    await _model_access_group_max_budget_check(
-        matched_model_access_groups=matched_model_access_groups,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-    )
     await _model_access_group_soft_budget_check(
         matched_model_access_groups=matched_model_access_groups,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+    )
+    await _model_access_group_max_budget_check(
+        matched_model_access_groups=matched_model_access_groups,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
     )
 
 
